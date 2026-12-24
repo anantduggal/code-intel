@@ -57,8 +57,8 @@ class GraphIndex:
         # stored as a call of the file, but made from an import statement: true only when the file's own code calls it
         self.import_links: set[tuple[str, str]] = set()
         for e in graph.iter_edges():
-            if (e.metadata or {}).get("resolution_tier") == "constructor_init":
-                continue  # from a class to the constructor it runs: no call is written there
+            if (e.metadata or {}).get("resolution_tier") in ("constructor_init", "fixture"):
+                continue  # from a class to the constructor it runs, from a test to the fixture that pytest runs: no call is written there
             if str(e.type) in CALL_LINKS and self.kind.get(e.target_id, "File") not in _CONTAINERS:
                 key = (e.source_id, e.target_id)
                 if "source_specifier" in (e.metadata or {}):

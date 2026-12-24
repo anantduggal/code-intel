@@ -1,4 +1,5 @@
-"""A review's scratch folder: removed when the review ends, also when the review is stopped or killed.
+"""A review's scratch folder: removed when the review ends, also when the review is stopped or killed. A build has one, too, for what a
+type checker writes.
 
 A review extracts both sides of a change into a folder under the temp dir, a few GB on a big repository. Python skips
 ``finally`` blocks and ``atexit`` on SIGTERM, so every review a job runner stopped on a timeout left its folder behind,
@@ -63,6 +64,16 @@ class ScratchDir:
         if self._armed:
             _TERM.disarm()
             self._armed = False
+
+
+@contextmanager
+def scratch_folder() -> Iterator[Path]:
+    """A :class:`ScratchDir` for one block."""
+    scratch = ScratchDir.create()
+    try:
+        yield scratch.path
+    finally:
+        scratch.remove()
 
 
 def sweep(root: Path, now: float | None = None) -> list[Path]:

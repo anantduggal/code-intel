@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_KINDS
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import places_at
@@ -193,6 +193,7 @@ class Sites:
     names: list[str]
     hits: list[Hit] = field(default_factory=list)
     graph_only: list[GraphOnly] = field(default_factory=list)
+    leads: dict[str, set[str]] = field(default_factory=dict)  # by file, the symbols of the name that its links lead to
     notes: list[str] = field(default_factory=list)
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives the symbol there
     mounts: Mounts = field(default_factory=Mounts)  # how the report names a graph symbol's file
@@ -279,7 +280,7 @@ def find_sites(
         hits, cover = file_at(path).classify(in_file, edges)
         sites.hits += hits
         covered |= cover
-    sites.graph_only = edges.uncovered(covered)
+    sites.graph_only, sites.leads = edges.uncovered(covered), edges.leads
     sites.notes += _coverage_notes(set(indexed), {m.path for m in matches})
     return sites
 
@@ -353,6 +354,7 @@ class _Edges:
     into_target: dict[str, GraphOnly]  # caller id -> its first edge into the target itself
     certain: set[tuple[str, int]]  # (file, call line) where a call surely reaches the target
     of_method: bool  # the target is a method
+    leads: dict[str, set[str]]  # file -> the symbols of the name that its links lead to
 
     @classmethod
     def load(cls, adapter: GraphStore, target: Target, names: list[str], mounts: Mounts) -> _Edges:
@@ -360,13 +362,18 @@ class _Edges:
         under the searched root."""
         rows = adapter.query(
             f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, a.is_test FROM {LINKS} "
-            f"WHERE (b.name {among('names')} OR b.id = :id) AND r.type {among('types')} ORDER BY a.id, r.type",
-            {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
+            # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
+            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')} OR id = :id) AND r.type {among('types')} "
+            "ORDER BY a.id, r.type",
+            {"names": names or [target.name], "id": target.id, "types": [*DEPENDENT_EDGES, *ASIDE_EDGES]},
         )
         by_symbol = partial(defaultdict, set)
-        edges = cls(target.id, defaultdict(by_symbol), defaultdict(set), defaultdict(by_symbol), {}, set(), target.kind == "Method")
+        edges = cls(
+            target.id, defaultdict(by_symbol), defaultdict(set), defaultdict(by_symbol), {}, set(), target.kind == "Method", by_symbol()
+        )
         for caller, graph_file, meta, confidence, edge_type, callee, caller_is_test in rows:
             caller_file = mounts.to_text(graph_file or "")
+            edges.leads[caller_file].add(callee)
             places = places_at(confidence, meta)
             lines = doubtful_lines(places)
             for line, *more in places if caller_file else ():
@@ -504,6 +511,11 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
     edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it."""
     shape = use_shape(m)
     res = edges.resolve(m, graph_def, shape, by_line)
+    if (
+        edges.target and shape is Shape.OTHER and (receiver(m) or len(by_line[m.line]) == 1)
+    ):  # as a field is used: the edge of one stands for it
+        fields = {reached for reached in res.reached if reached.endswith(f":{NodeKind.FIELD}")}
+        res = res._replace(reached=frozenset(fields), exact=True) if fields and edges.target not in res.reached else res
     to_target = edges.target in res.reached
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)

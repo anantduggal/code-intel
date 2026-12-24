@@ -64,7 +64,7 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
 # graph.db.wal and graph.db.lock: beside a graph from before December 2026.
-_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR, NOTE)
+_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
@@ -112,7 +112,8 @@ def _seed(source: Path, staging: Path, with_database: bool = False) -> None:
     """Copy the previous state's files into staging, as clones where the file system has them. The database only
     ``with_database``, and never one of another name (:func:`_is_named`)."""
     for item in source.iterdir():
-        if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX) or _is_named(item):
+        # A question writes its note through a file and a folder beside it whose names begin like the note's: gone a moment later.
+        if item.name in _NOT_SEEDED or item.name.startswith((STAGING_PREFIX, NOTE)) or _is_named(item):
             continue
         if item.is_dir():  # search segments (*.parts)
             (staging / item.name).mkdir()
@@ -133,18 +134,22 @@ def _is_named(file: Path) -> bool:
 
 
 def _database_in(revision: Path) -> str | None:
-    """What the database that the build of this revision wrote is called; None when it holds none. A build carried those of
-    other names along, which are older."""
+    """What the database that the build of this revision wrote is called; None when it holds none, or when another build has
+    just cleared it. A build carried those of other names along, which are older."""
     if (revision / DATABASE).exists():
         return DATABASE
-    found = [file for file in revision.iterdir() if _is_named(file)]
-    return max(found, key=lambda file: file.stat().st_mtime_ns).name if found else None
+    with contextlib.suppress(FileNotFoundError):
+        found = [file for file in revision.iterdir() if _is_named(file)]
+        return max(found, key=lambda file: file.stat().st_mtime_ns).name if found else None
+    return None
 
 
 def _waits_for_its_own(revision: Path) -> bool:
     """Whether a revision from when all names shared one state holds a database whose name has no state of its own yet."""
     folder = revision.parent.parent
-    return any(RevisionStore(state_of(folder / file.name)).current() is None for file in revision.iterdir() if _is_named(file))
+    with contextlib.suppress(FileNotFoundError):  # another build has just cleared it: nothing waits there
+        return any(RevisionStore(state_of(folder / file.name)).current() is None for file in revision.iterdir() if _is_named(file))
+    return False
 
 
 class BuildLocked(RuntimeError):
@@ -161,7 +166,8 @@ def _link_in(place: Path) -> Path | None:
         return place
     folders = [place] if place.is_dir() else []
     while folders:
-        with os.scandir(folders.pop()) as entries:
+        # another build may move its folder into place, or take it away, while this one looks: what is gone leads nowhere
+        with contextlib.suppress(FileNotFoundError), os.scandir(folders.pop()) as entries:
             for entry in entries:
                 if entry.is_symlink():
                     return Path(entry.path)
@@ -240,7 +246,7 @@ class RevisionStore:
         path = self.graphs / rev
         if not _REVISION_NAME.fullmatch(rev):
             return None
-        if path.is_dir() and _database_in(path) in (DATABASE, None):
+        if _database_in(path) in (DATABASE, None) and path.is_dir():
             return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
         kept = self.revisions()
         return Revision(rev=kept[-1], path=self.graphs / kept[-1], sha="", published_at="") if kept else None
@@ -276,7 +282,7 @@ class RevisionStore:
 
     def revisions(self) -> list[str]:
         """Published revision names, oldest first."""
-        return [path.name for path in self._published() if _database_in(path) in (DATABASE, None)]
+        return [path.name for path in self._published() if _database_in(path) in (DATABASE, None) and path.is_dir()]
 
     def reuse_order(self) -> list[Path]:
         """Where a build may find its result already made: the current state, then the other kept revisions, newest

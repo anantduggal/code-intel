@@ -28,7 +28,7 @@ import logging
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cache, partial, reduce
 from itertools import count
@@ -60,8 +60,8 @@ from pipeline.languages.go_build import (
 )
 from pipeline.languages.go_fields import Members, Uses
 from pipeline.languages.go_handover import Handover
-from pipeline.languages.go_modules import OtherModules
-from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part, top_level
+from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
+from pipeline.languages.go_parse import Asking, declarations, imports_of, instantiated, not_declared, parse_go, part, settled, top_level
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import (
@@ -94,7 +94,7 @@ from pipeline.languages.go_types import (
     type_key,
     type_param_nodes,
 )
-from pipeline.source import read_source
+from pipeline.source import Places, read_source, written_at
 from pipeline.symbol_table import SymbolTable
 
 if TYPE_CHECKING:
@@ -267,6 +267,7 @@ class GoFile:
     imports: dict[str, str] = field(default_factory=dict)  # alias -> import path
     either: dict[str, list[str]] = field(default_factory=dict)  # a name that one of several imports may have -> their paths
     dot_imports: list[str] = field(default_factory=list)
+    imports_at: dict[tuple[str, str], list[list[int]]] = field(default_factory=dict)  # (key in imports or ".", path) -> each place of the path
     dots: dict[str, str] = field(default_factory=dict)  # name that one of them brings -> its import path
     unlisted: str = ""  # those whose names are not all known
     declares: Set[str] = frozenset()  # the names of its own package; read only beside a dot import
@@ -319,11 +320,6 @@ class Modules(dict[str, str]):
         return self.releases.get(rel_dir, 0)
 
 
-def _unlisted(rel_dir: str) -> bool:
-    """Whether ``./...`` leaves a directory's package out (it can still be imported)."""
-    return any(part == "testdata" or part.startswith((".", "_")) for part in PurePosixPath(rel_dir).parts)
-
-
 def _module_paths(root: Path) -> Modules:
     mods = Modules()
     gomods = list(root.rglob("go.mod"))
@@ -332,20 +328,19 @@ def _module_paths(root: Path) -> Modules:
         rel = gomod.parent.relative_to(root).as_posix()
         if "vendor" in PurePosixPath(rel).parts:
             continue
-        if _unlisted(rel):
+        if is_unlisted(rel):
             if gomod.is_file():  # a folder of that name makes no module (`modload`, `!info.IsDir()`)
                 mods.apart.add(rel)
             continue
         if not repo_files.is_file(root, gomod):
             continue
         written = repo_files.read_text(root, gomod, errors="replace")
-        m = re.search(r"^module\s+(\S+)", written, re.M)
-        if m:
+        if path := module_path(written):
             where = "" if rel == "." else rel
-            mods[where] = m.group(1).strip('"')
+            mods[where] = path
             mods.written[where] = written
-            if release := re.search(r"^go\s+1\.(\d+)", written, re.M):
-                mods.releases[where] = int(release.group(1))
+            if release := oldest_go(written):
+                mods.releases[where] = release
     if repo_files.is_file(root, root / "go.work"):
         mods.written["go.work"] = repo_files.read_text(root, root / "go.work", errors="replace")
     return mods
@@ -451,7 +446,7 @@ class GoPlugin(BaseLanguagePlugin):
             named = self._names.get(item[3]) or package
             if package.removesuffix("_test") != named.removesuffix("_test"):
                 item[3] += f" ({package})"  # a script beside the package: `go run gen.go`; nothing can import it
-            unlisted = _unlisted(item[0].file_path[len(mount):].rpartition("/")[0])
+            unlisted = is_unlisted(item[0].file_path[len(mount):].rpartition("/")[0])
             (waiting[item[3]] if unlisted else listed).append(tuple(item))
             if package.endswith("_test") and item[0].file_path.endswith("_test.go"):
                 beside.add(item[0].file_path)
@@ -541,6 +536,7 @@ class GoPlugin(BaseLanguagePlugin):
                     condition=condition, release=release)
         self._files[path] = gf
         gf.mark(fnode)
+        places = Places(source)
         seen_ids: Counter[str] = Counter()
 
         def add(node: Node, parent_id: str) -> str:
@@ -562,7 +558,7 @@ class GoPlugin(BaseLanguagePlugin):
 
         for _pattern, caps in self._grammar.matches(root):
             if "import" in caps:
-                self._add_import(gf, caps, source)
+                self._add_import(gf, caps, source, places)
             elif "definition.function" in caps:
                 decl, name = caps["definition.function"][0], text(caps["name"][0], source)
                 node = Node(id=f"{path}:{name}:{NodeKind.FUNCTION}", name=name, kind=NodeKind.FUNCTION, file_path=path,
@@ -671,18 +667,19 @@ class GoPlugin(BaseLanguagePlugin):
             elif child.type in ("var_declaration", "const_declaration"):
                 self._add_vars(child, source, gf, partial(add_member, file_id=fnode.id))
 
-    def _add_import(self, gf: GoFile, caps, source: bytes) -> None:
+    def _add_import(self, gf: GoFile, caps, source: bytes, places: Places) -> None:
         path = text(caps["import.path"][0], source).strip('"`')
         alias_nodes = caps.get("import.alias")
         alias = text(alias_nodes[0], source) if alias_nodes else None
+        key = f"_:{path}" if alias == "_" else alias or self._name_of(path) or f":{path}"
+        gf.imports_at.setdefault((key, path), []).append(places.of(caps["import.path"][0]))
         if alias == "_":
-            gf.imports.setdefault(f"_:{path}", path)
+            gf.imports.setdefault(key, path)
         elif alias == ".":
             self._add_dot_import(gf, path, source)
         else:
-            name = alias or self._name_of(path)
-            gf.imports[name or f":{path}"] = path
-            for may_be in self._may_be.get(path, ()) if name is None else ():
+            gf.imports[key] = path
+            for may_be in self._may_be.get(path, ()) if key.startswith(":") else ():
                 gf.either.setdefault(may_be, []).append(path)
                 gf.imports[may_be] = "|".join(sorted(gf.either[may_be]))
 
@@ -1067,7 +1064,7 @@ class GoPlugin(BaseLanguagePlugin):
                 if alias in gf.either:  # the link stands under the path alone
                     continue
                 target = self._packages.get(ipath)
-                meta = {"import_path": ipath, "alias": alias.split(":", 1)[0], "language": "go"}
+                meta = {"import_path": ipath, "alias": alias.split(":", 1)[0], "language": "go", **written_at(gf.imports_at[alias, ipath])}
                 if target is not None:
                     for tf in target.files:
                         if not tf.endswith("_test.go"):
@@ -1673,30 +1670,11 @@ class _Scopes:
 
 
 _Gives = tuple[GoType | None, ...]  # the types of what an expression gives
-_Asking = Generator["_Asking", _Gives, _Gives]  # a function that asks others, or itself, by `yield` and goes on with their answer
+_Asking = Asking[_Gives]
 
 
 def _first(given: _Gives) -> GoType | None:
     return given[0] if given else None
-
-
-def _settled(asking: _Asking) -> _Gives:
-    """The answer of such a function. Its questions wait in a list and not on Python's stack, so an expression may be as deep as it
-    likes: generated code writes a text as a sum of thousands of lines, and each `+` holds the ones before it."""
-    waiting: list[_Asking] = []
-    question: _Asking | None = asking
-    given: _Gives = ()
-    while question is not None or waiting:
-        try:
-            if question is None:
-                question = waiting[-1].send(given)
-            else:
-                waiting.append(question)
-                question = next(question)
-        except StopIteration as done:
-            waiting.pop()
-            question, given = None, done.value
-    return given
 
 
 class _CallWalker:
@@ -2226,11 +2204,11 @@ class _CallWalker:
 
     def infer_all(self, expr) -> _Gives:
         """The types of all values an expression gives: a call may give several."""
-        return _settled(self._values(expr))
+        return settled(self._values(expr))
 
     def infer(self, expr) -> GoType | None:
         """The type of an expression's first value; None when it could not be read or has no methods."""
-        return _first(_settled(self._values(expr)))
+        return _first(settled(self._values(expr)))
 
     def _once(self, expr, read: Callable[..., _Asking]) -> _Asking:
         """What an expression gives is asked again for each that stands behind it, `a.B().c.D()`: known as long as no name is declared."""

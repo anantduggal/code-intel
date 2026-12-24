@@ -8,9 +8,13 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from code_intel.tests.mcp_fixture import build_mcp_db
 from eval.review import mcp_places as mp
 from eval.review.draw_valid import Call
+
+pytestmark = pytest.mark.measuring
 
 
 def _reply(mcp, tool: str, **args) -> str:

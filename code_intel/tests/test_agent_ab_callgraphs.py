@@ -14,6 +14,8 @@ from eval.agent_ab import callgraph_go as cg
 from eval.agent_ab import callgraph_scip as cs
 from eval.agent_ab.callgraph_format import DefDraft, SourceFiles, name_defs
 
+pytestmark = pytest.mark.measuring
+
 GO_MINI = Path(__file__).resolve().parents[2] / "eval" / "agent_ab" / "testdata" / "callgraphs" / "go_mini"
 
 

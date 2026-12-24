@@ -40,6 +40,7 @@ from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
+from pipeline.overrides import OUTSIDE_BASES
 from pipeline.source import read_source
 from pipeline.ts_components import Code
 from pipeline.ts_flow import Flow, Held, Marks
@@ -62,6 +63,7 @@ logger = logging.getLogger(__name__)
 
 _REACT = frozenset({NodeKind.COMPONENT, NodeKind.HOOK})  # what may call a hook, by React's rules
 _BASES = {"extends_clause": EdgeType.EXTENDS, "extends_type_clause": EdgeType.EXTENDS, "implements_clause": EdgeType.IMPLEMENTS}
+_NAMES = frozenset({"identifier", "type_identifier", "member_expression", "nested_type_identifier"})
 _CAN_BE_BASE = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _TAKEN_NAMES = frozenset({"property_identifier", "shorthand_property_identifier_pattern"})
 _NAMES_OF_CALLS = _TAKEN_NAMES | {"identifier", "shorthand_property_identifier", "super", "type_identifier"}
@@ -719,6 +721,41 @@ class TsCallTracer:
         else:
             return None
         return b if b is not None and b[0] == "local" else None
+
+    def whole_module(self, m: Module, ref: Any, seen: frozenset[str] = frozenset()) -> tuple | None:
+        """The declaration that a name stands for when it is all that a CommonJS module gives: ``module.exports = Model``, also where a
+        module passes on another's, ``module.exports = require('./model')``."""
+        if _is_require(ref):
+            spec, required = _require_spec(ref), True
+        elif _text(ref) in m.imports and _text(ref) not in m.assigned and m.imports[_text(ref)][1] in ("*", "default"):
+            spec, required = m.imports[_text(ref)][0], _text(ref) in m.required
+        else:
+            return None
+        at = self.target(m, spec, "require" if required else None)
+        if at is None or at.has_esm or at.path in seen:
+            return None
+        given = None
+        for child in at.tree.root_node.named_children:
+            expr = child.named_child(0) if child.type == "expression_statement" else None
+            is_whole = False
+            while expr is not None and expr.type == "assignment_expression":  # exports = module.exports = Model
+                is_whole |= _text(expr.child_by_field_name("left")) == "module.exports"
+                expr = expr.child_by_field_name("right")
+            given = expr if is_whole else given
+        return (self.bind_reference(at, given) or self.whole_module(at, given, seen | {at.path})) if given is not None else None
+
+    def outside_name(self, m: Module, ref: Any, is_local: bool) -> dict[str, str]:
+        """What a type or value that is none of the project's is called: its ``name``, with the ``package`` that exports it under this name,
+        however the file calls it; the name alone for one of the language's own; ``unknown`` for what cannot be followed, ``mixin(Base)``."""
+        written = " ".join(_text(ref).split())
+        if ref.type not in _NAMES or is_local:
+            return {"unknown": written}
+        first, *more = written.split(".")
+        bound = self.bind_module_name(m, first)
+        if bound is not None and bound[0] == "package":
+            whole = bound[2] in ("default", "*")
+            return {"name": ".".join([*([] if whole else [bound[2]]), *more]), "package": bound[1]}
+        return {"unknown": written} if first in m.imports or first in m.variables or first in m.decls else {"name": written}
 
     @staticmethod
     def is_builtin(m: Module, ref: Any) -> bool:
@@ -1981,23 +2018,29 @@ class _Walker:
 
     def link_bases(self, declaration: Any, node_id: str | None, methods: dict[str, str]) -> None:
         """EXTENDS and IMPLEMENTS from a class or interface to each one of the project that its head names, and IMPLEMENTS from each of
-        its *methods* to the one of theirs that it takes the place of."""
+        its *methods* to the one of theirs that it takes the place of. A base that is none of the project's is noted on the class:
+        its code may call these methods, and no line of the project shows it."""
+        outside: list[dict[str, str]] = []
         for clause in (c for h in declaration.named_children for c in (h.named_children if h.type == "class_heritage" else [h])):
             kind = _BASES.get(clause.type)
             if kind is None or node_id is None:
                 continue
             for base in clause.named_children:
+                if base.type in ("type_arguments", "comment"):
+                    continue
                 name = base.child_by_field_name("name") if base.type == "generic_type" else base
                 if (local := self.lookup(_text(name))) is not None:
                     c = local[1] if local[0] == "static" else None
                     target = c.node_id if c is not None else None
                 else:
-                    b = self.tr.bind_reference(self.m, name)
+                    b = self.tr.bind_reference(self.m, name) or self.tr.whole_module(self.m, name)
                     held = self.tr.held_by(b) if b is not None else None
                     c = held[1].classes.get(held[2]) if held is not None else None
                     target = held[1].decls.get(held[2]) if held is not None else None
                 used = self.tr.graph.get_node(target) if target not in (None, node_id) else None
                 if used is None or used.kind not in _CAN_BE_BASE:
+                    if c is None and target != node_id:
+                        outside.append(self.tr.outside_name(self.m, name, is_local=local is not None))
                     continue
                 metadata = {"is_direct": True, "language": "typescript"}
                 self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata))
@@ -2010,6 +2053,9 @@ class _Walker:
                     elif c is not None and self.is_asked_for(c, own):
                         found = {**self.place(name, name), "language": "typescript", "asked_for": used.id}
                         self.edges.append(Edge(source_id=node_id, target_id=own, type=EdgeType.REFERENCES, metadata=found))
+        if node_id is not None and (node := self.tr.graph.get_node(node_id)) is not None:
+            kept = {key: held for key, held in (node.metadata or {}).items() if key != OUTSIDE_BASES}
+            node.metadata = {**kept, OUTSIDE_BASES: outside} if outside else kept
 
     def is_asked_for(self, base: ClassInfo, method: str) -> bool:
         """Whether a getter or setter stands for a field that a base declares, ``interface HasSize { size: number }``: whoever has the

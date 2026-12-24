@@ -1,0 +1,2 @@
+The link to a type in a Python header holds each place where it is written, and an import in Python, TypeScript, JavaScript and Go says where it is written
+("call_at": line, and column in characters).

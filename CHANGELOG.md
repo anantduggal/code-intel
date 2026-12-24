@@ -92,6 +92,23 @@
   build again.
 
 ### Added
+- **`code-intel review` reads the text of your open pull request by itself.** An issue that its author names and accepts is left out, as with
+  `--description`. The text comes from the event of the GitHub run or through `gh`, wherever a review takes in the pull request's
+  commits, as the plain command on its branch does; a review of open edits alone (`code-intel review HEAD`) does not ask. What is left out
+  that way still counts for `--fail-on`. `--no-description` turns it off.
+- **Python: `callers` of a pytest fixture names the tests that use it.** A test calls each fixture that pytest runs for it: by a parameter
+  of its name, by `@pytest.mark.usefixtures` or by `request.getfixturevalue("name")`. One with `autouse=True` is called by the `conftest.py`,
+  the test file or the class that holds it. Before, a fixture had no callers. Existing graphs are rebuilt once.
+  - A name from `from module import *` is no longer taken for another one that a single function of the file imports itself. A call of it had
+    a link to that other one, given as certain.
+- **Python: who reads a field, and who sets it, to what.** Each field of a class is in the graph with its type and default, and each function
+  that reads or sets it is linked, with the lines and the written values: `order.total = 4`, `order.total += 1`, `Order(4)`, `case Order(total)`.
+  No type checker is needed for it.
+- **`callers` of a Rust type names who builds it and who takes it apart.** `Twig { x: 1 }`, `Leaf(1)`, `.map(Leaf)`,
+  `Kind::Named { .. }` and the patterns in `let`, `match`, `if let`, parameters and `matches!` count, with their lines,
+  also inside `tokio::select!` or `json!`. Add a field, and the compiler stops at these places, unless they say `..`.
+  Before, none of them was in the answer. A place in a macro that stands outside a function
+  (`thread_local! { .. }`) or in the body of a `macro_rules!` is not named.
 - **Vue and Svelte components are part of the graph.** A `.vue` or `.svelte` file is a component, by the name of the file. What its scripts and its markup
   call, show and hand on has links, as in any TypeScript file: `@click="save(1)"`, `{{ total() }}`, `<item-row />`, `{#each load() as item}`, `use:tooltip`.
   So a function that only a component uses has a user, and a request of a component reaches its route. Existing graphs are rebuilt once.
@@ -269,6 +286,94 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a call in the value of a `json!` map has its link.** `json!({"token": tokens.access(), "date": format_date(&day)})` had none,
+  so `callers` and `impact` left the place out, and a function that is called only there could be told dead. It holds for every macro
+  that is given `key: value` or `key => value`, also with a `match`, a closure or a map as a value.
+- **The server and the explorer load a new graph once.** Now and then a running server read a graph a second time: any new time stamp of
+  the file `CURRENT` counted as a new graph, also where it named the graph that was already loaded.
+- **An edit no longer takes callers of overridden methods away.** A method that calls `super().invoke()` and `command.invoke()` has one
+  stored link to `Command.invoke`. Where the first is surer, the link did not say that the second can run a subclass's `invoke`. So
+  after any edit in the project the subclasses' methods lost this caller, until the next full build.
+- **Rust follows calls on items collected into a vector with an inferred element type.** This also
+  works for a vector inside a `Result` or `Option` when the iterator yields matching values.
+- **Python: a name that is set anew many times no longer slows the build down.** Twenty-eight steps like `if a: x = x.f()` / `else: x = x.g()` in
+  one function took a minute; now they take under a second. The work grows with the number of steps, not with all the ways through them.
+- **Two agents that ask at the same moment both get their answer.** After an edit the second one could end with `FileNotFoundError` on a
+  folder under `graphs/`: it looked into it just as the first one moved its new graph into place or cleared an old one.
+- **A `try` that returns on every way no longer counts as one that goes on in TypeScript.** After `if (cached) { x = new B(); try { return load() } catch { return } }`,
+  `x.open()` is surely a call of the class that `x` had before, for `new B()` cannot be seen there. Such a call was only a possible one of both.
+  Existing graphs are rebuilt once.
+- **No command on the docs pages and in CONTRIBUTING.md has a comment behind it, so a Mac's terminal takes it as it is written.**
+  The zsh of a Mac takes `#` for a comment in a script only: typed or pasted, it hands the words behind it to the command. 70
+  lines on 16 pages had one, behind a command or on a line of its own. Most of the commands then stop with "unexpected extra
+  arguments"; others go wrong in another way. What the comments said is in the text now, or in a table. `docs/local-embeddings.md`
+  named a command that does not exist, `code-intel update`; it is `code-intel build --incremental`.
+- **The README and the quickstart do what they say for a new user.** They begin with `uv tool install --python 3.13 ...`, which brings
+  its own Python: a new Mac has no `pip`, Homebrew's Python refuses `pip install`, and Python 3.14 is not accepted. The line that
+  added the server to Claude Code by hand registered it for the wrong folder; `code-intel setup --repo click` does it right for all
+  three agents. A command can be pasted into a Mac's terminal: what stood behind it as a comment is in the text now. Both pages show
+  a real answer and say which calls it does not hold.
+- **`code-intel callers bus.py:utc` finds the `utc` of that file,** as the tools do: `callers`, `impact` and `where` said "No symbol named
+  `bus.py:utc`". `bus.py:Cart.low` works too, and the end of a path is enough. If the file has no such name, the answer says where it is.
+- **`callers`, `impact` and `context` know the fields of a type.** `code-intel callers Cart.total` said "No symbol named `Cart.total`"; now it
+  lists who sets the field, to what, and who reads it, each with its lines. `cart.py:Cart.total` finds it too, a bare `total` where nothing
+  else has the name, and a field that the type has from a base or, in Go, from a struct that it embeds.
+- **Rust: a name from an inner block is not used after the block.** `{ let o = Key; .. } o.id()` was shown as a call on `Key`,
+  and after `if quiet { let close = 1; .. }` a later `close()` had no link, so a function that runs could be told dead. In
+  `map.retain(|_, order| order.id() > 1)` the `_` counts as a parameter, so `order` has its own type and not the key's.
+- **`code-intel dead` no longer calls the methods dead that React, Node or the browser calls on your TypeScript and JavaScript classes.**
+  `componentDidCatch` of an error boundary, `componentDidMount`, `_transform` of a stream, `connectedCallback` of a custom element: nothing
+  in your project calls them, so they were listed as dead, and what only they call with them. A method of a class that is built on one from
+  outside of your project, or that `implements` a type of a package, now stays off the list, as it does in Python, and the reason names that
+  base. Private methods are listed as before.
+  - A class on a base that a CommonJS file gives as a whole (`module.exports = Model`, `const Model = require('./model')`) is linked to that
+    base, as it was where the file exports the class by its name.
+- **A build with the type checker that is stopped leaves no folder behind.** It could leave up to 40 MB in the temp folder each time.
+- **Rust follows calls on a local type or import named `String`.** An explicit path to the standard
+  string type still resolves independently.
+- **"Who uses this class?" names every line, also where it is a type or is imported.** Asked who uses `Mail`, code-intel named the function `send` and the
+  file that imports `Mail`, and no line. In Python each type in a header has its line and column now (`send`, at 9, 10, 11), also one
+  in quotes, and so has each import that leads to a link in Python, TypeScript, JavaScript and Go, a second one inside a function, too. Existing graphs are rebuilt once.
+- **With `--db` of another repository git is asked there, too.** `code-intel prepush --base BRANCH --db OTHER/.code-intel/graph.db`, typed
+  elsewhere, looked for the branch in the folder it was typed in, and `callers` held OTHER's graph against that folder's `HEAD`. Now `--repo`
+  stands for the repository that the graph is of, unless it is typed. `code-intel docs --db ...` reads the code and the history there, too;
+  its pages still go into the repository one stands in.
+- **A Go name that still means the same to those who use it is no longer called "removed but still used".** A Go name belongs to
+  its package, which is all files of a folder: `type Order = Purchase`, `var Price = prices.Of`, the function in another file or
+  one for each system keep every use working, in a program and in tests as well. The review took the old definition for gone, and
+  the alias itself for a use of it. Each use is now asked for itself, so a name that stays on one system only, or as something
+  else, is still told, and so is a method that a type loses while an alias keeps its name. With another
+  signature, a call is told where Go surely refuses it: `Price(1)` still fits `Price(x int64)`, a variable of type `int` does not.
+- **A question leaves the project alone.** Each one had git write `.git/index` again, so a `git add` or `git commit` at the same moment
+  could fail with "Unable to create index.lock: File exists". And git started what the project's settings name: the program of
+  `core.fsmonitor`, a filter such as Git LFS, a hook on index changes. A question does none of that now, nor does a build or the hook
+  of a Grep.
+  - What compares the open files (`detect_changes`, `diff-impact`, the explorer's changes, a report on a pull request, a review of
+    uncommitted changes) leaves the index and starts no hook either. A filter runs there still, for only it can say whether a file that
+    was touched is another one.
+- **`code-intel status` showed the age of a commit as the speed of an update.** After an edit in a checkout whose last commit
+  is two years old it said "commit → queryable p50 63411956.0 s". Now an edit counts with its build time only, and for a new
+  commit the time runs from the moment it reached your checkout, by a commit, pull, switch or clone, until the graph has it.
+- **Rust files that an inline module with `#[path]` brings in belong to their crate.** With
+  `#[path = "."] mod with_ring { #[path = "api/crypto.rs"] mod crypto; }` in a test file, calls of the tested
+  library's functions in `crypto.rs` had no link.
+- **A file that is not there is named at once.** `code-intel review --description FILE`, `review --verify FILE` and
+  `prepush --description FILE` first did all their work and then ended with a Python traceback when the file did not exist or was a
+  folder. They say so now before they start, with exit code 2.
+- **A build or a review of a TypeScript monorepo no longer goes through all folders of the project for each entry of a package.** With many packages or many
+  entries that took up to most of the time.
+- **What a released Go type loses is told.** The review told a removed function or type of a released Go package, but nothing
+  when a method, a field, an interface, an alias, a constant or a variable went. It now compares what the package and each of
+  its types offer before and after the change. A method that moved to another file, or that an embedded type still brings, is no
+  break; one that an embedded type loses is one break that names each public type that had it from there. A name that goes on one
+  system only is told with that system. A file with a syntax error, or an embedded type whose module is not on this machine, is
+  named where it leaves the answer open. A folder
+  that gets a go.mod of its own takes its packages out of the module that released them: told, unless that module asks for the new one.
+- **Rust callers show methods used on function values.** A visible trait implemented for callable
+  types can supply the method. A matching argument count gives a possible link because other bounds
+  may still exclude the function.
+- **Two questions at the same moment both get their answer.** After an edit, one question brings the graph up to date while another one may
+  write its note beside it. The first could then end with `FileNotFoundError: .../seen.json...` and no answer.
 - **`code-intel dead` calls fewer functions dead that a decorator hands on: those under a decorator of your own project, and the methods of a
   class that a decorator has.** `@task` that marks the function, makes an object of it or gives it to a helper: such a function was listed as
   dead unless the decorator stored it itself in a list or a dict. So was each method that nobody calls in a class under `@ray.remote` or
@@ -918,6 +1023,18 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`callers` is quicker.** In a project of 1,580 files a usual question takes 0.15 seconds in place of 0.25 to 0.28: to find the links into a name every link of the
+  project was walked through. Asked for a method `add`, which stands in very many places, it takes 1 second in place of 3.1: whether a name is a local variable was
+  looked up for `x.add`, too, which never is one, and in the whole file instead of the function around it.
+- **Fewer tests for search modes, scopes, the schema and impact, each for one behaviour.** 87 tests are 35 now and catch the same
+  faults. Two functions that nothing called are gone.
+  Nothing changes in how code-intel behaves.
+- **Tests of the programs that we measure code-intel with have a mark of their own, `measuring`.** They are in `eval/` and `tools/`,
+  which no installed code-intel has. Nothing changes in how code-intel behaves.
+- **Builds and updates look for dead code faster.** Every script, workflow and YAML file was taken apart to see whether it starts a Python
+  program, also those that name none, and a whole Python file was parsed to look at one of its decorators.
+- A build of a Python project with tests parses fewer files a second time: whether `@property` or another decorator is a fixture by another name
+  is seen from the text of the file. The graph is the same.
 - **An update after a Python edit reads fewer files again.** The possible links from a call on a base class to the methods of its subclasses are
   derived anew by every update, so an edit of a subclass's file no longer has the calls of all those callers read again.
 - **Your agent asks once who uses a function, and has it all.** The tool `callers` gives every direct user with its lines of code; the limit of 50 is

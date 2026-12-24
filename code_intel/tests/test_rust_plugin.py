@@ -310,6 +310,21 @@ FILES = {
             f.await.total()
         }
 
+        pub fn collect_results(items: Vec<Result<Cart, ()>>) -> u32 {
+            let carts = items.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+            carts[0].total()
+        }
+
+        pub fn collect_plain(items: Vec<Item>) -> u32 {
+            let items = items.into_iter().collect::<Vec<_>>();
+            items[0].price()
+        }
+
+        pub fn custom_collection(source: widgets::Iter<Cart>) -> u32 {
+            let items = source.collect::<Vec<_>>();
+            items[0].total()
+        }
+
         pub fn charge<T: Priced>(thing: &T) -> u32 {
             thing.price()
         }
@@ -576,6 +591,107 @@ def _calls(g) -> dict[tuple[str, str], Edge]:
     return {(e.source_id, e.target_id): e for e in g.iter_edges() if e.type == EdgeType.CALLS}
 
 
+STRUCTS = """
+    #![allow(dead_code, unused_variables, unexpected_cfgs)]
+    #[derive(Default, Clone)]
+    pub struct Twig { pub x: u8, #[cfg(more)] pub y: u8 }
+    #[cfg(not(more))] pub struct Leaf(pub u8);
+    #[cfg(more)] pub struct Leaf(pub u8, pub u8);
+    pub enum Kind { Named { n: u8, #[cfg(more)] m: u8 }, Other }
+    #[derive(Clone, Copy)]
+    pub enum Way { In, Out, #[cfg(wider)] Around }
+    type Short = Twig;
+    pub mod deep { pub struct Bud { pub b: u8, #[cfg(more)] pub c: u8 } }
+    macro_rules! same { ($e:expr) => { $e }; }
+    impl Twig {
+        pub fn own() -> Self { Self { x: 2 } }  // Twig built
+        pub fn taken(self) -> u8 { let Self { x } = self; x }  // Twig apart
+    }
+    pub const FIRST: Twig = Twig { x: 0 };  // Twig built
+    pub fn literal() -> Twig { Twig { x: 1 } }  // Twig built
+    pub fn alias() -> Twig { Short { x: 1 } }  // Twig built
+    pub fn in_vec() -> Vec<Twig> { vec![Twig { x: 1 }] }  // Twig built
+    pub fn in_macro() -> Twig { same!(Twig { x: 1 }) }  // Twig built
+    pub fn nested() -> deep::Bud { deep::Bud { b: 1 } }  // Bud built
+    pub fn imported() -> u8 { use deep::Bud as B; let B { b } = B { b: 1 }; b }  // Bud built
+    pub fn tuple() -> Leaf { Leaf(1) }  // Leaf built
+    pub fn as_value() -> Option<Leaf> { Some(1).map(Leaf) }  // Leaf built
+    pub fn variant() -> Kind { Kind::Named { n: 1 } }  // Kind built
+    pub fn pattern_let(t: Twig) -> u8 { let Twig { x } = t; x }  // Twig apart
+    pub fn pattern_parameter(Twig { x }: Twig) -> u8 { x }  // Twig apart
+    pub fn pattern_closure(t: Option<Twig>) -> Option<u8> { t.map(|Twig { x }| x) }  // Twig apart
+    pub fn pattern_if(t: Option<Twig>) -> u8 { if let Some(Twig { x }) = t { x } else { 0 } }  // Twig apart
+    pub fn pattern_tuple(l: Leaf) -> u8 { let Leaf(a) = l; a }  // Leaf apart
+    pub fn pattern_match(k: Kind) -> u8 { match k { Kind::Named { n } => n, Kind::Other => 0 } }  // Kind apart
+    pub fn pattern_while(mut t: Option<Twig>) { while let Some(Twig { x }) = t { t = None; } }  // Twig apart
+    pub fn pattern_asked(k: Kind) -> bool { matches!(k, Kind::Named { n: 1 }) }  // Kind apart
+    pub fn plain_arms(w: Way) -> u8 { match w { Way::In => 1, Way::Out => 2 } }  // Way apart, wider
+    pub fn plain_value() -> Way { Way::In }  // Way built, safe
+    impl Kind {
+        pub fn made() -> Self { Self::Named { n: 1 } }  // Kind built
+        pub fn asked(&self) -> u8 { match self { Self::Named { n } => *n, Self::Other => 0 } }  // Kind apart
+    }
+    impl Leaf { pub fn made() -> Self { Self(1) } }  // Leaf built
+    #[allow(non_camel_case_types)] pub struct size { pub w: u8 }
+    pub fn a_variable(w: u8) -> u8 { let size = w; size }
+    pub fn by_glob(w: Way) -> Way { use Way::*; if let In = w { Out } else { w } }  // Way built, safe
+    pub fn update() -> Twig { Twig { x: 1, ..Default::default() } }  // Twig built, safe
+    pub fn pattern_rest(t: Twig) -> u8 { let Twig { x, .. } = t; x }  // Twig apart, safe
+    macro_rules! typed { ($t:ty) => { None::<$t> }; }
+    pub fn only_named() { let _ = typed!(Option<Leaf>); }
+    pub fn only_given() { let _ = typed!(Leaf); }
+    impl Leaf { pub fn only_self() { let _ = typed!(Self); } }
+    pub struct Bare;
+    pub fn a_unit() -> Vec<Bare> { vec![Bare] }  // Bare built, safe
+    pub fn a_unit_handed_on() -> Bare { same!(Bare) }  // Bare built, safe
+    pub fn assigned(l: Leaf) -> u8 { let a; Leaf(a) = l; a }  // Leaf apart
+    macro_rules! chosen { ($($p:pat = $e:expr => $b:block)*) => { $( if let $p = $e $b )* }; }
+    pub fn in_own_form(t: Option<Kind>, w: Option<Way>) {
+        chosen! {
+            Some(k) = t => { match k {
+                Kind::Named { n } => drop(n),  // Kind apart
+                Kind::Other => (),  // Kind apart, safe
+            } }
+            Some(Way::In) = w => { drop(1) }  // Way apart, safe
+            Some(v) = w => { drop(match v { Way::In => 1, Way::Out => 2 }) }  // Way apart, wider
+        }
+        chosen! { Some(_) = Some(Way::Out) => { drop(2) } }  // Way built, safe
+        chosen! { Leaf(a) = Leaf(1) => { drop(a) } }  // Leaf built
+    }
+    pub fn outside(r: std::ops::Range<u8>) -> u8 { let std::ops::Range { start, .. } = r; start }
+"""
+
+
+def test_whoever_builds_a_type_or_takes_it_apart_uses_it(tmp_path: Path) -> None:
+    """Add a field: the compiler stops at each such place, unless it says `..`, and `callers` of the type names them all."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "structs"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": STRUCTS})
+    marked = {n: m for n, line in enumerate((repo / "src/lib.rs").read_text().splitlines(), 1) if (m := re.search(r"// (\w+) (built|apart)(?:, (safe|wider))?$", line))}
+    rustc = shutil.which("rustc")
+    if rustc:
+        run = [rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--error-format=short", "--out-dir", str(tmp_path), "src/lib.rs"]
+        subprocess.run(run, cwd=repo, check=True, capture_output=True, timeout=60)
+        for change, kind in (("more", None), ("wider", "wider")):  # a new field, a new variant
+            stops = subprocess.run([*run, "--cfg", change], cwd=repo, capture_output=True, text=True, timeout=60).stderr
+            assert {int(n) for n in re.findall(r"^src/lib.rs:(\d+):\d+: error\[", stops, re.M)} == {n for n, m in marked.items() if m[3] == kind}
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    uses = [e for e in load_graph(db.parent).iter_edges() if e.type == EdgeType.USES_TYPE]
+    found = {(line, e.target_id.split(":")[1].split(".")[-1], "built" if line in e.metadata.get("built", ()) else "apart")
+             for e in uses for line in (at[0] for at in e.metadata.get("places") or [[e.metadata["source_line"]]])}
+    assert found == {(n, m[1], m[2]) for n, m in marked.items()}
+
+
+@pytest.mark.parametrize("asked", ["matches!(helper::<u16, u8>(x), Some(1))", "matches!(x, n if helper::<u8, u8>(n).is_some())", "matches!((x, helper::<u8, u8>(x)), (1, _))"])
+def test_a_comma_in_type_arguments_does_not_end_the_value_of_matches(tmp_path: Path, asked: str) -> None:
+    """`matches!` takes an expression up to a comma: the one inside `::<u16, u8>` belongs to the expression."""
+    source = f"fn helper<A: From<u8>, B>(x: u8) -> Option<A> {{ Some(A::from(x)) }}\npub fn asks(x: u8) -> bool {{ {asked} }}\n"
+    graph = build_graph(tmp_path, {"Cargo.toml": '[package]\nname = "asked"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": source})
+    assert ("src/lib.rs:asks:Function", "src/lib.rs:helper:Function") in _calls(graph)
+
+
 @pytest.mark.parametrize("caller", ["pinned", "borrowed", "direct", "saved", "twice"])
 def test_await_unwraps_one_future(built, caller: str) -> None:
     calls = _calls(built[2])
@@ -602,6 +718,8 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
         (f"{lib}:Cart.total:Method", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:Ledger.first_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
         (f"{calls_rs}:Ledger.last_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:collect_results:Function", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:collect_plain:Function", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{calls_rs}:Ledger.last_total:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{lib}:Cart.total:Method"): "receiver_method",  # inside a local closure
@@ -629,9 +747,87 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     assert (f"{calls_rs}:finish:Function", f"{item}:Item.price:Method") in calls
     assert (f"{calls_rs}:finish:Function", f"{calls_rs}:Pending.price:Method") not in calls
     assert (f"{calls_rs}:once:Function", f"{calls_rs}:Pending.price:Method") in calls
+    assert not any(s == f"{calls_rs}:custom_collection:Function" for s, _ in calls)
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
+
+
+def test_collect_into_external_collections_and_result_aliases(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    manifest = """
+        [package]
+        name = "orders"
+        version = "0.1.0"
+        [dependencies]
+        anyhow = "1"
+        indexmap = "2"
+    """
+    lib = """
+        use anyhow::Result;
+        use indexmap::IndexSet;
+        pub struct Cart;
+        impl Cart { pub fn total(&self) -> u32 { 1 } }
+        pub fn sure(_: &str) -> Result<Cart> { Ok(Cart) }
+        pub fn imported(items: Vec<Result<Cart>>) -> u32 {
+            let v: Result<Vec<_>> = items.into_iter().collect();
+            v.unwrap()[0].total()
+        }
+        pub fn qualified(items: Vec<std::result::Result<Cart, anyhow::Error>>) -> u32 {
+            let v: anyhow::Result<Vec<_>> = items.into_iter().collect();
+            v.unwrap()[0].total()
+        }
+        pub fn mapped(names: Vec<String>) -> u32 {
+            let v: Result<Vec<_>> = names.iter().map(|n| sure(n)).collect();
+            v.unwrap()[0].total()
+        }
+        pub fn typed(names: Vec<String>) -> u32 {
+            names.iter().map(|n| sure(n)).collect::<Result<Vec<_>>>().unwrap()[0].total()
+        }
+        pub fn set(items: Vec<Cart>) -> u32 {
+            let v: IndexSet<_> = items.into_iter().collect();
+            let mut n = 0;
+            for c in v { n += c.total(); }
+            n
+        }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": manifest, "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    assert {s.split(":")[1] for s, t in calls if t.endswith(":Cart.total:Method")} == {
+        "imported", "qualified", "mapped", "typed", "set",
+    }
+
+
+def test_type_bindings_shadow_the_prelude(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        pub struct String;
+        impl String { pub fn read(&self) -> i32 { 1 } }
+        pub struct Label;
+        impl Label { pub fn read(&self) -> i32 { 2 } }
+        pub fn take(s: String) -> i32 { s.read() }
+        pub fn peer(s: Label) -> i32 { s.read() }
+        pub mod renamed {
+            use super::Label as String;
+            pub fn take(s: String) -> i32 { s.read() }
+        }
+        pub fn standard(s: std::string::String) -> usize { s.len() }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "names"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    assert {(s.split(":")[1], t.split(":")[1]) for s, t in calls} == {
+        ("take", "String.read"),
+        ("peer", "Label.read"),
+        ("renamed.take", "Label.read"),
+    }
 
 
 def test_a_place_in_a_tuple_pattern_counts_what_is_left_out(tmp_path: Path) -> None:
@@ -888,6 +1084,69 @@ def test_a_block_s_value_is_its_last_expression_read_with_the_block_s_own_lets(t
     ]
 
 
+# Each function's calls behind it. The macros are the crate's own: what `json!` or `select!` makes of the tokens is no matter, how they are written is.
+MAPS = """\
+pub struct Order; impl Order { pub fn id(&self) -> u8 { 1 } pub fn all(&self) -> u8 { 2 } }
+pub enum Kind { A, B }
+pub struct Point { pub x: u8, pub y: u8 }
+pub fn f(x: u8) -> u8 { x }
+macro_rules! json { ($($t:tt)*) => { () }; }
+macro_rules! hashmap { ($($k:expr => $v:expr),* $(,)?) => { { $( let _ = $k; let _ = $v; )* } }; }
+pub fn plain(o: &Order) { json!({"id": o.id(), "date": f(1)}) }  // Order.id f
+pub fn nested(o: &Order) { json!({"a": {"b": f(1)}, "c": [o.id()], "d": [{"e": o.all()}], "none": {}}) }  // Order.id Order.all f
+pub fn trailing(o: &Order) { json!({"id": o.id(), "yes": true, "no": null, "date": f(1),}) }  // Order.id f
+pub fn arrows(o: &Order) { hashmap!{"id" => o.id(), "date" => f(1)} }  // Order.id f
+pub fn arrows_in_brackets(o: &Order) { hashmap!("id" => o.id(), "date" => f(1)) }  // Order.id f
+pub fn generic(o: &Order) { json!({"id": o.id(), "map": raw::<Map<String, Value>>(o.all()).ok(), "date": f(1)}) }  // Order.id Order.all f
+pub fn by_match(o: &Order, k: Kind) { json!({"id": o.id(), "kind": match k { Kind::A => f(1), Kind::B => 2 }}) }  // Order.id f
+pub fn by_blocks(o: &Order, k: Kind) { json!({"id": o.id(), "kind": match k { Kind::A => { f(1) } Kind::B => { o.all() } }}) }  // Order.id Order.all f
+pub fn literal(o: &Order) { json!({"id": o.id(), "p": Point { x: f(1), y: 2 }}) }  // Order.id f
+pub fn by_if(o: &Order) { json!({"id": o.id(), "k": if o.all() > 1 { f(1) } else { 0 }}) }  // Order.id Order.all f
+pub fn closure(o: &Order) { json!({"id": o.id(), "g": |a: u8, b: u8| a + b, "date": f(1)}) }  // Order.id f
+pub fn map_in_match(o: &Order, k: Kind) { json!({"id": o.id(), "k": match k { Kind::A => json!({"x": f(1)}), Kind::B => json!(null) }}) }  // Order.id f
+pub fn block(o: &Order) { json!({"n": { let x: u8 = f(1); x }, "id": o.id()}) }  // Order.id f
+pub fn keys(o: &Order) { json!({(o.all()): f(1), KEY: o.id()}) }  // Order.id Order.all f
+pub fn paths(o: &Order) { hashmap!{Kind::A => f(1), Kind::B => o.id()} }  // Order.id f
+pub fn later(o: &Order) { json!(ctx, {"id": o.id(), "date": f(1)}) }  // Order.id f
+pub fn in_a_list(o: &Order) { json!([{"id": o.id()}, {"date": f(1)}]) }  // Order.id f
+pub fn passed_on(o: &Order) { println!("{:?}", json!({"id": o.id(), "date": f(1)})); }  // Order.id f
+pub fn unread(o: &Order) { json!({"id": o.id(), "odd": a b @ c, "date": {"d": f(1)}}) }  // Order.id f
+pub fn chosen(o: &Order) { json! { x = f(1) => o.id(), _ = o.all() => 2 } }  // Order.id Order.all f
+pub fn branches(o: &Order) { json! { Some(x) = f(1) => { o.id(); } _ = o.all() => {} } }  // Order.id Order.all f
+pub fn no_map(o: &Order) { json!(match o.id() { 1 => f(1), _ => o.all() }; 3) }  // Order.id Order.all f
+"""
+
+
+def test_a_call_in_a_map_that_a_macro_is_given_is_a_call(tmp_path: Path) -> None:
+    rustc = shutil.which("rustc")
+    if rustc:
+        (tmp_path / "judge.rs").write_text(MAPS)
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "judge.rs")],
+                       check=True, capture_output=True, timeout=60)
+    several = 'pub fn lines(o: &Order) { json!({\n    // who\n    "id": o.id(), /* when */ "date":\n        f(1),\n    "all": o.all()\n}) }\n'
+    graph = build_graph(tmp_path / "repo", {"Cargo.toml": '[package]\nname = "maps"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": MAPS + several})
+    expected = {m[1]: set(m[2].split()) for m in re.finditer(r"^pub fn (\w+).*// (.+)$", MAPS, re.M)}
+    calls = {(source.split(":")[1], target.split(":")[1]): edge for (source, target), edge in _calls(graph).items() if "!" not in target}
+    assert {name: {target for source, target in calls if source == name} for name in expected} == expected
+    first = MAPS.count("\n") + 1
+    lines = {target: (edge.metadata or {})["source_line"] - first for (source, target), edge in calls.items() if source == "lines"}
+    assert lines == {"Order.id": 2, "f": 3, "Order.all": 4}
+
+
+def test_a_long_map_in_a_macro_is_read_a_few_times(tmp_path: Path) -> None:
+    """Each value was tried at every comma behind it, so 200 lines took more than a minute."""
+    from pipeline.languages import rust_calls
+
+    read: list[int] = []
+    whole = rust_calls.CallTracer._is_expression
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rust_calls.CallTracer, "_is_expression", lambda self, text: read.append(len(text)) or whole(self, text))
+        lines = "".join(f"    field_{i}: Vec<(u8, Map<u8, u8>)>, key_{i}: |a: u8, b: u8| a, less_{i}: a < b,\n" for i in range(300))
+        source = "macro_rules! t { ($($t:tt)*) => { () }; }\npub fn long() { t! {\n" + lines + "} }\n"
+        build_graph(tmp_path, {"Cargo.toml": '[package]\nname = "long"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": source})
+    assert 300 * 3 <= len(read) and sum(read) < 4 * len(source)
+
+
 @pytest.mark.parametrize("attribute, imports_all", [
     ("cfg_attr(not(test), macro_use)", True),
     ('cfg_attr(any(test, feature = "a,b"), allow(unused), cfg_attr(unix, macro_use(selected)))', False),
@@ -949,6 +1208,60 @@ def test_macro_calls_and_table_macros(built) -> None:
         assert lines[node.start_line - 1].strip().startswith(f"{name}:"), node.start_line
     assert (f"{calls_rs}:one:Function", f"{calls_rs}:table_tests!:Function") in calls  # the call belongs to row 1
     assert (f"{calls_rs}:one:Function", f"{calls_rs}:two:Function") not in calls  # rows are data, not calls
+
+
+def test_function_item_methods_follow_visible_callable_impls(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        mod methods {
+            use std::ops::FnOnce as Callable;
+            pub trait Action {
+                fn run(self);
+                fn inspect(&self) {}
+            }
+            impl<F: Callable()> Action for F {
+                fn run(self) { self() }
+            }
+            pub trait Extended { fn go(self); }
+            impl<T: Action> Extended for T {
+                fn go(self) { self.run() }
+            }
+            pub trait WithArg { fn run(self); }
+            impl<F: FnOnce(u8)> WithArg for F {
+                fn run(self) { self(1) }
+            }
+            pub trait Hidden { fn go(self); }
+            impl<F: FnOnce()> Hidden for F {
+                fn go(self) { self() }
+            }
+        }
+        use methods::{Action as _, Extended, WithArg};
+        fn zero() {}
+        fn one(_: u8) {}
+        fn exercise() {
+            zero.run();
+            zero.inspect();
+            let f = zero;
+            f.go();
+            one.run();
+        }
+        struct Local;
+        impl Local { fn run(self) {} }
+        fn shadow(zero: Local) { zero.run(); }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "funcs"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    targets = {t.split(":")[1]: e for (s, t), e in calls.items() if s == "src/lib.rs:exercise:Function"}
+    assert set(targets) == {
+        "methods.<F as Action>.run", "methods.Action.inspect", "methods.<T as Extended>.go",
+        "methods.<F as WithArg>.run",
+    }
+    assert all(e.confidence == 0.5 for e in targets.values())
+    assert [t for s, t in calls if s == "src/lib.rs:shadow:Function"] == ["src/lib.rs:Local.run:Method"]
 
 
 def test_terminal_commands_take_rust_paths(built) -> None:
@@ -1572,6 +1885,39 @@ def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:
     assert ("client/src/lib.rs:call:Function", "source/src/lib.rs:run:Function") in _calls(load_graph(db.parent))
 
 
+def test_a_path_on_an_inline_module_is_the_folder_of_the_files_in_it(tmp_path: Path) -> None:
+    """Rust Reference, the path attribute: `#[path = "."] mod with_ring { #[path = "api/x.rs"] mod x; }` reads api/x.rs
+    beside the file. rustls has its API tests in such a module."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    works = "use help::make_pair;\n#[test]\nfn {}() {{ make_pair(); }}\n"
+    files = {
+        "Cargo.toml": '[package]\nname = "help"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "#![allow(dead_code)]\nmod part;\npub fn make_pair() {}\n",
+        # a file that is no mod.rs: its inline modules lie in part/, one with a path beside it
+        "src/part.rs": '#[path = "other"]\nmod named { pub mod near; }\nmod plain { pub mod deep; #[path = "x.rs"] pub mod given; }\n'
+                       "fn all() { named::near::near(); plain::deep::deep(); plain::given::given(); }\n",
+        "src/other/near.rs": "pub fn near() { crate::make_pair() }\n",
+        "src/part/plain/deep.rs": "pub fn deep() { crate::make_pair() }\n",
+        "src/part/plain/x.rs": "pub fn given() { crate::make_pair() }\n",
+        "tests/api.rs": '#[path = "."]\nmod with_ring {\n    #[path = "api/crypto.rs"]\n    mod crypto;\n    #[path = "api"]\n'
+                        "    mod below { mod resume; }\n}\n",
+        "tests/api/crypto.rs": works.format("crypto"), "tests/api/resume.rs": works.format("resume")}
+    repo = _repo(tmp_path, files)
+    rustc = shutil.which("rustc")
+    if rustc:
+        lib = tmp_path / "libhelp.rmeta"
+        for args in (["--crate-type=lib", "--crate-name=help", "-o", str(lib), "src/lib.rs"],
+                     ["--test", "--extern", f"help={lib}", "-o", str(tmp_path / "t.rmeta"), "tests/api.rs"]):
+            subprocess.run([rustc, "--edition=2021", "--emit=metadata", *args], cwd=repo, check=True, capture_output=True, timeout=60)
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    assert {(s.split(":")[1], t.split(":")[1]) for s, t in _calls(load_graph(db.parent))} == {
+        ("crypto", "make_pair"), ("resume", "make_pair"), ("all", "near"), ("all", "deep"), ("all", "given"),
+        ("near", "make_pair"), ("deep", "make_pair"), ("given", "make_pair")}
+
+
 def test_discover_crates() -> None:
     manifests = {
         "": {"workspace": {"members": ["crates/*"], "dependencies": {"core-x": {"path": "x", "package": "real-core"}}},
@@ -1732,3 +2078,57 @@ def test_scip_typed_ranges_decode(tmp_path: Path) -> None:
     assert (first.line, first.col, first.end_line, first.end_col) == (29, 17, 29, 32)
     assert first.enclosing == (29, 0, 33, 1) and first.is_definition
     assert (second.line, second.col, second.end_line, second.end_col, second.enclosing) == (3, 4, 3, 9, None)
+
+
+BLOCKS = """\
+use std::collections::HashMap;
+#[derive(PartialEq, Eq, Hash, Default)] pub struct Key;
+impl Key { pub fn id(&self) -> u8 { 1 } }
+#[derive(Default)] pub struct Order;
+impl Order { pub fn id(&self) -> u8 { 2 } pub fn key(&self) -> Key { Key } }
+fn close() -> u8 { 3 }
+pub fn block(o: Order) -> u8 { { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn inside(o: Order) -> u8 { { let o = o.key(); o.id() } }  // Order.key Key.id
+pub fn nested(o: Order) -> u8 { { let o = Key; { let o = Order; drop(o); } o.id() } }  // Key.id
+pub fn twice(o: Order) -> u8 { { let o = o.key(); let o = (o, 1); drop(o); } o.id() }  // Order.key Order.id
+pub fn same_block(o: Order) -> u8 { let o = o.key(); o.id() }  // Order.key Key.id
+pub fn condition(o: Order, k: bool) -> u8 { if k { let o = Key; drop(o); } else { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn arm(o: Order, k: u8) -> u8 { match k { 0 => { let o = Key; drop(o); } _ => {} } o.id() }  // Order.id
+pub fn loops(o: Order) -> u8 { for _ in 0..1 { let o = Key; drop(o); } while o.id() > 9 { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn closure(o: Order) -> u8 { let f = || { let o = Key; drop(o); }; f(); o.id() }  // Order.id
+pub fn unsafely(o: Order) -> u8 { unsafe { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn or_else(o: Order, k: Option<Key>) -> u8 { { let Some(o) = k else { return 0 }; drop(o); } o.id() }  // Order.id
+pub fn value(o: Order) -> u8 { let n = { let o = Key; o.id() }; n + o.id() }  // Key.id Order.id
+pub fn in_macro(o: Order) -> u8 { println!("{}", { let o = Key; o.id() }); o.id() }  // Key.id Order.id
+pub fn function(k: bool) -> u8 { if k { let close = 1; return close; } close() }  // close
+pub fn second(mut m: HashMap<Key, Order>) { m.retain(|_, o| o.id() > 1); }  // Order.id
+pub fn second_typed() -> u8 { let f = |_, o: Order| o.id(); f(1, Order) }  // Order.id
+pub fn lives_on(k: Option<Key>) -> u8 { let o = Order; drop(o); let Some(o) = k else { return 0 }; drop(1); o.id() }  // Key.id
+pub fn two_deep(o: Order) -> u8 { { let o = Key; { let o = Order; { let o = Key; drop(o); } o.key(); } o.id(); } o.key(); 1 }  // Order.key Key.id
+pub fn awaited(o: Order) -> u8 { let f = async { let o = Key; drop(o); }; let g = async move { let o = Key; drop(o); }; drop((f, g)); o.id() }  // Order.id
+pub fn labelled(o: Order) -> u8 { let n = 'a: { let o = Key; if o.id() > 0 { break 'a 1; } 2 }; o.key(); n }  // Key.id Order.key
+pub fn constant(o: Order) -> u8 { let n = const { let o = 1; o }; o.id() + n }  // Order.id
+pub fn inner(o: Order) -> u8 { fn helper(o: Key) -> u8 { let o = o; o.id() } { let o = Key; helper(o); } o.id() }  // inner.helper Order.id
+pub fn in_a_closure(o: Order) -> u8 { let f = |o: Key| { { let o = Order; o.key(); } o.id() }; f(Key); o.key(); 1 }  // Order.key Key.id
+pub fn places(all: Vec<(Order, (u8, u8), Key)>) { all.iter().map(|(o, _, k)| (1, (o, 2), k)).for_each(|(_, (o, _), k)| { o.key(); k.id(); }); }  // Order.key Key.id
+pub trait Third { fn third(&self, _: Key, o: Order) -> u8 { o.id() } }
+pub fn to_the_end(o: Order) -> u8 { let k = o.key(); { let k = 1; drop(k); } if k.id() > 1 { let k = Order; drop(k); } k.id() }  // Order.key Key.id
+"""
+
+
+def test_a_name_ends_with_its_block_and_an_unnamed_parameter_has_its_place(tmp_path: Path) -> None:
+    rustc = shutil.which("rustc")
+    if rustc:
+        (tmp_path / "judge.rs").write_text(BLOCKS)
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "judge.rs")],
+                       check=True, capture_output=True, timeout=60)
+    graph = build_graph(tmp_path / "repo", {"Cargo.toml": '[package]\nname = "blocks"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": BLOCKS})
+    expected = {m[1]: set(m[2].split()) for m in re.finditer(r"^pub fn (\w+).*// (.+)$", BLOCKS, re.M)}
+    found: dict[str, set[str]] = {name: set() for name in expected}
+    calls = [(source.split(":")[1], target.split(":")[1]) for source, target in _calls(graph)]
+    for source, target in calls:
+        found.get(source, set()).add(target)
+    assert found == expected
+    assert {("inner.helper", "Key.id"), ("Third.third", "Order.id")} <= set(calls)
+    close = graph.get_node("src/lib.rs:close:Function")
+    assert close is not None and (close.metadata or {})["dead_status"] == "alive"

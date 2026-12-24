@@ -8,10 +8,14 @@ import json
 import os
 import subprocess
 
+import pytest
+
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from eval.linker_dead_code import load_truth, plant, score
+
+pytestmark = pytest.mark.measuring
 
 
 def _row(name: str, line: int, obj: str, links: dict[str, str], file: str = "src/a.c", own_section: bool = True) -> dict:

@@ -33,7 +33,7 @@ from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.outside import lines_that_name
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import WORKTREE, git, working_files
+from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
 
@@ -191,12 +191,12 @@ def verify(raw: list[dict[str, Any]], report: Report) -> list[Finding]:
 def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     """The change as a model reads it. ``git diff`` leaves out a file that was never added, so for uncommitted changes the new
     ones follow it, the small ones first."""
-    args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
+    args = ["--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
-        return str(git(repo, *args, head_sha))
+        return str(git(repo, "diff", *args, head_sha))
     files = working_files(repo)
     new = [(name, data) for name in new_files(repo) if (data := read_listed(repo, name, files)) is not None]
-    return str(git(repo, *args)) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
+    return diff_of_open_files(repo, *args) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
 
 
 def llm_pass(

@@ -1144,7 +1144,8 @@ def test_a_go_function_that_no_importer_can_name_was_promised_to_nobody(git_repo
     [
         ({"notes/more.go": "package notes\n\nfunc Get(id int) int { return id }\n"}, []),
         ({"notes/get_linux.go": "package notes\n\nfunc Get(id int) int { return id }\n",
-          "notes/get_windows.go": "package notes\n\nfunc Get(id int) int { return -id }\n"}, []),
+          "notes/get_windows.go": "package notes\n\nfunc Get(id int) int { return -id }\n",
+          "notes/get_other.go": "//go:build !linux && !windows\n\npackage notes\n\nfunc Get(id int) int { return 0 }\n"}, []),
         ({"memo/memo.go": "package memo\n\nfunc Get(id int) int { return id }\n",
           "notes/more.go": 'package notes\n\nimport "example.com/shop/memo"\n\nvar Get = memo.Get\n'}, []),
         ({"memo/memo.go": "package memo\n\nfunc Get(id int) int { return id }\n"},

@@ -211,7 +211,7 @@ def test_the_packages_of_each_extra_are_those_of_the_project() -> None:
 
 
 #: Where a text that a user reads can stand.
-TEXTS = ("code_intel/**/*.py", "code_intel/**/*.md", "pipeline/**/*.py", "search/**/*.py", ".env.example", "CONTRIBUTING.md")
+TEXTS = ("README.md", "docs/**/*.md", "code_intel/**/*.py", "code_intel/**/*.md", "pipeline/**/*.py", "search/**/*.py", ".env.example", "CONTRIBUTING.md")
 #: code-intel is installed from its repository, not by its bare name, so such a command does not install it.
 BARE_NAME = re.compile(
     r"""(?:\b(?:(?:pip|pipx|uv\ tool|uv\ pip)\ (?:install|inject|run)|uv\ add|uvx)\b[^\n&|;]*?[\ '"=]   # an installer, up to a word of its own
@@ -335,7 +335,7 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
 
     outputs = out["outputs"]
     assert "place_order" in outputs["query"]
-    assert "Hybrid unavailable" in outputs["query_hybrid_fallback"]
+    assert "Hybrid unavailable" in outputs["query_hybrid_fallback"] and "set GCP_CREDENTIALS_JSON" in outputs["query_hybrid_fallback"]
     assert "place_order" in outputs["context"]
     assert "total" in outputs["impact"], outputs["impact"]  # Cart.total calls price_of
     assert outputs["sql"].strip()

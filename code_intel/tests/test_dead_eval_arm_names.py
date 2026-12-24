@@ -10,6 +10,8 @@ import pytest
 
 from eval.dead import groundtruth, tools
 
+pytestmark = pytest.mark.measuring
+
 
 def _cache(runs: Path, rnd: str, name: str, digest_key: str) -> None:
     out = runs / rnd

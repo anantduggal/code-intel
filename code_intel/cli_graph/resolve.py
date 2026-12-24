@@ -9,6 +9,8 @@ Accepted forms, tried in order:
   qualified name; the leading package may be left out). Rust paths work the same way, typed with ``::`` or dots:
   ``Db::get`` and ``Db.get`` both find ``mini_redis::db::Db::get``
 - a bare name: ``add_node``; case-insensitive if nothing matches exactly
+- a name in a file: ``graph.py:add_node``, ``code_intel/graph.py:KnowledgeGraph.add_node``
+- where no definition has the name, a field: ``Cart.total``, ``cart.py:Cart.total`` or ``total``
 
 When a name matches several definitions, the best one wins if it is clearly best (the only non-test definition
 of the highest kind, classes and functions before methods); otherwise the caller gets the candidates.
@@ -21,9 +23,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import DEFINITION_KINDS, RUNS, SCOPE_KINDS
+from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
 from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, groups_through
+from code_intel.mcp.resolve import also_fields, elsewhere, fields_meant, in_file
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -34,7 +37,7 @@ _FILE_LINE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
 class Resolution:
     node_id: str | None
     candidates: list[dict[str, Any]] = field(default_factory=list)
-    how: str = ""  # id | file:line | file | qualified | name | name-ci
+    how: str = ""  # id | file:line | file | qualified | name | name-ci | in-file | field
     message: str = ""
 
 
@@ -46,7 +49,8 @@ def _rows_to_dicts(rows: list[list[Any]]) -> list[dict[str, Any]]:
     ]
 
 
-_DEFINITIONS = f"SELECT id, name, kind, file_path, start_line, end_line, is_test, qualified_name FROM CodeNode WHERE kind {among('kinds')} AND "
+_NODES = "SELECT id, name, kind, file_path, start_line, end_line, is_test, qualified_name FROM CodeNode WHERE "
+_DEFINITIONS = f"{_NODES}kind {among('kinds')} AND "
 
 
 def _file_paths_matching(adapter: Any, path: str) -> list[str]:
@@ -73,12 +77,12 @@ def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | N
 
 
 def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -> dict[str, int]:
-    """How many run each of ``ids``, by a link of ``types``: a caller of an interface's method may run each method that
+    """How many run each of ``ids``, or use it by a link of ``types``: a caller of an interface's method may run each method that
     fits it, and counts once."""
     if not ids:
         return {}
     rows = adapter.query(
-        f"SELECT b.id, count(*) FROM {LINKS} WHERE b.id {among('ids')} AND r.type {among('types')} GROUP BY b.id",
+        f"SELECT b.id, count(DISTINCT a.id) FROM {LINKS} WHERE b.id {among('ids')} AND r.type {among('types')} GROUP BY b.id",
         {"ids": ids, "types": list(types)},
     )
     counts = {r[0]: r[1] for r in rows}
@@ -152,7 +156,13 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
         _DEFINITIONS + "lower(name) = :q",
         {"kinds": kinds, "q": name.lower()},
     )
+    if not rows and (ids := in_file(name, adapter)):
+        return _with_ids(adapter, ids), "in-file"
     return _rows_to_dicts(rows), "name-ci"
+
+
+def _with_ids(adapter: Any, ids: list[str]) -> list[dict[str, Any]]:
+    return _rows_to_dicts(adapter.query(f"{_NODES}id {among('ids')}", {"ids": ids}))
 
 
 def _kind_rank(c: dict[str, Any]) -> float:
@@ -214,21 +224,27 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
             )
 
     cands, how = find_by_name(adapter, q)
+    if cands:
+        beside = also_fields(q, adapter)
+    else:
+        fields, beside = fields_meant(q, adapter)
+        cands, how = _with_ids(adapter, fields) if fields else [], "field"
     if not cands:
-        return Resolution(None, message=f"No symbol named `{q}` in the graph. Try `code-intel where {q}` or a search.")
-    ranked = rank_candidates(adapter, cands)
+        unknown = f"No symbol named `{q}` in the graph. Try `code-intel where {q}` or a search."
+        return Resolution(None, message=elsewhere(q, adapter) or unknown)
+    ranked = rank_candidates(adapter, cands, caller_counts(adapter, [c["id"] for c in cands], ASIDE_EDGES) if how == "field" else None)
     if pick is not None:
         if 1 <= pick <= len(ranked):
-            return Resolution(ranked[pick - 1]["id"], ranked, how=how)
+            return Resolution(ranked[pick - 1]["id"], ranked, how=how, message=beside)
         return Resolution(None, ranked, how=how, message=f"--pick {pick} is out of range (1-{len(ranked)}).")
     if len(ranked) == 1:
-        return Resolution(ranked[0]["id"], ranked, how=how)
+        return Resolution(ranked[0]["id"], ranked, how=how, message=beside)
     best, second = ranked[0], ranked[1]
     clear = not best["is_test"] and (
         second["is_test"] or _kind_rank(best) < _kind_rank(second)
     )
     if clear:
-        return Resolution(best["id"], ranked, how=how)
+        return Resolution(best["id"], ranked, how=how, message=beside)
     return Resolution(
         None, ranked, how=how,
         message=f"`{q}` names {len(ranked)} symbols. Re-run with one of the ids below, or --pick N.",

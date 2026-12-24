@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import pytest
+
 from code_intel.tests.test_scip_overlay import SOURCES, _encode, _index
 from eval.precise_mode import graph, label_names, mod_of, precise_graph, pycg_names, run_index, scip_call_edges
+
+pytestmark = pytest.mark.measuring
 
 
 def _repo(tmp_path: Path, git_repo) -> tuple[Path, Path]:

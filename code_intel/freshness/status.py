@@ -1,15 +1,16 @@
 """Freshness SLO: how far the published graph is behind the repo, and how fast updates become queryable.
 
 Every publish appends one line to ``<state>/freshness.jsonl``. Each line records the revision, its
-commit and that commit's committer time, the publish time, and ``lag_s``: the time from the commit
-to a queryable graph. For a merge to main, the committer time is the merge time, so ``lag_s`` is
-merge → queryable. Running servers reload on their next request (:mod:`code_intel.mcp.graph_state`),
-so a published revision is a queryable one. ``code-intel status`` reads this file.
+commit and that commit's committer time, the publish time, and, when the commit is new in the graph,
+when it reached this checkout and ``lag_s``: the time from there to a queryable graph. Running servers
+reload on their next request (:mod:`code_intel.mcp.graph_state`), so a published revision is a queryable
+one. ``code-intel status`` reads this file.
 """
 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import math
 import os
@@ -39,6 +40,17 @@ def commit_time(repo: Path, sha: str) -> float | None:
     return float(out) if out and out.isdigit() else None
 
 
+def reached_checkout(repo: Path, sha: str) -> float | None:
+    """When HEAD last came to ``sha``, by git's own log of HEAD (a commit, pull, switch, clone or new worktree), or None when
+    git keeps none. A commit can be years older than that. HEAD may have moved on since, and git also logs steps that leave it
+    where it was, such as a new branch."""
+    log = _git(repo, "log", "-g", "--date=unix", "--format=%H %gd", "HEAD", "--") if sha else None  # "<sha> HEAD@{<seconds>}"
+    entries = (line.split(" ", 1) for line in (log or "").splitlines())
+    since = itertools.dropwhile(lambda entry: entry[0] != sha, entries)
+    stay = [when for _, when in itertools.takewhile(lambda entry: entry[0] == sha, since)]
+    return float(stay[-1].rpartition("{")[2].rstrip("}")) if stay else None
+
+
 def record_update(
     state_dir: Path,
     repo: Path,
@@ -49,21 +61,25 @@ def record_update(
     published_at: float | None = None,
     update: bool = True,
     committed: float | None = None,
+    new_commit: bool = True,
 ) -> dict[str, Any]:
     """Append one update record (and trim the file to the newest ``KEEP_UPDATES``). Never raises on I/O errors.
 
-    ``update`` is False for a bootstrap: the first graph of a state directory. Its lag is the age of the checkout
-    (a 6-day-old clone of pallets/click read "commit → queryable p50 559108.7 s"), not how fast changes land, so
-    the SLO percentiles leave it out; the record is kept for the history.
+    ``update`` is False for a bootstrap: the first graph of a state directory. It is not an answer to a change, so the
+    percentiles leave it out; the record is kept for the history. ``new_commit`` is False when the graph before was of the
+    same commit: an edit, or the same build again. Such an update has a build time and no lag, since that commit was
+    queryable already.
     """
     published_at = time.time() if published_at is None else published_at
     ct = committed if committed is not None else commit_time(repo, sha)
+    reached = reached_checkout(repo, sha) if update and new_commit else None
     record = {
         "rev": rev,
         "sha": sha,
         "commit_time": ct,
         "published_at": round(published_at, 3),
-        "lag_s": round(published_at - ct, 3) if ct is not None else None,
+        "reached_at": reached,
+        "lag_s": round(published_at - reached, 3) if reached is not None else None,
         "build_s": round(build_s, 3),
         "incremental": incremental,
         "update": update,
@@ -155,10 +171,11 @@ def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str,
         status["building"] = None
 
     updates = [u for u in read_updates(state_dir, last=window) if u.get("update", True)]  # bootstraps excluded
-    lags = [u["lag_s"] for u in updates if isinstance(u.get("lag_s"), (int, float))]
+    lags = [u["lag_s"] for u in updates if u.get("reached_at") is not None]  # older records count from the commit's own time
     builds = [u["build_s"] for u in updates if isinstance(u.get("build_s"), (int, float))]
     status["updates"] = {
         "count": len(updates),
+        "commits": len(lags),
         "lag_p50_s": _quantile(lags, 0.5),
         "lag_p95_s": _quantile(lags, 0.95),
         "build_p50_s": _quantile(builds, 0.5),
@@ -196,9 +213,13 @@ def format_status(s: dict[str, Any]) -> str:
     u = s["updates"]
     if u["count"]:
         lines.append(
-            f"updates  last {u['count']}: commit → queryable p50 {secs(u['lag_p50_s'])}, p95 {secs(u['lag_p95_s'])}; "
-            f"build p50 {secs(u['build_p50_s'])}, p95 {secs(u['build_p95_s'])}"
+            f"updates  last {u['count']}: build p50 {secs(u['build_p50_s'])}, p95 {secs(u['build_p95_s'])}"
+            + (
+                f"; {u['commits']} new commit(s) queryable p50 {secs(u['lag_p50_s'])}, p95 {secs(u['lag_p95_s'])} after reaching this checkout"
+                if u["commits"]
+                else ""
+            )
         )
     else:
-        lines.append("updates  none since the first build (its lag is the checkout's age, so it is not counted)")
+        lines.append("updates  none since the first build")
     return "\n".join(lines)

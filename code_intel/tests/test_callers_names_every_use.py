@@ -11,6 +11,7 @@ from click.testing import CliRunner
 from mcp.types import TextContent
 
 from code_intel.cli import cli
+from code_intel.constants import ASIDE_EDGES
 from code_intel.explorer.app import create_mcp_server
 from code_intel.mcp.tools.callers import _DOES
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
@@ -95,16 +96,15 @@ def test_a_class_with_what_calls_its_methods_and_who_names_it(shop: Path) -> Non
 5. ship [use.py:4] (Function), calls `send`
    5 | return m.send()
 
-2 refer to it in other ways: 2 import it
+3 refer to it in other ways: 2 import it, 1 uses it as a type
 - about.py [about.py] (File), imports it
    1 | from lib import Mail
 - use.py [use.py] (File), imports it
    1 | from lib import Mail, price
+- ship [use.py:4] (Function), uses it as a type
+   4 | def ship(m: Mail):
 
 For the lines that name one of its methods ask with that method.
-
-1 more line of code names `Mail`, and no link says what is meant there:
-- use.py:4 in ship | def ship(m: Mail):
 
 Every line in the project's files that names `Mail`, as they are now, is above or counted here: a text search finds no more. \
 A use under another name is not in the text."""
@@ -130,7 +130,7 @@ def test_who_uses_it_in_two_ways_is_one_caller_with_one_line(shop: Path) -> None
 
 
 def test_each_kind_of_link_has_its_words() -> None:
-    assert set(DEPENDENT_EDGE_WEIGHTS) | {"DEFINES"} | {"SHAPE"} == set(_DOES) | {"CALLS"}
+    assert set(DEPENDENT_EDGE_WEIGHTS) | {"DEFINES"} | {"SHAPE"} | set(ASIDE_EDGES) == set(_DOES) | {"CALLS"}
 
 
 @pytest.mark.parametrize("symbol", ["Mail", "Cell", "lib.py:Mail.send:Method"])

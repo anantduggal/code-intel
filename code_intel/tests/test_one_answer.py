@@ -148,7 +148,10 @@ def test_the_line_that_defines_it_is_no_open_question(shop: Path) -> None:
 def test_a_file_that_uses_it_at_its_top_has_each_line(shop: Path) -> None:
     said = _said(shop, "cart.ts:useCart:Hook")
     assert "   4 | it('one', () => { useCart() })\n   5 | it('two', () => { useCart(); useCart() })\n" in said
-    assert "\n- cart.test.ts:1 | import { useCart } from './cart'\n" in said.partition(" more import it:")[2] and "no link says" not in said
+    assert (
+        "\n- cart.test.ts [cart.test.ts] (File), imports it\n   1 | import { useCart } from './cart'\n" in said
+        and "no link says" not in said
+    )
 
 
 def test_another_name_counts_only_where_an_import_gives_it(shop: Path) -> None:
