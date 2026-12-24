@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.graph import dispatched_calls, one_for_each_pair
+from code_intel.graph import dispatched_calls, of_its_file, one_for_each_pair, places_of
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge
 from code_intel.tests.differential import Repo, build, run_replay
@@ -471,6 +471,29 @@ def test_overrides_stay_where_a_surer_call_leads_to_the_same_method(tmp_path: Pa
     assert step.incremental_path_taken and step.db_diff == ""
 
 
+#: ``load`` makes an ``Item`` itself, and may make one through the attribute of a subclass; by its name alone (0.5), or imported (1.0).
+MADE_TWICE = "class Store:\n    def load(self):\n        Item()\n        return self.item()\n"
+ITEMS = "class Item: ...\n\n\nclass Other: ...\n"
+HOLDS_ONE = "from shop.base import Store\nfrom shop.items import Item, Other\n\n\nclass Redis(Store):\n    item = Item\n"
+
+
+@pytest.mark.parametrize("base", [MADE_TWICE, f"from shop.items import Item\n\n\n{MADE_TWICE}"], ids=["by its name alone", "imported"])
+def test_a_call_and_a_call_through_a_subclass_of_one_class_come_and_go_by_themselves(tmp_path: Path, base: str) -> None:
+    files = {"shop/base.py": base, "shop/items.py": ITEMS, "shop/redis.py": HOLDS_ONE} | {f"pad/m{n}.py": "PAD = 1\n" for n in range(9)}
+    steps = [
+        ("elsewhere", lambda repo: repo.write("pad/m0.py", "PAD = 2\n")),
+        ("the subclass holds another class", lambda repo: repo.write("shop/redis.py", HOLDS_ONE.replace("item = Item", "item = Other"))),
+        ("and the first again", lambda repo: repo.write("shop/redis.py", HOLDS_ONE)),
+        ("the file itself", lambda repo: repo.write("shop/base.py", base.replace("return self", "x = 1; return self"))),
+        ("elsewhere once more", lambda repo: repo.write("pad/m0.py", "PAD = 3\n")),
+    ]
+    done = run_replay(tmp_path, steps, initial_files=files)
+    assert all(step.incremental_path_taken for step in done)
+    [link] = [e for e in done[-1].full.iter_edges() if e.type == "CALLS" and e.target_id == "shop/items.py:Item:Class"]
+    assert len(places_of(link.metadata)) == 2  # else this test has nothing to lose
+    assert [step.name for step in done if step.db_diff] == []
+
+
 def test_an_edit_of_a_python_file_leaves_the_overrides_of_another_language(tmp_path: Path) -> None:
     pytest.importorskip("tree_sitter_cpp")
     store = "class Store {\npublic:\n  virtual int get() { return 1; }\n};\n\nclass Redis : public Store {\npublic:\n  int get() override { return 2; }\n};\n"
@@ -494,3 +517,13 @@ def test_a_stored_link_that_is_joined_once_more_keeps_its_marks() -> None:
     [link] = again.values()
     assert dispatched_calls(link.metadata) == [may.metadata]
     assert link.metadata["places"] == [[1, 0], [2, 0, 0.6], [3, 0, 0.6]]
+
+
+@pytest.mark.parametrize("sure", [0.5, 1.0], ids=["the derived one stays", "the own one stays"])
+def test_a_link_of_three_gives_back_what_its_file_says(sure: float) -> None:
+    ours = [Edge("a", "b", EdgeType.CALLS, sure, {"call_at": [1, 0]}), Edge("a", "b", EdgeType.CALLS, 0.5, {"call_at": [2, 0]})]
+    derived = Edge("a", "b", EdgeType.CALLS, 0.6, {"call_at": [3, 0], "derived": True})
+    [alone] = one_for_each_pair(ours, {"a", "b"})[0].values()
+    [link] = one_for_each_pair([*ours, derived], {"a", "b"})[0].values()
+    assert len(places_of(link.metadata)) == 3 and of_its_file(link) == alone
+    assert of_its_file(alone) is alone and of_its_file(derived) is None

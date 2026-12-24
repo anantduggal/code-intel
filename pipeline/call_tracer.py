@@ -45,7 +45,7 @@ from code_intel.constants import (
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, dispatched_calls, is_derived, outranks
+from code_intel.graph import KnowledgeGraph, dispatched_calls, of_its_file, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
@@ -315,7 +315,10 @@ def trace_calls(
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
-    graph.remove_edges([e for e in graph.get_edges(edge_type=EdgeType.CALLS) if is_derived(e)])
+    stored = [(edge, own) for edge in graph.get_edges(edge_type=EdgeType.CALLS) if (own := of_its_file(edge)) is not edge]
+    graph.remove_edges([edge for edge, _ in stored])
+    for own in (own for _, own in stored if own is not None):
+        graph.add_edge(own)
     link_loads(graph, repo_path, changed_files, classes.fixture)
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
@@ -861,10 +864,9 @@ def _add_override_dispatch(
 
 def is_derived_again(edge: Edge) -> bool:
     """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`,
-    :func:`link_used_values`), so that the file it starts in need not be read for it. Only a link to a method: a function can also name a
-    class or a function bare (:func:`_resolve_tier4`), storage keeps the stronger of the two links, and only reading the file brings the
-    weaker one back."""
-    return is_derived(edge) and edge.target_id.endswith(f":{NodeKind.METHOD}")
+    :func:`link_used_values`), and it stands for no
+    link of the file itself, so that the file it starts in need not be read for it."""
+    return of_its_file(edge) is None
 
 
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:
