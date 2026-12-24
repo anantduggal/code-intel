@@ -108,6 +108,7 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | `#[no_mangle]`, `#[export_name]`, a declaration in an `extern` block | `alive_exported` |
 | A function that an attribute macro hands out of the crate, on the function, its `impl` or a `mod` around it: `#[pyfunction]`, `#[pymethods]`, `#[napi]`, `#[wasm_bindgen]`, `#[tauri::command]`, `#[uniffi::export]`, `#[cxx::bridge]`, `#[program]`, `#[Object]`, `#[interface]`, `#[OpenApi]`, `#[ctor]` and more | `alive_exported` |
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
+| `serialize` and `deserialize` of the module or type that `#[serde(with = "path")]` names on a field or a variant, each where the type derives its trait | `alive_reference` |
 
 Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
 `macro_rules!` body. These keep a function alive only while the function using it is alive. They are in

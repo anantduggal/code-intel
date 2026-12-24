@@ -16,7 +16,8 @@ function alive without a call by name is the language, and rustc seeds its own r
 - a function that an attribute macro hands out of the crate (`#[pyfunction]`, `#[tauri::command]`): rust_macros.py. Where nobody can
   say what a macro does with it, `metadata["dead_code_unsure"]` holds why, and dead code calls it suspected at most;
 - a function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "default_port")]`): the
-  derive expands into its call.
+  derive expands into its call;
+- the functions of the module that `#[serde(with = "module")]` names: rust_serde.py.
 
 Uses that are not calls but have a user, such as a function passed as a value or a call in a `macro_rules!` body, are
 not roots: L3 records them on the user (`dead_code_refs`), so a dead user does not keep them alive.
@@ -40,6 +41,7 @@ from code_intel.constants import EdgeType, NodeKind
 from pipeline.languages.base import uses_are_resolved
 from pipeline.languages.rust import Module
 from pipeline.languages.rust_macros import AttributeMacros
+from pipeline.languages.rust_serde import SerdeCalls, serde_calls
 from pipeline.source import read_source
 
 if TYPE_CHECKING:
@@ -258,6 +260,7 @@ class _Roots:
     implemented: set[str]  # node ids of trait methods an impl implements
     trait_impl: dict[str, str]  # node id of an impl method -> the trait it implements
     macros: AttributeMacros
+    serde: SerdeCalls
 
     def reason(self, node_id: str, item: Item, node) -> str | None:
         """The first root rule the function or method matches, as "alive_<category>: why"; None for none."""
@@ -280,6 +283,10 @@ def _entry_main(roots: _Roots, node_id: str, item: Item, node) -> str | None:
 def _named_in_attribute(roots: _Roots, node_id: str, item: Item, node) -> str | None:
     where = _named(roots.attr_names.get(item.module.crate.root, {}), item)
     return f"alive_reference: named in an attribute at {where}" if where is not None else None
+
+
+def _called_by_serde(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    return roots.serde.roots.get(node_id)
 
 
 def _foreign(roots: _Roots, node_id: str, item: Item, node) -> str | None:
@@ -316,18 +323,29 @@ def _public_function(roots: _Roots, node_id: str, item: Item, node) -> str | Non
 
 
 # in order: the first that matches is the reason
-_ROOT_RULES = (_implements_trait, _entry_main, _named_in_attribute, _foreign, _trait_member, _public_member, _public_function)
+_ROOT_RULES = (
+    _implements_trait,
+    _entry_main,
+    _named_in_attribute,
+    _called_by_serde,
+    _foreign,
+    _trait_member,
+    _public_member,
+    _public_function,
+)
 
 
 def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
     """Write ``dead_code_root`` on the Rust functions and methods that are roots, and let functions and methods into
     dead code. Returns counts by reason category."""
+    macros = AttributeMacros(st, graph, root)
     roots = _Roots(
         exposed=_public_reach(st, graph),
         attr_names=_attribute_names(st),
         implemented={e.target_id for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)},
         trait_impl={method_id: "::".join(trait_path) for method_id, _m, _s, _p, trait_path in st.impl_links if trait_path},
-        macros=AttributeMacros(st, graph, root),
+        macros=macros,
+        serde=serde_calls(st, graph, macros),
     )
     stats: Counter = Counter()
     judged: set[str] = set()
@@ -338,6 +356,7 @@ def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
         reason = roots.reason(node_id, item, node) if not node.metadata.get("orphan") else None
         if reason is None and not node.metadata.get("orphan"):
             reason, unsure = roots.macros.of(node_id, item, node.decorators or ())
+            unsure = unsure or roots.serde.unsure.get(node_id)
             if unsure is not None:
                 node.metadata["dead_code_unsure"] = unsure
             elif node_id in st.unsure_methods:
