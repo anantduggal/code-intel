@@ -368,6 +368,8 @@ export function begin<A extends Ctx, T extends Box = Of<A>>(name: string, by: A 
 export function begin<T extends Box = Box>(name: string): T
 export function begin(name: string, by?: any): any {}
 export function start<A extends Ctx, T extends Box = Of<A>>(name: string, by?: A): T { return null as any }
+export type Define = { <A extends Box = never>(o: { a?: A }): <E>(f: (c: Ctx<E, A[]>, a: A) => void) => void }
+export const define: Define = null as any
 export type Any = <T>(c: Ctx<T>) => void
 export type Boxes = <T extends Box>(x: T) => void
 """
@@ -397,12 +399,15 @@ export type Boxes = <T extends Box>(x: T) => void
         ("same(others.first() ?? others.last()).open()", {"Box": False}),
         ("begin('a').open()", {"Box": SURE}),  # the first takes no call without a second argument
         ("boxed(new Sub()).use((c) => c.box.open())", {"Box": SURE}),  # E of this call, T of the one before
+        ("define({})((c) => c.box.open())", {"Box": SURE}),
+        ("const f = define({})\nf((c) => c.box.open())", {"Box": SURE}),
+        ("define({ a: new Sub() })((c, a) => a.open())", {"Sub": SURE}),
         ("const f: Any = (c) => c.box.open()", {"Box": SURE}),
         ("const f: Boxes = (x) => x.open()", {"Box": SURE}),
     ],
 )
 def test_a_type_parameter_is_unknown_in_its_own_place_only(tmp_path: Path, code: str, opened: dict[str, bool]) -> None:
-    names = "Sub, handle, wants, gives, menu, beside, boxed, made, start, begin, same, Any, Boxes"
+    names = "Sub, handle, wants, gives, menu, beside, boxed, made, start, begin, same, define, Any, Boxes"
     text = (
         f"import {{ Box }} from './box'\nimport {{ {names} }} from './inside'\nexport function go(others: any, subs: Sub[]) {{\n{code}\n}}"
     )
