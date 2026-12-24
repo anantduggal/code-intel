@@ -190,8 +190,13 @@ class Fixtures:
         origin = self._origin(path, dotted)
         if "." in origin:
             return origin.rsplit(".", 1)[1] in ("fixture", "yield_fixture")
-        made = self._variables(path).get(origin)
+        made = self._variables(path).get(origin) if self._may_set(path, origin) else None
         return made is not None and made != dotted and "." in self._origin(path, made) and self._makes_fixtures(path, made)
+
+    def _may_set(self, path: str, name: str) -> bool:
+        """Whether a file can set the name: in its text it stands in front of a ``=``. A decorator that nobody imports is mostly the language's
+        own, ``@property`` above all, and no reason to parse the file."""
+        return re.search(re.escape(name.encode()) + rb"[\s\\)]*=", self._source(path)) is not None
 
     def _origin(self, path: str, dotted: str) -> str:
         """``pytest.fixture`` for ``fx`` after ``from pytest import fixture as fx``."""

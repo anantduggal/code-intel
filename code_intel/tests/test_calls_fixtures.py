@@ -12,6 +12,7 @@ from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
+from pipeline import py_fixtures
 from pipeline.py_fixtures import FIXTURE
 
 SHOP = """class Cart:
@@ -127,6 +128,18 @@ NO_FIXTURE = {
 def test_any_other_parameter_stays_unknown(tmp_path, code):
     graph = build_python_graph(tmp_path, {"shop.py": SHOP, "tests/test_shop.py": TOP + code}, dead_code=False)
     assert _calls(graph, "helper" if "helper" in code else "test_it") == {}
+
+
+def test_a_file_is_not_parsed_for_a_decorator_that_it_does_not_set(tmp_path, monkeypatch):
+    """``@property`` could be a fixture only in a file with ``property = pytest.fixture(...)``."""
+    parsed = []
+    read = py_fixtures._module
+    monkeypatch.setattr(py_fixtures, "_module", lambda source: parsed.append(source) or read(source))
+    size = "class Box:\n    @property\n    def size(self): ...\n\n    @staticmethod\n    def new(): ...\n"
+    code = TOP + "shared = (\n    pytest.fixture\n)\n\n\n" + CART.replace("pytest.fixture", "shared") + TEST
+    graph = build_python_graph(tmp_path, {"shop.py": SHOP, "box.py": size, "test_it.py": code})
+    assert _calls(graph) == ONE
+    assert size.encode() not in parsed and code.encode() in parsed
 
 
 def test_a_build_says_nothing_of_the_escapes_in_a_test(tmp_path, recwarn):

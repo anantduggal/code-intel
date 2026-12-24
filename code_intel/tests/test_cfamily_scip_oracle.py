@@ -7,9 +7,13 @@ import textwrap
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 from code_intel.scip.decode import DEFINITION, Document, Occurrence, ScipIndex
 from eval import scip_oracle as so
 from eval.oracle.cfamily_scip import _MACRO_CALL, CFamilyProfile, _in_extern_c, owner_symbol
+
+pytestmark = pytest.mark.measuring
 
 P = "cxx . . $ "
 SHOP_H = textwrap.dedent("""\

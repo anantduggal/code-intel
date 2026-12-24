@@ -8,6 +8,8 @@ import pytest
 
 from eval.review import stage_ledger as sl
 
+pytestmark = pytest.mark.measuring
+
 CART = "shop/cart.py"
 GOLD = sl.gold_of({"gold": [CART, 40, 42], "defect": "g1", "arm": "now4f"})
 

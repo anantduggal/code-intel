@@ -1,0 +1,1 @@
+Vue and Svelte components (`.vue`, `.svelte`) are read: a Component for each file, the symbols of its scripts, and the links of its scripts and its markup.

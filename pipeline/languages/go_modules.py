@@ -49,6 +49,27 @@ def read_mod_file(written: str) -> ModFile:
     return said
 
 
+_MODULE = re.compile(r"""^\s*module\s+["`]?([^\s"`]+)""", re.M)
+_GO_LINE = re.compile(r"^go\s+1\.(\d+)", re.M)
+
+
+def module_path(written: str) -> str:
+    """The path that a go.mod gives its module; "" for none."""
+    said = _MODULE.search(written)
+    return said[1] if said is not None else ""
+
+
+def oldest_go(written: str) -> int:
+    """The N of the oldest Go 1.N that a module allows; 0 when its go.mod does not say."""
+    said = _GO_LINE.search(written)
+    return int(said[1]) if said is not None else 0
+
+
+def is_unlisted(rel_dir: str) -> bool:
+    """Whether ``./...`` leaves a directory's package out (it can still be imported)."""
+    return any(part == "testdata" or part.startswith((".", "_")) for part in PurePosixPath(rel_dir).parts)
+
+
 def _later(a: str, b: str) -> str:
     """The later of two versions: of all that are asked for, Go takes that one ("Minimal version selection")."""
     return max(a, b, key=version_order)
@@ -66,12 +87,13 @@ def version_order(version: str) -> tuple:
 class OtherModules:
     """The packages of the modules that the go.mod files of a project name."""
 
-    def __init__(self, root: Path, mod_files: Mapping[str, str]) -> None:
-        """``mod_files``: repository-relative directory -> the text of its go.mod or go.work."""
+    def __init__(self, root: Path | None, mod_files: Mapping[str, str]) -> None:
+        """``root``: where the `vendor` folders are; None for what is not checked out. ``mod_files``: repository-relative
+        directory -> the text of its go.mod or go.work."""
         self._versions: dict[str, tuple[str, str]] = {}  # module path -> the module to read for it, and its version
         self._vendored: dict[str, Path] = {}  # package -> its `vendor` folder, as modules.txt lists them
-        for vendor in (root / where / "vendor" for where in mod_files):
-            if repo_files.is_file(root, vendor / "modules.txt"):
+        for where in mod_files if root is not None else ():
+            if root is not None and repo_files.is_file(root, (vendor := root / where / "vendor") / "modules.txt"):
                 listed = repo_files.read_text(root, vendor / "modules.txt", errors="replace").splitlines()
                 self._vendored |= {line.strip(): vendor for line in listed if line.strip() and not line.startswith("#")}
         for said in map(read_mod_file, mod_files.values()):

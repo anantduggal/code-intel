@@ -13,6 +13,7 @@ Whether a stored graph already is what a build would produce is asked first, in 
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
@@ -30,7 +31,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
-from pipeline.call_tracer import trace_calls
+from pipeline.call_tracer import is_derived_again, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -65,11 +66,14 @@ from pipeline.name_cascade import (
 )
 from pipeline.package_names import tests_say_the_same
 from pipeline.parse_cache import release_build_trees
-from pipeline.parser import parse_repo
+from pipeline.parser import parse_repo, parse_tree
 from pipeline.process_detector import detect_processes
+from pipeline.py_field_links import names_declared
+from pipeline.py_fields import add_fields
 from pipeline.references import collect_name_reads
 from pipeline.repo_files import LookedFor, noted, noting_reads
 from pipeline.scan import ScanContext
+from pipeline.source import read_source, read_source_text
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import walk_ts_repo
@@ -202,6 +206,8 @@ def refresh(
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
+    if manifest.inputs_digest != digest:
+        for_a_question = False  # it waits for a graph of other settings, which is to have every edit
     left: dict[str, str] | None = {} if for_a_question else None
     if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left):
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
@@ -496,12 +502,14 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     if changes.count:  # else no stage after this one draws them again
         unlink_requests(graph)
     old_defs = graph_definitions(graph, changes.be_paths)
+    old_fields = {node.name for node in graph.iter_nodes() if node.kind == NodeKind.FIELD}
     tracked, tracked_py = _tracked_files(graph)
     removed_ids = graph.remove_nodes_for_files(changes.paths)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
     cascade = cascade_files(graph, removed)
     cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, log)
+    cascade |= _field_cascade(changes, old_fields, tracked_py - cascade, repo_path)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
@@ -553,7 +561,7 @@ def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[st
 
 def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]:
     """Files whose imports, calls, value references or uses of a field targeted a removed symbol (one level, per D-03): they must be
-    re-resolved."""
+    re-resolved. A link that this update derives again by itself is no reason to."""
     removed_symbol_ids = {nid for nid in removed_node_ids if not nid.endswith(":File")}
     if not removed_symbol_ids:
         return set()
@@ -561,7 +569,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
     for edge in graph.iter_edges():
         if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
-            if source:
+            if source and source.file_path not in files and not is_derived_again(edge):
                 files.add(source.file_path)
     return files
 
@@ -591,6 +599,27 @@ def _name_cascade(
     if named:
         log(f"Name cascade: {len(named)} files mention {len(changed_names)} changed names")
     return named
+
+
+def _field_cascade(changes: _Changes, old_fields: set[str], candidates: set[str], repo_path: Path) -> set[str]:
+    """Unchanged files that read or set an attribute by a name that no field had so far: nobody asked whose it is."""
+    names: set[str] = set()
+    for path in changes.be_paths - changes.be_gone:
+        try:
+            names |= names_declared(parse_tree(read_source(repo_path / path)).root_node)
+        except OSError:
+            continue
+    if not (fresh := names - old_fields):
+        return set()
+    use = re.compile(rf"\.\s*(?:{'|'.join(sorted(map(re.escape, fresh)))})\b")
+    found = set()
+    for path in candidates - changes.be_paths:
+        try:
+            if use.search(read_source_text(repo_path / path)):
+                found.add(path)
+        except OSError:
+            continue
+    return found
 
 
 def _reparse(
@@ -780,6 +809,8 @@ def _reresolve(
         cascade = cascade | (python - changes.be_paths)
         stage("trace_calls")
         work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python, answers=answers)
+        if answers is not None:
+            add_fields(work.graph, repo_path, answers, python)
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)
     if not changes.fe.is_empty and frontend_root:
         log("Re-resolving TypeScript imports and calls...")

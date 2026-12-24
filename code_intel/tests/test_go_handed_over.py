@@ -240,3 +240,40 @@ def test_a_package_type_hides_a_builtin_one_of_its_name(tmp_path: Path) -> None:
     assert graph.calls("a.go:f") == ["b.go:string.Show", "b.go:error.Fix"]
     assert graph.calls("other/o.go:g") == []
     assert not _given(graph)
+
+
+ASKS = """
+    package app
+    type Loader interface { Load() int }
+    type Closer interface { Close() error }
+    type LoadCloser interface { Load() (int, error); Close() error }
+    type File struct{}
+    func (*File) Load() int { return 0 }
+    type Writer interface { WriteString(string) (int, error) }
+"""
+FILE = {"File.Load": 0.8, "Loader.Load": 1.0}
+
+
+@pytest.mark.parametrize(
+    "code, links",
+    [
+        # Go asks a type for the methods of the value's interface, and an interface for nothing: something may be in there that has both
+        ("func f(x Loader) { _ = x.(*File) }", FILE),
+        ("func f(x Loader) { _ = x.(Closer) }", {}),
+        ('import "io"\nfunc f(x Loader) { _ = x.(io.Closer) }', {}),
+        ("func f(x Loader) { _ = x.(interface{ Close() error }) }", {}),
+        ("func f(x Loader) { _ = x.(error) }", {}),
+        ("func f[T any](x Loader) { _ = x.(T) }", {}),
+        # but for a method that both ask for, in one shape or in two: `go vet` refuses two
+        ("func f(x Loader) { _ = x.(LoadCloser) }", {"LoadCloser.Load": 0.5, "Loader.Load": 0.5}),
+        # a type from outside is asked as well; where nobody can tell what it is, that is possible
+        ('import "bytes"\nfunc f(w Writer) { _ = w.(*bytes.Buffer) }', {"Writer.WriteString": 1.0}),
+        ('import "example.com/gone"\nfunc f(x Loader) { _ = x.(gone.Thing) }', {"Loader.Load": 0.5}),
+        # a type switch, case by case
+        ("func f(x Loader) { switch x.(type) { case Closer: case error, nil: } }", {}),
+        ("func f(x Loader) { switch x.(type) { case Closer, *File: } }", FILE),
+    ],
+)
+def test_an_assertion_asks_a_type_and_no_interface(tmp_path: Path, code: str, links: dict[str, float]) -> None:
+    graph = link_module(tmp_path, {"lib.go": ASKS, "f.go": f"package app\n{code}\n"})
+    assert {e.target_id.split(":")[1]: e.confidence for e in _given(graph)} == links

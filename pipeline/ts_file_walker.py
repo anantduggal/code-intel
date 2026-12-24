@@ -23,13 +23,14 @@ from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
 from pipeline.scan import tracked_files
 from pipeline.source import read_source
+from pipeline.ts_components import COMPONENT_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
-# TypeScript and plain JavaScript (ES modules, CommonJS, JSX) share one walker, parser and resolver.
+# TypeScript and plain JavaScript (ES modules, CommonJS, JSX) share one walker, parser and resolver, also in a Vue or Svelte component.
 TS_ONLY_EXTENSIONS: frozenset[str] = frozenset({".ts", ".tsx", ".mts", ".cts"})
 JS_EXTENSIONS: frozenset[str] = frozenset({".js", ".jsx", ".mjs", ".cjs"})
-_TS_EXTENSIONS: frozenset[str] = TS_ONLY_EXTENSIONS | JS_EXTENSIONS
+_TS_EXTENSIONS: frozenset[str] = TS_ONLY_EXTENSIONS | JS_EXTENSIONS | COMPONENT_EXTENSIONS
 
 # Test files by the JS ecosystem's conventions (jest, vitest, mocha): a .test/.spec/.test-d suffix, a folder named
 # __tests__ or __mocks__, or a test / tests folder outside src/ (a package's or repository's test root, as in jotai's tests/).

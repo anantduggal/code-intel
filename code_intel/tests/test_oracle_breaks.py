@@ -12,6 +12,8 @@ import pytest
 from code_intel.tests.go_fixture import link_module
 from eval.oracle.breaks import Declarations, Outcome, pick, score
 
+pytestmark = pytest.mark.measuring
+
 pytest.importorskip("tree_sitter_go")
 
 FILES = {

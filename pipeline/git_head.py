@@ -10,15 +10,15 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class WorktreeStatus:
-    head: str
-    clean: bool
+    head: str  # "" before the first commit
 
 
 def worktree_status(root: Path) -> WorktreeStatus | None:
-    """One observation of HEAD and tracked edits. Unknown status never permits reuse."""
+    """One observation of HEAD. Unknown status never permits reuse. git is asked about no file (it holds none called ``.git``): to say
+    whether one is edited it can run a program of the project, a filter, and what changed is found by comparing the files themselves."""
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-uno", "-z"],
+            ["git", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-uno", "-z", "--", ":(top,literal).git"],
             cwd=root,
             capture_output=True,
             timeout=60,
@@ -26,18 +26,14 @@ def worktree_status(root: Path) -> WorktreeStatus | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    head = None
     for record in result.stdout.split(b"\0"):
         if record.startswith(b"# branch.oid "):
             oid = record.removeprefix(b"# branch.oid ")
             if oid == b"(initial)":
-                head = ""
-            elif oid and all(c in b"0123456789abcdef" for c in oid):
-                head = oid.decode("ascii")
-        elif record and not record.startswith(b"# "):
-            # A rename has another path after the NUL. Never interpret a path as a header.
-            return WorktreeStatus(head, False) if head is not None else None
-    return WorktreeStatus(head, True) if head is not None else None
+                return WorktreeStatus("")
+            if oid and all(c in b"0123456789abcdef" for c in oid):
+                return WorktreeStatus(oid.decode("ascii"))
+    return None
 
 
 def _git(repo: str | Path | None, env: Mapping[str, str] | None, *args: str) -> subprocess.CompletedProcess[str]:

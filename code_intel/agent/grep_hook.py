@@ -282,7 +282,16 @@ def files_of(root: str) -> list[str]:
     None where git gives no answer."""
     import subprocess
 
-    ask = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    ask = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]  # no program of the project's
     try:
         said = subprocess.run(ask, cwd=root, capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):

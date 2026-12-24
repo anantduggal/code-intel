@@ -132,7 +132,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "the other code that reads or writes the attributes, keys and fields it reads or writes. A block "
                    "ahead of the reach context's code (also the JSON's peers key, with --reach), and each unit's own "
                    "with --units. Off until an A/B measures it")
-@click.option("--verify", "verify_path", default=None, metavar="FILE",
+@click.option("--verify", "verify_path", default=None, metavar="FILE", type=click.Path(exists=True, dir_okay=False, allow_dash=True),
               help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
                    "keep the ones it supports, drop the rest, each with a reason")
 @click.option("--run-tests", is_flag=True,
@@ -145,7 +145,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--test-python", default=None, metavar="PYTHON",
               help="Interpreter for --run-tests-here (default: the one running code-intel)")
 @click.option("--test-env", multiple=True, metavar="NAME", help="Also pass this variable to --run-tests-here. Repeat for more.")
-@click.option("--description", default=None, metavar="FILE",
+@click.option("--description", default=None, metavar="FILE", type=click.Path(exists=True, dir_okay=False, allow_dash=True),
               help="The pull request's title and text ('-' reads stdin): an issue that it names and accepts is left out, and "
                    "listed as such. A review with the graph also checks the text against the change")
 @click.option("--rules", "with_rules", is_flag=True, default=False,

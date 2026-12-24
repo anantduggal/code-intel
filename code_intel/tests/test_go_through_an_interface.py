@@ -90,34 +90,30 @@ HANDED = """
 
     func value(r Render) func() error { return r.Render }
 """
-#: Whose method each function depends on directly: that of the type it hands over, and the interface's. `write` calls, and `value` gives the
-#: interface's method on, on whatever is in there; so does `asWider`, of the types that fit the wider one.
-USERS = {
-    "YAML.Render": {"yaml", "write", "value"},
-    "JSON.Render": {"write", "value"},
-    "Base.Render": {"engine", "write", "value"},
-    "File.Render": {"asWider", "write", "value"},
-    "Render.Render": {"yaml", "engine", "asWider", "write", "value"},
+#: By method, who runs it directly, and who only hands a value over whose type has it, with the line: a changed signature breaks that place,
+#: a changed body does not. `write` calls, and `value` gives the interface's method on, on whatever is in there; `asWider` hands over
+#: the types that fit the wider interface.
+USERS: dict[str, tuple[set[str], dict[str, int]]] = {
+    "YAML.Render": ({"write", "value"}, {"yaml": 28}),
+    "JSON.Render": ({"write", "value"}, {}),
+    "Base.Render": ({"write", "value"}, {"engine": 30}),
+    "File.Render": ({"write", "value"}, {"asWider": 32}),
+    "Render.Render": ({"write", "value"}, {"yaml": 28, "engine": 30, "asWider": 32}),
 }
 
 
-def test_who_changes_the_interface_breaks_each_place_that_hands_a_value_over(tmp_path: Path) -> None:
-    graph = link_module(tmp_path, {"a.go": HANDED})
-    with GraphStore(tmp_path / "graph.db") as db:
-        db.init_db()
-        db.bulk_load(graph)
-        surely = impact_data(db, "a.go:Render.Render:Method", depth=1)["tiers"]["will_break"]
-    assert {"yaml", "engine", "asWider", "write", "value"} <= {s["name"] for s in surely}
-
-
-def test_a_value_of_a_known_type_is_handed_over_for_that_type_alone(tmp_path: Path) -> None:
+def test_who_changes_a_method_hears_of_who_runs_it_and_of_who_hands_a_value_over(tmp_path: Path) -> None:
+    """Each of them, of a value of a known type for that type alone, and of the interface's method all."""
     graph = link_module(tmp_path, {"a.go": HANDED})
     with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()
         db.bulk_load(graph)
         found = {}
         for method in USERS:
-            node = f"a.go:{method}:Method"
-            tiers = impact_data(db, node, depth=1)["tiers"]
-            found[method] = {s["name"] for some in tiers.values() for s in some if s["kind"] == "Function"}
+            said = impact_data(db, f"a.go:{method}:Method", depth=1)
+            runs = {s["name"] for tier in said["tiers"].values() for s in tier if s["kind"] == "Function"}
+            hands_over = {s["name"]: line for s in said["needs_only_its_shape"] if s["kind"] == "Function" for (line,) in s["called_at"]}
+            found[method] = runs, hands_over
+        surely = impact_data(db, "a.go:Render.Render:Method", depth=1)["tiers"]["will_break"]
     assert found == USERS
+    assert {s["name"] for s in surely} == {"write", "value"}

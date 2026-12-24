@@ -19,7 +19,7 @@ import tree_sitter_python
 from tree_sitter import Language, Parser
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.module_scope import ModuleScope, read_module_scope
@@ -27,7 +27,7 @@ from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import OWN_IMPORTS, ImportChoice, import_bindings
 from pipeline.scan import leads_out
-from pipeline.source import read_source
+from pipeline.source import read_source, written_at
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -74,6 +74,12 @@ class RawImport:
     line: int  # Source line number
     deferred: bool = False  # True if inside a function/class body (bound only when it runs)
     branch: bool = False  # True at module scope inside an ``if``, ``try``, ... (see _ImportChoices)
+    at: list[int] | None = None  # where the module is written: [line, column]
+    names_at: dict[tuple[str, str | None], list[list[int]]] = field(default_factory=dict)  # and each place of ``imported_names``
+
+    def places(self, name: str = "", alias: str | None = None) -> list[list[int]]:
+        """Where the import names *name*, or the module."""
+        return self.names_at.get((name, alias)) or [self.at or [self.line]]
 
 
 # ---------------------------------------------------------------------------
@@ -148,7 +154,7 @@ def resolve_imports(
     # ``from m import Cart as _C`` next to a module-level ``from m import Cart`` binds
     # ``_C``: its edge stays (storage keeps one edge per pair; the tracer reads both).
     external_modules: dict[str, Node] = {}
-    module_scope_pairs: set[tuple[str, str, str | None]] = set()
+    module_scope_pairs: dict[tuple[str, str, str | None], Edge] = {}
     choices = _ImportChoices(graph)
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
     ways: dict[tuple[str, str], list[dict[str, object]]] = {}  # (file, target) -> how the file imports it
@@ -175,20 +181,23 @@ def resolve_imports(
         if imp.is_star:  # the names it binds are looked up when one is used (``_ClassResolver.star_member``)
             continue
         for edge in edges:
+            edge.metadata.setdefault("call_at", imp.places()[0])
             if edge.metadata.pop("unbound", False):
                 _record_unbound(graph, edge, imp)
             if imp.dot_count > 1:
                 edge.metadata["dots"] = imp.dot_count  # ``from ..m import x`` is another module than ``from .m import x``
             pair = (edge.source_id, edge.target_id, edge.metadata.get("alias"))
             if imp.deferred:
-                if pair in module_scope_pairs:
+                if (kept := module_scope_pairs.get(pair)) is not None:  # no link of its own, but a place of that one
+                    add_places(kept, edge)
                     continue
                 edge.metadata["deferred"] = True
             else:
-                module_scope_pairs.add(pair)
+                module_scope_pairs.setdefault(pair, edge)
             graph.add_edge(edge)
-            bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(edge.metadata.items()))))
-            way = {key: value for key, value in edge.metadata.items() if key != "name_without_node"}
+            leads = {key: value for key, value in edge.metadata.items() if key not in ("call_at", "places")}  # where it leads, not where it stands
+            bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(leads.items()))))
+            way = {key: value for key, value in leads.items() if key != "name_without_node"}
             if "name_without_node" not in edge.metadata and way not in (known := ways.setdefault(pair[:2], [])):
                 known.append(way)
     for path, names in choices.record().items():
@@ -821,11 +830,13 @@ def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> 
     """
     results: list[RawImport] = []
     for rec in py_imports:
+        names: list[tuple[str, str | None]] = [(n[0], n[1] if len(n) > 1 else None) for n in rec.get("names", [])]
+        at: list[list[int]] = rec.get("at") or []  # the module, then the names
         results.append(
             RawImport(
                 source_file=file_path,
                 module_path=rec["module_path"],
-                imported_names=[(n[0], n[1] if len(n) > 1 else None) for n in rec.get("names", [])],
+                imported_names=names,
                 import_style=rec.get("style", "import"),
                 is_relative=rec.get("is_relative", False),
                 dot_count=rec.get("dot_count", 0),
@@ -833,6 +844,8 @@ def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> 
                 line=rec.get("line", 0),
                 deferred=bool(rec.get("deferred", False)),
                 branch=bool(rec.get("branch", False)),
+                at=at[0] if at else None,
+                names_at={name: [where for each, where in zip(names, at[1:]) if each == name] for name in names},
             )
         )
     return results
@@ -1145,7 +1158,7 @@ def _resolve_import(
         return edges
 
     # from_import or relative: resolve module, then look up each imported name
-    for name, alias in imp.imported_names:
+    for name, alias in dict.fromkeys(imp.imported_names):
         edge = _resolve_imported_name(
             name,
             alias,
@@ -1159,6 +1172,7 @@ def _resolve_import(
             reexports,
         )
         if edge:
+            edge.metadata.update(written_at(imp.places(name, alias)))
             edges.append(edge)
 
     return edges

@@ -25,6 +25,7 @@ from code_intel.freshness.revisions import (
     state_dir_of,
     state_of,
 )
+from code_intel.freshness.seen import NOTE
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.review.snapshot import commit_side
 from code_intel.tests.differential import INITIAL_FILES, Repo, as_it_was
@@ -67,6 +68,16 @@ def test_stage_seeds_everything_but_the_database(tmp_path: Path) -> None:
     assert seeded == {"graph.pickle", "manifest.json", "text_representations.json", "embedding_index"}
     assert (staging / "embedding_index" / "vectors.json").read_text() == "[]"
     assert len(store.revisions()) == 1  # staging is never a revision
+
+
+def test_a_build_copies_nothing_that_a_question_beside_it_takes_away_again(tmp_path: Path) -> None:
+    """Two questions at once after an edit: one builds from the graph's folder while the other writes its note there."""
+    graph = tmp_path / "before"
+    (graph / f"{NOTE}k3x9").mkdir(parents=True)
+    for name in ("graph.pickle", NOTE, f"{NOTE}m75m84", f"{NOTE}k3x9/name"):
+        (graph / name).write_text("{}")
+    staging = RevisionStore(tmp_path / ".code-intel").stage(seed_from=graph)
+    assert [p.name for p in staging.iterdir()] == ["graph.pickle"]
 
 
 def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

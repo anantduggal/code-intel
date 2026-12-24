@@ -5,12 +5,18 @@ the same text, also when the file changes meanwhile. What asks whether it did (`
 disk itself.
 """
 
+from __future__ import annotations
+
 import ast
 import contextlib
 import io
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # a question that needs no parser loads none
+    from tree_sitter import Node
 
 _texts: dict[str, bytes] | None = None  # absolute path -> what the file held
 
@@ -34,6 +40,26 @@ def read_instead(path: Path, text: bytes) -> None:
     """Whoever reads the file until :func:`each_file_once` ends gets this ``text``."""
     assert _texts is not None
     _texts[str(path.absolute())] = text
+
+
+class Places:
+    """Where something is written in a source, as the graph stores it (``call_at``): line from 1, column from 0 in characters."""
+
+    def __init__(self, source: bytes) -> None:
+        self._lines = None if source.isascii() else source.split(b"\n")
+
+    def at(self, row: int, column: int) -> list[int]:
+        """For a *row* from 0 and a *column* in bytes, as tree-sitter counts them."""
+        return [row + 1, column if self._lines is None else len(self._lines[row][:column].decode("utf-8", errors="replace"))]
+
+    def of(self, node: Node) -> list[int]:
+        """Where *node* begins."""
+        return self.at(*node.start_point)
+
+
+def written_at(places: list[list[int]]) -> dict[str, Any]:
+    """What a link says of *places*, all that it stands for, in the order of the text."""
+    return {"call_at": places[0]} | ({"places": places} if places[1:] else {})
 
 
 def read_source(path: Path) -> bytes:

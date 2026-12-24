@@ -404,6 +404,7 @@ def _print_review_plan(report: dict[str, Any], diffs: Any) -> None:
     "--description",
     default=None,
     metavar="FILE",
+    type=click.Path(exists=True, dir_okay=False, allow_dash=True),
     help="Pull-request description to check against the diff ('-' reads stdin; default with --committed: the commit messages)",
 )
 @click.option(

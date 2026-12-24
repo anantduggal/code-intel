@@ -13,6 +13,7 @@ import json
 import os
 import posixpath
 import re
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,6 +78,9 @@ class ModuleResolver:
         self.root = Path(os.path.abspath(root))  # links kept: one may lead out
         self.files = frozenset(files)
         self.folders = {folder for f in self.files for folder in _parents(f)}
+        self._folders_in: dict[str, list[str]] = defaultdict(list)  # folder -> those that lie in it, for a package's many entries
+        for folder in sorted(self.folders - {""}):
+            self._folders_in[posixpath.dirname(folder)].append(folder)
         self._packages: dict[str, dict[str, Any] | None] = {}
         self._configs: dict[str, list[dict[str, Any]]] = {}
         self._members: dict[str, dict[str, list[str]]] = {}
@@ -473,7 +477,7 @@ class ModuleResolver:
         below = [p for p in dict.fromkeys(["/".join(p) for p in inner] + ["/".join(shared)]) if p]
         if (hit := self._only(sources, below)) is not None:
             return _Hit(hit)
-        guess = self._only(sorted(f for f in self.folders if f != home and posixpath.dirname(f) == home), below)
+        guess = self._only(self._folders_in.get(home, []), below)
         return _Hit(guess, guess=True) if guess is not None else None
 
     def _only(self, folders: list[str], paths: list[str]) -> str | None:
