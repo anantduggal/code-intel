@@ -165,7 +165,7 @@ class Handover:
     def _shared(self, a: GoType | None, b: GoType | None, user: str, n) -> None:
         """Two interfaces that one value is to fit: the methods that both ask for need one shape, or no type can have both (``go vet``)."""
         a, b = (self.p.underlying(self.p.unaliased(t)) if t != ERROR else t for t in (a, b))
-        if a == b or not all(isinstance(t, (TypeRef, InterfaceOf)) for t in (a, b)) or not self._asks(b):
+        if not isinstance(a, (TypeRef, InterfaceOf)) or not isinstance(b, (TypeRef, InterfaceOf)) or a == b or not self._asks(b):
             return
         both = self.p.method_set(a).keys() & self.p.method_set(b).keys()
         for name in sorted(both):
