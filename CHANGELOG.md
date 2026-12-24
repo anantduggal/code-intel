@@ -1272,6 +1272,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Dead code in a Python project takes a little less time.** Whether something outside may call a method was worked out for every object that a
+  file hands on. Now only for calls into a library that calls a method of that name. The answers are the same.
 - **`impact` of a name with very many symbols answers at once.** The answer is the list of these symbols, for all of them have no room in one. Before that was
   known, the files were searched for the lines that no link explains, for one symbol after the other, and what was found was thrown away: 1.5 seconds
   for a name of 15 methods in a Go project.
