@@ -260,6 +260,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **"Who uses this function?" names who hands it on in TypeScript.** `chunks.map(check)`, `core.save.bind(core)` and
+  `const table = { check }` reference the function they name, so `callers` and `impact` reach who names it.
+  Existing graphs are rebuilt once.
 - For contributors: the tests of what a command means where it is typed no longer start a new Python for each command, only
   where the program itself is tested.
 - A test's server no longer goes on watching its graph after the test: its warning could land in the log of another test, which failed.
