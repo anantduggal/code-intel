@@ -1789,24 +1789,44 @@ def _decorated_def(node: Any) -> tuple[Any | None, tuple[str, str] | None]:
     fn = node.child_by_field_name("definition")
     if fn is None or fn.type != "function_definition":
         return None, None
-    decorator = next((c for c in node.children if c.type == "decorator"), None)
-    expr = _unparenthesized(decorator.named_children[0]) if decorator is not None and decorator.named_children else None
-    return fn.child_by_field_name("name"), _decorator_result_hint(expr)
+    layers = (_decorator_result_hint(_unparenthesized(c.named_children[0])) for c in node.children if c.type == "decorator" and c.named_children)
+    known = list(_until_unknown(layers))
+    return fn.child_by_field_name("name"), ("decorated", _LAYER.join(map(_pack, known))) if len(known) > 1 else next(iter(known), None)
+
+
+def _until_unknown(hints: Iterable[tuple[str, str] | None]) -> Iterator[tuple[str, str]]:
+    for hint in hints:
+        if hint is None:
+            return
+        yield hint
 
 
 def _decorator_result_hint(expr: Any | None) -> tuple[str, str] | None:
-    """The hint of what decorator ``expr`` makes of a def: ``d(...)`` -> ``applied`` (``d(...)(f)``); a name ``d`` or
-    ``m.d`` -> the hint of ``d(f)``; anything else -> None."""
+    """The hint of what decorator ``expr`` makes of a def: ``d(...)`` -> ``applied`` (``d(...)(f)``), with the names it is given
+    (``cls=Group``, ``1=Group``); a name ``d`` or ``m.d`` -> the hint of ``d(f)``; anything else -> None."""
     if expr is None:
         return None
     if expr.type == "call":
         inner = _chain_value_hint(expr)
-        return ("applied", _pack(inner)) if inner is not None else None
+        return ("applied", _GIVEN.join([_pack(inner), *_names_given(expr)])) if inner is not None else None
     name = name_text(expr)
     if expr.type == "identifier":
         return ("constructor", name)
     obj = expr.child_by_field_name("object") if expr.type == "attribute" else None
     return ("call_attr", name) if obj is not None and obj.type == "identifier" else None
+
+
+def _names_given(call: Any) -> Iterator[str]:
+    """The arguments of a call: a name that is given as ``cls=Group``, by its place as ``1=Group``; ``cls=`` for anything else, and
+    ``*`` for some that nobody can count."""
+    for place, argument in enumerate(call.child_by_field_name("arguments").named_children):
+        if argument.type in ("list_splat", "dictionary_splat"):
+            yield "*"
+            continue
+        by_name = argument.type == "keyword_argument"
+        value = _unparenthesized(argument.child_by_field_name("value") if by_name else argument)
+        name = name_text(value) if value is not None and value.type in ("identifier", "attribute") else ""
+        yield f"{name_text(argument.child_by_field_name('name')) if by_name else place}={name}"
 
 
 def _value_alternatives(value: Any | None) -> list[Any]:
@@ -2043,6 +2063,7 @@ _TARGET_GROUPS = frozenset({
 
 
 _SEP, _SUB = "\x1f", "\x1e"  # pack several hints / a nested hint into one hint text
+_LAYER, _GIVEN = "\x1d", "\x1c"  # between the decorators of a def, and before each name that one is given
 
 
 def _pack(hint: tuple[str, str]) -> str:
@@ -2377,9 +2398,13 @@ def _collect_receiver_hints(
         if how == "one_of":
             parts = [deref(_unpack(x), depth + 1) for x in text.split(_SEP)]
             return None if None in parts else ("one_of", _SEP.join(_pack(x) for x in parts if x is not None))
+        if how == "decorated":
+            layers = list(_until_unknown(deref(_unpack(x), depth + 1) for x in text.split(_LAYER)))
+            return (how, _LAYER.join(map(_pack, layers))) if layers else None
         if how in ("elem", "applied"):
-            inner = deref_iterable(_unpack(text), depth)
-            return (how, _pack(inner)) if inner is not None else None
+            packed, *given = text.split(_GIVEN)
+            inner = deref_iterable(_unpack(packed), depth)
+            return (how, _GIVEN.join([_pack(inner), *given])) if inner is not None else None
         if how == "item":  # ``a, b = t``: ``t`` typed here
             index, packed = text.split("|", 1)
             inner = deref_iterable(_unpack(packed), depth)
@@ -2572,6 +2597,12 @@ def _callable_return(ann: str) -> str | None:
     return args[1] if len(args) == 2 else None
 
 
+def _written_with(ann: str) -> tuple[str, list[str]]:
+    """``("Callable", ["[A]", "R"])`` of ``Callable[[A], R]``; ("", []) for a type without arguments."""
+    m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.DOTALL)
+    return (m.group(1), _split_top_level(m.group(2))) if m is not None else ("", [])
+
+
 def _tuple_item(ann: str, index: int) -> str | None:
     """Element ``index`` of a ``tuple[A, B]`` / ``Tuple[A, B]`` annotation (not ``tuple[A, ...]``)."""
     m = re.match(r"^(?:[\w.]*\.)?(?:tuple|Tuple)\[(.*)\]$", ann.strip().strip("'\""), re.DOTALL)
@@ -2622,6 +2653,7 @@ class _ClassResolver:
         self._alias_uses: dict[tuple[str, str], tuple[list[RawCall], frozenset[str]]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._defs_cache: dict[str, dict[int, Any]] = {}
+        self._type_variables_of: dict[str, frozenset[str]] = {}
         self._returned_cache: dict[tuple[str, str | None], _Kept] = {}
         self._exact_cache: dict[tuple[str, str | None, _Exact], _Kept] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
@@ -3139,10 +3171,122 @@ class _ClassResolver:
     ) -> str | None:
         """``d(...)(f)``, what a decorator factory's result makes of a def: the ``R`` of the ``Callable[..., R]``
         ``d(...)`` is declared to return, a union's one callable member (click's ``Union[Group, Callable[[F],
-        Group]]``)."""
-        ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
-        returns = [r for m in (_union_members(ann) if ann else ()) if (r := _callable_return(m))]
-        return self.class_ref(returns[0], where) if len(returns) == 1 else None
+        Group]]``). Where that is written with a type that ``d`` takes (``cls: type[C]``), it is the class handed over."""
+        packed, *given = hint[1].split(_GIVEN)
+        made, where = self._made_text(_unpack(packed), file_path, ctx_class, scope, depth)
+        if made is None:
+            return None
+        handed_over, cls = self._handed_over(_unpack(packed), given, made[1], file_path, ctx_class, scope, depth)
+        return cls if handed_over else self.class_ref(made[1], where)
+
+    def _made_text(
+        self, factory: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[tuple[str, str] | None, str]:
+        """What ``d(...)`` takes and gives back when it is called, and the file it is written in: ``("[F]", "Group")``."""
+        ann, where = self._declared_text(factory, file_path, ctx_class, scope, depth)
+        made = [m for member in (_union_members(ann) if ann else ()) if (m := self._callable_parts(member, where))]
+        return (made[0] if len(made) == 1 else None), where
+
+    def _callable_parts(self, ann: str, file_path: str) -> tuple[str, str] | None:
+        """``("[A, B]", "R")`` of ``Callable[[A, B], R]``, whatever ``R`` is: ``Command | Group``."""
+        head, args = _written_with(ann)
+        return (args[0], args[1]) if len(args) == 2 and self.typing_name(file_path, head) == "Callable" else None
+
+    def _type_argument(self, ann: str, file_path: str) -> str | None:
+        """``C`` of ``type[C]`` or ``Type[C] | None``: Python's own ``type``, or the one of ``typing``."""
+        members = _union_members(ann)
+        head, args = _written_with(members[0]) if len(members) == 1 else ("", [])
+        if head == "type" and not self.import_binds(file_path, head) and (file_path, head) not in self.same_file:
+            return args[0] if len(args) == 1 else None
+        return args[0] if len(args) == 1 and self.typing_name(file_path, head) == "Type" else None
+
+    def _handed_over(
+        self, factory: tuple[str, str], given: list[str], made: str, file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[bool, str | None]:
+        """Whether a parameter ``type[C]``, where ``C`` is what is made, has a value, handed over or by default, and which class that
+        is; None for one that no name says."""
+        fn = self._callee(*factory, file_path, ctx_class, scope, depth)[1] if factory[0] in ("constructor", "call_attr") else None
+        names = {name: value for name, _, value in (each.partition("=") for each in given)}
+        for place, (name, written, default) in self._parameters(fn) if fn is not None else ():
+            taken = self._type_argument(written, fn.file_path) if fn is not None else None
+            if fn is None or taken is None or taken not in _union_members(made) or self.class_ref(taken, fn.file_path) is not None:
+                continue
+            value = names.get(name, names.get(str(place)))
+            if value is not None or "*" in names:
+                local = (scope or {}).get(value or "")
+                known = local[1] if local is not None and local[0] == "local_class" else self.class_ref(value, file_path) if value else None
+                return True, known
+            return default not in ("", "None"), self.class_ref(default, fn.file_path) if default else None
+        return False, None
+
+    def _parameters(self, fn: Node) -> list[tuple[int | None, tuple[str, str, str]]]:
+        """The place, None for one that is given by its name alone, and (name, written type, default) of each parameter that a call of
+        ``fn`` fills; "" for what is not written."""
+        func = self._defs(fn.file_path).get(fn.start_line or 0)
+        found: list[tuple[int | None, tuple[str, str, str]]] = []
+        place = -1 if fn.kind == NodeKind.METHOD and "@staticmethod" not in (fn.decorators or []) else 0  # its own object is not given
+        by_place = True
+        for each in func.child_by_field_name("parameters").named_children if func is not None else ():
+            name = each.child_by_field_name("name") or (each.named_children[0] if each.type == "typed_parameter" else each)
+            by_place = by_place and name.type not in ("list_splat_pattern", "keyword_separator")
+            if name.type != "identifier":
+                continue
+            if place >= 0:
+                written, default = (each.child_by_field_name(part) for part in ("type", "value"))
+                parts = (name_text(part) if part is not None else "" for part in (name, written, default))
+                found.append((place if by_place else None, (next(parts), next(parts), next(parts))))
+            place += 1
+        return found
+
+    def _decorated_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """Several decorators: the outermost says what the name holds, or the next one, where it gives back what it gets
+        (``def option(...) -> Callable[[F], F]``, ``def marked(f: F) -> F``)."""
+        for layer in map(_unpack, hint[1].split(_LAYER)):
+            found = self.from_hint(layer, file_path, ctx_class, scope, depth + 1)
+            if found is not None or not self._gives_back(layer, file_path, ctx_class, scope, depth):
+                return found
+        return None
+
+    def _gives_back(
+        self, layer: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> bool:
+        """Whether a decorator takes and gives one type variable, and so the very thing that it gets."""
+        how, text = _unpack(layer[1].split(_GIVEN)[0]) if layer[0] == "applied" else layer
+        fn = self._callee(how, text, file_path, ctx_class, scope, depth)[1] if how in ("constructor", "call_attr") else None
+        if fn is None:
+            return False
+        if layer[0] == "applied":
+            made, _ = self._made_text((how, text), file_path, ctx_class, scope, depth)
+            takes, gives = made if made is not None else ("", "")
+        else:
+            takes, gives = f"[{next((written for _, (_, written, _) in self._parameters(fn)), '')}]", (fn.metadata or {}).get("return_type") or ""
+        return takes == f"[{gives}]" and self._is_type_variable(gives, fn)
+
+    def _is_type_variable(self, name: str, fn: Node) -> bool:
+        """Whether ``name`` is one where ``fn`` stands: ``F = TypeVar("F")`` in its module or imported there, or ``def fn[F](...)``."""
+        func = self._defs(fn.file_path).get(fn.start_line or 0)
+        own = func.child_by_field_name("type_parameters") if func is not None else None
+        if own is not None and any(name_text(each).partition(":")[0].strip() == name for each in own.named_children):
+            return True
+        return any(there in self._type_variables(module) for module, there in self._origins((fn.file_path, name)))
+
+    def _type_variables(self, file_path: str) -> frozenset[str]:
+        if file_path not in self._type_variables_of:
+            self._note(file_path)
+            tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
+            set_to = [(s.named_children[0].child_by_field_name("left"), s.named_children[0].child_by_field_name("right"))
+                      for s in tree.root_node.named_children if s.type == "expression_statement" and s.named_children[0].type == "assignment"]
+            self._type_variables_of[file_path] = frozenset(
+                name_text(name) for name, value in set_to
+                if value is not None and value.type == "call" and self.typing_name(file_path, name_text(value.child_by_field_name("function"))) == "TypeVar"
+            )
+        return self._type_variables_of[file_path]
 
     def _elem_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -3864,6 +4008,7 @@ class _ClassResolver:
         "elem": _elem_rule,
         "item": _item_rule,
         "applied": _applied_rule,
+        "decorated": _decorated_rule,
         "call_item": _call_item_rule,
     }
 
