@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **The explorer finds a field and shows who reads it and who sets it.** Search for `total` or `Till.total`: its page names each function
+  that reads the field and each that sets it, with the lines and with what is written there. The page of a constant or of a Go package
+  variable names who sets it, too. In Go and Python projects.
 - **`explain`: "how does X work" in one answer.** Ask your agent to explain a feature in your own words ("messages and bells", "task boards")
   and it gets the code that the topic runs through, from the command or route where it begins down the calls, the constants, and what your
   README and docs say of it, in one call. Before, it asked for one function after the other or read the files. A word that no function has is
