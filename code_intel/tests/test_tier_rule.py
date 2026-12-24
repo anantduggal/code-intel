@@ -204,8 +204,8 @@ def test_the_answer_still_says_that_the_search_stopped(tmp_path):
     source = "class Cart:\n    def __init__(self): ...\n\n\ndef more():\n    return Cart()\n\n\ndef app():\n    more()\n"
     adapter = _built(tmp_path, {"cart.py": source})
     init = "cart.py:Cart.__init__:Method"
-    assert "stopped at 2 hops" in format_impact_answer(init, adapter, 2)
-    assert "Lower bound" not in format_impact_answer(init, adapter, 3)
+    assert "farther away than 2 steps" in format_impact_answer(init, adapter, 2)
+    assert "farther away" not in format_impact_answer(init, adapter, 3)
 
 
 @pytest.mark.parametrize("hops", [1, 2])
@@ -213,7 +213,7 @@ def test_a_method_of_the_changed_class_is_no_caller_further_away(tmp_path, hops)
     source = "class Cart:\n    def total(self): ...\n\n    def copy(self):\n        return clone(self)\n"
     source += "\n\ndef clone(cart: Cart):\n    cart.total()\n    return Cart()\n"
     adapter = _built(tmp_path, {"cart.py": source})
-    assert "Lower bound" not in format_impact_answer("cart.py:Cart:Class", adapter, hops)
+    assert "farther away" not in format_impact_answer("cart.py:Cart:Class", adapter, hops)
 
 
 def test_a_sure_path_through_others_does_not_make_an_unsure_direct_call_break(tmp_path):
@@ -257,7 +257,7 @@ def test_a_shorter_will_break_list_hides_no_more_rows(many):
 def test_the_short_answer_lists_the_sure_ones_first(many):
     rows = [line for line in format_impact_answer("a.py:seed:Function", many, include=["all"]).splitlines() if line.startswith("- `")]
     assert [r.split("`")[1][:4] for r in rows] == ["near"] * 2 + ["far0"] * 10 + ["far1"] * 10 + ["far2"] * 10 + ["gues"] * 5
-    assert "will break (direct caller)" in rows[0] and "likely affected (2 hops)" in rows[2]
+    assert "will break (direct caller)" in rows[0] and "likely affected (2 hops via `near1` [a.py:1])" in rows[2]
 
 
 def test_the_terminal_and_the_tool_agree(many):

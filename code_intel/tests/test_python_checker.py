@@ -316,7 +316,10 @@ def reported(tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
             return made
         modules = json.loads((there / "pyrefly.pysa.json").read_bytes())["modules"].values()
         names = [module["info_filename"] for module in modules if "FileSystem" in module["source_path"]]
-        for file in ("pyrefly.pysa.json", *(f"{folder}/{name}" for folder in ("definitions", "call_graphs") for name in names)):
+        for file in (
+            "pyrefly.pysa.json",
+            *(f"{folder}/{name}" for folder in ("definitions", "call_graphs", "type_of_expressions") for name in names),
+        ):
             kept[f"{flag}/{file}"] = (there / file).read_bytes()
         return made
 
@@ -352,7 +355,7 @@ def test_an_index_that_ends_anywhere_is_no_index(monkeypatch, reported, caplog):
 
 
 @needs_pyrefly
-@pytest.mark.parametrize("which", ["/pyrefly.pysa.json", "/call_graphs/app", "/definitions/lib"])
+@pytest.mark.parametrize("which", ["/pyrefly.pysa.json", "/call_graphs/app", "/definitions/lib", "/type_of_expressions/app"])
 def test_a_part_of_the_calls_is_no_report(monkeypatch, reported, caplog, which):
     root, reports = reported
     assert [name for name in reports if which in name]
@@ -451,7 +454,7 @@ def _sure_pairs(graph: KnowledgeGraph) -> set[tuple[str, str, float]]:
 
 STAR = "from ._core import *\n"
 AGAIN = {
-    "something else": (STAR + "\nfetch = len\n", set()),
+    "something else": (STAR + "\nfetch = len\n", {"pkg/__init__.py:fetch:Constant"}),
     "made with the old one": (STAR + "from functools import cache\n\nfetch = cache(fetch)\n", {"pkg/_core.py:fetch:Function"}),
     "where the star is not there": (
         "try:\n    from ._core import *\nexcept ImportError:\n    fetch = None\n",
@@ -565,3 +568,26 @@ def test_what_it_says_of_one_value_does_not_decide_for_a_variable_that_can_hold_
     assert _calls(tmp_path / "repo", said, app) == {"Cart.total": MAY_RUN, "Box.total": MAY_RUN}
     known = "from lib import Cart\n\n\ndef use(x, run=None):\n    if run is None:\n        run = x.total\n    return run()\n"
     assert _calls(tmp_path / "given", Answers({("app.py", 6, 16): [TOTAL]}), known) == {"Cart.total": MAY_RUN}  # or what is handed in
+
+
+BOTH = "x: Cart | Box, a, s: str"
+
+
+@pytest.mark.parametrize(
+    ("body", "links"),
+    [
+        ("match x:\n        case Box(): return\n    x.total()", {"Cart.total": 1.0}),
+        ("if not isinstance(x, Cart): x = Cart()\n    x.total()", {"Cart.total": 1.0}),
+        ("assert isinstance(x, Box); x = Cart()\n    x.total()", {"Cart.total": 1.0}),
+        ("isinstance(x, Box) or x.total()", {"Cart.total": 1.0}),
+        ("((not a) or x).total()", {"Cart.total": 1.0}),
+        ("(a or Cart()).total()", {"Cart.total": MAY_RUN}),  # nobody knows a, the checker neither
+        ("y = a if s else Cart()\n    y.total()", {"Cart.total": MAY_RUN}),
+    ],
+)
+def test_of_several_types_that_are_known_it_decides(tmp_path, body, links):
+    app = f"from lib import Box, Cart\n\n\ndef use({BOTH}):\n    {body}\n"
+    line = next(n for n, text in enumerate(app.splitlines(), 1) if ".total()" in text)
+    said = Answers({("app.py", line, app.splitlines()[line - 1].index("total")): [TOTAL]})
+    found = _calls(tmp_path / "repo", said, app)
+    assert {name: confidence for name, confidence in found.items() if name.endswith(".total")} == links

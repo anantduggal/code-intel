@@ -45,5 +45,9 @@ class PythonPlugin(BaseLanguagePlugin):
 
         ctx.log("Tracing calls...")
         graph = trace_calls(graph, symtab, ctx.root, answers=ctx.answers)
+        if ctx.answers is not None:
+            from pipeline.py_fields import add_fields
+
+            add_fields(graph, ctx.root, ctx.answers, ctx.answers.digests)
         # Names each file reads (dead code demotes a symbol whose name is read to "suspected")
         return collect_name_reads(graph, ctx.root)

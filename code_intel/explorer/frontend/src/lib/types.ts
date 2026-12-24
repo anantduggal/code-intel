@@ -52,6 +52,8 @@ export interface Row {
   size: number;
   /** It stands for several definitions. */
   many?: boolean;
+  /** It stands for what has no row of its own. */
+  rest?: boolean;
   code: string[];
   hits: number;
   names: Name[];
@@ -159,7 +161,8 @@ export interface Drawing {
   /** From row, to row, how many. */
   links: [number, number, number][];
   red: [number, number, number][];
-  base?: { file: string; by: number } | null;
+  /** The file that the most parts use, or, where functions stand among files, the function that the most use. */
+  base?: { name: string; by: number } | null;
   groups?: number;
   tests?: { count: number; files: number };
   one?: {

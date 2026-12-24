@@ -71,11 +71,11 @@ def test_a_test_six_calls_away_is_among_the_tests_to_run(tmp_path: Path, grammar
     adapter = _built(tmp_path, files)
     for source in (adapter, ServingGraph(adapter)):
         out = format_impact_answer(changed, source)
-        assert f"Tests to run (1 file): {test}" in out and "Lower bound" not in out
+        assert f"Tests to run (1 file): {test}" in out and "farther away" not in out
         rows = {s["name"]: s["depth"] for found in _batch_bfs(source, changed).values() for s in found}
         assert {name: rows.get(name) for name in STEPS[1:]} == {name: n for n, name in enumerate(STEPS[1:], 1)}
         cut = format_impact_answer(changed, source, max_depth=3)
-        assert "Tests to run" not in cut and "Lower bound: the search stopped at 3 hops" in cut
+        assert "Tests to run" not in cut and "Users farther away than 3 steps are left out, as asked." in cut
 
 
 def test_the_terminal_searches_to_the_end_too(tmp_path: Path) -> None:

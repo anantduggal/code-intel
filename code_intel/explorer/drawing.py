@@ -2,7 +2,8 @@
 and what one question marks in it: what can break, what a diff touches, what nothing uses.
 
 There is one drawing for every size. Its rows are the functions and classes of the part while they fit, else its files, else
-folders, so it is never empty while the part holds a definition. Rows that use others stand on top, what they rest on below.
+folders, so it is never empty while the part holds a definition. The room that files leave goes to the functions in them. Rows that
+use others stand on top, what they rest on below.
 
 Why a module and not queries from the page: the choice of rows and their order need every definition and link at once. The
 answers to the questions are those of the tools an agent has: ``impact``, ``dead_code`` and ``diff_impact``.
@@ -97,12 +98,14 @@ def in_lines(places: Sequence[Place]) -> list[str]:
 
 @dataclass(slots=True)
 class Row:
-    """One row: what it is called, what stands under its name, what a click opens and the definitions that it stands for."""
+    """One row: what it is called, what stands under its name, what a click opens and the definitions that it stands for. *rest*: it stands
+    for what has no row of its own."""
 
     label: str
     sub: str
     open: dict[str, str]
     ids: list[str]
+    rest: bool = False
 
 
 def folder_rows(project: Project, ids: Collection[str], top: str, room: int = ROOM) -> dict[str, list[str]]:
@@ -409,6 +412,39 @@ def _with_marked(
             groups[group].ids.append(s.id)
 
 
+def _opened(project: Project, rows: list[Row], top: str) -> list[Row]:
+    """*rows* with files opened into their functions as long as there is room: always the one with the most that have no row yet gives the
+    next. The row of a file stays for its others, for what it imports and for its code outside of functions."""
+    thing, own = project.thing, dict[int, list[str]]()
+    for k, row in enumerate(rows):
+        if thing(row.ids[0]).file == row.open.get("in"):
+            own[k] = [i for i in row.ids if thing(i).kind in SCOPE_KINDS]
+    named = dict.fromkeys(own, 0)
+    for _ in range(ROOM - len(rows)):
+        k = max(own, key=lambda k: (len(own[k]) - named[k], -k), default=None)
+        if k is None or len(own[k]) - named[k] < 2:
+            break
+        named[k] += 1
+    uses, used = defaultdict[str, set[str]](set), defaultdict[str, set[str]](set)
+    drawn = {i for row in rows for i in row.ids if thing(i).kind in SCOPE_KINDS} if any(named.values()) else set[str]()
+    for a, b, *_ in project.links:
+        if a != b and a in drawn and b in drawn:
+            uses[a].add(b)
+            used[b].add(a)
+    out = list[Row]()
+    for k, row in enumerate(rows):
+        if not named.get(k):
+            out.append(row)
+            continue
+        by_users, by_uses = (sorted(own[k], key=lambda i: (-len(links[i]), thing(i).line, i)) for links in (used, uses))
+        first = list(dict.fromkeys(i for pair in zip(by_users, by_uses, strict=True) for i in pair))[: named[k]]
+        out += [_row(thing(i), top, alone=False) for i in first]
+        others = [thing(i).name for i in by_users if i not in first]
+        stays = [i for i in row.ids if i not in first]
+        out.append(Row(f"{len(others):,} more in {row.label}", _some(others), row.open, stays, rest=True))
+    return out
+
+
 def _first(rows: list[Row], scope: Mapping[str, str]) -> list[Row]:
     """The rows that one drawing shows, one for all that come before them and one for all that come after."""
     asked = scope.get("skip", "")
@@ -417,7 +453,9 @@ def _first(rows: list[Row], scope: Mapping[str, str]) -> list[Row]:
     def others(part: list[Row], what: str, skip: int) -> list[Row]:
         opens = {key: value for key, value in scope.items() if key != "skip"} | ({"skip": str(skip)} if skip else {})
         return (
-            [Row(f"{len(part):,} {what}", _some([row.label for row in part]), opens, [i for row in part for i in row.ids])] if part else []
+            [Row(f"{len(part):,} {what}", _some([row.label for row in part]), opens, [i for row in part for i in row.ids], rest=True)]
+            if part
+            else []
         )
 
     end = start + MOST_ROWS
@@ -638,11 +676,12 @@ def draw(project: Project, scope: dict[str, str], question: dict[str, str], name
         tests=bool(ids) and all(thing(i).test for i in ids),
     )
     placed = {i for row in rows for i in row.ids}
-    parts, rows = len(rows), _first(rows, scope)
+    parts, rows = len(rows), _first(_opened(project, rows, top), scope)
     row_of = {project.path_or_id(i): k for k, row in enumerate(rows) for i in row.ids}
     if level in ("file", "folder"):  # imports lead from file to file
-        row_of |= {thing(i).file: k for k, row in enumerate(rows) for i in row.ids}
-    links, red, users = Counter[tuple[int, int]](), Counter[tuple[int, int]](), defaultdict[str, set[int]](set)
+        row_of |= {thing(i).file: k for k, row in enumerate(rows) if "at" not in row.open for i in row.ids}
+    opened = level != "function" and any("at" in row.open for row in rows)
+    links, red, users = Counter[tuple[int, int]](), Counter[tuple[int, int]](), defaultdict[str, set[int | str]](set)
     for a, b, kind, _ in project.links:
         if "calls" in scope and kind not in RUNS:
             continue
@@ -650,7 +689,10 @@ def draw(project: Project, scope: dict[str, str], question: dict[str, str], name
         if user is None:
             continue
         there = thing(b)
-        if kind != EdgeType.IMPORTS and there.file != thing(a).file and not there.test:
+        if opened:  # there a function is counted, not its row: one row stands for many
+            if a in placed and b in placed and a != b and thing(a).kind in SCOPE_KINDS and there.kind in SCOPE_KINDS:
+                users[b].add(a)
+        elif kind != EdgeType.IMPORTS and there.file != thing(a).file and not there.test:
             users[there.file].add(user)
         if used is not None and used != user:
             links[user, used] += 1
@@ -675,14 +717,11 @@ def draw(project: Project, scope: dict[str, str], question: dict[str, str], name
             "label": row.label,
             "sub": row.sub,
             "open": row.open,
-            "size": sum(thing(i).kind in SCOPE_KINDS for i in row.ids)
-            if level != "function" or len(row.ids) > 1
-            else first.end - first.line + 1
-            if "at" in row.open
-            else 0,
+            "size": first.end - first.line + 1 if "at" in row.open else sum(thing(i).kind in SCOPE_KINDS for i in row.ids),
             "code": source.lines(first.file, first.line, min(first.end, first.line + CODE_LINES - 1)) if source else [],
             "hits": len(inside[k]),
             "many": len(row.ids) > 1,
+            "rest": row.rest,
             "names": [{"id": i, "name": thing(i).name, "why": why} for i, why in named.items()],
             "end": bool(mark and mark.ends.intersection(row.ids)),
         }
@@ -704,7 +743,9 @@ def draw(project: Project, scope: dict[str, str], question: dict[str, str], name
         else "",
         "links": sorted([place[a], place[b], n] for (a, b), n in links.items()),
         "red": sorted([place[a], place[b], n] for (a, b), n in red.items()),
-        "base": {"file": base, "by": len(users[base])} if base and len(users[base]) > 1 and level != "function" else None,
+        "base": {"name": thing(base).name if opened else base, "by": len(users[base])}
+        if base and len(users[base]) > 1 and level != "function"
+        else None,
         "groups": sum(group["size"] >= GROUPS_OF for group in project.groups.values()),
         "tests": {"count": sum(s.kind in SCOPE_KINDS for s in tests), "files": len({s.file for s in tests})},
         "outside": _imported(project, scope["in"]) if whole else [],

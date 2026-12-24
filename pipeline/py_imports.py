@@ -8,9 +8,9 @@ answers to its path from the repository root and to every shorter suffix of it.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import PurePosixPath
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from code_intel.constants import NodeKind
 from code_intel.models import Edge, Node
@@ -155,3 +155,45 @@ def _package_dirs(names: Sequence[str], module_file: str) -> list[PurePosixPath]
     if path.parts[-len(names) :] != tuple(names):
         return None
     return [path.parents[len(names) - 2 - k] for k in range(len(names) - 1)]
+
+
+def bound_by_record(rec: Mapping[str, Any]) -> list[str]:
+    """The names one import record binds: each alias or name, or ``a`` for ``import a.b.c``."""
+    pairs = rec.get("names") or []
+    if not pairs:  # ``import a.b.c`` binds ``a``
+        return [rec.get("module_path", "").split(".", 1)[0]]
+    return [pair[1] if len(pair) > 1 and pair[1] else pair[0] for pair in pairs]
+
+
+def imported_name(imp: Mapping[str, Any], name: str) -> str | None:
+    """The name in the imported module that a ``py_imports`` entry binds to ``name`` here (``x as name``), or None."""
+    return next((n for n, alias in imp.get("names") or () if (alias or n) == name), None)
+
+
+_TYPING = frozenset({"typing", "typing_extensions", "collections.abc"})
+
+
+def imported_as(imports: Sequence[Mapping[str, Any]], written: str) -> Iterator[tuple[str, str]]:
+    """Which name of which module outside ``written`` is by the imports of a file: (``functools``, ``wraps``) for ``ft.wraps``; more than one
+    where a star import may bind it, too."""
+    root, _, rest = written.partition(".")
+    for imp in imports:
+        module = imp.get("module_path") or ""
+        if imp.get("dot_count"):
+            continue
+        if imp.get("is_star"):
+            yield module, written
+        elif imp.get("style") != "import":
+            if (original := imported_name(imp, root)) is not None:
+                yield module, f"{original}.{rest}" if rest else original
+        elif rest and root in bound_by_record(imp):
+            plain = root == module.partition(".")[0]
+            if not plain:
+                yield module, rest
+            elif written.startswith(f"{module}."):
+                yield module, written.removeprefix(f"{module}.")
+
+
+def typing_name(imports: Sequence[Mapping[str, Any]], written: str) -> str | None:
+    """The name in ``typing``, ``typing_extensions`` or ``collections.abc`` that ``written`` (``Literal``, ``t.Literal``) is by the imports of a file."""
+    return next((name for module, name in imported_as(imports, written) if module in _TYPING and "." not in name), None)
