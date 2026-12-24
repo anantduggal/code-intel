@@ -1,0 +1,171 @@
+"""Whether a file is Python is asked at one place (pipeline/languages/of_file.py): a program without an ending is, too. Who asks a path for
+``.py`` means something else, and says here what."""
+
+import ast
+from pathlib import Path
+
+import code_intel
+import pipeline
+
+ROOTS = [Path(pipeline.__file__).parent, Path(code_intel.__file__).parent]
+ENDINGS = {".py", ".pyi"}
+BY_NAME = "what an import can name: a file without an ending is no module"
+MODULE = "makes the name of a module from a path, or the path from its name"
+OF_A_LANGUAGE = "a table by ending: who asks it gives the ending of the program's language (as_written, as_text_says)"
+OWN = "a language whose programs all have an ending"
+COLLECTED = "what pytest and unittest collect: files with the ending, and no others"
+WRITTEN = "a word in a text, no file"
+IS_ASKED = "asks for the program, too"
+OF_SYMBOLS = "of files that have symbols in the graph: one without an ending is a program"
+WHY = {
+    "pipeline/languages/of_file.py:is_python_text": "the place itself",
+    "code_intel/review/sources.py:is_python": IS_ASKED,
+    "code_intel/review/config_keys.py:file_type": "of a path alone; who has the revision asks it first",
+    "code_intel/review/anchor.py:__init__": IS_ASKED,
+    "code_intel/review/llm.py:_python_lines": IS_ASKED,
+    "code_intel/skills/source.py:view_of": IS_ASKED,
+    "code_intel/synthesis/module_docs.py:module_doc": IS_ASKED,
+    "pipeline/coupling.py:parse_log": IS_ASKED,
+    "pipeline/fingerprint.py:_is_python_source": IS_ASKED,
+    "code_intel/advanced/tests_for.py:referrers": OF_SYMBOLS,
+    "code_intel/advanced/tests_for.py:run_commands": COLLECTED,
+    "code_intel/advanced/tests_for.py:runner_id": COLLECTED,
+    "code_intel/contextpack/plan.py:_plan_commands": COLLECTED,
+    "code_intel/review/describe.py:_full_name": COLLECTED,
+    "code_intel/mcp/code.py:_parsed_again": OF_SYMBOLS,
+    "code_intel/mcp/tools/impact_answer.py:_is_case": OF_SYMBOLS,
+    "code_intel/synthesis/assembler.py:_python_symbols": OF_SYMBOLS,
+    "code_intel/review/data_sites.py:internal_names": BY_NAME,
+    "code_intel/review/libraries.py:own_names": BY_NAME,
+    "code_intel/review/package_contracts.py:top_modules": BY_NAME,
+    "code_intel/review/removed_uses.py:_candidates": BY_NAME,
+    "pipeline/call_tracer.py:_build_name_to_nodes_index": BY_NAME,
+    "pipeline/dead_code.py:_api_module": BY_NAME,
+    "pipeline/dead_code.py:_module_names_for_file": BY_NAME,
+    "pipeline/frameworks/context.py:_py_modules": BY_NAME,
+    "pipeline/import_resolver.py:_build_file_index": BY_NAME,
+    "pipeline/import_resolver.py:_build_root_packages": BY_NAME,
+    "pipeline/import_resolver.py:_first_paths": BY_NAME,
+    "pipeline/module_roots.py:repo_tops": BY_NAME,
+    "pipeline/name_cascade.py:module_names": BY_NAME,
+    "pipeline/overrides.py:_module_files": BY_NAME,
+    "code_intel/review/describe.py:_tests_of": WRITTEN,
+    "code_intel/review/describe.py:check_description": WRITTEN,
+    "code_intel/review/listed.py:target": WRITTEN,
+    "pipeline/launchers.py:_commands": WRITTEN,
+    "pipeline/launchers.py:_launcher_script": WRITTEN,
+    "pipeline/launchers.py:_python_script": WRITTEN,
+    "code_intel/advanced/spans.py:_SOURCE_EXTS": IS_ASKED,
+    "code_intel/advanced/why.py:_HASH_COMMENT": OF_A_LANGUAGE,
+    "code_intel/constants.py:PYTHON_EXTENSIONS": "the endings themselves",
+    "code_intel/contextpack/plan.py:_django_label": MODULE,
+    "code_intel/explorer/looked_at.py:looked_at": IS_ASKED,
+    "code_intel/freshness/refresh.py:_is_source": "by_language, which asks it, has the programs",
+    "code_intel/freshness/unreadable.py:_unreadable_at": IS_ASKED,
+    "code_intel/mcp/code.py:_fault": OF_A_LANGUAGE,
+    "code_intel/mcp/code.py:_reader": OF_A_LANGUAGE,
+    "code_intel/mcp/tools/dead_code.py:LANGUAGE_OF_SUFFIX": "_is_in, which asks it, asks the node, too",
+    "code_intel/pr/removed.py:_around": IS_ASKED,
+    "code_intel/qa/test_runs.py:run_tests": "the name of a new file",
+    "code_intel/review/blast.py:_name": MODULE,
+    "code_intel/review/checks.py:check_removed_references": OF_A_LANGUAGE,
+    "code_intel/review/checks.py:module_file": BY_NAME,
+    "code_intel/review/class_fields.py:_language": OF_A_LANGUAGE,
+    "code_intel/review/contract_changes.py:_function": IS_ASKED,
+    "code_intel/review/data_sites.py:_grep": IS_ASKED,
+    "code_intel/review/describe.py:_covered": MODULE,
+    "code_intel/review/describe.py:_resolve": WRITTEN,
+    "code_intel/review/listed.py:module_file": BY_NAME,
+    "code_intel/review/package_contracts.py:_module_file": BY_NAME,
+    "code_intel/review/py_names.py:_is_of_another": MODULE,
+    "code_intel/review/refresh.py:_inputs": IS_ASKED,
+    "code_intel/review/removed_uses.py:_submodule": BY_NAME,
+    "code_intel/review/snapshot.py:_code_version": "the files of code-intel itself",
+    "code_intel/review/verify.py:__init__": MODULE,
+    "code_intel/scip/overlay.py:_LANGUAGES": "what the indexers of other tools read: files with an ending",
+    "code_intel/scip/overlay.py:_PYTHON": "what the indexers of other tools read: files with an ending",
+    "code_intel/skills/sites.py:_parsed_extensions": IS_ASKED,
+    "code_intel/freshness/unreadable.py:keep_texts": IS_ASKED,
+    "code_intel/mcp/tools/detect_changes.py:_GRAPH_EXTENSIONS": IS_ASKED,
+    "code_intel/mcp/tools/explain.py:of": IS_ASKED,
+    "code_intel/review/touched.py:source": IS_ASKED,
+    "pipeline/build.py:walk_extensions": IS_ASKED,
+    "pipeline/fingerprint.py:source_states": IS_ASKED,
+    "code_intel/synthesis/module_docs.py:SOURCE_EXTENSIONS": IS_ASKED,
+    "pipeline/call_tracer.py:_submodule": BY_NAME,
+    "pipeline/call_tracer.py:trace_calls": COLLECTED,
+    "pipeline/dead_code.py:_verify_router_mounts": MODULE,
+    "pipeline/file_walker.py:DEFAULT_EXTENSIONS": IS_ASKED,
+    "pipeline/fingerprint.py:reads_it": IS_ASKED,
+    "pipeline/frameworks/context.py:_EXT_LANG": OF_A_LANGUAGE,
+    "pipeline/frameworks/context.py:uses_package": BY_NAME,
+    "pipeline/import_resolver.py:_file_to_module": MODULE,
+    "pipeline/import_resolver.py:_package_holders": MODULE,
+    "pipeline/import_resolver.py:_resolve_relative_import": MODULE,
+    "pipeline/import_resolver.py:_stub_binds": BY_NAME,
+    "pipeline/import_resolver.py:places": BY_NAME,
+    "pipeline/languages/go.py:parse": OWN,
+    "pipeline/languages/java.py:parse": OWN,
+    "pipeline/languages/kotlin.py:parse": OWN,
+    "pipeline/languages/rust.py:parse": OWN,
+    "pipeline/languages/of_file.py:is_python": "the place itself",
+    "pipeline/languages/python.py:extensions": "the ending itself",
+    "pipeline/languages/python_checker.py:_is_taken": MODULE,
+    "pipeline/languages/python_checker.py:file": BY_NAME,
+    "pipeline/package_names.py:_read_named": MODULE,
+    "pipeline/parser.py:_file_to_module": MODULE,
+    "pipeline/unseen_uses.py:_python_files": BY_NAME,
+    "pipeline/unused_imports.py:_python_files": IS_ASKED,
+    "pipeline/unseen_uses.py:_stands_in": BY_NAME,
+    "code_intel/skills/source.py:parse": "view_of, which asks it, has asked the text",
+    "pipeline/call_tracer.py:is_derived_again": IS_ASKED,
+}
+
+
+def _asks(tree: ast.AST) -> list[tuple[ast.AST, str]]:
+    """Each place that names an ending of Python's, or asks a plug-in whether a path is its own, with the function that it stands in, or the
+    name at the top of the file that it is given to. A list of the endings of all languages has them, too."""
+    found, todo = [], [(tree, "")]
+    while todo:
+        node, inside = todo.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            inside = node.name
+        elif isinstance(node, ast.Assign | ast.AnnAssign) and not inside:
+            inside = ast.unparse(node.targets[0] if isinstance(node, ast.Assign) else node.target)
+        named = (
+            isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.removeprefix("**/").removeprefix("*") in ENDINGS
+        )
+        listed = isinstance(node, ast.Name) and node.id == "PYTHON_EXTENSIONS" and isinstance(node.ctx, ast.Load)
+        owned = isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "owns"
+        any_language = isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "all_extensions"
+        if named or listed or owned or any_language:
+            found.append((node, inside))
+        todo += [(child, inside) for child in ast.iter_child_nodes(node)]
+    return found
+
+
+def test_only_these_ask_a_path_for_its_ending() -> None:
+    asked = set()
+    for root in ROOTS:
+        for file in sorted(root.rglob("*.py")):
+            if "tests" not in file.relative_to(root).parts:
+                name = file.relative_to(root.parent).as_posix()
+                asked |= {f"{name}:{inside}" for _, inside in _asks(ast.parse(file.read_text(encoding="utf-8")))}
+    assert asked == WHY.keys()
+
+
+def test_the_guard_sees_each_way_to_ask() -> None:
+    ways = [
+        'p.endswith(".py")',
+        'p.endswith((".rs", ".py"))',
+        "p.endswith(PYTHON_EXTENSIONS)",
+        'Path(p).suffix == ".py"',
+        'suffix(p) in ("", ".py")',
+        'extension == ".py"',
+        'EXTENSIONS = {".ts", ".py"}',
+        'lines_with(repo, sha, names, "*.py")',
+        "plugin.owns(p)",
+        "suffix(p) in all_extensions()",
+    ]
+    assert [len(_asks(ast.parse(way))) for way in ways] == [1] * len(ways)
+    assert not _asks(ast.parse('p.endswith("__init__.py")'))

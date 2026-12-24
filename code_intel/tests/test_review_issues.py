@@ -207,8 +207,9 @@ def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_cont
     assert "- shop/api.py:5: return total(items) + 1" in plain and "code-intel" not in plain
 
 
-def test_the_callers_in_the_question_come_from_one_search_however_many_functions_change(shop, monkeypatch):
-    """It was one search a changed function, each through every Python file, for the first forty lines alone."""
+def test_the_callers_in_the_question_come_from_two_searches_however_many_functions_change(shop, monkeypatch):
+    """It was one search a changed function, each through every Python file, for the first forty lines alone. Now one goes through the files
+    with the ending, and one through those without any."""
     from code_intel.review import word_search
 
     shop.write("shop/cart.py", "".join(f"def f_{n}(x):\n    return x\n\n\n" for n in range(60)))
@@ -228,7 +229,7 @@ def test_the_callers_in_the_question_come_from_one_search_however_many_functions
     assert rows == [
         "- shop/use.py:6: return f_1(1) + f_7(f_1(2))"
     ]  # as it stands in the folder; the diff shows the import, moved to line 2
-    assert searches.count("grep") == 1
+    assert searches.count("grep") == 2
 
 
 def test_codex_names_places_and_the_review_puts_the_code_beside_them(shop, monkeypatch):

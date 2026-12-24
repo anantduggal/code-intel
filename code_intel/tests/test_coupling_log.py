@@ -41,10 +41,10 @@ def parse_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 def test_each_commit_keeps_its_python_files_and_counts_all_of_them(parse_log) -> None:
-    # bin/happy ends in "py", not ".py": counted, not kept
+    # bin/happy has no ending: it may be a program in Python, which the graph knows
     text = "\n".join([head("a1"), "", "pkg/core.py", "README.md", "bin/happy", "pkg/util.py", head("b2", author="Bo"), "", "setup.cfg"])
     assert parse_log(text) == [
-        _CommitRecord("a1", "2026-01-02T03:04:05+00:00", "Ada", ["pkg/core.py", "pkg/util.py"], 4),
+        _CommitRecord("a1", "2026-01-02T03:04:05+00:00", "Ada", ["pkg/core.py", "bin/happy", "pkg/util.py"], 4),
         _CommitRecord("b2", "2026-01-02T03:04:05+00:00", "Bo", [], 1),
     ]
 
@@ -77,7 +77,7 @@ def test_missing_fields_read_as_empty(parse_log) -> None:
 
 def test_only_a_line_that_starts_with_the_marker_opens_a_commit(parse_log) -> None:
     text = "\n".join([head("a1"), " COMMIT\x00x\x00y\x00z", "notes/COMMIT.py"])
-    assert parse_log(text) == [_CommitRecord("a1", "2026-01-02T03:04:05+00:00", "Ada", ["notes/COMMIT.py"], 2)]
+    assert parse_log(text) == [_CommitRecord("a1", "2026-01-02T03:04:05+00:00", "Ada", ["COMMIT\x00x\x00y\x00z", "notes/COMMIT.py"], 2)]
 
 
 def test_commits_keep_the_order_git_printed_even_when_their_dates_do_not(parse_log) -> None:
@@ -95,14 +95,14 @@ def test_files_keep_the_order_git_printed_and_repeats_count(parse_log) -> None:
     assert parse_log("\n".join([head("a1"), "z.py", "a.py", "a.py"])) == [_CommitRecord("a1", DATE, "Ada", ["z.py", "a.py", "a.py"], 3)]
 
 
-def test_only_names_ending_in_dot_py_are_kept(parse_log) -> None:
+def test_of_names_with_an_ending_only_dot_py_is_kept(parse_log) -> None:
     text = "\n".join([head("a1"), "a.pyi", "b.pyc", "c.pyx", "d.py.bak", "E.PY", "f.py"])
     assert parse_log(text) == [_CommitRecord("a1", DATE, "Ada", ["f.py"], 6)]
 
 
 def test_a_file_whose_name_starts_with_commit_is_a_file(parse_log) -> None:
     text = "\n".join([head("a1"), "COMMITTERS", "COMMIT.py", "b.py"])
-    assert parse_log(text) == [_CommitRecord("a1", DATE, "Ada", ["COMMIT.py", "b.py"], 3)]
+    assert parse_log(text) == [_CommitRecord("a1", DATE, "Ada", ["COMMITTERS", "COMMIT.py", "b.py"], 3)]
 
 
 def test_windows_line_ends_are_read(parse_log) -> None:

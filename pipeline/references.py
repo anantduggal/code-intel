@@ -36,6 +36,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.frameworks import tsast
+from pipeline.languages.of_file import is_python
 from pipeline.module_roots import foreign_roots, repo_tops
 from pipeline.parse_cache import cached_parse
 from pipeline.source import read_source
@@ -112,7 +113,7 @@ def _python_sources(
     graph: KnowledgeGraph, repo_path: Path, changed_files: set[str] | None
 ) -> Iterator[tuple[Node, bytes]]:
     for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue

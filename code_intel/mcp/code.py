@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.fingerprint import BuildManifest
+from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.source import python_tree
 from search.text_repr import resolve_source_path, resolve_source_paths
 
@@ -107,7 +108,7 @@ class Source:
                 node.parameters,
             )
             row = again
-        return row if path is None or not there or _is_certain(path.read_bytes(), path.suffix, row) else None
+        return row if path is None or not there or _is_certain(source := path.read_bytes(), _ending(path, source), row) else None
 
     def why_gone(self, row: Row) -> str:
         """Why :meth:`now` finds no symbol, and where it was."""
@@ -115,7 +116,8 @@ class Source:
         was = f"In the last build it began at line {row[_LINE]}."
         if path is None or not path.is_file():
             return f"{row[_PATH]} is not there as a file of the project now. {was}"
-        fault = _fault(path.read_bytes(), path.suffix)
+        source = path.read_bytes()
+        fault = _fault(source, _ending(path, source))
         if fault is not None:
             return f"{row[_PATH]}: its parser cannot read line {fault}, so which lines are the code of this is not certain. {was}"
         return f"{row[_PATH]} does not have it as the file is now. {was}"
@@ -127,7 +129,7 @@ class Source:
             return None
         first, last = row[_LINE], row[_END] or row[_LINE]
         source = path.read_bytes()
-        first = _with_head(source, path.suffix, first, last)
+        first = _with_head(source, _ending(path, source), first, last)
         return Code(row[_PATH], first, _lines(source)[first - 1 : last])
 
     def lines_of(self, file_paths: Collection[str]) -> dict[str, list[str]]:
@@ -143,13 +145,18 @@ class Source:
         return {path for path, place in found.items() if self._manifest.changed_since_build(path, place) is True}
 
 
+def _ending(path: Path, source: bytes) -> str:
+    """The ending of a file, or that of its language where it has none."""
+    return suffix(as_text_says(path.name, source))
+
+
 def _parsed_again(node_id: str, root: Path, name: str) -> Symbol | None:
     """The symbol in its file as it is now, by the build's parser."""
     from code_intel.review.touched import parsed_files  # here: only an edited file needs the parsers, half a second to load
     from pipeline.parser import extract_file_symbols
 
     node = parsed_files(root, [name]).get_node(node_id)
-    if node is None and name.endswith(".py"):  # a build leaves out a file with a syntax error
+    if node is None and suffix(name) in ("", ".py"):  # a build leaves out a file with a syntax error
         symbols = extract_file_symbols(root, name, broken=True)
         node = next((symbol for symbol in symbols[0] if symbol.id == node_id), None) if symbols is not None else None
     return node

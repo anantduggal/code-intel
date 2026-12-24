@@ -214,7 +214,7 @@ def _shown(snap, path: str, lines: list[int], models: frozenset[str], *, removed
 
 def _model_lines(snap, path: str, models: frozenset[str]) -> set[int]:
     """The lines of *path* that declare fields of a data-model class (its class-level statements, not its methods)."""
-    if not path.endswith(".py"):
+    if not snap.is_python(path):
         return set()
     try:
         tree = python_tree("\n".join(snap.lines(path)))

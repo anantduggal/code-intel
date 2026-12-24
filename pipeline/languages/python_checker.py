@@ -28,6 +28,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.scratch import scratch_folder, stop_waits
 from pipeline.checker import Answers, Declaration, Span, native_program
+from pipeline.languages.of_file import is_python
 from pipeline.parse_cache import cached_parse
 from pipeline.repo_files import noted
 from pipeline.source import read_source
@@ -171,7 +172,7 @@ def _toml(texts: list[str]) -> str:
 def ask_ahead(graph: KnowledgeGraph, root: Path, there: set[str], gone: set[str]) -> PythonAnswers | None:
     """For an update of a graph that has no answers, as pyrefly gave none when it was made: what it says now of every Python file, with those
     that have come or changed since (``there``), without those that are ``gone``. None again: a full build would get no more."""
-    project = frozenset((_python_files(graph) | {path for path in there if path.endswith(".py")}) - gone)
+    project = frozenset((_python_files(graph) | there) - gone)
     answers = ask(root, project)
     return None if answers is None else replace(answers, project=project)
 
@@ -218,7 +219,7 @@ def _forget(graph: KnowledgeGraph) -> set[str]:
 
 
 def _python_files(graph: KnowledgeGraph) -> set[str]:
-    return {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.endswith(".py")}
+    return {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and is_python(n)}
 
 
 def _importers(graph: KnowledgeGraph, files: Iterable[str]) -> set[str]:

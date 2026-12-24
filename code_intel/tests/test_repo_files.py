@@ -79,6 +79,8 @@ TOUCHES_FILES = {
     "pipeline/fingerprint.py:source_states",  # the watcher itself: whether a name asked for is a folder that git does not list
     "pipeline/frameworks/stage.py:repo_sections",
     "pipeline/languages/cfamily.py:read",
+    "pipeline/languages/of_file.py:_program_of",  # the first line of a file without an ending, asked in every walk and every update
+    "pipeline/languages/of_file.py:ask",
     "pipeline/launchers.py:_read",
     "pipeline/package_names.py:read_small",
     "pipeline/scan.py:build_scan_context",
