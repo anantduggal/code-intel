@@ -16,6 +16,8 @@ import yaml
 
 from code_intel.review.price import load_prices
 
+pytestmark = pytest.mark.measuring
+
 ROOT = Path(__file__).resolve().parents[2]
 AB = ROOT / "eval" / "agent_ab"
 sys.path.insert(0, str(AB))

@@ -45,7 +45,7 @@ many it dropped.
 ## How it works
 
 1. **Resolve both ends** (see above).
-2. **Bidirectional breadth-first search.** It runs one batched Cypher query per level, and always grows the smaller
+2. **Bidirectional breadth-first search.** It runs one batched query per level, and always grows the smaller
    frontier. A hub at either end therefore costs one level, not the whole graph. The search stops at the shortest
    path length plus 2 hops, or at `--max-hops`.
 3. **List the paths best-first** over the edges the search saw: fewest hops first, then highest confidence (the

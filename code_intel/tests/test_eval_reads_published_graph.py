@@ -17,6 +17,8 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 
+pytestmark = pytest.mark.measuring
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

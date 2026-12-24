@@ -1,0 +1,1 @@
+Rust files under an inline module with a path attribute are read as modules of the crate that declares them, so their calls into other crates are linked.

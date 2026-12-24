@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.dead_code import dead_code_data, format_dead_code
 from code_intel.tests.graph_fixture import build_python_graph
@@ -69,7 +69,7 @@ def test_a_method_of_a_dead_class_whose_name_is_read_elsewhere_is_unreachable(tm
 
 def test_the_tool_lists_the_unreachable_tier_after_the_confirmed_one(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path / "repo", {"shop/legacy.py": LEGACY, "shop/app.py": APP})
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     data = dead_code_data(db)
@@ -83,9 +83,9 @@ def test_the_tool_lists_the_unreachable_tier_after_the_confirmed_one(tmp_path: P
     assert "_Only dead code refers to these: delete them together with it._" in out
 
 
-def _loaded(tmp_path: Path, files: dict[str, str]) -> KuzuAdapter:
+def _loaded(tmp_path: Path, files: dict[str, str]) -> GraphStore:
     graph = build_python_graph(tmp_path / "repo", files)
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     return db

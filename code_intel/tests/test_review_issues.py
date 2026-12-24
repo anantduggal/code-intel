@@ -225,9 +225,9 @@ def test_the_callers_in_the_question_come_from_one_search_however_many_functions
     assert done.exit_code == 0, done.stderr
     told = calls[0]["prompt"].partition("(git grep")[2]
     rows = [line for line in told.splitlines() if line.startswith("- ")]
-    use = "return f_1(1) + f_7(f_1(2))"
-    names = "from shop.cart import f_1, f_7"
-    assert rows[:4] == [f"- shop/use.py:2: {names}", f"- shop/use.py:6: {use}"] * 2  # as they stand in the folder
+    assert rows == [
+        "- shop/use.py:6: return f_1(1) + f_7(f_1(2))"
+    ]  # as it stands in the folder; the diff shows the import, moved to line 2
     assert searches.count("grep") == 1
 
 

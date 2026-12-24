@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
+from pipeline.languages.base import uses_are_resolved
 from pipeline.languages.rust import Module
 from pipeline.languages.rust_macros import AttributeMacros
 from pipeline.source import read_source
@@ -329,6 +330,7 @@ def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
         macros=AttributeMacros(st, graph, root),
     )
     stats: Counter = Counter()
+    judged: set[str] = set()
     for node_id, item in st.items.items():
         node = graph.get_node(node_id)
         if node is None or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or item.kind == "macro":
@@ -339,6 +341,8 @@ def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
             if unsure is not None:
                 node.metadata["dead_code_unsure"] = unsure
         stats[_mark(node, reason)] += 1
+        judged.add(node.file_path)
+    uses_are_resolved(graph, judged)
     return stats
 
 

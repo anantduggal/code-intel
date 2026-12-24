@@ -347,15 +347,16 @@ def held(root: Path, names: Iterable[str]) -> list[str]:
     return [n for n in names if n not in left]
 
 
-def left_out(roots: Iterable[Path | None], verbose: bool = False, refused: Iterable[Path] = ()) -> str:
+def left_out(roots: Iterable[Path | None], scanner: Scanner, verbose: bool = False, refused: Iterable[Path] = ()) -> str:
     """The line that names what a build of *roots* did not read for the reason in ``LINKED``, all of it when
-    *verbose*; "" when there is nothing. *refused*: what its stages asked for besides the files git holds."""
+    *verbose*; "" when there is nothing. *scanner*: the build's, which has listed the files. *refused*: what its stages asked for
+    besides the files git holds."""
     names: list[str] = []
     present = [r for r in roots if r is not None and r.is_dir()]
     rest = list(refused)
     for root in present:
         try:
-            out = leads_out(root, _source_files(root))
+            out = scanner.led_out(root)
         except (OSError, subprocess.CalledProcessError):
             out = []  # not a git repository: the walk of it says so
         out += sorted({p.relative_to(root).as_posix() for p in rest if p.is_relative_to(root)}.difference(out))
@@ -381,6 +382,7 @@ class Scanner:
 
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
+        self._out: dict[Path, list[str]] = {}
         self._led: dict[Path, dict[str, tuple[str, bool]]] = {}
         self._ignored: dict[Path, set[str]] = {}
         self._states: dict[Path, FileState | None] = {}
@@ -393,8 +395,14 @@ class Scanner:
             names = _source_files(key)
             led = _followed(key, names)
             self._led[root] = led
+            self._out[key] = [f for f in names if f in led and led[f][1]]
             self._cache[key] = [f for f in names if f not in led or not led[f][1]]
         return self._cache[key]
+
+    def led_out(self, root: Path) -> list[str]:
+        """The files under *root* that a link takes out: not among :meth:`files`."""
+        self.files(root)
+        return list(self._out[root.resolve()])
 
     def leads_out(self, root: Path, name: str) -> bool:
         """Whether :func:`leads_out` names *name*. git is asked once for each place to which a link leads: a file may

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, cast
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.mcp.formatting import format_symbol_table
 from code_intel.mcp.tools.coupling import format_coupling
 
@@ -18,10 +18,10 @@ class FakeAdapter:
         self.queries: list[str] = []
         self.params: list[dict[str, Any]] = []
 
-    def query(self, cypher: str, parameters: dict[str, Any] | None = None) -> list[list[Any]]:
-        self.queries.append(cypher)
+    def query(self, sql: str, parameters: dict[str, Any] | None = None) -> list[list[Any]]:
+        self.queries.append(sql)
         self.params.append(parameters or {})
-        if "count(n)" in cypher:
+        if "count(*)" in sql:
             return [] if self.nodes is None else [[self.nodes]]
         return self.pairs
 
@@ -29,7 +29,7 @@ class FakeAdapter:
 def coupling(adapter: FakeAdapter, header: str = "", **options: Any) -> str:
     """The coupling reply for ``a.py`` from the fake graph, with only the options given (so format_coupling's defaults
     are what the other calls test). The cast is safe: format_coupling only calls ``query``."""
-    return format_coupling(cast("KuzuAdapter", adapter), "a.py", header, **options)
+    return format_coupling(cast("GraphStore", adapter), "a.py", header, **options)
 
 
 def pair(other: str, score: float, count: int = 2, commits: list[str] | None = None) -> list[Any]:
@@ -86,7 +86,7 @@ def test_the_file_is_counted_by_its_exact_path_and_the_scope_reaches_the_couplin
     plain, scoped = FakeAdapter(nodes=1), FakeAdapter(nodes=1)
     coupling(plain, scope=None)
     coupling(scoped, scope="fe")
-    assert plain.queries[0] == "MATCH (n:CodeNode) WHERE n.file_path = $fp RETURN count(n)"
+    assert plain.queries[0] == "SELECT count(*) FROM CodeNode WHERE file_path = :fp"
     assert plain.params[0] == {"fp": "a.py"}
     assert plain.queries[1] != scoped.queries[1] and len(scoped.params[1]) > len(plain.params[1])
 

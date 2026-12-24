@@ -8,11 +8,15 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from code_intel.scip.decode import DEFINITION, Document, Occurrence, ScipIndex, SymbolInfo
 from eval import scip_oracle as so
 from eval.oracle.kotlin_scip import KotlinProfile, expect_actual_halves
+
+pytestmark = pytest.mark.measuring
 
 PKG = "scip-java maven . . shop/"
 SOURCE = textwrap.dedent("""\

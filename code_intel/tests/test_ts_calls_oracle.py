@@ -15,6 +15,8 @@ import pytest
 
 from eval.oracle.ts_truth import load_truth
 
+pytestmark = pytest.mark.measuring
+
 WALKER = Path(__file__).resolve().parents[2] / "eval" / "oracle" / "ts_calls_oracle.mjs"
 
 FILES = {

@@ -11,7 +11,8 @@ import subprocess
 from collections.abc import Callable
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore, among, by_place
+from code_intel.git_settings import without_writing
 from code_intel.gitref import BadRef, bad_ref_message, check_ref, check_repository
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
@@ -66,13 +67,8 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
     cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD" if ref is None else ref]
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        with without_writing(repo_path) as env:
+            result = subprocess.run(cmd, cwd=repo_path, env=env, capture_output=True, text=True, timeout=30)
     except (subprocess.SubprocessError, OSError):
         return []
 
@@ -83,20 +79,17 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
     return [f for f in result.stdout.strip().splitlines() if f]
 
 
-def _map_files_to_nodes(adapter: KuzuAdapter, file_paths: list[str]) -> list[dict[str, Any]]:
+def _map_files_to_nodes(adapter: GraphStore, file_paths: list[str]) -> list[dict[str, Any]]:
     """Query graph for all symbols defined in the changed files."""
     rows = adapter.query(
-        "MATCH (n:CodeNode) "
-        "WHERE n.file_path IN $files "
-        "AND n.kind IN ['Function', 'Class', 'Method'] "
-        "RETURN n.id, n.name, n.kind, n.file_path, n.start_line "
-        "ORDER BY n.file_path, n.start_line, n.id",
+        f"SELECT id, name, kind, file_path, start_line FROM CodeNode WHERE file_path {among('files')} "
+        f"AND kind IN ('Function', 'Class', 'Method') ORDER BY {by_place()}",
         {"files": file_paths},
     )
     return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4]} for r in rows]
 
 
-def _map_changes(adapter: KuzuAdapter, changed: list[str], scope: ScopeType) -> tuple[list[dict[str, Any]], list[str]]:
+def _map_changes(adapter: GraphStore, changed: list[str], scope: ScopeType) -> tuple[list[dict[str, Any]], list[str]]:
     """The symbols defined in the changed files the scope keeps, and the changed files no symbol was mapped to.
 
     Only files some language reads can map to symbols, and the scope narrows those. So a changed file no language
@@ -164,7 +157,7 @@ def _unmapped_lines(files: list[str]) -> list[str]:
 
 
 def format_detect_changes(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str,
     ref: str | None,
     staleness_header: str,
@@ -174,7 +167,7 @@ def format_detect_changes(
     """Map git diff to graph nodes showing which symbols changed.
 
     Args:
-        adapter: KuzuAdapter for Cypher graph queries.
+        adapter: The stored graph.
         repo_path: Path to the git repository root.
         ref: Git ref to diff against, or None for working tree changes.
         staleness_header: Pre-formatted staleness warning (may be empty).

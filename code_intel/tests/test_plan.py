@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -18,7 +17,7 @@ from code_intel.cli import cli
 from code_intel.contextpack.callers import direct_callers
 from code_intel.contextpack.history import past_fixes
 from code_intel.contextpack.plan import _checks
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.graph_fixture import build_python_graph
 from search.build import write_search_indexes
@@ -51,7 +50,7 @@ def shop(tmp_path_factory: pytest.TempPathFactory) -> Path:
     sha = _commit(root, "Fix discount_rate for large orders\n\nWe cap the rebate because totals cannot be negative.")
     index = root / ".code-intel"
     index.mkdir()
-    with KuzuAdapter(index / "graph.db") as adapter:
+    with GraphStore(index / "graph.db") as adapter:
         adapter.init_db()
         adapter.bulk_load(graph)
     write_search_indexes(graph, index, generate_text_representations(graph), source_roots={"": root})
@@ -62,7 +61,7 @@ def shop(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _cli(shop: Path, *args: str) -> str:
     result = CliRunner().invoke(cli, ["plan", "--repo", str(shop), *args], catch_exceptions=False)
     assert result.exit_code == 0, result.output
-    return result.output
+    return result.stdout
 
 
 def test_plan_cites_actual_function_call_site_test_and_fix(shop: Path):
@@ -80,7 +79,7 @@ def test_plan_cites_actual_function_call_site_test_and_fix(shop: Path):
 
 
 def test_shared_caller_is_impact_for_both_proposed_changes(shop: Path):
-    with KuzuAdapter(shop / ".code-intel/graph.db") as adapter:
+    with GraphStore(shop / ".code-intel/graph.db") as adapter:
         adapter.init_db(read_only=True)
         impacts = direct_callers(adapter, ["prices.py:tax:Function", "prices.py:discount_rate:Function"])
     assert [[call.name for call in group] for group in impacts] == [["checkout"], ["checkout"]]
@@ -164,7 +163,7 @@ def test_mcp_is_opt_in_and_matches_cli(shop: Path):
     assert enabled_advanced_tools(shop, env={"CODE_INTEL_TOOLS": "core,plan"}) == ["plan"]
     db = shop / ".code-intel/graph.db"
     cli_text = _cli(shop, "discount_rate")
-    with KuzuAdapter(db) as adapter:
+    with GraphStore(db) as adapter:
         adapter.init_db(read_only=True)
         mcp = FastMCP(name="test")
         assert register_advanced_tools(mcp, adapter, str(shop), enabled=["plan"], db_path=db) == ["plan"]
@@ -179,8 +178,7 @@ def test_published_revision_keeps_graph_search_and_history_together(shop: Path, 
     from eval.contextpack.plans import predict
 
     store = RevisionStore(tmp_path)
-    staging = store.stage(seed_from=shop / ".code-intel")
-    shutil.copyfile(shop / ".code-intel" / "graph.db", staging / "graph.db")
+    staging = store.stage(seed_from=shop / ".code-intel", seed_db=True)
     sha = json.loads((staging / "manifest.json").read_text())["be_commit_sha"]
     published = store.publish(staging, sha)
     db = tmp_path / "graph.db"
@@ -189,7 +187,7 @@ def test_published_revision_keeps_graph_search_and_history_together(shop: Path, 
     assert _cli(shop, issue, "--db", str(db)) == expected
     result = predict({"task": "published", "base_commit": sha, "repo": str(shop), "db": str(db), "issue": issue})
     assert result["plan"]["fixes"][0]["sha"] == sha
-    with KuzuAdapter(published.path / "graph.db") as adapter:
+    with GraphStore(published.path / "graph.db") as adapter:
         adapter.init_db(read_only=True)
         mcp = FastMCP(name="test")
         register_advanced_tools(mcp, adapter, str(shop), enabled=["plan"], db_path=db)
@@ -198,28 +196,6 @@ def test_published_revision_keeps_graph_search_and_history_together(shop: Path, 
         out = asyncio.run(mcp.call_tool("plan", {"issue": issue}))
         text = "".join(getattr(c, "text", "") for c in (out[0] if isinstance(out, tuple) else out))
         assert text == expected.strip()
-
-
-def test_score_counts_boundary_overlap_once_and_keeps_added_tests_in_denominator():
-    from eval.contextpack.plans import score
-
-    task = {"task": "boundary", "base_commit": "same"}
-    target = {"file": "prices.py", "name": "price", "start": 3, "end": 5}
-    plan = {"targets": [target, dict(target, start=5, end=6, name="sale")], "tests": [{"file": "test_old.py"}]}
-    gold = dict(
-        task,
-        hunks=[{"path": "prices.py", "start": 5, "end": 5}, {"path": "other.py", "start": 3, "end": 5}],
-        funcs=["prices.py:price", "other.py:total"],
-        files=["prices.py", "other.py"],
-        test_files=["test_old.py", "test_added.py"],
-    )
-    metrics = score(dict(task, plan=plan), gold)["metrics"]
-    assert metrics["precision@5"] == 2 / 5 and metrics["recall@5"] == 1 / 2
-    assert metrics["test_recall"] == 1 / 2 and metrics["func@5"] == 0
-    assert score(dict(task, error="TimeoutExpired"), gold)["metrics"]["recall@5"] == 0
-    assert score(task, dict(gold, test_files=[]))["metrics"]["test_recall"] is None
-    with pytest.raises(ValueError, match="Mismatched"):
-        score(task, dict(gold, base_commit="different"))
 
 
 def test_recent_unrelated_fix_does_not_hide_similar_older_change(tmp_path: Path):
@@ -236,32 +212,13 @@ def test_recent_unrelated_fix_does_not_hide_similar_older_change(tmp_path: Path)
 
 
 def test_unknown_index_is_reported_as_mcp_error(shop: Path, tmp_path: Path):
-    with KuzuAdapter(shop / ".code-intel/graph.db") as adapter:
+    with GraphStore(shop / ".code-intel/graph.db") as adapter:
         adapter.init_db(read_only=True)
         mcp = FastMCP(name="test")
         register_advanced_tools(mcp, adapter, str(shop), enabled=["plan"], db_path=tmp_path / "graph.db")
         error = asyncio.run(mcp.call_tool("plan", {"issue": "discount_rate"}))
         assert getattr(error, "isError", False)
         assert getattr(error, "structuredContent", {})["status"] == "index_missing"
-
-
-def test_scoring_removes_only_the_declared_mount_and_preserves_constructors():
-    from eval.contextpack.plans import score
-
-    keys = {"task": "nested", "base_commit": "a"}
-    gold = dict(
-        keys,
-        files=["frontend/a.ts"],
-        funcs=["frontend/a.ts:Box.__init__"],
-        test_files=["frontend/a.test.ts"],
-        hunks=[{"path": "frontend/a.ts", "start": 5, "end": 5}],
-    )
-    target = {"file": "frontend/frontend/a.ts", "name": "Box", "start": 4, "end": 6}
-    plan = {"targets": [target], "tests": [{"file": "frontend/frontend/a.test.ts"}]}
-    assert score(dict(keys, plan=plan), gold)["metrics"]["file@5"] == 0
-    metrics = score(dict(keys, plan=plan, mount="frontend/"), gold)["metrics"]
-    assert metrics["func@5"] == 0
-    assert metrics["file@5"] == metrics["test_recall"] == metrics["point@1"] == 1
 
 
 def test_adjacent_js_suite_is_only_suggested_if_present(tmp_path: Path):

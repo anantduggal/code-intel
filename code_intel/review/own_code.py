@@ -12,9 +12,8 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from tree_sitter import Parser
-
-from pipeline.ts_parser import _TS_EXTENSIONS, _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+from pipeline.ts_components import markup_lines
+from pipeline.ts_parser import _TS_EXTENSIONS, parse_file
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -119,12 +118,11 @@ def module_level_lines(source: bytes) -> set[int]:
 
 def quiet_lines(path: str, source: bytes) -> set[int]:
     """The lines of a TS/JS file that hold no code: comments alone, or nothing. Empty for any other file."""
-    suffix = PurePosixPath(path).suffix
-    if suffix not in _TS_EXTENSIONS:
+    if PurePosixPath(path).suffix not in _TS_EXTENSIONS:
         return set()
-    tree = Parser(TS_LANGUAGE if suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE).parse(source)
-    code: set[int] = set()
-    stack: list[Any] = [tree.root_node]
+    parsed = parse_file(path, source)
+    code = markup_lines(source, parsed.source) if parsed.code is not None else set[int]()
+    stack: list[Any] = [parsed.tree.root_node]
     while stack:
         node = stack.pop()
         if node.type == "comment":

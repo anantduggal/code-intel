@@ -1,0 +1,2 @@
+The graph is stored in SQLite. A database of an earlier version is in another form and cannot be read or updated, so it is
+built new once.

@@ -10,6 +10,8 @@ import pytest
 
 from eval.review import shown_events as se
 
+pytestmark = pytest.mark.measuring
+
 END = se.TO_END
 
 

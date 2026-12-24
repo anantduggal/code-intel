@@ -3,8 +3,8 @@
 Uses ``git ls-files -z`` as the authoritative source for tracked files,
 leaves out what is no source (``source_files``) and returns a populated :class:`~code_intel.graph.KnowledgeGraph`.
 
-All node IDs use the ``frontend/{relative_path}`` prefix so that KuzuDB
-queries can scope to the frontend repo via ``WHERE n.id STARTS WITH 'frontend/'``.
+All node IDs use the ``frontend/{relative_path}`` prefix so that
+queries can scope to the frontend repo by the start of the id.
 """
 
 from __future__ import annotations
@@ -23,13 +23,14 @@ from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
 from pipeline.scan import tracked_files
 from pipeline.source import read_source
+from pipeline.ts_components import COMPONENT_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
-# TypeScript and plain JavaScript (ES modules, CommonJS, JSX) share one walker, parser and resolver.
+# TypeScript and plain JavaScript (ES modules, CommonJS, JSX) share one walker, parser and resolver, also in a Vue or Svelte component.
 TS_ONLY_EXTENSIONS: frozenset[str] = frozenset({".ts", ".tsx", ".mts", ".cts"})
 JS_EXTENSIONS: frozenset[str] = frozenset({".js", ".jsx", ".mjs", ".cjs"})
-_TS_EXTENSIONS: frozenset[str] = TS_ONLY_EXTENSIONS | JS_EXTENSIONS
+_TS_EXTENSIONS: frozenset[str] = TS_ONLY_EXTENSIONS | JS_EXTENSIONS | COMPONENT_EXTENSIONS
 
 # Test files by the JS ecosystem's conventions (jest, vitest, mocha): a .test/.spec/.test-d suffix, a folder named
 # __tests__ or __mocks__, or a test / tests folder outside src/ (a package's or repository's test root, as in jotai's tests/).

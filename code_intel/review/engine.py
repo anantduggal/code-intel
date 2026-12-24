@@ -19,6 +19,7 @@ from code_intel.review.checks import (
     build_context,
     changed_symbols,
     is_test_path,
+    missing_tags_note,
     run_checks,
 )
 from code_intel.review.config_keys import check_config_keys
@@ -243,6 +244,8 @@ def review_snapshots(
     report.notes += parsed.notes
     if check_undoes_recent_fix in checks and (note := cut_history_note(ctx)):
         report.notes.append(note)
+    if note := missing_tags_note(ctx):
+        report.notes.append(note)
     if _has_non_python_code(report):
         report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
                             "indexed language")
@@ -294,7 +297,7 @@ def _stats(bsnap: Snapshot, hsnap: Snapshot, ctx: Context, report: Report, timin
 
 
 def _has_non_python_code(report: Report) -> bool:
-    return any(f["path"].endswith((".ts", ".tsx", ".js", ".jsx", ".go")) for f in report.files)
+    return any(f["path"].endswith((".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".go")) for f in report.files)
 
 
 UNIT_MAX_LINES = 300

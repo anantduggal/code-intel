@@ -282,6 +282,7 @@ class KotlinPlugin(BaseLanguagePlugin):
     shares_code_with = frozenset({"java"})
     maturity = "L1"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"import"})
 
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)

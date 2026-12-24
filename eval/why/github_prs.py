@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 
 from code_intel.advanced.why import why
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 
 
 def pulls(slug: str, sha: str) -> list[dict]:
@@ -39,7 +39,7 @@ def pulls(slug: str, sha: str) -> list[dict]:
 
 def main() -> None:
     db, git_dir, slug, eval_out, n, seed, out = sys.argv[1:8]
-    a = KuzuAdapter(Path(db))
+    a = GraphStore(Path(db))
     a.init_db(read_only=True)
     sample = json.loads(Path(eval_out).with_suffix(".sample.json").read_text())
     shown: dict[str, int | None] = {}

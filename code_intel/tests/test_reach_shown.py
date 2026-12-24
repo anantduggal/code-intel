@@ -13,6 +13,8 @@ from code_intel.review.engine import review
 from code_intel.review.reach import reach_context
 from eval.review import reach_shown
 
+pytestmark = pytest.mark.measuring
+
 # _add sits far above total, so the diff's 3 context lines do not show it; checkout is 400 lines long, so its block is
 # cut after about 100 of them.
 CART = "def _add(items):\n    return sum(items)\n" + "\n\nLIMIT = 1\n" * 4 + "\n\ndef total(items):\n    return _add(items)\n"

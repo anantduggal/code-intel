@@ -1,9 +1,10 @@
-"""Security batch S1: each test replays a reproduced exploit against the cypher tool, the HTTP bridge or `serve`."""
+"""Security batch S1: each test replays a reproduced exploit against the tool that takes a query, the HTTP bridge or `serve`."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,8 @@ from fastapi.testclient import TestClient
 from mcp.types import CallToolResult
 
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import BadQuestion, GraphStore
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.tools.cypher import format_cypher, validate_read_query
 from code_intel.models import Node
 
 LOCAL = "http://127.0.0.1:8000"
@@ -36,7 +36,7 @@ def db(tmp_path: Path) -> Path:
                         file_path="shop/cart.py", start_line=3, end_line=9, docstring="original docstring"))
     path = tmp_path / "repo" / ".code-intel" / "graph.db"
     path.parent.mkdir(parents=True)
-    writer = KuzuAdapter(path)
+    writer = GraphStore(path)
     writer.init_db()
     writer.bulk_load(graph)
     writer.close()
@@ -51,116 +51,123 @@ def canary(tmp_path: Path) -> Path:
 
 
 def _docstring(db: Path) -> str:
-    reader = KuzuAdapter(db)
+    reader = GraphStore(db)
     reader.init_db(read_only=True)
     try:
-        return reader.query("MATCH (n:CodeNode) WHERE n.id = 'shop/cart.py:checkout:Function' RETURN n.docstring")[0][0]
+        return reader.query("SELECT docstring FROM CodeNode WHERE id = 'shop/cart.py:checkout:Function'")[0][0]
     finally:
-        reader._conn.close()
-        reader._db.close()
+        reader.close()
 
 
-# -- the validator ----------------------------------------------------------------------------------------------
+# -- exploit 1: the tool that takes a query read and wrote arbitrary files -----------------------------------------
 
 @pytest.mark.parametrize(
     "query",
     [
-        "MATCH (n:CodeNode) RETURN n.id",
-        "OPTIONAL MATCH (n:CodeNode) RETURN count(n)",
-        "WITH 1 AS x RETURN x",
-        "UNWIND [1, 2] AS x RETURN x",
-        "MATCH (n:CodeNode) WHERE n.name STARTS WITH 'create' AND n.docstring CONTAINS 'load from; set' RETURN n.id ORDER BY n.id SKIP 1 LIMIT 5;",
-        "MATCH (n:CodeNode) RETURN n.set, n.from /* LOAD */",
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' RETURN a.name UNION ALL MATCH (c:CodeNode) RETURN c.name",
+        "SELECT id FROM CodeNode",
+        "with one as (select 1 as x) select x from one",
+        "SELECT id FROM CodeNode WHERE starts_with(name, 'create') AND instr(docstring, 'ATTACH; DROP') ORDER BY id LIMIT 5 OFFSET 1;",
+        "SELECT name FROM CodeNode /* DELETE FROM CodeNode */ -- PRAGMA",
+        "SELECT a.name FROM CodeRelation JOIN CodeNode a ON a.id = source_id WHERE type = 'CALLS' UNION ALL SELECT name FROM CodeNode",
+        "VALUES (1), (2)",
+        "SELECT value FROM json_each('[1, 2]')",
     ],
 )
-def test_read_queries_are_allowed(query):
-    assert validate_read_query(query) is None
+def test_a_question_that_reads_is_allowed(db, query):
+    with GraphStore(db) as store:
+        store.init_db(read_only=True)
+        store.ask(query, 5)
 
 
+@pytest.mark.parametrize("read_only", [True, False])
 @pytest.mark.parametrize(
     "query",
     [
-        "LOAD FROM '/etc/hosts' RETURN *",
-        "lOaD FrOm '/etc/hosts' RETURN *",
-        "MATCH (n:CodeNode) WITH n LIMIT 1 LOAD FROM '/etc/hosts' RETURN *",
-        "COPY (RETURN 1) TO '/tmp/x.csv'",
-        "MATCH (n:CodeNode) RETURN n.id // note\nCOPY (RETURN 1) TO '/tmp/x.csv'",
-        "CALL show_tables() RETURN *",
-        "MATCH (n:CodeNode) CALL show_tables() RETURN *",
-        "ATTACH '/tmp/other.db' AS o (dbtype kuzu)",
-        "INSTALL httpfs",
-        "LOAD EXTENSION httpfs",
-        "EXPORT DATABASE '/tmp/dump'",
-        "IMPORT DATABASE '/tmp/dump'",
-        "CREATE (n:CodeNode {id: 'x'})",
-        "MERGE (n:CodeNode {id: 'x'})",
-        "MATCH (n:CodeNode) SET n.docstring = 'x'",
-        "MATCH (n:CodeNode) DETACH DELETE n",
-        "MATCH (n:CodeNode) REMOVE n.docstring",
+        "ATTACH '{file}' AS other",
+        "aTtAcH DATABASE '{file}' AS other",
+        "VACUUM INTO '{file}'",
+        "CREATE TABLE more (x)",
+        "CREATE TEMP TABLE more AS SELECT * FROM CodeNode",
+        "CREATE TEMP VIEW CodeNode AS SELECT 1",
+        "CREATE VIRTUAL TABLE temp.more USING fts5(x)",
+        "INSERT INTO CodeNode (id) VALUES ('x')",
+        "WITH one AS (SELECT 1) INSERT INTO CodeNode (id) SELECT 'x' FROM one",
+        "UPDATE CodeNode SET docstring = 'x'",
+        "DELETE FROM CodeNode",
         "DROP TABLE CodeNode",
-        "ALTER TABLE CodeNode ADD x STRING",
-        "RETURN 1; COPY (RETURN 1) TO '/tmp/x.csv'",
-        "RETURN 'a\\' LOAD FROM x",
-        "RETURN 'unterminated",
-        "EXPLAIN MATCH (n) RETURN n",
-        "BEGIN TRANSACTION",
+        "ALTER TABLE CodeNode ADD COLUMN x",
+        "PRAGMA writable_schema = 1",
+        "PRAGMA journal_mode = DELETE",
+        "SELECT * FROM pragma_database_list",
+        "BEGIN IMMEDIATE",
+        "SAVEPOINT s",
+        "ANALYZE",
+        "REINDEX",
     ],
 )
-def test_everything_but_reading_clauses_is_rejected(query):
-    assert validate_read_query(query) is not None
+def test_everything_but_reading_the_graph_is_refused(db, tmp_path, query, read_only):
+    """Also in a store that is open for writing: the connection for such a question has no right to."""
+    before = sorted(tmp_path.rglob("*"))
+    with GraphStore(db) as store:
+        store.init_db(read_only=read_only)
+        with pytest.raises(BadQuestion) as caught:
+            store.ask(query.format(file=tmp_path / "written.db"), 5)
+        assert caught.value.refused, caught.value
+    assert sorted(tmp_path.rglob("*")) == before
+    assert _docstring(db) == "original docstring"
 
 
-# -- exploit 1: the cypher tool read and wrote arbitrary files ---------------------------------------------------
+def test_no_function_reaches_a_file(db, canary, tmp_path):
+    with GraphStore(db) as store:
+        store.init_db(read_only=True)
+        for query in (f"SELECT load_extension('{canary}')", f"SELECT readfile('{canary}')", f"SELECT writefile('{tmp_path / 'written'}', 'x')",
+                      f"SELECT * FROM csv('{canary}')", f"SELECT * FROM fsdir('{tmp_path}')"):
+            with pytest.raises(BadQuestion) as caught:
+                store.ask(query, 5)
+            assert "CANARY_SECRET_LINE" not in str(caught.value)
+    assert not (tmp_path / "written").exists()
 
-def test_cypher_tool_cannot_read_files(db, canary):
-    adapter = KuzuAdapter(db)
-    adapter.init_db(read_only=True)
-    out = format_cypher(adapter, f"LOAD FROM '{canary}' RETURN *", "")
-    assert "CANARY_SECRET_LINE" not in out
-    assert "Query rejected" in out
 
-
-def test_cypher_tool_cannot_write_files(db, tmp_path):
-    adapter = KuzuAdapter(db)
-    adapter.init_db(read_only=True)
-    target = tmp_path / "written.csv"
-    for q in (f"COPY (RETURN 1) TO '{target}'", f"MATCH (n:CodeNode) WITH n LIMIT 1 COPY (RETURN 1) TO '{target}'"):
-        assert "Query rejected" in format_cypher(adapter, q, "")
-    assert not target.exists()
+def test_a_second_statement_never_runs(db):
+    with GraphStore(db) as store:
+        store.init_db()
+        with pytest.raises(BadQuestion):
+            store.ask("SELECT 1; UPDATE CodeNode SET docstring = 'x'", 5)
+    assert _docstring(db) == "original docstring"
 
 
 def test_servers_open_the_database_read_only(db):
     from code_intel.explorer.app import create_mcp_server
 
     mcp = create_mcp_server(db)
-    out = asyncio.run(mcp.call_tool("cypher", {"query": "MATCH (n:CodeNode) SET n.docstring = 'pwned' RETURN n.id"}))
+    out = asyncio.run(mcp.call_tool("sql", {"query": "UPDATE CodeNode SET docstring = 'pwned'"}))
     text = "".join(getattr(c, "text", "") for c in _content(out))
-    assert "Query rejected" in text
-    adapter = KuzuAdapter(db)
+    assert "Query rejected: only a SELECT may run here." in text
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
-    with pytest.raises(RuntimeError, match="read-only"):
-        adapter.query("MATCH (n:CodeNode) SET n.docstring = 'pwned'")  # even past the validator
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        adapter.query("UPDATE CodeNode SET docstring = 'pwned'")  # even past the first guard
 
 
 # -- exploit 2: the HTTP server --------------------------------------------------------------------------------
 
-def _bridge(client: TestClient, query: str) -> dict:
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cypher", "arguments": {"query": query}}}
-    return client.post("/api/mcp", json=body).json()
+def _bridge(client: TestClient, tool: str, **arguments: object) -> str:
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+    return client.post("/api/mcp", json=body).json()["result"]["content"][0]["text"]
 
 
-def test_bridge_rejects_file_access_and_writes(db, canary, tmp_path):
+def test_the_pages_server_runs_no_query_from_outside(db):
     from code_intel.explorer.app import create_serve_app
 
-    target = tmp_path / "bridge.csv"
     with TestClient(create_serve_app(db), base_url=LOCAL) as client:
-        assert "CANARY_SECRET_LINE" not in json.dumps(_bridge(client, f"LOAD FROM '{canary}' RETURN *"))
-        assert "error" in _bridge(client, f"COPY (RETURN 1) TO '{target}'")
-        assert "error" in _bridge(client, "MATCH (n:CodeNode) SET n.docstring = 'pwned' RETURN n.id")
-        ok = _bridge(client, "MATCH (n:CodeNode) RETURN n.name ORDER BY n.name")
-        assert "checkout" in ok["result"]["content"][0]["text"]
-    assert not target.exists()
+        for tool in ("cypher", "sql"):
+            assert _bridge(client, tool, query="MATCH (n:CodeNode) RETURN n.name") == f"Unknown tool: {tool}"
+        assert "checkout" in _bridge(client, "find", text="checkout")
+        for text in ("' OR 1 = 1 --", "'; UPDATE CodeNode SET docstring = 'pwned'; --"):
+            assert _bridge(client, "find", text=text) == "[]"
+            said = json.loads(_bridge(client, "drawing", scope={"at": text}, question={"break": text}))
+            assert said.pop("gone") == text  # what was asked for and is not there is named, once
+            assert "pwned" not in json.dumps(said)
     assert _docstring(db) == "original docstring"
 
 
@@ -213,14 +220,14 @@ def test_serve_binds_localhost_by_default_and_warns_when_widened(db, monkeypatch
     assert "WARNING" in res.output and "--token" in res.output
 
 
-# -- 3: the cypher tool reached clients with an empty description -----------------------------------------------
+# -- 3: the tool that takes a query reached clients with an empty description -----------------------------------------------
 
-def test_cypher_tool_has_a_description_with_the_schema(db):
+def test_sql_tool_has_a_description_with_the_schema(db):
     """The S1 bug was an empty description. The description now carries the tables and the common edge types;
     the full schema (every kind and edge type) comes back with a failed query (test_tool_surface)."""
     from code_intel.explorer.app import create_mcp_server
 
     tools = {t.name: t for t in asyncio.run(create_mcp_server(db).list_tools())}
-    desc = tools["cypher"].description or ""
-    assert "read-only" in desc and "CodeNode(id, name, kind, file_path" in desc and "CodeRelation(type" in desc
+    desc = tools["sql"].description or ""
+    assert "one SELECT" in desc and "CodeNode(id, name, file_path" in desc and "CodeRelation(source_id, target_id" in desc
     assert "CALLS" in desc

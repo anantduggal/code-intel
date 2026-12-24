@@ -21,8 +21,10 @@ import uvicorn
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_serve_app
+from code_intel.freshness.ask import up_to_date
+from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.tests import browser
 from code_intel.tests.browser import Browser, Page
 
@@ -68,51 +70,60 @@ def _served(db: Path) -> Iterator[str]:
         thread.join(browser.WAIT_S)
 
 
+READY = "document.querySelector('main:not([aria-busy=true]) :is([data-testid=row], [data-testid=empty], [data-testid=names], .ends)')"
+
+
 @contextmanager
-def _first_view(chrome: Browser, db: Path, address: str = "") -> Iterator[Page]:
-    """The page of this graph once its first view is drawn."""
+def _opened(chrome: Browser, db: Path, address: str = "", width: int = 1440) -> Iterator[Page]:
+    """The page of this graph once it is drawn."""
     with _served(db) as url:
-        page = chrome.open(url + address)
+        page = chrome.open(url + address, width=width, height=900)
         try:
-            page.until("document.querySelector('[data-testid=hud]') && !document.body.innerText.includes('Mapping the galaxy')")
-            assert "Could not load the graph" not in page.text(), page.text()
+            page.until(READY)
             yield page
         finally:
             page.close()
 
 
-def _missing(names: list[str], text: str) -> list[str]:
-    return [name for name in names if not re.search(rf"(?<![\w.]){re.escape(name)}(?![\w.])", text)]
+def _go(page: Page, name: str, title: str, part: str = "body *") -> None:
+    """Click *name* and wait for the page with this title."""
+    page.click(name, part)
+    page.until(f"document.querySelector('h1').innerText === {title!r} && {READY}")
 
 
-#: How many points of the scene are lit: the stars in its background give a few hundred at most.
-LIT = """(() => { const c = document.querySelector("canvas"), k = document.createElement("canvas"); k.width = c.width; k.height = c.height;
-const x = k.getContext("2d"); x.drawImage(c, 0, 0); const d = x.getImageData(0, 0, k.width, k.height).data; let n = 0;
-for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 300) n++; return n; })()"""
+def _rows(page: Page) -> list[str]:
+    return page.js("[...document.querySelectorAll('[data-testid=row] .name > :first-child')].map((e) => e.innerText)")
+
+
 SHOP = "def price(item):\n    return item['price']\n\n\ndef total(cart):\n    return sum(price(item) for item in cart)\n"
 LOOSE = [f"helper_{a}{b}" for a in "abcde" for b in "stuvwxyz"]
 
 
 @pytest.mark.parametrize(
-    ("files", "there"),
+    ("files", "rows"),
     [
-        pytest.param({"hello.py": "def hello():\n    return 'hello'\n"}, ["hello.py", "hello"], id="one function"),
-        pytest.param({"shop.py": SHOP}, ["shop.py", "price", "total"], id="four nodes and five edges"),
+        pytest.param({"hello.py": "def hello():\n    return 'hello'\n"}, ["hello"], id="one function"),
+        pytest.param({"shop.py": SHOP}, ["total", "price"], id="four nodes and five edges"),
         pytest.param(
             {
                 "cart.py": SHOP + "\n\ndef receipt(cart):\n    return total(cart), price(cart[0])\n",
                 **{f"util/part{i}.py": "\n\n".join(f"def {name}(x):\n    return x\n" for name in LOOSE[i::4]) for i in range(4)},
             },
-            ["1 communities", "40 definitions outside", *LOOSE],
+            ["cart.py", *(f"7 more in util/part{i}.py" for i in range(4))],
             id="a group of three beside forty others",
         ),
     ],
 )
-def test_the_first_view_names_what_the_graph_holds(chrome: Browser, tmp_path: Path, files: dict[str, str], there: list[str]) -> None:
-    with _first_view(chrome, _project(tmp_path, files)) as page:
-        assert not _missing(there, page.text()), page.text()
-        assert "Run `code-intel build`" not in page.text()
-        page.until(f"{LIT} > 400")
+def test_the_first_view_shows_what_the_graph_holds(chrome: Browser, tmp_path: Path, files: dict[str, str], rows: list[str]) -> None:
+    with _opened(chrome, _project(tmp_path, files)) as page:
+        assert sorted(name for name in _rows(page) if name not in LOOSE) == sorted(rows)
+        if "cart.py" in rows:
+            found = []
+            for k in range(4):
+                _go(page, f"7 more in util/part{k}.py", f"part{k}.py")
+                found += _rows(page)
+                _go(page, tmp_path.name, tmp_path.name, "header a")
+            assert sorted(found) == sorted(LOOSE)
 
 
 CODE = {"unit.py": "def hello():\n    return 1\n"}
@@ -150,23 +161,228 @@ CODE = {"unit.py": "def hello():\n    return 1\n"}
 def test_a_graph_without_a_function_says_why(
     chrome: Browser, tmp_path: Path, files: dict[str, str], settings: list[str], said: str
 ) -> None:
-    with _first_view(chrome, _project(tmp_path, files, *settings)) as page:
+    with _opened(chrome, _project(tmp_path, files, *settings)) as page:
         text = page.text("[data-testid=empty]")
-    assert text.startswith(f"This graph holds no function and no class {said}"), text
+    assert text.startswith(f"This graph holds no function and no class. {said}"), text
 
 
-def test_many_files_side_by_side_open_to_the_last_one(chrome: Browser, tmp_path: Path) -> None:
-    """There is room for 80 files and folders, the largest first. The first file is the smallest here: each "more files" begins with it."""
-    files = {f"step_{i:03}.py": f"def run_{i:03}():\n    return {i}\n" * (1 + bool(i)) for i in range(160)}
-    files = {path: text.replace("def run", "def also", 1) if text.count("def ") > 1 else text for path, text in files.items()}
-    with _first_view(chrome, _project(tmp_path, files)) as page:
-        for more in ("81 more files", "2 more files"):
-            assert not _missing(["step_001.py", more], page.text()), page.text()
-            page.click(more, "[data-testid=outside] *")
-            page.until(f"!document.querySelector('[data-testid=outside]').innerText.includes({more!r})")
-        said = page.text("[data-testid=outside]")
-    assert not _missing([*files, "run_000", "run_159", "also_159"], said), said
-    assert "more files" not in said
+APP = {
+    "app/cart.py": SHOP + "\n\nclass Cart:\n    '''What a customer has picked.'''\n\n    def pay(self):\n        return total(self)\n",
+    "app/web/page.py": "from app.cart import Cart\n\n\ndef checkout(cart: Cart):\n    return cart.pay()\n\n\ndef forgotten():\n    return 1\n",
+    **{f"app/tools/t{i}.py": f"def tool_{i}():\n    return {i}\n" for i in range(20)},
+    "tests/test_cart.py": "from app.cart import total\n\n\ndef test_total():\n    assert total([]) == 0\n",
+}
+
+
+def test_a_click_opens_a_part_down_to_a_function_and_its_users(chrome: Browser, tmp_path: Path) -> None:
+    with _opened(chrome, _project(tmp_path, APP)) as page:
+        assert "app/tools" in _rows(page)
+        assert "Change pay: checkout can break. directly" in page.text("[data-testid=marked]")
+        page.click(next(row for row in _rows(page) if row in ("app, files in it", "app/cart.py")))
+        page.until(f"document.querySelector('h1').innerText !== {tmp_path.name!r} && {READY}")
+        if "Cart.pay" not in _rows(page):
+            _go(page, "cart.py", "cart.py")
+        assert _rows(page).index("total") < _rows(page).index("price")
+        _go(page, "total", "total")
+        assert _rows(page) == ["Cart.pay", "total", "price"]
+        said = page.text()
+        assert "return total(self)" in said and "app/cart.py, line 13" in said and "calls it" in said
+        assert "1 test file reaches it." in said
+        _go(page, "Cart.pay", "Cart.pay")
+        page.js("history.back()")
+        page.until(f"document.querySelector('h1').innerText === 'total' && {READY}")
+
+
+def test_a_row_opens_the_same_question_that_it_answers(chrome: Browser, tmp_path: Path) -> None:
+    """The number in a row of the first view is the number of the page behind it: the function that the page chose goes along."""
+    more = {
+        f"app/tools/u{i}.py": f"from app.cart import price\n\n\ndef use_{i}():\n    return price({{}}), own_{i}()\n\n\ndef own_{i}():\n    return 1\n"
+        for i in range(5)
+    }
+    row = "[...document.querySelectorAll('[data-testid=row]')].find((r) => r.querySelector('.name a')?.innerText === 'app/tools')"
+    with _opened(chrome, _project(tmp_path, APP | more)) as page:
+        assert page.js(f"{row}.querySelector('.says .n').innerText") == "5"
+        said = page.text("[data-testid=marked]").split(":")[0]
+        _go(page, "app/tools", "tools")
+        assert page.text("[data-testid=marked]").startswith(f"{said}: 5 of them can break.")
+        page.js("history.back()")
+        page.until(f"{row} && {READY}")
+        page.js(f"{row}.querySelector('.more').click()")
+        page.until("document.querySelectorAll('[data-testid=names] a').length === 5")
+
+
+def test_search_goes_to_a_function_and_to_a_folder(chrome: Browser, tmp_path: Path) -> None:
+    with _opened(chrome, _project(tmp_path, APP)) as page:
+        for typed, chosen, title in (("checkout", "checkout", "checkout"), ("tools", "app/tools/", "tools")):
+            page.js("document.querySelector('[data-testid=search] input').focus()")
+            page.type(typed)
+            _go(page, chosen, title, "[data-testid=search-results] b")
+
+
+def test_dead_code_is_named_in_the_commands_grades_also_after_an_update(chrome: Browser, tmp_path: Path) -> None:
+    tested = {"app/tested.py": "def only_tested():\n    return 1\n"}
+    tested["tests/test_tested.py"] = "from app.tested import only_tested\n\n\ndef test_it():\n    assert only_tested() == 1\n"
+    db = _project(tmp_path, APP | tested)
+
+    def named(page: Page) -> set[str]:
+        """All names of the list. Its numbers are those of `code-intel dead`."""
+        said = CliRunner().invoke(cli, ["dead", "--json", "--repo", str(tmp_path), "--db", str(db)])
+        counts = json.loads(said.stdout)["counts"]
+        page.until("document.querySelector('[data-testid=marked]').innerText.startsWith('Nothing uses')")
+        assert f"Nothing uses {counts['confirmed']} things here." in page.text("[data-testid=marked]")
+        assert not counts["unreachable"] or f"Only dead code uses {counts['unreachable']} more." in page.text("[data-testid=marked]")
+        page.click("Show all by name")
+        page.until("document.querySelector('[data-testid=names]')")
+        found = page.js("[...document.querySelectorAll('[data-testid=names] a')].map((e) => e.innerText)")
+        assert len(found) == sum(counts.values())
+        return set(found)
+
+    with _opened(chrome, db) as page:
+        page.click("Dead code")
+        assert "forgotten" in named(page)
+        assert "app/web/page.py, line 8 0 callers" in page.text()
+        for name, said, red in (("forgotten", "The build found that nothing uses it", True), ("only_tested", "It may be unused", False)):
+            _go(page, name, name, "[data-testid=names] a")
+            assert said in page.text(".claims")
+            assert page.js(f"[...document.querySelectorAll('.claims .red')].some((e) => e.innerText.includes({said!r}))") is red
+            page.js("history.back()")
+            page.until("document.querySelector('[data-testid=names]')")
+    (tmp_path / "app/web/page.py").write_text(APP["app/web/page.py"] + "\n\ndef forgotten_too():\n    return 2\n", encoding="utf-8")
+    updated = CliRunner().invoke(cli, ["build", "--incremental", "--repo", str(tmp_path), "--db", str(db)])
+    assert updated.exit_code == 0, updated.output
+    with _opened(chrome, db, "#/?dead") as page:
+        assert {"forgotten", "forgotten_too"} <= named(page)
+
+
+def test_changes_show_what_a_diff_touches(chrome: Browser, tmp_path: Path) -> None:
+    db = _project(tmp_path, APP)
+    (tmp_path / "app/cart.py").write_text(APP["app/cart.py"].replace("item['price']", "item['price'] * 2"), encoding="utf-8")
+    with _opened(chrome, db) as page:
+        page.click("Changes")
+        page.until("document.querySelector('[data-testid=marked]').innerText.startsWith('1 change: ')")
+        page.click("Show all by name")
+        page.until("document.querySelector('[data-testid=names]')")
+        said = page.text("[data-testid=names]")
+        assert "price app/cart.py, line 1 changed" in said and "total" in said
+        page.js("document.querySelector('.ref input').focus()")
+        page.type("no-such-ref\n")
+        page.until("document.querySelector('[data-testid=marked]').innerText.includes('This cannot be compared.')")
+
+
+@pytest.mark.parametrize(("gone", "count"), [("Gift.total", 1), ("main", 0), ("alone", 1)])
+def test_of_what_a_diff_removes_the_page_says_what_the_tool_says(chrome: Browser, tmp_path: Path, gone: str, count: int) -> None:
+    """One whose name something may still mean, one that nothing uses while another one of its name is there, and one that is used."""
+    files = {
+        "cart.py": "class Cart:\n    def total(self):\n        return 1\n\n\nclass Gift:\n    kind = 1\n\n    def total(self):\n        return 2\n",
+        "run.py": "from use import alone\n\n\ndef main():\n    return alone()\n",
+        "use.py": "def show(x):\n    return x.total()\n\n\ndef main():\n    return 3\n\n\ndef alone():\n    return 4\n",
+    }
+    db = _project(tmp_path, files)
+    path, text = {
+        "Gift.total": ("cart.py", "\n    def total(self):\n        return 2\n"),
+        "main": ("use.py", "\n\ndef main():\n    return 3\n"),
+        "alone": ("use.py", "\n\ndef alone():\n    return 4\n"),
+    }[gone]
+    (tmp_path / path).write_text(files[path].replace(text, ""), encoding="utf-8")
+    with _opened(chrome, db, "#/?changes=") as page:
+        page.until("document.querySelector('[data-testid=marked]').innerText.includes('in the diff')")
+        said = page.text("[data-testid=marked]")
+    with GraphStore(up_to_date(db)) as store:
+        store.init_db(read_only=True)
+        tool = format_diff_impact(store, str(tmp_path), None, 3, "")
+    titles = ("Removed, but still used", "Removed, and another definition answers now", "Unclear uses of removed names")
+    assert re.findall(rf"({'|'.join(titles)}): (\d+)", said) == re.findall(rf"## ({'|'.join(titles)}) \((\d+)\)", tool)
+    assert len(re.findall(rf"{'|'.join(titles)}", said)) == count
+    assert ("No changed function, method or class in the graph." in said) == (gone != "alone")
+
+
+def test_a_changed_constant_leads_to_what_the_tool_says_of_it(chrome: Browser, tmp_path: Path) -> None:
+    """Nothing is marked then, and the way to the note is there all the same."""
+    db = _project(tmp_path, {"shop.py": "MOST = 1\n\n\ndef left(k):\n    return MOST - k\n"})
+    (tmp_path / "shop.py").write_text("MOST = 2\n\n\ndef left(k):\n    return MOST - k\n", encoding="utf-8")
+    with _opened(chrome, db, "#/?changes=") as page:
+        page.until("document.querySelector('[data-testid=marked]').innerText.includes('1 file in the diff.')")
+        assert "No changed function, method or class in the graph." in page.text("[data-testid=marked]")
+        page.click("Show all by name")
+        page.until("document.querySelector('[data-testid=names]')")
+        assert "Note: code outside every function and class changed in shop.py" in page.text("[data-testid=names]")
+
+
+def test_a_page_that_cannot_be_drawn_says_so_and_the_next_one_is_drawn(chrome: Browser, tmp_path: Path) -> None:
+    with _opened(chrome, _project(tmp_path, APP)) as page:
+        page.js("window.real = window.fetch; window.fetch = async () => new Response(JSON.stringify({result: {content: [{text: '{}'}]}}))")
+        page.js("window.location.hash = '#/?dead'")
+        page.until("document.body.innerText.includes('This page could not be drawn')")
+        page.js("window.fetch = window.real")
+        page.click("The whole project")
+        page.until("document.querySelector('[data-testid=row]')")
+
+
+def test_a_path_leads_from_one_function_to_another(chrome: Browser, tmp_path: Path) -> None:
+    with _opened(chrome, _project(tmp_path, APP), "#/?path=checkout&to=price") as page:
+        page.until("document.querySelector('[data-testid=row]')")
+        assert _rows(page) == ["checkout", "Cart.pay", "total", "price"]
+        assert "checkout reaches price in 3 steps." in page.text()
+        page.click("The other way")
+        page.until("document.body.innerText.includes('No way from price to checkout was found.')")
+
+
+def test_a_route_is_found_and_a_way_that_only_may_be_says_so(chrome: Browser, tmp_path: Path) -> None:
+    more = {
+        "app/gift.py": "from app.cart import Cart\n\n\ndef wrap():\n    return 1\n\n\nclass GiftCart(Cart):\n    def pay(self):\n        return wrap()\n",
+        "app/api.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get('/members/{member}')\ndef read(member):\n    return member\n",
+    }
+    with _opened(chrome, _project(tmp_path, APP | more), "#/?path=checkout&to=wrap") as page:
+        page.until("document.querySelector('[data-testid=row]')")
+        assert _rows(page) == ["checkout", "GiftCart.pay", "wrap"]
+        assert "checkout may reach wrap in 2 steps." in page.text() and "may call the next" in page.text()
+        page.js("document.querySelector('[data-testid=search] input').focus()")
+        page.type("/members")
+        _go(page, "GET /members/{member}", "GET /members/{member}", "[data-testid=search-results] b")
+        assert _rows(page) == ["GET /members/{member}", "read"]
+        assert "it routes to this" in page.text()
+        _go(page, "read", "read")
+        assert "routes to it" in page.text()
+        page.js("location.hash = '#/?at=app/cart.py:sum_up:Function'")
+        page.until("document.querySelector('[data-testid=gone]')")
+
+
+def test_the_groups_and_the_first_explorers_links_are_still_there(chrome: Browser, tmp_path: Path) -> None:
+    with _opened(chrome, _project(tmp_path, APP)) as page:
+        page.click("Groups")
+        page.until("document.querySelector('main').dataset.level === 'group'")
+        assert "in no group" in _rows(page)
+        name = next(row for row in _rows(page) if row != "in no group")
+        _go(page, name, name, "[data-testid=row] a")
+        assert page.js("[...document.querySelectorAll('header .where a')].at(-1).innerText") == "groups"
+        group = page.js("new URLSearchParams(location.hash.split('?')[1]).get('group')")
+        page.js(f"location.hash = '#/community/' + encodeURIComponent({group!r}) + '?node=app/cart.py:total:Function'")
+        page.until(f"document.querySelector('h1').innerText === 'total' && {READY}")
+
+
+@pytest.mark.parametrize(
+    "address", ["", "#/?in=app/cart.py", "#/?at=app/cart.py:total:Function", "#/?dead&names", "#/?path=checkout&to=price"]
+)
+def test_nothing_sticks_out_at_any_width(chrome: Browser, long_names: Path, address: str) -> None:
+    with _opened(chrome, long_names, address) as page:
+        for width in (1440, 1000, 700, 360):
+            page.resize(width, 900)
+            page.js("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+            out = page.js(
+                "[...document.querySelectorAll('#root *')].filter((e) => e.getBoundingClientRect().right > innerWidth + 1 && !e.closest('pre, .name, .names'))"
+                ".map((e) => e.outerHTML.slice(0, 200))"
+            )
+            assert not out, width
+            assert page.js("document.documentElement.scrollWidth <= innerWidth"), width
+
+
+@pytest.fixture(scope="module")
+def long_names(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    more = {
+        f"app/a_folder_with_quite_a_long_name_{i}/m.py": f"def a_function_whose_name_says_all_that_it_does_{i}():\n    return {i}\n"
+        for i in range(9)
+    }
+    return _project(tmp_path_factory.mktemp("long") / "a-project-with-a-long-name", APP | more)
 
 
 def test_a_browser_that_nobody_can_talk_to_is_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -178,49 +394,3 @@ def test_a_browser_that_nobody_can_talk_to_is_ended(tmp_path: Path, monkeypatch:
     with pytest.raises(ConnectionRefusedError), one:
         pass
     assert one._process.poll() is not None
-
-
-def _flagged(db: Path) -> list[tuple[str, str]]:
-    """Name and status of what the build flagged, counted node by node."""
-    adapter = KuzuAdapter(db)
-    adapter.init_db(read_only=True)
-    try:
-        rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Class', 'Method'] RETURN n.name, n.metadata")
-    finally:
-        adapter.close()
-    known = [(name, json.loads(metadata or "{}")) for name, metadata in rows]
-    return [
-        (name, at["dead_status"])
-        for name, at in known
-        if at.get("dead_reason") and at["dead_status"] in ("dead", "suspected", "deprecated")
-    ]
-
-
-def _dead_code_is_named(chrome: Browser, db: Path, names: set[str]) -> None:
-    """The number on top of the list is what the build flagged; each of *names* stands in it with its place, and a click selects it."""
-    flagged = _flagged(db)
-    assert names <= {name for name, _ in flagged}, flagged
-    with _first_view(chrome, db, "#/?dead") as page:
-        page.until("document.querySelector('[data-testid=dead-panel]')?.innerText.includes('confirmed dead')")
-        page.until("!document.querySelector('[data-testid=dead-panel]').innerText.includes('Finding dead code')")
-        said = page.text("[data-testid=dead-panel]")
-        sure = sum(status == "dead" for _, status in flagged)
-        assert f"{sure} confirmed dead {len(flagged) - sure} possibly dead" in said
-        assert not [name for name in names if not re.search(rf"\b{name} \w+\.py:\d+ ", said)], said
-        one = min(names)
-        page.click(one, "[data-testid=dead-panel] button span")
-        page.until(f"decodeURIComponent(location.hash).includes(':{one}:Function')")
-
-
-def test_dead_code_is_named_where_the_project_has_no_star(chrome: Browser, tmp_path: Path) -> None:
-    _dead_code_is_named(chrome, _project(tmp_path, {"shop.py": SHOP}), {"price", "total"})
-
-
-def test_dead_code_beside_a_star_is_named_also_after_an_update(chrome: Browser, tmp_path: Path) -> None:
-    used = SHOP + "\n\ndef receipt(cart):\n    return total(cart), price(cart[0])\n\n\nprint(receipt([]))\n"
-    db = _project(tmp_path, {"cart.py": used, "util.py": "def forgotten():\n    return 1\n"})
-    _dead_code_is_named(chrome, db, {"forgotten"})
-    (tmp_path / "util.py").write_text("def forgotten():\n    return 2\n\n\ndef also_forgotten():\n    return 3\n", encoding="utf-8")
-    updated = CliRunner().invoke(cli, ["build", "--incremental", "--repo", str(tmp_path), "--db", str(db)])
-    assert updated.exit_code == 0, updated.output
-    _dead_code_is_named(chrome, db, {"forgotten", "also_forgotten"})

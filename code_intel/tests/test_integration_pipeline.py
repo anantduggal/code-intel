@@ -3,7 +3,7 @@
 Tests cover:
 - Synthetic TSX parsed into Component nodes with RENDERS edges
 - API client mapping with manually-added Endpoint creates CALLS_ENDPOINT edge
-- Full pipeline output loads into KuzuDB and is queryable via Cypher
+- Full pipeline output loads into the store and can be asked
 - All pipeline stages compose without error into a single KnowledgeGraph
 """
 
@@ -15,7 +15,7 @@ import textwrap
 import pytest
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 
@@ -61,8 +61,8 @@ SAMPLE_PACKAGE_JSON = '{"name": "@frontend/app"}'
 
 
 @pytest.fixture(scope="module")
-def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapter, KnowledgeGraph]:
-    """Build synthetic Frontend tree, run pipeline stages, load into KuzuDB.
+def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[GraphStore, KnowledgeGraph]:
+    """Build synthetic Frontend tree, run pipeline stages, load into the store.
 
     Returns (adapter, graph) for tests to query.
     """
@@ -115,9 +115,9 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     )
     match_api_calls(graph)
 
-    # Stage 5: Prune unresolved edges before KuzuDB load
+    # Stage 5: Prune unresolved edges before the store is loaded
     # In production, additional pipeline stages resolve most targets.
-    # In the minimal synthetic tree, some remain dangling. KuzuDB requires
+    # In the minimal synthetic tree, some remain dangling. The store requires
     # referential integrity, so we drop edges whose targets have no matching node.
     valid_node_ids = {n.id for n in graph.nodes()}
     graph._edges = [
@@ -125,9 +125,9 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
         if e.source_id in valid_node_ids and e.target_id in valid_node_ids
     ]
 
-    # Stage 6: Load into KuzuDB
+    # Stage 6: Load into the store
     db_path = base / "test_pipeline.db"
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db()
     adapter.bulk_load(graph)
 
@@ -140,7 +140,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
 
 
 def test_pipeline_produces_component_nodes(
-    pipeline_result: tuple[KuzuAdapter, KnowledgeGraph],
+    pipeline_result: tuple[GraphStore, KnowledgeGraph],
 ) -> None:
     """After running ts_parser on synthetic TSX, graph contains Component nodes for TestPage and ChildComponent."""
     _adapter, graph = pipeline_result
@@ -158,7 +158,7 @@ def test_pipeline_produces_component_nodes(
 
 
 def test_pipeline_produces_renders_edges(
-    pipeline_result: tuple[KuzuAdapter, KnowledgeGraph],
+    pipeline_result: tuple[GraphStore, KnowledgeGraph],
 ) -> None:
     """RENDERS edges connect TestPage -> ChildComponent."""
     _adapter, graph = pipeline_result
@@ -183,7 +183,7 @@ def test_pipeline_produces_renders_edges(
 
 
 def test_pipeline_api_call_mapping(
-    pipeline_result: tuple[KuzuAdapter, KnowledgeGraph],
+    pipeline_result: tuple[GraphStore, KnowledgeGraph],
 ) -> None:
     """With a manually-added Endpoint, CALLS_ENDPOINT edge connects APICall to Endpoint."""
     _adapter, graph = pipeline_result
@@ -212,47 +212,47 @@ def test_pipeline_api_call_mapping(
 
 
 # ---------------------------------------------------------------------------
-# Tests: KuzuDB loading and Cypher queries
+# Tests: loading into the store, and queries
 # ---------------------------------------------------------------------------
 
 
-def test_pipeline_loads_into_kuzu(
-    pipeline_result: tuple[KuzuAdapter, KnowledgeGraph],
+def test_pipeline_loads_into_the_store(
+    pipeline_result: tuple[GraphStore, KnowledgeGraph],
 ) -> None:
-    """After bulk_load into KuzuDB, Cypher queries return consistent results matching the in-memory graph."""
+    """After bulk_load into the store, queries return consistent results matching the in-memory graph."""
     adapter, graph = pipeline_result
 
-    # Query all nodes from KuzuDB
-    kuzu_nodes = adapter.query("MATCH (n:CodeNode) RETURN n.id, n.kind")
-    kuzu_node_ids = {row[0] for row in kuzu_nodes}
+    # Query all nodes from the store
+    stored_nodes = adapter.query("SELECT n.id, n.kind FROM CodeNode n")
+    stored_node_ids = {row[0] for row in stored_nodes}
 
-    # Verify in-memory graph nodes are present in KuzuDB
+    # Verify in-memory graph nodes are present in the store
     memory_node_ids = {n.id for n in graph.nodes()}
-    assert memory_node_ids.issubset(kuzu_node_ids), (
-        f"Missing nodes in KuzuDB: {memory_node_ids - kuzu_node_ids}"
+    assert memory_node_ids.issubset(stored_node_ids), (
+        f"Missing nodes in the store: {memory_node_ids - stored_node_ids}"
     )
 
-    # Query Component nodes from KuzuDB
-    kuzu_components = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind = $kind RETURN n.name",
+    # Query Component nodes from the store
+    stored_components = adapter.query(
+        "SELECT n.name FROM CodeNode n WHERE n.kind = :kind",
         {"kind": NodeKind.COMPONENT.value},
     )
-    kuzu_comp_names = {row[0] for row in kuzu_components}
-    assert "TestPage" in kuzu_comp_names
-    assert "ChildComponent" in kuzu_comp_names
+    stored_comp_names = {row[0] for row in stored_components}
+    assert "TestPage" in stored_comp_names
+    assert "ChildComponent" in stored_comp_names
 
-    # Query RENDERS edges from KuzuDB
-    kuzu_renders = adapter.query(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-        "WHERE r.type = $edge_type RETURN a.id, b.id",
+    # Query RENDERS edges from the store
+    stored_renders = adapter.query(
+        "SELECT a.id, b.id FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target WHERE "
+        "r.type = :edge_type",
         {"edge_type": EdgeType.RENDERS.value},
     )
-    assert len(kuzu_renders) >= 1, "No RENDERS edges found in KuzuDB"
+    assert len(stored_renders) >= 1, "No RENDERS edges found in the store"
 
-    # Query CALLS_ENDPOINT edges from KuzuDB
-    kuzu_ce = adapter.query(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-        "WHERE r.type = $edge_type RETURN a.id, b.id",
+    # Query CALLS_ENDPOINT edges from the store
+    stored_ce = adapter.query(
+        "SELECT a.id, b.id FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target WHERE "
+        "r.type = :edge_type",
         {"edge_type": EdgeType.CALLS_ENDPOINT.value},
     )
-    assert len(kuzu_ce) >= 1, "No CALLS_ENDPOINT edges found in KuzuDB"
+    assert len(stored_ce) >= 1, "No CALLS_ENDPOINT edges found in the store"

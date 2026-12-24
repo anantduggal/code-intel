@@ -7,12 +7,14 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
+from code_intel.skills import source
 from code_intel.skills.report import render
 from code_intel.skills.sites import OPEN_CLASSES, Hit, Sites, find_sites
 from code_intel.skills.source import LineView, Match, PythonView, Shape, search, use_shape, view_of
@@ -79,9 +81,8 @@ def built(root: Path, files: dict[str, str]) -> Path:
     """Write ``files`` under ``root``, build their graph, and return the graph's path."""
     graph = build_python_graph(root, files)
     db = root.parent / "graph.db"
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
-    adapter.drop_and_recreate()
     adapter.bulk_load(graph)
     del adapter
     return db
@@ -94,15 +95,31 @@ def shop(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 
 
 @pytest.fixture(scope="module")
-def adapter(shop: tuple[Path, Path]) -> KuzuAdapter:
-    a = KuzuAdapter(shop[1])
+def adapter(shop: tuple[Path, Path]) -> GraphStore:
+    a = GraphStore(shop[1])
     a.init_db(read_only=True)
     return a
 
 
 @pytest.fixture(scope="module")
-def cart_total(shop: tuple[Path, Path], adapter: KuzuAdapter) -> Sites:
+def cart_total(shop: tuple[Path, Path], adapter: GraphStore) -> Sites:
     return find_sites(adapter, CART_TOTAL, shop[0])
+
+
+def test_the_links_into_a_name_are_found_by_the_symbols_that_have_it(
+    shop: tuple[Path, Path], adapter: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without that SQLite walks through every link of the project for each question."""
+    asked, query = list[tuple[str, Any]](), GraphStore.query
+
+    def noted(self: GraphStore, sql: str, parameters: Any = None) -> list[tuple[Any, ...]]:
+        asked.append((sql, parameters))
+        return query(self, sql, parameters)
+
+    monkeypatch.setattr(GraphStore, "query", noted)
+    find_sites(adapter, CART_TOTAL, shop[0])
+    of_links = [query(adapter, f"EXPLAIN QUERY PLAN {sql}", given) for sql, given in asked if " Link " in sql]
+    assert of_links and all(any("links_into (target=?" in step for *_, step in plan) for plan in of_links)
 
 
 def class_at(sites: Sites, path: str, line: int) -> str:
@@ -147,20 +164,20 @@ def test_hits_in_tests_are_counted_but_listed_only_on_request(cart_total: Sites)
     assert "tests/test_cart.py" in render(cart_total, include_tests=True)
 
 
-def test_an_import_alias_is_searched_and_its_calls_are_callers(shop: tuple[Path, Path], adapter: KuzuAdapter) -> None:
+def test_an_import_alias_is_searched_and_its_calls_are_callers(shop: tuple[Path, Path], adapter: GraphStore) -> None:
     sites = find_sites(adapter, "shop/cart.py:checkout:Function", shop[0])
     assert "co" in sites.names
     assert class_at(sites, "shop/api.py", 7) == "calls-target"  # co(Cart(), Order())
     assert sites.callers() == ["shop/api.py:handle"]
 
 
-def test_with_no_open_line_the_answer_says_it_is_complete(shop: tuple[Path, Path], adapter: KuzuAdapter) -> None:
+def test_with_no_open_line_the_answer_says_it_is_complete(shop: tuple[Path, Path], adapter: GraphStore) -> None:
     sites = find_sites(adapter, "shop/cart.py:checkout:Function", shop[0])
     assert not sites.graph_only  # the module-level import edge is covered by the import line
     assert "complete for these names" in render(sites)
 
 
-def test_a_decorator_use_is_a_caller(shop: tuple[Path, Path], adapter: KuzuAdapter) -> None:
+def test_a_decorator_use_is_a_caller(shop: tuple[Path, Path], adapter: GraphStore) -> None:
     sites = find_sites(adapter, "shop/cart.py:registry:Function", shop[0])
     assert class_at(sites, "shop/api.py", 5) == "decorator"
     assert sites.callers() == ["shop/api.py:handle"]
@@ -266,16 +283,16 @@ FRESH = "lib/fresh.py", "from lib.core import helper\n\n\ndef late():\n    retur
 
 
 @pytest.fixture(scope="module")
-def edge_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, KuzuAdapter]:
+def edge_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, GraphStore]:
     root = tmp_path_factory.mktemp("edges") / "repo"
     db = built(root, EDGE_FILES)
     (root / FRESH[0]).write_text(FRESH[1])  # written after the build: the graph does not have it
-    a = KuzuAdapter(db)
+    a = GraphStore(db)
     a.init_db(read_only=True)
     return root, a
 
 
-def sites_of(edge_repo: tuple[Path, KuzuAdapter], node_id: str, *, follow_import_aliases: bool = True) -> Sites:
+def sites_of(edge_repo: tuple[Path, GraphStore], node_id: str, *, follow_import_aliases: bool = True) -> Sites:
     root, adapter = edge_repo
     return find_sites(adapter, node_id, root, follow_import_aliases=follow_import_aliases)
 
@@ -287,57 +304,57 @@ def hit_at(sites: Sites, path: str, needle: str) -> Hit:
     return next(h for h in sites.hits if (h.path, h.line) == (path, line))
 
 
-def test_a_decorator_the_graph_cannot_resolve_is_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_decorator_the_graph_cannot_resolve_is_open(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:Registry.register:Method")
     assert hit_at(sites, "lib/core.py", "@registry.register").cls == "unresolved-call"
     assert sites.open_items() >= 1
 
 
-def test_a_same_name_call_on_another_receiver_stays_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_same_name_call_on_another_receiver_stays_open(edge_repo: tuple[Path, GraphStore]) -> None:
     hit = hit_at(sites_of(edge_repo, "lib/core.py:B.fail:Method"), "lib/core.py", "return b.fail()")
     assert hit.cls == "unresolved-call" and "A.fail" in hit.note
 
 
-def test_a_second_call_on_the_same_receiver_is_credited_like_the_first(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_second_call_on_the_same_receiver_is_credited_like_the_first(edge_repo: tuple[Path, GraphStore]) -> None:
     assert hit_at(sites_of(edge_repo, "lib/core.py:A.fail:Method"), "lib/core.py", "    return a.fail()").cls == "calls-target"
 
 
-def test_a_code_file_the_graph_lacks_is_open_not_unindexed(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_code_file_the_graph_lacks_is_open_not_unindexed(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function")
     assert hit_at(sites, FRESH[0], "return helper(4)").cls == "unresolved-call"
     assert any(FRESH[0] in note and "not in the graph" in note for note in sites.notes)
 
 
-def test_a_module_level_call_is_listed_as_a_module_caller(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_module_level_call_is_listed_as_a_module_caller(edge_repo: tuple[Path, GraphStore]) -> None:
     assert "lib/core.py:<module>" in sites_of(edge_repo, "lib/core.py:helper:Function").callers()
 
 
-def test_on_a_one_line_def_only_the_defined_name_is_the_definition(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_on_a_one_line_def_only_the_defined_name_is_the_definition(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:C.fail:Method")
     line = hit_at(sites, "lib/core.py", "return self.inner.fail()").line
     classes = sorted(h.cls for h in sites.hits if (h.path, h.line) == ("lib/core.py", line))
     assert len(classes) == 2 and classes.count("definition") == 1
 
 
-def test_a_multi_line_import_is_an_import_and_its_alias_is_followed(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_multi_line_import_is_an_import_and_its_alias_is_followed(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function")
     assert "h" in sites.names
     assert hit_at(sites, "lib/use.py", "helper as h,").cls == "import"
 
 
-def test_an_edge_from_a_def_whose_only_mention_is_prose_is_graph_only(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_an_edge_from_a_def_whose_only_mention_is_prose_is_graph_only(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function", follow_import_aliases=False)
     assert "lib/use.py:commented:Function" in [g.caller for g in sites.graph_only]
 
 
-def test_a_parameter_its_keyword_label_and_its_uses_are_local_not_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_parameter_its_keyword_label_and_its_uses_are_local_not_open(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function")
     for needle in ("def configure(helper=None", "if helper:", "dict(helper=helper", "return helper"):
         assert hit_at(sites, "lib/local.py", needle).cls == "local", needle
     assert not [h for h in sites.hits if h.path == "lib/local.py" and h.cls in OPEN_CLASSES]
 
 
-def test_in_name_mode_a_parameter_of_that_name_is_wanted_not_local(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_in_name_mode_a_parameter_of_that_name_is_wanted_not_local(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "name:helper")
     assert hit_at(sites, "lib/local.py", "if helper:").cls == "reference"
 
@@ -405,6 +422,26 @@ def test_files_git_lists_are_searched_even_under_a_build_folder_but_never_the_gr
     (tmp_path / ".code-intel").mkdir()
     (tmp_path / ".code-intel" / "names.json").write_text('["total"]\n')
     assert [m.path for m in search(tmp_path, ["total"])] == ["lib/build/tool.py"]
+
+
+def test_a_submodule_is_searched_with_the_repository(tmp_path: Path) -> None:
+    for folder in (tmp_path, tmp_path / "vendor" / "sums"):
+        folder.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+    (tmp_path / "vendor" / "sums" / "a.py").write_text("total()\n")
+    subprocess.run(["git", "add", "a.py"], cwd=tmp_path / "vendor" / "sums", check=True)
+    who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *who, "commit", "-q", "-m", "sums"], cwd=tmp_path / "vendor" / "sums", check=True)
+    assert search(tmp_path, ["total"]) == []  # a repository of its own that this one does not hold, as a work tree inside it
+    subprocess.run(["git", "add", "vendor/sums"], cwd=tmp_path, check=True, capture_output=True)
+    assert [m.path for m in search(tmp_path, ["total"])] == ["vendor/sums/a.py"]
+
+
+def test_a_file_too_big_to_hold_gives_each_line_with_the_text_around(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 100)
+    (tmp_path / "data.js").write_text("é = 1\n" + "x" * 5_000 + " total(1) total(2)" + "y" * 5_000 + "\n\nsubtotal\ntotal")
+    first, last = search(tmp_path, ["total"])
+    assert (first.line, first.text[first.col :][:8], last.line, last.text) == (2, "total(1)", 5, "total") and len(first.text) < 2_000
 
 
 def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> None:

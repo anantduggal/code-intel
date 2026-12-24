@@ -90,7 +90,7 @@ outside git). Every hit lands in exactly one class:
 
 | Class | Meaning |
 |---|---|
-| calls-target | the graph resolves the call on this line to the symbol (or this def's call of it on the same receiver) |
+| calls-target | the graph resolves the call on this line to the symbol (or this def's call of it on the same receiver); `(uncertain)` where it may also reach another definition, such as an override |
 | calls-other | the graph resolves it to a different symbol with the same name, which is named |
 | unresolved-call | a call or a decoration the graph has no edge for: read the line |
 | decorator | `@name`, resolved by the graph to the symbol |

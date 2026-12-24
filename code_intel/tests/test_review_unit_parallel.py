@@ -7,12 +7,11 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from typing import Any
 
 import pytest
 
-from code_intel.review import unit_pass
+from code_intel.review import latency, unit_pass
 from code_intel.review.engine import review
 from code_intel.review.issues import Issue
 from code_intel.review.latency import in_order
@@ -30,9 +29,9 @@ def change(tmp_path_factory) -> tuple[GitRepo, Report, list[Any]]:
     return repo, report, units
 
 
-def _reviewer(units: list[Any], *, slow: dict[str, float] | None = None, fail: dict[str, float] | None = None):
+def _reviewer(units: list[Any], *, last: str = "", fail: tuple[str, ...] = ()):
     """A fake reviewer keyed by each unit's own header in its prompt. Its first reply for g holds no answer, so g is
-    asked again; units named in *slow* answer after that many seconds, units named in *fail* raise after them."""
+    asked again; the unit named *last* answers when all others have, and those in *fail* raise, each after the one before."""
     headers = {u.qual: str(u.fields()["unit"]) for u in units}
     replies = {
         "<module>": [_claim(20, "the __main__ block prints g(1)")],
@@ -40,16 +39,21 @@ def _reviewer(units: list[Any], *, slow: dict[str, float] | None = None, fail: d
         "g": [_claim(9, "g(0) returns 0, not None")],
     }
     asked: dict[str, int] = {}
+    ended = {qual: threading.Event() for qual in headers}
 
     def complete(prompt: str, _model: str) -> str:
         qual = min((q for q, h in headers.items() if h in prompt), key=lambda q: prompt.index(headers[q]))
         asked[qual] = asked.get(qual, 0) + 1  # one unit's calls run on one thread, one after another
-        if fail and qual in fail:
-            time.sleep(fail[qual])
+        if qual in fail:
+            assert all(ended[q].wait(10) for q in fail[: fail.index(qual)])
+            if asked[qual] == 2:  # a call that raises is made once more
+                ended[qual].set()
             raise ValueError(f"model down for {qual}")
-        time.sleep((slow or {}).get(qual, 0.0))
+        if qual == last:
+            assert all(ended[q].wait(10) for q in headers if q != last)
         if qual == "g" and asked[qual] == 1:
             return "I could not finish."
+        ended[qual].set()
         found = replies.get(qual, [])
         return json.dumps({"verdict": "bug" if found else "no bug", "issues": found})
 
@@ -67,8 +71,8 @@ def _checker(prompt: str, _model: str) -> str:
 
 def _review_at(change, workers: int) -> tuple[Any, list[Any], list[dict[str, Any]], list[tuple[str, str, str]]]:
     repo, report, _ = change
-    # the first unit answers last: put together as the calls finish, the method's would stand first
-    ran = unit_pass.run(report, _reviewer(change[2], slow={"<module>": 0.3}), "m", repo=repo.path, workers=workers)
+    # at once, the first unit answers last: put together as the calls finish, the method's would stand first
+    ran = unit_pass.run(report, _reviewer(change[2], last="<module>" if workers > 1 else ""), "m", repo=repo.path, workers=workers)
     issues = [Issue("major", c["path"], c["line"], c["what"]) for c in ran.issues]
     kept, records = unit_pass.verify(repo.path, report, issues, ran.units, _checker, "c", workers=workers)
     return ran, [{k: v for k, v in r.items() if k != "seconds"} for r in ran.records], records, [(i.proof, i.what, i.why) for i in kept]
@@ -89,7 +93,7 @@ def test_failed_units_are_left_out_in_unit_order_and_the_others_reviewed(change,
     repo, report, units = change
     monkeypatch.setattr(unit_pass, "_wait", lambda _s: None)
     # g comes before Order in unit order; Order fails first in time, g later
-    complete = _reviewer(units, fail={"g": 0.3, "Order": 0.0})
+    complete = _reviewer(units, fail=("Order", "g"))
     ran = unit_pass.run(report, complete, "m", repo=repo.path, workers=unit_pass.UNIT_WORKERS)
     assert [f["unit"].split(":")[1] for f in ran.failed] == ["g", "Order"]  # unit order, not the order they failed in
     assert all("model down for" in f["reason"] for f in ran.failed)
@@ -97,9 +101,17 @@ def test_failed_units_are_left_out_in_unit_order_and_the_others_reviewed(change,
     assert verdicts["Order.double"] == verdicts["<module>"] == "bug" and ran.issues  # the others are reviewed
 
 
-def test_after_a_failed_call_no_call_starts():
+def test_after_a_failed_call_no_call_starts(monkeypatch):
     started: list[int] = []
     lock = threading.Lock()
+    seen = threading.Event()
+
+    class Pool(latency.ThreadPoolExecutor):
+        def shutdown(self, *args, **kwargs):  # the pool closes after the failure was seen: until then the others run
+            seen.set()
+            super().shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(latency, "ThreadPoolExecutor", Pool)
 
     def call(n: int):
         def go() -> int:
@@ -107,14 +119,15 @@ def test_after_a_failed_call_no_call_starts():
                 started.append(n)
             if n == 0:
                 raise ValueError("first call failed")
-            time.sleep(0.5)  # the failure is seen long before the next few calls could start, also on a busy machine
+            if not seen.wait(10):  # nobody closed the pool: the rest need not wait as well
+                seen.set()
             return n
 
         return go
 
     with pytest.raises(ValueError, match="first call failed"):
         in_order([call(n) for n in range(40)], workers=2)
-    assert len(started) < 10  # the calls queued behind the failure were cancelled, not run
+    assert len(started) <= 3  # the failed one, one beside it, one that took its place; the calls behind them never run
 
 
 def test_calls_at_once_overlap_and_keep_their_order():

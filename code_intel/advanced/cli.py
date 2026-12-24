@@ -14,26 +14,27 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 
 import click
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET
+from code_intel.freshness.ask import from_the_code_as_it_is
 from code_intel.freshness.revisions import graph_dir
 from code_intel.repo_top import CODE, CODE_OR_FOLDER, how_to_build
+from pipeline.fingerprint import resolve_repo_root
 
 _DEFAULT_DB = ".code-intel/graph.db"
 
 
 def _open(db: str):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.freshness.revisions import resolve_graph
 
     path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not path.exists():
         click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
-    adapter = KuzuAdapter(path)
+    adapter = GraphStore(path)
     adapter.init_db(read_only=True)
     return adapter
 
@@ -49,6 +50,7 @@ def _open(db: str):
 @click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
               help="Answer size cap in tokens")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@from_the_code_as_it_is
 def trace_cmd(source: str, target: str, db: str, max_hops: int, max_paths: int, edges: tuple[str, ...],
               token_budget: int, as_json: bool) -> None:
     """How does SOURCE reach TARGET? Call paths between two symbols, shortest first, with path:line per hop.
@@ -74,6 +76,7 @@ def trace_cmd(source: str, target: str, db: str, max_hops: int, max_paths: int, 
 @click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
               help="Answer size cap in tokens")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@from_the_code_as_it_is
 def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget: int, as_json: bool) -> None:
     """Which code emits trace span NAME? The symbol that creates it, its callers and the tests that reach it.
 
@@ -83,10 +86,9 @@ def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget:
     from code_intel.advanced.spans import find_span, format_span
     from search.build import load_source_roots
 
-    db_path = Path(db)
     adapter = _open(db)
     # graph_dir: the published revision holds search_manifest.json (the recorded source roots), not <state>/.
-    roots = load_source_roots(graph_dir(db), repo or db_path.resolve().parent.parent)
+    roots = load_source_roots(graph_dir(db), resolve_repo_root(db, repo))
     result = find_span(adapter, name, roots, max_sites=max_sites)
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))
@@ -107,6 +109,7 @@ def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget:
 @click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
               help="Answer size cap in tokens (estimated at 4 chars per token)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@from_the_code_as_it_is
 def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s: float, blame_only: bool,
             token_budget: int, as_json: bool) -> None:
     """Why is SYMBOL the way it is? The commits, PRs, issues and stated reasons behind its current lines.
@@ -117,10 +120,9 @@ def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s:
     from code_intel.advanced.why import format_why, why
     from search.build import load_source_roots
 
-    db_path = Path(db)
     adapter = _open(db)
     # graph_dir: the published revision holds search_manifest.json (the recorded source roots), not <state>/.
-    roots = load_source_roots(graph_dir(db), repo or db_path.resolve().parent.parent)
+    roots = load_source_roots(graph_dir(db), resolve_repo_root(db, repo))
     result = why(adapter, symbol, roots, max_commits=max_commits, timeout_s=timeout_s, history=not blame_only)
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))
@@ -143,22 +145,22 @@ def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s:
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
 @click.option("--command", "command_only", is_flag=True, default=False,
               help="Print only the command(s) that run the selected tests (for scripts and CI)")
+@from_the_code_as_it_is
 def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_tests: int, token_budget: int,
                   as_json: bool, command_only: bool) -> None:
     """Which tests exercise TARGET (a symbol, file or node id), or the code a diff changes (--diff RANGE)?
 
     Ranked by hop distance: tests that reach it in the graph first (through pytest fixtures too), then tests that
     hold an object of a class whose method reaches it ("may"), then tests named after it. Prints the pytest,
-    go test, cargo test or vitest command for the closest 25, and for all of them.
+    go test, cargo test or npm script command for the closest 25, and for all of them.
     """
     from code_intel.advanced.tests_for import format_tests_for, tests_for
     from search.build import load_source_roots
 
     if not target and diff is None:
         raise click.UsageError("give a TARGET or --diff REF")
-    db_path = Path(db)
     adapter = _open(db)
-    root = Path(repo) if repo else db_path.resolve().parent.parent
+    root = resolve_repo_root(db, repo)
     result = tests_for(adapter, target or None, diff=diff, repo=root, roots=load_source_roots(graph_dir(db), root))
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))
@@ -178,6 +180,7 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
 @click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
               help="Answer size cap in tokens")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@from_the_code_as_it_is
 def overview_cmd(target: str, db: str, limit: int, token_budget: int, as_json: bool) -> None:
     """What is TARGET? The shape of a folder, a file or a community (its id or name); with no TARGET, the repo.
 
@@ -205,6 +208,7 @@ def overview_cmd(target: str, db: str, limit: int, token_budget: int, as_json: b
 @click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
               help="Answer size cap in tokens")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@from_the_code_as_it_is
 def changes_cmd(target: str, since: str, db: str, repo: str | None, max_commits: int, token_budget: int,
                 as_json: bool) -> None:
     """What changed in and around TARGET (a symbol, a file, a folder; none: the repo) since --since?
@@ -214,7 +218,7 @@ def changes_cmd(target: str, since: str, db: str, repo: str | None, max_commits:
     """
     from code_intel.advanced.changes import changes, format_changes
 
-    root = Path(repo) if repo else Path(db).resolve().parent.parent
+    root = resolve_repo_root(db, repo)
     result = changes(_open(db), target, since, repo=root, max_commits=max_commits)
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from code_intel.constants import NodeKind
+from pipeline.languages.engine import written_at
 from pipeline.languages.java_jdk import (
     BOX,
     FUNCTIONAL_ARITY,
@@ -184,6 +185,17 @@ class CallSite:
     anon: tuple[str, ...]  # supertypes of anonymous classes around the call, innermost first
     tparams: frozenset[str]
     bounds: tuple[tuple[str, str], ...] = ()
+    at: tuple[int, ...] = ()  # line and column of the name that is called (`written_at`)
+
+
+def _created(named) -> Any:
+    """The name in the type of ``new a.b.Cart<String>()``: ``Cart``."""
+    while named.type in ("generic_type", "scoped_type_identifier", "annotated_type"):
+        parts = [c for c in named.named_children if c.type != "type_arguments" and "annotation" not in c.type]
+        if not parts:
+            break
+        named = parts[-1]
+    return named
 
 
 def _type_params(decl, source: bytes) -> dict[str, str]:
@@ -573,7 +585,7 @@ class JavaIndex:
             arity, hints = self._args(n, u, src)
             recv = self._ir(obj, u, src) if obj is not None else None
             return CallSite(u.caller, path, name.start_point[0] + 1, "call", _text(name, src), arity, hints, recv,
-                            u.scope, anon, u.tparams, tuple(u.bounds.items()))
+                            u.scope, anon, u.tparams, tuple(u.bounds.items()), tuple(written_at(name, src)))
         if kind == "new":
             tnode = n.child_by_field_name("type")
             if tnode is None:
@@ -583,26 +595,26 @@ class JavaIndex:
             # kind "anon" because SCIP attributes the creation to the anonymous class, not to T's constructor
             kind = "anon" if any(c.type == "class_body" for c in n.children) else "new"
             return CallSite(u.caller, path, tnode.start_point[0] + 1, kind, _text(tnode, src), arity, hints, None,
-                            u.scope, anon, u.tparams, tuple(u.bounds.items()))
+                            u.scope, anon, u.tparams, tuple(u.bounds.items()), tuple(written_at(_created(tnode), src)))
         ctor = n.child_by_field_name("constructor")
         if ctor is None:
             return None
         arity, hints = self._args(n, u, src)
         return CallSite(u.caller, path, n.start_point[0] + 1, ctor.type, ctor.type, arity, hints, None, u.scope,
-                        anon, u.tparams, tuple(u.bounds.items()))
+                        anon, u.tparams, tuple(u.bounds.items()), tuple(written_at(ctor, src)))
 
     def _reference_site(self, n, u: _Unit, path: str, src: bytes, anon: tuple[str, ...]) -> CallSite | None:
         """`recv::m` or `Type::new` (JLS 15.13): a call whose arguments are not written (arity -1), at the line of the
         method's name, where the indexer puts its reference."""
         left, last = n.children[0], n.children[-1]
-        bounds = tuple(u.bounds.items())
+        bounds, at = tuple(u.bounds.items()), tuple(written_at(last, src))
         if last.type == "new":
             return CallSite(u.caller, path, last.start_point[0] + 1, "ref_new", _text(left, src), -1, (), None, u.scope,
-                            anon, u.tparams, bounds)
+                            anon, u.tparams, bounds, at)
         if last.type != "identifier":
             return None
         return CallSite(u.caller, path, last.start_point[0] + 1, "ref", _text(last, src), -1, (),
-                        self._ir(left, u, src), u.scope, anon, u.tparams, bounds)
+                        self._ir(left, u, src), u.scope, anon, u.tparams, bounds, at)
 
     # == resolution ================================================================================================
     def info(self, key: TypeKey | None, near: str = "") -> TypeInfo | None:

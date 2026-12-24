@@ -10,11 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
+from code_intel.tests.mcp_fixture import build_mcp_db
 from eval.review import mcp_places as mp
 from eval.review.draw_valid import Call
 
-pytestmark = pytest.mark.usefixtures("release_databases")
+pytestmark = pytest.mark.measuring
 
 
 def _reply(mcp, tool: str, **args) -> str:
@@ -67,6 +67,12 @@ def test_each_server_tools_places_carry_the_facts_its_reply_states_in_neutral_wo
             "quick_checkout (shop/checkout.py:20) depends on `apply_discount` (2 hops); a change to `apply_discount` likely affects it.",
         ),
         ("tests", "tests/test_checkout.py", None, "tests/test_checkout.py holds tests that exercise `apply_discount`."),
+        (
+            "dependents",
+            "tests/test_checkout.py",
+            5,
+            "test_checkout (tests/test_checkout.py:5) depends on `apply_discount` (2 hops); a change to `apply_discount` likely affects it.",
+        ),
     ]
     down = {"symbol": "checkout", "direction": "callees"}
     assert _places("impact", down, _reply(mcp, "impact", **down))[1:] == [
@@ -74,6 +80,26 @@ def test_each_server_tools_places_carry_the_facts_its_reply_states_in_neutral_wo
     ]
     for _section, _path, _line, text in _places("impact", sym, _reply(mcp, "impact", **sym)):
         assert "code-intel" not in text and "impact" not in text and "score" not in text  # no tool, heading or score
+
+
+def test_of_a_user_with_its_code_and_of_a_line_that_no_link_explains_the_place_is_taken(git_repo):
+    from code_intel.explorer.app import create_mcp_server
+    from code_intel.tests.differential import build
+
+    repo = git_repo("shop")
+    repo.write("cart.py", "def total(items):\n    return sum(items)\n")
+    repo.write(
+        "api.py", "from cart import total\n\n\ndef checkout(items, box):\n    note(total(items), 'see a.py:7')\n    box.total('b.py:8')\n"
+    )
+    repo.commit("cart")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    sym = {"symbol": "total"}
+    said = _reply(create_mcp_server(repo.path / ".code-intel" / "graph.db", repo_path=repo.path), "callers", **sym)
+    assert _places("callers", sym, said) == [
+        ("definition", "cart.py", 1, "total (cart.py:1) is where `total` is defined."),
+        ("callers", "api.py", 4, "checkout (Function, api.py:4) calls `total`."),
+        ("named", "api.py", 6, "api.py:6 has the name `total`, and no link says what is meant."),
+    ]
 
 
 def test_the_review_graph_tools_places_name_the_subject_once_and_every_row_with_its_relation(git_repo):

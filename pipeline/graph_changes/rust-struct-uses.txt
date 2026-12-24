@@ -1,0 +1,1 @@
+A Rust function that builds a struct or an enum of the project, or takes one apart in a pattern, has a USES_TYPE link to it, with its lines and in `built` those that build.

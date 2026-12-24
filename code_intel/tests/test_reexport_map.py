@@ -11,6 +11,7 @@ Python raises ImportError.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -142,11 +143,15 @@ def test_a_name_is_followed_as_each_module_imports_it(tmp_path: Path, root: str,
 
 
 @pytest.mark.parametrize("imported", ["tool", "*"])
-@pytest.mark.parametrize("modules", [1, 9, 1500])
-def test_a_name_is_followed_through_any_number_of_modules(tmp_path: Path, imported: str, modules: int) -> None:
+def test_a_name_is_followed_through_more_modules_than_python_nests_calls(tmp_path: Path, imported: str) -> None:
+    modules, limit = 300, sys.getrecursionlimit()
     files = {f"m{i}.py": f"from m{i + 1} import {imported}\n" for i in range(modules)}
     files |= {f"m{modules}.py": "def tool(): ...\n", "app.py": "from m0 import tool\n\n\ndef use():\n    tool()\n"}
-    graph = build_python_graph(tmp_path, files, dead_code=False)
+    sys.setrecursionlimit(len(inspect.stack(0)) + 200)  # Python's own 1,000 would need five times the modules
+    try:
+        graph = build_python_graph(tmp_path, files, dead_code=False)
+    finally:
+        sys.setrecursionlimit(limit)
     calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="app.py:use:Function")
     assert [e.target_id for e in calls] == [f"m{modules}.py:tool:Function"]
 

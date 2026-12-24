@@ -3,6 +3,9 @@
 **Status:** Accepted (TypeScript and JavaScript). Refines [0055](0055-precise-mode-scip-overlay.md) and
 [0056](0056-precise-mode-jvm-rules.md).
 
+The rule of one edge for each pair is gone since 2026-12-23: the TS plug-in writes one edge for each call, with the line and
+column of the name that is called, and the overlay settles each call there. The other rules hold.
+
 ## Context
 
 The TS plug-in parses only the `--frontend` repository, which the graph mounts at `frontend/`. scip-typescript

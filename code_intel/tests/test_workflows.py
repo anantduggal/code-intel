@@ -7,9 +7,11 @@ before it reaches GitHub.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -48,11 +50,26 @@ def _steps(wf: dict):
         yield from job.get("steps", [])
 
 
+def _linux_python_versions(expression: str) -> tuple[list[str], list[str]]:
+    match = re.fullmatch(
+        r"\$\{\{ fromJSON\(github.event_name == 'pull_request' &&\s+"
+        r"github.event.pull_request.user.login == github.repository_owner &&\s+"
+        r"github.event.pull_request.head.repo.full_name == github.repository &&\s+"
+        r"'([^']+)' \|\| '([^']+)'\) \}\}",
+        expression,
+    )
+    assert match, expression
+    owner, full = match.groups()
+    return json.loads(owner), json.loads(full)
+
+
 def test_test_workflow_matrix_within_requires_python() -> None:
     wf = _load("test.yml")
     lower, upper = _python_range()
     matrix = wf["jobs"]["pytest"]["strategy"]["matrix"]
-    versions = set(matrix["python"]) | {inc["python"] for inc in matrix.get("include", [])}
+    owner, full = _linux_python_versions(matrix["python"])
+    assert owner == ["3.13"]
+    versions = set(full)
     minors = {int(v.split(".")[1]) for v in versions}
     assert minors, "matrix has no Python versions"
     assert all(lower <= m < upper for m in minors), (versions, lower, upper)
@@ -80,12 +97,12 @@ def test_the_explorer_page_is_tested_and_compared_with_what_its_source_builds() 
 @pytest.mark.parametrize(
     ("event", "changed", "built"),
     [
-        ("pull_request", ["code_intel/db.py", "code_intel/explorer/page.py"], False),
+        ("pull_request", ["code_intel/db.py", "code_intel/explorer/drawing.py"], False),
         ("pull_request", ["code_intel/explorer/frontend/src/App.tsx"], True),
         ("pull_request", ["code_intel/explorer/frontend/package-lock.json"], True),
         ("pull_request", ["code_intel/explorer/static/index.html"], True),
         ("workflow_dispatch", [".github/workflows/test.yml"], True),
-        ("workflow_dispatch", ["code_intel/db.py"], False),
+        ("workflow_dispatch", ["code_intel/db.py"], True),
         ("push", [], True),
     ],
 )
@@ -131,7 +148,8 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     assert matrix["os"] == ["ubuntu-latest"]
     assert linux["runs-on"] == "${{ matrix.os }}"
     assert all(job["runs-on"] in matrix["os"] for name, job in checks["jobs"].items() if name != "pytest")
-    assert {"push", "pull_request", "workflow_dispatch"} <= set(_triggers(checks))
+    assert set(_triggers(checks)) == {"workflow_call", "pull_request", "workflow_dispatch"}
+    assert "--durations=60 --durations-min=0.5" in linux["steps"][-1]["run"]
 
     mac = _load("test-macos.yml")
     triggers = _triggers(mac)
@@ -139,7 +157,7 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     [nightly] = triggers["schedule"]
     assert re.fullmatch(r"\d+ \d+ \* \* \*", nightly["cron"])
     python = (ROOT / ".python-version").read_text().strip()
-    assert python in matrix["python"]
+    assert python in _linux_python_versions(matrix["python"])[1]
     mac_matrix = {"include": [{"os": "macos-latest", "python": python}]}
     assert mac["jobs"]["pytest"] == {**linux, "strategy": {**linux["strategy"], "matrix": mac_matrix}}
 
@@ -430,7 +448,7 @@ def test_gh_eval_reads_expressions_as_github_does() -> None:
 def _rerun_script():
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("rerun_unacquired", ROOT / ".github" / "scripts" / "rerun_unacquired.py")
+    spec = importlib.util.spec_from_file_location("tests_on_main", ROOT / ".github" / "scripts" / "tests_on_main.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -465,7 +483,7 @@ def test_the_re_run_is_asked_only_when_decided() -> None:
     def fetch_with(jobs: list):
         def fetch(method: str, path: str):
             calls.append((method, path))
-            return {"jobs": jobs} if method == "GET" else None
+            return {"total_count": len(jobs), "jobs": jobs} if method == "GET" else None
 
         return fetch
 
@@ -477,10 +495,80 @@ def test_the_re_run_is_asked_only_when_decided() -> None:
     assert [m for m, _ in calls] == ["GET"]  # a real failure: nothing re-run, the run stays failed
 
 
+def test_main_uses_the_full_suite_unless_the_same_commit_passed() -> None:
+    wf = _load("test-main.yml")
+    assert _triggers(wf) == {"push": {"branches": ["main"]}}
+    proof = wf["jobs"]["proof"]
+    assert proof["permissions"] == {"actions": "read", "contents": "read"}
+    assert proof["outputs"]["tested"] == "${{ steps.check.outputs.tested }}"
+    _, check, setup, warm = proof["steps"]
+    assert check["id"] == "check"
+    assert check["run"] == "python3 .github/scripts/tests_on_main.py proof"
+    assert setup["uses"] == "astral-sh/setup-uv@v6" and setup["with"]["enable-cache"] is True
+    assert setup["if"] == "steps.check.outputs.tested == 'yes'"
+    assert warm["run"] == "uv sync --locked --extra dev"
+    assert warm["if"] == "steps.check.outputs.tested == 'yes' && steps.uv.outcome == 'success'"
+    full = wf["jobs"]["full"]
+    assert full["needs"] == "proof" and full["if"] == "needs.proof.outputs.tested != 'yes'"
+    assert full["uses"] == "./.github/workflows/test.yml"
+
+
+def test_main_rejects_an_earlier_success_or_an_incomplete_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _rerun_script()
+    sha = "a" * 40
+    good = {"id": 8, "head_sha": sha, "event": "workflow_dispatch", "status": "completed", "conclusion": "success", "run_attempt": 2}
+    job = {"name": "test", "run_id": 8, "head_sha": sha, "status": "completed", "conclusion": "success", "run_attempt": 2}
+    runs, jobs = [good], [job]
+    unavailable = False
+    missing = 0
+
+    def fetch(method: str, path: str):
+        assert method == "GET"
+        if unavailable:
+            raise TimeoutError
+        if path.startswith("/repos/o/r/actions/workflows/test.yml/runs?"):
+            assert f"head_sha={sha}" in path and "event=workflow_dispatch" in path
+            return {"total_count": len(runs), "workflow_runs": runs}
+        assert path.startswith("/repos/o/r/actions/runs/8/jobs?")
+        return {"total_count": len(jobs) + missing, "jobs": jobs}
+
+    def reused() -> bool:
+        output = tmp_path / "output"
+        output.write_text("")
+        monkeypatch.setattr(sys, "argv", ["tests_on_main.py", "proof"])
+        monkeypatch.setattr(mod, "_fetch", lambda _: fetch)
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        monkeypatch.setenv("GITHUB_SHA", sha)
+        monkeypatch.setenv("REPO", "o/r")
+        monkeypatch.setenv("GH_TOKEN", "")
+        assert mod.main() == 0
+        return output.read_text() == "tested=yes\n"
+
+    assert reused()
+    for bad in ({"head_sha": "b" * 40}, {"event": "pull_request"}, {"status": "queued"}, {"conclusion": "failure"}):
+        runs = [{**good, **bad}, {**good, "id": 7}]
+        assert not reused()
+    runs = [good]
+    for change in ({"run_id": 7}, {"run_attempt": 1}, {"head_sha": "b" * 40}, {"conclusion": "skipped"}):
+        jobs = [{**job, **change}]
+        assert not reused()
+    jobs = []
+    assert not reused()
+    jobs = [job, job]
+    assert not reused()
+    jobs = [job]
+    missing = 1
+    assert not reused()
+    runs = []
+    assert not reused()
+    unavailable = True
+    assert not reused()
+
+
 def test_the_re_run_workflow_acts_only_on_failed_tests_runs_on_main() -> None:
     wf = _load("rerun-unacquired.yml")
     trigger = _triggers(wf)["workflow_run"]
-    assert trigger["workflows"] == [_load("test.yml")["name"]] and trigger["types"] == ["completed"]
+    assert trigger["workflows"] == [_load("test-main.yml")["name"]] and trigger["types"] == ["completed"]
     assert wf["permissions"] == {"actions": "write", "contents": "read"}
     condition = wf["jobs"]["rerun"]["if"]
     for part in ("conclusion == 'failure'", "event == 'push'", "head_branch == 'main'", "run_attempt < 3"):

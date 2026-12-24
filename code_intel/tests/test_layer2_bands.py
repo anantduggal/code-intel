@@ -158,7 +158,8 @@ def test_impact_replies_are_compared_without_their_process_lines() -> None:
 def test_query_results_grouped_by_process_on_one_side_only_still_compare() -> None:
     grouped = "## Query Results (2)\n### Checkout flow\n1. total\n\n### Other Results\n2. tax\n"
     flat = "## Query Results (2)\n1. total\n2. tax\n"
-    assert mask_layer2("query", grouped) == mask_layer2("query", flat)
+    in_none = flat.replace("1. total", "No result belongs to a process.\n\n1. total")
+    assert mask_layer2("query", grouped) == mask_layer2("query", flat) == mask_layer2("query", in_none)
     assert mask_layer2("query", "## Query Results (2)\n1. tax\n2. total\n") != mask_layer2("query", flat)
 
 

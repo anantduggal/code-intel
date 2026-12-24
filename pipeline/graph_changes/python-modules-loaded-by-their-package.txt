@@ -1,0 +1,1 @@
+A Python name through a package, shop.auth.Token after import shop, leads into the module in the package's folder where the package binds no such name itself: CALLS, EXTENDS and types have links there.

@@ -21,8 +21,7 @@ every one of them would then rebase onto a conflict.
 
 ## Decision
 
-- **Lint:** `ruff check` with E W F I UP B C4 PIE RUF, zero findings, in CI and in pytest (`test_lint.py`), so a local
-  run catches what the merge gate would.
+- **Lint:** `ruff check` with E W F I UP B C4 PIE RUF, zero findings, in CI (the `lint` job of `test.yml`).
 - **Format, as a ratchet:** `ruff format --check` covers every file except the list in `[tool.ruff.format] exclude`,
   which holds the files that predate the formatter. New files must be formatted. The list only shrinks: a file is
   removed from it when someone formats it.

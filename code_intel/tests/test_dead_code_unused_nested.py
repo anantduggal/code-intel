@@ -14,7 +14,7 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.mcp.tools.dead_code import dead_code_data
@@ -115,7 +115,7 @@ def test_the_dead_tool_lists_each_dead_symbol_once(tmp_path: Path) -> None:
         "    return row[_COL_NAME]\n"
     )
     graph = build_python_graph(tmp_path / "repo", {"app/core.py": core, "app/__main__.py": "from app.core import name_of\nname_of([])\n"})
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     rows = [r for r in dead_code_data(adapter)["confirmed"] if r["file_path"] == "app/core.py"]

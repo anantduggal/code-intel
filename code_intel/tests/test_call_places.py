@@ -12,6 +12,8 @@ from code_intel.models import Edge, Node
 from eval.oracle.call_places import GraphIndex, judge_links, label
 from eval.oracle.rust_sites import places
 
+pytestmark = pytest.mark.measuring
+
 
 def _node(nid: str, name: str, kind: NodeKind, file: str, start: int, end: int) -> Node:
     return Node(id=nid, name=name, qualified_name=nid, kind=kind, file_path=file, start_line=start, end_line=end)

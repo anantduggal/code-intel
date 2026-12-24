@@ -9,12 +9,12 @@ Each command opens the graph read-only, answers from the same cores as the MCP t
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 from typing import Any
 
 import click
 
+from code_intel.freshness.ask import from_the_code_as_it_is
 from code_intel.repo_top import CODE, CODE_OR_FOLDER, how_to_build
 
 _DEFAULT_DB = ".code-intel/graph.db"
@@ -22,43 +22,16 @@ EXIT_AMBIGUOUS = 2
 
 
 def open_graph(db: str) -> Any:
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.freshness.revisions import resolve_graph
 
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
         click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db(read_only=True)
     return adapter
-
-
-def staleness_note(db: str, repo: str) -> str:
-    """'' when the graph was built at HEAD, else a one-line note."""
-    try:
-        from code_intel.freshness.revisions import graph_dir
-
-        manifest = json.loads((graph_dir(db) / "manifest.json").read_text())
-        built = manifest.get("be_commit_sha")
-        answer = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=10,
-                                check=False)
-        head, head_names_none = answer.stdout.strip(), answer.returncode == 1
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return ""
-    if built and head_names_none:
-        return f"Note: the graph is built at {built[:8]}, and HEAD names no commit; run `code-intel build --incremental` for current answers."
-    if built is None or not head or built == head:
-        return ""
-    if not built:
-        return "Note: the graph was built before the first commit; run `code-intel build --incremental` for current answers."
-    try:
-        n = subprocess.run(["git", "rev-list", "--count", f"{built}..{head}"], cwd=repo, capture_output=True,
-                           text=True, timeout=10, check=False).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        n = ""
-    behind = f"{n} commits behind HEAD" if n and n != "0" else f"built at {built[:8]}, HEAD is {head[:8]}"
-    return f"Note: the graph is {behind}; run `code-intel build --incremental` for current answers."
 
 
 def _emit_json(data: Any) -> None:
@@ -82,17 +55,11 @@ def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool)
 
 
 def _common(f: Any) -> Any:
+    f = from_the_code_as_it_is(f)
     f = click.option("--db", default=_DEFAULT_DB, show_default=True, help="Graph database path")(f)
-    f = click.option("--repo", default=".", show_default=True, help="Repository root (for git and staleness)")(f)
+    f = click.option("--repo", default=".", show_default=True, help="Repository root (for git)")(f)
     f = click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")(f)
     return f
-
-
-def _note(db: str, repo: str, as_json: bool) -> None:
-    if not as_json:
-        note = staleness_note(db, repo)
-        if note:
-            click.echo(note, err=True)
 
 
 @click.command()
@@ -115,7 +82,6 @@ def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str
     if as_json:
         _emit_json(data)
         return
-    _note(db, repo, as_json)
     render_impact(Out(), data, limit)
 
 
@@ -135,7 +101,6 @@ def callers(symbol: str, limit: int, pick: int | None, db: str, repo: str, as_js
     if as_json:
         _emit_json(data)
         return
-    _note(db, repo, as_json)
     render_callers(Out(), data, limit)
 
 
@@ -153,7 +118,6 @@ def where(name: str, limit: int, db: str, repo: str, as_json: bool) -> None:
     if as_json:
         _emit_json(data)
         return
-    _note(db, repo, as_json)
     render_where(Out(), data)
     if not data["definitions"]:
         sys.exit(1)
@@ -184,7 +148,6 @@ def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, lang
     if as_json:
         _emit_json(data)
         return
-    _note(db, repo, as_json)
     render_dead(Out(), data, limit, show_possibly=possibly)
 
 
@@ -212,5 +175,4 @@ def diff_impact(spec: str | None, depth: int, limit: int, db: str, repo: str, as
     if as_json:
         _emit_json(report)
         return
-    _note(db, repo, as_json)
     render_report(Out(), report, limit)

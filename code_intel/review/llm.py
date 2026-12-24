@@ -29,13 +29,13 @@ from typing import Any
 from code_intel.review import cited, severity
 from code_intel.review.backend import UnreadAnswer
 from code_intel.review.latency import together
-from code_intel.review.linemap import new_file_text, new_files
+from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
+from code_intel.review.outside import lines_that_name
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import WORKTREE, git, working_files
+from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
-from code_intel.review.word_search import lines_naming
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -191,12 +191,12 @@ def verify(raw: list[dict[str, Any]], report: Report) -> list[Finding]:
 def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     """The change as a model reads it. ``git diff`` leaves out a file that was never added, so for uncommitted changes the new
     ones follow it, the small ones first."""
-    args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
+    args = ["--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
-        return str(git(repo, *args, head_sha))
+        return str(git(repo, "diff", *args, head_sha))
     files = working_files(repo)
     new = [(name, data) for name in new_files(repo) if (data := read_listed(repo, name, files)) is not None]
-    return str(git(repo, *args)) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
+    return diff_of_open_files(repo, *args) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
 
 
 def llm_pass(
@@ -795,11 +795,13 @@ def issues_pass(
 
 
 DEPENDS_CAP = 40  # entries in the prefetched list: the nearest callers of a large change, few enough to read them all
+DEPENDS_ROOM = 160 * DEPENDS_CAP  # characters of the list that a text search gives, whose lines are not cut
 GREP_NOTE = (
-    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep: lines that name a function the diff "
-    "changes). For each listed caller, check it still holds under the new behaviour."
+    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep: every other line that names {names}, which the diff "
+    "changes, but for comments and imports; something else can have the same name). For each listed caller, check it still "
+    "holds under the new behaviour."
 )
-_DEF = re.compile(r"^[+-]?\s*(?:async\s+)?def\s+(\w+)|^@@.*@@.*\bdef\s+(\w+)", re.MULTILINE)
+NO_ROOM = "The diff also changes {names}: there is no room here for the lines that name them. Search for the uses that matter."
 
 
 def _depends(repo: Path, report: Report, diff: str) -> str:
@@ -809,16 +811,10 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
 
     if report.context is not None:
         return evidence_block(report, cap=DEPENDS_CAP, tools=False)  # one call: the model cannot open files
-    names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
-    found = lines_naming(repo, report.head_sha, names, "*.py")  # one search for all: each one reads every file
-    rows = [
-        f"- {path}:{line}: {text.strip()[:160]}"
-        for name in names
-        for path, lines in sorted(found.get(name, {}).items())
-        for line, text in lines.items()
-        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text)
-    ][:DEPENDS_CAP]
-    return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
+    outside = lines_that_name(repo, parse_unified(diff, report.base_sha, report.head_sha), DEPENDS_ROOM)
+    listed = [GREP_NOTE.format(names=", ".join(f"`{name}`" for name in outside.names)), *outside.rows] if outside.rows else []
+    more = ", ".join(f"`{name}` ({count} lines)" for name, count in outside.no_room.items())
+    return "\n".join([*([NO_ROOM.format(names=more)] if more else []), *listed])
 
 
 def _int(v: Any) -> int | None:

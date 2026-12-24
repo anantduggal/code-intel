@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
+
 from eval.review import prompt_at as pa
+
+pytestmark = pytest.mark.measuring
 
 CART = "shop/cart.py"
 GOLD = pa.gold_of({"gold": [CART, 40, 41], "defect": "g1", "arm": "now4f", "stage": "never-drafted"})

@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.tests.go_fixture import link_module
+from code_intel.graph import one_for_each_pair, places_of
+from code_intel.models import Edge
+from code_intel.tests.go_fixture import RecordingGraph, link_module
 
 pytest.importorskip("tree_sitter_go")
 
@@ -30,12 +32,17 @@ LIB = """
 DISK, MISSING = ["Disk.Load", "Disk.Save", "Store.Load", "Store.Save"], ["Missing.Error"]
 
 
+def _given(graph: RecordingGraph) -> list[Edge]:
+    """The links of places that hand a value over."""
+    return [e for e in graph.added if "via_interface" in (e.metadata or {})]
+
+
 def _handed(tmp_path: Path, code: str) -> list[str]:
     """What the code of f.go depends on by handing it over, sorted."""
     graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"package app\n{code}\n"})
-    edges = [e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id.startswith("f.go:")]
-    assert all(e.confidence == 0.8 for e in edges)
-    return sorted(e.target_id.split(":")[1] for e in edges if "via_interface" in e.metadata)
+    edges = [e for e in _given(graph) if e.source_id.startswith("f.go:")]
+    assert all(e.confidence == (1.0 if e.type == EdgeType.USES_TYPE else 0.8) for e in edges)
+    return sorted({e.target_id.split(":")[1] for e in edges})
 
 
 @pytest.mark.parametrize(
@@ -94,6 +101,38 @@ def test_a_place_that_hands_a_type_over_depends_on_the_methods_asked_for(tmp_pat
     assert _handed(tmp_path, code) == methods
 
 
+def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
+    code = """
+        package app
+        func f(d *Disk) {
+            take("a", d)
+            take("b", d,
+                New())
+            var s Store = d
+            _ = s
+        }
+    """
+    graph = link_module(tmp_path, {"lib.go": LIB, "f.go": code})
+    handed = [e for e in _given(graph) if e.source_id == "f.go:f:Function"]
+    links, _dangling, _double = one_for_each_pair(handed, graph.node_ids())
+    places = {target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items()}
+    assert places == {method: [[3], [4], [5], [6]] for method in DISK}
+
+
+def test_a_place_that_is_surer_than_the_first_makes_the_link(tmp_path: Path) -> None:
+    """In `first` the type depends on the build, in `then` it does not."""
+    files = {
+        "lib.go": "package app\ntype Store interface{ Load() }\ntype Disk struct{}\nfunc (Disk) Load() {}\ntype Tape struct{}\nfunc (Tape) Load() {}\nfunc take(s Store) {}\n",
+        "a_linux.go": "package app\nfunc open() Disk { return Disk{} }\n",
+        "a_windows.go": "package app\nfunc open() Tape { return Tape{} }\n",
+        "f.go": "package app\nfunc f() {\n\ttake(open())\n\ttake(Disk{})\n}\n",
+    }
+    graph = link_module(tmp_path, files)
+    to_disk = (EdgeType.REFERENCES, "f.go:f:Function", "lib.go:Disk.Load:Method")
+    links = [e for e in graph.added if (e.type, e.source_id, e.target_id) == to_disk]
+    assert [((e.metadata or {})["source_line"], e.confidence) for e in links] == [(3, 0.5), (4, 0.8)]
+
+
 def test_the_blank_identifier_has_no_type(tmp_path: Path) -> None:
     graph = link_module(
         tmp_path,
@@ -135,7 +174,7 @@ def test_the_standard_librarys_interfaces_are_known(tmp_path: Path, wanted: str,
         func f(p *Pipe) {{ var x {wanted} = p; x.Close() }}
     """
     graph = link_module(tmp_path, {"f.go": code})
-    assert sorted(e.target_id.split(":")[1] for e in graph.added if e.type == EdgeType.REFERENCES) == methods
+    assert sorted(e.target_id.split(":")[1] for e in _given(graph)) == methods
     called = graph.calls("f.go:f", certain=False)
     assert called == (["f.go:Pipe.Close"] if wanted == "Mine" else [])  # a call on another module's interface links to nothing
 
@@ -172,7 +211,7 @@ def test_what_the_standard_library_is_given_depends_on_what_it_asks(tmp_path: Pa
         func f(p *Pipe) {{ {code} }}
     """
     graph = link_module(tmp_path, {"f.go": source})
-    assert [e.target_id.split(":")[1] for e in graph.added if e.type == EdgeType.REFERENCES] == methods
+    assert [e.target_id.split(":")[1] for e in _given(graph)] == methods
 
 
 @pytest.mark.parametrize(
@@ -200,4 +239,41 @@ def test_a_package_type_hides_a_builtin_one_of_its_name(tmp_path: Path) -> None:
     )
     assert graph.calls("a.go:f") == ["b.go:string.Show", "b.go:error.Fix"]
     assert graph.calls("other/o.go:g") == []
-    assert not [e for e in graph.added if e.type == EdgeType.REFERENCES]
+    assert not _given(graph)
+
+
+ASKS = """
+    package app
+    type Loader interface { Load() int }
+    type Closer interface { Close() error }
+    type LoadCloser interface { Load() (int, error); Close() error }
+    type File struct{}
+    func (*File) Load() int { return 0 }
+    type Writer interface { WriteString(string) (int, error) }
+"""
+FILE = {"File.Load": 0.8, "Loader.Load": 1.0}
+
+
+@pytest.mark.parametrize(
+    "code, links",
+    [
+        # Go asks a type for the methods of the value's interface, and an interface for nothing: something may be in there that has both
+        ("func f(x Loader) { _ = x.(*File) }", FILE),
+        ("func f(x Loader) { _ = x.(Closer) }", {}),
+        ('import "io"\nfunc f(x Loader) { _ = x.(io.Closer) }', {}),
+        ("func f(x Loader) { _ = x.(interface{ Close() error }) }", {}),
+        ("func f(x Loader) { _ = x.(error) }", {}),
+        ("func f[T any](x Loader) { _ = x.(T) }", {}),
+        # but for a method that both ask for, in one shape or in two: `go vet` refuses two
+        ("func f(x Loader) { _ = x.(LoadCloser) }", {"LoadCloser.Load": 0.5, "Loader.Load": 0.5}),
+        # a type from outside is asked as well; where nobody can tell what it is, that is possible
+        ('import "bytes"\nfunc f(w Writer) { _ = w.(*bytes.Buffer) }', {"Writer.WriteString": 1.0}),
+        ('import "example.com/gone"\nfunc f(x Loader) { _ = x.(gone.Thing) }', {"Loader.Load": 0.5}),
+        # a type switch, case by case
+        ("func f(x Loader) { switch x.(type) { case Closer: case error, nil: } }", {}),
+        ("func f(x Loader) { switch x.(type) { case Closer, *File: } }", FILE),
+    ],
+)
+def test_an_assertion_asks_a_type_and_no_interface(tmp_path: Path, code: str, links: dict[str, float]) -> None:
+    graph = link_module(tmp_path, {"lib.go": ASKS, "f.go": f"package app\n{code}\n"})
+    assert {e.target_id.split(":")[1]: e.confidence for e in _given(graph)} == links

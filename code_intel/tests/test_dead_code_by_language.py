@@ -5,11 +5,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from eval.dead_code_by_language import counts
 from pipeline.symbol_table import SymbolTable
+
+pytestmark = pytest.mark.measuring
 
 JAVA = "src/main/java/shop/Cart.java"
 

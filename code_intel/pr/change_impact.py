@@ -10,7 +10,16 @@ from typing import Any
 from code_intel.advanced.graphview import as_view
 from code_intel.advanced.trace import OVERRIDE_CONFIDENCE
 from code_intel.cli_graph.queries import hub_scores, merge_tiers
-from code_intel.mcp.tools.impact import _TIER_ORDER, _affected_symbol, _batch_query_callers, _classify_tier, batch_bfs_each
+from code_intel.mcp.tools.impact import (
+    _TIER_ORDER,
+    _affected_symbol,
+    _batch_query_callers,
+    _classify_tier,
+    add_uses,
+    batch_bfs_each,
+    linked_to,
+    name_places,
+)
 from code_intel.pr.diff import DiffError, touched_in_graph
 from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.review.removed_uses import is_dunder, unnoticed
@@ -31,8 +40,8 @@ class Change:
 
 @dataclass
 class Dependents:
-    """``per_seed``: each traversed symbol's own tiers. ``merged``: symbol id -> its best tier, its row and the ids of the
-    changed or removed symbols it depends on."""
+    """``per_seed``: each traversed symbol's own tiers. ``merged``: symbol id -> its best tier, its row (a direct one with the
+    places of its calls, ``called_at``) and the ids of the changed or removed symbols it depends on."""
 
     per_seed: dict[str, dict[str, list[dict[str, Any]]]]
     merged: dict[str, dict[str, Any]]
@@ -60,12 +69,19 @@ def dependents(adapter: Any, seeds: list[dict[str, Any]], removed: RemovedImpact
     """Everything that depends on the changed symbols ``seeds`` or still uses what was removed."""
     per_seed = batch_bfs_each(adapter, [s["id"] for s in seeds], depth)
     merged = merge_tiers(per_seed)
+    may_run: dict[str, float] = {}
     for row, seed in _through_base(adapter, seeds):
+        may_run |= dict.fromkeys(row["uses"], OVERRIDE_CONFIDENCE)
         _add_direct(merged, row, {seed})
         if all(row["id"] != s["id"] for tier in per_seed[seed].values() for s in tier):
             per_seed[seed][_classify_tier(row["path_confidence"], row["path_confidence"])].append(row)
     for user in removed.users.values():
         _add_direct(merged, {k: v for k, v in user.items() if k != "uses"}, user["uses"])
+    for entry in merged.values():
+        if entry["uses"]:
+            entry["sym"] = {**entry["sym"], "uses": entry["uses"]}
+    asked = {s["id"] for s in seeds}
+    name_places(adapter, {"direct": [entry["sym"] for entry in merged.values()]}, {m: c for m, c in may_run.items() if m not in asked})
     return Dependents(per_seed, merged)
 
 
@@ -73,8 +89,9 @@ def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: s
     """Add a direct dependent. One already there keeps its best tier and confidence and becomes direct; a use of a
     removed name says more than any other edge."""
     tier = _classify_tier(row["path_confidence"], row["path_confidence"])
-    have = merged.setdefault(row["id"], {"sym": row, "tier": tier, "roots": set()})
+    have = merged.setdefault(row["id"], {"sym": row, "tier": tier, "roots": set(), "uses": {}})
     have["roots"] |= roots
+    add_uses(have["uses"], row.get("uses", {}))
     best = max(row["path_confidence"], have["sym"]["path_confidence"])
     if have["sym"]["depth"] > 1 or row["via"] == "REMOVED":
         have["sym"] = row
@@ -106,7 +123,13 @@ def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[
     for caller in _batch_query_callers(adapter, sorted({m for found in overridden.values() for m in found})):
         callers.setdefault(caller["target_id"], []).append(caller)
     return [
-        (_affected_symbol({**caller, "via": "OVERRIDE"}, 1, caller["confidence"] * OVERRIDE_CONFIDENCE), method)
+        (
+            {
+                **_affected_symbol({**caller, "via": "OVERRIDE"}, 1, caller["confidence"] * OVERRIDE_CONFIDENCE),
+                "uses": dict([linked_to(caller)]),
+            },
+            method,
+        )
         for method, above in overridden.items()
         for m in above
         for caller in callers.get(m, ())

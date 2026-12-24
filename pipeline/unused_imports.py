@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from code_intel.constants import NodeKind
+from code_intel.constants import MODULE_HOOKS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.py_imports import PACKAGE_INITS, PyImport, imported_module, module_keys, records
@@ -168,6 +168,7 @@ class _Scopes:
 
     def __init__(self, bindings: list[_Binding], uses: Mapping[str, list[int]]) -> None:
         self._uses = uses
+        self._owned: dict[str, dict[tuple[int, int] | None, set[int]]] = {}
         self._local: dict[str, list[tuple[int, int]]] = defaultdict(list)  # name -> spans of defs importing it
         for b in bindings:
             if b.scope is not None:
@@ -193,12 +194,25 @@ class _Scopes:
 
     def _lines(self, name: str, scope: tuple[int, int] | None) -> set[int]:
         """The lines that use *name* where its first part resolves to the import made in *scope*."""
-        key = name.split(".", 1)[0]
-        return {line for line in self._uses.get(name, ()) if self._owner(key, line) == scope}
+        if name not in self._owned:
+            self._owned[name] = self._by_owner(name)
+        return self._owned[name].get(scope, set())
 
-    def _owner(self, name: str, line: int) -> tuple[int, int] | None:
-        spans = [s for s in self._local.get(name, ()) if s[0] <= line <= s[1]]
-        return max(spans, key=lambda s: s[0], default=None)
+    def _by_owner(self, name: str) -> dict[tuple[int, int] | None, set[int]]:
+        """The lines that use *name*, by the innermost function around each that imports it. In one pass, since functions nest: with one
+        search for each line and each import, a file of 1,000 functions that import one name took 15 s."""
+        spans = sorted(set(self._local.get(name.split(".", 1)[0], ())))
+        found: dict[tuple[int, int] | None, set[int]] = defaultdict(set)
+        around: list[tuple[int, int]] = []
+        begun = 0
+        for line in sorted(self._uses.get(name, ())):
+            while begun < len(spans) and spans[begun][0] <= line:
+                around.append(spans[begun])
+                begun += 1
+            while around and around[-1][1] < line:
+                around.pop()
+            found[around[-1] if around else None].add(line)
+        return found
 
 
 def _import_statements(tree: Any) -> list[Any]:
@@ -340,7 +354,7 @@ def mark_dead_imports(graph: KnowledgeGraph) -> int:
     uses = _module_uses(files) if unread else defaultdict(_ModuleUses)
     dead = 0
     for fp, imports in unread.items():
-        found = [_dead(u) for u in imports if not u.flag_set & _KEPT and not uses[fp].keeps(u.bound, files)]
+        found = [_dead(u) for u in imports if not u.flag_set & _KEPT and not _is_module_hook(u) and not uses[fp].keeps(u.bound, files)]
         if found:
             files[fp].metadata = {**(files[fp].metadata or {}), "dead_imports": [list(d) for d in found]}
             dead += len(found)
@@ -355,6 +369,16 @@ def _unread_by_file(files: Mapping[str, Node]) -> dict[str, list[UnreadImport]]:
         if rows and not fp.endswith(PACKAGE_INITS):
             out[fp] = [UnreadImport(*row) for row in rows]
     return out
+
+
+def unread_imports_of(file_node: Node) -> list[UnreadImport]:
+    """The imports that a file never reads, as they are stored on it."""
+    return [UnreadImport(*row) for row in (file_node.metadata or {}).get("unread_imports") or ()]
+
+
+def _is_module_hook(u: UnreadImport) -> bool:
+    """``from shop.tools import find as __getattr__`` at the top of a module: Python itself reads that name."""
+    return u.bound in MODULE_HOOKS and NESTED not in u.flag_set
 
 
 def _dead(u: UnreadImport) -> DeadImport:

@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 from collections import Counter
 
+import pytest
+
 from eval.review import unit_misswalk as uw
 from eval.review import unit_misswalk_beside as beside
+
+pytestmark = pytest.mark.measuring
 
 CART = "shop/cart.py"
 

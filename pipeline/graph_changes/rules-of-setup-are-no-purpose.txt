@@ -1,0 +1,1 @@
+The rules that `code-intel setup` writes into AGENTS.md are no longer read as what the folder is for.

@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from code_intel.constants import ASIDE_KINDS
+from code_intel.db import among
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.serving import ServingGraph
 from search.symbols import SymbolEntry, SymbolIndex
@@ -26,8 +28,8 @@ class Adapter:
         self.asked.append(("find_node", node_id))
         return (node_id,) if node_id in self.known else None
 
-    def query(self, cypher: str, params: dict[str, Any]) -> list[list[str]]:
-        self.asked.append(("query", cypher, params))
+    def query(self, sql: str, params: dict[str, Any]) -> list[list[str]]:
+        self.asked.append(("query", sql, params))
         return [[r] for r in self.rows]
 
 
@@ -267,8 +269,8 @@ def test_without_an_index_the_database_is_asked_for_the_name_as_typed() -> None:
     assert resolve_symbol("Total", adapter, None) == Resolution("a.py:Total:Function")
     assert adapter.asked[1] == (
         "query",
-        "MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id",
-        {"q": "Total"},
+        f"SELECT id FROM CodeNode WHERE name = :q AND kind NOT {among('left_out')} ORDER BY id",
+        {"q": "Total", "left_out": ["File", *ASIDE_KINDS]},
     )
 
 
@@ -277,7 +279,7 @@ def test_without_an_index_the_cleaned_name_is_looked_up() -> None:
     assert resolve_symbol(" `Cart()` ", graph, None) == Resolution("a.py:Cart:Class") and graph.asked == ["Cart"]
     adapter = Adapter(rows=["a.py:Cart:Class"])
     resolve_symbol(" `Cart()` ", adapter, None)
-    assert adapter.asked[1][2] == {"q": "Cart"}
+    assert adapter.asked[1][2]["q"] == "Cart"
 
 
 def test_without_an_index_nothing_found_says_so() -> None:

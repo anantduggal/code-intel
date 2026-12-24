@@ -27,7 +27,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **Precise mode:** `build --scip index.scip` lays a SCIP index's calls over the graph, site by site, where only
   types tell the target. On the PyCG micro-benchmark, CALLS recall goes from 0.406 to 0.463 and precision from 0.887
   to 0.877 (`eval/precise_mode.py pycg`). Without `--scip` nothing changes ([Precise mode](docs/precise-mode.md)).
-- **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
+- **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `sql`), to keep tool
   definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
   history behind a symbol), `tests_for` (the tests that exercise a symbol or a diff), `overview` (the shape of a
   folder, file or community), `changes` (what changed lately, in and around a symbol, file or folder) and more are
@@ -52,9 +52,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **Companion files:** before you commit, `code-intel companions` lists up to three tracked files that often change
   with your staged paths or have similar filenames, each shared change with the commit to inspect. Pass paths to ask
   before staging. It needs only local git, no graph ([Companion files](docs/companions.md)).
-- **See it:** `code-intel explore` opens a 3D map of the graph in the browser. You can drill into a community, search
-  a name, and overlay a symbol's blast radius, the dead code, or what a diff changes and may break: your uncommitted
-  work, or any ref such as `main...HEAD` ([Graph explorer](docs/explorer.md)).
+- **See it:** `code-intel explore` draws the project in the browser: what it is made of, what hangs on what, and in red what can
+  break if you change a function, what a diff touches (your uncommitted work, or any ref such as `main...HEAD`), or the dead
+  code ([Graph explorer](docs/explorer.md)).
 - **Semantic search on your machine:** with an open model, `search` also finds code from a description whose words
   are not in the code. No API key, and no network at build or query time:
   `pip install 'fastembed>=0.10,<0.11' && code-intel models pull`. On click, concept recall@10 goes from 0.800 to
@@ -66,7 +66,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   ([Frameworks](docs/frameworks.md)).
 - **Fresh:** every build publishes a new graph revision atomically. A failed build leaves the last one current, and
   running servers switch to a new revision on their next request, with no restart. `--incremental` rebuilds only
-  what changed. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
+  what changed, and a question does that first when Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
   when the graph falls too far behind. `code-intel check` validates graph invariants
   ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
@@ -126,10 +126,10 @@ Each core tool takes a symbol name or an id. Each answers in plain text, or fail
 | Tool | Description |
 |------|-------------|
 | `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, with [local embeddings](docs/local-embeddings.md)). A pasted issue, traceback or long question works too ([docs](docs/issue-search.md)) |
-| `callers` | Who calls X? Direct callers with file:line |
-| `context` | Tell me about X: signature, docstring, callers, callees (`include` for more) |
+| `callers` | Who calls X? Every direct user that the graph has, with its line of code, and every other line in the files that names X: no text search is needed after it |
+| `context` | Tell me about X, or X, Y, Z: the code as the file is now, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |
-| `cypher` | Any other question about the graph: read-only Cypher (MATCH ... RETURN only) |
+| `sql` | Any other question about the graph: one read-only SELECT |
 
 More tools are opt-in. Set `CODE_INTEL_TOOLS=all`, or name some, e.g. `CODE_INTEL_TOOLS=core,dead_code,coupling`.
 These keep the optional `scope` parameter (`fe` / `be` / null).
@@ -147,7 +147,7 @@ These keep the optional `scope` parameter (`fe` / `be` / null).
 | `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |
 | `overview` | What is this part of the codebase? A folder's, file's or community's entry points, hubs, dependencies both ways and packages, counted from the graph ([docs](docs/overview.md)) |
 | `changes` | What changed in and around a symbol, a file or a folder since a date or a ref: the commits (PRs and reasons), the symbols changed with lines added and removed, and a symbol's callers and callees that changed too ([docs](docs/changes.md)) |
-| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test / vitest command that runs them ([docs](docs/tests-for.md)) |
+| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test command that runs them, in JavaScript and TypeScript the project's own ([docs](docs/tests-for.md)) |
 | `review_skills` | Which review skills apply to this change? The skills whose triggers fire on a ref, with where and why, one line each ([docs](docs/review.md)) |
 | `review_skill` | What does a review skill check? One skill's checks and the views it reads ([docs](docs/review.md)) |
 | `review_view` | What does a view show for this symbol? One view of one symbol of the change, by the review's fact ids ([docs](docs/review.md)) |
@@ -185,4 +185,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Run the tests with `uv run --extra dev p
 
 ## License
 
-MIT
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): free for everyone except Anthropic. You can use code-intel with any agent you
+like, Claude Code included. What was published before this change stays under MIT.

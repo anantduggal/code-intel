@@ -11,6 +11,8 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from eval.review import ci_alone
 
+pytestmark = pytest.mark.measuring
+
 CART = "def _add(items):\n    return sum(items)\n\n\ndef total(items):\n    return _add(items)\n"
 CART_HEAD = CART.replace("    return _add(items)\n", "    if not items:\n        return None\n    return _add(items)\n")
 API = "from shop.cart import total\n\n\ndef checkout(items):\n    return total(items) + 1\n"

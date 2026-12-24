@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, a file is asked for routes of Express, Hono, koa-router and Fastify when it imports one of the packages, also by
+a path, or reads a type such as ``Router``. It was asked when its text contained the name of a package.

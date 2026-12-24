@@ -23,7 +23,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, one_for_each_pair
 from code_intel.models import Edge, Node
 
 EdgeKey = tuple[str, str, str]
@@ -72,17 +72,9 @@ class StorageFingerprint:
 
 
 def _stored_edges(graph: KnowledgeGraph) -> dict[EdgeKey, Edge]:
-    """The edges as the database keeps them: one per key, highest confidence (first on ties), none dangling."""
-    ids = graph.node_ids()
-    kept: dict[EdgeKey, Edge] = {}
-    for e in graph.iter_edges():
-        if e.source_id not in ids or e.target_id not in ids:
-            continue
-        key = (e.source_id, e.target_id, e.type.value)
-        old = kept.get(key)
-        if old is None or e.confidence > old.confidence:
-            kept[key] = e
-    return kept
+    """The edges as the database keeps them."""
+    links, _, _ = one_for_each_pair(graph.iter_edges(), graph.node_ids())
+    return {(source, target, kind.value): edge for (source, target, kind), edge in links.items()}
 
 
 def storage_fingerprint(graph: KnowledgeGraph, *, normalized: bool = False) -> StorageFingerprint:
