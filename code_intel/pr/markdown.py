@@ -168,7 +168,8 @@ def _rebound(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
     """The first three files that still name a removed symbol, with the lines, then how many more."""
     shown = "; ".join(
-        links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None, format_places([[line] for line in ref["lines"]])) for ref in refs[:3]
+        links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None, format_places([[line] for line in ref["lines"]]))
+        for ref in refs[:3]
     )
     return shown + (f" +{len(refs) - 3}" if len(refs) > 3 else "")
 
@@ -190,6 +191,23 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     ]
     intro = ["#### Callers outside the diff", "", "Code that depends on what changed but that this pull request does not touch:", ""]
     return _list(intro, ["caller", "where", "at", "tier", "depends on", "via"], rows, len(oc) - limit)
+
+
+def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    fields = r.get("fields") or []
+    if not fields:
+        return []
+    kinds = ("set_at", "read_at", "named_at")
+    rows = [
+        [
+            f"`{x['class']}.{x['name']}`",
+            x["change"],
+            *("not known" if x[kind] is None else _still_named_in(x[kind], links) for kind in kinds),
+        ]
+        for x in fields[:limit]
+    ]
+    intro = ["#### Changed fields", "", "Who sets and reads one, by the graph, and where else code has the name, which proves nothing:", ""]
+    return _list(intro, ["field", "change", "set in", "read in", "only named in"], rows, len(fields) - limit)
 
 
 def _changed_symbols(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
@@ -249,6 +267,7 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
     _rebound,
     _unclear,
     _outside_callers,
+    _changed_fields,
     _changed_symbols,
     _dead_code,
     _hubs,

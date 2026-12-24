@@ -46,12 +46,14 @@ made = Order.made
 SAVE = store.save
 impl = models
 Either = Order | None
+go = models.Far.go
+which = models.Far.go if models else add
 
 
 def inside(): insert()
 """,
 }
-IMPORTS = "from shop import Either, kinds\nfrom shop.kinds import AGAIN, FAR, SAVE, Old, impl, insert, made, run\n"
+IMPORTS = "from shop import Either, kinds\nfrom shop.kinds import AGAIN, FAR, SAVE, Old, go, impl, insert, made, run, which\n"
 #: What a def of another file does -> the name it uses, and what is behind that.
 CALLS = {
     "Old()": ["Old", "Order"],
@@ -62,6 +64,8 @@ CALLS = {
     "run()": ["run", "far"],
     "made()": ["made", "Order.made"],
     "SAVE()": ["SAVE", "Store.save"],
+    "go()": ["go", "Far.go"],
+    "which()": ["which", "Far.go", "add"],
     "kinds.Old().ship()": ["Old", "Order", "Order.ship"],
     "kinds.insert()": ["insert", "add"],
 }

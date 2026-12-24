@@ -49,6 +49,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Types come from the code around the call:** `self`, parameter and `let` types, struct literals, return types
   (through `?`, `.await`, `unwrap`, Option/Result combinators), fields, and `for` / `if let` / `match` / closure
   bindings. References, `Box`/`Rc`/`Arc`, lock guards and `impl Deref` are followed to the inner type.
+- **A parameter's pattern is read as a `let`'s,** with the type beside it: `(key, app): (Key, App)`, `Pair { a, .. }: Pair`,
+  `State(app): State<App>`. Where `State` is a type of another crate, its field is not known. One with one type argument, taken apart
+  into one part, most likely holds that argument, so a call on `app`, and on what comes from it, is possible (0.6), with
+  `metadata.receiver = "likely"`.
 - **An empty container takes its types from what is put in it:** after `let mut v = vec![]` (or `Vec::new()`,
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
