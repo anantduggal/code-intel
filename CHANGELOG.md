@@ -247,6 +247,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **TypeScript and JavaScript: what an npm package gives its users is not called dead.** A method of an exported class that nothing in the
+  repository calls was "confirmed dead", though whoever installs the package calls it. What can be reached from the entries of a
+  `package.json` (`exports`, `main`, `module`, `types`) is alive now, also where these name compiled files that are not in the
+  repository, and so are the members of each class that such a package makes objects of, but for the private ones. A `"private": true`
+  package gives nobody anything, and what no entry leads to is judged as before.
 - **The explorer's browser tests open no window on a Mac.** Run with another `HOME`, their Chrome asked for a keychain that is not
   there, a macOS window came up for each one, and the tests waited for it until they gave up.
 - **`code-intel dead` no longer calls the `proxy.ts` of a Next.js 16 app dead.** Next.js runs it for the requests that its `config`
