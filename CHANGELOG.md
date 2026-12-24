@@ -837,6 +837,12 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel explore` shows at one look what a project is made of, what hangs on what, and what breaks if you change something.** In
+  place of a cloud of dots in space there is one drawing: every part with its name and size, users at the top, what they rest on at the
+  bottom, and in red what can break, by name. A click opens a folder, a file or a function; a function stands between what uses it, with
+  the line of code, and what it uses; a route stands between who sends a request to it and its handler. Red is only what is sure, what
+  only may be says so and is counted apart, for dead code in the grades of `code-intel dead`. Search, changes, paths and groups are
+  there as before, and old links still work. The page's script is a sixth of its size.
 - **The graph is stored in SQLite instead of Kuzu.** Kuzu is no longer maintained. An update after an edit of a Python or
   TypeScript file needs less time and memory, `impact` on a symbol with thousands of dependents answers sooner, and the file `graph.db`
   is less than half as big.
