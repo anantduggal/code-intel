@@ -465,7 +465,7 @@ class CallTracer:
                     owner = Frame(file_id, None, module, Scope(module), [], {}, -neg_end, None)
                     self._macro_edge(mac, src, line0 + node.start_point[0] + 1, owner)
         for _end, let, fr in w.pending:
-            self.bind_let(let, src, fr, w.cache)
+            self._bind_in_block(w, root.end_byte, let, src, fr)
         for _end, fr, saved in reversed(w.scoped):
             _restore(fr, saved)
 
@@ -485,12 +485,30 @@ class CallTracer:
             still = []
             for end, let, fr in w.pending:
                 if end <= start:
-                    self.bind_let(let, src, fr, w.cache)
+                    self._bind_in_block(w, start, let, src, fr)
                 else:
                     still.append((end, let, fr))
             w.pending = still
         while w.frame is not w.base and w.frame is not None and w.frame.end <= start:
             w.frame = w.frame.parent
+
+    def _bind_in_block(self, w: _Walk, at: int, let, src: bytes, frame: Frame) -> None:
+        """Bind a `let` for a walk that stands at ``at``: its names end with the block around it (Rust Reference, `let` statements).
+        Those of a function's own block end with the frame, and those that a macro is given (`pin! { let task = run(); }`) live on."""
+        block = let.parent
+        if block.type != "block" or block.parent.type == "function_item":
+            self.bind_let(let, src, frame, w.cache)
+        elif at < block.end_byte:
+            saved: dict = {}
+            self.bind_let(let, src, frame, w.cache, saved)
+            self._until(w, block.end_byte, frame, saved)
+
+    @staticmethod
+    def _until(w: _Walk, end: int, frame: Frame, saved: dict) -> None:
+        """Undo what ``saved`` holds once the walk has passed ``end``; the scope that ends first is the last in the list."""
+        w.scoped.append((end, frame, saved))
+        if len(w.scoped) > 1 and w.scoped[-2][0] < end:
+            w.scoped.sort(key=lambda e: -e[0])
 
     def _on_capture(self, name: str, node, src: bytes, line0: int, w: _Walk, frame: Frame, on_use: dict) -> None:
         handler = on_use.get(name)
@@ -502,8 +520,7 @@ class CallTracer:
             binder = self._SCOPE_BINDERS.get(name)
             scope = binder(self, node, src, frame, w.cache) if binder is not None else None
             if scope is not None:
-                w.scoped.append((scope[0], frame, scope[1]))
-                w.scoped.sort(key=lambda e: -e[0])
+                self._until(w, scope[0], frame, scope[1])
 
     def _scope_if_let(self, node, src: bytes, frame: Frame, cache) -> tuple[int, dict] | None:
         pat, val = node.child_by_field_name("pattern"), node.child_by_field_name("value")
@@ -1894,8 +1911,8 @@ class CallTracer:
 
     def bind_closure(self, closure, hints, src: bytes, frame: Frame, saved: dict) -> None:
         params = closure.child_by_field_name("parameters")
-        for i, prm in enumerate(params.named_children if params is not None else []):
-            hint = hints[i] if hints and i < len(hints) else None
+        for i, prm in _by_place(params.children if params is not None else [], None):
+            hint = hints[i] if hints and i is not None and i < len(hints) else None
             if prm.type == "parameter":
                 pat, ty = prm.child_by_field_name("pattern"), prm.child_by_field_name("type")
                 if pat is not None:
@@ -2075,7 +2092,7 @@ def _param_name(ast) -> str | None:
     return ast[1][0] if _is_path(ast) and len(ast[1]) == 1 else None
 
 
-def _by_place(parts, size: int | None) -> list[tuple[int | None, object]]:
+def _by_place(parts, size: int | None) -> list[tuple]:
     """The patterns between a tuple pattern's brackets, each with the place it stands for: `_` takes one, `..` all that are
     left (Rust Reference, tuple patterns). ``size``: how many the value has; None when that is not known."""
     kids = [c for c in parts if c.type == "_" or (c.is_named and c.type not in ("line_comment", "block_comment"))]
