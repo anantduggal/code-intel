@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from code_intel.constants import NodeKind
 
 if TYPE_CHECKING:
+    from tree_sitter import Node as SyntaxNode
     from tree_sitter import Tree
 
     from code_intel.graph import KnowledgeGraph
@@ -116,11 +117,22 @@ class BaseLanguagePlugin:
     quick_update = False
     grammar_module: str | None = None
     import_statements: frozenset[str] = frozenset()  # what the grammar calls the statements that bring names into a file
-    member_names: frozenset[str] = frozenset()  # what it calls a name that is read off an object, where a plain name is called otherwise
 
     def grammar_function(self, ending: str) -> str:
         """The function of ``grammar_module`` that gives the grammar for files with this *ending*."""
         return "language"
+
+    def reads_a_key(self, name: SyntaxNode) -> bool:
+        """Whether the word at this place of a syntax tree can be a function in an object literal that is read off that object."""
+        return True
+
+    def says_a_key(self, name: SyntaxNode, readers: Collection[str]) -> bool:
+        """Whether the word at this place of a syntax tree is a text that is handed to one of the functions *readers*."""
+        return False
+
+    def read_by_a_key(self, root: SyntaxNode, line: int, name: str) -> frozenset[str]:
+        """The functions that read an object literal with the key *name* on this *line* by a key that is handed to them."""
+        return frozenset()
 
     def runs_through_its_class(self, method: str) -> bool:
         """Whether the language itself calls a *method* of this name, so that code which uses it names the class."""
