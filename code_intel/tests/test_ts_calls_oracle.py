@@ -92,6 +92,82 @@ export function pick(given: () => number) {
     }
 
 
+def test_a_name_taken_out_of_an_object_is_judged_as_the_member_it_names(tmp_path: Path) -> None:
+    """``const { touch } = useModified(); touch()`` calls what ``useModified().touch()`` calls: each pair of lines, one answer."""
+    source = """\
+interface Board {
+  save(): void;
+}
+function touch() {}
+export function useModified() {
+  const reset = () => 1;
+  return { touch, reset, now: Date.now };
+}
+export function Page(board: Board, loose: any) {
+  const { touch, reset: again, now } = useModified();
+  const { save } = board;
+  const { lost } = loose;
+  touch();
+  useModified().touch();
+  again();
+  useModified().reset();
+  now();
+  useModified().now();
+  save();
+  board.save();
+  lost();
+  loose.lost();
+}
+export function Row({ save }: Board, row: Board) {
+  save();
+  row.save();
+}
+export function Cell({ open }, [first]: (() => void)[]) {
+  open();
+  first();
+}
+export function Maybe(board: Partial<Board>) {
+  const { save = touch } = board;
+  save();
+}
+"""
+    sites = tmp_path / "sites.jsonl"
+    _walk(tmp_path, {"src/page.ts": source}, "--sites", str(sites))
+    rows = [r for r in map(json.loads, sites.read_text().splitlines()) if r["name"] != "useModified"]
+    said = {r["line"]: (r["targets"], r.get("why"), r.get("note")) for r in rows}
+    pairs = {said[line][0][0][2] if said[line][0] else said[line][1]: (said[line], said[line + 1]) for line in (13, 15, 17, 19, 21, 25)}
+    assert [taken for taken, _ in pairs.values()] == [member for _, member in pairs.values()]
+    assert list(pairs) == ["touch", "reset", "now", "save", "unresolved"]
+    assert said[13][0] == [["src/page.ts", 4, "touch"]] and said[15][0] == [["src/page.ts", 6, "reset"]]
+    # a value passed in whose type names no member, and a place in a list: nobody can tell from here
+    assert said[29][1] == said[30][1] == "parameter"
+    assert said[34][0] == [["src/page.ts", 2, "save"], ["src/page.ts", 4, "touch"]]  # the one or the other
+
+
+def test_a_method_named_call_is_no_call_through_a_function(tmp_path: Path) -> None:
+    source = """\
+class Client {
+  call(name: string) {}
+}
+function send(name: string) {}
+export function run(client: Client) {
+  const own = new Client();
+  own.call("a");
+  client.call("b");
+  send.call(null, "c");
+}
+"""
+    sites = tmp_path / "sites.jsonl"
+    _walk(tmp_path, {"src/client.ts": source}, "--sites", str(sites))
+    rows = {r["line"]: (r["name"], r["targets"]) for r in map(json.loads, sites.read_text().splitlines())}
+    method = [["src/client.ts", 2, "call"]]
+    assert {line: rows[line] for line in (7, 8, 9)} == {
+        7: ("call", method),
+        8: ("call", method),
+        9: ("send", [["src/client.ts", 4, "send"]]),
+    }
+
+
 def _edges(truth: Path) -> set[tuple[str, ...]]:
     rows = load_truth(truth, {"call", "new", "ref"}, lambda path: True)
     keys = ("caller_file", "caller_name", "caller_line", "callee_file", "callee_name", "callee_line", "kind")
