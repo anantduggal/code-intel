@@ -13,7 +13,7 @@ import functools
 import math
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -28,7 +28,7 @@ TRY = "try"  # in a ``try`` whose handler catches ImportError: an availability p
 TYPE_CHECKING = "tc"  # under ``if TYPE_CHECKING:``
 NESTED = "nested"  # in a def or class body
 CLASS_ATTR = "class"  # in a class body: also a class attribute, which ``self.json`` / ``C.json`` read
-NOQA = "noqa"  # the line has a noqa comment, bare or naming F401: kept on purpose
+NOQA = "noqa"  # a comment for a linter, on the line or for all of the file, says that it stays
 SHADOWED = "shadowed"  # a module- or class-level import whose name is read only where a function's own import of it is in scope
 #: Flags that keep an unread import out of the report. SHADOWED: a text search finds the reads, ruff reports the
 #: outer import, and human labelers split on it, so the evidence does not settle it.
@@ -36,7 +36,16 @@ _KEPT = frozenset({TRY, NOQA, SHADOWED, CLASS_ATTR})
 
 _CATCHES_IMPORT_ERROR = re.compile(r"\b(ImportError|ModuleNotFoundError|Exception|BaseException)\b")
 _NOQA_F401 = re.compile(r"#\s*noqa(?!\s*:)|#\s*noqa\s*:[^#]*\bF401\b", re.IGNORECASE)
+# "Error suppression" of ruff, which reads flake8's mark, too; "Messages control" of pylint
+_FILE_NOQA = re.compile(r"\s*#\s*(?:ruff|flake8)\s*:\s*noqa(?:\s*:(?P<codes>.*))?\s*$", re.IGNORECASE)
+_CONTROL = re.compile(
+    r"#.*?\bpylint\s*:\s*(?P<what>disable-next|disable|enable|skip-file)(?:\s*=\s*(?P<names>[\w\s,-]+))?"
+    r"|\s*#\s*ruff\s*:\s*(?P<way>disable|enable)\s*\[(?P<codes>[^\]]*)\]"
+)
+_PYLINT_NAMES = frozenset({"unused-import", "W0611", "W", "all"})
+_CODE = re.compile(r"\bF(?:4(?:01?)?)?\b")
 _EVIDENCE = "`{bound}` is never read in this file, and no module imports it from here"
+_RUNS_TOO = "; but the import also runs {path}, which does more than define things (line {line}): import that module alone if it is meant"
 _COVERED_EVIDENCE = "`import {cover}` binds `{bound}` too, before any read of it, so this import adds nothing"
 
 
@@ -114,7 +123,7 @@ def unread_imports(tree: Any, uses: Mapping[str, list[int]], source: bytes = b""
     for b in bindings:
         if b.plain:
             submodules[(b.bound, b.scope)].add(b.submodule)
-    lines = source.splitlines()
+    lines = _Lines(source)
     out: list[UnreadImport] = []
     for b in bindings:
         if scopes.reached(b.bound, b.scope) and _still_needed(b, scopes, submodules[(b.bound, b.scope)]):
@@ -126,7 +135,7 @@ def unread_imports(tree: Any, uses: Mapping[str, list[int]], source: bytes = b""
     return sorted(out, key=lambda u: (u.line, u.symbol))
 
 
-def _covered(bindings: list[_Binding], scopes: _Scopes, listed: list[UnreadImport], lines: list[bytes]) -> list[UnreadImport]:
+def _covered(bindings: list[_Binding], scopes: _Scopes, listed: list[UnreadImport], lines: _Lines) -> list[UnreadImport]:
     """Plain ``import a`` statements that another import in the same block makes redundant (see unread_imports)."""
     gone = {(u.symbol, u.line) for u in listed}
     kept = [b for b in bindings if (b.symbol, b.line) not in gone]
@@ -157,11 +166,11 @@ def _still_needed(b: _Binding, scopes: _Scopes, siblings: set[str]) -> bool:
     return True
 
 
-def _found_flags(b: _Binding, reached: bool, uses: Mapping[str, list[int]], lines: list[bytes]) -> list[str]:
+def _found_flags(b: _Binding, reached: bool, uses: Mapping[str, list[int]], lines: _Lines) -> list[str]:
     """SHADOWED when a module- or class-level import's name is read but no read reaches it; NOQA when its line asks
     to keep it. A function's own unread import is not SHADOWED by reads elsewhere: it is unused, as ruff says too."""
     found = [SHADOWED] if not reached and b.scope is None and b.bound in uses else []
-    return [*found, NOQA] if _says_noqa(lines, b.line) or _says_noqa(lines, b.statement_line) else found
+    return [*found, NOQA] if lines.keep(b.line) or lines.keep(b.statement_line) else found
 
 
 class _Scopes:
@@ -311,8 +320,48 @@ _BLOCK_FLAGS: tuple[tuple[str, Callable[[Any, Any], bool]], ...] = (
 )
 
 
-def _says_noqa(lines: list[bytes], line: int) -> bool:
-    return 0 < line <= len(lines) and bool(_NOQA_F401.search(lines[line - 1].decode("utf-8", errors="replace")))
+class _Lines:
+    """The comments for linters in a file: which of its lines they say to leave as they are."""
+
+    def __init__(self, source: bytes) -> None:
+        self._lines = source.splitlines()
+
+    def keep(self, line: int) -> bool:
+        return self._kept is None or line in self._kept or (0 < line <= len(self._lines) and bool(_NOQA_F401.search(self._text(line))))
+
+    def _text(self, line: int) -> str:
+        return self._lines[line - 1].decode("utf-8", errors="replace")
+
+    @functools.cached_property
+    def _kept(self) -> set[int] | None:
+        """The lines that a comment beside a ``noqa`` keeps; None: all of them. One that stands alone counts from there on, to the end of its
+        block, or until the check is switched on again."""
+        kept: set[int] = set()
+        off: list[int] = []  # how far in each comment stands that switched it off, those of the blocks around first
+        for number, raw in enumerate(self._lines, 1):
+            text = raw.decode("utf-8", errors="replace") if b"#" in raw else ""
+            code, indent = raw.strip(), len(raw) - len(raw.lstrip())
+            while off and code and not code.startswith(b"#") and indent < off[-1]:
+                off.pop()
+            alone = code.startswith(b"#")
+            if alone and (found := _FILE_NOQA.match(text)) and (found["codes"] is None or _CODE.search(found["codes"])):
+                return None
+            if text and (found := _CONTROL.search(text)):
+                what = found["what"] or found["way"]
+                if what == "skip-file":
+                    return None
+                if _CODE.search(found["codes"] or "") or _PYLINT_NAMES & set(re.split(r"[\s,]+", found["names"] or "")):
+                    if what == "disable-next":
+                        kept.add(number + 1)
+                    elif not alone:
+                        kept |= {number} if what == "disable" else set()
+                        if what == "disable" and raw.split(b"#", 1)[0].rstrip().endswith(b":"):
+                            off.append(indent + 1)  # beside ``def load():`` it is about the body
+                    else:
+                        off = [*off, indent] if what == "disable" else []
+            if off:
+                kept.add(number)
+        return kept
 
 
 def _text(node: Any) -> str:
@@ -341,21 +390,36 @@ class _ModuleUses:
         return any(bound in ((files[reader].metadata or {}).get("name_reads") or {}) for reader in self.readers)
 
 
-def mark_dead_imports(graph: KnowledgeGraph) -> int:
+class Runs(NamedTuple):
+    """What an import runs that does something: where the first of it stands, and whether the import names a module or a name in one."""
+
+    path: str
+    line: int
+    is_module: bool
+
+
+RunBy = Callable[[str, Iterable[tuple[str, int]]], Mapping[tuple[str, int], Runs]]
+
+
+def mark_dead_imports(graph: KnowledgeGraph, run_by: RunBy) -> int:
     """Record each Python file's unused imports as ``metadata["dead_imports"]`` (DeadImport rows); returns how many.
 
     An unread import is still used when another module takes the name from this one (``from shop.cart import
     Money`` where cart only imports Money: a re-export), star-imports this module, or imports it and reads the
     name as its attribute (``cart.Money``). Flagged ones (_KEPT) and every import in a package ``__init__`` are not
     reported: such an import is a re-export for whoever imports the package, which a library's users and an app's
-    plug-ins do from outside the repository.
+    plug-ins do from outside the repository. Nor is one that names a module of the repository which does something as it runs, such as
+    registering its tasks, when no import above it that stays has run it already. One that names something in such a module is reported, and its
+    evidence says what else goes with it. What an import runs is told by *run_by* (``ModuleEffects.run_by``): to read an import needs none of that.
     """
     files = _python_files(graph)
     unread = _unread_by_file(files)
     uses = _module_uses(files) if unread else defaultdict(_ModuleUses)
     dead = 0
     for fp, imports in unread.items():
-        found = [_dead(u) for u in imports if not u.flag_set & _KEPT and not _is_module_hook(u) and not uses[fp].keeps(u.bound, files)]
+        may_go = [u for u in imports if not u.flag_set & _KEPT and not _is_module_hook(u) and not uses[fp].keeps(u.bound, files)]
+        runs = run_by(fp, [(u.symbol, u.line) for u in may_go])
+        found = [_dead(u, does) for u in may_go if (does := runs.get((u.symbol, u.line))) is None or not does.is_module]
         if found:
             files[fp].metadata = {**(files[fp].metadata or {}), "dead_imports": [list(d) for d in found]}
             dead += len(found)
@@ -382,10 +446,14 @@ def _is_module_hook(u: UnreadImport) -> bool:
     return u.bound in MODULE_HOOKS and NESTED not in u.flag_set
 
 
-def _dead(u: UnreadImport) -> DeadImport:
+def _dead(u: UnreadImport, does: Runs | None = None) -> DeadImport:
     if u.covered_by:
         return DeadImport(u.symbol, u.line, u.bound, _COVERED_EVIDENCE.format(cover=u.covered_by, bound=u.bound))
-    return DeadImport(u.symbol, u.line, u.bound, _EVIDENCE.format(bound=u.bound))
+    unread = u.symbol if u.symbol.startswith(f"{u.bound}.") else u.bound  # of ``import a.b`` beside a read ``a``, ``a.b``
+    evidence = _EVIDENCE.format(bound=unread)
+    if does is not None:
+        evidence += _RUNS_TOO.format(path=does.path, line=does.line)
+    return DeadImport(u.symbol, u.line, u.bound, evidence)
 
 
 def _python_files(graph: KnowledgeGraph) -> dict[str, Node]:

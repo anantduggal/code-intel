@@ -39,6 +39,7 @@ from pipeline.languages.of_file import is_python
 from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
+from pipeline.module_effects import ModuleEffects
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.py_imports import imported_as, records
@@ -2306,7 +2307,7 @@ def detect_dead_code(
     )
 
     # 9b. Imports nothing reads (Python): what the parser found unread, minus re-exports and kept-on-purpose imports
-    dead_import_count = mark_dead_imports(graph)
+    dead_import_count = mark_dead_imports(graph, ModuleEffects(graph, repo_path).run_by)
     logger.info("%d dead imports", dead_import_count)
 
     # 10. Build report list (DEAD-009)
