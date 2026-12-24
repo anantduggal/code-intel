@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { decodeHash, encodeHash, nameFromId, overlayKey } from "./hash.ts";
-import { computeLayout, extendLayout, fibonacciShell } from "./layout.ts";
+import { computeLayout, extendLayout, fibonacciShell, targetRadius } from "./layout.ts";
+import { whyEmpty } from "./empty.ts";
 import { lightenTowardWhite, regionsFor, stellarColor } from "./colors.ts";
 import { cypherForIds, cypherString, ID_CHUNK } from "../api/rpc.ts";
 import { firstShown, pathEdgeKeys, pathHops, pathTint, pickPath } from "./path.ts";
@@ -153,4 +154,19 @@ test("path overlay: the reverse path is drawn only when there is no forward one"
   assert.equal(pickPath(some, 0), p);
   assert.equal(pickPath(some, 3), null);
   assert.equal(pickPath(null, 0), null);
+});
+
+test("a graph without a definition says why, whatever the cause", () => {
+  const at = { files: 3, read: 0, skipped: 0, endings: [[".md", 2], [".txt", 1]] as [string, number][], constants: 0, ignored: [], languages: ["Go", "Python"], languages_off: [], left_out: 0 };
+  assert.deepEqual(whyEmpty(at), ["The build looked at 3 files (2 .md, 1 .txt). None is in a language that it knows.", "code-intel reads Go, Python."]);
+  assert.deepEqual(whyEmpty({ ...at, files: 1, read: 1, constants: 2 }), ["The build read 1 file of code. No function and no class is defined there, only 2 constants."]);
+  assert.equal(whyEmpty({ ...at, ignored: ["app.py"] }).at(-1), "Not read, because git ignores it: app.py.");
+  assert.equal(whyEmpty({ ...at, ignored: ["a.py", "b.py", "c.py", "d.py", "src/"] }).at(-1), "Not read, because git ignores it: a.py, b.py, c.py and 2 more.");
+  assert.deepEqual(whyEmpty({ ...at, skipped: 3, languages: ["Go"], languages_off: ["Python"] }), ["The build read no code: a setting kept 3 files from it.", "Switched off for this build: Python."]);
+  assert.deepEqual(whyEmpty({ ...at, files: 0, left_out: 5 }), ["The build found no file to read.", "Left out by the project's own settings: 5 files."]);
+});
+
+test("a handful of nodes stands close together, and more nodes never get less room", () => {
+  assert.ok(targetRadius(3) < 60);
+  for (let n = 1; n < 300; n++) assert.ok(targetRadius(n + 1) >= targetRadius(n), String(n));
 });
