@@ -49,4 +49,7 @@ def stands_at(source: bytes, extension: str, line: int, column: int, name: str) 
 
 def _is_behind(source: bytes, node: Node) -> bool:
     """Whether the name stands behind a dot or a path. In a macro of Rust the grammar has only words, so the text decides."""
-    return source[: node.start_byte].rstrip().endswith((b".", b"::"))
+    end = node.start_byte
+    while source[end - 1 : end].isspace():
+        end -= 1
+    return source.endswith((b".", b"::"), 0, end)

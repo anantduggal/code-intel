@@ -355,6 +355,9 @@ class _Edges:
     certain: set[tuple[str, int]]  # (file, call line) where a call surely reaches the target
     of_method: bool  # the target is a method
     leads: dict[str, set[str]]  # file -> the symbols of the name that its links lead to
+    # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
+    columns: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
+    receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, adapter: GraphStore, target: Target, names: list[str], mounts: Mounts) -> _Edges:
@@ -397,7 +400,10 @@ class _Edges:
         at_word = self.at_word.get((m.path, m.line, m.col))
         if at_word:
             return _Resolution(frozenset(at_word), AT_LINE, line=m.line, exact=True)
-        words = {other.col for other in by_line[m.line]}
+        here = m.path, m.line
+        if here not in self.columns:
+            self.columns[here] = frozenset(other.col for other in by_line[m.line])
+        words = self.columns[here]
         at_line = {symbol for symbol, columns in self.at_line.get((m.path, m.line), {}).items() if not columns <= words}
         if at_line:
             return _Resolution(frozenset(at_line), AT_LINE, line=m.line)
@@ -417,8 +423,10 @@ class _Edges:
 
     def _receivers(self, path: str, line: int, symbol: str, by_line: Mapping[int, Collection[Match]]) -> set[str]:
         """What the name is looked up on where the edge to ``symbol`` stands: at its own word, or anywhere on the line when it has none."""
-        words, columns = by_line.get(line, ()), self.at_line[(path, line)][symbol]
-        return {receiver(m) for m in [m for m in words if m.col in columns] or words}
+        if (path, line, symbol) not in self.receivers:
+            words, columns = by_line.get(line, ()), self.at_line[(path, line)][symbol]
+            self.receivers[path, line, symbol] = {receiver(m) for m in [m for m in words if m.col in columns] or words}
+        return self.receivers[path, line, symbol]
 
     def uncovered(self, covered: set[str]) -> list[GraphOnly]:
         """Edges into the target from a def (or, for a module-level edge, a file) that holds no code use of the names."""
@@ -437,6 +445,14 @@ class _Use(NamedTuple):
     how: str = ""
     note: str = ""
     uncertain: bool = False
+
+
+class _LineAt(NamedTuple):
+    """What all matches of a line share: a file can have thousands of them, and of defs, on one line."""
+
+    graph_def: str  # the graph's innermost def around it, or ``""``
+    scope: str | None  # the source's; None: it cannot tell, the graph's def stands in
+    code: str  # the line, stripped and cut
 
 
 @dataclass
@@ -467,9 +483,11 @@ class _File:
         hits: list[Hit] = []
         seen: set[tuple[int, str]] = set()
         covered: set[str] = set()
+        line_at = functools.cache(self._line_at)
         for m in matches:
-            graph_def = innermost(self.graph_spans, m.line)
-            hit = self._classify(m, graph_def, edges, by_line)
+            at = line_at(m.line, m.text)
+            graph_def = at.graph_def
+            hit = self._classify(m, at, edges, by_line)
             if KINDS[hit.cls].evidence:
                 covered.add(graph_def or f"file:{self.path}")
             if (hit.line, hit.cls) not in seen:
@@ -477,8 +495,11 @@ class _File:
                 hits.append(hit)
         return hits, covered
 
-    def _classify(self, m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Collection[Match]]) -> Hit:
-        scope = self.view.enclosing(m.line)  # None: the source cannot tell, the graph's def stands in
+    def _line_at(self, line: int, text: str) -> _LineAt:
+        return _LineAt(innermost(self.graph_spans, line), self.view.enclosing(line), text.strip()[:160])
+
+    def _classify(self, m: Match, at: _LineAt, edges: _Edges, by_line: Mapping[int, Collection[Match]]) -> Hit:
+        graph_def, scope, code = at
         outer = short_name(graph_def) if graph_def else ""
         enclosing = scope if scope is not None else outer
         lexical = self._lexical_class(m)
@@ -492,7 +513,7 @@ class _File:
             stands = self.view.stands(m)
             if stands is Stands.TEXT or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)
-        return Hit(m.path, m.line, m.text.strip()[:160], use.cls, m.name, enclosing, self.is_test, *use[1:])
+        return Hit(m.path, m.line, code, use.cls, m.name, enclosing, self.is_test, *use[1:])
 
     def _lexical_class(self, m: Match) -> str:
         """The class the text alone decides, or ``""`` for a code use the graph must resolve."""
