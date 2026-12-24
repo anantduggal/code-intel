@@ -27,6 +27,7 @@ from tree_sitter import Node as SyntaxNode
 
 _BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*")
 _SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
+_DEFINITIONS = frozenset({"function_definition", "class_definition", "decorated_definition"})
 
 
 def name_text(node: Any) -> str:
@@ -38,9 +39,28 @@ def name_text(node: Any) -> str:
     return node.text.decode("utf-8", errors="replace")
 
 
+def split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split ``A, B[C, D], E`` at commas (or ``sep``) outside brackets."""
+    parts, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        parts.append("".join(cur).strip())
+    return parts
+
+
 def holds_class(ann: str) -> bool:
-    """``type[T]`` / ``Type[T]`` / ``t.Type[T]``: the attribute holds a class, so calling it constructs T."""
-    return re.match(r"^(?:[\w.]*\.)?(?:type|Type)\[", ann.strip().strip("'\"")) is not None
+    """``type[T]`` / ``Type[T]`` / ``t.Type[T]``: the attribute holds a class, so calling it constructs T. Of a union each part."""
+    parts = [part for part in split_top_level(ann.strip().strip("'\""), "|") if part != "None"]
+    return bool(parts) and all(re.match(r"^(?:[\w.]*\.)?(?:type|Type)\[", part) for part in parts)
 
 
 def with_names(text: str, full: Callable[[str], str]) -> str:
@@ -168,6 +188,77 @@ def scope_statements(scope: Any) -> list[tuple[Any, bool]]:
         else:
             out.append((node, top))
     return out
+
+
+def typing_only_lines(root: Any) -> list[range]:
+    """The lines of a file that Python never runs, as they are for type checkers alone: under ``if TYPE_CHECKING:``, in the
+    ``else`` of ``if not TYPE_CHECKING:``."""
+    values = _type_checking_names(root)
+    found, stack = [], [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(c for c in node.named_children if c.type in _BRANCHES or c.type in _DEFINITIONS)
+        if node.type != "if_statement":
+            continue
+        decided = False  # a condition before this one always holds
+        for clause in (node, *node.children_by_field_name("alternative")):
+            condition = clause.child_by_field_name("condition")
+            holds = _when_it_runs(condition, values) if condition is not None else True
+            block = clause.child_by_field_name("consequence" if condition is not None else "body")
+            if block is not None and (decided or holds is False):
+                found.append(range(block.start_point[0] + 1, block.end_point[0] + 2))
+            decided = decided or holds is True
+    return found
+
+
+def _when_it_runs(condition: Any, values: dict[str, bool | None]) -> bool | None:
+    """What a condition is when Python runs the file; None where the file does not say. ``values``: ``_type_checking_names``."""
+    kind = condition.type
+    if kind == "parenthesized_expression" and condition.named_children:
+        return _when_it_runs(condition.named_children[0], values)
+    if kind == "not_operator":
+        inner = _when_it_runs(condition.child_by_field_name("argument"), values)
+        return None if inner is None else not inner
+    if kind == "boolean_operator":
+        sides = [_when_it_runs(condition.child_by_field_name(side), values) for side in ("left", "right")]
+        settles = condition.child_by_field_name("operator").type == "or"  # one true side settles ``or``, one false side ``and``
+        return settles if settles in sides else None if None in sides else not settles
+    if kind in ("true", "false"):
+        return kind == "true"
+    return values.get(name_text(condition)) if kind in ("identifier", "attribute") else None
+
+
+_TYPING_MODULES = ("typing", "typing_extensions")
+
+
+def _type_checking_names(root: Any) -> dict[str, bool | None]:
+    """What the module's names for ``typing.TYPE_CHECKING`` are when Python runs: False, as the typing module says. None for a
+    name that the module binds to anything else, too."""
+    bound: dict[str, set[bool | None]] = {}
+    for stmt, _ in scope_statements(root):
+        if stmt.type == "import_statement":
+            for name in stmt.named_children:
+                module, alias = (name.child_by_field_name(f) if name.type == "aliased_import" else name for f in ("name", "alias"))
+                bound.setdefault(f"{name_text(alias)}.TYPE_CHECKING", set()).add(False if name_text(module) in _TYPING_MODULES else None)
+        elif stmt.type == "import_from_statement":
+            source = stmt.child_by_field_name("module_name")
+            for name in stmt.children_by_field_name("name"):
+                thing, alias = (name.child_by_field_name(f) if name.type == "aliased_import" else name for f in ("name", "alias"))
+                is_it = source is not None and name_text(source) in _TYPING_MODULES and name_text(thing) == "TYPE_CHECKING"
+                bound.setdefault(name_text(alias), set()).add(False if is_it else None)
+        elif stmt.type == "expression_statement" and stmt.named_children and stmt.named_children[0].type == "assignment":
+            left = stmt.named_children[0].child_by_field_name("left")
+            if left is not None:
+                bound.setdefault(name_text(left), set()).add(None)
+        elif stmt.type in _DEFINITIONS:
+            made = stmt.child_by_field_name("definition") if stmt.type == "decorated_definition" else stmt
+            bound.setdefault(name_text(made.child_by_field_name("name")), set()).add(None)
+
+    def is_false(name: str) -> bool:
+        module = name.rpartition(".")[0]
+        return bound[name] == {False} and module not in bound  # ``typing = other``, after the import
+
+    return {name: False if is_false(name) else None for name in bound}
 
 
 def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:

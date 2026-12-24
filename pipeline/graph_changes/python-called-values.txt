@@ -1,0 +1,3 @@
+In Python, a call of an object has a link to its class's __call__, and a call of a value that holds a class a link to that class. So has a
+call of a name that holds a method of a new object. They had no link before. A method under "if TYPE_CHECKING:" gives way to the one of a
+base class that Python runs.
