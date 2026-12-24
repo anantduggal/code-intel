@@ -115,7 +115,8 @@ WHILE_IT_RUNS = {
 
 AN_UPDATE, A_FULL_BUILD, BACK = "an update", "a full build", ", and back"
 # Here the build is a right one by itself: the change came before a stage asked for the file, or after the last one had
-# its answer, or no stage of an update took anything from the file.
+# its answer, or no stage of an update took anything from the file. A package.json is none of these: every build asks it
+# what the package gives its users.
 IN_TIME = {
     *(
         (name, run)
@@ -129,7 +130,6 @@ IN_TIME = {
     # file of the graph itself: from the next one on, as the files were listed before
     *((name, A_FULL_BUILD) for name in ("a tsconfig changes", "a tsconfig changes after the walk", "its folder is replaced")),
     *((name, A_FULL_BUILD) for name in WHILE_IT_RUNS if name.startswith(("a link", "what it"))),
-    *((name, AN_UPDATE + BACK) for name in ("a package goes", "a package goes after the walk")),  # who imports it was not read again
     *((name, AN_UPDATE + BACK) for name in ("an imported file changes", "an imported file goes")),
     # an update reads the edited file before it parses, to compare its names, and every later stage gets that same text
     *((name, AN_UPDATE + BACK) for name in ("a source file changes", "a source file goes")),
