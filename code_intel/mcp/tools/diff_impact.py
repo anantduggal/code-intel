@@ -162,7 +162,7 @@ def _places(removed: dict[str, Any]) -> list[str]:
 
 
 def _field_lines(fields: list[dict[str, Any]], everything: bool) -> list[str]:
-    """The changed fields, each with the places that name it. They are in no tier: the graph has no link to a field."""
+    """The changed fields, each with who sets and reads it and the other places that name it. These are in no tier."""
     if not fields:
         return []
     most, at = (len(fields), None) if everything else (_MAX_REMOVED, _MAX_PLACES)

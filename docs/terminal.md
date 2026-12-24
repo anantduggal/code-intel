@@ -193,8 +193,9 @@ changed), the touched files hold 659 symbols; the report lists 54 as changed, 4 
 It reports:
 
 - the changed symbols (a symbol the diff adds is marked `added`);
-- **changed fields**: when only a field of a class, struct, interface or enum changed, its name and the places in the code
-  that name it. They are unproven, since the graph does not know who reads a field, and are in no tier. Who uses the class
+- **changed fields**: when only a field of a class, struct, interface or enum changed, its name, who sets it and who reads it
+  by the links of the graph (Python and Go), and the other places in the code that name it. Those are unproven: another class
+  may have a field of that name. None of them is in a tier. Who uses the class
   is likely affected; who builds a Python dataclass or `NamedTuple` will break where its new constructor refuses the old call;
 - every dependent by tier;
 - **callers outside the diff**: code that depends on the change but that the diff does not touch, which is the part

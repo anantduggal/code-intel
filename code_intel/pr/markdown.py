@@ -168,7 +168,8 @@ def _rebound(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
     """The first three files that still name a removed symbol, with the lines, then how many more."""
     shown = "; ".join(
-        links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None, format_places([[line] for line in ref["lines"]])) for ref in refs[:3]
+        links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None, format_places([[line] for line in ref["lines"]]))
+        for ref in refs[:3]
     )
     return shown + (f" +{len(refs) - 3}" if len(refs) > 3 else "")
 
@@ -196,12 +197,17 @@ def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     fields = r.get("fields") or []
     if not fields:
         return []
+    kinds = ("set_at", "read_at", "named_at")
     rows = [
-        [f"`{x['class']}.{x['name']}`", x["change"], sum(len(ref["lines"]) for ref in x["named_at"]), _still_named_in(x["named_at"], links)]
+        [
+            f"`{x['class']}.{x['name']}`",
+            x["change"],
+            *("not known" if x[kind] is None else _still_named_in(x[kind], links) for kind in kinds),
+        ]
         for x in fields[:limit]
     ]
-    intro = ["#### Changed fields", "", "Who reads a field is not known from the graph. These places name it, which proves nothing:", ""]
-    return _list(intro, ["field", "change", "places", "named in"], rows, len(fields) - limit)
+    intro = ["#### Changed fields", "", "Who sets and reads one, by the graph, and where else code has the name, which proves nothing:", ""]
+    return _list(intro, ["field", "change", "set in", "read in", "only named in"], rows, len(fields) - limit)
 
 
 def _changed_symbols(r: dict[str, Any], links: _Links, limit: int) -> list[str]:

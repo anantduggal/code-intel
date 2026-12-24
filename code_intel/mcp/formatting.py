@@ -110,16 +110,27 @@ def stable_key(sym: dict) -> tuple:
     )
 
 
-def field_places(entry: Mapping[str, Any]) -> list[str]:
-    """Where code names a changed field (an entry of ``pr.fields.changed_fields``)."""
-    return [f"{ref['file_path']}:{line}" for ref in entry["named_at"] for line in ref["lines"]]
+def field_places(entry: Mapping[str, Any], *kinds: str) -> list[str]:
+    """Where a changed field (an entry of ``pr.fields.changed_fields``) is set, read or only named: the places of these *kinds*
+    (``set_at``, ``read_at``, ``named_at``), or all."""
+    refs = [ref for kind in kinds or ("set_at", "read_at", "named_at") for ref in entry[kind] or ()]
+    return [f"{ref['file_path']}:{line}{' (possible)' if ref.get('possible') else ''}" for ref in refs for line in ref["lines"]]
 
 
 def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:
-    """One changed field in words, with the first *most* places (None: every one)."""
-    at = field_places(entry)
-    head = f"{entry['class']}.{entry['name']} {entry['change']}: who reads it is not known from the graph"
-    if not at:
-        return f"{head}; no code names it"
-    more = f" (+{len(at) - most} more)" if most is not None and len(at) > most else ""
-    return f"{head}; {len(at)} place{'s' if len(at) > 1 else ''} in code name{'' if len(at) > 1 else 's'} it, unproven: {', '.join(at[:most])}{more}"
+    """One changed field in words, with the first *most* places of each kind (None: every one)."""
+
+    def listed(at: list[str]) -> str:
+        return ", ".join(at[:most]) + (f" (+{len(at) - most} more)" if most is not None and len(at) > most else "")
+
+    named = field_places(entry, "named_at")
+    if entry["set_at"] is None:
+        said, other = "who reads it is not known from the graph", ""
+    else:
+        ways = [f"{does} at {listed(at)}" for does, kind in (("set", "set_at"), ("read", "read_at")) if (at := field_places(entry, kind))]
+        said, other = "; ".join(ways) or "nobody in the graph sets or reads it", "other "
+    if named:
+        said += f"; {len(named)} {other}place{'s' if len(named) > 1 else ''} in code name{'' if len(named) > 1 else 's'} it, unproven: {listed(named)}"
+    elif not other:
+        said += "; no code names it"
+    return f"{entry['class']}.{entry['name']} {entry['change']}: {said}"

@@ -143,6 +143,10 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
         out.styled(("Files most likely to change with it:", "bold"), " " + ", ".join(d["top_files"]))
 
 
+def _first(places: list[str], most: int = 3) -> str:
+    return ", ".join(places[:most]) + (f" +{len(places) - most}" if len(places) > most else "")
+
+
 def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
     is_field = s.get("kind") == NodeKind.FIELD
@@ -260,10 +264,11 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                   styles=["yellow"] * min(limit, len(unclear)), more=max(0, len(unclear) - limit))
     fields = r.get("fields") or []
     if fields:
-        out.table(f"Changed fields ({len(fields)}): who reads one is not known from the graph, these places name it",
-                  ["field", "change", "places", "named at"],
-                  [[f"{x['class']}.{x['name']}", x["change"], len(at), ", ".join(at[:3]) + (f" +{len(at) - 3}" if len(at) > 3 else "")]
-                   for x in fields[:limit] for at in [field_places(x)]], more=max(0, len(fields) - limit))
+        kinds = ("set_at", "read_at", "named_at")
+        out.table(f"Changed fields ({len(fields)}): by the links of the graph, and where else code has the name, which proves nothing",
+                  ["field", "change", "set at", "read at", "only named at"],
+                  [[f"{x['class']}.{x['name']}", x["change"], *("not known" if x[kind] is None else _first(field_places(x, kind)) for kind in kinds)]
+                   for x in fields[:limit]], more=max(0, len(fields) - limit))
     shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
     out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
               [[label(s), s["kind"], loc(s), s["change"], s["lines_changed"], s["callers"]] for s in shown],

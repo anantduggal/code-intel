@@ -1,7 +1,8 @@
-"""Which fields of a class, a struct, an interface or an enum a diff changed, and the code that names them.
+"""Which fields of a class, a struct, an interface or an enum a diff changed, who sets and reads them, and the code that names them.
 
-The graph has no link from a field to the code that reads or writes it. So the search answers: every place where code has the
-field's name. A name proves nothing, another class may have a field of that name, so none of these places is in a tier.
+Where the graph has the field, its links say who sets it and who reads it. The search answers beside them, and alone for a field that the
+graph has not (one that the diff removed, one of a language whose fields are no symbols): every other place where code has the field's
+name. A name proves nothing, another class may have a field of that name. None of all these places is in a tier.
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import NodeKind
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import CONFIDENT
+from code_intel.mcp.tools.users import users_of
 from code_intel.models import Node
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.linemap import Diff
@@ -31,7 +34,8 @@ _USES = frozenset({"reference", "unresolved-call", "name-string"})
 
 def changed_fields(adapter: Any, repo: Path, diff: Diff, touched: list[TouchedSymbol], in_graph: set[str]) -> list[dict[str, Any]]:
     """The report's ``fields`` section: for each changed field its class, what became of it (``added``, ``removed``,
-    ``changed``, ``moved``) and ``named_at``, the places by file."""
+    ``changed``, ``moved``), ``set_at`` and ``read_at``, the places by file that the graph has links for (None where it does not have the
+    field), and ``named_at``, the other places of its name."""
     owners = [t for t in touched if t.fields and t.node.id in in_graph]
     names = sorted({_word(f.name) for t in owners for f in t.fields})
     if not names:
@@ -49,6 +53,8 @@ def changed_fields(adapter: Any, repo: Path, diff: Diff, touched: list[TouchedSy
         for f in t.fields:
             at = _related(hits.get(_word(f.name), {}), t.node.file_path)
             own = {(t.node.file_path, line) for line in t.field_lines.get(f.name, ())}
+            set_at, read_at = _linked(adapter, t.node, f.name)
+            own |= {(ref["file_path"], line) for ref in (*(set_at or ()), *(read_at or ())) for line in ref["lines"]}
             places = [{"file_path": p, "lines": sorted(ln for ln in lines if (p, ln) not in own)} for p, lines in sorted(at.items())]
             out.append(
                 {
@@ -58,10 +64,32 @@ def changed_fields(adapter: Any, repo: Path, diff: Diff, touched: list[TouchedSy
                     "class_id": t.node.id,
                     "file_path": t.node.file_path,
                     "start_line": t.node.start_line,
+                    "set_at": set_at,
+                    "read_at": read_at,
                     "named_at": [p for p in places if p["lines"]],
                 }
             )
     return out
+
+
+def _linked(adapter: Any, owner: Node, name: str) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+    """Where the field of *owner* is set and where it is read, by file and by whether that is only possible; None, None where it is no
+    symbol of the graph."""
+    field = f"{owner.id.rpartition(':')[0]}.{name}:{NodeKind.FIELD}"
+    if adapter.find_node(field) is None:
+        return None, None
+    users, _ = users_of(adapter, field, [])
+
+    def places(via: str) -> list[dict[str, Any]]:
+        at: dict[tuple[bool, str], set[int]] = {}
+        for user in users:
+            if user["via"] == via:
+                at.setdefault((user["confidence"] < CONFIDENT, user["file_path"]), set()).update(line for line, *_ in user["places"])
+        return [
+            {"file_path": path, "lines": sorted(lines), "possible": possible} for (possible, path), lines in sorted(at.items()) if lines
+        ]
+
+    return places(EdgeType.WRITES), places(EdgeType.READS)
 
 
 def members_apart(adapter: Any, touched: list[TouchedSymbol]) -> list[TouchedSymbol]:

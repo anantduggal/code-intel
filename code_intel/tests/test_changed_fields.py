@@ -1,4 +1,4 @@
-"""One field of a class changes: the answer names the field and the places that name it, and who calls the class's methods
+"""One field of a class changes: the answer names the field, who sets and reads it, and the places that name it, and who calls the class's methods
 is not said to break. Each case is a two-commit repository with a graph built at its head by the command line."""
 
 from __future__ import annotations
@@ -173,6 +173,10 @@ LANGUAGES: dict[str, tuple[dict[str, str], str, tuple[str, str], tuple[str, str]
 }
 
 
+#: Those whose fields are symbols of the graph, linked from who sets and who reads them
+LINKED = ("python", "go")
+
+
 def _changed(tmp_path: Path, files: dict[str, str], path: str, *edits: tuple[str, str]) -> tuple[GraphStore, dict[str, Any]]:
     """The graph and the report after *edits* in *path*."""
     root = tmp_path / "repo"
@@ -192,7 +196,10 @@ def _tier(report: dict[str, Any], name: str) -> str | None:
 
 def _field(report: dict[str, Any], name: str) -> tuple[str, dict[str, list[int]]]:
     (found,) = [f for f in report["fields"] if f["name"] == name]
-    return found["change"], {ref["file_path"]: ref["lines"] for ref in found["named_at"]}
+    at: dict[str, list[int]] = {}
+    for ref in (*(found["set_at"] or ()), *(found["read_at"] or ()), *found["named_at"]):
+        at[ref["file_path"]] = sorted({*at.get(ref["file_path"], ()), *ref["lines"]})
+    return found["change"], at
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -208,7 +215,8 @@ def test_a_changed_field_breaks_no_caller_of_a_method(tmp_path: Path, language: 
     assert change == "changed" and named[use] == [line]
     assert [c["name"] for c in report["changed"]] == ["Order"]
     reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
-    assert "## Changed fields (1)\n\n- Order.total changed: who reads it is not known from the graph" in reply
+    said = "read at " if language in LINKED else "who reads it is not known from the graph; "
+    assert f"## Changed fields (1)\n\n- Order.total changed: {said}" in reply
     assert f"{use}:{line}" in reply and "WILL BREAK" not in reply and "safe to ship" not in reply
 
 
@@ -460,7 +468,7 @@ def test_a_renamed_field_is_one_removed_and_one_added(tmp_path: Path) -> None:
     files = {**DATA, "bill.py": "def bill(order, row):\n    return order.total + row['total'], 'the total'\n"}
     adapter, report = _changed(tmp_path, files, "order.py", ("total: int", "amount: int"))
     assert _field(report, "total") == ("removed", {"bill.py": [2]})
-    assert _field(report, "amount") == ("added", {})
+    assert _field(report, "amount") == ("added", {"use.py": [5]})  # the graph knows that ``Order(5, ...)`` sets it
     root = str(tmp_path / "repo")
     assert "`Order.total`" in render_markdown(report)
     assert any("Order.total removed" in note and "bill.py:2" in note for note in changes_payload(adapter, root, SPEC)["notes"])
@@ -500,3 +508,27 @@ def test_no_filter_of_the_repository_runs_on_the_searched_copy(tmp_path: Path, m
         monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
     monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
     assert _field(build_report(adapter, str(tmp_path / "repo"), SPEC), "total")[1] == {"order.py": [13], "use.py": [14]}
+
+
+def test_who_sets_and_who_reads_a_changed_field_is_told_by_its_links(tmp_path: Path) -> None:
+    """Beside them the places that only have its name: ``other`` can be anything."""
+    use = "from order import Order\n\n\ndef sets(order: Order, other):\n    order.total = 3\n    other.total = 4\n\n\ndef reads(order: Order):\n    return order.total\n"
+    adapter, report = _changed(tmp_path, {**PY, "use.py": use}, "order.py", ("total: int = 0", "total: float = 0"))
+    (field,) = report["fields"]
+    assert field["set_at"] == [{"file_path": "use.py", "lines": [5], "possible": False}]
+    assert {"file_path": "use.py", "lines": [10], "possible": False} in field["read_at"]
+    assert field["named_at"] == [{"file_path": "use.py", "lines": [6]}]
+    reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
+    assert "Order.total changed: set at use.py:5; read at " in reply
+    assert "; 1 other place in code names it, unproven: use.py:6" in reply
+    page = render_markdown(report)
+    assert "| field | change | set in | read in | only named in |" in page
+
+
+def test_a_field_that_the_diff_removed_goes_by_its_name(tmp_path: Path) -> None:
+    adapter, report = _changed(tmp_path, PY, "order.py", ("    total: int = 0\n", ""))
+    (field,) = report["fields"]
+    assert (field["change"], field["set_at"], field["read_at"]) == ("removed", None, None)
+    assert "Order.total removed: who reads it is not known from the graph; " in format_diff_impact(
+        adapter, str(tmp_path / "repo"), SPEC, 3, ""
+    )
