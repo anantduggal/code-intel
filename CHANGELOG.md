@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Go: the graph knows who reads and who sets a field, a constant and a package variable.** Each field of a struct with a name, each constant and each
+  package variable is a symbol, and each place that reads or sets one is linked, with its line and with what is put in: `t.count = 4`, `Till{count: 4}`,
+  `t.count++`, also through embedded types. `&t.count`, which others may set, counts as possible. Where systems declare one each, the file's own is meant.
 - **The graph has a kind for fields, and links for who reads and who sets them.** `Field`, `READS` and `WRITES` will say who takes the value
   of `order.total`, who sets it, and to what. Nothing changes in the answers yet: TypeScript, Go and Python fill them in, each with an item of
   its own.
