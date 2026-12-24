@@ -13,6 +13,7 @@ import subprocess
 from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 
+from code_intel.git_settings import without_filters
 from pipeline.file_state import FileState, as_known, as_read, file_state, is_source, is_unparsed, unparsed
 from pipeline.fingerprint import BuildManifest, changed_sources
 from pipeline.languages import all_extensions, load_plugins
@@ -193,7 +194,7 @@ def _edited(mounted: Mapping[str, Path], paths: Iterable[str] = ()) -> set[str]:
         here = [path for path in asked if Path(path).is_relative_to(root)]
         if asked and not here:
             continue
-        said = subprocess.run([*command, *here], cwd=root, capture_output=True, check=False).stdout
+        said = subprocess.run([*command, *here], cwd=root, env=without_filters(root), capture_output=True, check=False).stdout
         base = root.resolve()
         top = next((folder for folder in (base, *base.parents) if (folder / ".git").exists()), base)
         within = f"{base.relative_to(top).as_posix()}/" if base != top else ""  # git names them from the top
