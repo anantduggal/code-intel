@@ -742,6 +742,80 @@ def _macro_attrs(attrs: Iterable[str]) -> Iterable[str]:
             yield attr
 
 
+def _signature_tokens(definition, args: list[str], *, attributes: bool = False) -> bytes | None:
+    """Rust Reference, macros by example. Match positional fragments in rule order and substitute
+    the captured tokens into a single function signature. A self-call may add outer attributes."""
+    for rule in definition.named_children:
+        if rule.type != "macro_rule":
+            continue
+        left, right = rule.child_by_field_name("left"), rule.child_by_field_name("right")
+        if left is None or right is None:
+            return None
+        pattern = left.text[1:-1].decode().strip()
+        attrs = re.match(r"\$\(\s*#\s*\[\s*\$\w+\s*:\s*meta\s*\]\s*\)\+", pattern)
+        if bool(attrs) != attributes:
+            continue
+        parts = _args(pattern[attrs.end():] if attrs else pattern)
+        if len(parts) != len(args):
+            continue
+        bindings = {}
+        for part, arg in zip(parts, args):
+            var = re.fullmatch(r"(\$\w+)\s*:\s*(ident|ty)", part)
+            if not var:
+                if "$" in part:
+                    return None
+                if part != arg:
+                    break
+            elif var[2] == "ident" and not re.fullmatch(r"(?:r#)?[A-Za-z_]\w*", arg):
+                break
+            else:
+                bindings[var[1]] = arg
+        else:
+            return _transcribe_signature(definition, right, bindings, attributes)
+    return None
+
+
+def _transcribe_signature(definition, right, bindings: dict[str, str], attributes: bool) -> bytes | None:
+    tokens = right.children[1:-1]
+    if not tokens:
+        return None
+    if (not attributes and len(tokens) in (3, 4) and tokens[0].text == definition.child_by_field_name("name").text
+            and tokens[1].type == "!" and tokens[2].type == "token_tree"):
+        forwarded = tokens[2].children[1:-1]
+        idx = 0
+        while idx < len(forwarded):
+            if forwarded[idx].type in ("line_comment", "block_comment") and forwarded[idx].text.startswith((b"///", b"/**")):
+                idx += 1
+            elif forwarded[idx].type == "#" and idx + 1 < len(forwarded) and forwarded[idx + 1].text.startswith(b"["):
+                idx += 2
+            else:
+                break
+        if idx and idx < len(forwarded):
+            args = _args(" ".join(t.text.decode() for t in forwarded[idx:]))
+            return _signature_tokens(definition, [bindings.get(a, a) for a in args], attributes=True)
+        return None
+    if attributes and tokens[0].type == "token_repetition":
+        tokens = tokens[1:]
+    if not tokens or tokens[-1].type != "token_tree" or not tokens[-1].text.startswith(b"{"):
+        return None
+    if not any(t.type == "fn" and tokens[i + 1].type == "metavariable" for i, t in enumerate(tokens[:-1])):
+        return None
+    # Keep the body opaque. Only substitute metavariable tokens, never text inside strings or comments.
+    start = tokens[0].start_byte
+    src = right.text[start - right.start_byte:tokens[-1].start_byte - right.start_byte]
+    stack = tokens[:-1]
+    while stack:
+        t = stack.pop()
+        if t.type == "metavariable":
+            value = bindings.get(t.text.decode())
+            if value is None:
+                return None
+            src = src[:t.start_byte - start] + value.encode() + src[t.end_byte - start:]
+        else:
+            stack.extend(t.named_children)
+    return src + b"{}"
+
+
 def _fn_template(mdef, source: bytes, generators: frozenset[str] = frozenset()
                  ) -> tuple[list[tuple[list[str], int | None]], bool, str | None] | None:
     """For a macro some rule of which expands to ``fn $x``: every rule as (matcher arguments, index of its first
@@ -1040,6 +1114,7 @@ class _Emitter:
     def __init__(self, plugin: RustPlugin, graph, symtab, st: _RepoState, rf: RustFile, fnode: Node, source: bytes):
         self.p, self.graph, self.symtab, self.st, self.rf, self.fnode, self.src = plugin, graph, symtab, st, rf, fnode, source
         self.ids = DefinitionIds(rf.path)
+        self.macro_rules: dict[tuple[int, str], object] = {}
         self.file_cfg: list[str] = []
         self.locals_of = st.locals_of  # fn node id -> items declared in its body
 
@@ -1207,6 +1282,8 @@ class _Emitter:
                 module.items[name].append(item)
         elif t == "macro_definition" and name_node is not None:
             name = self.t(name_node)
+            if not in_fn:
+                self.macro_rules[id(module), name] = child
             qual = self._q(module, prefix, f"{name}!")
             item = Item(name, "macro", "", module)
             node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
@@ -1284,6 +1361,32 @@ class _Emitter:
         self.st.item_macros[self.rf.path, inv.start_byte] = (self.fnode.id, module)
         return inv
 
+    def _generated_signature(self, inv, module: Module | None):
+        """Only expand a definition already in textual scope in this file."""
+        mac = inv.child_by_field_name("macro")
+        tt = next((c for c in inv.named_children if c.type == "token_tree"), None)
+        if mac is None or tt is None:
+            return None
+        name = self.t(mac)
+        while module is not None:
+            definition = self.macro_rules.get((id(module), name))
+            if definition is not None:
+                break
+            module = module.parent
+        else:
+            return None
+        src = _signature_tokens(definition, _args(self.t(tt)[1:-1]))
+        if not src:
+            return None
+        root = self.p._grammar.parse(src).root_node
+        functions = [n for n in root.named_children if n.type == "function_item"]
+        if root.has_error or len(functions) != 1 or any(
+            n.type not in ("function_item", "attribute_item", "line_comment", "block_comment") for n in root.named_children
+        ):
+            return None
+        reader = _Emitter(self.p, self.graph, self.symtab, self.st, self.rf, self.fnode, src)
+        return reader, functions[0], name
+
     def _macro_fn(self, decl, inv, module: Module, *, prefix: str, parent_id: str, is_test: bool) -> None:
         """An item-position call of a crate macro that expands to ``fn <arg>`` (test generators): a Function."""
         mac = inv.child_by_field_name("macro")
@@ -1291,26 +1394,38 @@ class _Emitter:
         if mac is None or tt is None:
             return
         mname = self.t(mac).rsplit("::", 1)[-1]
-        templates = self.st.fn_macros.get(mname) or []
-        same = [t for t in templates if t[0] == module.crate.root]
-        pick = same[0] if same else (templates[0] if len(templates) == 1 else None)
-        if pick is None:
-            return
-        _root, rules, test, table = pick
-        args = _args(self.t(tt)[1:-1])
-        index = _pick_rule(rules, args)
-        if index is None and table is not None:
-            self._table_fns(decl, tt, table, module, mname, prefix=prefix, parent_id=parent_id, is_test=is_test or test)
-            return
-        if index is None:
-            return
-        name = args[index]
+        generated = self._generated_signature(inv, module)
+        params, is_async, meta = None, None, {"macro_generated": mname}
+        if generated:
+            reader, signature, mname = generated
+            name = reader.t(signature.child_by_field_name("name"))
+            is_async, meta = reader._fn_flags(signature)
+            params = reader._params(signature)
+            vis = reader._vis(signature)
+            meta.update(macro_generated=mname, visibility=vis, exported=vis == "pub")
+            test = _any(_TEST_ATTRS.match, reader._leading(signature)[0])
+        else:
+            templates = self.st.fn_macros.get(mname) or []
+            same = [t for t in templates if t[0] == module.crate.root]
+            pick = same[0] if same else (templates[0] if len(templates) == 1 else None)
+            if pick is None:
+                return
+            _root, rules, test, table = pick
+            args = _args(self.t(tt)[1:-1])
+            index = _pick_rule(rules, args)
+            if index is None:
+                if table is not None:
+                    self._table_fns(decl, tt, table, module, mname, prefix=prefix, parent_id=parent_id, is_test=is_test or test)
+                return
+            name = args[index]
         if not re.fullmatch(r"[A-Za-z_]\w*", name):
             return
         item = Item(name, "fn", "", module)
         node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
                          qual=self._q(module, prefix, f"{name}"), decl=decl, parent_id=parent_id,
-                         is_test=is_test or test, meta={"macro_generated": mname}, item=item)
+                         is_test=is_test or test, meta=meta, item=item, params=params, is_async=is_async)
+        if generated:
+            reader._signature(signature, item, {})
         module.items[name].append(item)
         self._body(node.id, inv)
 
@@ -1492,17 +1607,25 @@ class _Emitter:
         else:
             sym_owner, qual_owner = f"{prefix}{owner}", self._q(module, prefix, f"{owner}")
         for m in body.named_children:
+            reader, signature, generated = self, m, None
             nn = m.child_by_field_name("name")
             if nn is None:
-                self._item_macro(m, module)
-                continue
-            name = self.t(nn)
-            if m.type in ("function_item", "function_signature_item"):
-                is_async, meta = self._fn_flags(m)
-                params = self._params(m)
+                inv = self._item_macro(m, module)
+                found = self._generated_signature(inv, module) if inv is not None else None
+                if not found:
+                    continue
+                reader, signature, generated = found
+                nn = signature.child_by_field_name("name")
+            name = reader.t(nn)
+            if signature.type in ("function_item", "function_signature_item"):
+                is_async, meta = reader._fn_flags(signature)
+                params = reader._params(signature)
+                if generated:
+                    vis = reader._vis(signature)
+                    meta.update(macro_generated=generated, visibility=vis, exported=vis == "pub")
                 meta.update({"owner": owner})
                 if trait_body:
-                    meta.update({"trait_method": True, "has_body": m.type == "function_item"})
+                    meta.update({"trait_method": True, "has_body": signature.type == "function_item"})
                 elif trait is not None:
                     meta["trait"] = trait
                 has_self = params is not None and re.match(r"\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", params)
@@ -1516,9 +1639,11 @@ class _Emitter:
                     self.st.impl_links.append((node.id, module, owner, *paths))
                 else:  # a trait's own member
                     item.owner_item = self.st.items.get(parent_id)
-                self._signature(m, item, generics or {})
+                reader._signature(signature, item, generics or {})
                 item.self_text = self_text
-                if m.type == "function_item":
+                if generated:
+                    self._body(node.id, inv)
+                elif m.type == "function_item":
                     self._body(node.id, m)
                     self._nested(m, module, f"{sym_owner}.{name}.", node.id, node.is_test)
             elif m.type == "associated_type" and trait_body and parent_id in self.st.items:
