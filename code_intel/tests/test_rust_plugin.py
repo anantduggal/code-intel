@@ -357,10 +357,14 @@ FILES = {
         }
 
         pub struct Record;
+        impl From<()> for Record { fn from(_: ()) -> Self { Record } }
         macro_rules! convert {
             ($ty:ty) => { impl From<$ty> for Record { fn from(_: $ty) -> Self { Record } } };
         }
         convert!(&str);
+        pub fn empty() -> Record { Record::from(()) }
+        pub fn named() -> Record { Record::from("name") }
+        pub fn unknown() -> Record { Record::from(widgets::value()) }
         macro_rules! builder {
             ($name:ident) => { fn $name() -> Record { Record } };
         }
@@ -747,10 +751,88 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     assert (f"{calls_rs}:finish:Function", f"{item}:Item.price:Method") in calls
     assert (f"{calls_rs}:finish:Function", f"{calls_rs}:Pending.price:Method") not in calls
     assert (f"{calls_rs}:once:Function", f"{calls_rs}:Pending.price:Method") in calls
+    unit = f"{calls_rs}:<Record as From<()>>.from:Method"
+    assert (f"{calls_rs}:empty:Function", unit) in calls
+    assert (f"{calls_rs}:named:Function", unit) not in calls
+    assert calls[(f"{calls_rs}:unknown:Function", unit)].confidence == 0.5
     assert not any(s == f"{calls_rs}:custom_collection:Function" for s, _ in calls)
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
+
+
+def test_a_conversion_is_chosen_by_what_is_known_of_the_argument(tmp_path: Path) -> None:
+    """An outside type can have two paths, a value known to be borrowed or owned picks between `From<&Row>` and `From<Row>`, and
+    what both return is known."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        #![allow(dead_code, unused_variables, suspicious_double_ref_op)]
+        use std::collections::{hash_map, HashMap};
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+        pub struct Code;
+        impl Code { pub fn send(&self) {} }
+        impl From<HashMap<String, u8>> for Code { fn from(_: HashMap<String, u8>) -> Code { Code } }
+        impl From<Arc<Mutex<u8>>> for Code { fn from(_: Arc<Mutex<u8>>) -> Code { Code } }
+        impl From<Option<&str>> for Code { fn from(_: Option<&str>) -> Code { Code } }
+        impl From<f64> for Code { fn from(_: f64) -> Code { Code } }
+        pub fn second_path(m: hash_map::HashMap<String, u8>) -> Code { Code::from(m) }
+        pub fn wrapped() -> Code { Code::from(Arc::new(Mutex::new(1))) }
+        pub fn deref(name: Option<String>) -> Code { Code::from(name.as_deref()) }
+        pub fn float() -> Code { Code::from(2.0) }
+        pub struct Dir;
+        impl From<Option<&Path>> for Dir { fn from(_: Option<&Path>) -> Self { Dir } }
+        impl From<Option<&[u8]>> for Dir { fn from(_: Option<&[u8]>) -> Self { Dir } }
+        pub fn path(p: Option<PathBuf>) -> Dir { Dir::from(p.as_deref()) }
+        pub fn bytes(b: Option<Vec<u8>>) -> Dir { Dir::from(b.as_deref()) }
+        pub struct Tag;
+        impl From<String> for Tag { fn from(_: String) -> Self { Tag } }
+        impl From<&String> for Tag { fn from(_: &String) -> Self { Tag } }
+        pub fn text(s: &String) -> Tag { Tag::from(s.clone()) }
+        pub fn text_lent(s: &String) -> Tag { Tag::from(s) }
+        #[derive(Clone)]
+        pub struct Row;
+        pub struct Dto;
+        impl Dto { pub fn send(&self) {} }
+        impl From<Row> for Dto { fn from(_: Row) -> Dto { Dto } }
+        impl From<&Row> for Dto { fn from(_: &Row) -> Dto { Dto } }
+        pub fn value(r: Row) { let d = Dto::from(r); d.send(); }
+        pub fn borrowed(r: Row) { let d = Dto::from(&r); d.send(); }
+        pub fn reference(r: &Row) { Dto::from(r).send(); }
+        fn pick<T>(t: T) -> T { t }
+        pub fn passed_on(r: &Row) { Dto::from(pick(r)); }
+        pub fn twice(r: &&Row) { Dto::from(r.clone()); }
+        pub fn cloned(r: &Row) { Dto::from(r.clone()).send(); }
+        pub fn again(r: Row, rows: Vec<Row>) { for r in &rows { Dto::from(r); } rows.iter().for_each(|r| { Dto::from(r); }); }
+        pub fn each(rows: &[Row]) { for r in rows { Dto::from(r).send(); } }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "known"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    rustc = shutil.which("rustc")
+    if rustc:
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path),
+                        "src/lib.rs"], cwd=repo, check=True, capture_output=True, timeout=60)
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = {(s.split(":")[1], t.split(":", 1)[1].rsplit(":", 1)[0]): e.confidence for (s, t), e in _calls(load_graph(db.parent)).items()}
+    owned, lent = "<Dto as From<Row>>.from", "<Dto as From<&Row>>.from"
+    assert calls == {
+        ("second_path", "<Code as From<HashMap<String,u8>>>.from"): 1.0,
+        ("wrapped", "<Code as From<Arc<Mutex<u8>>>>.from"): 1.0,
+        ("deref", "<Code as From<Option<&str>>>.from"): 1.0,
+        ("float", "<Code as From<f64>>.from"): 1.0,
+        ("path", "<Dir as From<Option<&Path>>>.from"): 1.0,
+        ("bytes", "<Dir as From<Option<&[u8]>>>.from"): 1.0,
+        ("text", "<Tag as From<String>>.from"): 1.0,
+        ("text_lent", "<Tag as From<&String>>.from"): 1.0,
+        ("passed_on", "pick"): 1.0, ("passed_on", owned): 0.5, ("passed_on", lent): 0.5, ("twice", lent): 1.0,
+        ("again", owned): 0.5, ("again", lent): 0.5,
+        ("value", owned): 1.0, ("value", "Dto.send"): 0.8,
+        ("borrowed", lent): 1.0, ("borrowed", "Dto.send"): 0.8,
+        ("reference", lent): 1.0, ("reference", "Dto.send"): 0.8,
+        ("cloned", owned): 1.0, ("cloned", "Dto.send"): 0.8,
+        ("each", owned): 0.5, ("each", lent): 0.5, ("each", "Dto.send"): 0.8}
 
 
 def test_collect_into_external_collections_and_result_aliases(tmp_path: Path) -> None:
@@ -1208,6 +1290,367 @@ def test_macro_calls_and_table_macros(built) -> None:
         assert lines[node.start_line - 1].strip().startswith(f"{name}:"), node.start_line
     assert (f"{calls_rs}:one:Function", f"{calls_rs}:table_tests!:Function") in calls  # the call belongs to row 1
     assert (f"{calls_rs}:one:Function", f"{calls_rs}:two:Function") not in calls  # rows are data, not calls
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_qualified_trait_generic_keys_do_not_depend_on_impl_order(tmp_path: Path, reverse: bool) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        use std::ops::Index;
+        pub struct Single;
+        impl<K> From<Row<K>> for Single { fn from(_: Row<K>) -> Self { Single } }
+        pub fn one(x: Row<u8>) -> Single { Single::from(x) }
+        pub struct Both;
+        impl<K> From<Row<K>> for Both { fn from(_: Row<K>) -> Self { Both } }
+        impl<K> From<Col<K>> for Both { fn from(_: Col<K>) -> Self { Both } }
+        pub fn convert(x: Col<u8>) -> Both { Both::from(x) }
+        pub struct Board<A, B>(A, B);
+        pub struct Row<K>(K);
+        pub struct Col<K>(K);
+        impl<A, B> Board<A, B> {
+            pub fn row(&self) -> &A { <Self as Index<Row<u8>>>::index(self, Row(0)) }
+            pub fn col(&self) -> &B { <Self as Index<Col<u8>>>::index(self, Col(0)) }
+            pub fn get<K>(&self, k: K) -> &<Self as Index<K>>::Output where Self: Index<K> {
+                <Self as Index<K>>::index(self, k)
+            }
+        }
+    """
+    impls = [
+        f"""impl<A, B, K> Index<{key}<K>> for Board<A, B> {{
+            type Output = {out};
+            fn index(&self, _: {key}<K>) -> &{out} {{ &self.{field} }}
+        }}"""
+        for key, out, field in (("Row", "A", 0), ("Col", "B", 1))
+    ]
+    lib += "\n".join(reversed(impls) if reverse else impls)
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "board"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    rustc = shutil.which("rustc")
+    if rustc:
+        mir = subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=mir", "-o", "-", "src/lib.rs"],
+                             cwd=repo, text=True, capture_output=True, check=True, timeout=30).stdout
+        for call in ("as Index<Row<u8>>>::index", "as Index<Col<u8>>>::index", "as Index<K>>::index",
+                     "as From<Col<u8>>>::from"):
+            assert call in mir
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    calls = _calls(load_graph(db.parent))
+    assert not {(s, t) for s, t in calls if t.endswith(".index:Method")}
+    assert {t for s, t in calls if s == "src/lib.rs:convert:Function"} == {"src/lib.rs:<Both as From<Col<K>>>.from:Method"}
+    assert calls["src/lib.rs:one:Function", "src/lib.rs:<Single as From<Row<K>>>.from:Method"].confidence == 1.0
+
+
+def test_trait_arguments_preserve_known_parts(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        use std::{collections::HashMap, fmt, io};
+        pub struct Body;
+        impl From<&str> for Body { fn from(_: &str) -> Self { Body } }
+        impl From<u32> for Body { fn from(_: u32) -> Self { Body } }
+        impl From<std::string::String> for Body { fn from(_: String) -> Self { Body } }
+        impl<T> From<Option<T>> for Body { fn from(_: Option<T>) -> Self { Body } }
+        impl From<Vec<u8>> for Body { fn from(_: Vec<u8>) -> Self { Body } }
+        impl From<HashMap<String, u32>> for Body { fn from(_: HashMap<String, u32>) -> Self { Body } }
+        impl From<fmt::Error> for Body { fn from(_: fmt::Error) -> Self { Body } }
+        impl From<io::Error> for Body { fn from(_: io::Error) -> Self { Body } }
+        pub fn text() -> Body { Body::from("x") }
+        pub fn number() -> Body { Body::from(5) }
+        pub fn converted() -> Body { Body::from("x".to_string()) }
+        pub fn owned(s: String) -> Body { Body::from(s) }
+        pub fn some() -> Body { Body::from(Some(1)) }
+        pub fn bytes() -> Body { Body::from(vec![1, 2]) }
+        pub fn empty() -> Body { Body::from(Vec::new()) }
+        pub fn map() -> Body { Body::from(HashMap::new()) }
+        pub fn error(e: std::io::Error) -> Body { Body::from(e) }
+        pub struct Either;
+        impl From<Vec<u8>> for Either { fn from(_: Vec<u8>) -> Self { Either } }
+        impl From<Vec<u16>> for Either { fn from(_: Vec<u16>) -> Self { Either } }
+        impl From<String> for Either { fn from(_: String) -> Self { Either } }
+        pub fn choose(v: Vec<u16>) -> Either { Either::from(v) }
+        pub fn infer<T>(v: Vec<T>) -> Either where Either: From<Vec<T>> { Either::from(v) }
+        pub trait FromRef<S> { fn from_ref(state: &S) -> Self; }
+        pub type Pool = ext::Pool;
+        pub fn pool<S>(s: &S) -> Pool where Pool: FromRef<S> { Pool::from_ref(s) }
+        pub struct Store;
+        impl FromRef<u32> for Store { fn from_ref(_: &u32) -> Self { Store } }
+        pub fn store<S>(s: &S) -> Store where Store: FromRef<S> { Store::from_ref(s) }
+        pub fn direct(s: &u32) -> Store { Store::from_ref(s) }
+        pub struct Request<S>(S);
+        impl<S> Request<S> where Pool: FromRef<S> {
+            pub fn load(&self) -> Pool { Pool::from_ref(&self.0) }
+        }
+        pub struct Own;
+        impl Own { fn from_ref<S>(_: &S) -> Self { Own } }
+        pub fn own<S>(s: &S) -> Own where Own: FromRef<S> { Own::from_ref(s) }
+        pub trait Total<S> { fn total(&self, s: &S) -> usize; }
+        pub fn cost<S>(p: Pool, s: &S) -> usize where Pool: Total<S> { p.total(s) }
+        impl Total<u32> for Store { fn total(&self, _: &u32) -> usize { 1 } }
+        pub fn generic<S>(v: &Store, s: &S) -> usize where Store: Total<S> { v.total(s) }
+        pub fn path<S>(v: &Store, s: &S) -> usize where Store: Total<S> { Store::total(v, s) }
+        pub fn specific(v: &Store, s: &u32) -> usize { v.total(s) }
+        pub fn local() {
+            struct Secret;
+            struct Auth<S>(S);
+            impl<S> Auth<S> where Secret: FromRef<S> {
+                fn fetch(&self) -> Secret { Secret::from_ref(&self.0) }
+            }
+        }
+    """
+    manifest = '[package]\nname = "body"\nversion = "0.1.0"\n[dependencies]\next = "1"\n'
+    repo = _repo(tmp_path, {"Cargo.toml": manifest, "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    found = {(s.split(":")[1], t.split(":")[1]): e.confidence for (s, t), e in calls.items() if ".from:" in t}
+    assert found == {
+        ("text", "<Body as From<&str>>.from"): 1.0,
+        ("number", "<Body as From<u32>>.from"): 1.0,
+        ("converted", "<Body as From<std.string.String>>.from"): 1.0,
+        ("owned", "<Body as From<std.string.String>>.from"): 1.0,
+        ("some", "<Body as From<Option<T>>>.from"): 1.0,
+        ("bytes", "<Body as From<Vec<u8>>>.from"): 1.0,
+        ("empty", "<Body as From<Vec<u8>>>.from"): 1.0,
+        ("map", "<Body as From<HashMap<String,u32>>>.from"): 1.0,
+        ("error", "<Body as From<io.Error>>.from"): 1.0,
+        ("choose", "<Either as From<Vec<u16>>>.from"): 1.0,
+        ("infer", "<Either as From<Vec<u8>>>.from"): 0.5,
+        ("infer", "<Either as From<Vec<u16>>>.from"): 0.5,
+    }
+    assert {(s.split(":")[1], t.split(":")[1]) for s, t in calls if ".from_ref:" in t} == {
+        ("pool", "FromRef.from_ref"), ("store", "FromRef.from_ref"), ("Request.load", "FromRef.from_ref"),
+        ("direct", "<Store as FromRef<u32>>.from_ref"), ("own", "Own.from_ref"),
+        ("local.Auth.fetch", "FromRef.from_ref"),
+    }
+    assert {(s.split(":")[1], t.split(":")[1]) for s, t in calls if ".total:" in t} == {
+        ("cost", "Total.total"), ("generic", "Total.total"), ("path", "Total.total"),
+        ("specific", "<Store as Total<u32>>.total"),
+    }
+
+
+_BOUND_FORMS = {  # the bound's trait argument for the caller's S or N, the same for {t}, and a value of it
+    "bare": ("S", "{t}", "{v}"),
+    "boxed": ("Box<S>", "Box<{t}>", "Box::new({v})"),
+    "deep": ("Vec<Option<S>>", "Vec<Option<{t}>>", "vec![Some({v})]"),
+    "tuple": ("(u8, S)", "(u8, {t})", "(0, {v})"),
+    "array": ("[S; 1]", "[{t}; 1]", "[{v}]"),
+    "slice": ("&'static [S]", "&'static [{t}]", "&[{v}]"),
+    "raw": ("*const S", "*const {t}", "std::ptr::null()"),
+    "takes": ("fn(S)", "fn({t})", "|_| ()"),
+    "gives": ("fn() -> S", "fn() -> {t}", "|| {v}"),
+    "object": ("Box<dyn Fn(S)>", "Box<dyn Fn({t})>", "Box::new(|_| ())"),
+    "bound_type": ("Box<dyn Iterator<Item = S>>", "Box<dyn Iterator<Item = {t}>>", "Box::new(std::iter::empty())"),
+    "second": ("Result<u8, S>", "Result<u8, {t}>", "Ok(0)"),
+    "output": ("S::Out", "<{t} as Kind>::Out", "0"),
+    "qualified": ("<S as Kind>::Out", "<{t} as Kind>::Out", "0"),
+    "alias": ("Many<S>", "Vec<{t}>", "vec![{v}]"),
+    "length": ("[u8; N]", "[u8; {t}]", "[0; {t}]"),
+    "grid": ("Grid<N>", "Grid<{t}>", "Grid"),
+}
+_FIXED_FORMS = {  # no parameter of the caller stands in it
+    "fixed": ("Box<u32>", "Box::new(0)"),
+    "borrowed": ("&'static u32", "&0"),
+    "same_name": ("Box<names::S>", "Box::new(names::S)"),
+    "fixed_length": ("[u8; 4]", "[0; 4]"),
+}
+_BOUND_FIXTURE = """
+#![allow(dead_code)]
+pub struct Match;
+pub trait Kind { type Out; }
+impl Kind for u32 { type Out = u16; }
+pub type Many<T> = Vec<T>;
+pub struct Grid<const N: usize>;
+pub mod names { pub struct S; pub struct Q; }
+pub trait Rate<T> { fn rate(&self, t: T) -> u8; }
+pub struct Wrap<T>(pub T);
+pub struct Len<const N: usize>;
+impl Rate<u32> for Wrap<u32> { fn rate(&self, _: u32) -> u8 { 2 } }
+impl Rate<u32> for Len<1> { fn rate(&self, _: u32) -> u8 { 2 } }
+impl Rate<Box<u32>> for names::Q { fn rate(&self, _: Box<u32>) -> u8 { 2 } }
+pub fn wrap<S>(c: &Wrap<S>) -> u8 where Wrap<S>: Rate<u32> { c.rate(1) }
+pub fn wrap_path<S>(c: &Wrap<S>) -> u8 where Wrap<S>: Rate<u32> { Wrap::rate(c, 1) }
+pub fn wrap_known(c: &Wrap<u32>) -> u8 where Wrap<u32>: Rate<u32> { c.rate(1) }
+pub fn size<const N: usize>(c: &Len<N>) -> u8 where Len<N>: Rate<u32> { c.rate(1) }
+pub fn scoped<S>(c: &names::Q, s: Box<S>) -> u8 where names::Q: Rate<Box<S>> { c.rate(s) }
+impl<S> Wrap<S> { pub fn me(&self) -> u8 where Self: Rate<u32> { self.rate(1) } }
+pub struct P;
+impl Rate<Box<u32>> for P { fn rate(&self, _: Box<u32>) -> u8 { 2 } }
+pub fn chosen<S>(c: &P, _: S) -> u8 where P: Rate<Box<S>> + Rate<Box<u32>> { c.rate(Box::new(1u32)) }
+pub fn open<S>(c: &P, s: Box<S>) -> u8 where P: Rate<Box<S>> + Rate<Box<u32>> { c.rate(s) }
+pub struct R;
+impl Rate<&'static u32> for R { fn rate(&self, _: &'static u32) -> u8 { 2 } }
+pub fn ranked<S: 'static>(c: &R, s: &'static S) -> u8 where for<'a> R: Rate<&'static S> { c.rate(s) }
+impl<S> Wrap<S> { pub fn own(self, c: &Own) -> u8 where Own: Rate<Self> { c.rate(self) } }
+pub struct Own;
+impl Rate<Wrap<u32>> for Own { fn rate(&self, _: Wrap<u32>) -> u8 { 2 } }
+pub trait Asks: Sized { fn ask(self, c: &All) -> u8 where All: Rate<Self> { c.rate(self) } }
+pub struct All;
+impl Rate<u32> for All { fn rate(&self, _: u32) -> u8 { 2 } }
+impl Asks for u32 {}
+pub struct Flat;
+pub struct Even;
+impl Rate<Flat> for Even { fn rate(&self, _: Flat) -> u8 { 2 } }
+impl Flat { pub fn flat(self, c: &Even) -> u8 where Even: Rate<Self> { c.rate(self) } }
+pub trait Go { type Out; fn go(c: &P, o: Self::Out) -> u8 where P: Rate<Self::Out>; }
+pub struct Set<S>(S);
+impl<S> Go for Set<S> { type Out = Box<u32>; fn go(c: &P, o: Box<u32>) -> u8 where P: Rate<Self::Out> { c.rate(o) } }
+pub struct Var<S>(S);
+impl<S> Go for Var<S> { type Out = Box<S>; fn go(c: &P, o: Box<S>) -> u8 where P: Rate<Self::Out> { c.rate(o) } }
+// These impls are written for every value: the bound leaves nothing open.
+pub struct Every;
+impl<T> Rate<T> for Every { fn rate(&self, _: T) -> u8 { 2 } }
+pub fn every<S>(c: &Every, s: S) -> u8 where Every: Rate<S> { c.rate(s) }
+pub fn every_deep<S>(c: &Every, s: Vec<S>) -> u8 where Every: Rate<Vec<S>> { c.rate(s) }
+pub struct Boxes;
+impl<T> Rate<Box<T>> for Boxes { fn rate(&self, _: Box<T>) -> u8 { 2 } }
+pub fn boxes<S>(c: &Boxes, s: Box<S>) -> u8 where Boxes: Rate<Box<S>> { c.rate(s) }
+pub struct Json<T>(pub T);
+impl<T, U> Rate<U> for Json<T> where U: Sized { fn rate(&self, _: U) -> u8 { 2 } }
+pub fn json<S, T>(c: &Json<T>, s: S) -> u8 where Json<T>: Rate<S> { Json::<T>::rate(c, s) }
+pub struct Fits<const M: usize>;
+impl<const M: usize> Rate<u8> for Fits<M> { fn rate(&self, _: u8) -> u8 { 2 } }
+pub fn fits<const N: usize>(c: &Fits<N>) -> u8 where Fits<N>: Rate<u8> { c.rate(1) }
+// These look alike and are not: another impl can answer.
+pub struct Pairs;
+impl<T> Rate<(T, T)> for Pairs { fn rate(&self, _: (T, T)) -> u8 { 2 } }
+pub fn pairs<S>(c: &Pairs, s: (u32, S)) -> u8 where Pairs: Rate<(u32, S)> { c.rate(s) }
+pub struct Lent;
+impl<T> Rate<&'static T> for Lent { fn rate(&self, _: &'static T) -> u8 { 2 } }
+pub fn lent<S>(c: &Lent, s: S) -> u8 where Lent: Rate<S> { c.rate(s) }
+pub struct Aimed;
+impl<T> Rate<*const T> for Aimed { fn rate(&self, _: *const T) -> u8 { 2 } }
+pub fn aimed<S>(c: &Aimed, s: S) -> u8 where Aimed: Rate<S> { c.rate(s) }
+pub struct Calls;
+impl<T> Rate<(T, T)> for Calls { fn rate(&self, _: (T, T)) -> u8 { 2 } }
+pub fn calls<S>(c: &Calls, s: (fn(S), fn(u32))) -> u8 where Calls: Rate<(fn(S), fn(u32))> { c.rate(s) }
+pub struct Some2;
+impl<T: Copy> Rate<Box<T>> for Some2 { fn rate(&self, _: Box<T>) -> u8 { 2 } }
+impl Rate<Box<Match>> for Some2 { fn rate(&self, _: Box<Match>) -> u8 { 9 } }
+pub fn some<S>(c: &Some2, s: Box<S>) -> u8 where Some2: Rate<Box<S>> { c.rate(s) }
+"""
+_BOUND_OTHERS = """
+impl Rate<(u32, Match)> for Pairs { fn rate(&self, _: (u32, Match)) -> u8 { 9 } }
+impl Rate<Match> for Aimed { fn rate(&self, _: Match) -> u8 { 9 } }
+impl Rate<(fn(Match), fn(u32))> for Calls { fn rate(&self, _: (fn(Match), fn(u32))) -> u8 { 9 } }
+impl Rate<Match> for Lent { fn rate(&self, _: Match) -> u8 { 9 } }
+impl Kind for Match { type Out = i16; }
+impl Rate<u32> for Wrap<Match> { fn rate(&self, _: u32) -> u8 { 9 } }
+impl Rate<u32> for Len<2> { fn rate(&self, _: u32) -> u8 { 9 } }
+impl Rate<Box<Match>> for names::Q { fn rate(&self, _: Box<Match>) -> u8 { 9 } }
+impl Rate<Box<Match>> for P { fn rate(&self, _: Box<Match>) -> u8 { 9 } }
+impl Rate<&'static Match> for R { fn rate(&self, _: &'static Match) -> u8 { 9 } }
+impl Rate<Wrap<Match>> for Own { fn rate(&self, _: Wrap<Match>) -> u8 { 9 } }
+impl Rate<Match> for All { fn rate(&self, _: Match) -> u8 { 9 } }
+impl Asks for Match {}
+"""
+_BOUND_RUNS = {  # the caller's two instances; what runs differs only when a parameter decides the impl
+    "wrap": ("wrap(&Wrap(1u32))", "wrap(&Wrap(Match))"),
+    "wrap_path": ("wrap_path(&Wrap(1u32))", "wrap_path(&Wrap(Match))"),
+    "wrap_known": ("wrap_known(&Wrap(1))", None),
+    "size": ("size(&Len::<1>)", "size(&Len::<2>)"),
+    "scoped": ("scoped(&names::Q, Box::new(1u32))", "scoped(&names::Q, Box::new(Match))"),
+    "Wrap.me": ("Wrap(1u32).me()", "Wrap(Match).me()"),
+    "chosen": ("chosen(&P, 1u32)", "chosen(&P, Match)"),
+    "open": ("open(&P, Box::new(1u32))", "open(&P, Box::new(Match))"),
+    "ranked": ("ranked(&R, &1u32)", "ranked(&R, &Match)"),
+    "Wrap.own": ("Wrap(1u32).own(&Own)", "Wrap(Match).own(&Own)"),
+    "Asks.ask": ("1u32.ask(&All)", "Match.ask(&All)"),
+    "Flat.flat": ("Flat.flat(&Even)", None),
+    "every": ("every(&Every, 1u32)", "every(&Every, Match)"),
+    "every_deep": ("every_deep(&Every, vec![1u32])", "every_deep(&Every, vec![Match])"),
+    "boxes": ("boxes(&Boxes, Box::new(1u32))", "boxes(&Boxes, Box::new(Match))"),
+    "json": ("json(&Json(1u32), 1u32)", "json(&Json(Match), Match)"),
+    "fits": ("fits(&Fits::<1>)", "fits(&Fits::<2>)"),
+    "pairs": ("pairs(&Pairs, (1, 1u32))", "pairs(&Pairs, (1, Match))"),
+    "lent": ("lent(&Lent, &1u32)", "lent(&Lent, Match)"),
+    "aimed": ("aimed(&Aimed, std::ptr::null::<u32>())", "aimed(&Aimed, Match)"),
+    "calls": ("calls::<u32>(&Calls, (|_| (), |_| ()))", "calls::<Match>(&Calls, (|_| (), |_| ()))"),
+    "some": ("some(&Some2, Box::new(1u32))", "some(&Some2, Box::new(Match))"),
+    "<Set as Go>.go": ("Set::<u32>::go(&P, Box::new(1))", "Set::<Match>::go(&P, Box::new(1))"),
+    "<Var as Go>.go": ("Var::<u32>::go(&P, Box::new(1))", "Var::<Match>::go(&P, Box::new(Match))"),
+}
+
+
+def test_a_bound_with_a_caller_parameter_at_any_depth_calls_the_trait_method(tmp_path: Path) -> None:
+    """rustc runs every caller for two values of its parameter. Where another impl answers, the graph names the
+    trait's method, and where the same one does, that impl."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib, others, runs = [_BOUND_FIXTURE], [_BOUND_OTHERS], dict(_BOUND_RUNS)
+    forms = [(name, asked, typed, value, True) for name, (asked, typed, value) in _BOUND_FORMS.items()]
+    forms += [(name, typed, typed, value, False) for name, (typed, value) in _FIXED_FORMS.items()]
+    for name, asked, typed, value, depends in forms:
+        length = "N" in asked
+        impls = [f"impl Rate<{typed.format(t=t)}> for P{name} {{ fn rate(&self, _: {typed.format(t=t)}) -> u8 {{ {n} }} }}"
+                 for t, n in ((("1", 2), ("2", 9)) if length else (("u32", 2), ("Match", 9)))]
+        generic = "const N: usize" if length else "S: Kind"
+        head = f"<{generic}>(c: &P{name}, s: {asked}) -> u8 where P{name}: Rate<{asked}>"
+        lib += [f"pub struct P{name};", impls[0], f"pub fn {name}{head} {{ c.rate(s) }}"]
+        if depends:
+            lib.append(f"pub fn {name}_path{head} {{ P{name}::rate(c, s) }}")
+            others.append(impls[1])
+        for caller in (name, f"{name}_path") if depends else (name,):
+            runs[caller] = tuple(f"{caller}::<{t}>(&P{name}, {value.format(t=t, v=v)})"
+                                 for t, v in ((("1", ""), ("2", "")) if length else (("u32", "0u32"), ("Match", "Match"))))
+    expected = {"wrap_known", "chosen", "Flat.flat", "<Set as Go>.go", "every", "every_deep", "boxes", "json", "fits",
+                *_FIXED_FORMS}
+    assert expected < runs.keys()
+    rustc = shutil.which("rustc")
+    if rustc:
+        def compile_crate(name: str, code: list[str], *flags: str) -> None:
+            (tmp_path / f"{name}.rs").write_text("\n".join(code))
+            subprocess.run([rustc, "--edition=2021", "-Awarnings", *flags, f"{name}.rs"], cwd=tmp_path, check=True, timeout=60)
+
+        # The callers are called from a second crate, which also brings a type and impls of its own.
+        prints = [f'println!("{caller} {{}} {{}}", {a}, {b or a});' for caller, (a, b) in runs.items()]
+        compile_crate("bounds", [*lib, *others], "--crate-type=lib")
+        compile_crate("judge", ["use bounds::*;", "struct Mine;", *(
+            f"impl Rate<{ty}> for {owner} {{ fn rate(&self, _: {ty}) -> u8 {{ 9 }} }}"
+            for owner, ty in (("P", "Box<Mine>"), ("All", "Mine"), ("names::Q", "Box<Mine>"))),
+            "impl Asks for Mine {}", "fn main() {", *prints,
+            "assert_eq!([open(&P, Box::new(Mine)), Mine.ask(&All), scoped(&names::Q, Box::new(Mine))], [9, 9, 9]);",
+            "}"], "--extern", "bounds=libbounds.rlib")
+        out = subprocess.run([tmp_path / "judge"], text=True, capture_output=True, check=True, timeout=30).stdout
+        ran = {line.rsplit(" ", 2)[0]: line.rsplit(" ", 2)[1:] for line in out.splitlines()}
+        assert ran == {caller: ["2", "2" if caller in expected else "9"] for caller in runs}
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "bounds"\nversion = "0.1.0"\n', "src/lib.rs": "\n".join(lib)})
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    calls = [(s.split(":")[1], t.split(":")[1]) for s, t in _calls(load_graph(db.parent)) if ".rate:" in t]
+    assert len(calls) == len(dict(calls))
+    assert {s for s, t in calls if t == "Rate.rate"} == runs.keys() - expected
+    assert {s for s, t in calls if t.startswith("<")} == expected
+
+
+def test_a_conversion_counts_only_from_a_crate_the_caller_can_reach(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    package = '[package]\nname = "{}"\nversion = "0.1.0"\n[dependencies]\n{}'
+    convert = """
+        use std::io;
+        pub struct Failed;
+        impl From<Failed> for io::Error { fn from(_: Failed) -> Self { io::Error::other("failed") } }
+        pub fn own(x: Failed) -> io::Error { io::Error::from(x) }
+    """
+    caller = "pub fn turn() -> std::io::Error { std::io::Error::from(outside::read()) }"
+    repo = _repo(tmp_path, {
+        "Cargo.toml": '[workspace]\nmembers = ["cli", "walk", "mid", "app"]\n',
+        "cli/Cargo.toml": package.format("cli", ""), "cli/src/lib.rs": convert,
+        "walk/Cargo.toml": package.format("walk", 'outside = "1"\n'), "walk/src/lib.rs": caller,
+        "mid/Cargo.toml": package.format("mid", 'cli = { path = "../cli" }\n'), "mid/src/lib.rs": "pub use cli::Failed;",
+        "app/Cargo.toml": package.format("app", 'mid = { path = "../mid" }\n'),
+        "app/src/lib.rs": "pub fn turn() -> std::io::Error { std::io::Error::from(outside::read()) }",
+    })
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    assert {s.rsplit(":", 1)[0] for s, t in _calls(load_graph(db.parent)) if ".from:" in t} == {
+        "cli/src/lib.rs:own", "app/src/lib.rs:turn"}
 
 
 def test_function_item_methods_follow_visible_callable_impls(tmp_path: Path) -> None:

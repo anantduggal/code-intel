@@ -78,7 +78,15 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   and the argument count must match. A unique visible candidate stays possible (0.5) because
   other bounds and the return type may still rule it out.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
-  argument matches the argument's type.
+  argument matches the argument's type. A visible conversion for the unit type `()` cannot serve a
+  string argument. An unknown element in `Vec<_>` still rules out `Option<T>`. If several implementations
+  fit, each remains possible (confidence 0.5). The same applies when the whole input type is unknown, unless the type has
+  one impl and nothing in the project writes another: no `macro_rules!` with such an impl in its body, no `#[from]`, no `derive(From)`.
+  A bound such as `where Pool: FromRef<S>` can supply the trait method for a concrete type or alias.
+  When a parameter of the caller stands anywhere in the bound (`Rate<Box<S>>`, `Wrap<S>: Rate<u32>`, `[u8; N]`),
+  the call links to the trait's method, since another impl can run for another `S`. An impl written for every
+  value, such as `impl<T, S> FromRequest<S> for Json<T>`, stays the target.
+  A method defined directly on the type still takes precedence.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
 
 For a macro invoked in a module, trait or impl, `callers` names the file once per macro,

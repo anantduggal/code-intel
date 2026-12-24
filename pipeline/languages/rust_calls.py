@@ -24,13 +24,14 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
+from copy import copy
 from itertools import combinations
 from typing import ClassVar, Literal, TypeGuard
 
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
-from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Resolved
+from pipeline.languages.rust import _EXTERN_PRELUDE, _INTEGER_TYPES, Item, Resolved, external_type_key
 from pipeline.source import read_source
 
 _QUERY = """
@@ -101,7 +102,9 @@ _SEQ_OPT = frozenset({"get", "first", "last", "get_mut", "first_mut", "last_mut"
                       "peek", "next", "next_back", "nth", "max", "min", "find", "front", "back", "choose"})
 _SEQ_ITER = frozenset({"iter", "iter_mut", "into_iter", "drain", "rev", "skip", "take", "peekable", "filter", "chain",
                        "cycle", "step_by", "skip_while", "take_while", "inspect", "fuse", "by_ref"})
-_SAME = frozenset({"clone", "to_owned", "as_ref", "as_mut", "by_ref", "as_deref", "as_deref_mut"})
+# std's Deref to an unsized type: String to str, Vec<T> to [T] (alloc/src/string.rs, alloc/src/vec/mod.rs, std/src/path.rs)
+_UNSIZED = {"String": ("str",), "Vec": ("[]",), "PathBuf": ("std", "path", "Path")}
+_SAME = frozenset({"clone", "to_owned", "as_ref", "as_mut", "by_ref"})
 _TOKEN = re.compile(r"'[A-Za-z_]\w*|[A-Za-z_]\w*|::|->|[<>,&()\[\];+=*!?]|\S")
 _CALLABLE = frozenset({"fn", "method", "macro"})
 _NO_CALL = (None, None, None)
@@ -140,16 +143,20 @@ class Ty:
     primitive), "bound" (a generic parameter, ``impl Trait`` or ``dyn Trait``: workspace ``traits``), "tuple". ``likely``: read
     through a type whose fields are not known, so that a call on it is possible and not sure."""
 
-    __slots__ = ("args", "item", "kind", "likely", "path", "traits")
+    __slots__ = ("args", "item", "kind", "likely", "parameter", "path", "refs", "traits")
 
     def __init__(self, kind: str, item=None, path: tuple = (), args: tuple = (), traits: tuple = (), likely: bool = False) -> None:
         self.kind, self.item, self.path, self.args, self.traits, self.likely = kind, item, path, args, traits, likely
+        self.parameter: str | None = None
+        self.refs: tuple[str, ...] = ()
 
     def as_likely(self) -> Ty:
         """The same type, and each of its arguments, as no more than likely."""
         if self.likely:
             return self
-        return Ty(self.kind, self.item, self.path, tuple(a.as_likely() if isinstance(a, Ty) else a for a in self.args), self.traits, likely=True)
+        same = copy(self)
+        same.args, same.likely = tuple(a.as_likely() if isinstance(a, Ty) else a for a in self.args), True
+        return same
 
     @property
     def last(self) -> str:
@@ -169,8 +176,26 @@ def _ext(name: str, *args) -> Ty:
     return Ty("ext", path=(name,), args=tuple(args))
 
 
+def _owned(ty: Ty) -> Ty:
+    """What `clone()` gives: the value behind the outer borrow."""
+    if not ty.refs:
+        return ty
+    owned = copy(ty)
+    owned.refs = ty.refs[1:]
+    return owned
+
+
+def _borrow(ty: Ty | None, ref: str) -> Ty | None:
+    """Methods can follow a reference, but Arc<&T> and Arc<T> have different impls."""
+    if ty is None:
+        return None
+    borrowed = copy(ty)  # a binding or substitution can also be used without the borrow
+    borrowed.refs = (ref, *ty.refs)
+    return borrowed
+
+
 # -- type texts -------------------------------------------------------------------------------------------------------
-# AST: ("path", segs, args, assoc) | ("tuple", elems) | ("bound", [path asts]) | None
+# AST: ("path", segs, args, assoc) | ("tuple", elems) | ("bound", [path asts]) | ("ref", kind, ast) | None
 
 
 class _TypeParser:
@@ -196,27 +221,35 @@ class _TypeParser:
         read = self._BY_FIRST.get(tok)
         if read is not None:
             return read(self, depth)
-        if tok == "<":  # <T as Trait>::Assoc: an associated type, not followed
-            return None
         if tok in ("fn", "unsafe", "extern", "for", "_", "!", ""):
             return None
         return self.path(depth + 1)
 
     def _reference(self, depth: int):
-        """`&'a mut T`: T."""
+        """Keep the borrow and mutability, ignoring the lifetime."""
         self.take()
         if self.peek().startswith("'"):
             self.take()
+        kind = "&"
         if self.peek() == "mut":
             self.take()
-        return self.type(depth + 1)
+            kind = "&mut"
+        return "ref", kind, self.type(depth + 1)
+
+    def _projection(self, depth: int) -> None:
+        """`<T as Trait>::Assoc`: not followed, but read to its end, so the arguments after it keep their places."""
+        level = 0
+        while self.peek():
+            tok = self.take()
+            level += (tok == "<") - (tok == ">")
+            if level == 0 and self.peek() != "::" and tok != "::" and self.peek() != "<":
+                return
 
     def _pointer(self, depth: int):
-        """`*const T`, `*mut T`: T."""
+        """`*const T`, `*mut T`: a pointer kind of its own around T."""
         self.take()
-        if self.peek() in ("const", "mut"):
-            self.take()
-        return self.type(depth + 1)
+        kind = f"*{self.take()}" if self.peek() in ("const", "mut") else "*"
+        return "ref", kind, self.type(depth + 1)
 
     def _tuple(self, depth: int):
         """`(A, B)`, `(A,)`, `()`; `(dyn A + Send)` without a comma is the type in the brackets."""
@@ -269,6 +302,7 @@ class _TypeParser:
     _BY_FIRST: ClassVar[dict[str, Callable]] = {
         "&": _reference,
         "*": _pointer,
+        "<": _projection,
         "(": _tuple,
         "[": _slice,
         "dyn": _bound,
@@ -413,11 +447,12 @@ class Scope:
 class Frame:
     """One caller body being walked: its env of typed bindings and its scope."""
 
-    __slots__ = ("caller", "end", "env", "item", "locals", "module", "parent", "scope", "uses")
+    __slots__ = ("caller", "end", "env", "given", "item", "locals", "module", "parent", "scope", "uses")
 
     def __init__(self, caller, item, module, scope, uses, locals_, end, parent) -> None:
         self.caller, self.item, self.module, self.scope = caller, item, module, scope
         self.env: dict[str, Ty | None] = {}
+        self.given: dict[str, Ty | None] = {}  # the parameters as the signature types them: in env until a name is bound again
         self.uses, self.locals, self.end, self.parent = uses, locals_, end, parent
 
 
@@ -430,6 +465,8 @@ class CallTracer:
         self.query = Query(plugin._grammar.language, _QUERY)
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
+        self.reach: dict[str, set[str]] = {}
+        self.trait_writers: dict[str, bool] = {}  # a trait's name -> whether the body of a macro here has an impl of it
         self.seen: dict[tuple[str, str, int], Edge] = {}
         self.ty_cache: dict[tuple, Resolved | None] = {}
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
@@ -614,7 +651,7 @@ class CallTracer:
             frame.env["self"] = self_ty
         for name, text in item.params:
             if name:
-                frame.env[name] = self.ty_text(text, scope) if text else None
+                frame.env[name] = frame.given[name] = copy(self.ty_text(text, scope)) if text else None
         return frame
 
     def _bind_parameters(self, function, src: bytes, frame: Frame) -> None:
@@ -638,6 +675,7 @@ class CallTracer:
 
     def _impl_type(self, owner, ast, item) -> Ty:
         """The type an impl is for, with the arguments it writes (``impl Foo<u8>``) read in the impl's generics."""
+        ast = _referent(ast)
         if not _is_path(ast) or not ast[2]:
             return Ty("item", owner)
         scope = Scope(item.module, item.generics, None, None, None)
@@ -647,6 +685,9 @@ class CallTracer:
     def on_call(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
         self.fill_empty(node, src, frame, cache)
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
+        for candidate in cache.get(("possible_impls", node.id), ()):
+            self.edge(frame.caller, candidate, self.tier(frame, candidate), line0 + _callee_line(node) + 1,
+                      {"unresolved_argument": True})
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
             self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
 
@@ -897,6 +938,11 @@ class CallTracer:
             member = self._function_method(recv.definition, name, frame)
             return (member, "receiver_method", {"callable_impl": True}) if member else _NO_CALL
         found = self.find_method(recv, name)
+        if frame.item and frame.item.applied_bounds:
+            candidate = found[0] if found else None
+            member = self._predicate_member(recv, name, frame, candidate, self._given(node, src, frame, cache))
+            if member is not None and member is not candidate:
+                found = member, True
         if found is None:
             self.stats["method_unresolved_known_receiver" if recv.kind in ("item", "bound") else "method_external"] += 1
             return _NO_CALL
@@ -912,9 +958,10 @@ class CallTracer:
     def _call_path(self, node, fn, src: bytes, frame: Frame, cache) -> tuple:
         """``Type::name(..)``: the path's function, chosen among a trait's impls by the argument; a bare
         ``Default::default()`` is the expected type's own."""
-        item = self.path_value(fn, src, frame)
+        item = self.path_value(fn, src, frame, self._given(node, src, frame, cache))
         if item is not None:
-            item = self.by_argument(item, node, src, frame, cache)
+            if item.trait:
+                return self.by_argument(item, node, src, frame, cache)
         elif _t(fn, src).replace(" ", "") in ("Default::default", "std::default::Default::default"):
             item = self.expected_default(node, src, frame)
         return self._called(node, item, frame, cache)
@@ -935,16 +982,110 @@ class CallTracer:
     def by_argument(self, item, call, src: bytes, frame: Frame, cache):
         """``Type::from(x)`` with several ``impl From<X> for Type``: the impl whose trait argument is x's type.
         Without that, the first impl wins and links io::Error::from(err) to an unrelated conversion."""
-        if not item.trait:
-            return item
-        cands = self._trait_impls(item)
-        generic = {id(c): self.trait_arg(c) for c in cands}
-        if not any(generic.values()):
-            return item
-        name = self._argument_type_name(call, src, frame, cache)
-        if name is None:
-            return item if len(cands) == 1 else None
-        return next((c for c in cands if generic[id(c)] == name), None)
+        cands = [c for c in self._trait_impls(item) if c.module.crate.package in self._reach(frame.module.crate)]
+        if not cands:
+            return _NO_CALL
+        item = item if item in cands else cands[0]
+        generic = []
+        for candidate in cands:
+            applies, key = self.trait_arg(candidate)
+            if applies:
+                generic.append((candidate, key))
+        if not generic:
+            return self._called(call, item, frame, cache)
+        value = _first_arg(call.child_by_field_name("arguments"))
+        actual = self._value_key(value, src, frame, cache)
+        # An outside type can have a second path (std::collections::hash_map::HashMap): then its name decides.
+        matches = ([c for c, key in generic if _compatible_keys(key, actual)]
+                   or [c for c, key in generic if _compatible_keys(_by_name(key), _by_name(actual))])
+        if len(matches) > 1:
+            matches = self._borrowed_alike(matches, value, src, frame, cache)
+        if len(matches) != 1:
+            # Emit alternatives only when visiting this call. No candidate alone can type a chained call.
+            if matches:
+                cache["possible_impls", call.id] = matches
+            return _NO_CALL
+        if actual is None:
+            self.hint_from_signature(call, matches[0], None, cache)
+            return matches[0], self.tier(frame, matches[0]), {} if self._is_the_only_impl(matches[0]) else {"unresolved_argument": True}
+        return self._called(call, matches[0], frame, cache)
+
+    def _is_the_only_impl(self, item) -> bool:
+        """Whether a type of the project has this one impl of its trait and nothing that the project says writes another: a `macro_rules!` with
+        such an impl in its body, or an attribute on the type that names the trait (`#[from]`, `derive(From)`)."""
+        owner = item.owner_item
+        if owner is None or not owner.node_id or len(self._trait_impls(item)) != 1:
+            return False
+        trait = (item.trait or "").split("<", 1)[0].rsplit(".", 1)[-1]
+        if trait not in self.trait_writers:
+            impl = re.compile(rf"\bimpl\b[^{{;]*\b{re.escape(trait)}\b")
+            self.trait_writers[trait] = any(impl.search(self._source_of(m)) for m in self.st.items.values() if m.kind == "macro")
+        node = self.graph.get_node(owner.node_id)
+        named = re.compile(rf"\b{re.escape(trait)}\b", re.IGNORECASE)
+        attributes = (*((node.decorators or []) if node is not None else []), *re.findall(r"#\[[^\]]*\]", self._source_of(owner)))
+        return not self.trait_writers[trait] and not any(named.search(a.replace("_", "")) for a in attributes)
+
+    def _source_of(self, item) -> str:
+        node = self.graph.get_node(item.node_id) if item.node_id else None
+        return (node.source or "") if node is not None else ""
+
+    def _borrowed_alike(self, cands: list, value, src: bytes, frame: Frame, cache) -> list:
+        """Of ``impl From<Row>`` and ``impl From<&Row>``, the one that takes the value as it is: borrowed or not. All of
+        them where that is not known, as for the element of a loop."""
+        ty = self.infer(value, src, frame, cache)
+        if ty is None or not (ty.refs or self._is_owned(value, ty, src, frame, cache)):
+            return cands
+        alike = []
+        for cand in cands:
+            taken = self.ty_text(cand.params[0][1], Scope(cand.module, cand.generics))
+            if taken is not None and taken.refs == ty.refs:
+                alike.append(cand)
+        return alike or cands
+
+    def _is_owned(self, value, ty: Ty, src: bytes, frame: Frame, cache) -> bool:
+        """Whether a value is surely no reference: what a struct expression, a workspace function or `clone()` gives, or a
+        parameter with the type that the signature writes."""
+        if value.type == "call_expression":
+            fn = _callee_of(value)
+            field = fn.child_by_field_name("field") if fn is not None else None
+            callee = self.resolve_call(value, src, frame, cache)[0]
+            return ((field is not None and _t(field, src) in ("clone", "to_owned"))
+                    or (callee is not None and callee.ret not in callee.generics))  # `fn pick<T>(t: T) -> T` can give a borrow
+        if value.type != "identifier":
+            return value.type == "struct_expression"
+        return frame.given.get(_t(value, src)) is ty and not ty.refs
+
+    def _value_key(self, value, src: bytes, frame: Frame, cache, *, parameters: bool = False) -> tuple | None:
+        """The known parts of a value's type. A number without a suffix fits every type of its kind."""
+        ty = self.infer(value, src, frame, cache)
+        if ty is None and value is not None and value.type in ("integer_literal", "float_literal"):
+            return (value.type,)
+        return _type_key(ty, partial=True, parameters=parameters)
+
+    def _given(self, call, src: bytes, frame: Frame, cache) -> Callable[[Item], tuple | None]:
+        """What a call passes for a method's first parameter. ``Type::method(receiver, x)`` passes the receiver too."""
+        def key(method: Item) -> tuple | None:
+            args = call.child_by_field_name("arguments")
+            values = _args_at(args, tuple(range(args.named_child_count))) if args is not None else []
+            values = [v for v in values if v is not None]
+            skip = len(values) - len(method.params)
+            if not method.params or skip not in (0, 1):
+                return None
+            return self._value_key(values[skip], src, frame, cache, parameters=True)
+        return key
+
+    def _reach(self, crate) -> set[str]:
+        """The workspace packages whose impls hold in a crate: its own and those it depends on, however far."""
+        if crate.root not in self.reach:
+            found, todo = {crate.package}, [crate]
+            while todo:
+                for package in todo.pop().deps.values():
+                    lib = self.res.lib_of_package.get(package)
+                    if lib is not None and package not in found:
+                        found.add(package)
+                        todo.append(lib)
+            self.reach[crate.root] = found
+        return self.reach[crate.root]
 
     def _trait_impls(self, item) -> list:
         """The callable members named like ``item`` from impls of its trait: on its owner type, or on the std type
@@ -953,20 +1094,23 @@ class CallTracer:
                 else getattr(self.st, "ext_impls", {}).get(item.ext_key or "", {}).get(item.name)) or [item]
         return [c for c in pool if c.trait == item.trait and c.kind in _CALLABLE]
 
-    def _argument_type_name(self, call, src: bytes, frame: Frame, cache) -> str | None:
-        """The last name of the type of a call's first argument, or None when it cannot be told."""
-        first = _first_arg(call.child_by_field_name("arguments"))
-        aty = self.infer(first, src, frame, cache) if first is not None else None
-        if aty is None:
-            return None
-        return aty.item.name if aty.kind == "item" and aty.item is not None else aty.last
+    def trait_arg(self, item) -> tuple[bool, tuple | None]:
+        """Whether the trait argument is the input parameter, retaining known parts of its type."""
+        args = self._trait_args(item)
+        if not args or not item.params:
+            return False, None
+        key = _type_key(args[0], partial=True)
+        if key != _type_key(self.ty_text(item.params[0][1], Scope(item.module, item.generics)), partial=True):
+            return False, None
+        return True, key
 
-    def trait_arg(self, item) -> str | None:
-        """The last name of the first type argument of the trait an impl's member implements (``impl From<X> for
-        T``: X), or None."""
+    def _trait_args(self, item) -> tuple[Ty | None, ...]:
+        """The arguments an impl's member gives its trait (``impl From<X> for T``: X), read in the impl's generics."""
         node = self.graph.get_node(item.node_id) if item.node_id else None
         text = (node.metadata or {}).get("trait") if node is not None else None
-        return _first_arg_name(parse_type(text.replace(".", "::")) if text and "<" in text else None)
+        ast = parse_type(text.replace(".", "::")) if text and "<" in text else None
+        scope = Scope(item.module, item.generics)
+        return tuple(self.resolve_ast(a, scope) for a in ast[2]) if _is_path(ast) else ()
 
     def expected_default(self, call, src: bytes, frame: Frame):
         """``let x: T = Default::default();``: T's own ``impl Default`` (none when it is derived)."""
@@ -984,10 +1128,10 @@ class CallTracer:
             self.ref(caller, callee)
             return
         confidence = 0.8 if tier == "receiver_method" else 1.0
-        if extra.get("callable_impl"):
+        if extra.get("unresolved_argument") or extra.get("callable_impl"):
             confidence = 0.5
         if extra.get("receiver") == "likely":
-            confidence = MAY_RUN
+            confidence = min(confidence, MAY_RUN)
         for target in self.twins.get(id(callee), (callee,)):
             key = (caller, target.node_id, line)
             known = self.seen.get(key)
@@ -1051,13 +1195,75 @@ class CallTracer:
         segs.reverse()
         return segs, qualified
 
-    def path_value(self, fn, src: bytes, frame: Frame):
+    def path_value(self, fn, src: bytes, frame: Frame, given=None):
         """The item a path in value position names (`T::method`, `module::f`, `<T as Trait>::m`), or None."""
         segs, qualified = self.segments(fn, src)
         if not segs or "" in segs[1:]:
             return None
         if qualified is not None:  # <T as Trait>::m(..)
             return self._qualified_value(qualified, segs, src, frame)
+        member = self._path_member(segs, frame)
+        if len(segs) >= 2 and frame.item and frame.item.applied_bounds:
+            return self._predicate_member(self.ty_path(segs[:-1], frame.scope), segs[-1], frame, member, given)
+        return member
+
+    def _predicate_member(self, recv: Ty | None, name: str, frame: Frame, member, given=None):
+        """The method a `where` bound on a type that is not a parameter supplies. When a parameter of the caller
+        decides the impl, the trait's method is what is called: an impl for one state type cannot answer a call
+        made for every state S. Of several bounds of one trait, the argument (``given``) picks one, as in rustc."""
+        if member is not None and member.impl_trait is None:
+            return member
+        key = _type_key(recv, partial=True, parameters=True)
+        if key is None:
+            return member
+        outer = frame.parent
+        scope = Scope(frame.module, frame.item.generics, frame.scope.self_ty,
+                      locals_=outer.locals if outer else None, uses=outer.uses if outer else None)
+        decl, open_bounds, fixed = None, [], False
+        for text, bound, names in frame.item.applied_bounds:
+            left = self.ty_text(text, scope)
+            ast = parse_type(bound)
+            known = _type_key(left, partial=True, parameters=True)
+            if known is None or not _compatible_keys(known, key) or not _is_path(ast):
+                continue
+            trait = _trait_item(self._bound_trait(ast, scope, 0))
+            if trait is None or (member is not None and member.impl_trait is not trait):
+                continue
+            decl = decl or self.trait_member(trait, name)
+            if names:
+                open_bounds.append((Ty("ext", args=(left, *(self.resolve_ast(a, scope) for a in ast[2]))), names))
+            else:
+                fixed = True
+        if decl is None or (member is not None and not open_bounds):
+            return member
+        if member is None:
+            return decl
+        if fixed and given is not None and self.trait_arg(member)[0]:
+            actual = given(member)
+            if actual is not None and not any(
+                    _compatible_keys(_type_key(b.arg(1), partial=True, parameters=True), actual) for b, _n in open_bounds):
+                return member
+        return (len(open_bounds) == 1 and self._covering_impl(member, *open_bounds[0])) or decl
+
+    def _covering_impl(self, member, bound: Ty, names: frozenset[str]):
+        """The one impl that answers a bound for every value of the caller's parameters ``names``, as
+        ``impl<T, S> FromRequest<S> for Json<T>`` does for ``Json<T>: FromRequest<S>``; else None."""
+        asked = _type_key(bound, partial=True, references=True)
+        impls = []
+        for impl in self._trait_impls(member):
+            header = Ty("ext", args=(self._self_type(impl), *self._trait_args(impl)))
+            if _compatible_keys(_type_key(header, partial=True, references=True), asked):
+                impls.append((impl, header))
+        if len(impls) != 1:
+            return None
+        met: dict[str, tuple | None] = {}
+        every = _covers(_type_key(impls[0][1], partial=True, parameters=True, references=True),
+                        _type_key(bound, partial=True, parameters=True, references=True), met)
+        # A parameter the comparison did not meet stands where the type text keeps no more: an array's length.
+        seen = set().union(*map(_parameters_in, met.values()))
+        return impls[0][0] if every and (names <= seen or None in met.values()) else None
+
+    def _path_member(self, segs, frame: Frame):
         first = segs[0]
         if first == "Self" or first in frame.scope.generics or first in frame.locals:
             return self._method_of_path(segs, frame)
@@ -1195,6 +1401,8 @@ class CallTracer:
         """The type a parsed type (`parse_type`) names in ``scope``: a tuple, a bound, or a path."""
         if ast is None or depth > 6:
             return None
+        if ast[0] == "ref":
+            return _borrow(self.resolve_ast(ast[2], scope, depth + 1), ast[1])
         if ast[0] == "tuple":
             return Ty("tuple", args=tuple(self.resolve_ast(a, scope, depth + 1) for a in ast[1]))
         if ast[0] == "bound":
@@ -1252,7 +1460,10 @@ class CallTracer:
         if name in scope.subst:
             return True, scope.subst[name]
         if name in scope.generics:
-            return True, self.bound_of(scope.generics[name], scope, depth)
+            ty = self.bound_of(scope.generics[name], scope, depth)
+            if ty.kind == "bound":
+                ty.parameter = name
+            return True, ty
         local = scope.locals.get(name)
         if local is not None and local.kind in ("struct", "union", "enum", "trait", "alias"):
             return True, self.item_ty(local, args, scope, depth)
@@ -1563,8 +1774,12 @@ class CallTracer:
             return recv  # LockResult<Guard>.unwrap(): the guard
         if last in _DEREF and name not in _WRAPPER_OWN and recv.args:
             return self._through_pointer(recv.args[0], name, depth)
+        if name in ("to_string", "to_owned") and external_type_key(recv.path) in (("str",), ("String",)):
+            return _ext("String")
+        if name in ("as_deref", "as_deref_mut") and last in ("Option", "Result") and recv.args:
+            return Ty("ext", path=recv.path, args=(self._pointee(recv.args[0]), *recv.args[1:]))
         if name in _SAME:
-            return recv
+            return _owned(recv) if name in ("clone", "to_owned") and last != "str" else recv
         family = _STD_RET.get(last)
         return family(recv, name) if family is not None else None
 
@@ -1619,7 +1834,10 @@ class CallTracer:
     def _infer_inner(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         """`&x`, `(x)`: the type of what they wrap."""
         inner = node.child_by_field_name("value") or (node.named_children[0] if node.named_children else None)
-        return self.infer(inner, src, frame, cache, depth + 1)
+        ty = self.infer(inner, src, frame, cache, depth + 1)
+        if node.type == "reference_expression":
+            return _borrow(ty, "&mut" if any(c.type == "mutable_specifier" for c in node.children) else "&")
+        return ty
 
     def _infer_await(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         """An async function wraps its return type once. An explicit IntoFuture supplies its own Output."""
@@ -1642,11 +1860,21 @@ class CallTracer:
 
     def _infer_unary(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
-        if inner is not None and inner.kind == "ext" and inner.last in _DEREF:
-            return inner.arg(0)
-        if inner is not None and inner.kind == "item" and inner.item is not None and inner.item.deref is not None:
-            return self.deref_target(inner)
-        return inner
+        if inner is not None and inner.refs and node.children[0].type == "*":
+            value = copy(inner)
+            value.refs = inner.refs[1:]
+            return value
+        return self._pointee(inner)
+
+    def _pointee(self, ty: Ty | None) -> Ty | None:
+        """What `*x` gives for an owned x; the type itself where it does not dereference to another one we follow."""
+        if ty is not None and ty.kind == "ext" and ty.last in _DEREF:
+            return ty.arg(0)
+        if ty is not None and ty.kind == "ext" and ty.last in _UNSIZED:
+            return Ty("ext", path=_UNSIZED[ty.last], args=ty.args)
+        if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.deref is not None:
+            return self.deref_target(ty)
+        return ty
 
     def _infer_struct(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         name = node.child_by_field_name("name")
@@ -1691,6 +1919,10 @@ class CallTracer:
 
     def _infer_str(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         return _ext("str")
+
+    def _infer_integer(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        suffix = next((t for t in _INTEGER_TYPES if _t(node, src).endswith(t)), None)
+        return _ext(suffix) if suffix else None
 
     def _infer_array(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         first = node.named_children[0] if node.named_children else None
@@ -1756,8 +1988,10 @@ class CallTracer:
         "index_expression": _infer_index,
         "scoped_identifier": _infer_scoped,
         "string_literal": _infer_str,
+        "integer_literal": _infer_integer,
         "array_expression": _infer_array,
         "tuple_expression": _infer_tuple,
+        "unit_expression": _infer_tuple,
         "macro_invocation": _infer_macro,
         "block": lambda self, node, src, frame, cache, depth: self.block_value(node, src, frame, cache, depth),
         "async_block": lambda self, node, src, frame, cache, depth: Ty(
@@ -1785,6 +2019,9 @@ class CallTracer:
             result = self.ret(callee, recv)
             definition = self.graph.get_node(callee.node_id)
             return Ty("future", args=(result,)) if definition is not None and definition.is_async else result
+        made = self._made_by_all(cache.get(("possible_impls", node.id), ()), recv)
+        if made is not None:
+            return made
         args = node.child_by_field_name("arguments")
         if fn.type == "field_expression":
             return self._method_type(node, fn, recv, args, src, frame, cache, depth)
@@ -1794,6 +2031,12 @@ class CallTracer:
         if fn.type == "scoped_identifier":
             return self._path_call_type(node, fn, first, src, frame, cache, depth)
         return None
+
+    def _made_by_all(self, impls, recv: Ty | None) -> Ty | None:
+        """What a call gives when several impls can take it and all return one type, as From<Row> and From<&Row> do."""
+        types = [self.ret(impl, recv) for impl in impls]
+        keys = {_type_key(ty, partial=True, references=True) for ty in types}
+        return types[0] if len(keys) == 1 and None not in keys else None
 
     def _path_receiver(self, fn, src: bytes, frame: Frame) -> Ty | None:
         """The type a path call names before its function: `Self::f()`, `Type::f()`; None for a module's function."""
@@ -1839,7 +2082,7 @@ class CallTracer:
         if turbofish is not None and name in ("parse", "try_into"):
             return _ext("Result", turbofish)
         if name in ("clone", "to_owned", "clone_from") and recv.kind in ("item", "tuple"):
-            return recv
+            return _owned(recv)
         return None
 
     def _zipped(self, recv: Ty, name: str, args, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
@@ -1886,6 +2129,10 @@ class CallTracer:
             tf = self.turbofish(node, src, frame)
             return Ty("tuple", args=(_ext("Sender", tf), _ext("Receiver", tf)))
         prefix = self.ty_path(segs[:-1], frame.scope) if len(segs) >= 2 else None
+        if prefix is not None and prefix.kind == "item":
+            members = prefix.definition.members.get(segs[-1])
+            if members and all(m.trait and m.ret == "Self" for m in members):
+                return prefix
         return self._made_by(prefix, segs[-1], first, src, frame, cache, depth) if prefix is not None else None
 
     def _made_by(self, prefix: Ty, last: str, first, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
@@ -1952,6 +2199,7 @@ class CallTracer:
     def fn_sig(self, ast, generics, depth: int):
         """The ``Fn(A) -> B`` path a closure-typed parameter names: directly, through a generic's bounds, behind
         ``impl`` / ``dyn``, or inside Box/Arc/Rc."""
+        ast = _referent(ast)
         if ast is None or depth > 4:
             return None
         if ast[0] == "bound":
@@ -2333,6 +2581,7 @@ def _fill_seq(seq: Ty, elem: Ty | None) -> Ty | None:
 def _impl_params(ast, args: tuple) -> dict:
     """An impl's type parameters read against its receiver's type arguments: ``impl<U> Foo<U>`` on ``Foo<X>`` gives
     {U: X}, for each argument that is known."""
+    ast = _referent(ast)
     if not _is_path(ast):
         return {}
     pairs = ((_param_name(a), arg) for a, arg in zip(ast[2], args))
@@ -2407,16 +2656,73 @@ def _is_fn_path(ast) -> bool:
     return _is_path(ast) and ast[1][-1] in _FN_TRAITS
 
 
-def _first_arg_name(ast) -> str | None:
-    """The last name of a path type's first type argument, when that is a path (``io::Error`` in
-    ``From<io::Error>``); else None."""
-    if not _is_path(ast) or not ast[2] or not _is_path(ast[2][0]):
+def _referent(ast):
+    while ast and ast[0] == "ref":
+        ast = ast[2]
+    return ast
+
+
+def _type_key(ty: Ty | None, *, partial: bool = False, parameters: bool = False,
+              references: bool = False) -> tuple | None:
+    """Compare resolved items and paths structurally. The unit type is the empty tuple."""
+    if parameters and ty is not None and ty.parameter:
+        return "parameter", ty.parameter, ()
+    if ty is None or ty.kind not in ("item", "ext", "tuple"):
         return None
-    return ast[2][0][1][-1]
+    args = []
+    for arg in ty.args:
+        key = _type_key(arg, partial=partial, parameters=parameters, references=references)
+        if references and arg is not None:
+            for ref in reversed(arg.refs):
+                key = "ref", ref, (key,)
+        args.append(key)
+    if not partial and None in args:
+        return None
+    return ty.kind, ty.definition.node_id if ty.kind == "item" else external_type_key(ty.path), tuple(args)
+
+
+def _compatible_keys(a: tuple | None, b: tuple | None) -> bool:
+    """Only known parts can disagree. A constructor can omit generic arguments, never tuple fields."""
+    if a is None or b is None:
+        return True
+    if b[0] in ("integer_literal", "float_literal"):
+        of_kind = _INTEGER_TYPES if b[0] == "integer_literal" else ("f32", "f64")
+        return a[0] == "ext" and len(a[1]) == 1 and a[1][0] in of_kind
+    if a[:2] != b[:2] or (a[0] == "tuple" and len(a[2]) != len(b[2])):
+        return False
+    return all(_compatible_keys(x, y) for x, y in zip(a[2], b[2], strict=False))
+
+
+def _by_name(key: tuple | None) -> tuple | None:
+    """A type's key with the last name of each outside type in place of its path."""
+    if key is None or len(key) < 3:
+        return key
+    return key[0], key[1][-1:] if key[0] == "ext" else key[1], tuple(_by_name(k) for k in key[2])
+
+
+def _covers(impl: tuple | None, asked: tuple | None, met: dict[str, tuple | None]) -> bool:
+    """Whether an impl's header is written for every value of the parameters in ``asked``. ``met`` keeps what each of
+    the impl's own parameters stands for: one named twice needs the same type twice."""
+    if impl is None:
+        return False
+    if impl[0] == "parameter":
+        if impl[1] in met:
+            return asked is not None and met[impl[1]] == asked
+        met[impl[1]] = asked
+        return True
+    return (asked is not None and impl[:2] == asked[:2] and len(impl[2]) == len(asked[2])
+            and all(_covers(x, y, met) for x, y in zip(impl[2], asked[2], strict=True)))
+
+
+def _parameters_in(key: tuple | None) -> set[str]:
+    if key is None:
+        return set()
+    return {key[1]} if key[0] == "parameter" else set().union(*map(_parameters_in, key[2]))
 
 
 def _param_name(ast) -> str | None:
     """The name a one-segment path type gives (``U`` in ``Foo<U>``), or None."""
+    ast = _referent(ast)
     return ast[1][0] if _is_path(ast) and len(ast[1]) == 1 else None
 
 

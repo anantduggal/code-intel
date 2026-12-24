@@ -144,7 +144,8 @@ class Item:
     # signature data for call resolution (L3); type texts are resolved in `module`
     ret: str | None = None  # return type text
     params: list[tuple[str | None, str | None]] = field(default_factory=list)  # (binding name, type text)
-    generics: dict[str, list[str]] = field(default_factory=dict)  # type parameter -> bound texts (impl + own)
+    generics: dict[str, list[str]] = field(default_factory=dict)  # type or const parameter -> bound texts (impl + own)
+    applied_bounds: tuple[tuple[str, str, frozenset[str]], ...] = ()  # where Pool: FromRef<S>, and its parameters
     fields: dict[str, str] = field(default_factory=dict)  # structs: field (or tuple index) -> type text
     supertraits: list[str] = field(default_factory=list)  # traits: bound texts after `trait T:`
     deref: tuple[Module, str] | None = None  # types with `impl Deref`: (impl module, Target type text)
@@ -910,6 +911,22 @@ def _pick_rule(rules: list[tuple[list[str], int | None]], args: list[str]) -> in
 
 _TYPE_KINDS = frozenset({"struct", "union", "enum", "trait", "alias"})
 _EXTERN_PRELUDE = frozenset({"std", "core", "alloc", "proc_macro", "test"})
+_PRELUDE_TYPES = frozenset({("boxed", "Box"), ("string", "String"), ("vec", "Vec"),
+                             ("option", "Option"), ("result", "Result")})
+_INTEGER_TYPES = frozenset({"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"})
+_PRIMITIVE_TYPES = _INTEGER_TYPES | {"bool", "char", "str", "f32", "f64"}
+
+
+def external_type_key(path: tuple[str, ...]) -> tuple[str, ...]:
+    """Compare type paths after module lookup. std reexports core and alloc, including the prelude types.
+    A primitive's namesake module (use std::str) leaves the primitive available in type position."""
+    if len(path) < 2 or path[0] not in ("std", "core", "alloc"):
+        return path
+    if path[1:] in _PRELUDE_TYPES or (path[-1] in _PRIMITIVE_TYPES and path[1:-1] in ((), ("primitive",))):
+        return path[-1:]
+    return ("std", *path[1:])
+
+
 _PATH_NODES = frozenset({"identifier", "type_identifier", "crate", "self", "super", "metavariable"})
 
 
@@ -1131,6 +1148,12 @@ class Resolver:
             return target[1].file
         item = target[1]
         return item.node_id.rsplit(":", 2)[0] if item.node_id else item.module.file
+
+
+def _ranked(node):
+    """The bound or type that ``for<'a>`` stands in front of."""
+    inner = node.child_by_field_name("type") if node.type == "higher_ranked_trait_bound" else None
+    return inner if inner is not None else node
 
 
 class _Emitter:
@@ -1551,28 +1574,76 @@ class _Emitter:
             return None
         return _segs(ty, self.src)
 
-    def _generics(self, decl) -> dict[str, list[str]]:
-        """Type parameters with their bounds, from ``<T: A + B>`` and ``where T: C``."""
-        out: dict[str, list[str]] = {}
+    def _where_bounds(self, decl):
+        where = next((c for c in decl.named_children if c.type == "where_clause"), None)
+        for pred in (where.named_children if where is not None else []):
+            left, bounds = pred.child_by_field_name("left"), pred.child_by_field_name("bounds")
+            if left is not None and bounds is not None:
+                for bound in bounds.named_children:
+                    yield _ranked(left), _ranked(bound)
+
+    def _applied_bounds(self, decl, generics, own: dict[str | None, frozenset[str]]):
+        """The `where` bounds on a type that is not itself a parameter, each with the caller's parameters that stand
+        in the type or in the trait's arguments, at any depth: they decide which impl it means. An associated type
+        the bound names (``Out = S``) selects no impl."""
+        for left, bound in self._where_bounds(decl):
+            if self.t(left) in generics or left.type == "reference_type":
+                continue
+            args = bound.child_by_field_name("type_arguments")
+            asked = [a for a in (args.named_children if args is not None else []) if a.type != "type_binding"]
+            yield (self.t(left), self.t(bound),
+                   frozenset().union(*(self._mentions(n, generics, own) for n in (left, *asked))))
+
+    def _mentions(self, node, generics, own: dict[str | None, frozenset[str]]) -> frozenset[str]:
+        """The parameters a type names. ``own`` answers for ``Self`` (None) and for the associated types the impl
+        gives (``Self::Out``)."""
+        if node.type in ("type_identifier", "identifier"):
+            name = self.t(node)
+            return own.get(None, frozenset()) if name == "Self" else frozenset({name}.intersection(generics))
+        if node.type == "lifetime":
+            return frozenset()
+        if node.type in ("scoped_type_identifier", "scoped_identifier"):  # only a path's first name can be a parameter
+            path = node.child_by_field_name("path")
+            if path is not None and self.t(path) == "Self":
+                return own.get(self.t(node.child_by_field_name("name")), own.get(None, frozenset()))
+            return self._mentions(path, generics, own) if path is not None else frozenset()
+        label = node.child_by_field_name({"type_binding": "name", "parameter": "pattern"}.get(node.type, ""))
+        return frozenset().union(*(self._mentions(c, generics, own) for c in node.named_children if c != label))
+
+    def _own_mentions(self, decl, generics) -> dict[str | None, frozenset[str]]:
+        """The parameters in ``Self`` and in each associated type of an impl. In a trait ``Self`` is one."""
+        ty, body = decl.child_by_field_name("type"), decl.child_by_field_name("body")
+        if ty is None:
+            return {None: frozenset({"Self"})}
+        own: dict[str | None, frozenset[str]] = {None: self._mentions(ty, generics, {})}
+        for m in body.named_children if body is not None else []:
+            if m.type == "type_item":
+                own[self.t(m.child_by_field_name("name"))] = self._mentions(m.child_by_field_name("type"), generics, own)
+        return own
+
+    def _generics(self, decl, outer: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+        """Type and const parameters with their bounds, from ``<T: A + B>`` and ``where T: C``."""
+        out = {name: list(bounds) for name, bounds in (outer or {}).items()}
         tps = decl.child_by_field_name("type_parameters")
         for tp in (tps.named_children if tps is not None else []):
-            if tp.type in ("type_parameter", "constrained_type_parameter", "optional_type_parameter"):
+            if tp.type in ("type_parameter", "constrained_type_parameter", "optional_type_parameter",
+                           "const_parameter"):
                 name = tp.child_by_field_name("name") or tp.child_by_field_name("left")
                 if name is None:
                     continue
                 bounds = tp.child_by_field_name("bounds")
                 out[self.t(name)] = [self.t(b) for b in bounds.named_children] if bounds is not None else []
-        where = next((c for c in decl.named_children if c.type == "where_clause"), None)
-        for pred in (where.named_children if where is not None else []):
-            left, bounds = pred.child_by_field_name("left"), pred.child_by_field_name("bounds")
-            if left is not None and bounds is not None and left.type == "type_identifier":
-                out.setdefault(self.t(left), []).extend(self.t(b) for b in bounds.named_children)
+        for left, bound in self._where_bounds(decl):
+            if self.t(left) in out:
+                out[self.t(left)].append(self.t(bound))
         return out
 
-    def _signature(self, decl, item: Item, outer: dict[str, list[str]]) -> None:
+    def _signature(self, decl, item: Item, outer: dict[str, list[str]],
+                   own: dict[str | None, frozenset[str]] | None = None) -> None:
         ret = decl.child_by_field_name("return_type")
         item.ret = self.t(ret) if ret is not None else None
-        item.generics = {**outer, **self._generics(decl)}
+        item.generics = self._generics(decl, outer)
+        item.applied_bounds = tuple(self._applied_bounds(decl, item.generics, own or {}))
         params = decl.child_by_field_name("parameters")
         for prm in (params.named_children if params is not None else []):
             if prm.type == "parameter":
@@ -1632,6 +1703,8 @@ class _Emitter:
         else:
             sym_owner, qual_owner = f"{prefix}{owner}", self._q(module, prefix, f"{owner}")
         blanket = {} if trait and generics and self_text in generics else None
+        own = self._own_mentions(body.parent, generics or {})
+        outer_bounds = tuple(self._applied_bounds(body.parent, generics or {}, own))
         for m in body.named_children:
             reader, signature, generated = self, m, None
             nn = m.child_by_field_name("name")
@@ -1665,7 +1738,8 @@ class _Emitter:
                     self.st.impl_links.append((node.id, module, owner, *paths))
                 else:  # a trait's own member
                     item.owner_item = self.st.items.get(parent_id)
-                reader._signature(signature, item, generics or {})
+                reader._signature(signature, item, generics or {}, own)
+                item.applied_bounds = outer_bounds + item.applied_bounds
                 item.self_text = self_text
                 if blanket is not None:
                     item.blanket_members = blanket

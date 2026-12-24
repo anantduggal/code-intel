@@ -1,0 +1,1 @@
+Rust selects conversion calls by the resolved trait argument and input type.
