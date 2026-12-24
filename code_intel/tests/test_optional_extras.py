@@ -335,7 +335,7 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
 
     outputs = out["outputs"]
     assert "place_order" in outputs["query"]
-    assert "Hybrid unavailable" in outputs["query_hybrid_fallback"]
+    assert "Hybrid unavailable" in outputs["query_hybrid_fallback"] and "set GCP_CREDENTIALS_JSON" in outputs["query_hybrid_fallback"]
     assert "place_order" in outputs["context"]
     assert "total" in outputs["impact"], outputs["impact"]  # Cart.total calls price_of
     assert outputs["sql"].strip()

@@ -1,12 +1,11 @@
 """Shared scope utilities for repo-scoped filtering.
 
-Provides the clause for a query, result partitioning, and output
-formatting for the repo-scoped MCP tools.
+A condition for a query, and a filter for results that are already there, for
+the repo-scoped MCP tools.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any, Literal
 
 # Type alias for the scope parameter accepted by all MCP tools.
@@ -42,61 +41,6 @@ def build_scope_clause(
     if scope is None or scope not in SCOPE_VALUES:
         return ("", {})
     return (f" AND {node_alias}.repo = :{param_name}", {param_name: scope})
-
-
-def partition_results_by_repo(
-    results: list[dict[str, Any]],
-    repo_key: str = "repo",
-) -> dict[str, list[dict[str, Any]]]:
-    """Group results by their repo field.
-
-    Args:
-        results: List of result dicts containing a repo field.
-        repo_key: The key name for the repo value (default "repo").
-
-    Returns:
-        Dict with only non-empty repo keys mapped to their result lists.
-    """
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for item in results:
-        repo = item.get(repo_key, "")
-        if repo:
-            grouped.setdefault(repo, []).append(item)
-    return grouped
-
-
-def format_repo_sections(
-    items: list[dict[str, Any]],
-    format_item: Callable[[dict[str, Any]], str],
-    repo_key: str = "repo",
-) -> str:
-    """Format items as markdown sections grouped by repo.
-
-    Sections appear in order: Backend, Frontend.
-    Empty sections are omitted.
-
-    Args:
-        items: List of result dicts containing a repo field.
-        format_item: Callable that formats a single item as a string.
-        repo_key: The key name for the repo value (default "repo").
-
-    Returns:
-        Markdown string with ## headers per repo section.
-    """
-    grouped = partition_results_by_repo(items, repo_key)
-    parts: list[str] = []
-
-    for repo in _REPO_ORDER:
-        section_items = grouped.get(repo)
-        if not section_items:
-            continue
-        label = _REPO_LABELS[repo]
-        parts.append(f"## {label} ({len(section_items)} results)")
-        for item in section_items:
-            parts.append(format_item(item))
-        parts.append("")  # blank line after section
-
-    return "\n".join(parts)
 
 
 def filter_results_by_scope(
