@@ -200,7 +200,7 @@ All that the graph has up to 3 steps, tests among it. Each row beyond the first 
 
 store.go
 - `direct`:17 -- will break (direct caller at 17)
-- `top`:19 -- likely affected (2 hops via `direct` [store.go:17] at 19)
+- `top`:19 -- likely affected (2 hops via `direct` [store.go:17] at 19 (2 times))
 - `read`:13 -- likely affected (direct caller at 13 (uncertain), through Store.Fetch, possible)
 - `start`:15 -- likely affected (2 hops via `read` [store.go:13] at 15, possible)
 - `pass`:21 -- likely affected (2 hops via `read` [store.go:13] at 21, possible)
