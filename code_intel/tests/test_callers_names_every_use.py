@@ -11,6 +11,7 @@ from click.testing import CliRunner
 from mcp.types import TextContent
 
 from code_intel.cli import cli
+from code_intel.constants import ASIDE_EDGES
 from code_intel.explorer.app import create_mcp_server
 from code_intel.mcp.tools.callers import _DOES
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
@@ -129,7 +130,7 @@ def test_who_uses_it_in_two_ways_is_one_caller_with_one_line(shop: Path) -> None
 
 
 def test_each_kind_of_link_has_its_words() -> None:
-    assert set(DEPENDENT_EDGE_WEIGHTS) | {"DEFINES"} | {"SHAPE"} == set(_DOES) | {"CALLS"}
+    assert set(DEPENDENT_EDGE_WEIGHTS) | {"DEFINES"} | {"SHAPE"} | set(ASIDE_EDGES) == set(_DOES) | {"CALLS"}
 
 
 @pytest.mark.parametrize("symbol", ["Mail", "Cell", "lib.py:Mail.send:Method"])

@@ -163,10 +163,13 @@ def test_a_process_is_shown_by_its_name_and_kind_and_code_by_name_file_and_line(
 
 
 class _Ids:
-    """The graph as resolve_symbol uses it here: no full id is passed, so none is found."""
+    """The graph as resolve_symbol uses it here: no full id is passed, so none is found, and there is no field."""
 
     def find_node(self, node_id: str) -> None:
         return None
+
+    def query(self, sql: str, params: dict[str, object]) -> list[list[str]]:
+        return []
 
 
 def _group(id_: str, name: str, kind: str, file_path: str = "") -> SymbolEntry:

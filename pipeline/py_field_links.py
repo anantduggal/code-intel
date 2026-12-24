@@ -39,7 +39,7 @@ class Declared(NamedTuple):
     statement: SyntaxNode
 
 
-def field_node(declared: Declared, node_id: str) -> Node:
+def field_node(declared: Declared, node_id: str, owner: Node | None) -> Node:
     statement = declared.statement
     meta: dict[str, object] = {"owner": declared.owner}
     if written := written_type(statement):
@@ -48,7 +48,8 @@ def field_node(declared: Declared, node_id: str) -> Node:
         meta["default"] = default
     return Node(
         id=node_id, name=declared.name, kind=NodeKind.FIELD, file_path=declared.file, start_line=statement.start_point[0] + 1,
-        end_line=statement.end_point[0] + 1, qualified_name=declared.qualified, source=one_line(statement), metadata=meta,
+        end_line=statement.end_point[0] + 1, qualified_name=f"{owner.qualified_name}.{declared.name}" if owner is not None else declared.qualified,
+        source=one_line(statement), metadata=meta,
     )  # fmt: skip
 
 
@@ -174,7 +175,7 @@ class Fields:
             if up is not None and not each.in_body:
                 above[own] = up
                 continue
-            self._graph.add_node(field_node(each, own))
+            self._graph.add_node(field_node(each, own, self._graph.get_node(each.owner)))
             if up is not None:
                 links.add(own, up, EdgeType.WRITES, each.line, default_of(each.statement))
         return above

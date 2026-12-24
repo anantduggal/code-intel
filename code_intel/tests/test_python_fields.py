@@ -355,7 +355,9 @@ def fourth(value):
 def test_a_class_in_a_function_has_its_fields_too(tmp_path):
     """Three classes ``Row`` in one file, each with its own ``a``."""
     graph = _graph(tmp_path / "repo", {"local.py": LOCAL})
-    fields = {n.qualified_name: (n.start_line, n.metadata) for n in graph.iter_nodes() if n.kind == NodeKind.FIELD}
+    fields = {
+        (n.qualified_name or "").removeprefix("local:"): (n.start_line, n.metadata) for n in graph.iter_nodes() if n.kind == NodeKind.FIELD
+    }
     assert {name: line for name, (line, _) in fields.items()} == {
         "make.Row.a": 7, "make.Row.b": 8, "make.Till.count": 12, "other.Row.a": 25, "Row.a": 31, "fourth.Pair.left": 41,
     }  # fmt: skip
