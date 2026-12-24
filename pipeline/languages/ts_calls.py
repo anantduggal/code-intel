@@ -62,6 +62,7 @@ from pipeline.ts_scopes import names_bound_by
 from pipeline.ts_scopes import parameters as _parameters
 from pipeline.ts_scopes import pattern_names as _pattern_names
 from pipeline.ts_scopes import var_names as _var_names
+from pipeline.ts_shown import returned_by, shows_its_body
 
 logger = logging.getLogger(__name__)
 
@@ -1312,16 +1313,9 @@ class TsCallTracer:
         decl = self._decl_node(m, name)
         if decl is None or "generator" in decl.type:  # a call of a generator gives its iterator
             return None
-        body = decl.child_by_field_name("body")
-        returned = [body] if body is not None and body.type != "statement_block" else []
-        stack = [body] if body is not None and not returned else []
-        while stack:
-            n = stack.pop()
-            for c in n.named_children:
-                if c.type == "return_statement":
-                    returned += [r for r in c.named_children if r.type != "comment"][:1]
-                elif c.type not in _FUNCTIONS and c.type not in _CLASSES:
-                    stack.append(c)
+        if not shows_its_body(decl):
+            return None
+        returned = returned_by(decl)
         objects: list[dict[str, Any]] = []
         others: list[Any] = []
         while returned:

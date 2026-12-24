@@ -20,6 +20,7 @@ import builtins
 import collections.abc
 import enum
 import functools
+import itertools
 import logging
 import re
 import sys
@@ -100,6 +101,8 @@ _Exact = frozenset[tuple[str, str]] | None
 _SURELY: _Exact = frozenset()
 #: What calling a value runs, the class that this depends on, and ``exact`` of its object; no class where nothing does.
 _Called = tuple[str, str | None, _Exact]
+#: A hint with the file, the class and the scope to read it in.
+_Read = tuple[tuple[str, str], str, str | None, dict[str, tuple[str, str]] | None]
 _NO_NAME = "<call>"  # ``call_name`` of a call of what another expression gives (``make()()``)
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
@@ -149,7 +152,9 @@ class RawCall:
     sets: str | None = None  # What the place sets the attribute to, as it is written (``cart.size = 4``, ``+= 1``)
     only_sets: bool = False  # ... and it takes no value there: a field's link, or a use of what a module holds (``lib.LIMIT = 9``)
     as_base: bool = False  # The name is read as what a class is based on
-    read_in: str | None = None  # For a name in the decorators or the header of the caller: whose names it is read with
+    read_in: str | None = None  # For a name in the decorators or the header of the caller, or in the value of a constant: whose names it is read with
+    guarded: bool = False  # ``receiver_hint`` is what a guard around the call says (``isinstance``)
+    sets_own: bool = False  # A bare name is set (``global LIMIT; LIMIT = 4``): that of the file itself, whatever an import gave it before
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +193,7 @@ def trace_calls(
     stats = _ResolutionStats()
     value_stats = _ResolutionStats()  # names used as values, kept apart from the calls' counts
     fields = _FieldUses(graph, classes, changed_files) if answers is None else None  # a checker says it better: ``pipeline.py_fields``
+    setters = FieldLinks()  # who sets a constant
     too_deep = 0
     asking: dict[str, list[Node]] = {}  # file -> what can be a test or a fixture
     for node in graph.iter_nodes():
@@ -218,6 +224,12 @@ def trace_calls(
             if fields is not None:
                 fields.note(call)
             once = iter((value_stats if call.as_value else stats,))  # a call counts once, however often it is worked out
+
+            if call.sets_own:
+                _set_own(call, graph, setters)
+                if call.only_sets:
+                    continue
+                call = replace(call, sets=None, sets_own=False)  # ``LIMIT += 1`` takes the value that the name has, one from an import, too
 
             def link(call: RawCall = call, once: Iterator[_ResolutionStats] = once, behind: bool = False) -> Edge | None:
                 edge = _resolve_call(
@@ -257,6 +269,11 @@ def trace_calls(
             if fields is not None and call.span is not None:
                 fields.note_built(call, links)
             links = constants + links
+            if call.sets is not None:  # ``conf.MODE = "off"``: as who sets a field, with the value
+                held = [edge for edge in links if edge.target_id.endswith(f":{NodeKind.CONSTANT}")]
+                for edge in held:
+                    setters.add(edge.source_id, edge.target_id, EdgeType.WRITES, call.call_line, call.sets, edge.confidence > MAY_RUN)
+                links = [edge for edge in links if edge not in held or not call.only_sets]
             for edge in links:
                 if call.one_of:
                     link_at = (edge.type, edge.source_id, edge.target_id, call.call_line, call.call_at)
@@ -294,6 +311,7 @@ def trace_calls(
         if file_node.metadata or kept:
             file_node.metadata = kept
     classes.reads = None
+    setters.into(graph)
     if too_deep:
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
@@ -648,6 +666,17 @@ def _is_typing_only(graph: KnowledgeGraph, method: str) -> bool:
 
 def _is_fuzzy(edge: Edge) -> bool:
     return (edge.metadata or {}).get("resolution_tier") == _FUZZY_TIER
+
+
+def _set_own(call: RawCall, graph: KnowledgeGraph, setters: FieldLinks) -> None:
+    """``LIMIT = 4`` where that is the name of the file: in a function that says ``global LIMIT``, and at the top of the file, but for the
+    line that the constant has there."""
+    constant = graph.get_node(f"{call.caller_file}:{call.call_name}:{NodeKind.CONSTANT}")
+    if constant is None or call.call_name in call.local_names or call.sets is None:
+        return
+    if call.caller_node_id.endswith(f":{NodeKind.FILE}") and call.call_line == constant.start_line:
+        return
+    setters.add(call.caller_node_id, constant.id, EdgeType.WRITES, call.call_line, call.sets)
 
 
 def _as_reference(
@@ -1380,7 +1409,8 @@ def _file_defs_query() -> Any:
 def _types_query(types: tuple[str, ...]) -> Any:
     from tree_sitter import Query
 
-    return Query(PY_LANGUAGE, "[" + " ".join(f"({t})" for t in types) + "] @n")
+    puts = _PUT_STATEMENT if "expression_statement" in types else ""  # of all statements that are an expression only these
+    return Query(PY_LANGUAGE, "[" + " ".join(f"({t})" for t in types if t != "expression_statement") + "] @n" + puts)
 
 
 def _scope_nodes(root: Any, types: tuple[str, ...]) -> list[Any]:
@@ -1717,6 +1747,8 @@ def _hint_read_at(hint: tuple[str, str], names: Collection[str], line: int) -> t
 
     if how == "one_of":
         return _joined(_hint_read_at(part, names, line) for part in _options(hint))
+    if how == "holding":
+        return _with_inner(hint, lambda part: _hint_read_at(part, names, line)) or hint
     if how == "decorated":
         return how, _LAYER.join(again(layer) for layer in text.split(_LAYER))
     if how == "applied":
@@ -2070,6 +2102,7 @@ def _walk_scope_statement(
     thousands of nodes deep. Pre-order, children left to right: the order a recursive walk visits them in.
     """
     stack, stands = [node], _Stands(node)
+    constants, until = list[str](), 0  # those whose value is read (``A = B = {...}``), and where that ends
     while stack:
         node = stack.pop()
         kind = node.type
@@ -2077,6 +2110,9 @@ def _walk_scope_statement(
         if kind in _DEFINITIONS:
             _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id)
             continue
+        if kind == "assignment" and class_name is None and (left := node.child_by_field_name("left")) is not None and left.type == "identifier":
+            if (named := _existing(graph, f"{file_path}:{name_text(left)}:{NodeKind.CONSTANT}")) is not None:
+                constants, until = [*(constants if node.start_byte < until else ()), named], max(until, node.end_byte)
         if kind == "call":
             owner_id = _existing(graph, class_node_id) if class_name else None
             raw = _parse_call_node(node, owner_id or file_node_id, file_path, None)
@@ -2084,7 +2120,12 @@ def _walk_scope_statement(
                 out.append(raw)
         elif kind in _VALUE_NODES:
             owner_id = _existing(graph, class_node_id) if class_name else None
+            start = len(out)
             _add_value_ref(node, out, owner_id or file_node_id, file_path, None, stands_in)
+            for raw in out[start:] if node.start_byte < until else ():
+                if not raw.sets_own and raw.call_type not in ("path", "named"):  # ``TABLE = {"a": table}``: who uses TABLE uses table
+                    raw.caller_node_id, raw.read_in = constants[0], file_node_id
+                    out.extend(replace(raw, caller_node_id=other) for other in constants[1:])
         stack.extend(reversed(node.children))
 
 
@@ -2148,16 +2189,25 @@ def _add_value_ref(
     name_node = node if node.type == "identifier" else node.child_by_field_name("attribute")
     in_a_function = not source_node_id.endswith(f":{NodeKind.CLASS}")  # in the body of a class its methods and fields are bare names, too
     known = out.named.alone if node is name_node and in_a_function else out.named.all
-    if name_node.text not in known or (read := _is_read(node, stands_in)) is None:
+    if name_node.text not in known:
+        return
+    read = _is_read(node, stands_in)
+    sets_own = read is None and in_a_function and _is_set_alone(node)
+    if read is None and not sets_own:
         return
     raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id)
-    if raw is not None:
+    if raw is not None and sets_own:
+        use = use_of(node)
+        raw.as_value, raw.sets_own, raw.only_sets, raw.sets = True, True, not use.reads, use.value
+        out.append(raw)
+    elif raw is not None:
         use = use_of(name_node) if node.type == "attribute" and (node.parent.type in _MAY_SET or not read) else None
         sets = use is not None and use.writes
         raw.as_value, raw.only_sets = True, not use.reads if use is not None and sets else not read
         raw.sets = use.value if use is not None and sets else None
         raw.as_base = stands_in == "base"
-        out.append(raw)
+        if read or sets:  # ``conf.LIMIT: int`` alone does neither
+            out.append(raw)
 
 
 _PATTERNS = frozenset({"case_pattern", "union_pattern", "dict_pattern", "keyword_pattern"})
@@ -2180,10 +2230,10 @@ def _asked_for(path: Any, source_node_id: str, file_path: str, enclosing_class_i
 #: What of a node binds a name, or says what a name belongs to: no use of anything else that has this name. None: every child.
 _BINDS = {
     "function_definition": "name", "class_definition": "name", "default_parameter": "name", "typed_default_parameter": "name",
-    "keyword_argument": "name", "named_expression": "name", "assignment": "left", "for_statement": "left", "for_in_clause": "left",
+    "keyword_argument": "name", "named_expression": "name", "assignment": "left", "augmented_assignment": "left", "for_statement": "left", "for_in_clause": "left",
     "as_pattern": "alias", "attribute": "attribute", "parameters": None, "lambda_parameters": None, "typed_parameter": None,
     "as_pattern_target": None, "pattern_list": None, "tuple_pattern": None, "list_pattern": None, "list_splat_pattern": None,
-    "dictionary_splat_pattern": None, "delete_statement": None, "nonlocal_statement": None, "aliased_import": None, "dotted_name": None,
+    "dictionary_splat_pattern": None, "delete_statement": None, "global_statement": None, "nonlocal_statement": None, "aliased_import": None, "dotted_name": None,
     "keyword_pattern": None, "splat_pattern": None,
     "concatenated_string": None,  # a part of a longer text is no path
 }
@@ -2235,6 +2285,22 @@ def _is_read(node: Any, stands_in: str) -> bool | None:
     if parent.type == "type" and set_on_a_type(node) is not None:
         return False
     return None if stands_in == "type" else True
+
+
+def _is_set_alone(node: Any) -> bool:
+    """Whether the bare name is set by a statement or by ``:=``: not a parameter, not a name of its own scope in a comprehension."""
+    if node.type != "identifier":
+        return False
+    child, parent = node, node.parent
+    while parent.type in _TARGET_GROUPS:
+        child, parent = parent, parent.parent
+    by = _STORE_FIELDS.get(parent.type) or ("name" if parent.type == "named_expression" else None)
+    around = parent if parent.type == "named_expression" else None
+    while around is not None and around.type not in ("block", "module"):
+        if around.type == "lambda":  # ``:=`` in a lambda is the lambda's own
+            return False
+        around = around.parent
+    return parent.type == "delete_statement" or (by is not None and parent.child_by_field_name(by) == child and bool(use_of(node).value))
 
 
 def _path_in(string: Any) -> str | None:
@@ -2340,14 +2406,168 @@ def _as_falsy(hint: tuple[str, str] | None, falsy: bool) -> tuple[str, str] | No
 #: The builtin type of a value that is written out.
 _WRITTEN_OUT = {
     "true": "bool", "false": "bool", "not_operator": "bool", "integer": "int", "float": "float", "string": "str", "concatenated_string": "str",
-    "list": "list", "dictionary": "dict", "tuple": "tuple", "set": "set",
+    "list": "list", "dictionary": "dict", "tuple": "tuple", "expression_list": "tuple", "set": "set",
+    "list_comprehension": "list", "dictionary_comprehension": "dict", "set_comprehension": "set", "generator_expression": "Generator",
 }
+_BUILT_IN = frozenset({"builtin", "filled", "holding"})  # the hints of these values
+_NOTHING = ("builtin", "None")  # what a place of a tuple holds where ``None`` is written
 
 
 def _written_out(value: SyntaxNode) -> tuple[str, str]:
-    """The hint of a value of a builtin type: ``builtin``, or ``filled`` for a container that has elements of any type."""
-    filled = value.type in ("list", "dictionary", "tuple", "set") and value.named_children
-    return "filled" if filled else "builtin", _WRITTEN_OUT[value.type]
+    """The hint of a value of a builtin type: ``builtin``; for a container that has elements ``holding``, with what they are
+    (``_holding``), or ``filled`` where nothing is known of them."""
+    kind, elements = _WRITTEN_OUT[value.type], [c for c in value.named_children if c.type != "comment"]
+    if value.type in _COMPREHENSIONS:
+        body = elements[0]
+        held = [_in_comprehension(value, part) for part in (body.named_children if body.type == "pair" else [body])]
+        return _holding(_type_holding(kind, len(held)), held)
+    if value.type not in ("list", "dictionary", "tuple", "expression_list", "set") or not elements:
+        return "builtin", kind
+    if value.type == "dictionary":
+        pairs = [c.named_children for c in elements if c.type == "pair"]
+        unknown = [None] * (len(pairs) < len(elements))  # ``**more``
+        held = [_one_of([*unknown, *(hint for pair in pairs for hint in _alternative_hints(pair[i], _value_hint))]) for i in (0, -1)]
+    else:
+        each = [_elements_hints(c) for c in elements]
+        fixed = kind == "tuple" and all(c.type != "list_splat" for c in elements)
+        held = [_one_of(hints) if hints else _NOTHING for hints in each] if fixed else [_one_of(itertools.chain(*each))]
+    if all(hint is None or all(part[0] in ("builtin", "filled", "unknown") for part in _parts(hint)) for hint in held):
+        return "filled", kind  # a table of texts and numbers
+    return _holding(_type_holding(kind, len(held)), held)
+
+
+def _elements_hints(element: SyntaxNode) -> list[tuple[str, str] | None]:
+    """What one element of a written list puts into it: of ``*more`` any element of that."""
+    return [_element_hint(element.named_children[0])] if element.type == "list_splat" else _alternative_hints(element, _value_hint)
+
+
+def _type_holding(kind: str, number: int) -> str:
+    """The type of a container, a number for each type of what is in it: ``list[0]``, ``dict[0, 1]``, ``tuple[0, 1, 2]``."""
+    return f"{kind}[{', '.join(map(str, range(number)))}]"
+
+
+def _holding(type_text: str, held: Iterable[tuple[str, str] | None]) -> tuple[str, str]:
+    """``holding`` ``<type>|<hints>``: a container that the code writes out or fills; a number in the type stands for the hint at that
+    place."""
+    return "holding", f"{type_text}|{_joined(hint or _UNTYPED for hint in held)[1]}"
+
+
+def _held(holding: str) -> tuple[str, list[tuple[str, str]]]:
+    """The type of a ``holding`` and the hints that its numbers stand for."""
+    type_text, _, packed = holding.partition("|")
+    return type_text, _options(("one_of", packed))
+
+
+def _parts(hint: tuple[str, str]) -> list[tuple[str, str]]:
+    return _options(hint) if hint[0] == "one_of" else [hint]
+
+
+def _built_in(hint: tuple[str, str]) -> str:
+    """The builtin type of a ``_BUILT_IN`` hint."""
+    return hint[1].partition("[")[0]
+
+
+def _in_comprehension(comp: SyntaxNode, value: SyntaxNode) -> tuple[str, str] | None:
+    """What ``value`` of a comprehension is, for outside: its ``for`` variables replaced by what they are, and of the class that an
+    ``if`` of it says."""
+    loops: dict[str, tuple[str, str] | None] = {}
+    for clause in comp.named_children:
+        if clause.type == "for_in_clause":
+            loops |= {name_text(node): _free_of(hint, loops) for node, hint in _loop_bindings(clause)}
+
+    return _one_of(_free_of(hint, loops) for hint in _put_in(value))
+
+
+def _put_in(value: SyntaxNode) -> list[tuple[str, str] | None]:
+    """The hint of each value that may be put into a container there; under a guard (``if isinstance(x, C)``) what that says."""
+
+    def hint_of(node: SyntaxNode) -> tuple[str, str] | None:
+        guard = _guard_binding(node, node.text or b"") if node.type in ("identifier", "attribute") else None
+        if guard is None or guard[0] != "not_instance":
+            return guard or _value_hint(node)
+        return _all_but_these(guard, _receiver_expr_hint(node))
+
+    return _alternative_hints(value, hint_of)
+
+
+#: What a method of a list, a set or a dict puts into it: which of its arguments, and whether that is one element or holds them.
+_PUTS = {
+    "append": ((-1, False),), "add": ((-1, False),), "insert": ((-1, False),), "extend": ((-1, True),), "setdefault": ((0, False), (1, False)),
+    "update": ((-1, True),),
+}
+#: ``xs.append(value)``: one statement in thirty, and the search leaves out the others.
+_PUT_STATEMENT = (
+    " ((expression_statement (call function: (attribute object: (identifier) attribute: (identifier) @method))) @n (#any-of? @method "
+    + " ".join(f'"{name}"' for name in _PUTS)
+    + "))"
+)
+_Put = list[list[tuple[str, str] | None]]  # the hints of an element, or of a key and of a value
+
+
+def _call_puts(statement: SyntaxNode) -> tuple[SyntaxNode, _Put] | None:
+    """``xs.append(value)`` as a statement: the name, and what it puts in."""
+    call = statement.named_children[0] if statement.named_children else None
+    if call is None or call.type != "call":
+        return None
+    method, arguments = call.child_by_field_name("function"), call.child_by_field_name("arguments")
+    if method is None or method.type != "attribute" or arguments is None:
+        return None
+    name, puts = method.child_by_field_name("object"), _PUTS.get(name_text(method.child_by_field_name("attribute")))
+    if name is None or name.type != "identifier" or puts is None:
+        return None
+    given = [a for a in arguments.named_children if a.type != "comment"]
+    if len(given) < len(puts) or any(a.type in _NOT_POSITIONAL for a in given):
+        return name, [[None]]
+    return name, [[_element_hint(given[i])] if holds else _put_in(given[i]) for i, holds in puts]
+
+
+def _with_put_in(hint: tuple[str, str] | None, puts: list[_Put], *, made_empty: bool) -> tuple[str, str] | None:
+    """A list, a set or a dict that the code makes, with what is put into it later; any other value as it is. ``made_empty``: where it
+    is ``list()``, nothing is handed to that."""
+    if hint is not None and hint[0] == "constructor" and hint[1] in ("list", "set", "dict"):
+        hint = ("builtin" if made_empty else "filled", hint[1])
+    kind = _built_in(hint) if hint is not None and hint[0] in _BUILT_IN else None
+    if hint is None or kind not in ("list", "set", "dict"):
+        return hint
+    number = 2 if kind == "dict" else 1
+    known: list[list[tuple[str, str] | None]] = [[] if hint[0] == "builtin" else [None] for _ in range(number)]
+    if hint[0] == "holding":
+        known = [[part] for part in _held(hint[1])[1]]
+    for put in puts:  # ``xs[0] = value`` of a list says no more of the key, and of a dict only that says anything
+        for i in range(number):
+            known[i] += put[i - number] if len(put) >= number else [None]
+    return _holding(_type_holding(kind, number), map(_one_of, known))
+
+
+def _free_of(hint: tuple[str, str] | None, loops: Mapping[str, tuple[str, str] | None]) -> tuple[str, str] | None:
+    """The hint without the names in ``loops``: each replaced by what it is. None where that is unknown."""
+    if hint is None:
+        return None
+    how, text = hint
+    if how in ("alias", "name"):
+        return loops.get(text, hint)
+    if how in ("constructor", "call_attr", "classref"):
+        head, _, attr = text.partition(".")
+        if head not in loops:
+            return hint
+        base = loops[head]
+        return ("returns_of", f"{attr}|{_pack(base)}") if how == "call_attr" and base is not None and "." not in attr else None
+    return _with_inner(hint, lambda inner: _free_of(inner, loops))
+
+
+def _with_inner(hint: tuple[str, str], change: Callable[[tuple[str, str]], tuple[str, str] | None]) -> tuple[str, str] | None:
+    """The hint with each one that it is made of changed; None where a step is left without what it is taken on."""
+    how, text = hint
+    if how == "one_of":
+        return _one_of(map(change, _options(hint)))
+    if how == "holding":
+        type_text, held = _held(text)
+        return _holding(type_text, map(change, held))
+    if how not in ("elem", "item", "falsy", "not_instance", "attr_of", "returns_of") and how not in _STEPLESS:
+        return hint
+    step, bar, packed = ("", "", text) if how in _STEPLESS or how in ("elem", "falsy") else text.partition("|")
+    inner = change(_unpack(packed))
+    return (how, f"{step}{bar}{_pack(inner)}") if inner is not None else None
 
 
 def _returned_values(func: Any, *, yields: bool = False) -> list[tuple[Any, bool]] | None:
@@ -2425,7 +2645,7 @@ def _unpacked_bindings(target: Any, value: Any | None) -> list[tuple[Any, tuple[
         elif called is not None:
             out.append((item, ("call_item", f"{i}|{called[0]}|{called[1]}")))
         else:
-            out.append((item, ("item", f"{i}|{_pack(source)}") if source is not None else None))
+            out.append((item, _simplest(("item", f"{i}|{_pack(source)}")) if source is not None else None))
     return out
 
 
@@ -2472,7 +2692,7 @@ _NOT_POSITIONAL = frozenset({"keyword_argument", "list_splat", "dictionary_splat
 def _element_hint(it: Any | None) -> tuple[str, str] | None:
     """An element of ``it``: a name, ``self.<attr>`` or a chain (``f(...)``, ``a.f(...)``, ``a.items``)."""
     inner = _iterable_hint(it) if it is not None else None
-    return ("elem", _pack(inner)) if inner is not None else None
+    return _simplest(("elem", _pack(inner))) if inner is not None else None
 
 
 def _unknown_names(target: Any | None) -> list[tuple[Any, tuple[str, str] | None]]:
@@ -2511,7 +2731,7 @@ def _type_comprehension_calls(comps: list[tuple[Any, int, int]], out: _Found) ->
         for raw in out[start:end]:
             raw.scope_hints, raw.local_names = scope, names
             raw.on_own = raw.on_own and raw.receiver not in bound
-            if raw.call_type == "attribute" and raw.receiver in names:
+            if raw.call_type == "attribute" and raw.receiver in names and not raw.guarded:
                 raw.receiver_hint = scope.get(raw.receiver)
 
 
@@ -2628,7 +2848,8 @@ def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | N
 def _subscript_hint(node: Any, depth: int) -> tuple[str, str] | None:
     """``a[k]`` -> ``item_of`` a; ``a[i:j]`` -> ``slice_of`` a (a container, typed only as a's own declared list)."""
     how = "slice_of" if any(c.type == "slice" for c in node.named_children) else "item_of"
-    base = _receiver_expr_hint(node.child_by_field_name("value"), depth + 1)
+    value = node.child_by_field_name("value")
+    base = _written_out(value) if value is not None and value.type in _WRITTEN_OUT else _receiver_expr_hint(value, depth + 1)
     return (how, _pack(base)) if base is not None else None
 
 
@@ -2856,6 +3077,8 @@ def _bound_hint(hint: tuple[str, str] | None, bind: Callable[[str], tuple[str, s
     if hint[0] in ("self_attr", "annotation", "classref", "local_class", "builtin", "filled"):
         return hint
     how, text = hint
+    if how == "holding":
+        return _with_inner(hint, lambda part: _bound_hint(part, bind))
     if how in ("alias", "name"):
         found = ("name", text) if text in ("self", "cls") else bind(text)
         return found if found is not None and found[0] != "classref" else None  # ``self.x = Cart`` holds the class, no object
@@ -2907,6 +3130,41 @@ def _as_chain(hint: tuple[str, str], scope: dict[str, tuple[str, str]] | None) -
     if how == "call_attr" and scope and head in scope and scope[head][0] != "classref":
         return ("returns_of", f"{attr}|{_pack(('name', head))}")
     return hint
+
+
+_TAKES = frozenset({"elem", "item", "item_of", "slice_of", "returns_of"})  # steps that can take something out of a container
+
+
+def _taken(hint: tuple[str, str]) -> tuple[str, str] | None:
+    """What a step takes out of a container that the code writes out or fills (``holding``), as a declared type has it: ``for x in
+    xs``, ``xs[0]``, ``d.values()``. None for any other hint."""
+    how, text = hint
+    if how not in _TAKES:
+        return None
+    step, bar, packed = ("", "", text) if how in _STEPLESS or how == "elem" else text.partition("|")
+    base = _unpack(packed)
+    base = _taken(base) or base
+    if base[0] == "one_of" and any(part[0] == "holding" for part in _options(base)):
+        return _one_of(_simplest((how, f"{step}{bar}{_pack(part)}")) for part in _options(base))
+    if base[0] != "holding":
+        return None
+    type_text, held = _held(base[1])
+    if how in ("elem", "item_of") and type_text.startswith("tuple["):  # which of them is not said
+        return _one_of(part for part in held if part != _NOTHING) or _UNTYPED
+    found = {
+        "elem": lambda: _element_type(type_text),
+        "item": lambda: _tuple_item(type_text, int(step)),
+        "item_of": lambda: _subscript_type(type_text),
+        "slice_of": lambda: type_text if _slices_to_itself(type_text) else None,
+        "returns_of": lambda: _container_method_type(type_text, step),
+    }[how]()
+    if found is None:
+        return None
+    return held[int(found)] if found.isdigit() else ("holding", f"{found}|{base[1].partition('|')[2]}")
+
+
+def _simplest(hint: tuple[str, str]) -> tuple[str, str]:
+    return _taken(hint) or hint
 
 
 def _named_first(hint: tuple[str, str]) -> str | None:
@@ -3010,7 +3268,7 @@ def _rebinding(name: str, hint: tuple[str, str]) -> tuple[str, str] | None:
 
 #: What _collect_receiver_hints reads, and where it stops: nested scopes and comprehensions.
 _HINT_TYPES = (
-    "assignment", "for_statement", "decorated_definition", "augmented_assignment", "named_expression", "as_pattern",
+    "expression_statement", "assignment", "for_statement", "decorated_definition", "augmented_assignment", "named_expression", "as_pattern",
 )
 _HINT_FENCES = _SCOPE_NODES | _COMPREHENSIONS
 
@@ -3034,6 +3292,8 @@ def _collect_receiver_hints(
     """
     declared: dict[str, tuple[str, str]] = {}
     seen: dict[str, set[tuple[str, str] | None]] = {}
+    changed: set[str] = set()  # by ``+=``
+    made_of: set[str] = set()  # not only by a call without arguments
 
     text = name_text
 
@@ -3054,6 +3314,8 @@ def _collect_receiver_hints(
             return
         if n.type == "identifier":
             note(n, None)
+        elif n.type == "subscript":
+            put_into(n.child_by_field_name("value"), [[None], [None]])
         elif n.type in _TARGET_GROUPS:
             for c in n.named_children:
                 unknown_targets(c)
@@ -3061,6 +3323,12 @@ def _collect_receiver_hints(
     def note_each(bindings: list[tuple[Any, tuple[str, str] | None]]) -> None:
         for name_node, hint in bindings:
             note(name_node, hint)
+
+    filled: dict[str, list[_Put]] = {}
+
+    def put_into(name_node: Any | None, put: _Put) -> None:
+        if name_node is not None and name_node.type == "identifier":
+            filled.setdefault(text(name_node), []).append(put)
 
     params = scope_node.child_by_field_name("parameters") if scope_node.type == "function_definition" else None
     param_names: set[str] = set()
@@ -3097,16 +3365,28 @@ def _collect_receiver_hints(
                 else:  # every value it may take (``a if c else b``, ``a or b``) must agree on a class
                     for hint in _alternative_hints(right, _value_hint):
                         note(left, hint)
+                    if right is not None and (right.type != "call" or _count_call_args(right)):
+                        made_of.add(text(left))
             elif left is not None and left.type in ("pattern_list", "tuple_pattern"):
                 note_each(_unpacked_bindings(left, right))
+            elif left is not None and left.type == "subscript" and right is not None and left.child_by_field_name("subscript").type != "slice":
+                put_into(left.child_by_field_name("value"), [_put_in(left.child_by_field_name("subscript")), _put_in(right)])
             else:
                 unknown_targets(left)
         elif t == "for_statement":
             note_each(_loop_bindings(child))
         elif t == "decorated_definition":
             note(*_decorated_def(child))
+        elif t == "expression_statement":
+            if (put := _call_puts(child)) is not None:
+                put_into(*put)
         elif t == "augmented_assignment":
-            unknown_targets(child.child_by_field_name("left"))
+            left, more = child.child_by_field_name("left"), child.child_by_field_name("right")
+            put_into(left, [[_element_hint(more)]])
+            if left.type == "identifier":
+                changed.add(text(left))
+            else:
+                unknown_targets(left)
         elif t == "named_expression":
             for hint in _alternative_hints(child.child_by_field_name("value"), _value_hint):
                 note(child.child_by_field_name("name"), hint)
@@ -3121,6 +3401,10 @@ def _collect_receiver_hints(
                 note(target, annotated(value))  # ``except E as e``
             else:
                 unknown_targets(alias)
+    for name in filled.keys() | changed:
+        values = {_with_put_in(value, filled.get(name, []), made_empty=name not in made_of) for value in seen.get(name, ())}
+        in_place = name not in changed or all(value is not None and value[0] == "holding" for value in values)  # ``xs += more`` on a list
+        seen[name] = values if in_place else {*values, None}
     hints = dict(declared)
     for name, values in seen.items():
         if name not in hints and (hint := _assignments_hint(name, values)) is not None:
@@ -3154,12 +3438,14 @@ def _collect_receiver_hints(
             return _as_falsy(deref(_unpack(text), depth + 1), falsy=True)
         if how == "one_of":
             return _one_of([deref(part, depth + 1) for part in _options(hint)])
+        if how == "holding":
+            return _with_inner(hint, lambda part: deref(part, depth + 1))
         if how == "decorated":
             layers = list(_until_unknown(deref(_unpack(x), depth + 1) for x in text.split(_LAYER)))
             return (how, _LAYER.join(map(_pack, layers))) if layers else None
         if how == "elem":
             inner = deref_iterable(_unpack(text), depth)
-            return (how, _pack(inner)) if inner is not None else None
+            return _simplest((how, _pack(inner))) if inner is not None else None
         if how == "applied":
             packed, *given = text.split(_GIVEN)
             inner = deref_iterable(_unpack(packed), depth)
@@ -3167,9 +3453,10 @@ def _collect_receiver_hints(
         if how == "item":  # ``a, b = t``: ``t`` typed here
             index, packed = text.split("|", 1)
             inner = deref_iterable(_unpack(packed), depth)
-            return (how, f"{index}|{_pack(inner)}") if inner is not None else None
+            return _simplest((how, f"{index}|{_pack(inner)}")) if inner is not None else None
         if how in _CHAIN_HOWS:  # ``x = cart.first``: type ``cart`` here, where x is bound
-            return bind_chain(hint, depth)
+            chain = bind_chain(hint, depth)
+            return _simplest(chain) if chain is not None else None
         return hint
 
     out: dict[str, tuple[str, str]] = {}
@@ -3267,6 +3554,8 @@ def _element_type(ann: str) -> str | None:
         return None
     base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
     if base in _ELEMENT_CONTAINERS and args:
+        return args[0]
+    if base in _INDEXED_BY_KEY and len(args) == 2:  # its keys
         return args[0]
     if base in ("tuple", "Tuple") and len(args) == 2 and args[1] == "...":
         return args[0]
@@ -4000,6 +4289,8 @@ class _ClassResolver:
             head = text.rpartition(".")[0]
             on = own if head in ("self", "cls") else _SURELY if owner is None or self.class_ref(head, file_path) is not None else None
             return self._returns_exactly(fn, owner, on)
+        if how in _TAKES and (held := self._out_of((how, text), file_path, ctx_class, scope, depth)) is not None:
+            return self.exact(*held, depth=depth + 1, own=own) if held[3] is not None else None  # another class may set the field anew
         if how in ("attr_of", "returns_of"):
             step, base = _chain_parts(how, text)
             owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
@@ -4154,10 +4445,10 @@ class _ClassResolver:
     ) -> str | None:
         """Several hints (``x = A() if c else b``): their class when they all name the same one."""
         parts = self._values(hint, file_path, ctx_class, scope, depth)
-        self.beside.update(text for how, text in parts if how in ("builtin", "filled"))
+        self.beside.update(_built_in(part) for part in parts if part[0] in _BUILT_IN)
         return self._the_one(
             lambda part=part: self.from_hint(part, file_path, ctx_class, scope, depth)
-            for part in parts if part[0] not in ("builtin", "filled"))
+            for part in parts if part[0] not in _BUILT_IN)
 
     def _values(
         self, one_of: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -4176,8 +4467,8 @@ class _ClassResolver:
         """What a value is when it is falsy: nothing for an object that is made there of a class that never says that it is (``__bool__``,
         ``__len__``); itself for every other one of the project, as an object of a subclass fits a declared type and may say so; the type
         itself where it is no class of the project (an empty ``list``)."""
-        if value[0] in ("builtin", "filled"):
-            return [value] if value[0] == "builtin" else []
+        if value[0] in _BUILT_IN:
+            return [("builtin", _built_in(value))] if value[0] != "filled" else []  # a comprehension that holds something may be empty
         classes = [cls for cls in self.ways.answers(lambda: self.from_hint(value, file_path, ctx_class, scope, depth))[0] if cls is not None]
         if classes:
             exact = self.exact(value, file_path, ctx_class, scope, depth) == _SURELY
@@ -4344,9 +4635,39 @@ class _ClassResolver:
     ) -> str | None:
         """``for x in it``: the class of an element of ``it``'s declared type, through ``_element_text``; for a union,
         the one class every member's elements have (``Union[list[Text], Lines]`` with ``Lines`` iterating ``Text``)."""
+        if (held := self._out_of(hint, file_path, ctx_class, scope, depth)) is not None:
+            return self.from_hint(*held, depth=depth + 1)
         ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
         members = _union_members(ann) if ann else ()
         return self._the_one(lambda m=m: self._text_class(*self._element_text(m, where)) for m in members)
+
+    def _out_of(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None, scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> _Read | None:
+        """What a step takes out of a list, a set or a dict that a name or a field holds (``xs[0]``, ``for x in box.by_name.values()``),
+        with the file, the class and the scope to read it in; None where the code does not write out what is in it."""
+        return self._step(self._held_there, None, hint, file_path, ctx_class, scope, depth) if hint[0] in _TAKES and depth <= 4 else None
+
+    def _held_there(
+        self, how: str, text: str, file_path: str, ctx_class: str | None, scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> _Read | None:
+        step, bar, packed = ("", "", text) if how in _STEPLESS or how == "elem" else text.partition("|")
+        base = _as_chain(_unpack(packed), scope)
+        if base[0] == "name" and scope and base[1] in scope:
+            base = _as_chain(scope[base[1]], scope)
+        held: _Read | None = (base, file_path, ctx_class, scope)
+        if base[0] == "attr_of":
+            attr, of = _chain_parts(*base)
+            owner = self._chain_owner(of, file_path, ctx_class, scope, depth)
+            raw, where = self.attr_hint(owner, attr) if owner is not None else (None, file_path)
+            held = ((raw[0], raw[1]), where, owner, None) if raw is not None else None
+        elif base[0] in _TAKES:
+            held = self._out_of(base, file_path, ctx_class, scope, depth + 1)
+        if held is None:
+            return None
+        hint = held[0]
+        taken = _taken((how, f"{step}{bar}{_pack(hint)}"))
+        return (taken, held[1], held[2], held[3]) if taken is not None else None
 
     def _element_text(self, ann: str, file_path: str) -> tuple[str | None, str]:
         """The type text of an element of one (non-union) type, and its file: T of ``list[T]`` / ``Iterator[T]`` /
@@ -4362,6 +4683,8 @@ class _ClassResolver:
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
         """``a, b = t``: item ``index`` of ``t``'s declared ``tuple[...]`` (an annotation, an attribute's, a return's)."""
+        if (held := self._out_of(hint, file_path, ctx_class, scope, depth)) is not None:
+            return self.from_hint(*held, depth=depth + 1)
         index, packed = hint[1].split("|", 1)
         ann, where = self._declared_text(_unpack(packed), file_path, ctx_class, scope, depth)
         item = _tuple_item(ann, int(index)) if ann else None
@@ -4436,6 +4759,8 @@ class _ClassResolver:
         if how == "slice_of":  # ``x[i:j]`` is the sliced list or sequence itself: a builtin, never a project class
             return None
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
+        if owner is None and (held := self._out_of((how, text), file_path, ctx_class, scope, depth)) is not None:
+            return self.from_hint(*held, depth=depth + 1)
         if how == "item_of":
             return self._item_class(owner, base, file_path, ctx_class, scope, depth)
         if owner is None and how == "returns_of" and (name := self._called_by_name(base, step, scope)) is not None:
@@ -4673,6 +4998,8 @@ class _ClassResolver:
         how, text = _as_chain(hint, scope)
         if how == "annotation":
             return text, file_path
+        if how in _TAKES and (held := self._out_of((how, text), file_path, ctx_class, scope, depth)) is not None:
+            return self._declared_text(*held, depth=depth + 1)
         if how == "elem":  # an element of one declared type (a union's members may have different elements)
             ann, where = self._declared_text(_unpack(text), file_path, ctx_class, scope, depth + 1)
             members = _union_members(ann) if ann else []
@@ -4685,7 +5012,7 @@ class _ClassResolver:
         if how == "one_of":  # each text that one of them is declared with
             found = [
                 self.ways.answers(lambda part=part: self._declared_text(part, file_path, ctx_class, scope, depth))
-                for part in _options(hint) if part[0] not in ("builtin", "falsy")
+                for part in _options(hint) if part[0] not in ("builtin", "holding", "falsy")
             ]
             texts = list(dict.fromkeys(text for texts, _ in found for text in texts))
             if texts:
@@ -4921,8 +5248,8 @@ class _ClassResolver:
             found = self.from_hint(hint, fn.file_path, ctx_class=owner, scope=scope, depth=1) if hint else None
             return self.ways.take([own], unsure=True) if found is None else found
 
-        written = {hint for hint in hints if hint is not None and hint[0] in ("builtin", "filled")}
-        self.beside.update(text for _, text in written)
+        written = {hint for hint in hints if hint is not None and hint[0] in _BUILT_IN}
+        self.beside.update(map(_built_in, written))
         values = [hint for hint in hints if hint not in written]
         return self._the_one(lambda h=h: given(h) for h in (values if hints else [None]))
 
@@ -5261,7 +5588,7 @@ class _ClassResolver:
                 return True
             root = text.split(".")[0]
             is_called = how in ("constructor", "call_attr") and (hasattr(builtins, root) or self.outside_name(where, root) is not None)
-            return is_called or how in ("builtin", "filled", "falsy")
+            return is_called or how in _BUILT_IN or how == "falsy"
 
         return list(_one_of(part for part in parts if is_other(part)) or one_of)
 
@@ -5773,6 +6100,11 @@ def _without(classes: list[str]) -> tuple[str, str]:
     return ("not_instance", ",".join(classes))
 
 
+def _all_but_these(guard: tuple[str, str], receiver: tuple[str, str] | None) -> tuple[str, str] | None:
+    """A ``not_instance`` guard with what it is said of."""
+    return guard if "|" in guard[1] else ("not_instance", f"{guard[1]}|{_pack(receiver)}") if receiver is not None else None
+
+
 def _ternary_guard(cond: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
     """``a if isinstance(expr, C) else b``: expr is a C in ``a``, and not a C in ``b``."""
     parts = cond.named_children
@@ -5788,6 +6120,36 @@ def _and_guard(op: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
         return None
     tested = _isinstance_classes(op.child_by_field_name("left"), expr)
     return _one_of_them(tested) if tested else None
+
+
+def _comprehension_guard(comp: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
+    """``[... for x in it if isinstance(x, C)]``: x is a C in the element and in what comes after the ``if``. What is said of a name
+    outside is not said of the ``for`` variable of that name."""
+    clauses = [c for c in comp.named_children[1:] if c.type in ("for_in_clause", "if_clause")]
+    before = clauses if _same_node(child, comp.named_children[0]) else list(itertools.takewhile(lambda c: not _same_node(c, child), clauses))
+    excluded: list[str] = []
+    for clause in reversed(before):
+        if clause.type == "for_in_clause":
+            if any(name.text == expr.split(b".", 1)[0] for name, _ in _loop_bindings(clause)):
+                return _without(excluded) if excluded else _NO_TYPE
+            continue
+        for condition in _all_of(clause.named_children[0]):
+            if tested := _isinstance_classes(condition, expr):
+                return _all_but(tested, excluded)
+            if condition.type == "not_operator":
+                excluded += _isinstance_classes(condition.child_by_field_name("argument"), expr)
+    return _without(excluded) if excluded else None
+
+
+def _all_of(condition: SyntaxNode | None) -> list[SyntaxNode]:
+    """The conditions that all hold where this one does: both sides of ``a and b``."""
+    condition = _unparenthesized(condition)
+    if condition is None:
+        return []
+    operator = condition.child_by_field_name("operator") if condition.type == "boolean_operator" else None
+    if operator is None or operator.type != "and":
+        return [condition]
+    return [part for side in ("left", "right") for part in _all_of(condition.child_by_field_name(side))]
 
 
 def _earlier_guard(block: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[str, str] | None:
@@ -5840,6 +6202,7 @@ _GUARDS = {
     "elif_clause": _branch_guard,
     "conditional_expression": _ternary_guard,
     "boolean_operator": _and_guard,
+    **dict.fromkeys(_COMPREHENSIONS, _comprehension_guard),
 }
 
 
@@ -6056,9 +6419,8 @@ def _narrowed_call(
     """``x.m()`` / ``a.b.m()`` where a guard around the call names the receiver's class or rules classes out
     (``_guard_binding``)."""
     hint = _guard_binding(func_node, obj.text) if obj.type in ("identifier", "attribute") else None
-    if hint is not None and hint[0] == "not_instance" and "|" not in hint[1]:
-        base = _receiver_expr_hint(obj)
-        hint = ("not_instance", f"{hint[1]}|{_pack(base)}") if base is not None else None
+    if hint is not None and hint[0] == "not_instance":
+        hint = _all_but_these(hint, _receiver_expr_hint(obj))
     if hint is None:
         return None
     receiver = obj.text.decode("utf-8", errors="replace") if obj.type == "identifier" else "<expr>"
@@ -6073,13 +6435,13 @@ def _typed_receiver_call(
 ) -> RawCall | None:
     """``<obj>.m()`` typed at resolution from ``hint`` (a guard's class), else from ``obj``'s ``_receiver_expr_hint``
     (``receiver`` ``<call>`` / ``<expr>`` for a call or a chain); None when there is none (never matched by name)."""
-    hint = hint or _receiver_expr_hint(obj)
+    guarded, hint = hint is not None, hint or _receiver_expr_hint(obj)
     if hint is None:
         return None
     return RawCall(
         caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
         call_line=call_line, call_type="attribute", arg_count=arg_count, receiver=receiver,
-        attr_chain=None, enclosing_class_id=enclosing_class_id, receiver_hint=hint,
+        attr_chain=None, enclosing_class_id=enclosing_class_id, receiver_hint=hint, guarded=guarded,
     )
 
 

@@ -142,18 +142,21 @@ class FieldLinks:
     """The links to fields, one for each user, field and kind, with every line and what is written there."""
 
     def __init__(self) -> None:
-        self._links: dict[tuple[str, str, EdgeType], tuple[set[int], list[tuple[int, str]], bool]] = {}
+        self._links: dict[tuple[str, str, EdgeType], tuple[dict[int, bool], list[tuple[int, str]]]] = {}
 
     def add(self, source: str, target: str, kind: EdgeType, line: int, value: str = "", sure: bool = True) -> None:
-        lines, values, certain = self._links.setdefault((source, target, kind), (set(), [], True))
-        lines.add(line)
+        lines, values = self._links.setdefault((source, target, kind), ({}, []))
+        lines[line] = sure or lines.get(line, False)
         if value:
             values.append((line, value))
-        self._links[source, target, kind] = lines, values, certain and sure
 
     def into(self, graph: KnowledgeGraph) -> int:
-        for (source, target, kind), (lines, values, certain) in self._links.items():
+        """A link is as sure as its surest line; one that is less sure says so itself."""
+        for (source, target, kind), (lines, values) in self._links.items():
             meta: dict[str, object] = {"resolution_tier": TIER, "language": "python", "lines": sorted(lines), "call_line": min(lines)}
+            certain = any(lines.values())
+            if certain and not all(lines.values()):
+                meta["places"] = [[line] if lines[line] else [line, None, MAY_RUN] for line in sorted(lines)]
             if kind == EdgeType.WRITES:
                 meta["values"] = [list(value) for value in sorted(values)]
             graph.add_edge(Edge(source, target, kind, 1.0 if certain else MAY_RUN, meta))

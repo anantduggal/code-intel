@@ -104,8 +104,10 @@ def test_each_place_that_names_it_is_a_use(tmp_path):
     others = [other.format(i=i, n=name) + "\n" for i, (other, name) in enumerate((o, n) for o in OTHERS for n in NAMES)]
     files = {"shop/kinds.py": KINDS, "app.py": IMPORTS + "\n\n" + "\n\n".join(defs), "others.py": IMPORTS + "\n\n" + "\n\n".join(others)}
     graph = build_graph(tmp_path, {"shop/__init__.py": "", **files})
-    uses = _uses(graph, "app.py")
-    assert {way: uses.get(of, set()) for way, of in ways.items()} == {(place, name): {name} for place, name in ways}
+    uses, sets = _uses(graph, "app.py"), _uses(graph, "app.py", EdgeType.WRITES)
+    assert {way: uses.get(of, set()) | sets.get(of, set()) for way, of in ways.items()} == {(place, name): {name} for place, name in ways}
+    set_there = [("kinds.{n} = x", "LIMIT"), ("kinds.{n} += 1", "LIMIT"), *(("\n    global {n}\n    {n} += 1", name) for name in NAMES)]
+    assert sets == {ways[way]: {way[1]} for way in set_there}  # a function or a class of a module that is set anew is one of its uses
     assert _uses(graph, "others.py") == {}
 
 
@@ -218,7 +220,7 @@ def test_what_warns_that_it_goes_is_deprecated_and_nothing_else_that_names_the_w
 
 
 def test_a_use_outside_a_body_is_one_of_what_it_belongs_to(tmp_path):
-    """A default and what a decorator takes: the def's. In a class: the class's. Else the file's."""
+    """A default and what a decorator takes: the def's. In a class: the class's. What a constant holds: the constant's."""
     app = IMPORTS + (
         "\n\ndef default(x=LIMIT): ...\n\n\n@print({'type': Order}, LIMIT + 1)\ndef decorated(): ...\n\n\n@add.group\ndef dotted(): ...\n\n\n"
         "class Box:\n    size = LIMIT * 2\n    kind = [Order]\n\n    @print(LIMIT)\n    def go(self): ...\n\n\nTABLE = {'order': (Order, LIMIT)}\n"
@@ -226,7 +228,7 @@ def test_a_use_outside_a_body_is_one_of_what_it_belongs_to(tmp_path):
     )
     uses = _uses(build_graph(tmp_path, {"shop/__init__.py": "", "shop/kinds.py": KINDS, "app.py": app}), "app.py")
     assert uses == {
-        "default": {"LIMIT"}, "decorated": {"Order", "LIMIT"}, "dotted": {"add"}, "Box": {"LIMIT", "Order"}, "Box.go": {"LIMIT"}, "app.py": {"Order", "LIMIT"},
+        "default": {"LIMIT"}, "decorated": {"Order", "LIMIT"}, "dotted": {"add"}, "Box": {"LIMIT", "Order"}, "Box.go": {"LIMIT"}, "TABLE": {"Order", "LIMIT"},
         "Meta": {"Order"}, "Many": {"Order"},
     }  # fmt: skip
 

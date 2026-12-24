@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Self
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, MAY_RUN, RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, MAY_RUN, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import ByShape
 from code_intel.graph import CONFIDENT, places_at
@@ -376,12 +376,6 @@ class _InText:
             for text, (ids, nodes), sites in zip(each, asked, find_sites_of_each(store, one, root, mounts=mounts, most=most), strict=True):
                 text._take(ids, nodes, sites, mounts, by_shape)
                 text.too_many |= sites.too_many
-        fields = {"names": list({text.name for text in each}), "fields": [kind.value for kind in ASIDE_KINDS]}
-        asked_for = f"SELECT name, file_path, start_line FROM CodeNode WHERE name {among('names')} AND kind {among('fields')}"
-        for name, path, line in store.query(asked_for, fields):
-            for text in each:
-                if text.name == name and text.code.pop((path, line), None):
-                    text.no_use[path, line] = "other definition"
         return each
 
     def _take(self, ids: list[str], nodes: list[Any], sites: Sites, mounts: Mounts, by_shape: ByShape) -> None:
