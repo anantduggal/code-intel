@@ -277,6 +277,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A `try` that returns on every way no longer counts as one that goes on in TypeScript.** After `if (cached) { x = new B(); try { return load() } catch { return } }`,
+  `x.open()` is surely a call of the class that `x` had before, for `new B()` cannot be seen there. Such a call was only a possible one of both.
+  Existing graphs are rebuilt once.
 - **No command on the docs pages and in CONTRIBUTING.md has a comment behind it, so a Mac's terminal takes it as it is written.**
   The zsh of a Mac takes `#` for a comment in a script only: typed or pasted, it hands the words behind it to the command. 70
   lines on 16 pages had one, behind a command or on a line of its own. Most of the commands then stop with "unexpected extra
