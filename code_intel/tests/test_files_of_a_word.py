@@ -34,6 +34,8 @@ FILES = {
     "notes.txt": "nothing here\n",
     "größe.py": "def größe():\n    return 1\n\n\ndef misst():\n    return größe()\n",
     "bild.bin": "price\0\1\2",
+    "quiet.py": "globals()['quiet'] = int\n",
+    "quiet.pyi": "def quiet() -> int: ...\n",
     **{f"other/f{n}.py": f"def alone{n}():\n    return {n}\n" for n in range(30)},
 }
 NAMES = (
@@ -89,6 +91,7 @@ CHANGES: dict[str, Edit] = {
     "nothing": lambda repo: None,
     "an edit that is not committed": lambda repo: repo.write("other/f3.py", "from lib import price\n\nprice(4)\n"),
     "an edit in a file that no build reads": lambda repo: repo.write("notes.txt", "ask price and Weigh\n"),
+    "an edit in a stub": lambda repo: repo.write("quiet.pyi", "from lib import price\n\ndef quiet() -> price: ...\n"),
     "a new file": lambda repo: repo.write("new.py", "from lib import price\n\nprice(5)\n"),
     "a new text": lambda repo: repo.write("docs/new.md", "price\n"),
     "a file gone": lambda repo: (repo.path / "use.py").unlink(),

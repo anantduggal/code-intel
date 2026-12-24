@@ -109,7 +109,12 @@ class _Seen:
         self.listings: set[str] = set()
 
     def _where(self) -> str:
-        frames = [f for f in traceback.extract_stack() if "/pipeline/" in f.filename and not f.name.startswith("<")]
+        stack = traceback.extract_stack()
+        # The directory of words reads each file that git lists, and none decides anything in the graph. No update has to watch them: a row
+        # has the stamp of its file, so a question sees by itself which one changed (test_files_of_a_word.py, "an edit in a stub").
+        if any(f.filename.endswith("/code_intel/skills/words.py") for f in stack):
+            return ""
+        frames = [f for f in stack if "/pipeline/" in f.filename and not f.name.startswith("<")]
         where = [f"{Path(f.filename).relative_to(ROOT)}:{f.name}" for f in frames]
         while where and where[-1] in ("pipeline/scan.py:read_file", "pipeline/scan.py:leads_out"):  # for the stage that calls it
             where.pop()
