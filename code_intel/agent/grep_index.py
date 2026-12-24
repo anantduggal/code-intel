@@ -2,11 +2,10 @@
 
 The Grep hook (``code_intel/agent/grep_hook.py``) runs once per Grep call, so it must start in milliseconds. It cannot
 import code_intel or open the Kuzu graph. Instead it reads this index: definitions with their line spans, every
-resolved CALLS edge with its call-site line, and the size, mtime and sha1 of each indexed file. The hook uses those
-to annotate only hits in files whose content still matches the graph.
+resolved CALLS edge with its call-site line, and what the graph's build read of each file: size, mtime and digest.
 
-Built by ``code-intel setup --grep-hook``. When the graph is rebuilt, the hook notices on its next call (the graph
-stamp changed) and starts this module in the background to refresh the index.
+Built by ``code-intel setup --grep-hook``. The hook compares it with the files at each call. Where they differ it has this module
+bring the graph up to date (:mod:`code_intel.freshness.ask`) and the index with it, and waits.
 
     python -P -m code_intel.agent.grep_index --db .code-intel/graph.db --repo . [--out <index>]
 """
@@ -14,28 +13,27 @@ stamp changed) and starts this module in the background to refresh the index.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sqlite3
 import tempfile
 import time
+from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 
+from code_intel.agent.grep_hook import MISSING, SCHEMA, files_of, hold, names_digest, with_endings
+from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.current import waited_for, waits_for
 from code_intel.freshness.revisions import DATABASE, LinkedState, graph_dir, refuse_links, state_of
+from code_intel.graph import places_at
+from code_intel.mcp.formatting import doubtful_lines
+from pipeline.file_state import FileState, as_read, file_state
+from pipeline.fingerprint import BuildManifest, resolve_repo_root
 
-FORMAT = "1"
 INDEX_NAME = "grep_hook.sqlite"
 DEF_KINDS = {"Function", "Method", "Class", "Interface", "Enum", "TypeAlias"}
 
-SCHEMA = """
-CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
-CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, sha1 TEXT);
-CREATE TABLE defs (path TEXT, start INTEGER, end INTEGER, qual TEXT, kind TEXT, sid TEXT);
-CREATE TABLE calls (path TEXT, line INTEGER, caller TEXT, caller_qual TEXT, callee TEXT, callee_path TEXT,
-                    callee_qual TEXT);
-CREATE TABLE names (name TEXT, sid TEXT, path TEXT, start INTEGER, kind TEXT, n_callers INTEGER);
-"""
 INDEXES = """
 CREATE INDEX defs_path ON defs (path, start);
 CREATE INDEX calls_at ON calls (path, line);
@@ -65,6 +63,13 @@ def _qual(sid: str, path: str) -> str:
     return head[len(path) + 1 :] if head.startswith(path + ":") else head
 
 
+def _as_the_graph_read(rel: str, repo: Path, read: Mapping[str, FileState]) -> tuple[int, int, str]:
+    """Size, mtime and digest of a file as the build read it, not as it is now; as it is now for a graph that does not say."""
+    state = read.get(rel) or file_state(repo / rel)
+    assert state is not None
+    return state.size, state.mtime_ns, as_read(state).sha256
+
+
 def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
     """Write the index for the graph at ``db`` (its published revision's ``graph.pickle``) and the checkout at
     ``repo``."""
@@ -87,42 +92,41 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
             files.add(n.file_path)
         elif kind in DEF_KINDS and n.start_line:
             defs.append((n.file_path, int(n.start_line), int(n.end_line or n.start_line), _qual(n.id, n.file_path), kind, n.id))
+    manifest = BuildManifest.load(pickle_path.parent)
+    read = (manifest.read_files or {}) if manifest is not None else {}
     calls, n_callers = [], {}
-    seen = set()
     for e in graph.iter_edges():
         if str(getattr(e.type, "value", e.type)) != "CALLS":
             continue
         src, dst = nodes.get(e.source_id), nodes.get(e.target_id)
         if src is None or dst is None or str(getattr(dst.kind, "value", dst.kind)) not in DEF_KINDS:
             continue  # calls into external modules name no repo symbol
-        line = (e.metadata or {}).get("call_line") or (e.metadata or {}).get("source_line")
-        if not line:
-            continue
-        key = (src.file_path, int(line), e.source_id, e.target_id)
-        if key in seen:
-            continue
-        seen.add(key)
         src_kind = str(getattr(src.kind, "value", src.kind))
-        calls.append(
-            (
-                *key[:3],
-                _qual(src.id, src.file_path) if src_kind in DEF_KINDS else "<module>",
-                e.target_id,
-                dst.file_path,
-                _qual(dst.id, dst.file_path),
+        lines = doubtful_lines(places_at(e.confidence, e.metadata))
+        for line, uncertain in lines.items():
+            calls.append(
+                (
+                    src.file_path,
+                    line,
+                    e.source_id,
+                    _qual(src.id, src.file_path) if src_kind in DEF_KINDS else "<module>",
+                    e.target_id,
+                    dst.file_path,
+                    _qual(dst.id, dst.file_path),
+                    uncertain,
+                )
             )
-        )
-        n_callers.setdefault(e.target_id, set()).add(e.source_id)
+        if lines:
+            n_callers.setdefault(e.target_id, set()).add(e.source_id)
 
-    file_rows = []
-    for rel in sorted(files):
-        p = repo / rel
-        try:
-            st = p.stat()
-            sha = hashlib.sha1(p.read_bytes()).hexdigest()
-        except OSError:
-            continue
-        file_rows.append((rel, st.st_size, st.st_mtime_ns, sha))
+    # a path of another repository in the graph (--frontend, [[repos]]) need not be one under this folder
+    here = manifest is not None and not manifest.frontend_root and not manifest.commits
+    file_rows = [(rel, *_as_the_graph_read(rel, repo, read)) for rel in sorted(files) if (repo / rel).is_file() or (here and rel in read)]
+
+    waits = waited_for(manifest) if manifest is not None else None
+    names = with_endings(files_of(str(repo)), endings := None if waits is None else sorted(waits))
+    known = {rel for rel, *_ in file_rows}
+    file_rows += [(name, 0, 0, MISSING) for name in names if name not in known and not (repo / name).exists()]
 
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
@@ -130,19 +134,21 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
     try:
         con = sqlite3.connect(tmp)
         con.executescript(SCHEMA)
-        con.executemany("INSERT INTO files VALUES (?,?,?,?)", file_rows)
+        waited = {rel: manifest is None or waits is None or waits_for(rel, waits, manifest.looked_for) for rel, *_ in file_rows}
+        con.executemany("INSERT INTO files VALUES (?,?,?,?,?)", [(*row, waited[row[0]]) for row in file_rows])
         con.executemany("INSERT INTO defs VALUES (?,?,?,?,?,?)", defs)
-        con.executemany("INSERT INTO calls VALUES (?,?,?,?,?,?,?)", calls)
+        con.executemany("INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)", calls)
         con.executemany(
             "INSERT INTO names VALUES (?,?,?,?,?,?)",
             [(q.rsplit(".", 1)[-1], sid, path, start, kind, len(n_callers.get(sid, ()))) for path, start, _end, q, kind, sid in defs],
         )
         con.executescript(INDEXES)
         meta = {
-            "format": FORMAT,
-            "root": str(repo),
-            "db": str(state_of(db) / DATABASE),  # where grep_hook.graph_pickle looks
+            "format": SCHEMA,
+            "db": os.path.relpath(state_of(db) / DATABASE, out.parent.resolve()),  # where grep_hook.graph_pickle looks
             "graph_stamp": stamp,
+            "names": names_digest(names),
+            "waits": json.dumps(endings),
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "n_files": str(len(file_rows)),
             "n_defs": str(len(defs)),
@@ -173,7 +179,7 @@ def index_is_fresh(index: Path, db: Path) -> bool:
             meta = dict(con.execute("SELECT k, v FROM meta"))
         finally:
             con.close()
-        return meta.get("format") == FORMAT and meta.get("graph_stamp") == graph_stamp(db)
+        return meta.get("format") == SCHEMA and meta.get("graph_stamp") == graph_stamp(db)
     except (sqlite3.Error, OSError):
         return False
 
@@ -181,7 +187,7 @@ def index_is_fresh(index: Path, db: Path) -> bool:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", required=True)
-    ap.add_argument("--repo", default=".")
+    ap.add_argument("--repo", default=None, help="default: the project that the graph is of")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     lock = Path(a.out or default_index(Path(a.db))).with_suffix(".refreshing")
@@ -189,10 +195,18 @@ def main(argv: list[str] | None = None) -> int:
         refuse_links(lock.parent)
     except LinkedState as exc:
         ap.error(str(exc))
+    if os.name == "nt" and hold(str(lock)) is None:  # elsewhere the hook gives it to this process, which has it to its end
+        return 0
     try:
-        info = build_index(Path(a.db), Path(a.repo), Path(a.out) if a.out else None)
-    finally:
-        lock.unlink(missing_ok=True)
+        folder = up_to_date(Path(a.db)).parent
+        manifest = BuildManifest.load(folder)
+        if (manifest is None or manifest.read_files is None) and lock.with_suffix(Path(a.out or INDEX_NAME).suffix).exists():
+            ap.error(f"the graph in {folder} does not say which files it was built from, and nothing here can build it again")
+        info = build_index(Path(a.db), resolve_repo_root(Path(a.db), a.repo), Path(a.out) if a.out else None)
+    except BaseException as exc:
+        with suppress(OSError):  # for the Greps that wait: another update would end the same way
+            lock.write_text(f"{type(exc).__name__}: {exc}")
+        raise
     print(json.dumps(info))
     return 0
 

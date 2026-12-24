@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { GitCompareArrows, X } from "lucide-react";
 import { IMPACT_COLORS } from "@/lib/colors";
 import type { ChangesResult, CommunitySummary, ImpactTier, RemovedSymbol, RemovedUse } from "@/lib/types";
-import { basename, formatCount } from "@/lib/utils";
+import { basename, formatCount, linesOf } from "@/lib/utils";
 import { ScrollArea } from "./ui/scroll-area";
 
 const TIERS: ImpactTier[] = ["WILL BREAK", "LIKELY AFFECTED", "MAY NEED TESTING"];
@@ -195,7 +195,7 @@ export function ChangesPanel(props: Props) {
                       <span className="max-w-28 shrink-0 truncate text-[10px] text-muted-foreground">{basename(a.file_path)}{a.start_line ? `:${a.start_line}` : ""}</span>
                     </div>
                     <div className="truncate text-[10.5px] text-muted-foreground">
-                      from {a.roots.map(symbolName).join(", ")}{a.root_count > a.roots.length ? ` +${a.root_count - a.roots.length}` : ""} · depth {a.depth}
+                      from {a.roots.map(symbolName).join(", ")}{a.root_count > a.roots.length ? ` +${a.root_count - a.roots.length}` : ""} · {a.called_at ? `at ${linesOf(a.called_at)}` : `depth ${a.depth}`}
                     </div>
                   </button>
                 ))}

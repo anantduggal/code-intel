@@ -116,11 +116,9 @@ try {
     const hits = await time(`search ${JSON.stringify(q)}`, () => m.searchSymbols(q));
     console.log(`    top: ${hits.slice(0, 3).map((h) => `${h.name} [${h.kind}]`).join(" | ")}`);
   }
-  const dead = await time("dead code: counts per community", () => m.fetchDeadCounts());
-  const sum = dead.reduce((t, c) => [t[0] + c.dead, t[1] + c.possibly], [0, 0]);
-  console.log(`    ${sum[0]} confirmed dead, ${sum[1]} possibly dead, in ${dead.length} communities`);
-  const deadHere = await time(`dead code: members of ${target.id}`, () => m.fetchDeadMembers(target.id));
-  console.log(`    ${deadHere.length} flagged`);
+  const dead = await time("dead code: all that is flagged", () => m.fetchDead());
+  const sure = dead.filter((d) => d.status === "dead").length;
+  console.log(`    ${sure} confirmed dead, ${dead.length - sure} possibly dead`);
   const ref = flag("ref");
   if (ref !== undefined) {
     const ch = await time(`changes: ${JSON.stringify(ref)}`, () => m.fetchChanges(ref));

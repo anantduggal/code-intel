@@ -18,7 +18,7 @@ graph ``code-intel review`` builds for each side of a change.
 
 A test is a test function or method (``test*`` / ``Test*``) in test code; in TS/JS the test file itself (``it`` /
 ``test`` callbacks have no names in the graph). Commands are built per runner: pytest node ids, ``go test -run``,
-and the file list for vitest / jest.
+and in TS/JS the project's own ``test`` script with the files (:mod:`code_intel.advanced.js_runner`).
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
+from code_intel.advanced import js_runner
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.graphview import GraphView, as_view
 from code_intel.advanced.resolve import (
@@ -324,7 +325,7 @@ def run_commands(
     hits: list[SelectedTest], limit: int = 25, roots: dict[str, Path] | None = None, read_text: ReadText | None = None
 ) -> list[str]:
     """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target). The
-    source (``roots`` or ``read_text``) tells which Rust crate a test is in."""
+    source (``roots`` or ``read_text``) tells which Rust crate a test is in, and how a JS/TS project runs its tests."""
     source = Source(roots, read_text)
     py = [h for h in hits if h.node.file_path.endswith(".py")]
     go = [h for h in hits if h.node.file_path.endswith(".go")]
@@ -351,8 +352,7 @@ def run_commands(
             cmd = "cargo test" + (f" --manifest-path {crate}/Cargo.toml" if crate else "") + (f" {target}" if target else "")
             out.append(cmd + " -- " + " ".join(dict.fromkeys(names)))  # libtest takes several name filters
     if js:
-        files = list(dict.fromkeys(h.node.file_path for h in js))
-        out.append("npx vitest run " + " ".join(files) + "   # or: npx jest " + " ".join(files))
+        out += js_runner.commands(dict.fromkeys(h.node.file_path for h in js), source)
     return out
 
 
@@ -623,11 +623,19 @@ def _walk(
     for depth in range(1, max_depth + 1):
         if not frontier:
             break
-        edges = hops.into(frontier)
+        edges, groups = hops.into(frontier)
         known = set(best)
-        reached = _relax(edges, frontier, best, kinds, depth)
+        start = {st: best[st][1] for st in frontier}
+        came = {st: origins[st] for st in frontier} if origins is not None else {}
+        for g, methods in groups.items():  # it stands for all of them: as sure as the surest, and from the first origin
+            for flag in (False, True):
+                if states := [st for m in methods if (st := (m, flag)) in frontier]:
+                    start[g, flag] = max(start[st] for st in states)
+                    if origins is not None:
+                        came[g, flag] = min(came[st] for st in states)
+        reached = _relax(edges, start, best, kinds, depth)
         if origins is not None:
-            _note_origins(edges, frontier, known, origins)
+            _note_origins(edges, came, known, origins)
         frontier = _next_frontier(reached, best)
     return _per_node(best, set(seeds))
 
@@ -642,11 +650,16 @@ class _Hops:
         self.mentions = mentions
         self.mentioned: set[str] = set()
 
-    def into(self, frontier: set[_State]) -> list[tuple[str, str, EdgeInfo]]:
+    def into(self, frontier: set[_State]) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
+        """The edges, and what stands for several methods of the frontier: the calls that may run any of these through an
+        interface lead to it."""
         ids = {n for n, _ in frontier}
         edges = list(self.view.reverse_edges(ids, tuple(DEPENDENT_EDGE_WEIGHTS), self.kinds))
+        calls, run = self.view.calls_through(ids, self.kinds)
+        edges += [(src, f"may run: {g}", info) for src, g, info in calls]
         infos = self.view.infos(ids)
-        return edges + self._instance_hops(infos, frontier) + self._mention_hops(infos)
+        edges += self._instance_hops(infos, frontier) + self._mention_hops(infos)
+        return edges, {f"may run: {g}": methods for g, methods in run.items()}
 
     def _instance_hops(self, infos: dict[str, NodeInfo], frontier: set[_State]) -> list[tuple[str, str, EdgeInfo]]:
         free = [i for i, n in infos.items() if n.kind == "Method" and (i, False) in frontier and _dispatchable(n.name)]
@@ -665,18 +678,19 @@ class _Hops:
         return [(sid, cid, EdgeInfo(MENTION, _MENTION_CONF, None)) for sid, cid in self.mentions.referrers_of(classes)]
 
 
-def _relax(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], best: _Best, kinds: dict[str, str], depth: int) -> set[_State]:
+def _relax(
+    edges: list[tuple[str, str, EdgeInfo]], start: dict[_State, float], best: _Best, kinds: dict[str, str], depth: int
+) -> set[_State]:
     """Follow one level's edges back from the frontier into ``best``; returns the states reached for the first time.
 
-    Confidences are read as this level began. A frontier node can be reached again in the same level, along a better
+    ``start``: the frontier's confidences, read as this level began. A frontier node can be reached again in the same level, along a better
     path; reading its new confidence would make the result depend on the order the store returns edges in (on
     click's review graph, Kuzu and the in-memory graph then scored 149 of 365 selections differently).
     """
-    start = {st: best[st][1] for st in frontier}
     reached: set[_State] = set()
     for src, dst, info in edges:
         for flag in (False, True):
-            if (dst, flag) not in frontier or (info.type == INSTANCE and flag):
+            if (dst, flag) not in start or (info.type == INSTANCE and flag):
                 continue  # one INSTANCE hop per path
             state = (src, flag or info.type == INSTANCE)
             conf = start[(dst, flag)] * info.confidence * DEPENDENT_EDGE_WEIGHTS.get(info.type, 1.0)
@@ -685,14 +699,15 @@ def _relax(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], best: 
     return reached
 
 
-def _note_origins(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], known: set[_State], origins: dict[_State, str]) -> None:
-    """The target behind each state that this level reached first; of several the first by id, whatever the store's order."""
+def _note_origins(edges: list[tuple[str, str, EdgeInfo]], came: dict[_State, str], known: set[_State], origins: dict[_State, str]) -> None:
+    """The target behind each state that this level reached first; of several the first by id, whatever the store's order.
+    ``came``: that of each state of the frontier."""
     found: dict[_State, str] = {}
     for src, dst, info in edges:
         for flag in (False, True):
             state = (src, flag or info.type == INSTANCE)
-            if (dst, flag) in frontier and state not in known and not (info.type == INSTANCE and flag):
-                found[state] = min(found.get(state, origins[(dst, flag)]), origins[(dst, flag)])
+            if (dst, flag) in came and state not in known and not (info.type == INSTANCE and flag):
+                found[state] = min(found.get(state, came[dst, flag]), came[dst, flag])
     origins.update(found)
 
 

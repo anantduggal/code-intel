@@ -422,8 +422,8 @@ def test_every_read_is_the_same_from_kuzu_and_from_memory(shop_both) -> None:
     k_kinds: dict[str, str] = {}
     m_kinds: dict[str, str] = {}
     types = ("CALLS", "EXTENDS", "IMPLEMENTS", "IMPORTS", "USES_TYPE")
-    k_edges = sorted((s, d, i.type, i.confidence, i.call_line) for s, d, i in kuzu.reverse_edges(ids, types, k_kinds))
-    m_edges = sorted((s, d, i.type, i.confidence, i.call_line) for s, d, i in mem.reverse_edges(ids, types, m_kinds))
+    k_edges = sorted((s, d, i.type, i.confidence, i.called_at or []) for s, d, i in kuzu.reverse_edges(ids, types, k_kinds))
+    m_edges = sorted((s, d, i.type, i.confidence, i.called_at or []) for s, d, i in mem.reverse_edges(ids, types, m_kinds))
     assert k_edges == m_edges != []
     assert {"nested", "dispatch"} <= {etype for _, _, etype, _, _ in k_edges}  # the fixture has both hops
     assert k_kinds == m_kinds

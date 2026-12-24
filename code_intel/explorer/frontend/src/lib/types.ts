@@ -13,6 +13,10 @@ export interface GraphNode {
   degree?: number;
   isCommunity?: boolean;
   memberCount?: number;
+  /** The files that this node stands for: it can be opened. */
+  files?: string[];
+  /** Drawn with its name whatever else is on screen. */
+  named?: boolean;
   /** Region a community star belongs to (repo, or top directory in a one-repo graph). */
   region?: string;
 }
@@ -28,6 +32,36 @@ export interface GraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];
   total_nodes: number;
+  /** The galaxy's nodes that are no star (see OutsideGroups), and how many definitions they stand for. */
+  outside?: { nodes: GraphNode[]; count: number };
+  /** Set for a graph without any definition. */
+  lookedAt?: LookedAt;
+}
+
+/** The server's `outside_groups` answer: what the graph holds outside the communities that are drawn as stars. */
+export interface OutsideGroups {
+  /** Definitions outside; every one is a node here, or counted in the file or folder that is. */
+  count: number;
+  nodes: { id: string; name: string; kind: string; file_path: string; start_line: number | null; count: number; files: string[] }[];
+  edges: GraphEdge[];
+  looked_at: LookedAt | null;
+}
+
+/** What the build of a graph without a definition had before it. */
+export interface LookedAt {
+  files: number;
+  /** Files of code that the build read, and those that a setting kept from it. */
+  read: number;
+  skipped: number;
+  /** File endings and how many files have each, most first. */
+  endings: [string, number][];
+  constants: number;
+  /** Files and folders that git ignores, the graph's own left out. */
+  ignored: string[];
+  languages: string[];
+  languages_off: string[];
+  /** Files that the project's own settings leave out. */
+  left_out: number;
 }
 
 export interface CommunitySummary {
@@ -88,6 +122,9 @@ export interface FocusRequest {
 
 export type ImpactTier = "WILL BREAK" | "LIKELY AFFECTED" | "MAY NEED TESTING";
 
+/** Where a call or use stands: its line, then its column (null or absent: not known) and, where the call there is only possible, how sure it is. */
+export type Place = [line: number, column?: number | null, confidence?: number];
+
 export interface ImpactSymbol {
   id: string;
   name: string;
@@ -99,6 +136,8 @@ export interface ImpactSymbol {
   via: string;
   is_test: boolean;
   tier: ImpactTier;
+  /** The places of its calls, for one that uses the symbol directly. */
+  called_at?: Place[];
 }
 
 export interface ImpactResult {
@@ -121,6 +160,7 @@ export interface DeadSymbol {
   start_line: number | null;
   status: DeadStatus;
   reason: string;
+  communityId: string | null;
 }
 
 export interface CommunityDeadCount {
@@ -197,8 +237,8 @@ export interface TraceSymbol {
 export interface TraceStep extends TraceSymbol {
   /** Edge type into this step: CALLS, IMPORTS, ..., or the tool's "constructs" (class -> constructor) / "override". */
   via: string | null;
-  /** Line, in the previous step's file, of the call into this step. */
-  call_line: number | null;
+  /** The places, in the previous step's file, of the calls into this step. */
+  called_at: Place[];
   edge_confidence: number;
 }
 

@@ -116,5 +116,5 @@ def test_routing_off_the_checker_preserves_caller_evidence(git_repo, monkeypatch
     plan = _plan(monkeypatch, elapsed=16)
     assert not _admit(report, answer, plan, perf_counter())
     assert answer.unreachable == answer.unverified == 1
-    assert answer.issues == [issue] and issue.severity == "minor"
+    assert answer.issues == [issue] and issue.proof == "minor" and issue.severity == "low"
     assert "UNREACHABLE INPUT" in issue.why and issue.evidence[0].line == 5

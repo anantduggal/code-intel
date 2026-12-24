@@ -6,14 +6,26 @@ import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of
+from code_intel.dispatch import called_through
+from code_intel.graph import Place, joined_places, places_at, sure_places
+from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of, stable_key
 from code_intel.mcp.hints import context_hints
-from code_intel.mcp.scope import ScopeType, build_scope_clause
+from code_intel.mcp.scope import ScopeType, build_scope_clause, filter_results_by_scope
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.skills import scoped_guidance
+from code_intel.mcp.tools.impact import (
+    _batch_query_callers,
+    callee_entry,
+    callee_rows,
+    fits_of,
+    how_called,
+    no_surer,
+    places_between,
+    places_of_users,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +105,9 @@ def format_context(
     else:
         callers, callees = _query_callers_callees(adapter, symbol_id, _TOP_N, scope=scope)
         n_callers, n_callees = _count_callers_callees(adapter, symbol_id, scope=scope)
+    may_call, may_run = _through_interfaces(adapter, symbol_id, scope, callers, callees)
+    callers, n_callers = [*callers, *({**c} for c in may_call)][:_TOP_N], n_callers + len(may_call)
+    callees, n_callees = [*callees, *({**c} for c in may_run)][:_TOP_N], n_callees + len(may_run)
     parts += _calls_section("Callers", callers, n_callers, "callers" in expanded, ": the callers tool lists them all.")
     parts += _calls_section("Callees", callees, n_callees, "callees" in expanded, ".")
 
@@ -233,12 +248,12 @@ def _query_callers_callees(
     cypher = (
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
         f"WHERE target.id = $sid AND r.type = 'CALLS'{caller_clause} "
-        "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, r.confidence, 'caller' "
+        "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, r.confidence, 'caller', r.metadata "
         "ORDER BY r.confidence DESC, caller.file_path, caller.start_line, caller.id LIMIT $lim "
         "UNION ALL "
         "MATCH (source:CodeNode)-[r2:CodeRelation]->(callee:CodeNode) "
         f"WHERE source.id = $sid AND r2.type = 'CALLS'{callee_clause} "
-        "RETURN callee.id, callee.name, callee.kind, callee.file_path, callee.start_line, r2.confidence, 'callee' "
+        "RETURN callee.id, callee.name, callee.kind, callee.file_path, callee.start_line, r2.confidence, 'callee', r2.metadata "
         "ORDER BY r2.confidence DESC, callee.file_path, callee.start_line, callee.id LIMIT $lim"
     )
     params: dict[str, Any] = {"sid": symbol_id, "lim": limit}
@@ -256,6 +271,7 @@ def _query_callers_callees(
             "file_path": r[3],
             "start_line": r[4],
             "confidence": r[5],
+            "called_at": places_at(r[5], r[7]),
         }
         if r[6] == "caller":
             callers.append(entry)
@@ -351,11 +367,55 @@ def _count_callers_callees(adapter: KuzuAdapter, symbol_id: str, scope: ScopeTyp
     return int(n_callers), int(n_callees)
 
 
+class _Possible(TypedDict):
+    """One that a call to the interface's method ``through`` may run, or that makes such a call."""
+
+    id: str
+    name: str
+    file_path: str
+    start_line: int | None
+    confidence: float
+    through: str
+    called_at: list[Place]
+
+
+def _through_interfaces(
+    adapter: KuzuAdapter | ServingGraph, symbol_id: str, scope: ScopeType, *listed: list[dict[str, Any]]
+) -> tuple[list[_Possible], list[_Possible]]:
+    """Who may run the symbol by a call to an interface's method, and what its own such calls may run, each with that method as
+    ``through`` and the places of these calls. Those that a call names are no part of it: where they are ``listed`` (callers,
+    callees), they learn these places, too."""
+    rows = _batch_query_callers(adapter, [symbol_id]) if called_through([symbol_id], fits_of(adapter)) else []
+    callers = [r for r in rows if r["via"] == "CALLS"]
+    runs = callee_rows(adapter, [symbol_id])
+    callees = [{**callee_entry(c)} for c in runs]
+    calls_it = {user: places for (user, _), places in places_of_users(adapter, [r for r in callers if "through" in r]).items()}
+    own = places_between(adapter, {method for c in runs for method in c.asked}, symbol_id)
+    calls: dict[str, list[Place]] = {}
+    for c in runs:
+        for method in c.asked:
+            calls.setdefault(c.id, []).extend(joined_places(no_surer(own.get((symbol_id, method, "CALLS"), ()), c.confidence)))
+    out = []
+    for found, places, entries in zip((callers, callees), (calls_it, calls), listed, strict=True):
+        for entry in entries:
+            entry["called_at"] = joined_places(sure_places(1.0, [*entry["called_at"], *places.get(entry["id"], ())]))
+        named = {r["id"] for r in found if "through" not in r}
+        possible: dict[str, _Possible] = {}
+        for r in sorted(found, key=stable_key):
+            if r["id"] not in named:
+                possible.setdefault(r["id"], _Possible(
+                    id=r["id"], name=r["name"], file_path=r["file_path"], start_line=r["start_line"], confidence=r["confidence"],
+                    through=r["through"], called_at=joined_places(sure_places(1.0, places.get(r["id"], ()))),
+                ))
+        out.append(filter_results_by_scope(list(possible.values()), scope, node_id_attr="id"))
+    return out[0], out[1]
+
+
 def _format_edge_list(edges: list[dict[str, Any]]) -> str:
-    """One bullet per edge: the name tools accept back (``Cart.add_item``) and file:line; doubtful edges marked."""
+    """One bullet per edge: the name tools accept back (``Cart.add_item``) and file:line; doubtful edges marked; and the lines
+    of the calls, in the file of the one who calls."""
     lines: list[str] = []
     for e in edges:
         ref = format_symbol_ref(qualified_name_of(e["id"], e["name"]), e["file_path"], e["start_line"])
-        conf = e.get("confidence")
-        lines.append(f"- {ref}" + (" (uncertain)" if conf is not None and conf < 0.8 else ""))
+        lines.append(f"- {ref}{how_called(e, e['called_at'])}")
     return "\n".join(lines)

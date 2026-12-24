@@ -26,12 +26,12 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 from tree_sitter import Node, Parser
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
@@ -41,6 +41,7 @@ from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
 from pipeline.ts_parser import is_hook_name
+from pipeline.ts_parser import unwrap_expression as _unwrap
 from pipeline.ts_recover import POSTFIX, parse_ts, prefixed
 from pipeline.ts_recover import called as _called
 from pipeline.ts_scopes import CLASSES as _CLASSES
@@ -58,6 +59,7 @@ logger = logging.getLogger(__name__)
 _REACT = frozenset({NodeKind.COMPONENT, NodeKind.HOOK})  # what may call a hook, by React's rules
 _BASES = {"extends_clause": EdgeType.EXTENDS, "extends_type_clause": EdgeType.EXTENDS, "implements_clause": EdgeType.IMPLEMENTS}
 _CAN_BE_BASE = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
+_NAMES_OF_CALLS = frozenset({"identifier", "shorthand_property_identifier", "super", "type_identifier"})
 _READS = frozenset({"identifier", "shorthand_property_identifier"})
 # Where a name is bound or passed through, and in which field it is used nevertheless.
 _BINDS = {
@@ -124,6 +126,25 @@ _MAX_OPEN = 60  # values that need one another, one inside the other
 
 def _text(node: Any) -> str:
     return node.text.decode("utf-8", errors="replace") if node is not None else ""
+
+
+class _Place(TypedDict):
+    """Where a call or use stands. ``call_at``: its name, line from 1 and column from 0 in characters; not there where none is written."""
+
+    call_line: int
+    call_at: NotRequired[list[int]]
+
+
+#: One use in the value of a module-level name: the symbol, or (file, name) that is none; how sure; where.
+_Use = tuple[str | tuple[str, str], float, _Place]
+#: Where a name is read, as it is found: the lines of a file that is not ASCII, and the row and column in bytes, both from 0.
+_Read = tuple[list[bytes] | None, tuple[int, int]]
+
+
+def _at(read: _Read) -> list[int]:
+    """The place that the graph stores: line from 1, column from 0 in characters."""
+    lines, (row, column) = read
+    return [row + 1, column if lines is None else len(lines[row][:column].decode("utf-8", errors="replace"))]
 
 
 @dataclass(eq=False)
@@ -204,14 +225,17 @@ class TsCallTracer:
         for n in graph.iter_nodes():
             if n.file_path.startswith("frontend/"):
                 self.nodes_by_file[n.file_path].append(n)
-        # (file, name) -> what its value is made with: symbols, and names that are none
-        self.built: dict[tuple[str, str], dict[str | tuple[str, str], float]] = defaultdict(dict)
-        self.reads: list[tuple[int, str, tuple[str, str]]] = []  # (line, user, (file, name)) of module-level names
+        # (file, name) -> each use in its value, how sure and where: of a symbol, or of a name that is none
+        self.built: dict[tuple[str, str], list[_Use]] = defaultdict(list)
+        self.behind: dict[tuple[str, str], dict[str, float]] = {}  # a name that is no symbol -> the symbols it is made with
+        # (user, (file, name) of a module-level name) -> where the user reads it. Most lead to no link, so the places wait until one does
+        self.reads: dict[tuple[str, tuple[str, str]], list[_Read]] = defaultdict(list)
         self.walked: set[str] = set()
-        self.pairs: set[tuple[str, str]] = set()
+        self.called: dict[tuple[str, str], list[Place]] = defaultdict(list)  # (caller, what it calls, renders or uses as a hook) -> where
+        self.used: list[tuple[_Place, str, str]] = []  # (where, user, constant) where a call uses the name of the constant
         for e in graph.iter_edges():
             if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
-                self.pairs.add((e.source_id, e.target_id))
+                self.called[e.source_id, e.target_id] += places_of(e.metadata)
         self.guessed_ways = self._guessed_ways()
         self.stats: Counter = Counter()
         self.requests = Requests(self)
@@ -556,13 +580,17 @@ class TsCallTracer:
                     todo += importers[path]
         return ways
 
-    def is_guess(self, m: Module, target: str) -> bool:
+    def is_guess(self, user: str, target: str) -> bool:
         """Whether a link into another package may go through an entry of which the source is only a guess."""
-        node = self.graph.get_node(target)
-        if node is None or not self.guessed_ways:
+        if not self.guessed_ways:
             return False
-        ends = m.path.removeprefix("frontend/"), node.file_path.removeprefix("frontend/")
-        return any(m.path in files and below(ends[1], home) and not below(ends[0], home) for home, files in self.guessed_ways.items())
+        source, node = self.graph.get_node(user), self.graph.get_node(target)
+        if source is None or node is None:
+            return False
+        ends = source.file_path.removeprefix("frontend/"), node.file_path.removeprefix("frontend/")
+        return any(
+            source.file_path in files and below(ends[1], home) and not below(ends[0], home) for home, files in self.guessed_ways.items()
+        )
 
     def resolve_export(self, m: Module, name: str) -> tuple | None:
         """What ``name`` exported by module ``m`` is: ("local", module, local name), ("ns", module), or ("package", specifier,
@@ -1297,15 +1325,15 @@ class TsCallTracer:
         walker.run()
         return walker
 
-    def _built(self, key: tuple[str, str]) -> dict[str | tuple[str, str], float]:
+    def _built(self, key: tuple[str, str]) -> list[_Use]:
         """What the value of a module-level name is made with. The graph keeps that for symbols only, so a file that an
         update leaves as it is gets walked for its other names; its own links are in the graph already."""
         m = self.module(key[0]) if key[0] not in self.walked else None
         if m is not None:
-            reads, self.reads = self.reads, []
+            reads, self.reads = self.reads, defaultdict(list)
             self._walk(m)
             self.reads = reads
-        return self.built.get(key, {})
+        return self.built.get(key, [])
 
     def _link_module_values(self) -> int:
         """``const api = make()`` runs when the module loads, so the file calls ``make``. The value depends on ``make``
@@ -1313,22 +1341,34 @@ class TsCallTracer:
         Where the value is no symbol (``export const { a } = make()``), its readers link to ``make`` themselves."""
         found: list[Edge] = []
 
-        def link(user: str, used: str, confidence: float, **more: Any) -> None:
-            if user != used and (user, used) not in self.pairs:
-                self.pairs.add((user, used))
-                metadata = {"language": "typescript", **more}
-                found.append(Edge(source_id=user, target_id=used, type=EdgeType.REFERENCES, confidence=confidence, metadata=metadata))
+        def link(user: str, used: dict[str, float], places: list[_Place], **more: Any) -> None:
+            """One link to each symbol, with all the places of one name but those where the user calls it: a call has a link of its own.
+            Of what a name is ``built_by``, none where the user calls it, too: these places do not name it."""
+            for symbol, sure in used.items():
+                calls = self.called.get((user, symbol))
+                here = places if not calls else [] if more else [place for place in places if places_of(place)[0] not in calls]
+                if user != symbol and here:
+                    each = in_order(at for place in here for at in places_of(place)) if len(here) > 1 else []
+                    metadata = {"language": "typescript", **here[0], **more, **({"places": each} if len(each) > 1 else {})}
+                    confidence = 0.5 if self.is_guess(user, symbol) else sure
+                    found.append(Edge(user, symbol, EdgeType.REFERENCES, confidence=confidence, metadata=metadata))
 
         for key in sorted(self.built):
             if (constant := self.constant(key)) is not None:
-                for used, confidence in self._made_with(key, set()).items():
-                    link(constant, used, confidence, **({} if used in self.constants else {"built_by": True}))
-        for line, user, key in self.reads:
-            if (constant := self.constant(key)) is not None:
-                link(user, constant, 1.0, call_line=line)
-            else:
-                for used, confidence in self._made_with(key, set()).items():
-                    link(user, used, confidence, call_line=line, built_by=True)
+                uses: dict[tuple[str | tuple[str, str], float], list[_Place]] = defaultdict(list)
+                for name, sure, place in self._built(key):
+                    uses[name, sure].append(place)
+                for (name, sure), places in uses.items():
+                    symbols = self._symbols(name, sure)
+                    link(constant, {s: c for s, c in symbols.items() if s in self.constants}, places)
+                    link(constant, {s: c for s, c in symbols.items() if s not in self.constants}, places, built_by=True)
+        for place, user, constant in self.used:
+            link(user, {constant: 1.0}, [place])
+        for (user, key), reads in self.reads.items():
+            constant = self.constant(key)
+            if used := {constant: 1.0} if constant is not None else self._symbols(key, 1.0):
+                places = [_Place(call_line=read[1][0] + 1, call_at=_at(read)) for read in reads]
+                link(user, used, places, **({} if constant is not None else {"built_by": True}))
         for e in found:
             self.graph.add_edge(e)
         return len(found)
@@ -1343,14 +1383,22 @@ class TsCallTracer:
         """The symbols the value of a module-level name is made with, through names that are no symbols."""
         seen.add(key)
         out: dict[str, float] = {}
-        for used, confidence in self._built(key).items():
-            if isinstance(used, str):
-                out[used] = confidence
-            elif (constant := self.constant(used)) is not None:
-                out[constant] = 1.0
-            elif used not in seen:
-                out.update(self._made_with(used, seen))
+        for used, sure, _ in self._built(key):
+            for symbol, confidence in self._symbols(used, sure, seen).items():
+                out[symbol] = max(confidence, out.get(symbol, 0.0))
         return out
+
+    def _symbols(self, used: str | tuple[str, str], sure: float, seen: set | None = None) -> dict[str, float]:
+        """A symbol that a value uses, or for a name that is none the symbols behind it; *seen*: the names on the way here."""
+        if isinstance(used, str):
+            return {used: sure}
+        if (constant := self.constant(used)) is not None:
+            return {constant: 1.0}
+        if seen is None:  # read once, however often the name is used
+            if used not in self.behind:
+                self.behind[used] = self._made_with(used, set())
+            return self.behind[used]
+        return self._made_with(used, seen) if used not in seen else {}
 
     def _link_constructors(self) -> None:
         """A class that is constructed runs its own constructor or the nearest base's: one ``constructor_init`` link
@@ -1438,10 +1486,12 @@ def _then(value: tuple, step: str) -> tuple:
     return ("package", specifier, way + step if step == "()" else step if way == "*" else f"{way}.{step}")
 
 
-def _unwrap(node: Any) -> Any:
-    from pipeline.ts_parser import unwrap_expression
-
-    return unwrap_expression(node)
+def _written_name(named: Any) -> Any:
+    """The name at the end of ``save`` and ``a.save``; None for an expression that ends in none: ``(a || b)()``."""
+    named = _unwrap(named)
+    if named is not None and named.type == "member_expression":
+        return named.child_by_field_name("property")
+    return named if named is not None and named.type in _NAMES_OF_CALLS else None
 
 
 def _cast(expr: Any) -> tuple[Any, Any]:
@@ -1738,7 +1788,9 @@ class _Walker:
         self.pending: dict[tuple[int, int], list[Any]] = {}
         self.edges: list[Edge] = []
         self.names: list[str | None] = []  # constants whose name the current call uses for the function they hold
-        self.possible: list[tuple[int, str, str]] = []  # (line, caller, target) where only the compiler can choose
+        self.possible: list[tuple[_Place, str, str]] = []  # (where, caller, target) where only the compiler can choose
+        source = m.tree.root_node.text or b""
+        self.lines = None if source.isascii() else source.split(b"\n")
         spans = []
         for n in tracer.nodes_by_file.get(m.path, ()):
             if n.kind in _SPAN_KINDS and n.start_line:
@@ -1788,23 +1840,28 @@ class _Walker:
             site = self.callee(site) if site.type == "call_expression" else site.named_children[0]
         return site.start_point[0] + 1
 
-    def edge(self, site: Any, target: str | None, tier: str, kind: str, etype: EdgeType = EdgeType.CALLS) -> None:
+    def place(self, site: Any, named: Any) -> _Place:
+        """The line on which a call or use starts, and where the name of what it calls is written: line and column, in characters."""
+        place: _Place = {"call_line": self.line_of(site)}
+        if (name := _written_name(named)) is not None:
+            place["call_at"] = _at((self.lines, name.start_point))
+        return place
+
+    def edge(self, site: Any, named: Any, target: str | None, tier: str, kind: str, etype: EdgeType = EdgeType.CALLS) -> None:
+        """One link for one call; *named*: what is called, as it is written."""
         if target is None:
             return
-        line = self.line_of(site)
-        caller = self.owner(line)
+        place = self.place(site, named)
+        caller = self.owner(place["call_line"])
         for built in self.building:
-            self.tr.built[self.m.path, built][target] = 0.8 if tier == "receiver_method" else 1.0
-        for name in self.names:
-            if name is not None and (caller, name) not in self.tr.pairs:
-                self.tr.pairs.add((caller, name))
-                metadata = {"call_line": line, "language": "typescript"}
-                self.edges.append(Edge(source_id=caller, target_id=name, type=EdgeType.REFERENCES, metadata=metadata))
-        if caller == target or (caller, target) in self.tr.pairs:
+            self.tr.built[self.m.path, built].append((target, 0.8 if tier == "receiver_method" else 1.0, place))
+        if self.names:
+            self.tr.used += [(place, caller, name) for name in self.names if name is not None]
+        if caller == target:
             return
-        self.tr.pairs.add((caller, target))
+        self.tr.called[caller, target] += places_of(place)
         conf = 0.8 if tier == "receiver_method" else 1.0
-        if self.tr.is_guess(self.m, target):
+        if self.tr.is_guess(caller, target):
             conf, kind = 0.5, "possible"
         self.edges.append(
             Edge(
@@ -1812,7 +1869,7 @@ class _Walker:
                 target_id=target,
                 type=etype,
                 confidence=conf,
-                metadata={"resolution_tier": tier, "call_line": line, "call_kind": kind, "language": "typescript"},
+                metadata={"resolution_tier": tier, **place, "call_kind": kind, "language": "typescript"},
             )
         )
         self.tr.stats[f"{kind}:{tier}"] += 1
@@ -2102,7 +2159,8 @@ class _Walker:
             self._bound[name, ""] = self.tr.bind_module_name(self.m, name)
         b = self._bound[name, ""]
         if b is not None and b[0] == "ns" and parent.type == "member_expression":
-            member = _text(parent.child_by_field_name("property"))
+            node = parent.child_by_field_name("property")
+            member = _text(node)
             if (name, member) not in self._bound:
                 self._bound[name, member] = self.tr.resolve_export(b[1], member)
             b = self._bound[name, member]
@@ -2111,10 +2169,10 @@ class _Walker:
         used = (b[1].path, b[2])
         for built in self.building:
             if (self.m.path, built) != used:
-                self.tr.built[self.m.path, built][used] = 1.0
+                self.tr.built[self.m.path, built].append((used, 1.0, self.place(node, node)))
         if self.functions or not any(self.tr.constant((self.m.path, built)) for built in self.building):
-            line = node.start_point[0] + 1
-            self.tr.reads.append((line, self.owner(line), used))
+            at = node.start_point
+            self.tr.reads[self.owner(at[0] + 1), used].append((self.lines, at))
 
     def visit(self, node: Any, depth: int) -> None:
         t = node.type
@@ -2659,7 +2717,7 @@ class _Walker:
             c = self.cls()
             base = self.tr.base_of(c) if c is not None else None
             if base is not None:
-                self.edge(node, base.node_id, self._tier(base.module), "super")
+                self.edge(node, fn, base.node_id, self._tier(base.module), "super")
             return
         if fn.type == "member_expression":
             prop = _text(fn.child_by_field_name("property"))
@@ -2667,7 +2725,7 @@ class _Walker:
             if prop in ("call", "apply") and obj is not None:
                 target, tier = self._resolved(_unwrap(obj))
                 if target is not None and self.kinds.get(target, NodeKind.FUNCTION) != NodeKind.CLASS:
-                    self.edge(node, target, tier, "call")
+                    self.edge(node, obj, target, tier, "call")
                     return
             ot = self.infer(obj)
             if ot and prop in {"elem": builtin.ARRAY_CALLBACKS, "map": builtin.MAP_CALLBACKS}.get(ot[0], ()):
@@ -2679,7 +2737,7 @@ class _Walker:
         target, tier = self._resolved(fn)
         if target is not None:
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
-            self.edge(node, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
+            self.edge(node, fn, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
             if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
                 self.tr.requests.call(self, node, _arguments(node))
             return
@@ -2692,31 +2750,33 @@ class _Walker:
             found = [self.member(option, prop)[0] for option in ot[1]]
         elif fn.type == "member_expression" and ot and ot[0] == "class":
             found += self.tr.choices(ot[1], prop)
-        self.may_run(node, found)
+        self.may_run(node, fn, found)
 
-    def may_run(self, site: Any, targets: list[str | None]) -> None:
-        """Notes what a call may run: one of several, or something that is not known."""
-        line = self.line_of(site)
-        for target in targets:
-            if target is not None:
-                self.possible.append((line, self.owner(line), target))
+    def may_run(self, site: Any, named: Any, found: list[str | None]) -> None:
+        """Notes what a call may run: one of several, or something that is not known. *named*: what is called, as it is written."""
+        targets = [target for target in dict.fromkeys(found) if target is not None]
+        if targets:
+            place = self.place(site, named)
+            for target in targets:
+                self.possible.append((place, self.owner(place["call_line"]), target))
                 for built in self.building:
-                    self.tr.built[self.m.path, built].setdefault(target, 0.5)
+                    self.tr.built[self.m.path, built].append((target, 0.5, place))
 
     def new(self, node: Any) -> None:
         self.names = []
-        c = self.class_value(_unwrap(node.child_by_field_name("constructor")))
+        made = _unwrap(node.child_by_field_name("constructor"))
+        c = self.class_value(made)
         if c is not None and c.node_id is not None:
-            self.edge(node, c.node_id, self._tier(c.module), "new")
+            self.edge(node, made, c.node_id, self._tier(c.module), "new")
         elif c is None:
             self.tr.requests.new(self, node, _arguments(node))
 
     def link_possible(self) -> None:
-        """One uncertain link to each method the call may run, unless the caller surely calls it elsewhere."""
-        for line, caller, target in self.possible:
-            if caller != target and (caller, target) not in self.tr.pairs:
-                self.tr.pairs.add((caller, target))
-                metadata = {"resolution_tier": "receiver_method", "call_line": line, "call_kind": "possible", "language": "typescript"}
+        """One uncertain link to each method a call may run."""
+        for place, caller, target in self.possible:
+            if caller != target:
+                self.tr.called[caller, target] += places_of(place)
+                metadata = {"resolution_tier": "receiver_method", **place, "call_kind": "possible", "language": "typescript"}
                 self.edges.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=0.5, metadata=metadata))
 
     def jsx(self, node: Any) -> None:
@@ -2725,18 +2785,20 @@ class _Walker:
             return
         target, tier = self._resolved(name) if name.type in ("identifier", "member_expression") else (None, "")
         if target is not None:
-            self.edge(node, target, tier, "jsx", EdgeType.RENDERS)
+            self.edge(node, name, target, tier, "jsx", EdgeType.RENDERS)
 
 
 def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None) -> dict:
     """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``)."""
     if not frontend_root or not Path(frontend_root).exists():
         return {}
+    from pipeline.languages.ts_public_api import mark_public_api  # it reads this module's tables
     from pipeline.ts_parser import PARSED
 
     tracer = TsCallTracer(graph, Path(frontend_root))
     try:
         added = tracer.run(changed_files)
+        mark_public_api(tracer)
     finally:
         PARSED.clear()  # trees are only shared within one build
         from pipeline import ts_import_resolver as tsr

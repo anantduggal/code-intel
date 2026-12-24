@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code_intel.review import cited
+from code_intel.review import cited, severity
 from code_intel.review.backend import UnreadAnswer
 from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files
@@ -343,7 +343,7 @@ def _anthropic_complete(prompt: str, model: str) -> str:
 REVIEW_MODEL = "claude-opus-5-5"
 
 #: Issues the review asks for at least, each with an honest confidence: a reviewer that stops at its first problem
-#: misses the second. The low-confidence ones are listed last.
+#: misses the second. The answer lists the worst first.
 FILL_TO = 5
 
 ISSUES = """You are reviewing a code change before it merges{intro} Find the bugs this change introduces: code that \
@@ -351,9 +351,8 @@ will fail, or behaviour that is now wrong for some input, caller or state.
 
 First, before any issue, walk the changed functions, the riskiest first, at most {walk}, and write each down in \
 "walk": what the callers {callers}, and its tests, pass it and rely on getting back (values, None, empty, exceptions, \
-order, state left behind); what the new code returns, raises, mutates or requires differently from the old, also \
-through the functions it calls, followed two or three calls down; and which caller, invariant or stored state that \
-difference breaks, or "nothing". If checks are listed at the end of this prompt, ask them in the walk too. Then \
+order, state left behind);{reach} what the new code returns, raises, mutates or requires differently from the old, also \
+through the functions it calls, followed two or three calls down; and {broken} If checks are listed at the end of this prompt, ask them in the walk too. Then \
 report the issues: each break the walk found, and any other problem it did not reach.
 
 Report a problem only when all of these hold:
@@ -375,27 +374,37 @@ problems in this change until you have {fill}, each with its honest confidence (
 than {fill} only if the change cannot fail in more ways.{graph}
 
 Answer with one JSON object and nothing else{one_line}, "walk" first:
-{{"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", \
-"now": "<what differs now, and through which callee>", "breaks": "<the caller, invariant or state it breaks, or \
-nothing>"}}], "issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
-"symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
-"confidence": <0-10>, "new": <true, or false when the base already had it>, \
+{{"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", {reaches}\
+"now": "<what differs now, and through which callee>", "breaks": {breaks}}}], "issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
+"symbol": "<function or class>", "what": "<ONE sentence: the worst that goes wrong, and for which input or \
+caller (an ordinary one, if there is one)>", \
+{severity_key}"confidence": <0-10>, "new": <true, or false when the base already had it>, \
 "evidence": [{evidence}], \
 "fix": "<one sentence>"}}]{design_schema}}}
 Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable assumption \
-about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it; \
-it is listed last). {how} List the issues most severe and most \
-certain first{most}.{design_ask} If nothing is wrong, "issues" is []."""
+about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it). \
+{how} {severity_ask}{design_ask} If nothing is wrong, "issues" is []."""
 
 #: How the evidence is written: the code copied, or (*short*, for a model that opens the files itself) its place alone,
-#: in an answer without line breaks. Both spare the model words that the program does not need.
+#: in an answer without line breaks. Both spare the model words that the program does not need. The short form also has the
+#: walk name every kind of input, state and order that can reach a function, and then every way the change breaks it for these:
+#: with room for one break a function, a model that has found one goes on to the next function, and it never asks about a kind
+#: that it did not name.
 _COPY = "Copy evidence from {source}, with their paths and lines."
 _COPIED = {
+    "reach": "",
+    "reaches": "",
+    "broken": 'which caller, invariant or stored state that difference breaks, or "nothing".',
+    "breaks": '"<the caller, invariant or state it breaks, or nothing>"',
     "one_line": "",
     "evidence": '{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", '
     '"text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}',
 }
 _SHORT = {
+    "reach": " every kind of input, state and order that can reach it, a few words each;",
+    "reaches": '"reach": ["<one kind of input, state or order>", "<the next>"], ',
+    "broken": "for each of these kinds, every way that difference breaks a caller, an invariant or stored state, one line each.",
+    "breaks": '["<one way it breaks, and which caller, invariant or state>", "<the next way>"]',
     "one_line": ", all on one line without line breaks or indents",
     "evidence": f"{cited.PLACE}, ...",
     "how": cited.HOW.format(source="the diff above"),
@@ -449,8 +458,8 @@ def issues_prompt(
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     parts = _WITH[facts] | (_SHORT if short else _COPIED) | (asked if design else _NO_DESIGN)
-    most = "" if max_issues is None else f", at most {max_issues}"
-    text = ISSUES.format(most=most, fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, **parts)
+    parts |= {"severity_key": severity.KEY, "severity_ask": severity.ask(max_issues)}
+    text = ISSUES.format(fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text
@@ -516,9 +525,10 @@ def parse_walk(text: str) -> list[dict[str, Any]]:
 
 
 def _breaks(step: dict[str, Any]) -> bool:
-    """Whether a walk step names something the change breaks (not empty, not "nothing" or "none")."""
-    said = str(step.get("breaks") or "").strip()
-    return bool(said) and not re.match(r"\W*(?:nothing|none)\b|\W*no\W*$", said, re.I)
+    """Whether a walk step names something the change breaks (not empty, not "nothing" or "none"), alone or in a list."""
+    breaks = step.get("breaks")
+    said = [str(b or "").strip() for b in (breaks if isinstance(breaks, list) else [breaks])]
+    return any(b and not re.match(r"\W*(?:nothing|none)\b|\W*no\W*$", b, re.I) for b in said)
 
 
 _LISTS = ("issues", "findings", "comments", "bugs")  # the key an answer's list of problems may have
@@ -657,7 +667,7 @@ def issues_pass(
     say: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
-    control): every draw's, each place once (the first draw's wording). ``design`` (with facts): also every draw's
+    control): every draw's. ``design`` (with facts): also every draw's
     design notes. *checks*: the routed review skills (:func:`code_intel.review.skills.section`); the plain control gets
     none. *graph_tools*: the model has code-intel's graph as tools, and the backend's note
     (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
@@ -760,20 +770,18 @@ def issues_pass(
         timings["model_s"] = time.perf_counter() - start
     _say_unread(report, whole, answers)
     for draw in answers:
-        before, steps = [*out.issues], []
+        steps: list[dict[str, Any]] = []
         told: list[list[dict[str, Any]]] = []
         for answer in (a for a in draw if isinstance(a, str)):
             told.append([cited.placed(c, lines_of) if lines_of else c for c in parse_issues(answer)])
             out.design += parse_design(answer) if design else []
             steps += parse_walk(answer)
-        # each part of the change lists its worst problem first: the first of every part, then the second of every part
-        mine: list[tuple[int, dict[str, Any]]] = []
-        for claims in itertools.zip_longest(*told):
-            for part, c in enumerate(claims):
-                if c is None or any(_near(c, d) for d in before) or any(n != part and _same_claim(c, d) for n, d in mine):
-                    continue  # two parts seldom name one problem
-                mine.append((part, c))
-        out.issues += [c for _, c in mine]
+        # each part of the change lists its worst problem first: the first of every part, then the second of every part. Two parts can say
+        # the same in the same words. Whatever differs stands by itself: that one is old and one new, say, nobody has looked at yet
+        mine: dict[tuple[object, ...], dict[str, Any]] = {}
+        for c in (c for claims in itertools.zip_longest(*told) for c in claims if c is not None):
+            mine.setdefault((c["path"], c["line"], c["what"], severity.said(c.get("severity")), c.get("new") is False), c)
+        out.issues += mine.values()
         out.walk += steps
         walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in steps])
     # proof the model walked the changed functions before its issues: per draw, the places it walked (a "!" where it
@@ -811,24 +819,6 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
         if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text)
     ][:DEPENDS_CAP]
     return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
-
-
-def _same_claim(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """One problem named by two parts of one change: the same line, and at least half of the shorter list of places they show for it,
-    that line left out; or neither shows another place."""
-    if a["path"] != b["path"] or a["line"] != b["line"]:
-        return False
-    pa, pb = (
-        {(e.get("path"), e.get("line")) for e in c.get("evidence") or [] if isinstance(e, dict) and e.get("path")}
-        - {(c["path"], c["line"])}
-        for c in (a, b)
-    )
-    shared = len(pa & pb)
-    return (shared > 0 and 2 * shared >= min(len(pa), len(pb))) or not (pa or pb)
-
-
-def _near(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    return a["path"] == b["path"] and abs((a["line"] or 0) - (b["line"] or 0)) <= NEAR_LINES
 
 
 def _int(v: Any) -> int | None:

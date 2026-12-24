@@ -14,7 +14,7 @@ import kuzu
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.cypher_conditions import with_safe_conditions
-from code_intel.graph import KnowledgeGraph, outranks
+from code_intel.graph import KnowledgeGraph, one_for_each_pair
 from code_intel.models import Edge, GraphDelta, Node
 
 logger = logging.getLogger(__name__)
@@ -227,19 +227,10 @@ class KuzuAdapter:
             del node_table  # COPY resolves this local by name. Free it before the next batch.
 
     def _copy_edges(self, edges: Iterable[Edge], node_ids: set[str]) -> int:
-        """Keep one edge per triple, as ``outranks`` ranks them."""
+        """Keep one edge per triple (``one_for_each_pair``)."""
         import pyarrow as pa
 
-        best: dict[tuple[str, str, EdgeType], Edge] = {}
-        dangling = 0
-        for edge in edges:
-            if edge.source_id not in node_ids or edge.target_id not in node_ids:
-                dangling += 1
-                continue
-            key = (edge.source_id, edge.target_id, edge.type)
-            previous = best.get(key)
-            if previous is None or outranks(edge, previous):
-                best[key] = edge
+        best, dangling, _ = one_for_each_pair(edges, node_ids)
         if dangling:
             logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
 

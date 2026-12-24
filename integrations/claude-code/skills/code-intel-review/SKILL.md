@@ -11,7 +11,7 @@ graph knows those exactly. This skill makes every reviewer start from those fact
 
 ## 0. Inputs
 
-- The range. A PR: `BASE...HEAD` (merge base, what the PR shows). A branch: `main...HEAD`. Uncommitted work: no range.
+- The range. A PR: `BASE...HEAD` (merge base, what the PR shows). A branch: `main...HEAD`. All of this branch's work, committed or not: no range. Uncommitted work alone: `HEAD`.
 - What the change is for (the PR description, the task). Keep it next to you; every finding is judged against it.
 
 ## 1. Graph checks first (always; seconds on a mid-size repository, the base side is cached)

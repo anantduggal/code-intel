@@ -1,0 +1,2 @@
+Go links follow types and builds: uses of types and of functions as values, a call through an interface in two steps, and
+what dead code needs. The same source has more links, and generated files are read.

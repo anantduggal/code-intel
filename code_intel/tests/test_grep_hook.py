@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -18,6 +23,7 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from code_intel.tests.differential import Repo, build
 from pipeline.symbol_table import SymbolTable
 
 HOOK = Path(gh.__file__)
@@ -156,32 +162,254 @@ def test_index_is_built_from_the_published_revision_and_goes_stale_on_the_next(t
     assert gh.graph_pickle(str(db)) == str(state / "graphs" / REV2 / "graph.pickle")
 
 
-def test_hook_never_uses_the_graph_for_an_edited_file(tmp_path):
+def test_hook_says_nothing_when_the_graph_cannot_follow_an_edit(tmp_path):
+    """No git repository: nothing can bring this graph up to date, and what it says of the file is wrong by two lines."""
     repo, db = _repo(tmp_path)
     idx = Path(build_index(db, repo)["index"])
-    # two lines inserted on top: line 9 is now the self.fail call; the graph's line 7 is something else
+    hit = "pkg/types.py:9:        self.fail('bad')\n"
+    assert _hook(repo, idx, hit, pattern="fail")
     (repo / "pkg" / "types.py").write_text("import os\n\n" + TYPES)
-    text = _hook(repo, idx, "pkg/types.py:9:        self.fail('bad')\n", pattern="self")
-    assert "9: in Choice.convert (file edited since the graph was built; callee not resolved)" in text
-    assert "ParamType.fail" not in text
+    log = tmp_path / "hook.log"
+    assert _hook(repo, idx, hit, pattern="fail", log=log) == ""
+    assert json.loads(log.read_text())["behind"] is True
 
 
-@pytest.mark.parametrize("target", ["../moved.py", "../other/pkg/types.py", "beside/pkg/types.py"])
-@pytest.mark.parametrize("folder", [True, False])
-def test_hook_names_nothing_of_an_edited_file_behind_a_link(tmp_path, target, folder):
-    """The graph can cover several repositories in one folder: a link to the one beside (beside/) leads out too."""
-    repo, db = _repo(tmp_path)
-    idx = Path(build_index(db, repo)["index"])
-    there = repo / target
-    there.parent.mkdir(parents=True, exist_ok=True)
-    there.write_text("import os\n\n" + TYPES)
-    (repo / "pkg" / "types.py").unlink()
-    if folder and there.name == "types.py":
-        (repo / "pkg").rmdir()
-        (repo / "pkg").symlink_to(there.parent)
-    else:
-        (repo / "pkg" / "types.py").symlink_to(there)
-    assert "in Choice.convert" not in _hook(repo, idx, "pkg/types.py:9:        self.fail('bad')\n", pattern="self")
+@pytest.fixture
+def built(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Repo, Path]:
+    """A repository with its graph and index, as ``code-intel build`` and ``setup --grep-hook`` leave them."""
+    for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
+        monkeypatch.delenv(key, raising=False)
+    repo = Repo(tmp_path / "repo")
+    repo.write(".gitignore", ".code-intel/\n")
+    repo.write("pkg/types.py", TYPES)
+    repo.write("notes.json", "{}\n")
+    repo.commit("types")
+    db = repo.path / ".code-intel" / "graph.db"
+    build(repo.path, db, incremental=False)
+    return repo, Path(build_index(db, repo.path)["index"])
+
+
+def _edited(repo: Repo) -> None:
+    repo.write("pkg/types.py", "import os\n\n" + TYPES.replace("def convert", "def change"))
+
+
+def _committed(repo: Repo) -> None:
+    _edited(repo)
+    repo.commit("change")
+
+
+def _added(repo: Repo) -> None:
+    repo.write("pkg/more.py", "from pkg.types import Choice\n\n\ndef more(c: Choice):\n    c.fail('x')\n")
+    repo.git("add", "-A")
+
+
+def _built(repo: Repo) -> None:
+    _edited(repo)
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=True)
+
+
+@pytest.mark.parametrize(
+    ("change", "caller"),
+    [
+        (_edited, "Choice.change (pkg/types.py:9)"),
+        (_committed, "Choice.change (pkg/types.py:9)"),
+        (_added, "more (pkg/more.py:5)"),
+        (_built, "Choice.change (pkg/types.py:9)"),
+    ],
+)
+def test_hook_answers_for_the_code_as_it_is(built: tuple[Repo, Path], change: Callable[[Repo], None], caller: str) -> None:
+    repo, idx = built
+    assert "Choice.convert (pkg/types.py:7)" in _hook(repo.path, idx, "")
+    change(repo)
+    assert caller in _hook(repo.path, idx, "")
+    assert not gh.Index(str(idx), str(repo.path)).behind()
+
+
+@pytest.mark.parametrize("from_before", [False, True], ids=["", "with an index from before"])
+@pytest.mark.parametrize("how", ["moved", "copied"])
+def test_hook_answers_in_a_project_that_was_moved_or_copied(built: tuple[Repo, Path], how: str, from_before: bool) -> None:
+    repo, idx = built
+    if from_before:
+        with sqlite3.connect(idx) as con:
+            con.execute("UPDATE meta SET v = ? WHERE k = 'db'", (str(repo.path / ".code-intel" / "graph.db"),))
+            con.execute("UPDATE meta SET v = '1' WHERE k = 'format'")
+    there = repo.path.parent / "there"
+    shutil.copytree(repo.path, there, symlinks=True) if how == "copied" else shutil.move(repo.path, there)
+    moved = there / idx.relative_to(repo.path)
+    assert "Choice.convert (pkg/types.py:7)" in _hook(there, moved, "")
+    (there / "pkg/types.py").write_text("import os\n\n" + TYPES.replace("def convert", "def change"))
+    assert "Choice.change (pkg/types.py:9)" in _hook(there, moved, "")
+    if how == "copied":
+        assert "Choice.convert (pkg/types.py:7)" in _hook(repo.path, idx, "")
+
+
+def test_hook_asks_for_no_update_when_nothing_changed(built: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, idx = built
+    os.utime(repo.path / "pkg/types.py")  # the same text, written again
+    repo.git("add", "-A")
+    monkeypatch.setattr(gh, "bring_up_to_date", lambda *_args: pytest.fail("nothing changed"))
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo.path))
+    grep = {
+        "tool_name": "Grep",
+        "cwd": str(repo.path),
+        "tool_input": {"pattern": "fail"},
+        "tool_response": {"mode": "content", "content": ""},
+    }
+    assert "Choice.convert" in gh.annotate(grep, str(idx))[0]
+
+
+def test_no_grep_waits_for_a_language_whose_update_takes_long(built: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, idx = built
+    cart = "package cart\n\nfunc total() int { return 1 }\n\nfunc order() int { return total() + tax() }\n"
+    repo.write("cart/cart.go", cart)
+    repo.write("cart/more.go", "package cart\n\nfunc more() int { return total() }\n\nfunc tax() int { return 2 }\n")
+    repo.write("cart/both.go", "package cart\n\nfunc both() int { return total() + tax() }\n")
+    repo.commit("go")
+    db = repo.path / ".code-intel" / "graph.db"
+    build(repo.path, db, incremental=False)
+    build_index(db, repo.path)
+    hits = "cart/cart.go:5:func order\ncart/more.go:3:func more\n"
+    said = _hook(repo.path, idx, hits, pattern="total")
+    assert "5: def order" in said and "3: def more" in said and "cart/cart.go:total (Function, line 3)" in said
+    repo.write("cart/cart.go", "// Every line has moved.\n" + cart)
+    repo.write("cart/new.go", "package cart\n")
+    with monkeypatch.context() as nothing:
+        nothing.setattr(gh, "_begin", lambda *_args: pytest.fail("nobody waits for this"))
+        assert not gh.Index(str(idx), str(repo.path)).behind()
+    said = _hook(repo.path, idx, hits, pattern="total")
+    assert "3: def more" in said and "5: " not in said and "cart/cart.go:" not in said  # what stands in its lines now is not known
+    said = _hook(repo.path, idx, hits, pattern="tax")
+    assert "cart/more.go:tax (Function, line 5)" in said and "both (cart/both.go:3)" in said and "cart/cart.go:" not in said
+    _edited(repo)
+    assert "Choice.change (pkg/types.py:9)" in _hook(repo.path, idx, "")
+    assert not gh.Index(str(idx), str(repo.path)).behind()
+
+
+@pytest.fixture
+def started(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen]:
+    """The updates that the hook starts."""
+    updates, start = [], subprocess.Popen
+
+    def note(command, **options):
+        update = start(command, **options)
+        if "code_intel.agent.grep_index" in command:
+            updates.append(update)
+        return update
+
+    monkeypatch.setattr(subprocess, "Popen", note)
+    monkeypatch.setattr(gh, "WAIT_S", 60)
+    return updates
+
+
+def _greps(repo: Repo, idx: Path, count: int = 4) -> tuple[list[threading.Thread], list[bool]]:
+    """Several Greps at once, and what each was told."""
+    said: list[bool] = []
+    index = gh.Index(str(idx), str(repo.path))
+    asked = [threading.Thread(target=lambda: said.append(gh.bring_up_to_date(index, str(idx)))) for _ in range(count)]
+    for thread in asked:
+        thread.start()
+    return asked, said
+
+
+def test_greps_that_run_together_share_one_update(built: tuple[Repo, Path], started: list[subprocess.Popen]) -> None:
+    repo, idx = built
+    _edited(repo)
+    asked, said = _greps(repo, idx)
+    for thread in asked:
+        thread.join(90)
+    assert said == [True] * 4 and len(started) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="there the update takes the lock itself")
+@pytest.mark.parametrize("dies", [True, False], ids=["it is killed", "it ends without having done anything"])
+def test_whoever_waits_for_an_update_that_leaves_shares_the_next_one(
+    built: tuple[Repo, Path], started: list[subprocess.Popen], dies: bool
+) -> None:
+    """While the one before lives nobody starts another, and none that comes after it is taken for it."""
+    repo, idx = built
+    _edited(repo)
+    held = gh.hold(str(idx.with_suffix(".refreshing")))
+    assert held is not None
+    before = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE, pass_fds=(held,))
+    os.close(held)
+    asked, said = _greps(repo, idx)
+    time.sleep(0.5)
+    assert not started and not said
+    if dies:
+        before.kill()
+    before.communicate(b"\n")
+    for thread in asked:
+        thread.join(90)
+    assert said == [True] * 4 and len(started) == 1
+
+
+def test_an_update_that_is_killed_is_begun_again(built: tuple[Repo, Path], started: list[subprocess.Popen]) -> None:
+    repo, idx = built
+    _edited(repo)
+    asked, said = _greps(repo, idx)
+    while not started:
+        time.sleep(0.01)
+    started[0].kill()
+    for thread in asked:
+        thread.join(90)
+    assert said == [True] * 4 and len(started) == 2
+
+
+def test_an_update_that_fails_is_not_begun_again_by_those_that_waited(built: tuple[Repo, Path], started: list[subprocess.Popen]) -> None:
+    repo, idx = built
+    _edited(repo)
+    (repo.path / ".code-intel.toml").write_text("[exclude]\npatterns = 3\n")
+    asked, said = _greps(repo, idx)
+    for thread in asked:
+        thread.join(90)
+    assert said == [False] * 4 and len(started) == 1
+    (repo.path / ".code-intel.toml").unlink()
+    assert gh.bring_up_to_date(gh.Index(str(idx), str(repo.path)), str(idx)) and len(started) == 2
+
+
+def test_a_file_that_went_and_came_back(built: tuple[Repo, Path]) -> None:
+    """git names it all the time, and an index made meanwhile has no row for what it holds."""
+    repo, idx = built
+    repo.write("pkg/use.py", "from pkg.types import Choice\n\n\ndef use(c: Choice):\n    c.fail('x')\n")
+    repo.commit("use")
+    assert "use (pkg/use.py:5)" in _hook(repo.path, idx, "")
+    (repo.path / "pkg/use.py").unlink()
+    assert "use (pkg/use.py:5)" not in _hook(repo.path, idx, "")
+    repo.git("checkout", "-q", "--", "pkg/use.py")
+    assert "use (pkg/use.py:5)" in _hook(repo.path, idx, "")
+
+
+@pytest.mark.parametrize("named", ["1", "2", gh.SCHEMA.replace("sha256", "sha1")], ids=["1", "2", "by its tables"])
+def test_an_index_with_other_tables_is_made_again(built: tuple[Repo, Path], named: str) -> None:
+    """Whatever number the version that wrote it had counted to."""
+    repo, idx = built
+    with sqlite3.connect(idx) as con:
+        con.execute("ALTER TABLE files RENAME COLUMN sha256 TO sha1")
+        con.execute("UPDATE meta SET v = ? WHERE k = 'format'", (named,))
+    assert "Choice.convert (pkg/types.py:7)" in _hook(repo.path, idx, "")
+
+
+def test_a_grep_in_a_folder_beside_the_project(built: tuple[Repo, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent can have several folders open: the hook still speaks of its own project, and has nothing to update."""
+    repo, idx = built
+    monkeypatch.setattr(gh, "bring_up_to_date", lambda *_args: pytest.fail("nothing changed"))
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo.path))
+    grep = {
+        "tool_name": "Grep",
+        "cwd": str(tmp_path),
+        "tool_input": {"pattern": "fail"},
+        "tool_response": {"mode": "content", "content": ""},
+    }
+    assert "Choice.convert" in gh.annotate(grep, str(idx))[0]
+
+
+def test_hook_gives_up_in_time_and_the_next_grep_has_it(built: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, idx = built
+    _edited(repo)
+    monkeypatch.setattr(gh, "WAIT_S", 0)
+    assert not gh.bring_up_to_date(gh.Index(str(idx), str(repo.path)), str(idx))
+    monkeypatch.setattr(gh, "WAIT_S", 60)
+    assert gh.bring_up_to_date(gh.Index(str(idx), str(repo.path)), str(idx))
 
 
 def test_hook_is_silent_when_it_has_nothing_to_say_or_fails(tmp_path):

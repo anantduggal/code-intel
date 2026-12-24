@@ -66,7 +66,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   ([Frameworks](docs/frameworks.md)).
 - **Fresh:** every build publishes a new graph revision atomically. A failed build leaves the last one current, and
   running servers switch to a new revision on their next request, with no restart. `--incremental` rebuilds only
-  what changed. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
+  what changed, and a question does that first when Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
   when the graph falls too far behind. `code-intel check` validates graph invariants
   ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
@@ -147,7 +147,7 @@ These keep the optional `scope` parameter (`fe` / `be` / null).
 | `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |
 | `overview` | What is this part of the codebase? A folder's, file's or community's entry points, hubs, dependencies both ways and packages, counted from the graph ([docs](docs/overview.md)) |
 | `changes` | What changed in and around a symbol, a file or a folder since a date or a ref: the commits (PRs and reasons), the symbols changed with lines added and removed, and a symbol's callers and callees that changed too ([docs](docs/changes.md)) |
-| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test / vitest command that runs them ([docs](docs/tests-for.md)) |
+| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test command that runs them, in JavaScript and TypeScript the project's own ([docs](docs/tests-for.md)) |
 | `review_skills` | Which review skills apply to this change? The skills whose triggers fire on a ref, with where and why, one line each ([docs](docs/review.md)) |
 | `review_skill` | What does a review skill check? One skill's checks and the views it reads ([docs](docs/review.md)) |
 | `review_view` | What does a view show for this symbol? One view of one symbol of the change, by the review's fact ids ([docs](docs/review.md)) |
@@ -185,4 +185,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Run the tests with `uv run --extra dev p
 
 ## License
 
-MIT
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): free for everyone except Anthropic. You can use code-intel with any agent you
+like, Claude Code included. What was published before this change stays under MIT.

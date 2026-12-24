@@ -15,12 +15,15 @@ import itertools
 import json
 import logging
 import time
-from collections.abc import Collection, Iterable
-from typing import Any
+from collections.abc import Collection, Iterable, Mapping
+from functools import partial
+from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import CONSTRUCTOR_INIT, RUNS
+from code_intel.constants import CONSTRUCTOR_INIT, RUNS, NodeKind
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.formatting import format_symbol_ref, stable_key
+from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
+from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
+from code_intel.mcp.formatting import format_places, format_symbol_ref, qualified_name_of, stable_key
 from code_intel.mcp.hints import impact_hints
 from code_intel.mcp.scope import ScopeType, filter_results_by_scope
 from code_intel.mcp.serving import ServingGraph
@@ -75,10 +78,10 @@ def dependent_weight(edge_type: str) -> float:
 _EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES"])}
 
 
-def _edge_order(dependent: dict[str, Any]) -> tuple[int, str, str]:
+def _edge_order(dependent: Dependent) -> tuple[int, str, str, str]:
     """One order for the edges into a symbol: a call before a type use, then by id. Who keeps the first of equally sure
     edges then names the same reason and the same target, whatever order the graph was stored in."""
-    return _EDGE_RANK[dependent["via"]], dependent["id"], dependent["target_id"]
+    return _EDGE_RANK[dependent["via"]], dependent["id"], dependent["target_id"], dependent.get("through", "")
 
 
 # Downstream tier: what the symbol itself calls (depth 1), ranked after every caller.
@@ -144,6 +147,7 @@ def format_impact(
     # -- Batch BFS traversal + process grouping --
     start = time.perf_counter()
     tiers = _batch_bfs(adapter, symbol_id, max_depth)
+    name_places(adapter, tiers)
     callees = _batch_callees(adapter, symbol_id)
 
     # Filter BFS output by scope (traverse all repos, filter display)
@@ -232,7 +236,9 @@ def format_impact(
             for sym in displayed:
                 ref = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
                 via = f", via {sym['via']}" if sym.get("via", "CALLS") != "CALLS" else ""
-                parts.append(f"- {ref} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}{via})")
+                via += f", {through_text(sym['through'])}" if "through" in sym else ""
+                at = format_places(sym.get("called_at", []))
+                parts.append(f"- {ref} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}{via})" + (f" at {at}" if at else ""))
             if len(symbols) > len(displayed):
                 parts.append(f"- ...and {len(symbols) - len(displayed)} more")
         else:
@@ -250,7 +256,8 @@ def format_impact(
         parts.append(f"## {callee_tier} ({len(callees)})\n")
         for sym in sorted(callees, key=stable_key)[:_MAX_PER_TIER]:
             ref = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
-            parts.append(f"- {ref} (confidence: {sym['confidence']:.2f})")
+            possible = f", {how_through(sym)}" if "through" in sym else ""
+            parts.append(f"- {ref} (confidence: {sym['confidence']:.2f}{possible})")
         if len(callees) > _MAX_PER_TIER:
             parts.append(f"- ...and {len(callees) - _MAX_PER_TIER} more")
         parts.append("")
@@ -280,6 +287,31 @@ def format_impact(
 # ---------------------------------------------------------------------------
 
 
+def through_text(through: str) -> str:
+    """How a row reaches what it may run: ``through`` the interface method that it calls."""
+    return f"through {qualified_name_of(through)}"
+
+
+def how_through(row: Mapping[str, Any]) -> str:
+    """The same for a row of callers or callees, with ``possible`` where the call need not run it."""
+    return f"{'possible, ' if only_possible(row) else ''}{through_text(row['through'])}"
+
+
+def how_called(row: Mapping[str, Any], called_at: list[Place]) -> str:
+    """How a line of callers or callees ends: the lines of the calls, and through which interface they go. Where that makes all
+    of them only possible, the end says it once."""
+    at = format_places([place[:2] for place in called_at] if only_possible(row) else called_at)
+    if "through" in row:
+        return f"{f' at {at}' if at else ''} ({how_through(row)})"
+    confidence = row.get("confidence")
+    return f" at {at}" if at else " (uncertain)" if confidence is not None and confidence < CONFIDENT else ""
+
+
+def fits_of(adapter: KuzuAdapter | ServingGraph) -> Fits:
+    """What the graph behind ``adapter`` knows about the methods of interfaces."""
+    return adapter.fits if isinstance(adapter, ServingGraph) else StoredFits(adapter)
+
+
 def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[str]) -> list[dict[str, Any]]:
     """Query the direct dependents of multiple symbols in a single batch Cypher query.
 
@@ -293,18 +325,26 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         List of dependent dicts with keys: id, name, kind, file_path, start_line,
         confidence (weighted, edge-level), target_id (which target it depends on),
         via (edge type), is_test and constructs (from a class to the constructor that building it runs), in ``_edge_order``.
+        A caller of an interface's method that may run the target is one of its dependents too, with that method as
+        ``through``.
     """
     if not target_ids:
         return []
+    found = Dependents()
+    found.read(target_ids, fits_of(adapter), partial(_links_into, adapter))
+    return [{**row} for row in sorted(found.into(dict.fromkeys(target_ids)), key=_edge_order)]
+
+
+def _links_into(adapter: KuzuAdapter | ServingGraph, target_ids: list[str]) -> list[Dependent]:
+    """The stored links of ``_batch_query_callers``."""
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.
-        served = [
+        return [
             d for d in adapter.dependents(target_ids, {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
             # str(): a served row mixes str, bool and float values; these two are always str (ids and kinds).
             if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", str(d["kind"]), str(d["target_id"]).rsplit(":", 1)[-1])
         ]
-        return sorted(served, key=_edge_order)
     # DEFINES rides in the IN list and is narrowed here to a def's nested defs. Spelling that rule as an OR in the
     # WHERE made each caller query ~1.6x slower (p50 1.54 -> 2.66 ms over 300 code-intel targets); the IN list plus
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
@@ -316,7 +356,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         {"target_ids": target_ids, "types": [*DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
     )
     rows = [r for r in rows if r[7] != "DEFINES" or is_dependent_edge(r[7], r[2], r[6].rsplit(":", 1)[-1])]
-    found = [
+    return [
         {
             "id": r[0],
             "name": r[1],
@@ -331,7 +371,70 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         }
         for r in rows
     ]
-    return sorted(found, key=_edge_order)
+
+
+def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
+    """What the stored link of a row goes to, and how sure a place of it is at most: who calls through an interface names that
+    one's method, and a place is no surer than the step from there to the row's target."""
+    return (row["through"], row["confidence"]) if "through" in row else (row["target_id"], 1.0)
+
+
+def add_uses(uses: dict[str, float], more: Mapping[str, float]) -> None:
+    """Add to what a symbol ``uses``: what its links go to, each with how sure a place there is at most (``linked_to``)."""
+    for target, most in more.items():
+        uses[target] = max(most, uses.get(target, 0.0))
+
+
+def places_between(
+    adapter: KuzuAdapter | ServingGraph, targets: Collection[str], user: str | None = None
+) -> dict[tuple[str, str, str], list[SurePlace]]:
+    """Where and how surely a symbol calls or uses one of *targets*, by the symbol, the target and the type of the link: every
+    symbol, or *user* alone."""
+    if not targets:
+        return {}
+    if isinstance(adapter, ServingGraph):
+        rows = adapter.links_into(targets, user)
+    else:
+        rows = adapter.query(
+            f"MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids{' AND a.id = $user' if user else ''} "
+            "RETURN a.id, b.id, r.type, r.confidence, r.metadata",
+            {"ids": sorted(targets)} | ({"user": user} if user else {}),
+        )
+    return {
+        (source, target, via): sure_places(confidence, places_of(json.loads(metadata)))
+        for source, target, via, confidence, metadata in rows
+    }
+
+
+def no_surer(places: Iterable[SurePlace], most: float) -> list[SurePlace]:
+    """The same places, none of them surer than *most*."""
+    return [(line, column, min(confidence, most)) for line, column, confidence in places]
+
+
+def places_of_users(adapter: KuzuAdapter | ServingGraph, rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], list[Place]]:
+    """Where the symbols in *rows* (of ``_batch_query_callers``) call or use the targets there, by symbol and type of link."""
+    linked: dict[tuple[str, str], dict[str, float]] = {}
+    for row in rows:
+        add_uses(linked.setdefault((row["id"], row["via"]), {}), dict([linked_to(row)]))
+    found: dict[tuple[str, str], list[SurePlace]] = {}
+    for (source, target, via), places in places_between(adapter, {t for uses in linked.values() for t in uses}).items():
+        if target in linked.get((source, via), {}):
+            found.setdefault((source, via), []).extend(no_surer(places, linked[source, via][target]))
+    return {key: joined_places(places) for key, places in found.items()}
+
+
+def name_places(adapter: KuzuAdapter | ServingGraph, tiers: dict[str, list[dict[str, Any]]], may_run: Mapping[str, float] | None = None) -> None:
+    """Each direct use learns where it stands in the text: ``called_at``, beside the places it has already. ``may_run``: how
+    surely a call of these reaches what was asked for (the method that a changed one overrides); a call of any other does."""
+    direct = {sym["id"]: sym for found in tiers.values() for sym in found if sym.get("uses")}
+    at = {source: sure_places(1.0, sym.get("called_at", [])) for source, sym in direct.items()}
+    for (source, target, _), places in places_between(adapter, {t for sym in direct.values() for t in sym["uses"]}).items():
+        if source in direct and target in direct[source]["uses"]:
+            reaches = (may_run or {}).get(target, 1.0)
+            at[source] += [(line, column, sure * reaches) for line, column, sure in no_surer(places, direct[source]["uses"][target])]
+    for source, found in at.items():
+        if places := joined_places(found):
+            direct[source]["called_at"] = places
 
 
 def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[str]:
@@ -367,61 +470,133 @@ def _members_of(adapter: KuzuAdapter | ServingGraph, symbol_ids: Collection[str]
     return members
 
 
-def _callee_rows(adapter: KuzuAdapter | ServingGraph, seeds: list[str]) -> list[Any]:
-    """Every direct call out of *seeds*, in one batch: ``(callee id, name, kind, file, line, confidence)``. Callees
-    outside the repo are left out."""
+class _Callee(NamedTuple):
+    """What some symbols call: the surest confidence and the sum of it over their calls. ``through``: the interface's method
+    that they call, when this one is only what the call may run, and ``asked`` each of that kind that they call."""
+
+    id: str
+    name: str
+    kind: str
+    file_path: str | None
+    start_line: int | None
+    confidence: float
+    weight: float
+    through: str | None = None
+    asked: tuple[str, ...] = ()
+
+
+class CalleeEntry(TypedDict):
+    """A callee as the tools hand it on."""
+
+    id: str
+    name: str
+    kind: str
+    file_path: str | None
+    start_line: int | None
+    confidence: float
+    through: NotRequired[str]
+
+
+def callee_rows(adapter: KuzuAdapter | ServingGraph, seeds: list[str]) -> list[_Callee]:
+    """Every direct call out of *seeds*, in one batch, and then each method that calls to an interface's method may run, the
+    surest first: once for all calls that ask for the same methods. So the first row of a callee says whether it is
+    called or only possible. Callees outside the repo are left out."""
     if isinstance(adapter, ServingGraph):
-        return adapter.callees(seeds)
-    return adapter.query(
-        "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) "
-        "WHERE s.id IN $ids AND r.type = 'CALLS' AND t.kind <> 'ExternalModule' "
-        "RETURN t.id, t.name, t.kind, t.file_path, t.start_line, r.confidence",
-        {"ids": seeds},
-    )
+        rows = adapter.callees(seeds)
+    else:
+        rows = adapter.query(
+            "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE s.id IN $ids AND r.type = 'CALLS' "
+            "RETURN t.id, t.name, t.kind, t.file_path, t.start_line, r.confidence",
+            {"ids": seeds},
+        )
+    fits = fits_of(adapter)
+    asks = fits.marks({r[0] for r in rows}) if rows else {}
+    calls: dict[str, list[tuple[float, str]]] = {}
+    for r in rows:
+        if r[0] in asks:
+            calls.setdefault(asks[r[0]], []).append((1.0 if r[5] is None else r[5], r[0]))
+    run, sure = may_run(calls, fits) if calls else ({}, {})
+    refs = _references(adapter, sorted({x for methods in run.values() for x in methods}))
+    named = [(r, 1.0 if r[5] is None else r[5]) for r in rows if r[2] != NodeKind.EXTERNAL_MODULE]
+    called = [_Callee(r[0], r[1], r[2], r[3], r[4], sure, sure) for r, sure in named]
+    possible = []
+    for asked, methods in run.items():
+        through_each = [(min(conf, sure[asked]), method) for conf, method in calls[asked]]
+        confidence, through = min(through_each, key=lambda call: (-call[0], call[1]))
+        weight = sum(conf for conf, _ in through_each)
+        possible += [_Callee(*refs[x], confidence, weight, through, tuple(method for _, method in calls[asked])) for x in methods]
+    return called + sorted(possible, key=lambda c: (-c.confidence, c.id, c.through or ""))
+
+
+def _references(adapter: KuzuAdapter | ServingGraph, ids: list[str]) -> dict[str, tuple[str, str, str, str | None, int | None]]:
+    """id -> ``(id, name, kind, file, line)``."""
+    if not ids:
+        return {}
+    if isinstance(adapter, ServingGraph):
+        return {i: (row[0], row[1], row[2], row[3], row[4]) for i in ids if (row := adapter.find_node(i)) is not None}
+    rows = adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.name, n.kind, n.file_path, n.start_line", {"ids": ids})
+    return {r[0]: (r[0], r[1], r[2], r[3], r[4]) for r in rows}
 
 
 def callees_by_depth(adapter: KuzuAdapter | ServingGraph, symbol_id: str, max_depth: int) -> list[dict[str, Any]]:
     """What the symbol calls, and what those call, up to *max_depth* calls away: each callee once, at its nearest
-    depth, with the best confidence of the calls that reach it there. One batch query per depth. As for its direct
+    depth, with the best confidence of the calls that reach it there. One batch query per depth, and one more for what is
+    only ``possible``: reached through an interface, or by something that is itself only possible. As for its direct
     callees, a class's or file's members seed the first level; callees outside the repo are left out.
 
     Within a depth, callees are in file and line order (the order a reader walks them)."""
     seeds = [symbol_id, *_seed_members(adapter, symbol_id)]
-    seen, frontier, found = set(seeds), seeds, []
+    seen, found = set(seeds), []
+    called, possible = seeds, []
     for depth in range(1, max_depth + 1):
         level: dict[str, dict[str, Any]] = {}
-        for tid, name, kind, file_path, start_line, conf in _callee_rows(adapter, frontier):
-            if tid in seen:
+        rows = [(c, only_possible(callee_entry(c))) for c in callee_rows(adapter, called)] if called else []
+        rows += [(c, True) for c in callee_rows(adapter, possible)] if possible else []
+        for c, may_be in rows:
+            if c.id in seen:
                 continue
-            entry = level.setdefault(tid, {"id": tid, "name": name, "kind": kind, "file_path": file_path,
-                                           "start_line": start_line, "depth": depth, "confidence": 0.0})
-            entry["confidence"] = max(entry["confidence"], 1.0 if conf is None else conf)
+            entry = level.setdefault(c.id, callee_entry(c) | {"depth": depth, "possible": may_be})
+            entry["confidence"] = max(entry["confidence"], c.confidence)
         if not level:
             break
         found += sorted(level.values(), key=lambda c: (c["file_path"] or "", c["start_line"] or 0, c["id"]))
         seen.update(level)
-        frontier = list(level)
+        called = [i for i, entry in level.items() if not entry["possible"]]
+        possible = [i for i, entry in level.items() if entry["possible"]]
     return found
 
 
+def callee_entry(callee: _Callee) -> CalleeEntry:
+    entry: CalleeEntry = {
+        "id": callee.id,
+        "name": callee.name,
+        "kind": callee.kind,
+        "file_path": callee.file_path,
+        "start_line": callee.start_line,
+        "confidence": callee.confidence,
+    }
+    if callee.through:
+        entry["through"] = callee.through
+    return entry
+
+
 def _batch_callees(adapter: KuzuAdapter | ServingGraph, symbol_id: str, limit: int = _MAX_CALLEES) -> list[dict[str, Any]]:
-    """What the symbol (and, for a class or file, its members) calls directly, ranked.
+    """What the symbol (and, for a class or file, its members) calls directly, ranked. One that a call may only run has the
+    interface's method that is called as ``through``.
 
     Ranked by summed edge confidence over the seed's call sites, then by file and line. Callees
     outside the repo and the seed's own members are left out.
     """
     seeds = [symbol_id, *_seed_members(adapter, symbol_id)]
-    rows = _callee_rows(adapter, seeds)
+    rows = callee_rows(adapter, seeds)
     seed_set = set(seeds)
     best: dict[str, dict[str, Any]] = {}
-    for tid, name, kind, file_path, start_line, conf in rows:
-        if tid in seed_set:
+    for c in rows:
+        if c.id in seed_set:
             continue
-        conf = 1.0 if conf is None else conf
-        entry = best.setdefault(tid, {"id": tid, "name": name, "kind": kind, "file_path": file_path,
-                                      "start_line": start_line, "confidence": 0.0, "score": 0.0})
-        entry["confidence"] = max(entry["confidence"], conf)
-        entry["score"] += conf
+        entry = best.setdefault(c.id, callee_entry(c) | {"score": 0.0})
+        entry["confidence"] = max(entry["confidence"], c.confidence)
+        entry["score"] += c.weight
     # id last: two callees can share file and line (or both lack a line), and then storage order would decide
     # which of them survives the limit
     ranked = sorted(best.values(), key=lambda c: (-c["score"], c["file_path"] or "", c["start_line"] or 0, c["id"]))
@@ -556,19 +731,17 @@ def batch_bfs_each(
     ready = {s: hubs[s] for s in symbol_ids if s in hubs} if max_depth is None and isinstance(hubs, dict) else {}
     members = _members_of(adapter, [s for s in symbol_ids if s not in ready])
     seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
-    known: dict[str, list[dict[str, Any]]] = {}
+    known = Dependents()
     level = {s for found in seeds.values() for s in found}
     for _ in _steps(max_depth):
-        known.update((s, []) for s in level)
-        for caller in _batch_query_callers(adapter, sorted(level)):
-            known[caller["target_id"]].append(caller)
-        level = {c["id"] for s in level for c in known[s] if c["kind"] != "File"} - known.keys()
+        known.read(sorted(level), fits_of(adapter), partial(_links_into, adapter))
+        level = {c["id"] for c in known.into(level, once=True) if c["kind"] != "File" and c["id"] not in known}
         if not level:
             break
 
     def walk(own: set[str]) -> dict[str, list[dict[str, Any]]]:
         declared = {s for s in own if _interface_of(s) in own}
-        return _traverse(own, max_depth, lambda ids: [c for s in ids for c in known[s]], declared)
+        return _traverse(own, max_depth, partial(known.into, once=True), declared)
 
     return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
 
@@ -587,20 +760,26 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
     """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
     last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
     ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
-    never names the interface, and breaks only when that method changes: a direct use, not one that will break."""
-    uses: dict[str, dict[str, Any]] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
+    never names the interface, and breaks only when that method changes: a direct use, not one that will break.
+    ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
+    needed for the first only (``Dependents.into``)."""
+    uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
+    linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
     built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
     found: dict[str, dict[str, Any]] = {}
     confidence: dict[str, float] = dict.fromkeys(seeds, 1.0)
     level: set[str] = set(seeds)
     for depth in _steps(max_depth):
-        surest: dict[str, tuple[float, dict[str, Any]]] = {}  # caller -> its surest path of this step, and the last edge of it
-        for caller in sorted(callers_for(sorted(level)), key=_edge_order):
+        ordered = sorted(level, key=lambda s: (-confidence[s], s))
+        asked = ([s for s in ordered if s not in declared], [s for s in ordered if s in declared])  # the two count differently
+        surest: dict[str, tuple[float, Dependent]] = {}  # caller -> its surest path of this step, and the last edge of it
+        for caller in sorted((c for ids in asked if ids for c in callers_for(ids)), key=_edge_order):
             sure = confidence[caller["target_id"]] * caller["confidence"]
             direct = caller["target_id"] not in declared if depth == 1 else depth == 2 and caller["target_id"] in built
             if direct and (depth == 1 or caller["via"] == "CALLS"):
+                add_uses(linked.setdefault(caller["id"], {}), dict([linked_to(caller)]))
                 if caller["id"] not in uses or sure > uses[caller["id"]]["confidence"]:
-                    uses[caller["id"]] = {"confidence": sure, "via": caller["via"]}
+                    uses[caller["id"]] = caller | {"confidence": sure}
                 if depth == 1 and caller["constructs"]:
                     built.add(caller["id"])
             if caller["id"] not in surest or sure > surest[caller["id"]][0]:
@@ -618,22 +797,22 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
                 level.add(caller_id)
         if not level:
             break
-    return _label(found.values(), uses)
+    return _label(found.values(), uses, linked)
 
 
-def _label(rows: Iterable[dict[str, Any]], uses: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+def _label(rows: Iterable[dict[str, Any]], uses: dict[str, Dependent], linked: dict[str, dict[str, float]]) -> dict[str, list[dict[str, Any]]]:
     """The rows under their tiers: a direct use of a seed is at depth 1 whatever longer path is surer, and only a sure one
-    is in WILL BREAK. The surest rows come first in every tier."""
+    is in WILL BREAK. The surest rows come first in every tier. A direct one has what it ``uses``, for ``name_places``."""
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
     for sym in sorted(rows, key=lambda s: _TIER_ORDER.index(_certainty(s["path_confidence"]))):
         use = uses.get(sym["id"])
-        if use and sym["depth"] > 1:
-            sym = {**sym, "depth": 1, "via": use["via"]}
+        if use:
+            sym = {**(sym if sym["depth"] == 1 else _affected_symbol(use, 1, sym["path_confidence"])), "uses": linked[sym["id"]]}
         out[_classify_tier(sym["path_confidence"], use["confidence"] if use else 0.0)].append(sym)
     return out
 
 
-def _affected_symbol(caller: dict[str, Any], depth: int, path_confidence: float) -> dict[str, Any]:
+def _affected_symbol(caller: Mapping[str, Any], depth: int, path_confidence: float) -> dict[str, Any]:
     return {
         "id": caller["id"],
         "name": caller["name"],
@@ -644,6 +823,7 @@ def _affected_symbol(caller: dict[str, Any], depth: int, path_confidence: float)
         "path_confidence": path_confidence,
         "via": caller.get("via", "CALLS"),
         "is_test": caller.get("is_test", False),
+        **({"through": caller["through"]} if "through" in caller else {}),
     }
 
 

@@ -54,7 +54,7 @@ def _moves_in(repo: Repo) -> None:
 
 GENERATED = "packages/web/.gen/tsconfig.json"
 EXTENDS = {**TS, "packages/web/tsconfig.json": '{"extends": "./.gen/tsconfig.json"}\n', ".gitignore": ".gen\n"}
-LISTS_GUIDES, WALKS = "pipeline.community.files_named", "pipeline.ts_file_walker.source_files"
+LISTS_GUIDES, WALKS = "pipeline.repo_files.named", "pipeline.ts_file_walker.source_files"
 RESOLVES = "pipeline.ts_import_resolver.module_resolver"  # after the walk: imports ask for the settings and the packages
 LISTS_AGAIN = "pipeline.dead_code._load_agents_intents"  # after the communities have read the guides
 GUIDE = {"pad/AGENTS.md": "# Pad\n\nThe first legacy service.\n"}
@@ -115,19 +115,21 @@ WHILE_IT_RUNS = {
 
 AN_UPDATE, A_FULL_BUILD, BACK = "an update", "a full build", ", and back"
 # Here the build is a right one by itself: the change came before a stage asked for the file, or after the last one had
-# its answer, or no stage of an update took anything from the file.
+# its answer, or no stage of an update took anything from the file. A package.json is none of these: every build asks it
+# what the package gives its users.
 IN_TIME = {
     *(
         (name, run)
         for name in ("a guide changes", "a guide goes before it is listed", "a launch script goes")
         for run in (AN_UPDATE, A_FULL_BUILD)
     ),
+    # a build lists the files once, so no stage has seen a guide that comes later and is gone again
+    *((name, run + BACK) for name in ("a guide comes", "a guide comes with its folder") for run in (AN_UPDATE, A_FULL_BUILD)),
     # a full build resolves the imports of all files, by the aliases that it reads once. An update does so for the files it
     # reads again only: the others get the new aliases from the next one. One that comes, and that git does not ignore, is a
     # file of the graph itself: from the next one on, as the files were listed before
     *((name, A_FULL_BUILD) for name in ("a tsconfig changes", "a tsconfig changes after the walk", "its folder is replaced")),
     *((name, A_FULL_BUILD) for name in WHILE_IT_RUNS if name.startswith(("a link", "what it"))),
-    ("a package goes after the walk", AN_UPDATE + BACK),  # the file that imports it was not read again
     *((name, AN_UPDATE + BACK) for name in ("an imported file changes", "an imported file goes")),
     # an update reads the edited file before it parses, to compare its names, and every later stage gets that same text
     *((name, AN_UPDATE + BACK) for name in ("a source file changes", "a source file goes")),

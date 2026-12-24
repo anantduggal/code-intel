@@ -24,7 +24,13 @@ for the verdict:
 A symbol is confirmed dead only when every gate came back empty:
 - no call from live code;
 - no string in live code that is its path (`"shop.cart.total"`), Python;
-- no read of its name in live code outside its own definition;
+- no read of its name in live code outside its own definition, in Python, TypeScript and JavaScript: a function that
+  is passed on, put in an object or written as a tag, and a member of that name of any object (`module.total`). A
+  function's own variable of the same name is another thing. An export is used by the file that takes it:
+  - by its name; the line `export { total }` alone uses nothing;
+  - as the module's default, under any name;
+  - with the whole module, when code does more with it than name one export after the other:
+    `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(await import("./x"))`;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
 
@@ -36,8 +42,8 @@ code. Three cases:
   shop/legacy.py:6)", or "its class SegmentSuite is dead, so it cannot run (its name is read at ...)".
 
 Deleted alone, an unreachable symbol would leave a dangling name in that code. Delete the confirmed tier first, and
-the next run lists what the deletion orphaned. For a language whose name reads are not collected yet, the evidence
-says so instead of claiming zero reads.
+the next run lists what the deletion orphaned. For the other languages, whose name reads are not collected
+yet, the evidence says so instead of claiming zero reads.
 
 **Unused imports** (Python) are listed with kind `Import`. An import is unused when both hold:
 - the file never reads the name it binds;
@@ -54,7 +60,8 @@ Not listed:
 A function's own unused import is listed even when the module imports the same name and reads it elsewhere.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
-have a single low-confidence caller, or that are deprecated. `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
+have a single low-confidence caller, that are deprecated, or that a Rust macro gets of which code-intel does not know what it does with
+them. `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle
 ([ADR 0007](decisions/0007-dead-code-bars-and-the-deletion-oracle.md)).
 

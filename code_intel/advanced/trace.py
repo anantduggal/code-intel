@@ -8,7 +8,8 @@ bound. They are then listed by a best-first walk over those edges: fewest hops f
 A class or file stands for its members (calling ``Cart.total`` reaches ``Cart``), and a call to a class reaches its
 constructor (``__init__`` / ``__new__`` / ``__post_init__`` / ``constructor``), so paths go through object creation.
 A method may also step to the same-named method of a subclass (an ``override`` hop, confidence 0.6): ``self.invoke()``
-in a base class resolves to the base method, but at run time it reaches the overrides. Each hop names the definition
+in a base class resolves to the base method, but at run time it reaches the overrides. A call to an interface's method
+steps to each method that fits it (an ``interface`` hop, confidence 0.6 at most). Each hop names the definition
 (``path:line``) and the line of the call that leads to it.
 """
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import heapq
 import time
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,15 +26,18 @@ from code_intel.advanced.resolve import (
     NodeInfo,
     Resolution,
     describe_candidates,
-    edge_line,
     members,
     node_infos,
     not_found_text,
     resolution_note,
     resolve,
 )
+from code_intel.constants import MAY_RUN
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.tools.impact import NESTED_KINDS, dependent_weight
+from code_intel.dispatch import StoredFits, groups_through, may_run
+from code_intel.graph import Place, joined_places, places_at, sure_places
+from code_intel.mcp.formatting import format_places, qualified_name_of
+from code_intel.mcp.tools.impact import NESTED_KINDS, dependent_weight, no_surer
 
 DEFAULT_MAX_HOPS = 6
 DEFAULT_MAX_PATHS = 5
@@ -47,6 +52,8 @@ _CLASS_KINDS = ("Class", "Interface")
 _CONSTRUCTS = "constructs"
 _OVERRIDE = "override"
 _NESTED = "nested"
+#: One step for two links: a call to an interface's method, which may run this method of a type that fits it.
+_INTERFACE = "interface"
 #: A CALLS edge of tier override_dispatch: the call may run this subclass's method, or build the class that an attribute
 #: holds there.
 _DISPATCH = "dispatch"
@@ -73,15 +80,36 @@ def _call_via(etype: str, meta: str | None) -> str:
 class EdgeInfo:
     type: str
     confidence: float
-    call_line: int | None
+    called_at: list[Place] | None = field(hash=False)  # the places of its calls, in the file of the one who calls
+    through: str | None = None  # the interface method called, when the link enters that one
+
+    @property
+    def call_line(self) -> int | None:
+        return self.called_at[0][0] if self.called_at else None
+
+
+def _surer(new: EdgeInfo, old: EdgeInfo | None) -> bool:
+    """Whether a path takes ``new`` rather than ``old``, a step between the same two symbols."""
+    return old is None or _order(new) < _order(old)
+
+
+def _order(info: EdgeInfo) -> tuple[float, str, int, str]:
+    """The surest step first. Of equally sure ones always the same, whatever order the graph was stored in: a stored link
+    (its type is in capitals) before a step worked out here, then the first line of the file."""
+    return -info.confidence, info.type, info.call_line or 0, info.through or ""
 
 
 @dataclass
 class Hop:
     node: NodeInfo
     via: str | None = None  # edge type into this node (None for the first hop)
-    call_line: int | None = None  # line, in the previous hop's file, of the call into this node
+    called_at: list[Place] | None = None  # places, in the previous hop's file, of the calls into this node
     confidence: float = 1.0
+    through: str | None = None  # the interface method that the call names, when this one may only be what it runs
+
+    @property
+    def call_line(self) -> int | None:
+        return self.called_at[0][0] if self.called_at else None
 
 
 @dataclass
@@ -113,7 +141,8 @@ class TraceResult:
                 "hops": p.length,
                 "confidence": round(p.confidence, 3),
                 "steps": [
-                    {**h.node.as_dict(), "via": h.via, "call_line": h.call_line, "edge_confidence": round(h.confidence, 3)}
+                    {**h.node.as_dict(), "via": h.via, "call_line": h.call_line, "called_at": h.called_at or [], "edge_confidence": round(h.confidence, 3),
+                     **({"through": h.through} if h.through else {})}
                     for h in p.hops
                 ],
             }
@@ -140,7 +169,8 @@ class TraceResult:
 def _expand(
     adapter: KuzuAdapter, ids: set[str], forward: bool, edge_types: tuple[str, ...], kinds: dict[str, str]
 ) -> list[tuple[str, str, EdgeInfo]]:
-    """Edges leaving (``forward``) or entering the frontier ``ids``, as (src, dst, info)."""
+    """Edges leaving (``forward``) or entering the frontier ``ids``, as (src, dst, info). Without the calls through an
+    interface (``calls_through``, ``_calls_out``)."""
     if not ids:
         return []
     near, far = ("a", "b") if forward else ("b", "a")
@@ -153,7 +183,7 @@ def _expand(
     for src, dst, etype, conf, meta, far_kind in rows:
         kinds[dst if forward else src] = far_kind or ""
         via = _call_via(etype, meta)
-        out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), edge_line(meta))))
+        out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), places_at(conf, meta))))
 
     # A method reaches the same-named methods of its class's direct subclasses (dynamic dispatch).
     if "CALLS" in edge_types:
@@ -228,6 +258,48 @@ def _expand(
     return out
 
 
+def _calls_out(
+    adapter: KuzuAdapter, links: Iterable[tuple[str, str, EdgeInfo]], kinds: dict[str, str]
+) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
+    """As ``calls_through``, in the other direction: of the calls in ``links``, those to an interface's method, and what
+    these may run."""
+    fits = StoredFits(adapter)
+    group = fits.marks({dst for _, dst, _ in links})
+    run, sure = may_run(sorted(set(group.values())), fits) if group else ({}, {})
+    kinds.update((x, "Method") for methods in run.values() for x in methods)
+    return through_interfaces(links, {dst: g for dst, g in group.items() if g in run}, sure), run
+
+
+def calls_through(
+    adapter: KuzuAdapter, ids: Collection[str], kinds: dict[str, str]
+) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
+    """See :meth:`GraphView.calls_through`."""
+    group, run, _asks, sure = groups_through(ids, StoredFits(adapter))
+    links = []
+    for src, dst, conf, meta, kind in adapter.query(
+        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids AND r.type = 'CALLS' "
+        "RETURN a.id, b.id, r.confidence, r.metadata, a.kind",
+        {"ids": list(group)},
+    ) if group else ():
+        kinds[src] = kind or ""
+        links.append((src, dst, EdgeInfo(_call_via("CALLS", meta), 1.0 if conf is None else float(conf), places_at(conf, meta))))
+    return through_interfaces(links, group, sure), run
+
+
+def through_interfaces(
+    links: Iterable[tuple[str, str, EdgeInfo]], group: dict[str, str], sure: dict[str, float]
+) -> list[tuple[str, str, EdgeInfo]]:
+    """The calls in ``links`` to an interface's method, each as a step to what stands for the methods that it may run. Its places
+    are no surer than the step."""
+    steps = []
+    for src, dst, info in links:
+        if info.type == "CALLS" and dst in group:
+            most = sure[group[dst]]
+            at = joined_places(no_surer(sure_places(info.confidence, info.called_at or []), most))
+            steps.append((src, group[dst], EdgeInfo(_INTERFACE, min(info.confidence, most), at, dst)))
+    return steps
+
+
 def _seeds(adapter: KuzuAdapter, res: Resolution) -> set[str]:
     out: set[str] = set()
     for node in res.candidates:
@@ -254,6 +326,7 @@ def find_paths(
         return [], 0, False
     kinds: dict[str, str] = {}
     edges: dict[tuple[str, str], EdgeInfo] = {}
+    steps = _Steps()
     dist_f = dict.fromkeys(sources, 0)
     dist_b = dict.fromkeys(targets, 0)
     front_f, front_b = set(sources), set(targets)
@@ -267,15 +340,20 @@ def find_paths(
 
     while rf + rb < bound and (front_f or front_b):
         forward = bool(front_f) and (not front_b or len(front_f) <= len(front_b))
-        found = _expand(adapter, front_f if forward else front_b, forward, edge_types, kinds)
+        front = front_f if forward else front_b
+        found = _expand(adapter, front, forward, edge_types, kinds)
         nxt: set[str] = set()
         dist, radius = (dist_f, rf) if forward else (dist_b, rb)
+        reached = [dst if forward else src for src, dst, _ in found]
         for src, dst, info in found:
             key = (src, dst)
-            old = edges.get(key)
-            if old is None or info.confidence > old.confidence:
+            if _surer(info, edges.get(key)):
                 edges[key] = info
-            new = dst if forward else src
+        if "CALLS" in edge_types:
+            calls, run = _calls_out(adapter, found, kinds) if forward else calls_through(adapter, front, kinds)
+            steps.add(forward, calls, run)
+            reached += [x for g in dict.fromkeys(g for _, g, _ in calls) for x in run[g]] if forward else [src for src, _, _ in calls]
+        for new in reached:
             if new not in dist:
                 dist[new] = radius + 1
                 if kinds.get(new) != "ExternalModule":
@@ -293,35 +371,75 @@ def find_paths(
         shortest = meet()
     if shortest is None:
         return [], rf + rb, False
-    paths, truncated = _list_paths(edges, sources, targets, bound, max_paths)
+    paths, truncated = _list_paths(edges, steps, sources, targets, bound, max_paths)
     return paths, rf + rb, truncated
 
 
+class _Steps:
+    """The calls through an interface that a search has seen, each once, however many methods it may run: (caller, key), and
+    the key's methods. Those seen from the caller may run every method that fits, those seen from a method only the ones
+    that the search asked about, so each direction has keys of its own."""
+
+    def __init__(self) -> None:
+        self.callers: dict[tuple[bool, str], dict[str, EdgeInfo]] = {}
+        self.methods: dict[tuple[bool, str], set[str]] = {}
+        self.keys_of: dict[str, set[tuple[bool, str]]] = {}  # method -> its keys
+        self.calls: dict[str, set[tuple[bool, str]]] = {}  # caller -> the keys that it calls
+
+    def add(self, forward: bool, calls: list[tuple[str, str, EdgeInfo]], run: dict[str, list[str]]) -> None:
+        for g, methods in run.items():
+            self.methods.setdefault((forward, g), set()).update(methods)
+            for method in methods:
+                self.keys_of.setdefault(method, set()).add((forward, g))
+        for src, g, info in calls:
+            by = self.callers.setdefault((forward, g), {})
+            if _surer(info, by.get(src)):
+                by[src] = info
+            self.calls.setdefault(src, set()).add((forward, g))
+
+    def out_of(self, src: str, direct: dict[str, EdgeInfo]) -> list[tuple[str, EdgeInfo]]:
+        """What ``src`` leads to, by id: along its ``direct`` edges and these calls, the surer where it is both."""
+        out = dict(direct)
+        for key in sorted(self.calls.get(src, ())):
+            info = self.callers[key][src]
+            for method in self.methods[key]:
+                if _surer(info, out.get(method)):
+                    out[method] = info
+        return sorted(out.items(), key=lambda edge: edge[0])
+
+
 def _list_paths(
-    edges: dict[tuple[str, str], EdgeInfo], sources: set[str], targets: set[str], bound: int, max_paths: int
+    edges: dict[tuple[str, str], EdgeInfo], steps: _Steps, sources: set[str], targets: set[str], bound: int, max_paths: int
 ) -> tuple[list[tuple[list[str], list[EdgeInfo]]], bool]:
     """Best-first listing of simple paths of at most ``bound`` hops: fewest hops, then highest confidence. And whether it
     stopped at ``_MAX_EXPANSIONS``, which only ever cuts paths after the first: each step knows the hops that are left and
     the confidence that they can have at best, so the best path is finished before any other is begun."""
-    out_adj: dict[str, list[tuple[str, EdgeInfo]]] = {}
-    in_adj: dict[str, list[str]] = {}
-    for (src, dst), info in sorted(edges.items(), key=lambda edge: edge[0]):  # equal paths come in the same order every time
-        out_adj.setdefault(src, []).append((dst, info))
-        in_adj.setdefault(dst, []).append(src)
+    direct: dict[str, dict[str, EdgeInfo]] = {}
+    in_adj: dict[str, list[tuple[str, float]]] = {}
+    for (src, dst), info in edges.items():
+        direct.setdefault(src, {})[dst] = info
+        in_adj.setdefault(dst, []).append((src, info.confidence))
+    out_adj: dict[str, list[tuple[str, EdgeInfo]]] = {}  # filled when a path gets there; by id: equal paths come in one order
     # Hops to a target over the edges seen, and the best confidence of a way there in so many hops.
     h = dict.fromkeys(targets, 0)
     best = dict.fromkeys(targets, 1.0)
     level = list(targets)
     while level:
         nxt = []
+        hops = h[level[0]] + 1
+        into = [(prev, conf * best[node]) for node in level for prev, conf in in_adj.get(node, ())]
+        surest: dict[tuple[bool, str], float] = {}  # of the methods in this level that a call may run
         for node in level:
-            for prev in in_adj.get(node, ()):
-                if prev not in h:
-                    h[prev] = h[node] + 1
-                    if prev not in sources:  # a path through another source is a longer copy of that source's own path
-                        nxt.append(prev)
-                if h[prev] == h[node] + 1:
-                    best[prev] = max(best.get(prev, 0.0), edges[prev, node].confidence * best[node])
+            for key in steps.keys_of.get(node, ()):
+                surest[key] = max(surest.get(key, 0.0), best[node])
+        into += [(prev, info.confidence * sure) for key, sure in surest.items() for prev, info in steps.callers.get(key, {}).items()]
+        for prev, conf in into:
+            if prev not in h:
+                h[prev] = hops
+                if prev not in sources:  # a path through another source is a longer copy of that source's own path
+                    nxt.append(prev)
+            if h[prev] == hops:
+                best[prev] = max(best.get(prev, 0.0), conf)
         level = nxt
 
     # (hops in all, -confidence at best, hops left, order, nodes, edges, confidence so far)
@@ -344,7 +462,9 @@ def _list_paths(
                 paths.append((nodes, infos))
             continue
         expansions += 1
-        for nxt, info in out_adj.get(last, ()):
+        if last not in out_adj:
+            out_adj[last] = steps.out_of(last, direct.get(last, {}))
+        for nxt, info in out_adj[last]:
             if nxt in nodes or nxt not in h:
                 continue
             if nxt in sources and nxt not in targets:
@@ -414,7 +534,7 @@ def _to_path(nodes: list[str], edges: list[EdgeInfo], infos: dict[str, NodeInfo]
     conf = 1.0
     for nid, edge in zip(nodes[1:], edges):
         conf *= edge.confidence
-        hops.append(Hop(info(nid), via=edge.type, call_line=edge.call_line, confidence=edge.confidence))
+        hops.append(Hop(info(nid), via=edge.type, called_at=edge.called_at, confidence=edge.confidence, through=edge.through))
     return TracePath(hops=hops, confidence=conf)
 
 
@@ -440,12 +560,15 @@ def _hop_lines(path: TracePath) -> list[str]:
             notes.append(f"override of {prev.qualified}: dynamic dispatch")
         elif hop.via == _NESTED:
             notes.append(f"nested def in {prev.qualified}")
+        elif hop.via == _INTERFACE:
+            runs = "may run" if hop.confidence <= MAY_RUN else "runs"
+            notes.append(f"called at {prev.file_path}:{format_places(hop.called_at or [])} as {qualified_name_of(hop.through or '')}, {runs} this one")
         elif hop.via == _DISPATCH:
             may = "build this class" if hop.node.kind in _CLASS_KINDS else "dispatch to this override"
-            notes.append(f"called at {prev.file_path}:{hop.call_line}, may {may}")
-        elif hop.call_line:
-            notes.append(f"called at {prev.file_path}:{hop.call_line}")
-        if hop.via and hop.via not in ("CALLS", _CONSTRUCTS, _OVERRIDE, _NESTED, _DISPATCH):
+            notes.append(f"called at {prev.file_path}:{format_places(hop.called_at or [])}, may {may}")
+        elif hop.called_at:
+            notes.append(f"called at {prev.file_path}:{format_places(hop.called_at)}")
+        if hop.via and hop.via not in ("CALLS", _CONSTRUCTS, _OVERRIDE, _NESTED, _DISPATCH, _INTERFACE):
             notes.append(f"via {hop.via}")
         if hop.confidence < 0.999 and hop.via != _OVERRIDE:
             notes.append(f"conf {hop.confidence:.2f}")

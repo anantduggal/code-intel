@@ -18,7 +18,7 @@ import json
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Protocol
 
-from code_intel.advanced.resolve import NodeInfo, edge_line, node_infos
+from code_intel.advanced.resolve import NodeInfo, node_infos
 from code_intel.advanced.trace import (
     _CLASS_KINDS,
     _CONSTRUCTORS,
@@ -29,8 +29,11 @@ from code_intel.advanced.trace import (
     OVERRIDE_CONFIDENCE,
     EdgeInfo,
     _call_via,
+    through_interfaces,
 )
 from code_intel.db import KuzuAdapter
+from code_intel.dispatch import HeldFits, groups_through
+from code_intel.graph import places_at
 from code_intel.mcp.tools.impact import dependent_weight
 
 if TYPE_CHECKING:
@@ -94,7 +97,12 @@ class GraphView(Protocol):
     def reverse_edges(self, ids: Iterable[str], types: tuple[str, ...], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
         """(src, dst, info) for the edges of ``types`` into ``ids``, as ``trace`` expands a reverse search: plus a
         base method for each override of it in ``ids`` (with CALLS), and a class for its constructor. ``kinds``
-        gets the kind of each ``src``."""
+        gets the kind of each ``src``. The calls through an interface are apart (:meth:`calls_through`)."""
+        ...
+
+    def calls_through(self, ids: Iterable[str], kinds: dict[str, str]) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
+        """(src, G, info) for the calls that may run some of ``ids`` through an interface, and G -> those of ``ids``: one
+        call once, however many it may run. ``kinds`` as above."""
         ...
 
 
@@ -222,6 +230,12 @@ class KuzuView:
 
         return _expand(self.adapter, set(ids), False, types, kinds)
 
+    def calls_through(self, ids: Iterable[str], kinds: dict[str, str]) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
+        """See :meth:`GraphView.calls_through`."""
+        from code_intel.advanced.trace import calls_through
+
+        return calls_through(self.adapter, list(dict.fromkeys(ids)), kinds)
+
 
 class MemoryView:
     """:class:`GraphView` over an in-memory :class:`~code_intel.graph.KnowledgeGraph`, indexed once.
@@ -244,6 +258,7 @@ class MemoryView:
         for e in best.values():
             self._into.setdefault(e.target_id, []).append(e)
             self._out.setdefault(e.source_id, []).append(e)
+        self._fits = HeldFits.of(graph)
         self._by_file: dict[str, list[Node]] = {}
         for n in self._nodes.values():
             self._by_file.setdefault(n.file_path or "", []).append(n)
@@ -362,6 +377,11 @@ class MemoryView:
             out += self._overrides_into(ids, kinds) + self._nested_into(ids, kinds)
         return out + self._constructions_into(ids, kinds)
 
+    def calls_through(self, ids: Iterable[str], kinds: dict[str, str]) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
+        """See :meth:`GraphView.calls_through`."""
+        group, run, _asks, sure = groups_through(list(dict.fromkeys(ids)), self._fits)
+        return through_interfaces(self._stored_into(list(group), {"CALLS"}, kinds), group, sure), run
+
     def _incoming(self, node_id: str, etype: str) -> Iterator[Edge]:
         return (e for e in self._into.get(node_id, ()) if _value(e.type) == etype)
 
@@ -376,7 +396,7 @@ class MemoryView:
                 if etype in wanted:
                     kinds[e.source_id] = self._kind(e.source_id)
                     conf = 1.0 if e.confidence is None else float(e.confidence)
-                    out.append((e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, edge_line(e.metadata))))
+                    out.append((e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, places_at(conf, e.metadata))))
         return out
 
     def _overrides_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:

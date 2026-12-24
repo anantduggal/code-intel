@@ -330,6 +330,79 @@ class ModuleResolver:
             return _Hit(hit) if hit is not None else None
         return found
 
+    def publishable(self) -> list[tuple[str, str]]:
+        """The packages of the repository that others can install: folder and name of each one that is not ``private``."""
+        found = []
+        for home in sorted({"", *self.folders}):
+            package = self._package(home) or {}
+            if isinstance(package.get("name"), str) and package.get("private") is not True:
+                found.append((home, package["name"]))
+        return found
+
+    def public_entries(self, home: str, named: list[tuple[str | None, str]]) -> list[str]:
+        """The source files behind the entries of a package, under every condition. ``named``: the sources that its build settings
+        name, each with the key that it stands under."""
+        package = self._package(home) or {}
+        exports = package.get("exports")
+        if exports is None:
+            ways = [[package[f] for f in _ENTRY_FIELDS if isinstance(package.get(f), str)]]
+            if not ways[0]:  # Node's own default
+                default = self.file(_join(home, "index"))
+                return [default] if default is not None else []
+        elif isinstance(exports, dict) and any(isinstance(k, str) and k.startswith(".") for k in exports):
+            ways = [_export(exports, key) for key in exports if "*" not in key]
+            ways += [_export(exports, name) for key in exports if "*" in key for name in self._names_like(home, key)]
+        else:
+            ways = [_export(exports, ".")]
+        found: dict[str, None] = {}
+        for nth, targets in enumerate(ways):
+            targets = [t for t in targets if t.endswith((*_COMPILED, *_SOURCE)) or not posixpath.splitext(t)[1]]
+            for target in targets:
+                hit = self.file(_join(home, target)) or self._named_source(target, named)
+                if hit is None and (guess := self._target(home, [target], targets, package.get("source") if nth == 0 else None)):
+                    hit = guess.path
+                if hit is not None:
+                    found[hit] = None
+        return list(found)
+
+    def _named_source(self, target: str, named: list[tuple[str | None, str]]) -> str | None:
+        """The one source that the build settings name for a compiled file: under its name (``index: "src/index.ts"``), or by a path
+        that ends like it."""
+        parts = _without_extension(posixpath.normpath(target)).split("/")
+        for start in range(1, len(parts)):  # the first folder is the output's own
+            name = "/".join(parts[start:])
+            for hits in (
+                {file for key, file in named if key == name},
+                {file for _, file in named if f"/{_without_extension(file)}".endswith(f"/{name}")},
+            ):
+                if len(hits) == 1:
+                    return hits.pop()
+        return None
+
+    def _names_like(self, home: str, key: str) -> list[str]:
+        """The names that a pattern (``./features/*``) can stand for: one for each end of the path of each source of the package."""
+        ends: dict[str, None] = {}
+        for file in sorted(self.files):
+            if below(file, home) and self.package_around(file) == home:
+                parts = _without_extension(file[len(home) + 1 :] if home else file).split("/")
+                ends.update((key.replace("*", "/".join(parts[start:])), None) for start in range(len(parts)))
+        return list(ends)
+
+    def config_files(self, home: str) -> list[str]:
+        """The settings of a package's tools beside its package.json: ``*.config.ts`` and the like."""
+        return sorted(f for f in self.files if posixpath.dirname(f) == home and ".config." in posixpath.basename(f))
+
+    def sources_in_scripts(self, home: str) -> list[str]:
+        """The source files that the commands of a package.json name: ``tsup src/index.ts``."""
+        scripts = (self._package(home) or {}).get("scripts")
+        words = [word for text in scripts.values() if isinstance(text, str) for word in text.split()] if isinstance(scripts, dict) else []
+        return [source for word in words if (source := self.source_named(home, word.strip("'\""))) is not None]
+
+    def source_named(self, home: str, written: str) -> str | None:
+        """The source file of a package that a text names by its path with its ending."""
+        path = _join(home, written) if written.endswith(_SOURCE) else None
+        return path if path in self.files else None
+
     def _target(self, home: str, targets: list[str], every: list[str], source: Any = None) -> _Hit | None:
         """The first file an entry names that is here, else the source of the compiled ones. *every* also has the files for
         the other ways of loading; *source* is what the package itself calls its source."""
