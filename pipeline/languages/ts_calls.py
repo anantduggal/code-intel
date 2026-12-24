@@ -401,12 +401,16 @@ class TsCallTracer:
             if value is None:
                 value = next((c for c in stmt.named_children if c.type not in ("comment", "decorator")), None)
             value = _unwrap(value)
-            if value is not None and value.type == "call_expression":  # export default memo(Comp)
+            is_made = value is not None and value.type == "call_expression"
+            if value is not None and is_made:  # export default memo(Comp)
                 args = value.child_by_field_name("arguments")
                 first = next((a for a in args.named_children), None) if args is not None else None
                 value = _unwrap(first)
             if value is not None and value.type == "identifier":
                 m.exports["default"] = ("local", _text(value))
+            elif value is not None and value.type == "object" and not is_made:  # as after ``const lib = { ... }``
+                m.variables["default"] = (None, value)
+                m.exports["default"] = ("local", "default")
 
     def _index_declaration(self, m: Module, decl: Any, methods: dict) -> list[str]:
         """Record a top-level declaration; returns the names it binds."""
