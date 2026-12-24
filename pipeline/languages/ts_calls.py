@@ -2805,8 +2805,8 @@ class _Walker:
         return args[1] if on is None or on[0] not in ("class", "static", "obj", "ns") else None
 
     def said_of(self, literal: Any) -> list[Any]:
-        """The types that are written for the place an object literal stands in."""
-        return [ty for m, ann in self.expected(literal) if (ty := self.tr.ty_from_annotation(m, ann)) is not None]
+        """The types that are written for the place an object literal stands in, None for one that cannot be read."""
+        return [self.tr.ty_from_annotation(m, ann) for m, ann in self.expected(literal)]
 
     def said_of_this(self, this: Any) -> list[Any]:
         """The same for ``this`` in a method of such a literal."""
@@ -3062,7 +3062,7 @@ class _Walker:
         name = node.child_by_field_name("name")
         if name is not None and (name.type != "identifier" or _text(name)[:1].isupper()):
             types = (self.tr.ty_from_annotation(m, _parameter_type(f, 0)) for m, f in self.functions_behind(name) if f is not None)
-            self.fields.properties(node, [ty for ty in types if ty is not None])
+            self.fields.properties(node, list(types))
             self.shows(node, name)
 
     def shows(self, node: Any, name: Any) -> None:

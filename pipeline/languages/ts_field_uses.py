@@ -48,18 +48,23 @@ class FieldUses:
 
     def of_any(self, types: list[Any], name: str) -> dict[str, float]:
         """The fields of a name that a value has where one of these types is asked for, as by the overloads of a function. Certain is only the
-        one that nothing else can be meant instead of, also none that is written in place, ``{ count: number }``, and is no symbol."""
-        meant = {field for ty in types if ty is not None for field in self._meant(ty, name)}
+        one that nothing else can be meant instead of: no type that cannot be read, and none that is written in place, ``{ count: number }``,
+        and is no symbol."""
+        meant = {field for ty in types for field in self._meant(ty, name)}
         sure = 1.0 if len(meant) == 1 and all(ty is None or ty[0] != "one of" for ty in types) else MAY_RUN
         return dict.fromkeys(sorted(filter(None, meant)), sure)
 
     def _meant(self, ty: Any, name: str) -> list[str | None]:
-        """Each declaration of a name in a type, None for one that is no symbol: several in ``A & (B | C)``."""
+        """Each declaration of a name in a type, None for one that is no symbol or not known: several in ``A & (B | C)``."""
+        if ty is None or ty[0] in ("unknown", "package"):
+            return [None]
         if ty[0] == "one of":
             return [field for option in ty[1] for field in self._meant(option, name)]
-        ways = self.walker.tr._ways(ty[1], name) if ty[0] in ("class", "static") else None
+        ways = self.walker.tr._ways(ty[1], name) if ty[0] in ("class", "static") else []
+        if ways is None:  # a part of it cannot be read, and may have the name
+            return [None]
         # A part without a name of its own, ``type Seat = Readonly<{ no: number }> & ...``, has the fields of the type that it is part of.
-        holders = [way[-1] if way[-1].name else ty[1] for way in ways or ()]
+        holders = [way[-1] if way[-1].name else ty[1] for way in ways]
         return [self._declared(holder, name, static=ty[0] == "static") for holder in holders]
 
     def _declared(self, info: ClassInfo, name: str, *, static: bool = False) -> str | None:
