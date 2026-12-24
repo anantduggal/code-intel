@@ -96,6 +96,22 @@ These places stop compiling when the function or method changes, so each has a c
   (`go run gen.go`, or a folder of small programs) has its own names first and then those of the files without a `main`.
   A file of the package never links to a script's names.
 
+## What an update does
+
+After an edit, `code-intel build --incremental` and a review read again what every Go file declares, and compare it name by name with the
+last build. They follow the calls again in:
+
+- the files that changed;
+- a file that says a name which means something else now: its signature, its type, the packages it is looked up in, or a name that it
+  is made of, through however many steps. Most edits inside a function body change none of these;
+- a file that calls a method which an interface has from another module (`w.Write` of an `http.ResponseWriter`), when the project now has
+  a type with that method and had none, or the other way round;
+- a file that calls such a method on an interface written in place (`func shut(c interface{ io.Closer; Flush() })`): in every update, for
+  it has no name to ask by.
+
+All other links are taken over. Which types fit an interface is worked out anew for the whole project. After a change of `go.mod` or
+`go.work`, or of a package of another module that the last build looked for, every Go file is done again.
+
 ## How dead code decides
 
 A symbol is alive while something alive calls it, names it as a value, or names it as a type. It starts from:

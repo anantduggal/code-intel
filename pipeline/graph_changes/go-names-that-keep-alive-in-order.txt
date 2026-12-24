@@ -1,0 +1,2 @@
+In Go, `dead_code_refs` lists the names in order, whichever file was read first. With each graph the build keeps what the Go files
+declare, so that the next update can see which calls to follow again.
