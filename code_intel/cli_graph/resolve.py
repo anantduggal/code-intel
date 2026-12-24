@@ -30,6 +30,7 @@ from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_meant
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
+_NUMBERED = re.compile(r"#\d+$")  # one of several symbols of a name
 _FILE_LINE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
 
 
@@ -113,8 +114,9 @@ def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -
 
 def _own_names(end: str) -> list[str]:
     """What a symbol can be called whose qualified name has this end: a qualified name ends in the symbol's own, and after that at most in the
-    ``!`` of a macro, the parameters of a Java method and the number that tells two of one name apart (``till::pay#2``)."""
-    ends = {end, re.sub(r"!?(?:\([^()]*\))?(?:#\d+)?$", "", end)}  # C++ has a name with brackets: ``operator()``
+    ``!`` of a macro and the parameters of a Java method. One with a number at its end (``till::pay#2``) can be of a function without a name,
+    ``app.get#1``, which is called by its text: ``app.get('/orders')``."""
+    ends = {end, re.sub(r"!?(?:\([^()]*\))?$", "", end)}  # C++ has a name with brackets: ``operator()``
     return sorted(ends | {end[sign.end() :] for end in ends for sign in re.finditer(r"[.:]+", end)})
 
 
@@ -127,9 +129,9 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
         return _with_ids(adapter, ids), "qualified"
     if "." in name and not name.endswith("."):
         # Class.method or module.func: match the tail of the qualified name ("module.path:Class.method").
-        own = _own_names(name)
+        own, those = _own_names(name), _DEFINITIONS if _NUMBERED.search(name) else _NAMED
         rows = adapter.query(
-            _NAMED + "(ends_with(qualified_name, :colon) OR ends_with(qualified_name, :dot) OR qualified_name = :q "
+            those + "(ends_with(qualified_name, :colon) OR ends_with(qualified_name, :dot) OR qualified_name = :q "
             "OR ends_with(qualified_name, :path))",
             # :path: the Rust form (`Db.get` -> `..::Db::get`); Python qualified names never contain `::`
             {"kinds": kinds, "own": own, "colon": ":" + name, "dot": "." + name, "q": name, "path": "::" + name.replace(".", "::")},
@@ -145,7 +147,7 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
                 break
             split = ".".join(parts[:i]) + ":" + ".".join(parts[i:])
             rows = adapter.query(
-                _NAMED + "(qualified_name = :q OR ends_with(qualified_name, :dq))",
+                those + "(qualified_name = :q OR ends_with(qualified_name, :dq))",
                 {"kinds": kinds, "own": own, "q": split, "dq": "." + split},
             )
         if rows:

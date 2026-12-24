@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,7 @@ LANGUAGES = {
     "b.ts": (
         "export class Box {\n  constructor() {}\n  get size() { return 1 }\n  *[Symbol.iterator]() { yield 1 }\n  'of-all'() { return 2 }\n}\n"
         "export namespace Deep { export function low() { return 1 } }\nexport const each = { one() { return 1 } }\n"
-        "export function pick(a: string): string\nexport function pick(a: number): number\nexport function pick(a: any) { return a }\n"
+        "export function pick(a: string): string\nexport function pick(a: number): number\nexport function pick(a: any) { return a }\napp.get('/x', () => 1)\n"
     ),
     "c.tsx": "export function Page() { return <p>1</p> }\nexport const useOne = () => 1\n",
     "go.mod": "module shop\n\ngo 1.22\n",
@@ -99,12 +100,27 @@ def test_the_own_name_of_every_symbol_stands_in_what_is_asked_for_its_qualified_
             f"SELECT name, qualified_name, file_path FROM CodeNode WHERE kind {among('kinds')} AND qualified_name IS NOT NULL",
             {"kinds": sorted(DEFINITION_KINDS)},
         )
-        typed = ("Till.pay(int)", "shop.Till.pay(int)", "shop:Till.pay(int)", "Till.pay()", "Till.Till(int)", "Box.[Symbol.iterator]")
+        typed = (
+            "Till.pay(int)",
+            "shop.Till.pay(int)",
+            "shop:Till.pay(int)",
+            "Till.pay()",
+            "Till.Till(int)",
+            "Box.[Symbol.iterator]",
+            "app.get#1",
+        )
         found = {name: [m["qualified_name"] for m in find_by_name(store, name)[0]] for name in typed}
-    assert [(name, qualified) for name, qualified, _ in rows if name not in _own_names(qualified)] == []
+    numbered = [qualified for _, qualified, _ in rows if re.search(r"#\d+$", qualified)]
+    assert [(name, qualified) for name, qualified, _ in rows if qualified not in numbered and name not in _own_names(qualified)] == []
+    assert any(qualified.endswith("app.get#1") for qualified in numbered), numbered
     assert all(len(those) == 1 and those[0].endswith(name.rpartition(":")[2].removeprefix("shop.")) for name, those in found.items()), found
     assert {path for *_, path in rows} >= {path for path in LANGUAGES if path not in ("go.mod", "Cargo.toml", "Desk.kt")}
     assert any(qualified.endswith("!") for _, qualified, _ in rows) and any(qualified.endswith("(int)") for _, qualified, _ in rows)
+
+
+def test_one_of_several_of_a_name_is_found_by_its_number(asked: tuple[GraphStore, list[tuple[str, str]]]) -> None:
+    """Such a number can stand behind a function that has no name, so all are compared."""
+    assert [m["id"] for m in find_by_name(asked[0], "desk.close#2")[0]] == ["src/desk.rs:close#2:Function"]
 
 
 def test_a_name_with_other_letters_is_found_in_small_ones_too(asked: tuple[GraphStore, list[tuple[str, str]]]) -> None:
@@ -122,7 +138,6 @@ def test_a_name_with_other_letters_is_found_in_small_ones_too(asked: tuple[Graph
         ("till.total", [TOTAL], "qualified"),
         ("Desk::open", [OPEN], "qualified"),
         ("Desk.open", [OPEN], "qualified"),
-        ("desk.close#2", ["src/desk.rs:close#2:Function"], "qualified"),
         ("shop/till.py:total", [TOTAL], "in-file"),
         ("Till.nothing", [], "name-ci"),
         ("nothing", [], "name-ci"),
