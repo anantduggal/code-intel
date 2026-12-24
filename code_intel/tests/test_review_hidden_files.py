@@ -95,6 +95,7 @@ SHOWN = {
 #: Options that are not tried, and why.
 NOT_TRIED = dict.fromkeys(("--llm", "--llm-model", "--llm-findings", "--llm-draws"), "it asks the API, for which a test has no key")
 NOT_TRIED |= {"--test-image": "it needs a container", "--cache": "every run here uses it"}
+NOT_TRIED |= {"--pr": "it asks GitHub, and reviews commits alone, no file as it stands here"}
 OPTIONS = [p for p in cli.commands["review"].params if isinstance(p, click.Option) and p.opts[0] not in NOT_TRIED]
 
 

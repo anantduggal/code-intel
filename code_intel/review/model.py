@@ -134,7 +134,7 @@ class Report:
     notes: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)  # why there is no change to review (an empty explicit range)
     not_in_graph: list[str] = field(default_factory=list)  # changed files the graphs lack: reviewed from diff + text
-    compared: str = ""  # what was compared, in words, when the review was given no range
+    compared: str = ""  # what was compared, in words, when the review was given no range of commits
     facts: list[Any] = field(default_factory=list)  # review.facts.Fact: what a model review can cite, by id
     findings_cut: int = 0  # ranked findings past --max-findings, left out (engine.filter_report)
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
@@ -204,7 +204,7 @@ REPORT_SCHEMA: dict[str, Any] = {
                       "grammar, a grammar not installed), one line per side and cause: the review reads them from "
                       "their diff and text alone, with no graph check or context for them; stats.not_in_graph has "
                       "one {path, side, why, deliberate} per file",
-    "compared": "what was compared, in words, when no range was given (else empty)",
+    "compared": "what was compared, in words, when no range was given: this branch's work, or a pull request (else empty)",
     "findings[]": (
         "{id (stable across runs: rule+symbol), rule, severity, confidence 0-1, title, message, "
         "path, line, side (RIGHT=head / LEFT=base; the anchor is on a changed line when one exists), symbol, "
