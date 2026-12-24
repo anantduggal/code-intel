@@ -11,12 +11,16 @@ group; see ``pipeline/languages/__init__.py``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from code_intel.constants import NodeKind
+
 if TYPE_CHECKING:
+    from tree_sitter import Tree
+
     from code_intel.graph import KnowledgeGraph
     from pipeline.checker import Answers
     from pipeline.scan import ScanContext
@@ -90,6 +94,15 @@ class LanguagePlugin(Protocol):
         """Add CALLS edges, each with a resolution_tier; ``ctx.answers`` decide where they say something."""
 
 
+def uses_are_resolved(graph: KnowledgeGraph, paths: Iterable[str]) -> None:
+    """Say of files that their plug-in looked up what each use of a name in them means: dead code then gives a verdict on
+    their symbols without the names that are read (decision 0060)."""
+    for path in set(paths):
+        node = graph.get_node(f"{path}:{path.rsplit('/', 1)[-1]}:{NodeKind.FILE}")
+        if node is not None:
+            node.metadata = {**(node.metadata or {}), "dead_code_uses": "resolved"}
+
+
 class BaseLanguagePlugin:
     """Defaults: extension ownership, no own skeleton, every phase a no-op."""
 
@@ -100,6 +113,16 @@ class BaseLanguagePlugin:
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False
     grammar_module: str | None = None
+    import_statements: frozenset[str] = frozenset()  # what the grammar calls the statements that bring names into a file
+    member_names: frozenset[str] = frozenset()  # what it calls a name that is read off an object, where a plain name is called otherwise
+
+    def grammar_function(self, ending: str) -> str:
+        """The function of ``grammar_module`` that gives the grammar for files with this *ending*."""
+        return "language"
+
+    def runs_through_its_class(self, method: str) -> bool:
+        """Whether the language itself calls a *method* of this name, so that code which uses it names the class."""
+        return False
 
     def available(self) -> bool:
         """True when there is no ``grammar_module``, or ``importlib.util.find_spec`` finds it."""
@@ -112,6 +135,11 @@ class BaseLanguagePlugin:
     def owns(self, rel_path: str) -> bool:
         """True when the path's extension is one of ``extensions``."""
         return Path(rel_path).suffix in self.extensions
+
+    def tree(self, path: str, source: bytes) -> Tree | None:
+        """The syntax tree of one file. None for a plug-in that has no grammar of its own."""
+        grammar = getattr(self, "_grammar", None)
+        return grammar.parse(source) if grammar is not None else None
 
     def walk(self, ctx: RepoCtx):
         """None: no skeleton of its own. In the root repository the full walk already lists this plug-in's files (its

@@ -7,6 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from code_intel.mcp.formatting import format_places
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
@@ -115,8 +116,8 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
             continue
         shown = rows[:most]
         out.table(
-            f"{TIER_LABEL[key]} ({len(rows)})", ["symbol", "kind", "where", "depth", "via", "conf"],
-            [[label(r), r["kind"], loc(r), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
+            f"{TIER_LABEL[key]} ({len(rows)})", ["symbol", "kind", "where", "at", "depth", "via", "conf"],
+            [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
             styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown),
         )
     if d["callees"]:
@@ -141,17 +142,17 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
         out.line("No callers in the graph (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
     _dependents(out, s, f"{d['count']} callers", ("caller", "calls"), d["callers"], limit)
     referring = len({r["id"] for r in d["references"]})
-    _dependents(out, s, f"{referring} refer to it without calling it", ("symbol", "refers to"), d["references"], limit)
+    _dependents(out, s, f"{referring} refer to it in other ways", ("symbol", "refers to"), d["references"], limit)
 
 
 def _dependents(out: Out, s: dict[str, Any], title: str, ends: tuple[str, str], rows: list[dict[str, Any]], limit: int) -> None:
     """*ends*: the headers of who depends and, for a class, of what in it that one depends on."""
     shown = rows[:limit]
     show_target = any(r["target"] != s.get("name") for r in shown)
-    headers = [ends[0], "kind", "where", "via", "conf"] + ([ends[1]] if show_target else [])
+    headers = [ends[0], "kind", "where", "at", "via", "conf"] + ([ends[1]] if show_target else [])
     out.table(
         title, headers,
-        [[label(r), r["kind"], loc(r), _via(r), f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
+        [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), _via(r), f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
          for r in shown],
         styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),
     )
@@ -211,6 +212,11 @@ def _dead_row(r: dict[str, Any]) -> list[Any]:
     return [label(r), r["kind"], loc(r), r.get("dead_evidence") or r.get("dead_reason") or ""]
 
 
+def _named_in(refs: list[dict[str, Any]]) -> str:
+    """The files that name a removed symbol, each with its lines: all of them have to change."""
+    return "; ".join(f"{ref['file_path']}:{format_places([[line] for line in ref['lines']])}" if ref["lines"] else ref["file_path"] for ref in refs)
+
+
 def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     c = r["counts"]
     out.styled(("Diff impact", "bold"), " ", (r["spec"], "dim"),
@@ -227,23 +233,18 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     removed = [x for x in r.get("removed", []) if x["referenced_by"]]
     if removed:
         out.table(f"Removed, but still referenced ({len(removed)})", ["symbol", "was defined", "still named in"],
-                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)",
-                    ", ".join(f"{ref['file_path']}:{ref['lines'][0]}" if ref["lines"] else ref["file_path"]
-                              for ref in x["referenced_by"][:3])] for x in removed[:limit]],
+                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)", _named_in(x["referenced_by"])] for x in removed[:limit]],
                   styles=["bold red"] * min(limit, len(removed)), more=max(0, len(removed) - limit))
     rebound = [x for x in r.get("removed", []) if x.get("rebound")]
     if rebound:
         out.table(f"Removed, and another definition answers now ({len(rebound)})", ["name", "was defined", "used at"],
-                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)",
-                    ", ".join(f"{ref['file_path']}:{ref['lines'][0]}" for ref in x["rebound"][:3])] for x in rebound[:limit]],
+                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)", _named_in(x["rebound"])] for x in rebound[:limit]],
                   styles=["yellow"] * min(limit, len(rebound)), more=max(0, len(rebound) - limit))
     unclear = [x for x in r.get("removed", []) if x.get("unclear")]
     if unclear:
         out.table(f"Unclear uses of removed names ({c['unclear_uses']}): check these",
                   ["name", "was defined", "used at"],
-                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)",
-                    ", ".join(f"{ref['file_path']}:{line}" for ref in x["unclear"] for line in ref["lines"][:3])]
-                   for x in unclear[:limit]],
+                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)", _named_in(x["unclear"])] for x in unclear[:limit]],
                   styles=["yellow"] * min(limit, len(unclear)), more=max(0, len(unclear) - limit))
     shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
     out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
@@ -252,8 +253,8 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     oc = r["outside_callers"]
     if oc:
         shown = oc[:limit]
-        out.table(f"Callers outside the diff ({len(oc)}): check these", ["caller", "where", "tier", "calls", "via"],
-                  [[label(x), loc(x), TIER_LABEL[x["tier"]], ", ".join(x["reaches"][:3]), x["via"]] for x in shown],
+        out.table(f"Callers outside the diff ({len(oc)}): check these", ["caller", "where", "at", "tier", "calls", "via"],
+                  [[label(x), loc(x), format_places(x.get("called_at", [])), TIER_LABEL[x["tier"]], ", ".join(x["reaches"][:3]), x["via"]] for x in shown],
                   styles=[TIER_STYLE[x["tier"]] for x in shown], more=len(oc) - len(shown))
     # The direct ones outside the diff are listed above. What is left of "will break" is direct, inside the diff.
     rest = {key: [x for x in rows if x["depth"] > 1 or x["in_diff"]] for key, rows in r["tiers"].items()}
@@ -261,8 +262,8 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
         if not rows:
             continue
         shown = rows[:most]
-        out.table(f"{TIER_LABEL[key]}, {'in the diff' if key == 'will_break' else 'indirect'} ({len(rows)})", ["symbol", "where", "depth", "reaches"],
-                  [[label(x), loc(x), x["depth"], ", ".join(x["reaches"][:3])] for x in shown],
+        out.table(f"{TIER_LABEL[key]}, {'in the diff' if key == 'will_break' else 'indirect'} ({len(rows)})", ["symbol", "where", "at", "depth", "reaches"],
+                  [[label(x), loc(x), format_places(x.get("called_at", [])), x["depth"], ", ".join(x["reaches"][:3])] for x in shown],
                   styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown))
     if r["dead_code"]:
         out.table(f"Dead code in the diff ({len(r['dead_code'])})", ["symbol", "where", "new?"],

@@ -23,6 +23,7 @@ from typing import Any, NamedTuple
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from pipeline.checker import Answers, Declaration, Span, native_program
+from pipeline.repo_files import noted
 from pipeline.source import read_source
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
     these are only some: the answers are those of a run over all, and it reads no more than they need."""
     program = native_program("python")
     paths = sorted(path for path in files if _is_text(path))
-    if program is None:
+    if program is None or noted().as_before:  # it reads the disk, and this build reads another text of these files
         return None
     if not paths:
         return PythonAnswers()

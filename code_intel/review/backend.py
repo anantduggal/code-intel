@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlsplit
 
+from code_intel.extras import EXTRA_PACKAGES, how_to_add
 from code_intel.review import folder_tools
 from code_intel.review.price import Reply, Use, counted
 from code_intel.review.scratch import ScratchDir
@@ -187,7 +188,8 @@ def pick(name: str) -> tuple[str, Complete]:
     cli = shutil.which("claude") is not None
     if name == "api" or (name == "auto" and api):
         if not api:
-            raise NoBackend("the api backend needs ANTHROPIC_API_KEY and the anthropic package (code-intel[synthesis])")
+            package = "" if find_spec("anthropic") else f" and the anthropic package: {how_to_add(*EXTRA_PACKAGES['synthesis'])}"
+            raise NoBackend(f"the api backend needs ANTHROPIC_API_KEY{package}")
         return "api", api_complete
     if name == "claude" or (name == "auto" and cli):
         if not cli:

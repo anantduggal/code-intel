@@ -105,13 +105,13 @@ The commands, bars and data are in `eval/tests_for/README.md`. The design, and w
 ## From Python
 
 `code-intel review` and `code-intel pr` can ask the same question in-process. `select_tests` reads the graph
-through a view: the Kuzu database, or the graph `review` builds in memory for each side of a change.
+through a view: the stored graph, or the graph `review` builds in memory for each side of a change.
 
 ```python
-from code_intel.advanced.graphview import KuzuView, MemoryView
+from code_intel.advanced.graphview import MemoryView, StoreView
 from code_intel.advanced.tests_for import select_tests
 
-hits = select_tests(KuzuView(adapter), targets, roots={"": repo_root})          # a built database
+hits = select_tests(StoreView(store), targets, roots={"": repo_root})          # a built database
 hits = select_tests(MemoryView(snapshot.graph), targets, read_text=read_file)  # an in-memory graph
 ```
 
@@ -128,7 +128,7 @@ hits = select_tests(MemoryView(snapshot.graph), targets, read_text=read_file)  #
   fields rather than taking the first N.
 
 Both views give the same selection, hit for hit. This is checked on every read of a test graph, and on click's
-review graph for all 365 measured functions. Through the in-memory view a call takes 33 ms at p50 (Kuzu: 103 ms).
+review graph for all 365 measured functions. Through the in-memory view a call takes 33 ms at p50.
 
 ## Not yet
 

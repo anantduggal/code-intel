@@ -6,9 +6,10 @@ everything. The cross-module cases are what one file cannot see: ruff F401 and p
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.dead_code import dead_code_data
 from code_intel.tests.graph_fixture import build_python_graph
@@ -176,6 +177,21 @@ def test_an_import_under_a_global_declaration_binds_the_module_name(tmp_path: Pa
     assert _dead_imports(graph, "shop/num.py") == {"json": 7}
 
 
+def test_an_import_as_a_name_that_python_asks_a_module_for_is_no_unused_import(tmp_path: Path) -> None:
+    lazy = (
+        "from shop.tools import find as __getattr__, spare, other as __getattribute__\n"
+        "if True:\n    from shop.tools import names as __dir__\n\n\n"
+        "def load():\n    from shop.tools import inner as __getattr__\n"
+    )
+    tools = "".join(f"def {name}(*_):\n    return []\n\n\n" for name in ("find", "spare", "other", "names", "inner"))
+    graph = build_python_graph(
+        tmp_path, {"main.py": "import shop.lazy\nprint(shop.lazy.CART)\n", "shop/lazy.py": lazy, "shop/tools.py": tools}
+    )
+    assert _dead_imports(graph, "shop/lazy.py") == {"spare": 1, "other": 1, "inner": 7}
+    find = next(node for node in graph.iter_nodes() if node.id == "shop/tools.py:find:Function")
+    assert (find.metadata or {})["dead_status"] == "alive"
+
+
 def test_noqa_on_the_first_line_of_a_parenthesised_import_keeps_every_name(tmp_path: Path) -> None:
     source = "from json import (  # noqa: F401\n    dumps,\n    loads,\n)\nfrom os import (\n    sep,\n)\n"
     graph = build_python_graph(tmp_path, {"shop/compat.py": source})
@@ -254,7 +270,7 @@ def test_imports_in_a_package_init_are_not_reported(tmp_path: Path) -> None:
 
 def test_dead_code_data_lists_dead_imports_with_the_symbols(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path / "repo", {"shop/cart.py": "import json\n\n\ndef _unused():\n    return 1\n"})
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     data = dead_code_data(db)
@@ -264,3 +280,12 @@ def test_dead_code_data_lists_dead_imports_with_the_symbols(tmp_path: Path) -> N
     assert [(s["name"], s["dead_evidence"]) for s in only["confirmed"]] == [
         ("json", "`json` is never read in this file, and no module imports it from here")
     ]
+
+
+def test_the_time_grows_with_the_file(tmp_path: Path) -> None:
+    """Each function imports the name itself: 1,500 of them took 45 s."""
+    text = "".join(f"def f{n}():\n    from shop import price\n    return price()\n\n\n" for n in range(1500))
+    started = time.process_time()
+    graph = build_python_graph(tmp_path, {"shop.py": "def price(): ...\n", "app.py": text})
+    assert time.process_time() - started < 15
+    assert _dead_imports(graph, "app.py") == {}

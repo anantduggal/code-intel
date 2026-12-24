@@ -23,6 +23,7 @@ import click
 
 from code_intel.cli import _fail, require_files  # the CLI's one error style; cli imports this module only inside build
 from code_intel.freshness.current import workspace_commits, workspace_fingerprint, workspace_scans, workspace_states
+from code_intel.freshness.unreadable import as_noted, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
 from pipeline.repo_files import noted, refused
@@ -196,16 +197,17 @@ def _write_outputs(
 ) -> None:
     """What a single build writes, with the same calls and options, plus ``workspace.json``, which maps each mount back
     to its repository. code_intel/tests/test_workspace_build.py checks the file list against a single build's."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from search.bm25 import build_bm25_index
     from search.build import write_search_indexes
     from search.text_repr import generate_text_representations
 
     output_dir = db_path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
-    log("Saving to KuzuDB...")
-    adapter = KuzuAdapter(db_path)
-    adapter.drop_and_recreate()
+    log("Saving the graph...")
+    db_path.unlink(missing_ok=True)  # in the staging folder: a copy of the graph before
+    adapter = GraphStore(db_path)
+    adapter.init_db()
     adapter.bulk_load(graph)
     log("Serializing graph pickle...")
     pickle_checksum = KnowledgeGraph.serialize(graph, symtab, output_dir / "graph.pickle")
@@ -248,7 +250,10 @@ def _write_manifest(
     manifest.inputs_digest = digest
     manifest.commits = commits
     manifest.looked_for = noted()
-    manifest.read_files = workspace_states(workspace, scans, noted())
+    mounted = {repo.mount: repo.root for repo in workspace.repos}
+    manifest.read_files = as_noted(workspace_states(workspace, scans, noted()), mounted)
+    manifest.as_before = sorted(noted().as_before)
+    keep_texts(output_dir, manifest.read_files, mounted)
     manifest.excluded = _excluded(scans)
     manifest.save(output_dir)
 

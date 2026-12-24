@@ -1,6 +1,6 @@
 """Shared scope utilities for repo-scoped filtering.
 
-Provides Cypher clause generation, result partitioning, and output
+Provides the clause for a query, result partitioning, and output
 formatting for the repo-scoped MCP tools.
 """
 
@@ -28,12 +28,12 @@ def build_scope_clause(
     scope: ScopeType,
     param_name: str = "scope",
 ) -> tuple[str, dict[str, Any]]:
-    """Generate a parameterized Cypher WHERE fragment for repo filtering.
+    """A condition for repo filtering, to add to a WHERE.
 
     Args:
-        node_alias: The Cypher node alias (e.g. "n", "sym").
+        node_alias: What the query calls the symbol (e.g. "a").
         scope: The repo scope to filter by, or None for no filter.
-        param_name: The Cypher parameter name (default "scope").
+        param_name: The parameter's name (default "scope").
 
     Returns:
         Tuple of (clause_string, params_dict). Empty if scope is None
@@ -41,7 +41,7 @@ def build_scope_clause(
     """
     if scope is None or scope not in SCOPE_VALUES:
         return ("", {})
-    return (f" AND {node_alias}.repo = ${param_name}", {param_name: scope})
+    return (f" AND {node_alias}.repo = :{param_name}", {param_name: scope})
 
 
 def partition_results_by_repo(
@@ -106,7 +106,7 @@ def filter_results_by_scope(
 ) -> list[Any]:
     """Filter search results by repo scope using node_id prefix.
 
-    For BM25 search results that aren't Cypher-based. Uses node_id
+    For BM25 search results, which come from no query. Uses node_id
     prefix conventions:
     - "fe": keep items where node_id starts with "frontend/"
     - "be": keep items where node_id does NOT start with "frontend/"

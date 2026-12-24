@@ -1,4 +1,4 @@
-"""Agent augmentation: BM25 lookup + KuzuDB graph enrichment + context formatting.
+"""Agent augmentation: BM25 lookup + graph enrichment + context formatting.
 
 Provides the core pipeline for the PreToolUse hook: extract query terms from
 tool input, search the BM25 index, enrich top matches with graph context
@@ -7,7 +7,7 @@ tool input, search the BM25 index, enrich top matches with graph context
 The hook runs as a new process before many tool calls, and most of them (``git status``, ``grep TODO``) are not
 about a symbol. So it first checks the command's words against ``names.json`` (definition names, ~4 ms to load on
 Django). Only when some word is a known compound identifier or a rare defined name does it import the BM25 engine
-and the graph database. kuzu and pandas alone cost ~200 ms per process.
+and the graph's store.
 """
 
 from __future__ import annotations
@@ -19,13 +19,13 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from code_intel.freshness.revisions import LinkedState, refuse_links
+from code_intel.freshness.revisions import LinkedState, make_state_dir, refuse_links
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.staleness import check_staleness
 from code_intel.repo_top import not_of
 
 if TYPE_CHECKING:  # imported lazily: only calls that pass the gate pay for them
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
 logger = logging.getLogger(__name__)
 
@@ -132,19 +132,21 @@ def symbol_words(query: str, names: dict[str, int], plain_words: bool = True) ->
     return out
 
 
-def enrich_symbols(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[str, dict[str, Any]]:
-    """Enrich symbol IDs with graph context from KuzuDB.
+def enrich_symbols(adapter: GraphStore, symbol_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Enrich symbol IDs with graph context from the store.
 
     For each symbol, queries callers (top-3), callees (top-3), processes,
     community label, and basic node info (name, kind, file_path, start_line).
 
     Args:
-        adapter: An initialized KuzuAdapter connected to the graph DB.
+        adapter: An initialized GraphStore connected to the graph DB.
         symbol_ids: List of symbol node IDs to enrich.
 
     Returns:
         Dict mapping symbol_id to enrichment data.
     """
+    from code_intel.db import LINKS, surest_first  # late, like the store itself
+
     enriched: dict[str, dict[str, Any]] = {}
 
     for sid in symbol_ids:
@@ -162,29 +164,25 @@ def enrich_symbols(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[str, dic
 
         # Top-3 callers (CALLS edges incoming, ordered by confidence DESC)
         callers = adapter.query(
-            "MATCH (other:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-            "WHERE target.id = $symbol_id AND r.type = 'CALLS' "
-            "RETURN other.name ORDER BY r.confidence DESC, other.file_path, other.start_line, other.id LIMIT 3",
+            f"SELECT a.name FROM {LINKS} WHERE b.id = :symbol_id AND r.type = 'CALLS' ORDER BY {surest_first('a')} LIMIT 3",
             {"symbol_id": sid},
         )
 
         # Top-3 callees (CALLS edges outgoing, ordered by confidence DESC)
         callees = adapter.query(
-            "MATCH (source:CodeNode)-[r:CodeRelation]->(other:CodeNode) "
-            "WHERE source.id = $symbol_id AND r.type = 'CALLS' "
-            "RETURN other.name ORDER BY r.confidence DESC, other.file_path, other.start_line, other.id LIMIT 3",
+            f"SELECT b.name FROM {LINKS} WHERE a.id = :symbol_id AND r.type = 'CALLS' ORDER BY {surest_first('b')} LIMIT 3",
             {"symbol_id": sid},
         )
 
         # Processes (STEP_IN_PROCESS edges)
         processes = adapter.query(
-            "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) WHERE sym.id = $symbol_id AND r.type = 'STEP_IN_PROCESS' RETURN proc.name ORDER BY proc.name, proc.id",
+            f"SELECT b.name FROM {LINKS} WHERE a.id = :symbol_id AND r.type = 'STEP_IN_PROCESS' ORDER BY b.name, b.id",
             {"symbol_id": sid},
         )
 
         # Community (MEMBER_OF edge, LIMIT 1)
         community = adapter.query(
-            "MATCH (sym:CodeNode)-[r:CodeRelation]->(comm:CodeNode) WHERE sym.id = $symbol_id AND r.type = 'MEMBER_OF' RETURN comm.name ORDER BY comm.id LIMIT 1",
+            f"SELECT b.name FROM {LINKS} WHERE a.id = :symbol_id AND r.type = 'MEMBER_OF' ORDER BY b.id LIMIT 1",
             {"symbol_id": sid},
         )
 
@@ -289,8 +287,7 @@ def _setup_prompt_once(project_dir: str) -> str | None:
     marker = Path(project_dir) / ".code-intel" / ".hook_prompted"
     if marker.exists():
         return None
-    refuse_links(marker.parent)
-    marker.parent.mkdir(parents=True, exist_ok=True)
+    make_state_dir(marker.parent)
     marker.touch()
     return "Code intelligence graph not found. Run `code-intel build` to enable."
 
@@ -343,8 +340,8 @@ def _staleness_banner(project_dir: str, db_path: Path) -> str:
 
 def _graph_context(db_path: Path, symbol_ids: list[str]) -> str:
     """The symbols' graph context as markdown, read from the database at ``db_path``; ``""`` when none is found."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db(read_only=True)
     return format_augmented_context(enrich_symbols(adapter, symbol_ids))

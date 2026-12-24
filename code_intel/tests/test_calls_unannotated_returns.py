@@ -4,7 +4,7 @@
 ``click.progressbar(...)``, which is annotated. Its callers' calls on the result went unresolved, while a type
 checker infers the return and reports them. A return is typed as the tracer types an assigned value (a name's hint in
 the def's scope, ``T(...)``, ``a.f(...)``, ``self``); ``return`` and ``return None`` are left out as ``x = None`` is,
-and returns that disagree, or a generator, give no type: unknown means no edge.
+returns of several classes give each as a possible one, and a generator gives none.
 """
 
 from __future__ import annotations
@@ -12,10 +12,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from code_intel.constants import EdgeType
+from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.graph_fixture import build_python_graph, called_by
 
 STOCK = {
     "stock/__init__.py": "",
@@ -55,12 +55,15 @@ def test_a_return_of_none_leaves_the_type(tmp_path: Path) -> None:
     assert CART_TOTAL in _callees(tmp_path, make, USE)
 
 
-def test_returns_of_two_classes_give_no_type(tmp_path: Path) -> None:
+def test_returns_of_two_classes_may_give_either(tmp_path: Path) -> None:
     make = (
         "from stock.box import Box\nfrom stock.cart import Cart\n\n\n"
         "def make(flag):\n    if flag:\n        return Box()\n    return Cart()\n"
     )
-    assert _callees(tmp_path, make, USE) == {"stock/make.py:make:Function"}
+    graph = build_python_graph(tmp_path, {**STOCK, "stock/make.py": make, "use.py": USE}, dead_code=False)
+    called = called_by(graph, "use.py:run:Function")
+    assert called.pop("stock/make.py:make:Function")
+    assert called == {CART_TOTAL: [MAY_RUN], "stock/box.py:Box.total:Method": [MAY_RUN]}
 
 
 def test_a_generator_returns_no_value_to_type(tmp_path: Path) -> None:

@@ -1,7 +1,7 @@
 ---
 name: review-premortem
 description: Premortem for a code change: the three most likely incidents after merge, each with the enabling line and a cheap read-only check. Spawned by the code-intel-review skill for heavy reviews.
-tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), Bash(code-intel why:*), mcp__codeintel__why, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__cypher, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
+tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), Bash(code-intel why:*), mcp__codeintel__why, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__sql, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
 ---
 
 Assume this change merged three weeks ago and caused an incident. Write the three most plausible incident reports.

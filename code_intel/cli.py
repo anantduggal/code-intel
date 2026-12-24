@@ -38,13 +38,14 @@ import uvicorn
 from click.core import ParameterSource
 
 from code_intel.commands import cli
-from code_intel.extras import has_extra
+from code_intel.extras import EXTRA_PACKAGES, LOCAL_SEARCH, has_extra, how_to_add
 from code_intel.freshness.ask import up_to_date
-from code_intel.freshness.current import inputs_digest, matching_revision
+from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
+from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
@@ -174,7 +175,7 @@ def _semantic_search_off_note() -> str:
     if name not in EMBED_MODELS:
         why, step = f"{EMBED_MODEL_ENV}={name!r} is not a supported model", "code-intel models list"
     elif importlib.util.find_spec("fastembed") is None:
-        why, step = "the local embedding library is not installed", "pip install 'fastembed>=0.10,<0.11' && code-intel models pull"
+        why, step = "the local embedding library is not installed", f"{how_to_add(LOCAL_SEARCH)} && code-intel models pull"
     else:
         why, step = f"the model {name} is not downloaded", "code-intel models pull"
     return f"  Semantic search is off: {why} (BM25 and exact-name search work without it).\n  Next: {step}"
@@ -223,7 +224,7 @@ def _ts_source(
 
 @click.command()
 @click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: all of it is built")
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Output KuzuDB path")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Where the graph is written")
 @click.option("--verbose", is_flag=True, default=False, help="Show progress for each stage")
 @click.option("--enrich", is_flag=True, default=False, help="Run Notion + Linear enrichment after graph build")
 @click.option("--full-enrichment", is_flag=True, default=False, help="Force complete re-enrichment (ignore incremental state)")
@@ -283,7 +284,7 @@ def build(
             require_files(repo_path)
     else:
         initial = worktree_status(repo_path) if incremental else None
-    store = RevisionStore(state_of(db))
+    store = RevisionStore(state_of(db), ours=Path(db).name != DATABASE)
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
@@ -330,7 +331,8 @@ def _publish_build(
         with store.lock(wait):
             before = store.input_dir()  # None: nothing was queryable before this build
             queryable = BuildManifest.load(before) if before else None
-            staging = store.stage(seed_from=before)
+            # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
+            staging = store.stage(seed_from=before, seed_db=incremental)
             try:
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
@@ -365,7 +367,7 @@ def _stored_graph_serves(
     instead of a build.
     """
     started = time.perf_counter()
-    left: set[str] | None = set() if for_a_question else None
+    left: dict[str, str] | None = {} if for_a_question else None
     match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial, left=left)
     if match is None:
         return None
@@ -426,6 +428,10 @@ def _build_into(
     except ConfigError as exc:
         _fail(str(exc))
     noted().scanner = scan.scanner
+    if for_a_question or incremental:
+        cannot_be_read = read_as_before(Path(db).parent, scan.scanner, mounts(scan, repo_path))
+        for why in cannot_be_read.values() if not for_a_question else ():
+            click.echo(f"  {why}")
     plugins = load_plugins()
     disabled = _disabled_languages(plugins, no_language, scan)
     if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
@@ -498,12 +504,6 @@ def _build_into(
             elapsed = time.time() - start
             click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
-    # Initialize KuzuDB (clean build)
-    from code_intel.db import KuzuAdapter
-
-    adapter = KuzuAdapter(db_path)
-    adapter.drop_and_recreate()
-
     # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──
     from pipeline.build import legacy_plans
 
@@ -568,13 +568,16 @@ def _build_into(
 
     build_stats = compute_build_stats(graph)
 
-    # ── Persist graph to KuzuDB ──
-    _log("Saving to KuzuDB...")
+    # ── Persist the graph ──
+    from code_intel.db import GraphStore
+
+    _log("Saving the graph...")
     stage("database")
+    db_path.unlink(missing_ok=True)  # in the staging folder: a copy of the graph before, when an update became a full build
+    adapter = GraphStore(db_path)
+    adapter.init_db()
     adapter.bulk_load(graph)
-    if not enrich:
-        # Only enrichment queries the database again. Release its native buffers
-        # before pickle and search allocate their own graph-sized structures.
+    if not enrich:  # only enrichment asks the database again
         adapter.close()
 
     # ── Serialize pickle for incremental builds (Phase 46) ──
@@ -732,7 +735,9 @@ def _build_into(
     manifest_out.checkers, manifest_out.unanswered = checker.answered(graph), checker.unanswered(graph)
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
-    manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())
+    manifest_out.read_files = as_noted(source_states(scan, repo_path, frontend_root, ts.real_paths, noted()), {"": repo_path})
+    manifest_out.as_before = sorted(noted().as_before)
+    keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
@@ -747,7 +752,7 @@ _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 @click.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
-@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (env CODE_INTEL_DB)")
+@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database (env CODE_INTEL_DB)")
 @click.option("--repo", envvar="CODE_INTEL_REPO", default=None, help="Repository the graph was built from (env CODE_INTEL_REPO; default: recorded at build time)")
 @click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
 @click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
@@ -795,7 +800,7 @@ def serve(
 
 
 @click.command()
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database")
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="Claude model for synthesis")
 @click.option("--recent", is_flag=True, default=False, help="Synthesize all changes since last run")
 @click.argument("scope", required=False)
@@ -808,7 +813,7 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     # Validate the optional 'synthesis' extra and ANTHROPIC_API_KEY before doing any work
 
     if not has_extra("synthesis"):
-        _fail("synthesize needs the optional 'synthesis' extra.", "pip install 'code-intel[synthesis]'")
+        _fail("synthesize needs the optional 'synthesis' extra.", how_to_add(*EXTRA_PACKAGES["synthesis"]))
     if not os.getenv("ANTHROPIC_API_KEY"):
         _fail("ANTHROPIC_API_KEY not set.",
               "export ANTHROPIC_API_KEY=..., or use `code-intel docs` for module docs that need no LLM")
@@ -830,10 +835,10 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     scope_str = "recent" if recent else scope
     assert scope_str is not None  # guaranteed by validation above
 
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    adapter = KuzuAdapter(db_path)
-    adapter.init_db()
+    adapter = GraphStore(db_path)
+    adapter.init_db(read_only=True)
 
     # Create IntentStore if Pinecone key available (graceful degradation)
     intent_store = None

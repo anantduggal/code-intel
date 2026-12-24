@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.scope import ScopeType
 from code_intel.mcp.tools import diff_impact
@@ -26,15 +26,15 @@ def _function(graph: KnowledgeGraph, path: str, name: str, line: int) -> str:
     return node_id
 
 
-def _load(graph: KnowledgeGraph, tmp_path: Path) -> KuzuAdapter:
-    adapter = KuzuAdapter(tmp_path / "db")
+def _load(graph: KnowledgeGraph, tmp_path: Path) -> GraphStore:
+    adapter = GraphStore(tmp_path / "db")
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter
 
 
 @pytest.fixture
-def two_changes(tmp_path: Path) -> KuzuAdapter:
+def two_changes(tmp_path: Path) -> GraphStore:
     graph = KnowledgeGraph()
     load, save = _function(graph, "a.py", "load", 1), _function(graph, "b.py", "save", 1)
     main, render = _function(graph, "app.py", "main", 10), _function(graph, "frontend/ui.ts", "render", 5)
@@ -46,7 +46,7 @@ def two_changes(tmp_path: Path) -> KuzuAdapter:
 
 
 def reply(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     monkeypatch: pytest.MonkeyPatch,
     changed: list[str],
     include: list[str] | None = None,

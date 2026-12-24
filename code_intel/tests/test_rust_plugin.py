@@ -3,6 +3,8 @@ grammar-missing path, incremental fallback, and the SCIP oracle's decoder and sc
 
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
 import textwrap
 from itertools import pairwise
@@ -13,6 +15,9 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.db import GraphStore
+from code_intel.dispatch import only_possible
+from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Edge
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.rust import Crate, Item, Module, Resolver, RustPlugin, Use, _args, _norm, _RepoState, discover_crates
@@ -270,6 +275,41 @@ FILES = {
             }
         }
 
+        use std::future::IntoFuture as Awaitable;
+        pub struct Pending<T>(T);
+        trait IntoFuture { type Output; }
+        impl<T> IntoFuture for Pending<T> { type Output = Cart; }
+        impl<T> Awaitable for Pending<T> {
+            type Output = T;
+            type IntoFuture = std::future::Ready<T>;
+            fn into_future(self) -> Self::IntoFuture { std::future::ready(self.0) }
+        }
+        impl<T> Pending<T> { pub fn price(&self) -> u32 { 0 } }
+        pub async fn finish(req: Pending<Item>) -> u32 {
+            let result = req.await;
+            result.price()
+        }
+        async fn make(req: Pending<Item>) -> Pending<Item> { req }
+        pub async fn once(req: Pending<Item>) -> u32 {
+            let first = make(req);
+            first.await.price()
+        }
+
+        async fn deliver() -> Cart { Cart::new() }
+        pub async fn pinned() -> u32 { Box::pin(deliver()).await.total() }
+        pub async fn borrowed() -> u32 {
+            let mut f = Box::pin(deliver());
+            (&mut f).await.total()
+        }
+        pub async fn twice(req: Pending<Item>) -> u32 {
+            Box::pin(make(req)).await.price()
+        }
+        pub async fn direct() -> u32 { async { Cart::new() }.await.total() }
+        pub async fn saved() -> u32 {
+            let f = async move { let cart = Cart::new(); cart };
+            f.await.total()
+        }
+
         pub fn charge<T: Priced>(thing: &T) -> u32 {
             thing.price()
         }
@@ -306,6 +346,27 @@ FILES = {
             ($ty:ty) => { impl From<$ty> for Record { fn from(_: $ty) -> Self { Record } } };
         }
         convert!(&str);
+        macro_rules! builder {
+            ($name:ident) => { fn $name() -> Record { Record } };
+        }
+        builder!(record);
+        macro_rules! step {
+            ($kind:ident, $name:ident) => { step!(#[inline] $kind, $name); };
+            ($(#[$a:meta])+ $kind:ident, $name:ident) => {
+                $(#[$a])+ pub fn $name(self) -> Self { self }
+            };
+        }
+        impl Record { step!(fast, apply); }
+        pub fn proceed() -> Record { record().apply().apply() }
+        macro_rules! getter {
+            (skip, $name:ident) => {};
+            ($name:ident, $ty:ty) => { fn $name(&self) -> $ty { Item { sku: String::new() } } };
+        }
+        impl Record {
+            getter!(skip, unused);
+            getter!(read, Item);
+        }
+        pub fn amount() -> u32 { record().read().price() }
         mod nested {
             use shop_cart::another as imported;
             impl super::Record { imported!(); }
@@ -515,6 +576,15 @@ def _calls(g) -> dict[tuple[str, str], Edge]:
     return {(e.source_id, e.target_id): e for e in g.iter_edges() if e.type == EdgeType.CALLS}
 
 
+@pytest.mark.parametrize("caller", ["pinned", "borrowed", "direct", "saved", "twice"])
+def test_await_unwraps_one_future(built, caller: str) -> None:
+    calls = _calls(built[2])
+    path = "crates/orders/src/calls.rs"
+    target = (f"{path}:Pending.price:Method" if caller == "twice"
+              else "crates/cart/src/lib.rs:Cart.total:Method")
+    assert (f"{path}:{caller}:Function", target) in calls
+
+
 def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     _repo_path, _db, g = built
     calls = _calls(g)
@@ -556,9 +626,78 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     twins = [t for (s, t) in calls if s == f"{calls_rs}:handle:Function" and t.startswith(f"{lib}:platform")]
     assert len(twins) == 2 and all(calls[(f"{calls_rs}:handle:Function", t)].metadata["cfg_twin"] for t in twins)
     # no edge for an unrelated impl, a std receiver, or a closure variable
+    assert (f"{calls_rs}:finish:Function", f"{item}:Item.price:Method") in calls
+    assert (f"{calls_rs}:finish:Function", f"{calls_rs}:Pending.price:Method") not in calls
+    assert (f"{calls_rs}:once:Function", f"{calls_rs}:Pending.price:Method") in calls
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
+
+
+DYN = """
+    #![allow(dead_code)]
+    use std::{rc::Rc, sync::Arc};
+    pub trait Flag { fn name(&self) -> u8; fn twice(&self) -> u8 { self.name() * 2 } }
+    pub struct A;
+    impl Flag for A { fn name(&self) -> u8 { 1 } }
+    pub struct B;
+    impl Flag for B { fn name(&self) -> u8 { 2 } fn twice(&self) -> u8 { 4 } }
+    trait Only { fn alone(&self) {} }
+    impl Only for A { fn alone(&self) {} }
+    pub const FLAGS: &[&dyn Flag] = &[&A, &B];
+    pub struct Held { all: Vec<Box<dyn Flag>>, one: Box<dyn Flag>, may: Option<Arc<dyn Flag>> }
+    pub fn lookup() -> Option<&'static dyn Flag> { None }
+    pub fn made() -> Box<dyn Flag> { Box::new(A) }
+    pub fn parameter(f: &dyn Flag) { f.name(); }
+    pub fn parameter_mut(f: &mut dyn Flag) { f.name(); }
+    pub fn parameter_send(f: &(dyn Flag + Send)) { f.name(); }
+    pub fn boxed_send(f: Box<(dyn Flag + Send + 'static)>) { f.name(); }
+    pub fn boxed(f: Box<dyn Flag>) { f.name(); }
+    pub fn arc(f: Arc<dyn Flag>) { f.name(); }
+    pub fn rc(f: Rc<dyn Flag>) { f.name(); }
+    pub fn bound<F: Flag>(f: F) { f.name(); }
+    pub fn constant() { for f in FLAGS.iter() { f.name(); } }
+    pub fn copied() { for f in FLAGS.iter().copied() { f.name(); } }
+    pub fn unpacked() { for &f in FLAGS.iter() { f.name(); } }
+    pub fn plain() { for f in FLAGS { f.name(); } }
+    pub fn index() { FLAGS[0].name(); }
+    pub fn slice(fs: &[Box<dyn Flag>]) { for f in fs { f.name(); } }
+    pub fn field_all(h: &Held) { for f in &h.all { f.name(); } }
+    pub fn field_one(h: &Held) { h.one.name(); }
+    pub fn field_may(h: &Held) { if let Some(f) = &h.may { f.name(); } }
+    pub fn some() { if let Some(f) = lookup() { f.name(); } }
+    pub fn returned() { made().name(); }
+    pub fn closure() { FLAGS.iter().for_each(|f| { f.name(); }); }
+    pub fn mapped() -> Vec<u8> { FLAGS.iter().map(|f| f.name()).collect() }
+    pub fn filtered() { for f in FLAGS.iter().filter(|f| f.name() > 1) { f.name(); } }
+    pub fn known(a: A) { a.name(); }
+    fn sole(o: &dyn Only) { o.alone(); }
+"""
+
+
+def test_a_call_through_a_trait_may_run_each_impl(tmp_path: Path) -> None:
+    """Who calls `<A as Flag>::name`: the call on an A for sure, each call on a `dyn Flag` or an `F: Flag` as possible."""
+    pytest.importorskip("tree_sitter_rust")
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "flags"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": DYN})
+    rustc = shutil.which("rustc")
+    if rustc:
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path),
+                        "src/lib.rs"], cwd=repo, check=True, capture_output=True, timeout=60)
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    with GraphStore(db) as adapter:
+        adapter.init_db()
+
+        def callers(method: str) -> dict[str, bool]:
+            rows = _batch_query_callers(adapter, [f"src/lib.rs:{method}:Method"])
+            return {row["id"].split(":")[1]: only_possible(row) for row in rows if row["via"] == EdgeType.CALLS}
+
+        through = set(re.findall(r"pub fn (\w+)", DYN)) - {"lookup", "made", "known"} | {"Flag.twice"}
+        assert callers("<A as Flag>.name") == {**dict.fromkeys(through, True), "known": False}
+        assert callers("<B as Flag>.name") == dict.fromkeys(through, True)
+        assert callers("Flag.name") == dict.fromkeys(through, False)
+        # a macro, a blanket impl or another crate can add an impl, so a single one is no sure one
+        assert callers("<A as Only>.alone") == {"sole": True}
 
 
 def test_a_call_in_a_chain_is_on_the_line_that_names_its_method(tmp_path: Path) -> None:
@@ -761,6 +900,14 @@ def test_macro_calls_and_table_macros(built) -> None:
         line = calls[file_id, target].metadata["call_line"]
         assert invocation in lines[line - 1]
     assert (file_id, f"{calls_rs}:table_tests!:Function") not in calls
+    method = f"{calls_rs}:Record.apply:Method"
+    assert (f"{calls_rs}:proceed:Function", method) in calls
+    assert (method, f"{calls_rs}:step!:Function") in calls
+    assert _node(g, method).metadata["exported"]
+    assert f"{calls_rs}:Record.fast:Method" not in g.node_ids()
+    assert f"{calls_rs}:Record.unused:Method" not in g.node_ids()
+    assert (f"{calls_rs}:amount:Function", "crates/cart/src/item.rs:Item.price:Method") in calls
+    assert not _node(g, method).is_test
     for name in ("one", "two"):  # one fn per table row, spanning its row
         node = _node(g, f"{calls_rs}:{name}:Function")
         assert node.is_test and node.metadata["macro_generated"] == "table_tests"
@@ -1129,6 +1276,7 @@ def test_heritage_types_and_methods_to_their_traits(built) -> None:
         (f"{lib}:Cart:Class", f"{calls_rs}:Audited:Interface"): EdgeType.IMPLEMENTS,  # impl in another crate
         (f"{calls_rs}:<Cart as Audited>.audit:Method", f"{calls_rs}:Audited.audit:Method"): EdgeType.IMPLEMENTS,
         (f"{calls_rs}:Audited:Interface", f"{lib}:Priced:Interface"): EdgeType.EXTENDS,
+        (f"{calls_rs}:Pending:Class", f"{calls_rs}:IntoFuture:Interface"): EdgeType.IMPLEMENTS,
     }
     for pair, etype in expect.items():
         assert pair in edges and edges[pair].type == etype, pair

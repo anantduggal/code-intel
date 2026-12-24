@@ -232,7 +232,7 @@ def test_a_changed_file_that_became_a_link_shows_nothing_of_its_target(linked):
 class AllFiles:
     """A graph that holds each of the files."""
 
-    def query(self, cypher, params=None):
+    def query(self, sql, params=None):
         return [["app/lib.py"], ["app/real.py"], ["app/use.py"], ["ext_py/in.py"]]
 
 

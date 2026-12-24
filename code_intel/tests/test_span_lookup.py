@@ -23,7 +23,7 @@ from code_intel.advanced.spans import (
     find_span,
     format_span,
 )
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.graph_fixture import build_python_graph
 
@@ -74,12 +74,12 @@ FILES = {"shop/__init__.py": "", "shop/orders.py": ORDERS, "shop/billing.py": BI
 
 
 @pytest.fixture(scope="module")
-def shop(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapter, dict[str, Path]]:
+def shop(tmp_path_factory: pytest.TempPathFactory) -> tuple[GraphStore, dict[str, Path]]:
     repo = tmp_path_factory.mktemp("span") / "repo"
     graph = build_python_graph(repo, FILES)
     db = repo / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter, {"": repo}
@@ -168,14 +168,14 @@ def test_a_decorator_names_the_definition_up_to_twenty_lines_below_it(shop) -> N
 LIB = "def solo(x): return tracer.start_span('lib.solo')\n\n\ndef run(x):\n    with tracer.start_span('lib.run'):\n        return x\n"
 
 
-def loaded(tmp_path: Path, files: dict[str, str], *, end_lines: dict[str, int | None]) -> tuple[KuzuAdapter, dict[str, Path]]:
+def loaded(tmp_path: Path, files: dict[str, str], *, end_lines: dict[str, int | None]) -> tuple[GraphStore, dict[str, Path]]:
     """A fixture repo in a graph, with the end lines of the named nodes replaced first."""
     graph = build_python_graph(tmp_path / "repo", files)
     for node_id, end in end_lines.items():
         node = graph.get_node(node_id)
         assert node is not None
         node.end_line = end
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter, {"": tmp_path / "repo"}
@@ -216,7 +216,7 @@ def test_the_callers_shown_are_the_same_however_the_graph_was_stored(tmp_path: P
             graph.add_node(node)
         for edge in order(list(built.iter_edges())):
             graph.add_edge(edge)
-        adapter = KuzuAdapter(tmp_path / name / "graph.db")
+        adapter = GraphStore(tmp_path / name / "graph.db")
         adapter.init_db()
         adapter.bulk_load(graph)
         (match,) = find_span(adapter, "lib.target", {"": tmp_path / name / "repo"}).matches

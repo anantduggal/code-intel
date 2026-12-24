@@ -1,14 +1,11 @@
-"""A small call graph in a built index (search indexes + read-only-openable KuzuDB) for MCP tool tests."""
+"""A small call graph in a built index (search indexes + a stored graph) for MCP tool tests."""
 
 from __future__ import annotations
 
-import gc
 from pathlib import Path
 
-import pytest
-
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from search.build import write_search_indexes
@@ -41,17 +38,8 @@ def build_mcp_db(tmp_path: Path) -> Path:
     path = tmp_path / "repo" / ".code-intel" / "graph.db"
     path.parent.mkdir(parents=True)
     write_search_indexes(g, path.parent, generate_text_representations(g))
-    writer = KuzuAdapter(path)
+    writer = GraphStore(path)
     writer.init_db()
     writer.bulk_load(g)
     writer.close()
     return path
-
-
-@pytest.fixture(autouse=False)
-def release_databases():
-    """Collect test servers after each test. Each open Kuzu database reserves ~8 TB of address space, and a server
-    keeps its database alive through reference cycles in its tool closures, so a few dozen uncollected servers
-    exhaust the process's address space ("Mmap for size 8796093022208 failed")."""
-    yield
-    gc.collect()

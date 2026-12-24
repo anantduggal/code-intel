@@ -27,14 +27,14 @@ _DEFAULT_DB = ".code-intel/graph.db"
 
 
 def _open(db: str):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.freshness.revisions import resolve_graph
 
     path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not path.exists():
         click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
-    adapter = KuzuAdapter(path)
+    adapter = GraphStore(path)
     adapter.init_db(read_only=True)
     return adapter
 
@@ -152,7 +152,7 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
 
     Ranked by hop distance: tests that reach it in the graph first (through pytest fixtures too), then tests that
     hold an object of a class whose method reaches it ("may"), then tests named after it. Prints the pytest,
-    go test, cargo test or vitest command for the closest 25, and for all of them.
+    go test, cargo test or npm script command for the closest 25, and for all of them.
     """
     from code_intel.advanced.tests_for import format_tests_for, tests_for
     from search.build import load_source_roots

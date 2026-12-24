@@ -12,10 +12,14 @@ from tree_sitter import Parser
 
 from code_intel.cli import cli
 from code_intel.constants import NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
 from code_intel.review.snapshot import build_graph
 from code_intel.tests.differential import Repo, load
+from pipeline.dead_code import detect_dead_code
+from pipeline.languages.base import uses_are_resolved
 from pipeline.references import names_read
-from pipeline.ts_parser import TSX_LANGUAGE
+from pipeline.ts_parser import TSX_LANGUAGE, found_in
 
 USED = {
     "javascript": {
@@ -88,21 +92,143 @@ def test_what_only_names_itself_is_confirmed(tmp_path: Path, language: str) -> N
     assert dead == {"unused": dead.get("unused", "not dead")} and dead["unused"] == "confirmed"
 
 
+NAMES, USES = "0 name reads outside its definition", "0 uses outside its definition (each use is resolved, not searched by its name)"
+PROOF = {
+    "python": ({"main.py": "def unused():\n    return 1\n"}, NAMES),
+    "typescript": ({"package.json": '{"name": "shop"}\n', "main.ts": "function unused() { return 1 }\n"}, NAMES),
+    "go": ({"go.mod": "module shop\n\ngo 1.22\n", "main.go": "package main\n\nfunc main() {}\n\nfunc unused() int { return 1 }\n"}, USES),
+    "rust": (
+        {
+            "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/main.rs": "fn main() {}\n\nfn unused() -> i32 { 1 }\n",
+        },
+        USES,
+    ),
+    "c": ({"main.c": "static int unused(void) { return 1; }\n\nint main(void) { return 0; }\n"}, USES),
+    "cpp": ({"main.cpp": "static int unused() { return 1; }\n\nint main() { return 0; }\n"}, USES),
+}
+
+
+@pytest.mark.parametrize("language", PROOF)
+def test_the_evidence_says_how_uses_were_looked_for(tmp_path: Path, language: str) -> None:
+    files, proof = PROOF[language]
+    repo = Repo(tmp_path / "repo")
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("base")
+    changed = list(files)[-1]
+    for more in ([], ["--incremental"]):
+        if more:  # another line in the file, and the proof is still there
+            repo.write(changed, files[changed] + "\n")
+            repo.commit("change")
+        done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *more])
+        assert done.exit_code == 0, done.output
+        said = {n.name: (n.metadata or {}).get("dead_evidence", "") for n in load(tmp_path / "out" / "graph.db").iter_nodes()}
+        assert proof in said["unused"].split("; "), said["unused"]
+
+
+def test_without_a_proof_there_is_no_verdict(tmp_path: Path) -> None:
+    """A language plug-in from outside that traces calls, and does not say that it finds the other uses."""
+    graph = KnowledgeGraph()
+    for name, kind in (("a.zig", NodeKind.FILE), ("run", NodeKind.FUNCTION)):
+        graph.add_node(
+            Node(id=f"src/a.zig:{name}:{kind}", name=name, kind=kind, file_path="src/a.zig", start_line=1, end_line=2, metadata={})
+        )
+    run = graph.get_node(f"src/a.zig:run:{NodeKind.FUNCTION}")
+    assert run is not None
+    detect_dead_code(graph, tmp_path)
+    assert "dead_status" not in (run.metadata or {})
+    uses_are_resolved(graph, ["src/a.zig"])
+    detect_dead_code(graph, tmp_path)
+    assert (run.metadata or {})["dead_status"] == "dead"
+
+
 EXPORTED = {
-    "with_another_name": "export { quote as publicQuote }",
-    "by_its_name": "export { quote }",
-    "as_the_default": "export default quote",
+    "by_its_name": ("export { quote }", "import { quote } from './quote'\nconsole.log([quote])\n"),
+    "with_another_name": ("export { quote as total }", "import { total } from './quote'\nconsole.log([total])\n"),
+    "as_the_default": ("export default quote", "import Home from './quote'\nconsole.log([Home])\n"),
+    "as_the_default_in_a_list": ("export { quote as default }", "import Home from './quote'\nconsole.log([Home])\n"),
+    "by_a_member": ("export { quote }", "import * as all from './quote'\nconsole.log([all.quote])\n"),
+    "by_the_whole_module": ("export { quote }", "import * as all from './quote'\nconsole.log(Object.values(all))\n"),
 }
 
 
 @pytest.mark.parametrize("name", EXPORTED)
-def test_a_line_that_exports_a_function_names_it(tmp_path: Path, name: str) -> None:
-    """Without the function that line would name nothing."""
+def test_what_a_line_exports_is_dead_until_another_file_takes_it(tmp_path: Path, name: str) -> None:
+    line, use = EXPORTED[name]
     files = {
         "package.json": '{"name": "shop"}\n',
-        "src/quote.ts": f"function quote() {{ return 1 }}\nfunction publicQuote() {{ return 2 }}\n{EXPORTED[name]}\n",
+        "src/quote.ts": f"function quote() {{ return 1 }}\nfunction spare() {{ return 2 }}\n{line}\n",
     }
-    assert _dead(tmp_path, files) == {"publicQuote": "confirmed"}
+    assert _dead(tmp_path / "used", files | {"src/use.ts": use}) == {"spare": "confirmed"}
+    # with another name nothing says ``quote`` where an import is not resolved, so it stays alive
+    alone = {"quote": "confirmed", "spare": "confirmed"} if line == "export { quote }" else {"spare": "confirmed"}
+    assert _dead(tmp_path / "alone", files) == alone
+
+
+MODULE = {  # how it exports -> its text
+    "at_once": "export function quote() {\n  return 1\n}\nexport const LIMIT = 5\nexport class Cart {}\nfunction spare() {\n  return 2\n}\n",
+    "by_a_line": "function quote() {\n  return 1\n}\nconst LIMIT = 5\nclass Cart {}\nexport { quote, LIMIT, Cart }\nfunction spare() {\n  return 2\n}\n",
+}
+WHOLE = {  # how a file uses what a module exports, without naming it
+    "every_value": "import * as all from './x'\nconsole.log(Object.values(all))\n",
+    "in_an_object": "import * as all from './x'\nconsole.log({ all })\n",
+    "spread": "import * as all from './x'\nconsole.log({ ...all })\n",
+    "a_computed_name": "import * as all from './x'\nconsole.log(all[process.argv[2] as 'quote'])\n",
+    "exported": "import * as all from './x'\nexport { all }\n",
+    "through_an_index": "import * as all from './index'\nconsole.log(Object.values(all))\n",
+    "through_an_index_with_a_name": "import { inner } from './index'\nconsole.log(Object.values(inner))\n",
+    "the_rest": "import * as all from './x'\nconst { Cart, ...more } = all\nconsole.log(Cart, more)\n",
+    "loaded": "console.log(Object.values(await import('./x')))\n",
+    "loaded_into_a_variable": "const all = await import('./x')\nconsole.log(Object.values(all))\n",
+    "loaded_then": "import('./x').then((all) => console.log(Object.values(all)))\n",
+    "loaded_into_a_variable_that_is_there": "let all\nall = await import('./x')\nconsole.log(Object.values(all))\n",
+    "loaded_then_by_a_function": "import('./x').then(console.log)\n",
+    "loaded_by_a_function": "const load = () => import('./x')\nload().then(console.log)\n",
+    "required": "console.log(Object.values(require('./x')))\n",
+    "required_by_an_import": "import all = require('./x')\nconsole.log(Object.values(all))\n",
+}
+INDEX = "export * from './x'\nexport * as inner from './x'\n"
+
+
+@pytest.mark.parametrize("text", MODULE)
+@pytest.mark.parametrize("name", WHOLE)
+def test_a_module_that_is_used_as_a_whole(tmp_path: Path, name: str, text: str) -> None:
+    files = {"package.json": '{"name": "shop", "type": "module"}\n', "src/x.ts": MODULE[text], "src/use.ts": WHOLE[name]}
+    if "index" in WHOLE[name]:
+        files["src/index.ts"] = INDEX
+    assert _dead(tmp_path, files) == {"spare": "confirmed"}
+
+
+NAMED = {  # these say what they take
+    "a_member": "import * as all from './x'\nconsole.log(all.quote(), all.Cart)\n",
+    "a_member_by_a_text": "import * as all from './x'\nconsole.log(all['quote'](), all.Cart)\n",
+    "a_member_through_an_index": "import * as all from './index'\nconsole.log(all.quote(), all.Cart)\n",
+    "taken_apart": "import * as all from './x'\nconst { quote, Cart: other } = all\nconsole.log(quote, other)\n",
+    "loaded": "const { quote, Cart } = await import('./x')\nconsole.log(quote, Cart)\n",
+    "loaded_into_a_variable": "const all = await import('./x')\nconsole.log(all.quote(), all.Cart)\n",
+    "loaded_into_a_variable_that_is_there": "let all: any\nall = await import('./x')\nconsole.log(all.quote(), all.Cart)\n",
+    "loaded_into_variables_that_are_there": "let quote, other\n;({ quote, Cart: other } = await import('./x'))\nconsole.log(quote, other)\n",
+    "named_in_a_type": "let quote: typeof import('./x').quote\nlet cart: import('./x').Cart\nconsole.log(quote, cart)\n",
+    "loaded_then": "import('./x').then((all) => console.log(all.quote(), all.Cart))\n",
+    "loaded_then_taken_apart": "import('./x').then(({ quote, Cart }) => console.log(quote, Cart))\n",
+    "required": "const all = require('./x')\nconsole.log(all.quote(), all.Cart)\n",
+    "required_by_an_import": "import all = require('./x')\nconsole.log(all.quote(), all.Cart)\n",
+}
+
+
+@pytest.mark.parametrize("text", MODULE)
+@pytest.mark.parametrize("name", NAMED)
+def test_a_module_of_which_only_some_is_used(tmp_path: Path, name: str, text: str) -> None:
+    files = {"package.json": '{"name": "shop", "type": "module"}\n', "src/x.ts": MODULE[text], "src/use.ts": NAMED[name]}
+    if "index" in NAMED[name]:
+        files["src/index.ts"] = "export * from './x'\n"
+    assert _dead(tmp_path, files) == {"spare": "confirmed", "LIMIT": "confirmed"}
+
+
+def test_an_index_names_what_it_passes_on(tmp_path: Path) -> None:
+    files = {"package.json": '{"name": "shop"}\n', "src/x.ts": MODULE["by_a_line"], "src/index.ts": "export { quote, Cart } from './x'\n"}
+    assert _dead(tmp_path, files) == {"spare": "confirmed", "LIMIT": "confirmed"}
 
 
 @pytest.mark.parametrize(
@@ -152,6 +278,10 @@ COMPUTED = {
     "the_start_in_a_template": "const kind = process.argv[2]\nnew Invoice()[`ref${kind}`]()",
     "the_start_in_a_text": "const kind = process.argv[2]\nnew Invoice()['ref' + kind]()",
     "start_and_end": "const kind = process.argv[2]\nnew Invoice()['re' + kind + 'nd']()",
+    "a_letter_by_its_number": r"new Invoice()['re\u0066und']()",
+    "a_letter_by_its_number_in_a_template": r"new Invoice()[`re\x66und`]()",
+    "a_start_with_a_letter_by_its_number": "const kind = process.argv[2]\n" + r"new Invoice()['r\u{65}f' + kind]()",
+    "a_member_with_a_letter_by_its_number": r"new Invoice().re\u0066und()",
 }
 
 
@@ -218,7 +348,7 @@ def _seconds(text: str, own: dict[str, bool]) -> tuple[dict[str, list[int]], flo
     source = text.encode()
     tree = Parser(TSX_LANGUAGE).parse(source)
     start = time.process_time()
-    return names_read(tree, TSX_LANGUAGE, source, own), time.process_time() - start
+    return names_read(tree, source, own, found_in(tree)), time.process_time() - start
 
 
 def test_a_large_file_is_read_in_time() -> None:
@@ -242,11 +372,18 @@ def test_a_name_in_a_type_hides_nothing(tmp_path: Path) -> None:
     assert _dead(tmp_path, {"package.json": '{"name": "shop"}\n', "src/make.ts": text}) == {}
 
 
+def _much_more(repo: Repo) -> None:
+    """Of a small project an update builds everything anew."""
+    for i in range(40):
+        repo.write(f"src/more{i}.ts", "console.log(1)\n")
+
+
 def test_an_update_reads_the_names_of_a_changed_file(tmp_path: Path) -> None:
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name": "shop"}\n')
     repo.write("src/quote.ts", "export const quotes = { quote() { return 1 } }\nexport function spare() { return 2 }\n")
     repo.write("src/user.ts", "import { quotes } from './quote'\nconsole.log(quotes)\n")
+    _much_more(repo)
     repo.commit("base")
     said = []
     for text in (
@@ -258,9 +395,17 @@ def test_an_update_reads_the_names_of_a_changed_file(tmp_path: Path) -> None:
             repo.write("src/user.ts", text)
             repo.commit("change")
         done = CliRunner().invoke(
-            cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *(["--incremental"] if text else [])]
+            cli,
+            [
+                "build",
+                "--repo",
+                str(repo.path),
+                "--db",
+                str(tmp_path / "out" / "graph.db"),
+                *(["--incremental", "--verbose"] if text else []),
+            ],
         )
-        assert done.exit_code == 0, done.output
+        assert done.exit_code == 0 and "falling back" not in done.output, done.output
         nodes = load(tmp_path / "out" / "graph.db").iter_nodes()
         said.append(next((n.metadata or {})["dead_status"] for n in nodes if n.name == "spare"))
     assert said == ["dead", "alive", "dead"]
@@ -271,12 +416,11 @@ def test_an_update_knows_the_new_name_of_a_default_export(tmp_path: Path) -> Non
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name": "shop"}\n')
     repo.write("src/use.ts", "import Home from './x'\nconsole.log([Home])\n")
-    for name, more in (("First", ""), ("Second", "--incremental")):
+    _much_more(repo)
+    for name, more in (("First", ()), ("Second", ("--incremental", "--verbose"))):
         repo.write("src/x.ts", f"export default function {name}() {{\n  return 1\n}}\n")
         repo.commit(name)
-        done = CliRunner().invoke(
-            cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *filter(None, [more])]
-        )
-        assert done.exit_code == 0, done.output
+        done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *more])
+        assert done.exit_code == 0 and "falling back" not in done.output, done.output
         nodes = load(tmp_path / "out" / "graph.db").iter_nodes()
         assert {n.name: (n.metadata or {})["dead_status"] for n in nodes if n.kind == NodeKind.FUNCTION} == {name: "alive"}

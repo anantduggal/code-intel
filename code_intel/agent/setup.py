@@ -85,9 +85,9 @@ RULES: tuple[tuple[tuple[str, ...], str], ...] = (
      "(an invariant another reader relies on, moved logic that no longer behaves the same, ordering and retries, "
      "partial failure, caches, existing data, a past fix undone), run the query that could disprove it. Cite a "
      "path:line the graph returned for each claim about code outside the diff: a claim without one is UNVERIFIED."),
-    (("cypher",),
+    (("sql", "cypher"),
      "**Any other structural question** (all subclasses of X, who imports module M): use `{tool}` with a read-only "
-     "Cypher query over the graph."),
+     "query over the graph."),
 )
 
 
@@ -364,6 +364,7 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
         if index.exists():
             if not dry_run and not linked:
                 index.unlink()
+                index.with_suffix(".refreshing").unlink(missing_ok=True)
             out.append(Change(index, "unchanged", linked) if linked else Change(index, "removed", "grep-hook index"))
         return out
     if not graph_pickle(db_abs).exists():  # in graphs/<CURRENT rev>/ once builds publish revisions

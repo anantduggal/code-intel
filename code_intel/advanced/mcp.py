@@ -27,7 +27,7 @@ from code_intel.advanced import ADVANCED_TOOLS
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET
 
 if TYPE_CHECKING:
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ def enabled_advanced_tools(repo_path: str | Path | None = None, env: Mapping[str
 
 def register_advanced_tools(
     mcp: object,
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str | None = None,
     staleness_header: str = "",
     enabled: Iterable[str] | None = None,
@@ -198,7 +198,7 @@ def register_advanced_tools(
 
             Ranked by hop distance from the code: tests that reach it in the graph first (pytest fixtures included),
             then tests that hold an object of a class whose method reaches it (marked "may"), then tests named after
-            it. Python, Go, Rust and JS/TS; the pytest / go test / cargo test / vitest command comes for the closest
+            it. Python, Go, Rust and JS/TS; the pytest / go test / cargo test / npm script command comes for the closest
             25 and for all of them.
 
             Args:

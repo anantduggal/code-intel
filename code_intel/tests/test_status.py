@@ -40,6 +40,7 @@ def test_status_tracks_revision_head_lag_and_updates(tmp_path: Path) -> None:
     state = db.parent
     s = fs.freshness_status(repo.path, state)
     assert not s["built"] and s["commits_behind"] is None and s["updates"]["count"] == 0
+    assert s["building"] is False and not state.exists()  # a question makes no folder
 
     res = _cli("build", "--repo", str(repo.path), "--db", str(db))
     assert res.exit_code == 0, res.output

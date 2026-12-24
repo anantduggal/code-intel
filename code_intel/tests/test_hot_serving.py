@@ -1,5 +1,5 @@
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.tools.impact import _batch_bfs
@@ -12,7 +12,7 @@ def test_reverse_closure_matches_live_bfs(tmp_path):
         graph.add_node(Node(name, name, NodeKind.FUNCTION, "shop.py"))
     for a, b, w in (("b", "a", 0.5), ("c", "a", 1), ("d", "c", 0.7), ("e", "d", 1), ("a", "e", 1)):
         graph.add_edge(Edge(a, b, EdgeType.CALLS, w))
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     reference = _batch_bfs(db, "a")
@@ -42,7 +42,7 @@ def test_hub_answer_includes_a_nested_def_owner_like_the_live_query(tmp_path):
         ),
     }, dead_code=False)
     target = "shop/cart.py:format_receipt:Function"
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     reference = _batch_bfs(db, target)
@@ -50,7 +50,7 @@ def test_hub_answer_includes_a_nested_def_owner_like_the_live_query(tmp_path):
     save_hubs(graph, tmp_path)
     hubs, names = load_hubs(tmp_path)
     assert hubs is not None and target in hubs
-    # The server attaches these at startup (explorer/app.py); KuzuAdapter does not declare them.
+    # The server attaches these at startup (explorer/app.py); GraphStore does not declare them.
     db.impact_hubs, db.process_names = hubs, names  # type: ignore[attr-defined]
     for tier, symbols in _batch_bfs(db, target).items():
         assert sorted(symbols, key=lambda s: s["id"]) == sorted(reference[tier], key=lambda s: s["id"])
@@ -81,7 +81,7 @@ def test_query_cache_belongs_to_one_server_and_excludes_literal_search(tmp_path,
         path = root / "graph.db"
         graph = KnowledgeGraph()
         graph.add_node(Node(name, name, NodeKind.FUNCTION, "cart.py"))
-        db = KuzuAdapter(path)
+        db = GraphStore(path)
         db.init_db()
         db.bulk_load(graph)
         write_search_indexes(graph, root, {name: "basket contents"}, source_roots={"": root})

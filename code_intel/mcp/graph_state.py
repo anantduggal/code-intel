@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import threading
 import time
 import weakref
@@ -32,9 +31,11 @@ from typing import Any, cast
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ContentBlock, TextContent
 
-from code_intel.db import KuzuAdapter
-from code_intel.freshness.ask import up_to_date
+from code_intel.db import GraphStore
+from code_intel.freshness.ask import is_read_over, up_to_date
 from code_intel.freshness.revisions import CURRENT_FILE, DATABASE, RevisionStore, resolve_graph, state_dir_of, state_of
+from code_intel.mcp.serving import ServingGraph
+from pipeline.file_state import stamp
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +46,10 @@ class GraphState:
 
     db_path: Path
     rev: str | None
-    adapter: KuzuAdapter
+    adapter: GraphStore
     mcp: FastMCP
+    #: What the tools read: the whole graph in memory, or the store where it cannot be held.
+    graph: ServingGraph | GraphStore | None = None
     _extras: dict[str, Any] = field(default_factory=dict)
 
     def cached(self, key: str, make: Callable[[], Any]) -> Any:
@@ -67,7 +70,8 @@ class GraphFollower:
         self._current_file = self._store.state_dir / CURRENT_FILE
         self._load = load
         self._lock = threading.Lock()
-        self._key: tuple[int, int, int] | None = None
+        self._read_over: Path | None = None  # what is read in place of a graph at ``db`` that an earlier version wrote
+        self._key: tuple[tuple[int, ...] | None, Path | None] | None = None
         self._state: GraphState | None = None
         self._not_loaded: Exception | None = None  # why the revision at ``_key`` is not the one served
         self._comparing = threading.Lock()
@@ -90,23 +94,25 @@ class GraphFollower:
         return state
 
     def start_with(self, state: GraphState) -> None:
-        """Serve ``state`` until there is a graph, also one that was published while ``state`` was made."""
+        """Serve ``state`` until there is a graph that can be read, also one that was published while ``state`` was made. After a
+        :meth:`get` that failed, a question that does not get that graph built again fails with the same reason."""
         self._state = state
 
     def _follow(self, db: Path) -> None:
-        """Follow the state directory in which the graph is kept up to date, which need not be the one of the start."""
+        """Follow the state directory in which the graph is kept up to date, which need not be the one of the start. What was read
+        from a graph of an earlier version is kept apart, and the place stays the one to follow: the next graph comes there."""
+        self._read_over = db if is_read_over(db) else None
+        if self._read_over is not None:
+            return
         home = state_dir_of(db)
         # a revision that is named by its own path is read as it is, and so is a graph that lies in no state
         if db != self.db.absolute() and home != self._store.state_dir.absolute() and db == resolve_graph(home / DATABASE):
             with self._lock:
                 self.db, self._store, self._current_file, self._key = home / DATABASE, RevisionStore(home), home / CURRENT_FILE, None
 
-    def _current_key(self) -> tuple[int, int, int] | None:
-        try:
-            st = os.stat(self._current_file)
-        except OSError:
-            return None
-        return (st.st_mtime_ns, st.st_ino, st.st_size)
+    def _current_key(self) -> tuple[tuple[int, ...] | None, Path | None]:
+        """What tells the graph to read from the one before: CURRENT, or its own file where nothing was published."""
+        return stamp(self._current_file) or stamp(self.db), self._read_over
 
     def get(self) -> GraphState:
         """The state for the current revision, reloading first if CURRENT moved."""
@@ -118,14 +124,14 @@ class GraphFollower:
             if self._state is not None and key == self._key:
                 return self._state
             current = self._store.current()
-            path = resolve_graph(self.db)
+            path = key[1] or resolve_graph(self.db)
             try:
                 new = self._load(path, current.rev if current else None)
             except Exception as exc:
+                self._key, self._not_loaded = key, exc  # don't retry this revision on every request
                 if self._state is None:
                     raise
                 logger.warning("Could not load graph revision %s; still serving %s", path, self._state.rev, exc_info=True)
-                self._key, self._not_loaded = key, exc  # don't retry this revision on every request
                 return self._state
             if self._state is not None:
                 self.reloads += 1

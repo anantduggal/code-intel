@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
+from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
@@ -50,7 +51,7 @@ from pipeline.fingerprint import (
     source_states,
 )
 from pipeline.heritage import analyze_heritage
-from pipeline.import_resolver import resolve_imports
+from pipeline.import_resolver import loaders, resolve_imports, waits_for
 from pipeline.languages import load_plugins
 from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
@@ -199,7 +200,7 @@ def refresh(
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
-    left: set[str] | None = set() if for_a_question else None
+    left: dict[str, str] | None = {} if for_a_question else None
     if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left):
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
@@ -241,7 +242,7 @@ def refresh(
         disabled,
         ts_real_paths,
         be_head=history.head if history else None,
-        waits=changes.waits,
+        changes=changes,
     )
     log("Incremental build complete")
     return None
@@ -359,12 +360,14 @@ def _find_changes(
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
-    waits, left = waited_for(manifest) if for_a_question else None, set[str]()
+    waits, left = waited_for(manifest) if for_a_question else None, dict[str, str]()
     if waits is None and (folder := manifest.looked_for.changed_folder()):
         return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     if waits is not None:
         now = without_what_is_left(manifest, now, waits, left)
+    now = as_read_here(now)
+    left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
     if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
@@ -719,8 +722,8 @@ def _redo_own_typescript(work: SourceState, changes: _Changes, cascade: set[str]
 
 def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log) -> set[str]:
     """Resolve the imports of ``files`` and of each file that reads an import which now binds something else: to look up its
-    own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls. Returns every
-    file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
+    own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls; and of each that waits
+    for a module which one of ``files`` loads now. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
     its own (0018). ``held``: the files git holds."""
     before: dict[str, str | None] = {}
     readers = files
@@ -729,7 +732,8 @@ def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path,
         work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
         after = work.graph.import_digests(files)
         moved = {f for f in files if before[f] is None or before[f] != after[f]}
-        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved)) - files
+        loaded = {waits_for(module) for module in loaders(work.graph, files)}  # a file asked for it when nothing loaded it yet
+        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)) - files
         if not readers:
             return files
         log(f"Cascade: {len(readers)} more files read an import that moved")
@@ -849,24 +853,26 @@ def _write_graph_and_database(
     log: Log,
 ) -> tuple[str, StorageDelta]:
     """Persist the graph: the pickle and the database hold the same, normalised graph. Return (checksum, delta)."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
     dangling, duplicates, externals = work.graph.normalize_for_storage()
     log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
     log("Serializing pickle...")
     stage("serialize")
     checksum = KnowledgeGraph.serialize(work.graph, work.symbols, db_path.parent / "graph.pickle")
-    stage("delta")  # which rows changed: for the search indexes
+    stage("delta")  # which rows changed: for the database and the search indexes
     delta = consume_normalized_delta(work.base_rows, work.graph, files_changed=changed)
     work.base_rows = StorageFingerprint()  # its memory is free before the database is written
     log(f"Storage delta: {delta.summary()}")
     stage("database")
-    log("Writing KuzuDB...")
-    # Always a new file. Rows changed in a copy of the last one made it grow with each update, to 2.2 GB where a new file
-    # has 66 MB, and in some of these files Kuzu 0.11.3 crashed when it deleted links.
-    with closing(KuzuAdapter(db_path)) as adapter:
-        adapter.drop_and_recreate()
-        adapter.bulk_load(work.graph)
+    log("Writing the database...")
+    with closing(GraphStore(db_path)) as adapter:
+        patch = delta if adapter.is_readable() else None  # the copy can be missing or damaged
+        if patch is None:
+            db_path.unlink(missing_ok=True)  # our own copy, in the staging folder
+        adapter.init_db()
+        patched = adapter.apply_delta(work.graph, patch)
+    log(f"Database: {'patched' if patched else 'rewritten'}")  # which path it took
     return checksum, delta
 
 
@@ -884,7 +890,7 @@ def _write_search_and_manifest(
     ts_real_paths: bool = False,
     *,
     be_head: str | None,
-    waits: frozenset[str] | None,
+    changes: _Changes,
 ) -> None:
     """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
@@ -924,8 +930,11 @@ def _write_search_and_manifest(
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
-    if waits is not None:
-        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, waits, set())
+    if changes.waits is not None:
+        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
+    manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
+    manifest.as_before = sorted(noted().as_before)
+    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)

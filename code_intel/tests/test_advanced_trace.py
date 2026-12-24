@@ -15,7 +15,7 @@ from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_to
 from code_intel.advanced.resolve import resolve
 from code_intel.advanced.trace import format_trace, trace
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.tests.graph_fixture import build_python_graph
@@ -109,7 +109,7 @@ def shop_db(tmp_path_factory) -> Path:
     graph = build_python_graph(root / "repo", SHOP)
     db = root / "repo" / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
     adapter.bulk_load(graph)
     del adapter
@@ -117,8 +117,8 @@ def shop_db(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def adapter(shop_db) -> KuzuAdapter:
-    a = KuzuAdapter(shop_db)
+def adapter(shop_db) -> GraphStore:
+    a = GraphStore(shop_db)
     a.init_db(read_only=True)
     return a
 
@@ -180,11 +180,11 @@ def test_a_class_that_an_attribute_holds_is_no_override(tmp_path) -> None:
     source = (
         "class Box:\n    pass\n\n\nclass Maker:\n    box_class = Box\n\n    def make(self):\n        return self.box_class()\n"
     )
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(build_python_graph(tmp_path / "repo", {"boxes.py": source}))
     text = format_trace(trace(db, "make", "Box"))
-    assert "called at boxes.py:9, may build this class" in text
+    assert "called at boxes.py:9 (uncertain), may build this class" in text
     assert "override" not in text
 
 
@@ -238,7 +238,7 @@ def test_goes_through_a_nested_def_to_what_it_calls(tmp_path) -> None:
             "    return receipt_tool\n"
         ),
     })
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     result = trace(db, "register_tools", "format_receipt")
@@ -262,7 +262,7 @@ def test_goes_through_a_class_defined_in_a_def_to_what_it_calls(tmp_path) -> Non
             "    app.add(ReceiptTool)\n"
         ),
     })
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     result = trace(db, "register_tools", "format_receipt")
@@ -292,7 +292,7 @@ def test_output_is_token_budgeted_and_cuts_whole_paths(tmp_path) -> None:
     fan = "def sink():\n    return 1\n\n\n" + "".join(f"def step_{i}():\n    return sink()\n\n\n" for i in range(30))
     fan += "def hub():\n" + "".join(f"    step_{i}()\n" for i in range(30))
     graph = build_python_graph(tmp_path / "repo", {"shop/fan.py": fan})
-    adapter = KuzuAdapter(tmp_path / "fan.db")
+    adapter = GraphStore(tmp_path / "fan.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     result = trace(adapter, "hub", "sink", max_paths=30)
@@ -379,7 +379,7 @@ def test_a_path_through_the_last_of_thousands_is_found(tmp_path: Path) -> None:
     links = [*((start, n) for n in near), *((f, goal) for f in far), (near[-1], far[-1])]
     for source, target in links:
         graph.add_edge(Edge(source, target, EdgeType.CALLS, 1.0))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     result = trace(adapter, "start", "goal")
@@ -387,7 +387,7 @@ def test_a_path_through_the_last_of_thousands_is_found(tmp_path: Path) -> None:
     assert not result.truncated
 
 
-def _layers(confidences: dict[int, float], tmp_path: Path) -> KuzuAdapter:
+def _layers(confidences: dict[int, float], tmp_path: Path) -> GraphStore:
     """``start`` calls 12 functions, each of them the next 12, five layers deep, and the last ones call ``goal``: 248,832
     shortest paths. ``confidences``: of the links into the n-th function of a layer."""
     graph = KnowledgeGraph()
@@ -401,7 +401,7 @@ def _layers(confidences: dict[int, float], tmp_path: Path) -> KuzuAdapter:
     goal = _function(graph, "goal")
     for source in layer:
         graph.add_edge(Edge(source, goal, EdgeType.CALLS, 0.9))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter
@@ -418,7 +418,7 @@ def test_the_best_of_very_many_paths_is_found_both_ways(tmp_path: Path, confiden
     assert "No path the other way" not in format_trace(other_way)
 
 
-def test_a_listing_that_stops_says_so(adapter: KuzuAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_listing_that_stops_says_so(adapter: GraphStore, monkeypatch: pytest.MonkeyPatch) -> None:
     whole = trace(adapter, "checkout", "round_money")
     monkeypatch.setattr("code_intel.advanced.trace._MAX_EXPANSIONS", whole.paths[0].length + 1)
     result = trace(adapter, "checkout", "round_money")

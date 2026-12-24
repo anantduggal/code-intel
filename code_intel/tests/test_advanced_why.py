@@ -21,7 +21,7 @@ from code_intel.advanced.why import (
     why,
 )
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.tests.graph_fixture import build_python_graph
 
 V1 = '''class Cart:
@@ -87,7 +87,7 @@ def _commit(repo: Path, files: dict[str, str], message: str, date: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def shop(tmp_path_factory) -> tuple[KuzuAdapter, Path, Path, dict[str, str]]:
+def shop(tmp_path_factory) -> tuple[GraphStore, Path, Path, dict[str, str]]:
     repo = tmp_path_factory.mktemp("why") / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -111,7 +111,7 @@ def shop(tmp_path_factory) -> tuple[KuzuAdapter, Path, Path, dict[str, str]]:
     graph = build_python_graph(repo, {"shop/cart.py": FINAL})
     db = repo / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter, repo, db, shas
@@ -161,7 +161,7 @@ def test_a_merge_titled_after_its_pr_gives_its_commits_that_pr(tmp_path) -> None
     _git(repo, "merge", "-q", "--no-ff", "free-items", "-m", "Skip free items in totals (#21)",
          date="2024-04-02T12:00:00+00:00")
     graph = build_python_graph(repo, {"shop/cart.py": V4})
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     by = {c.sha: c for c in why(adapter, "Cart.total", {"": repo}).commits}

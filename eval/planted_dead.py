@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipeline.dead_code import _is_library, _public_api_setting
+from pipeline.scan import files_named
 
 _GIT = ["git", "-c", "user.name=planted-dead", "-c", "user.email=planted-dead@localhost", "-c", "commit.gpgsign=false"]
 _SKIP_DIRS = {"tests", "test", "docs", "doc", "examples", "example", "benchmarks", "scripts", "tools"}
@@ -43,7 +44,9 @@ SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
 def _public_api_mode(repo: Path) -> bool:
     """Apply the root project's public API policy to the package chosen for planting."""
     setting = _public_api_setting(repo)
-    return setting if isinstance(setting, bool) else _is_library(repo, repo)
+    return (
+        setting if isinstance(setting, bool) else _is_library(repo, repo, [p.relative_to(repo) for p in files_named("__init__.py", repo)])
+    )
 
 
 def _run(cmd: list[str], cwd: Path) -> None:
@@ -72,13 +75,13 @@ def _build(repo: Path, db: Path) -> dict[str, tuple[str, str, str]]:
     exe = Path(sys.executable).parent / "code-intel"
     cmd = [str(exe)] if exe.exists() else [sys.executable, "-m", "code_intel.cli"]
     subprocess.run([*cmd, "build", "--repo", str(repo), "--db", str(db)], check=True, capture_output=True, text=True)
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    graph = KuzuAdapter(db)
+    graph = GraphStore(db)
     graph.init_db(read_only=True)
     try:
         rows = graph.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'Constant'] RETURN n.id, n.kind, n.name, n.metadata"
+            "SELECT n.id, n.kind, n.name, n.metadata FROM CodeNode n WHERE n.kind IN ('Function', 'Method', 'Class', 'Constant')"
         )
     finally:
         graph.close()

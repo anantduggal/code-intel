@@ -14,9 +14,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
-from code_intel.mcp.formatting import format_symbol_ref
+from code_intel.mcp.formatting import format_places, format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
 from code_intel.mcp.scope import ScopeType
 from code_intel.mcp.tools.detect_changes import _get_changed_files
@@ -41,7 +41,7 @@ _MAX_PLACES = 5
 
 
 def format_diff_impact(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str,
     ref: str | None,
     max_depth: int,
@@ -53,7 +53,7 @@ def format_diff_impact(
     """Analyse blast radius for all changed symbols in a git diff.
 
     Args:
-        adapter: KuzuAdapter for Cypher queries.
+        adapter: The stored graph.
         repo_path: Path to the git repository root.
         ref: Git ref to diff against (e.g. "HEAD~3", "main..HEAD").
             If None, diffs working tree against HEAD.
@@ -102,7 +102,7 @@ class _BlastRadius:
     processes: dict[str, list[str]]
 
 
-def _blast_radius(adapter: KuzuAdapter, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
+def _blast_radius(adapter: GraphStore, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
     """Traverse from every changed symbol across all repositories. The scope then filters the merged tiers, and so the
     summary and the tier lists; each changed symbol's own tiers, in the per-symbol section, stay unfiltered."""
     found = dependents(adapter, change.code, change.removed, max_depth)
@@ -215,9 +215,10 @@ def _summary_line(merged_tiers: dict[str, list[dict[str, Any]]], process_names: 
 
 
 def _affected_line(sym: dict[str, Any]) -> str:
-    """One affected symbol, with how far it is from the change and how sure the path to it is."""
+    """One affected symbol, with how far it is from the change, how sure the path to it is and the places of its calls."""
     ref_str = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
-    return f"- {ref_str} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f})"
+    at = f" at {places}" if (places := format_places(sym.get("called_at", []))) else ""
+    return f"- {ref_str} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}){at}"
 
 
 def _tier_lists(merged_tiers: dict[str, list[dict[str, Any]]]) -> list[str]:

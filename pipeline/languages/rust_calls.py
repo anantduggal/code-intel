@@ -28,6 +28,7 @@ from typing import ClassVar
 
 from code_intel.constants import EdgeType
 from code_intel.models import Edge
+from pipeline.languages.rust import Item
 from pipeline.source import read_source
 
 _QUERY = """
@@ -130,6 +131,12 @@ class Ty:
     def last(self) -> str:
         return self.path[-1] if self.path else ""
 
+    @property
+    def definition(self) -> Item:
+        """Workspace types and function items are constructed from a resolved definition."""
+        assert self.item is not None
+        return self.item
+
     def arg(self, i: int):
         return self.args[i] if len(self.args) > i else None
 
@@ -188,16 +195,18 @@ class _TypeParser:
         return self.type(depth + 1)
 
     def _tuple(self, depth: int):
+        """`(A, B)`, `(A,)`, `()`; `(dyn A + Send)` without a comma is the type in the brackets."""
         self.take()
-        elems = []
+        elems, comma = [], False
         while self.peek() not in (")", ""):
             elems.append(self.type(depth + 1))
             if self.peek() == ",":
                 self.take()
+                comma = True
             elif self.peek() != ")":
                 return None
         self.take()
-        return ("tuple", elems)
+        return ("tuple", elems) if comma or not elems else elems[0]
 
     def _slice(self, depth: int):
         """`[T]` and `[T; N]`: a slice of T."""
@@ -1320,9 +1329,22 @@ class CallTracer:
         return self.field(base, _t(fld, src)) if fld is not None else None
 
     def _infer_inner(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
-        """`&x`, `(x)`, `x.await`: the type of what they wrap."""
+        """`&x`, `(x)`: the type of what they wrap."""
         inner = node.child_by_field_name("value") or (node.named_children[0] if node.named_children else None)
         return self.infer(inner, src, frame, cache, depth + 1)
+
+    def _infer_await(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """An async function wraps its return type once. An explicit IntoFuture supplies its own Output."""
+        ty = self._infer_inner(node, src, frame, cache, depth)
+        # Pin and Box forward the inner future's Output. References already pass through _infer_inner.
+        while ty is not None and ty.kind == "ext" and ty.last in ("Pin", "Box"):
+            ty = ty.arg(0)
+        if ty is not None and ty.kind == "future":
+            return ty.arg(0)
+        if ty is not None and ty.kind == "item" and (item := ty.definition).await_output is not None:
+            module, text = item.await_output
+            return self.ty_text(text, Scope(module, item.generics, ty, self.subst_of(ty)))
+        return ty
 
     def _infer_try(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
@@ -1436,7 +1458,7 @@ class CallTracer:
         "call_expression": lambda self, node, src, frame, cache, depth: self.call_type(node, src, frame, cache, depth),
         "reference_expression": _infer_inner,
         "parenthesized_expression": _infer_inner,
-        "await_expression": _infer_inner,
+        "await_expression": _infer_await,
         "try_expression": _infer_try,
         "unary_expression": _infer_unary,
         "struct_expression": _infer_struct,
@@ -1448,6 +1470,8 @@ class CallTracer:
         "tuple_expression": _infer_tuple,
         "macro_invocation": _infer_macro,
         "block": lambda self, node, src, frame, cache, depth: self.block_value(node, src, frame, cache, depth),
+        "async_block": lambda self, node, src, frame, cache, depth: Ty(
+            "future", args=(self.block_value(node, src, frame, cache, depth),)),
         "unsafe_block": lambda self, node, src, frame, cache, depth: self.block_value(node, src, frame, cache, depth),
         "match_expression": _infer_match,
         "if_expression": _infer_if,
@@ -1466,7 +1490,9 @@ class CallTracer:
         if callee is not None and callee.kind in ("fn", "method"):
             if fn.type == "scoped_identifier":
                 recv = self._path_receiver(fn, src, frame)
-            return self.ret(callee, recv)
+            result = self.ret(callee, recv)
+            definition = self.graph.get_node(callee.node_id)
+            return Ty("future", args=(result,)) if definition is not None and definition.is_async else result
         args = node.child_by_field_name("arguments")
         if fn.type == "field_expression":
             return self._method_type(node, fn, recv, args, src, frame, cache, depth)

@@ -2,7 +2,7 @@
 
 Tests cover:
   - merge_tiers: deduplication keeping highest severity per symbol, root tracking
-  - format_diff_impact: integration tests with mocked git, real KuzuDB
+  - format_diff_impact: integration tests with mocked git, a real store
   - diff_impact_hints: hint suppression via include_hints parameter
 """
 
@@ -15,7 +15,7 @@ import pytest
 
 from code_intel.cli_graph.queries import merge_tiers
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools import diff_impact
 from code_intel.mcp.tools.diff_impact import (
@@ -49,7 +49,7 @@ def _every_symbol_of_the_changed_files(monkeypatch):
 
 
 class TestMergedTiers:
-    """Unit tests for the merge's dedup logic (no KuzuDB needed)."""
+    """Unit tests for the merge's dedup logic (no store needed)."""
 
     def _make_sym(self, sym_id: str, name: str, **kwargs: Any) -> dict[str, Any]:
         """Create a minimal BFS symbol dict."""
@@ -167,7 +167,7 @@ class TestMergedTiers:
 
 
 class TestDiffImpact:
-    """Integration tests using KuzuDB with mocked git for format_diff_impact."""
+    """Integration tests using a store with mocked git for format_diff_impact."""
 
     SYM_A_ID = "file_a.py:func_a:Function"
     SYM_B_ID = "file_b.py:func_b:Function"
@@ -233,7 +233,7 @@ class TestDiffImpact:
             type=EdgeType.STEP_IN_PROCESS, confidence=1.0,
         ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
@@ -314,7 +314,7 @@ class TestDiffImpact:
             id="x.py:x:Function", name="x",
             kind=NodeKind.FUNCTION, file_path="x.py", start_line=1,
         ))
-        adapter = KuzuAdapter(tmp_path / "db_di_empty")
+        adapter = GraphStore(tmp_path / "db_di_empty")
         adapter.init_db()
         adapter.bulk_load(graph)
 
@@ -349,7 +349,7 @@ class TestDiffImpactHints:
             source_id=self.CALLER_ID, target_id=self.SYM_A_ID,
             type=EdgeType.CALLS, confidence=0.9,
         ))
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
