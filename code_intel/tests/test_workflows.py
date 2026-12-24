@@ -149,7 +149,8 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     assert linux["runs-on"] == "${{ matrix.os }}"
     assert all(job["runs-on"] in matrix["os"] for name, job in checks["jobs"].items() if name != "pytest")
     assert set(_triggers(checks)) == {"workflow_call", "pull_request", "workflow_dispatch"}
-    assert "--durations=60 --durations-min=0.5" in linux["steps"][-1]["run"]
+    [tests] = [step for step in linux["steps"] if step.get("name") == "Run tests"]
+    assert "--durations=60 --durations-min=0.5" in tests["run"]
 
     mac = _load("test-macos.yml")
     triggers = _triggers(mac)

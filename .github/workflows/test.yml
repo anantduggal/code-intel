@@ -135,7 +135,17 @@ jobs:
         # guard fails any test that changes the environment, by name.
         env:
           UV_NO_SYNC: "1"
-        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto --durations=60 --durations-min=0.5 code_intel/tests
+        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto --durations=60 --durations-min=0.5 --junitxml=${{ runner.temp }}/tests.xml -o junit_family=xunit1 -o junit_duration_report=total code_intel/tests
+
+      - name: Seconds by file
+        if: always()
+        run: python3 .github/scripts/test_parts.py seconds ${{ runner.temp }}/tests.xml ${{ runner.temp }}/test-seconds.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-seconds-${{ matrix.python }}
+          path: ${{ runner.temp }}/test-seconds.json
 
   dogfood:
     # code-intel on its own repository (eval/dogfood.py): full build + `code-intel check` (fails on any violation). On a
