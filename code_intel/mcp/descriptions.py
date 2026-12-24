@@ -9,7 +9,7 @@ from __future__ import annotations
 
 SEARCH_DESCRIPTION = 'Where is X defined or handled? Find code by name, error text or description. kinds e.g. ["Class"].'
 
-CALLERS_DESCRIPTION = "Who calls X? Direct callers with file:line. X: a name (Cart.add_item) or an id."
+CALLERS_DESCRIPTION = "Who calls X? Direct callers, other users, with file:line. X: a name (Cart.add_item) or an id."
 
 #: The default surface has room for the ``direction`` argument (callers, callees or both) but not for prose about it;
 #: the argument and its default ("callers") name it, and the reply says which way it walked.

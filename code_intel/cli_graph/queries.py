@@ -12,17 +12,16 @@ from typing import Any
 from code_intel.cli_graph.resolve import caller_counts
 from code_intel.constants import DEFINITION_KINDS, RUNS
 from code_intel.db import LINKS, among
+from code_intel.mcp.tools.callers import users_of
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _batch_bfs,
     _batch_callees,
-    _batch_query_callers,
     _is_test_path,
     _seed_members,
     _test_files,
     add_uses,
     name_places,
-    places_of_users,
     rank_impact_files,
 )
 
@@ -95,26 +94,20 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
     """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, and ``references``, what
     refers to it (passes it on, extends, imports or type-references it): of what runs it, too, only where that has a place of its own."""
     seed = node_info(adapter, node_id)
-    targets = [node_id, *_seed_members(adapter, node_id)]
-    rows = _batch_query_callers(adapter, targets)
-    best: dict[tuple[str, str], dict[str, Any]] = {}
-    places = places_of_users(adapter, rows)
+    members = _seed_members(adapter, node_id)
+    running, others = users_of(adapter, node_id, members)
     target_names = {node_id: seed.get("name", "")}
-    if len(targets) > 1:
-        for r in adapter.query(f"SELECT id, name FROM CodeNode WHERE id {among('ids')}", {"ids": targets}):
+    if members:
+        for r in adapter.query(f"SELECT id, name FROM CodeNode WHERE id {among('ids')}", {"ids": members}):
             target_names[r[0]] = r[1]
-    for r in rows:
-        if r["id"] in targets:
-            continue
-        key = (r["id"], r["via"])
-        cur = best.get(key)
-        if cur is None or r["confidence"] > cur["confidence"]:
-            best[key] = {**_slim(r), "called_at": places.get(key, []), "target": target_names.get(r["target_id"], r["target_id"])}
-    rows = sorted(best.values(), key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0))
-    callers = [r for r in rows if r["via"] in RUNS]
-    calling = {c["id"] for c in callers}
-    references = [r for r in rows if r["via"] not in RUNS and (r["called_at"] or r["id"] not in calling)]
-    return {"symbol": seed, "callers": callers, "count": len(calling), "references": references}
+    callers, references = (
+        sorted(
+            ({**_slim(r), "called_at": r["places"], "target": target_names.get(r["target_id"], r["target_id"])} for r in rows),
+            key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0),
+        )
+        for rows in (running, others)
+    )
+    return {"symbol": seed, "callers": callers, "count": len({r["id"] for r in running}), "references": references}
 
 
 def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
