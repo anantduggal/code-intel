@@ -67,10 +67,11 @@ def waited_for(manifest: BuildManifest) -> frozenset[str] | None:
 
 
 def waits_for(path: str, language: str, endings: frozenset[str], looked_for: RepoReads) -> bool:
-    """Whether a question waits for an edit of this source file, by :func:`waited_for`. ``language``: what the first line of one without
-    an ending names. A ``setup.py`` that decides links needs a build
-    of the whole graph."""
-    return suffix(with_ending(path, language)) in endings and not looked_for.links.reads(path)
+    """Whether a question waits for an edit of this file, by :func:`waited_for`: a source file, or one that says where TypeScript imports
+    lead (``package.json``). ``language``: what the first line of one without an ending names. A ``setup.py`` that decides links needs a
+    build of the whole graph."""
+    ending = suffix(with_ending(path, language))
+    return not looked_for.links.reads(path) and (ending in endings or looked_for.ts_imports.asks_whether_exists(path))
 
 
 def without_what_is_left(
@@ -81,7 +82,8 @@ def without_what_is_left(
     stored, looked_for = manifest.read_files or {}, manifest.looked_for
 
     def waited(path: str, state: FileState) -> bool:
-        return is_source(state) and waits_for(path, state.language, waits, looked_for)
+        a_source = is_source(state) or suffix(with_ending(path, state.language)) not in waits
+        return a_source and waits_for(path, state.language, waits, looked_for)
 
     sources = {ending for plugin in load_plugins() for ending in plugin.extensions}
     changed = changed_sources(stored, now), changed_beside(stored, now)

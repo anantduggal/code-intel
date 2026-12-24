@@ -16,7 +16,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import chain
 from pathlib import Path
@@ -140,6 +140,7 @@ class _Changes:
     fe: ChangedFileSet
     be_head: str
     whole_graph: bool = False  # another file changed that only the stages over the whole graph read
+    ts_settings: bool = False  # another file changed that says where TypeScript imports lead
     waits: frozenset[str] | None = None  # for a question that does not wait for all (``waited_for``)
     left: frozenset[str] = frozenset()  # the changed files that it leaves to the next build
 
@@ -236,9 +237,9 @@ def refresh(
             if answers is not None:
                 return Fallback("The type checker answers now, and its links are missing", {"python": answers})
         coupled = work.graph.get_edges(EdgeType.COUPLED_WITH)
-        refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
-        if refused:
-            return refused
+        changes = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
+        if isinstance(changes, Fallback):
+            return changes
         _recompute_global(work, changes, repo_path, log, history, coupled)
         rows = _write_graph(work, log)
     _write_search_and_manifest(
@@ -260,15 +261,23 @@ def refresh(
 
 
 def refresh_sources(
-    work: SourceState, python: ChangedFileSet, typescript: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
+    work: SourceState,
+    python: ChangedFileSet,
+    typescript: ChangedFileSet,
+    ts_settings: bool,
+    root: Path,
+    ts: TsSource,
+    log: Log,
+    disabled: AbstractSet[str],
 ) -> Fallback | None:
     """Update a private review graph. The caller owns global analysis and publication.
 
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(python, typescript, be_head="")
-    return _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
+    changes = _Changes(python, typescript, be_head="", ts_settings=ts_settings)
+    done = _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
+    return done if isinstance(done, Fallback) else None
 
 
 def _update_sources(
@@ -280,24 +289,26 @@ def _update_sources(
     log: Log,
     disabled: AbstractSet[str],
     ts_real_paths: bool,
-) -> Fallback | None:
-    """Both callers must invalidate exactly the same dependents, including shared routes."""
+) -> _Changes | Fallback:
+    """Both callers must invalidate exactly the same dependents, including shared routes. Returns what was done again: the
+    changes, and the TypeScript files whose imports lead elsewhere now."""
     ts_walk, importers = None, set()
     ts_root = repo_path if ts_real_paths else frontend_root
-    if ts_root and not changes.fe.is_empty:
+    if ts_root and (changes.ts_settings or not changes.fe.is_empty):
         stage("walk")
         ts_walk = walk_ts_repo(ts_root, **scan.walk_kwargs("fe", ts_root), counted=_counted(work) if ts_real_paths else None)
-        importers = _ts_importers(work.graph, changes, ts_walk, ts_root, ts_real_paths)
+        changes = _with_moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
+        importers = _ts_importers(work.graph, changes.fe_paths)
     cascade = _invalidate(work, changes, importers, repo_path, log)
     if isinstance(cascade, Fallback):
         return cascade
     _reparse(work, changes, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
-    if ts_real_paths and not changes.fe.is_empty:
+    if ts_real_paths and (changes.ts_settings or not changes.fe.is_empty):  # the settings also say what a package gives its users
         _redo_own_typescript(work, changes, cascade.reparse, repo_path, log)
     _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log)
     release_build_trees()
-    return None
+    return changes
 
 
 def _usable_manifest(
@@ -377,8 +388,8 @@ def _find_changes(
     now = as_read_here(now)
     left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
-    links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
-    if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
+    looked_for = manifest.looked_for
+    if (decides := decides_links(changed, looked_for.links) or asked(beside, looked_for.links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
     moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
     if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
@@ -388,8 +399,15 @@ def _find_changes(
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
-    whole = any(asked(files, whole_graph) for files in (changed, beside))
-    changes = _Changes(be, fe, be_head, whole_graph=whole, waits=waits, left=frozenset(left))
+    changes = _Changes(
+        be,
+        fe,
+        be_head,
+        whole_graph=any(asked(files, looked_for.whole_graph) for files in (changed, beside)),
+        ts_settings=any(asked(files, looked_for.ts_imports) for files in (changed, beside)),
+        waits=waits,
+        left=frozenset(left),
+    )
     if waits is None:  # else a build of the whole graph is what nobody should wait for
         too_much = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history) or _too_broad(changes, work.graph)
         if too_much is not None:
@@ -481,28 +499,33 @@ def _python_among(paths: set[str], graph: KnowledgeGraph) -> set[str]:
     return {node.file_path for node in files if node is not None and is_python(node)}
 
 
-def _ts_importers(graph: KnowledgeGraph, changes: _Changes, ts_walk: KnowledgeGraph, ts_root: Path, ts_real_paths: bool) -> set[str]:
+def _with_moved_imports(graph: KnowledgeGraph, changes: _Changes, ts_walk: KnowledgeGraph, ts_root: Path, ts_real_paths: bool) -> _Changes:
+    """The changes, and as changed too each TypeScript file with an import that leads elsewhere now. An import leads where it
+    led in the stored graph, unless a file came or went or a project setting changed: then all are looked up again."""
+    stored = ts_alone(graph) if ts_real_paths else graph
+    before, now = ({node.file_path for node in frontend_files(each, None)} for each in (stored, ts_walk))
+    if before == now and not changes.ts_settings:
+        return changes
+    mount = f"{FRONTEND}/" if ts_real_paths else ""  # what the TS stages put before a path of the graph
+    moved = {path.removeprefix(mount) for path in imports_that_move(stored, ts_walk, ts_root)} - changes.fe_paths
+    return replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *moved})))
+
+
+def _ts_importers(graph: KnowledgeGraph, changed: set[str]) -> set[str]:
     """The unchanged TypeScript files that import a changed one, directly or through others. What the tracer says of a file
-    depends on that file and on what it reaches through imports, so no other file can have new links. An import leads where
-    it led in the stored graph, unless a file came or went: then all are looked up again."""
+    depends on that file and on what it reaches through imports, so no other file can have new links."""
     importers: dict[str, set[str]] = {}
     for edge in graph.get_edges(EdgeType.IMPORTS):
         source, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
         if source is not None and target is not None and _is_ts_source(source.file_path):
             importers.setdefault(target.file_path, set()).add(source.file_path)
-    stored = ts_alone(graph) if ts_real_paths else graph
-    before, now = frontend_files(stored, None), frontend_files(ts_walk, None)
-    moved = set()
-    if {node.file_path for node in before} != {node.file_path for node in now}:
-        mount = f"{FRONTEND}/" if ts_real_paths else ""  # what the TS stages put before a path of the graph
-        moved = {path.removeprefix(mount) for path in imports_that_move(stored, before, now, ts_root)}
-    reached = changes.fe_paths | moved
+    reached = set(changed)
     todo = list(reached)
     while todo:
         found = importers.get(todo.pop(), set()) - reached
         reached |= found
         todo += found
-    return reached - changes.fe_paths
+    return reached - changed
 
 
 def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], repo_path: Path, log: Log) -> _Cascade | Fallback:
@@ -832,7 +855,7 @@ def _reresolve(
         if answers is not None:
             add_fields(work.graph, repo_path, answers, python)
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)
-    if not changes.fe.is_empty and frontend_root:
+    if (changes.ts_settings or not changes.fe.is_empty) and frontend_root:
         log("Re-resolving TypeScript imports and calls...")
         typescript = _frontend_reprocess(changes, cascade)
         stage("resolve_imports")
@@ -850,8 +873,9 @@ def _reanalyze_changed(
     frontend_root: Path | None,
     log: Log,
 ) -> None:
-    """Scoped analysis stages: only when files changed, and only over the changed and cascade files."""
-    if changes.count == 0 and not work.replay_routes:
+    """Scoped analysis stages: only over the changed and cascade files. Routes are found again in every file, also when only
+    a file that is no source changed and a stage over the whole graph read it (``package.json`` tells a Next app)."""
+    if changes.count == 0 and not changes.whole_graph and not work.replay_routes:
         return
     reanalyze = changes.paths | cascade
     log("Re-detecting entry points...")
@@ -889,7 +913,7 @@ def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log,
     # Layer 2 (communities, processes, dead code) is recomputed from the final Layer-1 graph whenever anything
     # changed. A smart skip (edge delta <= 100) kept communities whose members had moved, lost memberships of
     # re-parsed symbols, and left dead-code marks stale until a full build. It costs about 3 s on a 50k-node graph.
-    if changes.count > 0 or changes.whole_graph:
+    if changes.count > 0 or changes.whole_graph or changes.ts_settings:
         log("Recomputing graph-global stages (communities, processes, dead code)...")
         stage("layer2_prep")
         work.graph.clear_layer2()

@@ -105,6 +105,7 @@ def endpoint_node(hit: EndpointHit) -> Node:
     )
 
 
+@repo_files.whole_graph_stage
 def detect_framework_endpoints(
     graph: KnowledgeGraph,
     roots: Sequence[tuple[str, Path]],
