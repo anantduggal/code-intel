@@ -110,6 +110,9 @@ def test_the_check_of_a_finding_without_the_graph_sees_the_code_as_it_stands(sho
 
 
 def test_the_plain_control_finds_the_callers_in_the_files_as_they_stand(shop):
+    shop.write("shop/api.py", "# one line more\n" + (shop.path / "shop/api.py").read_text())
     _review(shop, *CLAUDE, "--checker", "none", "--plain")
-    assert "- shop/fresh.py:5: return price(items)" in shop.asked[0]  # a new file, which no commit has
-    assert "- shop/cart.py:9: return price(items) * 2" in shop.asked[0] and "- shop/api.py:5: return price(x)" in shop.asked[0]
+    diff, _, outside = shop.asked[0].partition("CODE OUTSIDE THE DIFF")
+    assert "+++ b/shop/fresh.py" in diff and "+    return price(items)\n" in diff  # a new file, which no commit has
+    assert "+    return price(items) * 2\n" in diff
+    assert [row for row in outside.splitlines() if row.startswith("- ")] == ["- shop/api.py:6: return price(x)"]  # 5 in the last commit
