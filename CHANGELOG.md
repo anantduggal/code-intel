@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Rust: a call of a project's own trait on another crate's value has a possible link.** With `use crate::RequestPartsExt;` the call
+  `request.into_parts().0.extract()` had none, for nobody here can say what type `into_parts()` gives. Where one trait in scope has the
+  method and no type of the project has one of that name, the call may be it.
 - **A TypeScript function that is written in the call that gets it is a symbol:** `app.get("/x", (c) => load(c))`, `socket.on("done", () => …)`.
   `callers` and `impact` name the route or the event, where they named the function around it or the file. Only where the call says a text, a
   path or an event; in a test file the calls stay the file's. Existing graphs are rebuilt once.
