@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.dispatch import DISPATCHES, OTHERS_FIT
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
@@ -81,6 +82,8 @@ class Crate:
     root: str  # graph path of the crate root file
     manifest_dir: str  # graph path of the package directory ("" at the repository root)
     deps: dict[str, str] = field(default_factory=dict)  # extern name -> package name
+    macro_imports: list[tuple[str, set[str] | None]] = field(default_factory=list)  # #[macro_use] extern crate
+    macro_exports: dict[str, Item] = field(default_factory=dict)
 
 
 @dataclass
@@ -147,8 +150,11 @@ class Item:
     self_text: str | None = None  # impl members: the impl's self type text (``Foo<U>``)
     variants: dict[str, dict[str, str]] = field(default_factory=dict)  # enums: variant -> field (or index) -> type
     assoc: dict[str, tuple[Module, str]] = field(default_factory=dict)  # impl `type X = T;` -> (impl module, text)
+    await_output: tuple[Module, str] | None = None
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
+    around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
+    block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
 
 
 @dataclass
@@ -274,13 +280,14 @@ class _RepoState:
     derefs: list[tuple[Module, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     locals_of: dict[str, dict[str, Item]] = field(default_factory=dict)
     resolver: Resolver | None = None
-    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, str, str]] = field(default_factory=list)
+    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     # workspace methods on types outside it (`impl SinkError for io::Error`): self type's last segment -> name -> items
     ext_impls: dict[str, dict[str, list[Item]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
     fn_uses: dict[str, list[Use]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> its body's uses
     # name -> (crate root, rules, generates a test, row separator of a table macro or None)
     fn_macros: dict[str, list[tuple[str, list, bool, str | None]]] = field(default_factory=dict)
     macro_defs: list[tuple[str, int]] = field(default_factory=list)  # (macro node id, start byte): bodies walked in L3
+    item_macros: dict[tuple[str, int], tuple[str, Module]] = field(default_factory=dict)
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -289,6 +296,7 @@ class RustPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"use_declaration"})
 
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)
@@ -361,7 +369,7 @@ class RustPlugin(BaseLanguagePlugin):
         ctx.log("Rust calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         from pipeline.languages.rust_roots import mark_roots
 
-        roots = mark_roots(graph, st)  # after the calls: functions and methods join dead code (decision 0060)
+        roots = mark_roots(graph, st, ctx.root)  # after the calls: functions and methods join dead code (decision 0060)
         ctx.log("Rust dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(roots.items())))
         return graph
 
@@ -490,7 +498,7 @@ class RustPlugin(BaseLanguagePlugin):
                         body = child.child_by_field_name("body")
                         if body is None:
                             out.append((name, path_attr, inline, test, gates,
-                                        any(re.match(r"#\[\s*macro_use\b", a) for a in attrs)))
+                                        _any(_MACRO_USE.match, _macro_attrs(a[2:-1].strip() for a in attrs))))
                         else:
                             scan(body, (*inline, name), test, gates)
                 if child.type not in ("line_comment", "block_comment"):
@@ -607,10 +615,17 @@ class RustPlugin(BaseLanguagePlugin):
             elif item is not None and item.kind == "method" and name not in item.generics and re.match(r"\w+$", name):
                 st.ext_impls[name][item.name].append(item)  # a workspace trait (or inherent method) on a std type
                 item.ext_key = name
-        for module, self_path, self_name, name, target in st.assoc_links:
+        for module, self_path, self_name, trait_path, name, target in st.assoc_links:
             owner = type_item(module, self_path, self_name.split("<", 1)[0].rsplit(".", 1)[-1])
             if owner is not None:
                 owner.assoc.setdefault(name, (module, target))
+                # Rust Reference, await expressions. Future has a blanket IntoFuture impl with the same Output.
+                if name == "Output" and trait_path:
+                    trait = res.resolve(module, trait_path, ns="type")
+                    if trait and trait[0] == "external":
+                        path = trait[1]
+                        if path[0] in ("std", "core") and path[1:] in (("future", "Future"), ("future", "IntoFuture")):
+                            owner.await_output = module, target
         for module, self_path, self_name, target in st.derefs:
             owner = type_item(module, self_path, self_name)
             if owner is not None and owner.deref is None:
@@ -630,7 +645,10 @@ class RustPlugin(BaseLanguagePlugin):
 
         A call through a generic or `dyn` receiver resolves to the trait's declaration (L3, as rust-analyzer does), so
         without these edges nothing links `Sink::matched` to the impls a signature change breaks, and an impl method
-        looks uncalled. Impls of std or dependency traits (`Display`, `From`) have no declaration node: no edge."""
+        looks uncalled. Impls of std or dependency traits (`Display`, `From`) have no declaration node: no edge.
+
+        The declaration is marked: a call to it may run each impl (code_intel/dispatch.py). None is sure, a single one neither: a
+        macro, an impl for a type parameter or another crate can add one, and the declaration's own body can run."""
         seen: set[tuple[str, str, EdgeType]] = set()
 
         def add(src: str | None, dst: str | None, etype: EdgeType) -> None:
@@ -661,6 +679,8 @@ class RustPlugin(BaseLanguagePlugin):
             decl = next((m for m in tr.members.get(item.name, ()) if m.kind == "method" and m.owner_item is tr), None)
             if decl is not None:
                 add(method_id, decl.node_id, EdgeType.IMPLEMENTS)
+                node = graph.get_node(decl.node_id)
+                node.metadata = {**(node.metadata or {}), DISPATCHES: node.id, OTHERS_FIT: True}
         for item in st.items.values():
             if item.kind != "trait" or not item.supertraits:
                 continue
@@ -714,6 +734,93 @@ def _args(s: str) -> list[str]:
     while parts and not parts[-1]:  # trailing comma
         parts.pop()
     return parts
+
+
+def _macro_attrs(attrs: Iterable[str]) -> Iterable[str]:
+    """Keep macro bindings under every build condition, including nested cfg_attr lists."""
+    pending = list(attrs)
+    pending.reverse()
+    while pending:
+        attr = pending.pop()
+        condition = re.fullmatch(r"cfg_attr\s*\((.*)\)", attr, re.S)
+        if condition:
+            pending.extend(reversed(_args(condition[1])[1:]))
+        else:
+            yield attr
+
+
+def _signature_tokens(definition, args: list[str], *, attributes: bool = False) -> bytes | None:
+    """Rust Reference, macros by example. Match positional fragments in rule order and substitute
+    the captured tokens into a single function signature. A self-call may add outer attributes."""
+    for rule in definition.named_children:
+        if rule.type != "macro_rule":
+            continue
+        left, right = rule.child_by_field_name("left"), rule.child_by_field_name("right")
+        if left is None or right is None:
+            return None
+        pattern = left.text[1:-1].decode().strip()
+        attrs = re.match(r"\$\(\s*#\s*\[\s*\$\w+\s*:\s*meta\s*\]\s*\)\+", pattern)
+        if bool(attrs) != attributes:
+            continue
+        parts = _args(pattern[attrs.end():] if attrs else pattern)
+        if len(parts) != len(args):
+            continue
+        bindings = {}
+        for part, arg in zip(parts, args):
+            var = re.fullmatch(r"(\$\w+)\s*:\s*(ident|ty)", part)
+            if not var:
+                if "$" in part:
+                    return None
+                if part != arg:
+                    break
+            elif var[2] == "ident" and not re.fullmatch(r"(?:r#)?[A-Za-z_]\w*", arg):
+                break
+            else:
+                bindings[var[1]] = arg
+        else:
+            return _transcribe_signature(definition, right, bindings, attributes)
+    return None
+
+
+def _transcribe_signature(definition, right, bindings: dict[str, str], attributes: bool) -> bytes | None:
+    tokens = right.children[1:-1]
+    if not tokens:
+        return None
+    if (not attributes and len(tokens) in (3, 4) and tokens[0].text == definition.child_by_field_name("name").text
+            and tokens[1].type == "!" and tokens[2].type == "token_tree"):
+        forwarded = tokens[2].children[1:-1]
+        idx = 0
+        while idx < len(forwarded):
+            if forwarded[idx].type in ("line_comment", "block_comment") and forwarded[idx].text.startswith((b"///", b"/**")):
+                idx += 1
+            elif forwarded[idx].type == "#" and idx + 1 < len(forwarded) and forwarded[idx + 1].text.startswith(b"["):
+                idx += 2
+            else:
+                break
+        if idx and idx < len(forwarded):
+            args = _args(" ".join(t.text.decode() for t in forwarded[idx:]))
+            return _signature_tokens(definition, [bindings.get(a, a) for a in args], attributes=True)
+        return None
+    if attributes and tokens[0].type == "token_repetition":
+        tokens = tokens[1:]
+    if not tokens or tokens[-1].type != "token_tree" or not tokens[-1].text.startswith(b"{"):
+        return None
+    if not any(t.type == "fn" and tokens[i + 1].type == "metavariable" for i, t in enumerate(tokens[:-1])):
+        return None
+    # Keep the body opaque. Only substitute metavariable tokens, never text inside strings or comments.
+    start = tokens[0].start_byte
+    src = right.text[start - right.start_byte:tokens[-1].start_byte - right.start_byte]
+    stack = tokens[:-1]
+    while stack:
+        t = stack.pop()
+        if t.type == "metavariable":
+            value = bindings.get(t.text.decode())
+            if value is None:
+                return None
+            src = src[:t.start_byte - start] + value.encode() + src[t.end_byte - start:]
+        else:
+            stack.extend(t.named_children)
+    return src + b"{}"
 
 
 def _fn_template(mdef, source: bytes, generators: frozenset[str] = frozenset()
@@ -1014,6 +1121,7 @@ class _Emitter:
     def __init__(self, plugin: RustPlugin, graph, symtab, st: _RepoState, rf: RustFile, fnode: Node, source: bytes):
         self.p, self.graph, self.symtab, self.st, self.rf, self.fnode, self.src = plugin, graph, symtab, st, rf, fnode, source
         self.ids = DefinitionIds(rf.path)
+        self.macro_rules: dict[tuple[int, str], object] = {}
         self.file_cfg: list[str] = []
         self.locals_of = st.locals_of  # fn node id -> items declared in its body
 
@@ -1041,15 +1149,22 @@ class _Emitter:
         docs.reverse()
         return attrs, ("\n".join(docs) or None)
 
-    def _cfgs(self, decl) -> list[str]:
-        """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
-        out = list(self.rf.module.cfg) + self.file_cfg
-        n = decl
+    def _around(self, decl) -> list[tuple[str, list[str]]]:
+        """(kind, attributes) of the items around an item, innermost first."""
+        out = []
+        n = decl.parent
         while n is not None:
             if n.type in _ITEM_TYPES or n.type in ("macro_invocation", "expression_statement"):
-                out.extend(a for a in self._leading(n)[0] if re.match(r"cfg\s*\(", a))
+                out.append((n.type, self._leading(n)[0]))
             n = n.parent
-        return list(dict.fromkeys(out))
+        return out
+
+    def _cfgs(self, attrs: list[str], around: list[tuple[str, list[str]]]) -> list[str]:
+        """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
+        assert self.rf.module is not None
+        written = (*attrs, *(a for _kind, outer in around for a in outer))
+        gates = (*self.rf.module.cfg, *self.file_cfg, *(a for a in written if re.match(r"cfg\s*\(", a)))
+        return list(dict.fromkeys(gates))
 
     def _q(self, module: Module, prefix: str, tail: str) -> str:
         """Qualified name: the module's path (inline modules included), then in-file nesting that is not a module."""
@@ -1067,7 +1182,7 @@ class _Emitter:
         if body is not None:
             attrs, _doc = self._leading(decl)
             inner = self.p._inline_module(module, (name,))
-            inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, attrs)
+            inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, _macro_attrs(attrs))
             test = is_test or _any(_CFG_TEST.search, attrs)
             self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
         if name in module.children and self._vis(decl) == "pub":
@@ -1077,7 +1192,8 @@ class _Emitter:
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
         node_id, qual = self.ids.add(symbol, kind, qual)
         attrs, doc = self._leading(decl)
-        cfgs = self._cfgs(decl)
+        around = self._around(decl)
+        cfgs = self._cfgs(attrs, around)
         # `#[test]`, or `#[cfg(test)]` on the item itself (as on a module or an impl): test code, in the test build only
         test = is_test or _any(_TEST_ATTRS.match, attrs) or _any(_CFG_TEST.fullmatch, cfgs)
         if cfgs:
@@ -1105,6 +1221,7 @@ class _Emitter:
         self.symtab.add(node)
         if item is not None:
             item.node_id = node_id
+            item.around = tuple((k, tuple(outer)) for k, outer in around if k == "mod_item" or (outer and k == "impl_item"))
             self.st.items[node_id] = item
         return node
 
@@ -1172,13 +1289,16 @@ class _Emitter:
                 module.items[name].append(item)
         elif t == "macro_definition" and name_node is not None:
             name = self.t(name_node)
+            if not in_fn:
+                self.macro_rules[id(module), name] = child
             qual = self._q(module, prefix, f"{name}!")
             item = Item(name, "macro", "", module)
             node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
                              parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
             self.st.macro_defs.append((node.id, child.start_byte))
             module.items[name + "!"].append(item)
-            if _any(_MACRO_EXPORT.match, node.decorators or []):  # lives at the crate root
+            if _any(_MACRO_EXPORT.match, _macro_attrs(node.decorators or [])):  # lives at the crate root
+                module.crate.macro_exports[name] = item
                 root = module
                 while root.parent is not None:
                     root = root.parent
@@ -1214,19 +1334,19 @@ class _Emitter:
                     self.st.fn_uses[parent_id].append(use)
                 else:
                     module.uses.append(use)
-        elif (t == "macro_invocation" or (t == "expression_statement" and child.named_child_count == 1
-              and child.named_children[0].type == "macro_invocation")) and not in_fn:
-            self._macro_fn(child, child if t == "macro_invocation" else child.named_children[0], module, prefix=prefix,
-                           parent_id=parent_id, is_test=is_test)
+        elif not in_fn and (inv := self._item_macro(child, module)) is not None:
+            self._macro_fn(child, inv, module, prefix=prefix, parent_id=parent_id, is_test=is_test)
         elif t == "foreign_mod_item":
             body = child.child_by_field_name("body")
             if body is None:
                 return
+            abi = next((self.t(c) for c in child.named_children if c.type == "extern_modifier"), "").removeprefix("extern").strip(' "')
+            block = (abi, tuple(self.t(c.child_by_field_name("name")) for c in body.named_children if c.type == "associated_type"))
             for sig in body.named_children:
                 nn = sig.child_by_field_name("name")
                 if sig.type == "function_signature_item" and nn is not None:
                     name = self.t(nn)
-                    item = Item(name, "fn", "", module)
+                    item = Item(name, "fn", "", module, block=block)
                     self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
                               qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
                               is_test=is_test, meta={"extern": True, "foreign": True}, params=self._params(sig),
@@ -1240,6 +1360,40 @@ class _Emitter:
                               is_test=is_test, meta={"extern": True, "static": True}, item=item)
                     module.items[name].append(item)
 
+    def _item_macro(self, decl, module: Module):
+        """Remember the expansion scope even when the invocation generates no known body."""
+        inv = decl.named_children[0] if decl.type == "expression_statement" and decl.named_child_count == 1 else decl
+        if inv.type != "macro_invocation":
+            return None
+        self.st.item_macros[self.rf.path, inv.start_byte] = (self.fnode.id, module)
+        return inv
+
+    def _generated_signature(self, inv, module: Module | None):
+        """Only expand a definition already in textual scope in this file."""
+        mac = inv.child_by_field_name("macro")
+        tt = next((c for c in inv.named_children if c.type == "token_tree"), None)
+        if mac is None or tt is None:
+            return None
+        name = self.t(mac)
+        while module is not None:
+            definition = self.macro_rules.get((id(module), name))
+            if definition is not None:
+                break
+            module = module.parent
+        else:
+            return None
+        src = _signature_tokens(definition, _args(self.t(tt)[1:-1]))
+        if not src:
+            return None
+        root = self.p._grammar.parse(src).root_node
+        functions = [n for n in root.named_children if n.type == "function_item"]
+        if root.has_error or len(functions) != 1 or any(
+            n.type not in ("function_item", "attribute_item", "line_comment", "block_comment") for n in root.named_children
+        ):
+            return None
+        reader = _Emitter(self.p, self.graph, self.symtab, self.st, self.rf, self.fnode, src)
+        return reader, functions[0], name
+
     def _macro_fn(self, decl, inv, module: Module, *, prefix: str, parent_id: str, is_test: bool) -> None:
         """An item-position call of a crate macro that expands to ``fn <arg>`` (test generators): a Function."""
         mac = inv.child_by_field_name("macro")
@@ -1247,26 +1401,38 @@ class _Emitter:
         if mac is None or tt is None:
             return
         mname = self.t(mac).rsplit("::", 1)[-1]
-        templates = self.st.fn_macros.get(mname) or []
-        same = [t for t in templates if t[0] == module.crate.root]
-        pick = same[0] if same else (templates[0] if len(templates) == 1 else None)
-        if pick is None:
-            return
-        _root, rules, test, table = pick
-        args = _args(self.t(tt)[1:-1])
-        index = _pick_rule(rules, args)
-        if index is None and table is not None:
-            self._table_fns(decl, tt, table, module, mname, prefix=prefix, parent_id=parent_id, is_test=is_test or test)
-            return
-        if index is None:
-            return
-        name = args[index]
+        generated = self._generated_signature(inv, module)
+        params, is_async, meta = None, None, {"macro_generated": mname}
+        if generated:
+            reader, signature, mname = generated
+            name = reader.t(signature.child_by_field_name("name"))
+            is_async, meta = reader._fn_flags(signature)
+            params = reader._params(signature)
+            vis = reader._vis(signature)
+            meta.update(macro_generated=mname, visibility=vis, exported=vis == "pub")
+            test = _any(_TEST_ATTRS.match, reader._leading(signature)[0])
+        else:
+            templates = self.st.fn_macros.get(mname) or []
+            same = [t for t in templates if t[0] == module.crate.root]
+            pick = same[0] if same else (templates[0] if len(templates) == 1 else None)
+            if pick is None:
+                return
+            _root, rules, test, table = pick
+            args = _args(self.t(tt)[1:-1])
+            index = _pick_rule(rules, args)
+            if index is None:
+                if table is not None:
+                    self._table_fns(decl, tt, table, module, mname, prefix=prefix, parent_id=parent_id, is_test=is_test or test)
+                return
+            name = args[index]
         if not re.fullmatch(r"[A-Za-z_]\w*", name):
             return
         item = Item(name, "fn", "", module)
         node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
                          qual=self._q(module, prefix, f"{name}"), decl=decl, parent_id=parent_id,
-                         is_test=is_test or test, meta={"macro_generated": mname}, item=item)
+                         is_test=is_test or test, meta=meta, item=item, params=params, is_async=is_async)
+        if generated:
+            reader._signature(signature, item, {})
         module.items[name].append(item)
         self._body(node.id, inv)
 
@@ -1330,6 +1496,12 @@ class _Emitter:
             alias = decl.child_by_field_name("alias")
             if name is None or self.t(name) == "self":
                 return []
+            for attr in _macro_attrs(self._leading(decl)[0]):
+                match = re.fullmatch(r"macro_use(?:\s*\((.*?)\))?", attr, re.S)
+                if match:
+                    names = match[1]
+                    selected = None if names is None else {s.strip() for s in names.split(",") if s.strip()}
+                    module.crate.macro_imports.append((self.t(name), selected))
             bindings = [(self.t(alias or name), ("", self.t(name)), False)]
         else:
             arg = decl.child_by_field_name("argument")
@@ -1442,16 +1614,25 @@ class _Emitter:
         else:
             sym_owner, qual_owner = f"{prefix}{owner}", self._q(module, prefix, f"{owner}")
         for m in body.named_children:
+            reader, signature, generated = self, m, None
             nn = m.child_by_field_name("name")
             if nn is None:
-                continue
-            name = self.t(nn)
-            if m.type in ("function_item", "function_signature_item"):
-                is_async, meta = self._fn_flags(m)
-                params = self._params(m)
+                inv = self._item_macro(m, module)
+                found = self._generated_signature(inv, module) if inv is not None else None
+                if not found:
+                    continue
+                reader, signature, generated = found
+                nn = signature.child_by_field_name("name")
+            name = reader.t(nn)
+            if signature.type in ("function_item", "function_signature_item"):
+                is_async, meta = reader._fn_flags(signature)
+                params = reader._params(signature)
+                if generated:
+                    vis = reader._vis(signature)
+                    meta.update(macro_generated=generated, visibility=vis, exported=vis == "pub")
                 meta.update({"owner": owner})
                 if trait_body:
-                    meta.update({"trait_method": True, "has_body": m.type == "function_item"})
+                    meta.update({"trait_method": True, "has_body": signature.type == "function_item"})
                 elif trait is not None:
                     meta["trait"] = trait
                 has_self = params is not None and re.match(r"\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", params)
@@ -1465,9 +1646,11 @@ class _Emitter:
                     self.st.impl_links.append((node.id, module, owner, *paths))
                 else:  # a trait's own member
                     item.owner_item = self.st.items.get(parent_id)
-                self._signature(m, item, generics or {})
+                reader._signature(signature, item, generics or {})
                 item.self_text = self_text
-                if m.type == "function_item":
+                if generated:
+                    self._body(node.id, inv)
+                elif m.type == "function_item":
                     self._body(node.id, m)
                     self._nested(m, module, f"{sym_owner}.{name}.", node.id, node.is_test)
             elif m.type == "associated_type" and trait_body and parent_id in self.st.items:
@@ -1477,7 +1660,7 @@ class _Emitter:
             elif m.type == "type_item" and not trait_body and trait is not None:
                 ty = m.child_by_field_name("type")
                 if ty is not None:
-                    self.st.assoc_links.append((module, paths[0], owner, name, self.t(ty)))
+                    self.st.assoc_links.append((module, paths[0], owner, paths[1], name, self.t(ty)))
             elif m.type == "const_item" and not trait_body:
                 item = Item(name, "assoc_const", "", module, owner=owner)
                 node = self._add(kind=NodeKind.CONSTANT, symbol=f"{sym_owner}.{name}", name=name,

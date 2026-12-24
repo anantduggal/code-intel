@@ -45,7 +45,8 @@ def _section(heading: str, hits: list[Hit], limit: int) -> list[str]:
     out = [f"\n{heading} ({len(hits)})"]
     for h in hits[:limit]:
         where = f"in {h.enclosing}" if h.enclosing else "at module level"
-        out.append(f"  {h.path}:{h.line}  {where}{' [test]' if h.is_test else ''}  {h.code[:100]}" + (f"  [{h.note}]" if h.note else ""))
+        at = f"{h.path}:{h.line}{' (uncertain)' if h.uncertain else ''}"
+        out.append(f"  {at}  {where}{' [test]' if h.is_test else ''}  {h.code[:100]}" + (f"  [{h.note}]" if h.note else ""))
     if len(hits) > limit:
         out.append(f"  … {len(hits) - limit} more (--limit)")
     return out
@@ -88,7 +89,7 @@ def _verdict(s: Sites, include_tests: bool) -> list[str]:
     n_open = s.open_items(include_tests)
     if not s.target.id:
         return [f"Name mode (no graph symbol): {n_open} code line(s) to decide by reading; every hit is listed above."]
-    callers = s.callers(include_tests)
+    callers = [caller + (" (uncertain)" if uncertain else "") for caller, uncertain in s.doubtful_callers(include_tests).items()]
     complete = (
         "The caller list is complete for these names." if n_open == 0 else "Until they are decided, the caller list is a lower bound."
     )

@@ -80,11 +80,11 @@ def model(monkeypatch):
     def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
         state["checks"].append(prompt)
         n = prompt.count("### candidate ")
-        keys = ("real", "proof", "severity", "new", "reachable")
+        keys = ("real", "proof", "severity", "new", "reachable", "same_as")
         return json.dumps({"verdicts": [{"id": k} | {key: state[key](k) for key in keys} for k in range(1, n + 1)]})
 
     state |= {"checks": [], "real": lambda _k: "yes", "proof": lambda _k: "shown", "severity": lambda _k: "major"}
-    state |= {"new": lambda _k: "yes", "reachable": lambda _k: "unknown"}
+    state |= {"new": lambda _k: "yes", "reachable": lambda _k: "unknown", "same_as": lambda _k: None}
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
     monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
     return state
@@ -197,29 +197,6 @@ def test_a_cited_hunk_or_a_pipe_in_the_sentence_never_breaks_the_layout():
     assert "- diff `shop/cart.py:7` `total`: `-    if qty: …`" in md
 
 
-def _twice(line: int, what: str, places: tuple[int, ...]) -> dict[str, Any]:
-    cites = [{"kind": "diff", "path": "shop/cart.py", "line": n, "symbol": "total", "text": "return None"} for n in places]
-    return {"path": "shop/cart.py", "line": line, "symbol": "total", "what": what, "evidence": cites, "fix": "Return 0."}
-
-
-@pytest.mark.parametrize("arm", [[], ["--plain"]])
-def test_one_problem_worded_twice_is_one_issue_and_the_repeat_a_counted_note(shop, model, arm):
-    first, again = _twice(1, "An empty cart's total is None.", (2, 3)), _twice(4, "total() returns None for [].", (3, 2))
-
-    def said(*answers: list[dict[str, Any]]) -> dict[str, Any]:
-        model["answers"] = [list(a) for a in answers]
-        return json.loads(run(shop, "--format", "json", *arm)[1])
-
-    data = said([first], [again])
-    [one] = data["issues"]
-    assert {one["what"]} < {first["what"], again["what"]} and data["repeats"] == 1  # either answer can come first
-    [left_out] = {first["what"], again["what"]} - {one["what"]}
-    assert any(n.startswith("repeats the issue at shop/cart.py:") and left_out in n for n in data["notes"])
-    assert len(said([first, again], [])["issues"]) == 1  # also within one answer
-    other = _twice(4, "The sum is taken twice.", (3, 4))  # one shared place is not the same evidence
-    assert len(said([first], [other])["issues"]) == 2
-
-
 def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_control_from_git_grep(shop, model):
     run(shop, "--draws", "1")
     run(shop, "--plain", "--draws", "1")
@@ -248,9 +225,9 @@ def test_the_callers_in_the_question_come_from_one_search_however_many_functions
     assert done.exit_code == 0, done.stderr
     told = calls[0]["prompt"].partition("(git grep")[2]
     rows = [line for line in told.splitlines() if line.startswith("- ")]
-    use = "return f_1(1) + f_7(f_1(2))"
-    names = "from shop.cart import f_1, f_7"
-    assert rows[:4] == [f"- shop/use.py:2: {names}", f"- shop/use.py:6: {use}"] * 2  # as they stand in the folder
+    assert rows == [
+        "- shop/use.py:6: return f_1(1) + f_7(f_1(2))"
+    ]  # as it stands in the folder; the diff shows the import, moved to line 2
     assert searches.count("grep") == 1
 
 
@@ -1955,14 +1932,20 @@ def _two_reviewers(monkeypatch, whole: list[dict[str, Any]], units: list[dict[st
 def test_units_add_their_findings_to_the_whole_change_review(shop, model, monkeypatch):
     near = ON_CHANGE | {"line": 2, "what": "A unit's wording of the same place."}
     asked = _two_reviewers(monkeypatch, [ON_CHANGE], [CALLER, near])
+
+    def same_as(k):  # the checker says that the two of the cart are one
+        places = [candidate.partition(":")[0] for candidate in re.findall(r"### candidate \d+: (.*)", model["checks"][-1])]
+        first = places.index(places[k - 1]) + 1
+        return first if first < k else None
+
+    model["same_as"] = same_as
     code, out, err = run(shop, "--units", "--draws", "1", "--format", "json")
     assert code == 0, err
     data = json.loads(out)
     assert asked["whole"] == 1 and asked["unit"] >= 1  # both reviews ran
-    assert {(i["path"], i["line"]) for i in data["issues"]} == {("shop/cart.py", 3), ("shop/api.py", 5)}
-    assert any(
-        "A unit's wording" in note for note in data["notes"]
-    )  # the shared place keeps the whole-change wording, and the other is noted
+    assert sorted(i["path"] for i in data["issues"]) == ["shop/api.py", "shop/cart.py"] and data["repeats"] == 1
+    [cart] = [i for i in data["issues"] if i["path"] == "shop/cart.py"]  # one issue, in the words of both reviews
+    assert ON_CHANGE["what"] in cart["what"] + cart["also"][0] and near["what"] in cart["what"] + cart["also"][0]
     assert data["stats"]["units_added"] == {"claims": 2, "drafts": 1}
     assert data["stats"]["unit_review"]["added"] is True and data["stats"]["unit_review"]["verify_calls"] == 0
     assert model["checks"] and data["model"].endswith("+ units")  # one cross-check over all of them

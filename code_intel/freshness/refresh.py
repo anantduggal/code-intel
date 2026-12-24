@@ -7,15 +7,13 @@ indexes and manifest. The result equals a full build of the same tree on every s
 (decision 0041). When the change is too broad for this to pay, or a stored input is missing, it returns a `Fallback`
 naming why, and the caller runs a full build into the same staging directory.
 
-``matching_revision()`` is the check the build runs first: the same commit, the same inputs and the same files,
-committed or not, mean a stored graph already is what a build would produce. The published one means nothing to do; a
-kept older one (a switch back to a commit built before, an edit undone) only needs CURRENT pointed at it again.
+Whether a stored graph already is what a build would produce is asked first, in :mod:`code_intel.freshness.current`.
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -24,14 +22,15 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
+from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
-from code_intel.freshness.revisions import DATABASE
+from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
-from pipeline.call_tracer import trace_calls
+from pipeline.call_tracer import is_derived_again, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -49,13 +48,13 @@ from pipeline.fingerprint import (
     changed_beside,
     changed_sources,
     create_manifest,
+    listed,
     source_states,
 )
-from pipeline.git_head import WorktreeStatus
 from pipeline.heritage import analyze_heritage
-from pipeline.import_resolver import resolve_imports
+from pipeline.import_resolver import loaders, resolve_imports, waits_for
 from pipeline.languages import load_plugins
-from pipeline.languages.python_checker import ask_again
+from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
 from pipeline.name_cascade import (
     Definition,
@@ -64,12 +63,14 @@ from pipeline.name_cascade import (
     files_mentioning,
     graph_definitions,
 )
+from pipeline.package_names import tests_say_the_same
 from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
+from pipeline.py_fields import add_fields
 from pipeline.references import collect_name_reads
 from pipeline.repo_files import LookedFor, noted, noting_reads
-from pipeline.scan import ScanContext, build_scan_context
+from pipeline.scan import ScanContext
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import walk_ts_repo
@@ -96,9 +97,11 @@ MAX_CASCADE_FILES = 500  # files requiring a fresh parse, including dependents w
 
 @dataclass(frozen=True)
 class Fallback:
-    """Why this refresh needs a full build instead; the build logs "<reason> -- falling back to full build"."""
+    """Why this refresh needs a full build instead; the build logs "<reason> -- falling back to full build". ``said``: by language, what a
+    type checker has said of the whole project on the way, which the full build then does not ask again."""
 
     reason: str
+    said: Mapping[str, checker.Answers] = field(default_factory=dict)
 
 
 @dataclass
@@ -132,6 +135,8 @@ class _Changes:
     fe: ChangedFileSet
     be_head: str
     whole_graph: bool = False  # another file changed that only the stages over the whole graph read
+    waits: frozenset[str] | None = None  # for a question that does not wait for all (``waited_for``)
+    left: frozenset[str] = frozenset()  # the changed files that it leaves to the next build
 
     @cached_property
     def be_gone(self) -> set[str]:
@@ -167,110 +172,6 @@ def in_backend_tree(path: str) -> bool:
     return path != "frontend" and not path.startswith("frontend/")
 
 
-# ── the no-op check ──────────────────────────────────────────────────────────────────────────────────────────────
-
-
-def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = ()) -> str:
-    """Digest of what a build reads besides the repo's commit: tool version, config file, patterns, options."""
-    # a change in graph shape (pipeline.GRAPH_FORMAT) is a change of input, like a new tool version
-    import code_intel
-    from pipeline import GRAPH_FORMAT
-
-    source = getattr(scan.config, "source", None) if scan.config is not None else None
-    try:
-        config_bytes = Path(source).read_bytes() if source else b""
-    except OSError:
-        config_bytes = b"unreadable"
-    # Without --frontend a build looks for the repository's own TS/JS (pipeline.ts_real_paths), known before any file
-    # is read: what it finds is fixed by the commit, and a language switched off changes --no-language or the config.
-    # A graph from before builds looked has no "ts:own", so it is never kept as current.
-    ts_part = str(frontend_root.resolve()) if frontend_root else "ts:own"
-    h = hashlib.sha256()
-    for part in (
-        code_intel.__version__,
-        f"graph-format-{GRAPH_FORMAT}",
-        scan.fingerprint() or "",
-        str(source or ""),
-        ts_part,
-        ",".join(sorted(no_language)),
-        *checker.asked(),
-    ):
-        h.update(part.encode() + b"\0")
-    h.update(config_bytes)
-    return h.hexdigest()[:32]
-
-
-def graph_is_current(
-    repo_path: Path,
-    db_path: Path,
-    frontend_root: Path | None,
-    manifest: BuildManifest,
-    digest: str | None,
-    scan: ScanContext,
-    head: str | None = None,
-) -> bool:
-    """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
-
-    Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
-    whether the edits are committed makes no difference. The commit counts for the history: what changed together.
-    """
-    if not digest or manifest.inputs_digest != digest:
-        return False
-    if not (db_path.exists() and (db_path.parent / "graph.pickle").exists()):
-        return False
-    if (head if head is not None else _git_rev_parse(repo_path)) != manifest.be_commit_sha:
-        return False
-    if frontend_root and frontend_root.exists():
-        if not manifest.fe_commit_sha or _git_rev_parse(frontend_root) != manifest.fe_commit_sha:
-            return False
-    elif manifest.fe_commit_sha:
-        return False
-    if manifest.read_files is None or manifest.looked_for.changed_folder() is not None:
-        return False
-    now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
-    if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
-        return False
-    # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
-    return head is None or _git_rev_parse(repo_path) == head
-
-
-def matching_revision(
-    repo_path: Path,
-    candidates: Sequence[Path],
-    frontend: str,
-    exclude: tuple[str, ...],
-    exclude_file: Path | None,
-    config: Path | None,
-    no_language: tuple[str, ...],
-    status: WorktreeStatus | None,
-) -> Path | None:
-    """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
-
-    It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
-    only after staging, and the build would then publish an identical copy.
-    """
-    from code_intel.repo_config import ConfigError
-
-    stage("read_cache")
-    if not candidates:  # nothing built yet
-        return None
-    try:
-        scan = build_scan_context(repo_path, exclude, exclude_file, config)
-    except ConfigError:
-        return None  # the build reports it
-    if status is None:  # git gives no answer: nothing is known, and the build says so
-        return None
-    frontend_root = Path(frontend) if frontend else None
-    digest = inputs_digest(scan, frontend_root, no_language)
-    for path in candidates:
-        manifest = BuildManifest.load(path)
-        if manifest is None or manifest.path_filter != scan.fingerprint():
-            continue
-        if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head):
-            return path
-    return None
-
-
 # ── the refresh ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -286,8 +187,10 @@ def refresh(
     *,
     ts: TsSource | None = None,
     history: BuildHistory | None = None,
+    for_a_question: bool = False,
 ) -> Fallback | None:
     """Bring the graph stored next to ``db_path`` up to date with the working tree; None when it is.
+    ``for_a_question``: as far as a question waits for it (:func:`~code_intel.freshness.current.waited_for`).
 
     ``digest`` is the build's inputs digest. ``disabled`` names the language
     plug-ins switched off (--no-language, [languages]); the caller validates the names. ``ts`` is where the build
@@ -300,7 +203,10 @@ def refresh(
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
-    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None):
+    if manifest.inputs_digest != digest:
+        for_a_question = False  # it waits for a graph of other settings, which is to have every edit
+    left: dict[str, str] | None = {} if for_a_question else None
+    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left):
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
@@ -312,9 +218,16 @@ def refresh(
     work = _load_stored_graph(output_dir, manifest)
     if isinstance(work, Fallback):
         return work
-    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history)
+    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, for_a_question=for_a_question)
     if isinstance(changes, Fallback):
         return changes
+    if work.graph.unanswered:
+        if work.graph.unanswered != {"python"}:  # an update asks Python's checker alone
+            return Fallback("The stored build is without the answer of a type checker")
+        stage("checker")
+        answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
+        if answers is not None:
+            return Fallback("The type checker answers now, and its links are missing", {"python": answers})
     refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     if refused:
         return refused
@@ -334,6 +247,7 @@ def refresh(
         disabled,
         ts_real_paths,
         be_head=history.head if history else None,
+        changes=changes,
     )
     log("Incremental build complete")
     return None
@@ -402,8 +316,8 @@ def _usable_manifest(
         return Fallback("The stored graph uses a different format")
     if manifest.languages_off != sorted(disabled):  # an update parses changed files only
         return Fallback("The stored build had other languages, or did not record them")
-    if manifest.checkers != checker.asked():  # an update asks about changed files only
-        return Fallback("The stored build asked other type checkers")
+    if sorted([*manifest.checkers, *manifest.unanswered]) != checker.asked():  # an update asks about changed files only
+        return Fallback("The stored build has the answers of other type checkers")
     distance = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
     if distance is None and not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
@@ -443,31 +357,40 @@ def _find_changes(
     log: Log,
     ts_real_paths: bool = False,
     history: BuildHistory | None = None,
+    *,
+    for_a_question: bool = False,
 ) -> _Changes | Fallback:
     """Source files that differ from what the stored build read, committed or not."""
     stage("find_changes")
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
-    if folder := manifest.looked_for.changed_folder():
+    waits, left = waited_for(manifest) if for_a_question else None, dict[str, str]()
+    if waits is None and (folder := manifest.looked_for.changed_folder()):
         return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
+    if waits is not None:
+        now = without_what_is_left(manifest, now, waits, left)
+    now = as_read_here(now)
+    left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
     if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
+    moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
+    if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
+        return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
     be, fe, other = by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
-    too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history)
-    if too_far is not None:
-        return too_far
-    changes = _Changes(be, fe, be_head, whole_graph=any(asked(files, whole_graph) for files in (changed, beside)))
-    too_broad = _too_broad(changes, work.graph)
-    if too_broad is not None:
-        return too_broad
+    whole = any(asked(files, whole_graph) for files in (changed, beside))
+    changes = _Changes(be, fe, be_head, whole_graph=whole, waits=waits, left=frozenset(left))
+    if waits is None:  # else a build of the whole graph is what nobody should wait for
+        too_much = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history) or _too_broad(changes, work.graph)
+        if too_much is not None:
+            return too_much
     log(f"Incremental: {changes.count} files changed (BE={changes.be.total_count}, FE={changes.fe.total_count})")
     return changes
 
@@ -632,16 +555,16 @@ def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[st
 
 
 def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]:
-    """Files whose imports, calls or value references targeted a removed symbol (one level, per D-03): they must be
-    re-resolved."""
+    """Files whose imports, calls, value references or uses of a field targeted a removed symbol (one level, per D-03): they must be
+    re-resolved. A link that this update derives again by itself is no reason to."""
     removed_symbol_ids = {nid for nid in removed_node_ids if not nid.endswith(":File")}
     if not removed_symbol_ids:
         return set()
     files: set[str] = set()
     for edge in graph.iter_edges():
-        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES) and edge.target_id in removed_symbol_ids:
+        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
-            if source:
+            if source and source.file_path not in files and not is_derived_again(edge):
                 files.add(source.file_path)
     return files
 
@@ -708,12 +631,13 @@ def _resync_structure(
 ) -> None:
     log("Refreshing tracked files and folders...")
     stage("walk")
-    fresh_walk, in_scope = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work))
+    fresh_walk, covered = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work))
+    fresh_walk.remove_nodes({node.id for node in fresh_walk.iter_nodes() if node.file_path in changes.left})
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
             work.graph.add_node(node)
     # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
-    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=in_scope)
+    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=lambda path: covered(path) and path not in changes.left)
     log(f"File structure synced: {sync_stats}")
 
 
@@ -806,8 +730,8 @@ def _redo_own_typescript(work: SourceState, changes: _Changes, cascade: set[str]
 
 def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log) -> set[str]:
     """Resolve the imports of ``files`` and of each file that reads an import which now binds something else: to look up its
-    own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls. Returns every
-    file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
+    own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls; and of each that waits
+    for a module which one of ``files`` loads now. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
     its own (0018). ``held``: the files git holds."""
     before: dict[str, str | None] = {}
     readers = files
@@ -816,7 +740,8 @@ def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path,
         work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
         after = work.graph.import_digests(files)
         moved = {f for f in files if before[f] is None or before[f] != after[f]}
-        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved)) - files
+        loaded = {waits_for(module) for module in loaders(work.graph, files)}  # a file asked for it when nothing loaded it yet
+        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)) - files
         if not readers:
             return files
         log(f"Cascade: {len(readers)} more files read an import that moved")
@@ -846,9 +771,10 @@ def _reresolve(
         held = scan.walk_kwargs("be", repo_path)["files"]
         python = _resolve_python_imports(work, python, repo_path, held, log)
         answers = None
-        if checker.wanted():
+        if checker.wanted() and "python" not in work.graph.unanswered:  # else it was asked about all of them just now
             stage("checker")
             answers, moved = ask_again(work.graph, repo_path, python)
+            checker.note_answer(work.graph, "python", answers)
             if moved:
                 log(f"Cascade: names of {len(moved)} more files lead elsewhere now")
                 work.route_files |= _invalidate_routes(work.graph, set(), moved)
@@ -857,6 +783,8 @@ def _reresolve(
         cascade = cascade | (python - changes.be_paths)
         stage("trace_calls")
         work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python, answers=answers)
+        if answers is not None:
+            add_fields(work.graph, repo_path, answers, python)
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)
     if not changes.fe.is_empty and frontend_root:
         log("Re-resolving TypeScript imports and calls...")
@@ -935,24 +863,26 @@ def _write_graph_and_database(
     log: Log,
 ) -> tuple[str, StorageDelta]:
     """Persist the graph: the pickle and the database hold the same, normalised graph. Return (checksum, delta)."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
     dangling, duplicates, externals = work.graph.normalize_for_storage()
     log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
     log("Serializing pickle...")
     stage("serialize")
     checksum = KnowledgeGraph.serialize(work.graph, work.symbols, db_path.parent / "graph.pickle")
-    stage("delta")  # which rows changed: for the search indexes
+    stage("delta")  # which rows changed: for the database and the search indexes
     delta = consume_normalized_delta(work.base_rows, work.graph, files_changed=changed)
     work.base_rows = StorageFingerprint()  # its memory is free before the database is written
     log(f"Storage delta: {delta.summary()}")
     stage("database")
-    log("Writing KuzuDB...")
-    # Always a new file. Rows changed in a copy of the last one made it grow with each update, to 2.2 GB where a new file
-    # has 66 MB, and in some of these files Kuzu 0.11.3 crashed when it deleted links.
-    with closing(KuzuAdapter(db_path)) as adapter:
-        adapter.drop_and_recreate()
-        adapter.bulk_load(work.graph)
+    log("Writing the database...")
+    with closing(GraphStore(db_path)) as adapter:
+        patch = delta if adapter.is_readable() else None  # the copy can be missing or damaged
+        if patch is None:
+            db_path.unlink(missing_ok=True)  # our own copy, in the staging folder
+        adapter.init_db()
+        patched = adapter.apply_delta(work.graph, patch)
+    log(f"Database: {'patched' if patched else 'rewritten'}")  # which path it took
     return checksum, delta
 
 
@@ -970,6 +900,7 @@ def _write_search_and_manifest(
     ts_real_paths: bool = False,
     *,
     be_head: str | None,
+    changes: _Changes,
 ) -> None:
     """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
@@ -1004,10 +935,17 @@ def _write_search_and_manifest(
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.languages_off = sorted(disabled)
-    manifest.checkers = checker.asked()
+    manifest.checkers, manifest.unanswered = checker.answered(work.graph), checker.unanswered(work.graph)
+    manifest.silent = [each for each in manifest.unanswered if each in work.manifest.unanswered]
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
+    if changes.waits is not None:
+        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
+    manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
+    manifest.as_before = sorted(noted().as_before)
+    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
+    manifest.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest.save(output_dir)

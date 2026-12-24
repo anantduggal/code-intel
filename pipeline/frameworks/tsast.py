@@ -7,8 +7,11 @@ plain values; a shape it does not recognise gives ``None`` / empty, never an exc
 
 from __future__ import annotations
 
+import re
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import takewhile
 from typing import Any
 
 Node = Any  # tree_sitter.Node
@@ -59,17 +62,44 @@ def string_value(node: Node | None) -> str | None:
     if node is None:
         return None
     if node.type == "string":
-        return "".join(txt(c) if c.type == "string_fragment" else _escape(c) for c in node.named_children)
-    if node.type == "template_string":
-        if any(c.type == "template_substitution" for c in node.named_children):
-            return None
-        return "".join(txt(c) if c.type == "string_fragment" else _escape(c) for c in node.named_children)
+        return string_start(node)
+    if node.type == "template_string" and not any(c.type == "template_substitution" for c in node.named_children):
+        return string_start(node)
     return None
 
 
-def _escape(node: Node) -> str:
-    t = txt(node)
-    return t[1:] if node.type == "escape_sequence" and len(t) == 2 else ""
+def string_start(node: Node) -> str:
+    """The text of a string or a template literal, up to its first substitution."""
+    parts = takewhile(lambda c: c.type != "template_substitution", node.named_children)
+    return unescaped("".join(txt(c) for c in parts if c.type in ("string_fragment", "escape_sequence")))
+
+
+_ESCAPE = re.compile(r"\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\r\n|[\s\S]))")
+_CONTROL = {
+    "n": "\n",
+    "t": "\t",
+    "r": "\r",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+    "0": "\0",
+    **dict.fromkeys(("\n", "\r", "\r\n", "\u2028", "\u2029"), ""),
+}
+
+
+def unescaped(text: str) -> str:
+    """What JavaScript makes of the escapes in a string or a name: ``ann\\u0075al`` is ``annual``."""
+    if "\\" not in text:
+        return text
+
+    def character(found: re.Match[str]) -> str:
+        if found[4] is not None:
+            return _CONTROL.get(found[4], found[4])
+        code = int(found[1] or found[2] or found[3], 16)
+        return chr(code) if code <= sys.maxunicode else ""
+
+    # two halves of one character may be written as two escapes; a single half is no text that a file or a database takes
+    return _ESCAPE.sub(character, text).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 @dataclass

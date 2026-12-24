@@ -20,6 +20,7 @@ so an incremental build re-runs these stages there when the re-export changes (`
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -50,7 +51,8 @@ class TypeNames:
     def resolve(self, text: str, user: Node, *, runs_in_order: bool = False) -> dict[str, float]:
         """The node ``text`` names where ``user`` is defined, with the confidence of the link to it; none for a
         first-party name of no class, and all it may be, none of them certain, when imports in different branches bind
-        the name. ``runs_in_order`` for a base class, which is read as the ``class`` statement runs."""
+        the name. A variable that is another name for a class (``Old = Order``) is one of its users' types, and so is that class.
+        ``runs_in_order`` for a base class, which is read as the ``class`` statement runs."""
 
         def target() -> str | None:
             if "." in text:
@@ -60,8 +62,25 @@ class TypeNames:
                 return self._external(text)
             return None if found.endswith(f":{NodeKind.FILE}") else found
 
-        found, unsure = self._classes.ways.answers(target)
-        return {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
+        imports = self._classes.imports
+        outer, imports.own = imports.own, self._classes.own_imports.seen_from(user.id, inside=False)
+        try:
+            found, unsure = self._classes.ways.answers(target)
+            links = {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
+            self._classes.reads = self._read.setdefault(user.file_path, set())
+            head, _, name = text.rpartition(".")
+            member = self._classes.module_member(self._classes.module_bound(user.file_path, head), name) if head else None
+            if member is not None and member.endswith(f":{NodeKind.CONSTANT}"):
+                links.setdefault(member, 1.0)
+            for constant in [node_id for node_id in links if node_id.endswith(f":{NodeKind.CONSTANT}")]:
+                behind, unsure = self._classes.ways.answers(functools.partial(self._classes.behind, constant))
+                for cls in behind:
+                    if cls is not None and cls.endswith(f":{NodeKind.CLASS}"):
+                        links.setdefault(cls, MAY_RUN if unsure else links[constant])
+        finally:
+            self._classes.reads = None
+            imports.own = outer
+        return links
 
     def wrapper(self, text: str, file_path: str) -> str | None:
         """The name that ``text`` is in Python's own language of types by the imports of the file: ``Optional`` for ``t.Optional``, and for

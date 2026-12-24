@@ -1,8 +1,8 @@
 # TypeScript and JavaScript support
 
 `code-intel build --frontend <dir>` indexes TypeScript and JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
-`.mjs`, `.cjs`) with the built-in `typescript` plug-in (tree-sitter-typescript, MIT). `code-intel languages` shows
-its maturity. Graph paths start with `frontend/`.
+`.mjs`, `.cjs`) with the built-in `typescript` plug-in (tree-sitter-typescript, MIT), and the components of Vue and Svelte (`.vue`,
+`.svelte`). `code-intel languages` shows its maturity. Graph paths start with `frontend/`.
 
 ## What is indexed
 
@@ -10,8 +10,22 @@ its maturity. Graph paths start with `frontend/`.
 |---|---|
 | L1 symbols | One File node per source file. Functions (declarations, function expressions, generators, arrows, including ones wrapped in `as` / `satisfies`), classes (abstract too) and their methods, components, hooks, interfaces, type aliases, enums, and exported constants. Also functions and classes inside a function (`outer.inner`), functions written in the object a function returns (`make.save`), class fields that hold a function, and the methods that an interface or an abstract class declares. Each has line spans and `is_test`. |
 | L2 imports | IMPORTS through relative paths, `paths` / `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` (JSONC, with relative `extends` and `references` followed), `imports` of `package.json`, and packages of the same repository (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `file:` and `link:`). `export … from`, `import('./m')` and `require('./m')` link files too. |
-| L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags, and USES_HOOK for `useX()` calls in a component or a hook. Each edge records `resolution_tier`, `call_line` and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
+| L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags, and USES_HOOK for `useX()` calls in a component or a hook. Each edge records `resolution_tier`, `call_line`, `call_at` (the line and column, in characters, of the name that is called) and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
 | L3 values | REFERENCES from what reads a module-level constant to the constant, and from the constant to the function that built its value (`const api = make()`, with `built_by`). They are no calls, but `impact` can follow them. |
+| L4 bases | EXTENDS and IMPLEMENTS from a class or interface to each class, interface or type of the project that its head names, also through imports, other names and `export *`. IMPLEMENTS from each method to every one whose place it takes, over several steps too, also when a class inherits the method that an interface asks for (`class Taken extends Plain implements Router`). A method that others take the place of has the mark `metadata.dispatches`: a call of it may run each of them, and `callers`, `impact` and `trace` name such a caller as possible, through that method. A base from an installed package, or one that a call makes (`extends mixed(Base)`), has none. |
+
+## Vue and Svelte components
+
+A `.vue` or `.svelte` file is one component, by the name of the file (`App.vue:App:Component`): that is what an import of the file gives and
+what `<App />` shows. The functions of its scripts are symbols as in any other file. The component is the caller of all other code in it:
+
+- what stands in its scripts outside of functions;
+- the code of the markup: `@click="save(1)"`, `:title="total()"`, `{{ total() }}`, `v-if`, `v-for`, slots; `onclick={save}`, `{#if}`, `{#each}`,
+  `{#await}`, `{@render}`, `use:action`;
+- the components that the markup shows (`RENDERS`), `<ItemRow />` as well as `<item-row />`.
+
+A name that the markup gives, as the item of a loop or what a slot hands in, means that value in its element and nowhere else. Each line and
+column is that of the file. Markup in another language (`<template lang="pug">`) is not read.
 
 ## How a call is resolved
 
@@ -36,6 +50,23 @@ A call links only to the definition its name binds to. Nothing is matched by nam
   widens from there.
 
 The design and the alternatives that lost are in [decision 0050](decisions/0050-ts-calls-binding-table.md).
+
+## What a package gives its users is not dead
+
+Whoever installs a package can call what its `package.json` leads to, though nothing in the repository does. So dead code takes as alive:
+- what the file behind each entry exports, its own or passed on (`export { X } from`, `export *`, `module.exports`, `export =`), with the reason
+  `alive_public_api: given to the users of NAME`. Entries are `exports` with every subpath and pattern, else `main`, `module` and `types`,
+  else an `index` beside the `package.json`;
+- in every file that an entry leads to, the members of a class that is alive itself, `private` and `#private` ones aside, the class that
+  it is built on, and the functions of an object that is alive. A user gets objects in many ways (returned, in a list, handed to a callback, thrown), and each was made by code of
+  the package that runs. A class that nothing makes and no entry exports is judged with its members like any other code.
+
+An entry often names a compiled file (`dist/index.js`) that is not in the repository. Its source is the one that the package's own
+settings name for it (`entry: { index: 'src/index.ts' }` in a `*.config.*` file, or a script such as `tsup src/index.ts`), else the one an
+import from another package of the repository is led to.
+
+A package that says `"private": true` cannot be installed by others, and one without a name or an entry gives nothing. What no entry leads
+to is judged like any other code. A package without `exports` also lets its users import any file by its path; that alone keeps nothing alive.
 
 ## Test files
 

@@ -8,7 +8,8 @@ The comment shows:
 
 - the changed symbols (hunk-level, most-called first) and every dependent by tier (will break / likely / may need
   testing);
-- **callers outside the diff**: code that depends on the change but that the pull request does not touch;
+- **callers outside the diff**: code that depends on the change but that the pull request does not touch, with the lines of
+  its calls;
 - **removed but still referenced**: a deleted definition that code still uses, and, listed apart, uses that another
   definition answers now and uses that the code does not settle;
 - dead code the diff adds, and hubs (8+ callers) it touches, with the tests that reach them;
@@ -147,7 +148,7 @@ code-intel prepush --fail-on removed-referenced   # exit 1 when a deleted name i
 As a git hook (`.git/hooks/pre-push`, executable):
 
 ```bash
-code-intel build --incremental --repo . >/dev/null && code-intel prepush --fail-on removed-referenced
+code-intel prepush --fail-on removed-referenced
 ```
 
 `bash examples/pr-report-demo.sh` runs the whole flow without GitHub. It creates a throwaway two-commit repository,

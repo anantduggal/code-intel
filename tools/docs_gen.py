@@ -182,7 +182,7 @@ TOOL_EXAMPLES: dict[str, dict[str, object]] = {
     "callers": {"symbol": "Cart.add_item"},
     "impact": {"symbol": "Cart.add_item"},
     "context": {"symbol": "Cart"},
-    "cypher": {"query": "MATCH (n:CodeNode) WHERE n.kind = 'Function' RETURN n.name, n.file_path ORDER BY n.name"},
+    "sql": {"query": "SELECT name, file_path FROM CodeNode WHERE kind = 'Function' ORDER BY name"},
 }
 _FIXED_AUTHOR = {
     **{f"GIT_{who}_NAME": "Dana Shop" for who in ("AUTHOR", "COMMITTER")},

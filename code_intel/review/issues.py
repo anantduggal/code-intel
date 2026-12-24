@@ -37,6 +37,7 @@ from code_intel.review.severity import SEVERITIES, UNGRADED, of_rule, said, wors
 from code_intel.review.verify import Verifier, claim_of
 
 if TYPE_CHECKING:
+    from code_intel.review.accepted import Accepted
     from code_intel.review.checks import Context
     from code_intel.review.crosscheck import Checked
     from code_intel.review.design import DesignNote
@@ -94,9 +95,9 @@ class Issue:
     fix_at: list[str] = field(default_factory=list)  # "path:line" where the fix goes, when a detector proves it
     severity: str = UNGRADED
     severity_why: str = ""  # half a sentence: what a person sees, and who brings it about
+    also: list[str] = field(default_factory=list)  # what another answer says of the same failure, with its place and its grade
 
     input_claim: object = field(default=None, repr=False, compare=False)
-    answers: frozenset[object] = field(default=frozenset(), repr=False, compare=False)  # which answers of a model it stands for
 
     @property
     def older(self) -> bool:
@@ -105,7 +106,6 @@ class Issue:
 
     def to_dict(self) -> dict[str, Any]:
         row = asdict(self)
-        row.pop("answers")
         if self.input_claim is None:
             row.pop("input_claim")
         if not self.side:
@@ -113,8 +113,9 @@ class Issue:
         for cite in row["evidence"]:
             if not cite["side"]:
                 cite.pop("side")
-        if not self.fix_at:
-            row.pop("fix_at")
+        for name in ("fix_at", "also"):
+            if not row[name]:
+                row.pop(name)
         return row
 
 
@@ -132,11 +133,12 @@ class Answer:
     rejected: int = 0  # candidates the other family said no to: kept, marked DISPUTED, ranked after the others
     unverified: int = 0  # candidates kept without a verdict
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
-    repeats: int = 0  # claims that repeated another issue (folded into it; each is a note)
+    repeats: int = 0  # claims that report the failure of another one, as the checker says: shown as one, with the words of both
     pre_existing: list[Issue] = field(default_factory=list)  # BUGS ALREADY THERE: real, not from this change
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
+    accepted: list[Accepted] = field(default_factory=list)  # left out: the author names and accepts it (code_intel.review.accepted)
     read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 
     def counts(self) -> dict[str, int]:
@@ -151,11 +153,12 @@ class Answer:
         """The line a reader sees first: how many issues of each severity, or plainly that there are none. What nobody read is
         never called free of issues."""
         found = len(self.issues)
-        short = "; the review is incomplete" if self.read == "part" else ""
+        short = f"; {len(self.accepted)} left out, which the author names and accepts" if self.accepted else ""
+        short += "; the review is incomplete" if self.read == "part" else ""
         if not found and self.read == "none":
             return "Nothing was reviewed"
         if not found:
-            return "No issues found" + (f" in what was read{short}" if short else "")
+            return f"No issues {'left' if self.accepted else 'found'}{' in what was read' if self.read == 'part' else ''}{short}"
         return f"{found} issue{'s' * (found != 1)}: " + ", ".join(f"{n} {severity}" for severity, n in self.counts().items()) + short
 
     def verdict(self) -> str:
@@ -175,6 +178,7 @@ class Answer:
         unverified, with a note that says so first."""
         self.issues, self.checked_by, self.unchecked = done.kept, done.by, done.error
         self.rejected, self.unverified, self.notes = done.rejected, done.unverified, self.notes + done.notes
+        self.repeats += done.repeats
         self.pre_existing, self.unreachable = self.pre_existing + done.pre_existing, done.unreachable
         error = done.error
         if error:
@@ -210,6 +214,7 @@ class Answer:
             "unreachable": self.unreachable,
             "design": [d.to_dict() for d in self.design],
             "graph_flags": [i.to_dict() for i in self.graph_flags],
+            "accepted": [a.to_dict() for a in self.accepted],
         }
 
 
@@ -234,7 +239,7 @@ def answer(
         found, unfound, out.dropped = ground(claims, report, trail)
         report.stats["pre_gate_issues"] = [_pre_gate(raw, verdict) for raw, verdict in zip(claims, trail, strict=True)]
         out.claims, out.notes = len(claims), out.notes + list(dict.fromkeys(unfound))  # two answers can say it in the same words
-        issues = _joined(issues, _distinct(found, out), out)
+        issues += _once(found, out)
     issues += fix_here(issues, report)
     if design is not None and report.context is not None:
         from code_intel.review.design import ground_design
@@ -271,76 +276,40 @@ def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff
         else:
             out.dropped["not on or near a changed line"] += 1
             out.notes.append(f"not on the change (diff only): {issue.what} ({_place(issue)})")
-    kept = _distinct(out.issues, out)  # as in the review: the arms differ by code-intel alone
+    kept = _once(out.issues, out)
     out.issues, out.pre_existing = [i for i in kept if not i.older], [i for i in kept if i.older]
     return out
 
 
-def _distinct(issues: list[Issue], out: Answer) -> list[Issue]:
-    """*issues*, best proven first, with two shown as one (:func:`_as_one`) where they have mostly the same evidence, or where two
-    answers of the model name one place: then one of each answer, since what one answer lists apart is two. One that the base already
-    had and a new one stay two."""
-    kept: list[Issue] = []
-    for issue in sorted(issues, key=lambda i: PROOFS.index(i.proof)):
-        alike = (n for n, k in enumerate(kept) if _same_evidence(k, issue) or (not k.answers & issue.answers and _same_place(k, issue)))
-        first = next((n for n in alike if kept[n].older == issue.older and _stands_for(kept[n], issue)), None)
-        if first is None:
-            kept.append(issue)
-        else:
-            kept[first] = _as_one(kept[first], issue, out)
-    return kept
+def _once(issues: list[Issue], out: Answer) -> list[Issue]:
+    """What two answers say in the same words of the same place, once: that much needs no checker."""
+    said: dict[tuple[str, int | None, str, bool, str], Issue] = {}
+    for issue in issues:
+        key = (issue.path, issue.line, issue.side, issue.older, issue.what)
+        out.repeats += key in said
+        said[key] = as_one(said[key], issue) if key in said else issue
+    return list(said.values())
 
 
-def _as_one(first: Issue, other: Issue, out: Answer, *, clearer: bool = False) -> Issue:
-    """The one of two that is shown: the graver, as it is, with its own words, grade, place and proof; of two alike the better proven,
-    then the *first*, unless the *other*'s words are ``clearer``. What the one that is not shown says becomes a note, with its grade, and
-    is counted, so nothing is dropped unseen. Nothing passes from one issue of the model to another. But a finding of code-intel's own
-    checks is a fact: a model's issue on the same evidence is about that finding, and has its evidence and its proof."""
-    swap = _worst(other) < _worst(first) or (clearer and first.severity == other.severity)
-    shown, aside = (other, first) if swap else (first, other)
-    one_problem = _same_evidence(first, other)
-    shown.answers = first.answers | other.answers
-    out.repeats += 1
-    out.notes.append(
-        f"{'repeats' if one_problem else 'stands beside'} the issue at {_place(shown)}: {aside.what} ({_place(aside)}, {aside.severity})"
-    )
-    if one_problem and first.source != other.source:
-        best = min(first, other, key=lambda i: PROOFS.index(i.proof))
-        shown.proof, shown.why, shown.fix = best.proof, best.why, shown.fix or aside.fix
-        shown.evidence = shown.evidence + [c for c in aside.evidence if c not in shown.evidence]
-        shown.source = "model+graph"
+def as_one(first: Issue, other: Issue) -> Issue:
+    """Two that report one failure, as the checker says, shown as one: in the words, with the grade and at the place of the graver, of two
+    alike of the better proven, then of the *first*. What the other one says stands in it as well, since either can name a case that the
+    other does not; so does its evidence. The better proof stays."""
+    shown, aside = (other, first) if _worst(other) < _worst(first) else (first, other)
+    fix = f"; fix: {aside.fix}" if aside.fix and shown.fix and aside.fix != shown.fix else ""
+    if fix or (aside.what, _place(aside)) != (shown.what, _place(shown)):
+        shown.also.append(f"{aside.what} ({_place(aside)}, {aside.severity}{fix})")
+    shown.also += aside.also
+    shown.evidence += [c for c in aside.evidence if c not in shown.evidence]
+    if PROOFS.index(aside.proof) < PROOFS.index(shown.proof):
+        shown.proof, shown.why = aside.proof, aside.why
+    shown.fix = shown.fix or aside.fix
+    shown.source = shown.source if shown.source == aside.source else "model+graph"
     return shown
-
-
-def _same_evidence(a: Issue, b: Issue) -> bool:
-    """One problem: the same file and symbol, and mostly the same evidence (two places or more, and three quarters
-    of the shorter list)."""
-    if a.path != b.path or _short(a.symbol) != _short(b.symbol):
-        return False
-    # a check's own place is the definition that its evidence, the places that use it, is about
-    pa, pb = ({(c.path, c.line) for c in i.evidence if c.path} | ({(i.path, i.line)} if i.source == "graph" else set()) for i in (a, b))
-    shared = len(pa & pb)
-    return shared >= 2 and 4 * shared >= 3 * min(len(pa), len(pb))
-
-
-def _same_place(a: Issue, b: Issue) -> bool:
-    return a.path == b.path and a.side == b.side and _near(a, b)
-
-
-def _stands_for(a: Issue, b: Issue) -> bool:
-    """Whether the graver of the two can stand for both: not where the other one is better proven, and for one that nobody graded, which
-    can be as bad as any, only a high one."""
-    graver, other = sorted((a, b), key=_worst)
-    can_be_worse = other.severity == UNGRADED and graver.severity not in (SEVERITIES[0], UNGRADED)
-    return PROOFS.index(graver.proof) <= PROOFS.index(other.proof) and not can_be_worse
 
 
 def _worst(i: Issue) -> tuple[int, int]:
     return SEVERITIES.index(i.severity), PROOFS.index(i.proof)
-
-
-def _near(a: Issue, b: Issue) -> bool:
-    return abs((a.line or 0) - (b.line or 0)) <= _SAME_PLACE
 
 
 def _on_diff(diff: Diff, path: str, line: int | None) -> bool:
@@ -515,7 +484,6 @@ def ground(
             input_claim=raw.get("input_claim"),
             side=verdict.get("side", ""),
             severity=said(raw.get("severity")),
-            answers=frozenset({raw["draw"]} if "draw" in raw else ()),
         )
         issue = facts.grade(issue, verdict["reason"])
         issue.fix_at = facts.fix_sites(issue)
@@ -673,7 +641,6 @@ def _plain(raw: dict[str, Any]) -> Issue:
         str(raw.get("symbol", "")),
         why="plain-model control: no code-intel",
         severity=said(raw.get("severity")),
-        answers=frozenset({raw["draw"]} if "draw" in raw else ()),
         confidence=confidence_of(raw),
     )
 
@@ -685,21 +652,6 @@ def confidence_of(raw: dict[str, Any]) -> int | None:
         return max(0, min(10, round(float(v)))) if v is not None and not isinstance(v, bool) else None
     except (TypeError, ValueError):
         return None
-
-
-def _joined(graph: list[Issue], model: list[Issue], out: Answer) -> list[Issue]:
-    """The graph's issues, each together with a model's at the same place (same path, same side, within ``_SAME_PLACE`` lines: a base
-    line and a head line of one number are different code), then the model's other issues. Of two alike the graph's own words stay,
-    unless both rest on the same evidence: then the model's are the clearer ones."""
-    shown, rest = list(graph), []
-    for m in model:
-        near = (n for n, g in enumerate(shown) if g.older == m.older and _same_place(g, m))
-        at = next((n for n in near if _same_evidence(shown[n], m) or _stands_for(shown[n], m)), None)
-        if at is None:
-            rest.append(m)
-        else:
-            shown[at] = _as_one(shown[at], m, out, clearer=_same_evidence(shown[at], m))
-    return shown + rest
 
 
 def _reason(reason: str) -> str:

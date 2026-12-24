@@ -11,6 +11,12 @@ class PythonPlugin(BaseLanguagePlugin):
     extensions = frozenset({".py"})
     maturity = "L4"
     grammar_module = "tree_sitter_python"
+    quick_update = True
+    import_statements = frozenset({"import_statement", "import_from_statement"})
+
+    def runs_through_its_class(self, method: str) -> bool:
+        # https://docs.python.org/3/reference/lexical_analysis.html#reserved-classes-of-identifiers: the interpreter's own names
+        return method.startswith("__") and method.endswith("__")
 
     def parse(self, graph, symtab, ctx):
         from pipeline.parser import parse_repo
@@ -31,7 +37,7 @@ class PythonPlugin(BaseLanguagePlugin):
         from pipeline.languages.python_checker import ask, ask_project
 
         ctx.log("Asking pyrefly...")
-        return ask_project(graph, ctx.root) if files is None else ask(ctx.root, files)
+        return ask_project(graph, ctx.root, ctx.said.get(self.id)) if files is None else ask(ctx.root, files)
 
     def trace_calls(self, graph, symtab, ctx):
         from pipeline.call_tracer import trace_calls
@@ -39,5 +45,9 @@ class PythonPlugin(BaseLanguagePlugin):
 
         ctx.log("Tracing calls...")
         graph = trace_calls(graph, symtab, ctx.root, answers=ctx.answers)
+        if ctx.answers is not None:
+            from pipeline.py_fields import add_fields
+
+            add_fields(graph, ctx.root, ctx.answers, ctx.answers.digests)
         # Names each file reads (dead code demotes a symbol whose name is read to "suspected")
         return collect_name_reads(graph, ctx.root)

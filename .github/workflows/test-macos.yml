@@ -34,4 +34,4 @@ jobs:
       - name: Run tests
         env:
           UV_NO_SYNC: "1"
-        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto code_intel/tests
+        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto --durations=60 --durations-min=0.5 code_intel/tests

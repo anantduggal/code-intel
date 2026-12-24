@@ -127,6 +127,15 @@ may hold a base address (`axios.get("/users", config)` with a `config` from outs
 (`/jobs/${action}` on `/jobs/stop`), or the route's own prefix. An address on another host gives no link.
 Where several apps of the repository have the same route, the handler in the request's own package (the nearest `package.json`)
 is the one; if none or several are, or the beginning of the address was not read, each is possible, for up to three.
+What an object says for a key (options in a variable, a config of a client, constants with paths) is certain only while no place of
+its file that names the object can change that key: by its variable, or by `this` in a function that is written in it, put on it or
+exported beside it. Such a place reads: member access, a condition, a copy (`{ ...init }`), an export, a known client, a function of
+the object itself, or one of the platform such as `fetch`, `JSON.stringify` and `console.log`. Or it writes a key: after
+`init.method = "POST"` the method is unsure, after `init.body = text` it is not. Or the object goes on, to another name, into a list
+or to a function (`prepare(init)`), and all its keys are unsure. The request is possible then: it is linked to the route that the code
+says, and when the method is unsure to those of the other methods on that path, if there are at most three in all. What is done to an
+object through `module.exports`, or by another file that imports it, is not looked at.
+
 Where a file sets the base address after the client was made (`axios.defaults.baseURL = "/api"`), every call through that client
 that has no base address of its own is linked as possible. What a test file sets counts for tests.
 Each request is also an `APICall` node with a `CALLS_ENDPOINT` link to the route; `api_surface` lists them.
@@ -137,5 +146,5 @@ constant of a file, not in a variable inside the function. Routers (`push("/logi
 
 **Not found yet:** a request sent through a function of the project that is given the address (`get("/users")`, where
 `get` calls `fetch`), as in generated clients; an address that a `let`, `new URL(…)` or `new Request(…)` holds; the
-rewrites of a dev proxy; clients without an address in the code (tRPC, GraphQL); `.vue` and `.svelte` files. An endpoint
+rewrites of a dev proxy; clients without an address in the code (tRPC, GraphQL). An endpoint
 whose parameter takes several segments (`{path:path}`, `[...slug]`) is found with one segment only.

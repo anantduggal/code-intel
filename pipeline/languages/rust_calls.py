@@ -28,6 +28,7 @@ from typing import ClassVar
 
 from code_intel.constants import EdgeType
 from code_intel.models import Edge
+from pipeline.languages.rust import Item
 from pipeline.source import read_source
 
 _QUERY = """
@@ -130,6 +131,12 @@ class Ty:
     def last(self) -> str:
         return self.path[-1] if self.path else ""
 
+    @property
+    def definition(self) -> Item:
+        """Workspace types and function items are constructed from a resolved definition."""
+        assert self.item is not None
+        return self.item
+
     def arg(self, i: int):
         return self.args[i] if len(self.args) > i else None
 
@@ -188,16 +195,18 @@ class _TypeParser:
         return self.type(depth + 1)
 
     def _tuple(self, depth: int):
+        """`(A, B)`, `(A,)`, `()`; `(dyn A + Send)` without a comma is the type in the brackets."""
         self.take()
-        elems = []
+        elems, comma = [], False
         while self.peek() not in (")", ""):
             elems.append(self.type(depth + 1))
             if self.peek() == ",":
                 self.take()
+                comma = True
             elif self.peek() != ")":
                 return None
         self.take()
-        return ("tuple", elems)
+        return ("tuple", elems) if comma or not elems else elems[0]
 
     def _slice(self, depth: int):
         """`[T]` and `[T; N]`: a slice of T."""
@@ -414,7 +423,8 @@ class CallTracer:
 
     # -- driver ------------------------------------------------------------------------------------------------------
     def run(self) -> None:
-        for path in sorted({p for p, _b in self.macro_at} - self.st.bodies.keys()):
+        macro_files = {p for p, _b in self.macro_at} | {p for p, _b in self.st.item_macros}
+        for path in sorted(macro_files - self.st.bodies.keys()):
             self.st.bodies[path] = []  # a file of macros only: its macro bodies are walked too
         for path, bodies in self.st.bodies.items():
             rf = self.st.files.get(path)
@@ -446,6 +456,14 @@ class CallTracer:
                 self.on_macro_def(node, src, line0, spans)
             elif w.frame is not None:
                 self._on_capture(name, node, src, line0, w, w.frame, on_use)
+            elif name == "macro" and spans is not None:
+                # A generated body already has its own frame. Other item invocations belong to the file.
+                site = self.st.item_macros.get((self.path, start))
+                mac = node.child_by_field_name("macro")
+                if site and mac is not None:
+                    file_id, module = site
+                    owner = Frame(file_id, None, module, Scope(module), [], {}, -neg_end, None)
+                    self._macro_edge(mac, src, line0 + node.start_point[0] + 1, owner)
         for _end, let, fr in w.pending:
             self.bind_let(let, src, fr, w.cache)
         for _end, fr, saved in reversed(w.scoped):
@@ -935,12 +953,15 @@ class CallTracer:
         return None
 
     def _macro_of_dep(self, text: str, frame: Frame):
-        """A dependency's `#[macro_export]`."""
-        for dep in frame.module.crate.deps.values():
-            lib = self.res.lib_of_package.get(dep)
-            root = self.res.root_of.get(lib.root) if lib is not None else None
-            if root is not None and root.items.get(text + "!"):
-                return root.items[text + "!"][0]
+        """Rust Reference, macro_use prelude. Later imports shadow earlier ones."""
+        for dep, selected in reversed(frame.module.crate.macro_imports):
+            if selected is not None and text not in selected:
+                continue
+            target = self.res.extern(frame.module, dep)
+            if target is not None and target[0] == "module":
+                item = target[1].crate.macro_exports.get(text)
+                if item is not None:
+                    return item
         return None
 
     # -- types -------------------------------------------------------------------------------------------------------
@@ -1308,9 +1329,22 @@ class CallTracer:
         return self.field(base, _t(fld, src)) if fld is not None else None
 
     def _infer_inner(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
-        """`&x`, `(x)`, `x.await`: the type of what they wrap."""
+        """`&x`, `(x)`: the type of what they wrap."""
         inner = node.child_by_field_name("value") or (node.named_children[0] if node.named_children else None)
         return self.infer(inner, src, frame, cache, depth + 1)
+
+    def _infer_await(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """An async function wraps its return type once. An explicit IntoFuture supplies its own Output."""
+        ty = self._infer_inner(node, src, frame, cache, depth)
+        # Pin and Box forward the inner future's Output. References already pass through _infer_inner.
+        while ty is not None and ty.kind == "ext" and ty.last in ("Pin", "Box"):
+            ty = ty.arg(0)
+        if ty is not None and ty.kind == "future":
+            return ty.arg(0)
+        if ty is not None and ty.kind == "item" and (item := ty.definition).await_output is not None:
+            module, text = item.await_output
+            return self.ty_text(text, Scope(module, item.generics, ty, self.subst_of(ty)))
+        return ty
 
     def _infer_try(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
@@ -1424,7 +1458,7 @@ class CallTracer:
         "call_expression": lambda self, node, src, frame, cache, depth: self.call_type(node, src, frame, cache, depth),
         "reference_expression": _infer_inner,
         "parenthesized_expression": _infer_inner,
-        "await_expression": _infer_inner,
+        "await_expression": _infer_await,
         "try_expression": _infer_try,
         "unary_expression": _infer_unary,
         "struct_expression": _infer_struct,
@@ -1436,6 +1470,8 @@ class CallTracer:
         "tuple_expression": _infer_tuple,
         "macro_invocation": _infer_macro,
         "block": lambda self, node, src, frame, cache, depth: self.block_value(node, src, frame, cache, depth),
+        "async_block": lambda self, node, src, frame, cache, depth: Ty(
+            "future", args=(self.block_value(node, src, frame, cache, depth),)),
         "unsafe_block": lambda self, node, src, frame, cache, depth: self.block_value(node, src, frame, cache, depth),
         "match_expression": _infer_match,
         "if_expression": _infer_if,
@@ -1454,7 +1490,9 @@ class CallTracer:
         if callee is not None and callee.kind in ("fn", "method"):
             if fn.type == "scoped_identifier":
                 recv = self._path_receiver(fn, src, frame)
-            return self.ret(callee, recv)
+            result = self.ret(callee, recv)
+            definition = self.graph.get_node(callee.node_id)
+            return Ty("future", args=(result,)) if definition is not None and definition.is_async else result
         args = node.child_by_field_name("arguments")
         if fn.type == "field_expression":
             return self._method_type(node, fn, recv, args, src, frame, cache, depth)
@@ -1710,7 +1748,7 @@ class CallTracer:
             self._bind_wrapped(kids, ty.arg(1) if name == "Err" else ty.arg(0), src, frame, depth, saved)
             return
         fields, owner = self.pattern_fields(head, ty, src, frame)
-        for i, c in enumerate(kids):
+        for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
             text = fields.get(str(i)) if fields else None
             self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
 
@@ -1720,9 +1758,9 @@ class CallTracer:
             self.bind(c, inner if len(kids) == 1 else None, src, frame, depth + 1, saved)
 
     def _bind_tuple(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
-        kids = pat.named_children
-        for i, c in enumerate(kids):
-            self.bind(c, ty.arg(i) if ty is not None and ty.kind == "tuple" else None, src, frame, depth + 1, saved)
+        whole = ty if ty is not None and ty.kind == "tuple" else None
+        for i, c in _by_place(pat.children, len(whole.args) if whole is not None else None):
+            self.bind(c, whole.arg(i) if whole is not None and i is not None else None, src, frame, depth + 1, saved)
 
     def _bind_captured(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`x @ pattern`: x is the whole value; the pattern's names are untyped."""
@@ -2035,6 +2073,15 @@ def _first_arg_name(ast) -> str | None:
 def _param_name(ast) -> str | None:
     """The name a one-segment path type gives (``U`` in ``Foo<U>``), or None."""
     return ast[1][0] if _is_path(ast) and len(ast[1]) == 1 else None
+
+
+def _by_place(parts, size: int | None) -> list[tuple[int | None, object]]:
+    """The patterns between a tuple pattern's brackets, each with the place it stands for: `_` takes one, `..` all that are
+    left (Rust Reference, tuple patterns). ``size``: how many the value has; None when that is not known."""
+    kids = [c for c in parts if c.type == "_" or (c.is_named and c.type not in ("line_comment", "block_comment"))]
+    rest = next((i for i, c in enumerate(kids) if c.type == "remaining_field_pattern"), len(kids))
+    behind = [(size - (len(kids) - i) if size is not None else None, c) for i, c in enumerate(kids) if i > rest]
+    return [(i, c) for i, c in [*enumerate(kids[:rest]), *behind] if c.type != "_"]
 
 
 def _first_arg(args):

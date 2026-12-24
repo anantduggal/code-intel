@@ -13,7 +13,7 @@ dead code, coupling) run afterwards: in ``code_intel.cli.build`` for one reposit
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -137,6 +137,7 @@ def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
                 if phase == "trace_calls" and checker.wanted():
                     stage("checker")
                     plan.ctx.answers = plugin.ask_checker(graph, plan.ctx)
+                    checker.note_answer(graph, plugin.id, plan.ctx.answers)
                     stage(phase)
                 graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
                 plan.ctx.answers = None  # one language's own, and large
@@ -154,14 +155,16 @@ def legacy_plans(
     scan=None,
     log: Callable[[str], None] = lambda _m: None,
     root_languages: list[str] | tuple[str, ...] | None = None,
+    said: Mapping[str, checker.Answers] | None = None,
 ) -> list[RepoPlan]:
     """One repository's plans: the root repository, plus a TS/JS plan over ``frontend_root`` under ``frontend/``,
     the layout the TS stages read. ``frontend_root`` is the deprecated ``--frontend`` repository, or the root itself
     when it builds its own TS/JS (``pipeline.ts_real_paths`` then moves that TS/JS to its real paths).
 
-    The root plan gets ``root_languages``; None or ["auto"] means every plug-in except typescript.
+    The root plan gets ``root_languages``; None or ["auto"] means every plug-in except typescript. ``said``: what a type checker has
+    said of the root repository already, by language (:class:`code_intel.freshness.refresh.Fallback`).
     """
-    root_ctx = RepoCtx(name="root", root=repo_path, mount="", side="be", scan=scan, workspace_root=repo_path, log=log)
+    root_ctx = RepoCtx(name="root", root=repo_path, mount="", side="be", scan=scan, workspace_root=repo_path, log=log, said=said or {})
     if not root_languages or list(root_languages) == ["auto"]:
         root_languages = [p.id for p in plugins if p.id != "typescript"]
     plans = [RepoPlan(root_ctx, select_plugins(plugins, list(root_languages), disabled, log), full_walk=True)]

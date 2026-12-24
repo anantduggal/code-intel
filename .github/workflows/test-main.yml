@@ -1,0 +1,45 @@
+name: Tests on main
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Did this commit pass the full suite?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/scripts/tests_on_main.py proof
+
+      # Only main can seed a uv cache that the next branch can restore.
+      - uses: astral-sh/setup-uv@v6
+        id: uv
+        if: steps.check.outputs.tested == 'yes'
+        continue-on-error: true
+        with:
+          enable-cache: true
+
+      - name: Warm the shared uv cache
+        if: steps.check.outputs.tested == 'yes' && steps.uv.outcome == 'success'
+        continue-on-error: true
+        run: uv sync --locked --extra dev
+
+  full:
+    needs: proof
+    if: needs.proof.outputs.tested != 'yes'
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/test.yml

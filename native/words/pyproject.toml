@@ -7,7 +7,7 @@ name = "code-intel-words"
 version = "0.1.0"
 description = "Optional CPython word scanner for code-intel"
 requires-python = ">=3.11,<3.14"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 
 [tool.setuptools]
 packages = []

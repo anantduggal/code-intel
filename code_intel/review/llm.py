@@ -29,13 +29,13 @@ from typing import Any
 from code_intel.review import cited, severity
 from code_intel.review.backend import UnreadAnswer
 from code_intel.review.latency import together
-from code_intel.review.linemap import new_file_text, new_files
+from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
+from code_intel.review.outside import lines_that_name
 from code_intel.review.pack import pack_context
 from code_intel.review.snapshot import WORKTREE, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
-from code_intel.review.word_search import lines_naming
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -667,7 +667,7 @@ def issues_pass(
     say: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
-    control): every draw's, each marked with its ``draw``. ``design`` (with facts): also every draw's
+    control): every draw's. ``design`` (with facts): also every draw's
     design notes. *checks*: the routed review skills (:func:`code_intel.review.skills.section`); the plain control gets
     none. *graph_tools*: the model has code-intel's graph as tools, and the backend's note
     (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
@@ -769,7 +769,7 @@ def issues_pass(
     finally:
         timings["model_s"] = time.perf_counter() - start
     _say_unread(report, whole, answers)
-    for n, draw in enumerate(answers):
+    for draw in answers:
         steps: list[dict[str, Any]] = []
         told: list[list[dict[str, Any]]] = []
         for answer in (a for a in draw if isinstance(a, str)):
@@ -781,7 +781,7 @@ def issues_pass(
         mine: dict[tuple[object, ...], dict[str, Any]] = {}
         for c in (c for claims in itertools.zip_longest(*told) for c in claims if c is not None):
             mine.setdefault((c["path"], c["line"], c["what"], severity.said(c.get("severity")), c.get("new") is False), c)
-        out.issues += [c | {"draw": n} for c in mine.values()]
+        out.issues += mine.values()
         out.walk += steps
         walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in steps])
     # proof the model walked the changed functions before its issues: per draw, the places it walked (a "!" where it
@@ -795,11 +795,13 @@ def issues_pass(
 
 
 DEPENDS_CAP = 40  # entries in the prefetched list: the nearest callers of a large change, few enough to read them all
+DEPENDS_ROOM = 160 * DEPENDS_CAP  # characters of the list that a text search gives, whose lines are not cut
 GREP_NOTE = (
-    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep: lines that name a function the diff "
-    "changes). For each listed caller, check it still holds under the new behaviour."
+    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep: every other line that names {names}, which the diff "
+    "changes, but for comments and imports; something else can have the same name). For each listed caller, check it still "
+    "holds under the new behaviour."
 )
-_DEF = re.compile(r"^[+-]?\s*(?:async\s+)?def\s+(\w+)|^@@.*@@.*\bdef\s+(\w+)", re.MULTILINE)
+NO_ROOM = "The diff also changes {names}: there is no room here for the lines that name them. Search for the uses that matter."
 
 
 def _depends(repo: Path, report: Report, diff: str) -> str:
@@ -809,16 +811,10 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
 
     if report.context is not None:
         return evidence_block(report, cap=DEPENDS_CAP, tools=False)  # one call: the model cannot open files
-    names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
-    found = lines_naming(repo, report.head_sha, names, "*.py")  # one search for all: each one reads every file
-    rows = [
-        f"- {path}:{line}: {text.strip()[:160]}"
-        for name in names
-        for path, lines in sorted(found.get(name, {}).items())
-        for line, text in lines.items()
-        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text)
-    ][:DEPENDS_CAP]
-    return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
+    outside = lines_that_name(repo, parse_unified(diff, report.base_sha, report.head_sha), DEPENDS_ROOM)
+    listed = [GREP_NOTE.format(names=", ".join(f"`{name}`" for name in outside.names)), *outside.rows] if outside.rows else []
+    more = ", ".join(f"`{name}` ({count} lines)" for name, count in outside.no_room.items())
+    return "\n".join([*([NO_ROOM.format(names=more)] if more else []), *listed])
 
 
 def _int(v: Any) -> int | None:

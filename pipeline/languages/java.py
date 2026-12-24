@@ -226,23 +226,15 @@ def _tier(how: str, same_file: bool) -> tuple[str, float]:
     return "receiver_method", 0.8
 
 
-def _link(edges: dict[tuple[str, str], Edge], site, m, how: str, reference: bool) -> None:
-    """One edge per (caller, callee), at its first site: a later site adds to its count and may raise its tier. An
-    edge linked by method references alone says so (`via: method_reference`, so a consumer can leave such edges
-    out); a written call of the same pair makes it a call edge."""
+def _link(site, m, how: str, reference: bool) -> Edge:
+    """The edge of one call. One of a method reference says so (`via: method_reference`, so a consumer can leave such
+    edges out)."""
     tier, conf = _tier(how, m.path == site.path)
-    edge = edges.get((site.caller, m.node_id))
-    if edge is None:
-        edges[(site.caller, m.node_id)] = Edge(
-            source_id=site.caller, target_id=m.node_id, type=EdgeType.CALLS, confidence=conf,
-            metadata={"resolution_tier": tier, "call_line": site.line, "source_line": site.line, "language": "java",
-                      "via": "method_reference" if reference else how, "sites": 1})
-        return
-    edge.metadata["sites"] += 1
-    if not reference and edge.metadata["via"] == "method_reference":
-        edge.metadata["via"] = how
-    if conf > edge.confidence:
-        edge.confidence, edge.metadata["resolution_tier"] = conf, tier
+    metadata = {
+        "resolution_tier": tier, "call_line": site.line, "call_at": list(site.at), "source_line": site.line, "language": "java",
+        "via": "method_reference" if reference else how,
+    }  # fmt: skip
+    return Edge(source_id=site.caller, target_id=m.node_id, type=EdgeType.CALLS, confidence=conf, metadata=metadata)
 
 
 class JavaPlugin(BaseLanguagePlugin):
@@ -252,6 +244,7 @@ class JavaPlugin(BaseLanguagePlugin):
     shares_code_with = frozenset({"kotlin"})
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"import_declaration"})
 
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)
@@ -470,7 +463,7 @@ class JavaPlugin(BaseLanguagePlugin):
 
     # -- calls -------------------------------------------------------------------------------------------------
     def trace_calls(self, graph, symtab, ctx):
-        """CALLS from the call sites recorded in the parse pass (see ``java_calls``), one edge per (caller, callee).
+        """CALLS from the call sites recorded in the parse pass (see ``java_calls``), one edge for each call.
 
         Tiers: a bare m() or this(...) in its own file ``same_file``; a static call through a type name, a static
         import or a constructor ``import_resolved`` (``same_file`` when the target is in the caller's file); a call
@@ -483,11 +476,11 @@ class JavaPlugin(BaseLanguagePlugin):
 
         A method reference (`this::m`, `Type::m`, `expr::m`, `Type::new`) is a call too (decision 0059): it resolves
         through its receiver like a call, but its arguments are not written, so an overloaded name stays a tie
-        (``ambiguous_method_reference``). An edge that only method references make carries `via: method_reference`.
+        (``ambiguous_method_reference``). Its edge carries `via: method_reference`.
         """
         index = self._index
         stats: Counter = Counter()
-        edges: dict[tuple[str, str], Edge] = {}
+        edges: list[Edge] = []
         for site in index.sites:
             targets, how = index.resolve_site(site)
             reference = site.kind in _REFERENCE_SITES
@@ -495,8 +488,8 @@ class JavaPlugin(BaseLanguagePlugin):
                 stats[("ambiguous_method_reference" if reference else "ambiguous_overload") if targets else how] += 1
                 continue
             stats["method_reference" if reference else how] += 1
-            _link(edges, site, targets[0], how, reference)
-        for edge in edges.values():
+            edges.append(_link(site, targets[0], how, reference))
+        for edge in edges:
             graph.add_edge(edge)
         ctx.log(f"Java calls: {len(index.sites)} sites, {len(edges)} edges; " +
                 ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))

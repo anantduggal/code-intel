@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from code_intel import cli
 from code_intel.constants import EdgeType
-from code_intel.freshness import refresh
+from code_intel.freshness import ask, current, refresh
 from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.conftest import GitRepo
 from code_intel.tests.differential import build, load, load_search, stored_db_diff
@@ -29,8 +29,21 @@ def _project(tmp_path: Path) -> GitRepo:
     return repo
 
 
-def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+_APART = {
+    "shop/__init__.py": "",
+    "shop/till.py": "OPEN = 1\n",
+    "shop/cart.py": "from shop import till\n",
+    "docs/conf.py": "def setup(app):\n    return app\n",  # nothing imports it: dead-code asks what launches it
+}
+
+
+@pytest.mark.parametrize("more", [{}, _APART], ids=["code alone", "a file apart from the code"])
+def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, more: dict[str, str]) -> None:
     repo = _project(tmp_path)
+    for name, text in more.items():
+        repo.write(name, text)
+    if more:
+        repo.commit("more")
     db = tmp_path / "state" / "graph.db"
     build(repo.path, db, incremental=False)
     repo.write("prices.py", "def total(x):\n    return x + 12\n")
@@ -47,13 +60,32 @@ def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monke
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", observe)
         said = build(repo.path, db, incremental=True)
-        assert "Writing KuzuDB..." in said and "Incremental build complete" in said, said
+        assert "Writing the database..." in said and "Incremental build complete" in said, said
         assert len(started) <= 7, started
         started.clear()
         assert "Nothing changed" in build(repo.path, db, incremental=True)
         assert "log" not in started
 
     _check_published(repo, db, head)
+
+
+def test_the_comparison_before_an_answer_asks_git_once_for_each_thing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where a question waits only for some languages the commit makes no difference."""
+    repo, db = _project(tmp_path), tmp_path / "state" / "graph.db"
+    repo.write("a.go", "package a\n\nfunc A() {}\n")
+    repo.commit("one more")
+    build(repo.path, db, incremental=False)
+    started: list[str] = []
+    popen = subprocess.Popen
+
+    def observe(argv, *args, **kwargs):
+        started.append(argv[1])
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(ask, "_look", lambda *args: None)  # what is noted for the next question asks for itself
+    monkeypatch.setattr(subprocess, "Popen", observe)
+    assert ask.up_to_date(db) == RevisionStore(db.parent).database()
+    assert started == ["status", "ls-files", "ls-files"]
 
 
 def _check_revision(repo: GitRepo, db: Path, head: str) -> None:
@@ -93,7 +125,7 @@ def test_a_new_head_with_the_same_files_can_change_coupling(tmp_path: Path, monk
     repo.git("update-ref", "HEAD", before, after)
 
     # Advance HEAD exactly once, just after comparing a saved candidate or reading the staged history.
-    module, name = (refresh, "source_states") if during == "selection" else (coupling, "_parse_git_log")
+    module, name = (current, "source_states") if during == "selection" else (coupling, "_parse_git_log")
     read = getattr(module, name)
 
     def advance(*args, **kwargs):
@@ -170,9 +202,9 @@ def test_a_failed_status_prevents_reuse_but_does_not_diagnose_a_broken_branch(tm
 
     monkeypatch.setattr(subprocess, "run", refuse_status)
     assert "Nothing changed" not in build(repo.path, db, incremental=True)
-    current = store.current()
-    assert current and current != previous
-    manifest = BuildManifest.load(current.path)
+    published = store.current()
+    assert published and published != previous
+    manifest = BuildManifest.load(published.path)
     assert manifest and manifest.be_commit_sha == repo.head() and manifest.inputs_digest is None
 
 

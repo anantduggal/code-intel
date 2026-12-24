@@ -245,6 +245,23 @@ def test_every_cited_line_matches_the_source(shop, tmp_path):
     assert docs and all(facts.check_doc(f, src)[0] for f in docs)
 
 
+def test_the_symbol_grader_finds_a_typescript_definition_behind_its_modifiers(tmp_path):
+    lines = {
+        "Box": "export abstract class Box {",
+        "fromError": "  static fromError = (error: Error) => ({ error });",
+        "again": "  protected override readonly again: () => void = () => this.gone();",
+        "area": "  abstract area(): number;",
+        "size": "  get size() { return 1; }",
+        "steps": "  static async *steps() { yield 1; }",
+    }
+    write_repo(tmp_path, {"box.ts": "\n".join([*lines.values(), "}"]) + "\n"})
+    facts = _facts_module()
+    src = facts.Checkout(tmp_path)
+    found = {name: facts.check_sym({"path": "box.ts", "line": at, "name": name}, src)[0] for at, name in enumerate(lines, 1)}
+    assert found == dict.fromkeys(lines, True)
+    assert not facts.check_sym({"path": "box.ts", "line": 1, "name": "gone"}, src)[0]  # called there, not defined
+
+
 def test_output_is_deterministic_and_stale_pages_are_removed(shop, tmp_path):
     root, graph = shop
     out = tmp_path / "docs"
@@ -353,13 +370,13 @@ def test_is_test_path():
 
 def test_cli_docs_json_and_missing_graph(shop, tmp_path):
     root, graph = shop
-    db = root / ".code-intel" / "graph.db"
+    db = tmp_path / "by-hand" / "graph.db"  # in the project's own folder it would be built again, from the files
     db.parent.mkdir(parents=True)
     KnowledgeGraph.serialize(graph, SymbolTable(), db.parent / "graph.pickle")
     out = tmp_path / "cli-docs"
-    res = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", str(out), "--json"])
+    res = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--db", str(db), "--out", str(out), "--json"])
     assert res.exit_code == 0, res.output
-    data = json.loads(res.output)
+    data = json.loads(res.stdout)
     assert [p["page"] for p in data["pages"]][:1] == ["index.md"]
     assert (out / "modules" / "shop.md").is_file()
 

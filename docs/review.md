@@ -16,7 +16,7 @@ By default a model reviews the change: a Claude model over those facts, and code
 where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
 
 ```
-$ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree), or nothing
+$ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree)
 ✖ ERROR   broken-call               src/click/_base_utils.py:7  (confidence 0.95)
     9 call(s) of `_split_opt` no longer match its signature
     `_split_opt` takes `(opt, sep)` (was `(opt)`); 9 call site(s) would raise TypeError, 9 in files this change does not touch.
@@ -30,8 +30,18 @@ $ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (
     `strip_ansi` was renamed to `remove_ansi` but 26 reference(s) still use `strip_ansi`
 ```
 
-Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (the working tree against A,
-untracked files included), or nothing (uncommitted changes against `HEAD`). Files of the project that git
+**Without a range it reviews all that a pull request of this branch would hold**: its commits since it left the branch it
+goes to, and what is staged, not staged or new. What the other branch did since is not in it. `code-intel review HEAD`
+reviews the uncommitted work alone.
+
+That branch is the one that `gh pr create` was told, the one this branch follows (not its own pushed copy of the same
+name), or the default branch of the remote; where git has not noted that one, `main` or `master`. `--base BRANCH` names
+another. What is compared is said before a graph is built or a model is asked, and again in the first line of the output,
+with each default branch that this branch has another number of commits against, as with a second remote, and the
+`--base` that takes it. Where git knows no such branch, that line says so, and the uncommitted work alone is reviewed.
+
+Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, or `A` (the working tree against A,
+untracked files included). Files of the project that git
 ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
 reads what git holds. Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/2` report), `--fail-on high|medium|low|blocker|major|minor|error|warning|never`, `--min-severity`,
@@ -42,6 +52,21 @@ The same findings appear in the pull-request report. `code-intel pr` (the commen
 comment's report, read locally) run the checks by default; `--no-checks` turns them off.
 
 ## The model review (the default)
+
+**What you did on purpose.** Give the pull request's title and text, and an issue that they name and accept is left out:
+
+```bash
+gh pr view 42 --json title,body --jq '.title + "\n\n" + .body' | code-intel review main...HEAD --description -
+```
+
+The search never sees the text, so it finds the same with and without it (only a prompt of your own shows it, if it has `{description}` in
+it). Once the search is done, the model that reviewed gets the list of issues and the text, and is asked for each issue: do the author's
+words name this very consequence, and accept it? "An empty cart gives `None` from now on, which the shop wants" does. "`total` is easier
+to read now" does not, and neither does "all of this is on purpose". A yes counts only with words that stand in the text. What is left out
+is not checked by the second model. The first line says how many there are, and they are listed with their grade, their place and those
+words (`accepted` in the JSON). `--fail-on blocker`, `major` or `minor` does not count them; `error` and `warning` go by the findings of
+the checks, which no text takes away. When the call fails, every issue stays and a note says so. It is one short call more, and none
+without a description.
 
 With no flag, a model reviews the change. Where you are logged in to Codex it is a Codex model, which reads the files
 itself and is asked once ([`--backend codex`](#choosing-the-model)). Otherwise it is a Claude model: code-intel gives it the
@@ -84,11 +109,8 @@ SUMMARY
    next most likely up to 5, each with a 0-10 confidence (9-10 traced with a trigger, below 5 a suspicion). The
    confidence only orders issues that are as well proven as each other. It also says how severe each is (step 7). A problem the touched code already had is reported too, marked,
    and listed under BUGS ALREADY THERE.
-3. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is shown once. Two
-   issues are shown as one when they have the same file and symbol and mostly the same evidence (two places or more, and
-   three quarters of the shorter list), or when the two answers name places within two lines of each other. The graver one
-   (step 7) keeps its words and its grade. The other becomes a NOTE, with its own words and grade, and is counted, in the
-   plain control too. Where the milder of the two is better proven, both are shown.
+3. **Two draws.** The model is asked twice (`--draws`), and all that either answer reports is kept. Which of them report one
+   failure the checker says (step 5).
 4. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
    contradicts moves to NOTES as "not grounded (reason)". Only positive claims are checked:
    - a name from outside the repository, or one in a cut-off sentence, is unknown, not wrong;
@@ -99,7 +121,10 @@ SUMMARY
    the reviewer was shown (code-intel's facts about the change), the code the candidate's cited facts point at, every
    call site of the function it is about, 12 lines either side of its place at the base and the head, and the diff.
    For each candidate it answers, quoting the code: is the claim true (yes / no / unsure), how bad (major / minor), is
-   it new or did the base already have it, and can a listed call site pass the input it needs. A model's answer is
+   it new or did the base already have it, can a listed call site pass the input it needs, and does an earlier candidate
+   report the same failure with the same cause. Two that do are shown as one: the graver (step 7) keeps its words, its place and its
+   grade, and what the other says stands under it (`also`), since either can name a case that the other does not. With
+   `--checker none` nobody says it, and both are shown, unless they are the same words of the same place. A model's answer is
    not evidence, so it never removes a candidate. The prompt holds all it needs: it has no shell and is shown no file.
    Each call runs in a new home folder, which holds what a login needs and nothing else: links to the login and the
    `.env` file of your Codex folder, to `~/.aws` and to `~/.config/gcloud`, and the model provider you chose. So it has
@@ -353,7 +378,7 @@ union of two families' findings can be passed as one file, and each side is then
 | `broken-call` | a call that no longer binds to the signature it calls (missing, extra or unknown arguments; constructors too) | CALLS edges with call lines, stored parameter lists, Python's binding rules |
 | `removed-still-referenced` | a removed, renamed or moved symbol that imports, calls or subclasses still use | base-graph references mapped through the exact diff line map, re-checked against the head graph |
 | `contract-change` | a changed function's contract, checked where each caller uses it, in any file: it now returns None on a path (a caller uses the result with no None check), it became a generator (a caller indexes it, takes its `len` or tests its truth), it raises other exceptions (a caller's `except` around the call no longer matches), or a returned dict lost a key (a caller reads it). A warning when a call site is at risk, info listing the callers otherwise; no finding when nothing calls it | CALLS edges with call lines; Python's `ast` of the function at both sides and of each caller; class bases for exception matching |
-| `public-api-break` | a public symbol removed or changed incompatibly (lost default, new required parameter, reordered parameters) | dead-code public-API and `__all__` roots |
+| `public-api-break` | a public symbol removed or changed incompatibly (lost default, new required parameter, reordered parameters) | dead-code public-API and `__all__` roots; in Go also a release of the module from v1 on, by its tags |
 | `override-drift` | a method whose signature changed while its overrides or base did not; an override renamed or removed so that it silently stops overriding | EXTENDS chains, external bases |
 | `untested-hub-change` | a symbol in the top decile of fan-in changed and code-intel's [test selection](tests-for.md) finds no test for it. A note, not a warning: a test can still run code in ways no static link shows (a CLI runner, dynamic dispatch) | the test selection: call paths, fixtures, class heritage, imports, test names |
 | `logic-flip` | an inverted condition (`not`, `==`/`!=`, `<`/`>=`, `and`/`or`) in a function with callers, with no test change | diff hunks, fan-in, tests |
@@ -444,7 +469,9 @@ Where the description comes from:
 - `code-intel pr`: the pull request's title and body, from the GitHub event; without an event, the commit messages
   of the range.
 - `code-intel prepush --description FILE`, or, with `--committed`, the commit messages of the branch.
-- `code-intel review --description FILE` (or `-` for stdin).
+- `code-intel review --description FILE` (or `-` for stdin): these checks run where the review uses the graph, and the errors and warnings
+  stand under "The description and the change do not agree". In every review by a model the text also decides what is left out
+  ([above](#the-model-review-the-default)).
 - Uncommitted work has no description, so plain `code-intel review` and `code-intel prepush` skip these checks.
 
 The JSON report lists the claims it read under `description`.
@@ -484,7 +511,7 @@ It is a note on process, not a bug finding, so it is off by default.
 When `review-with-code-intel` is invoked, it runs two commands before the model reads anything, so a review never
 starts without code-intel's answer ([decision 0145](decisions/0145-the-review-skill-runs-code-intels-review-context-when-it-loads.md),
 [decision 0146](decisions/0146-the-review-skill-asks-the-model-to-answer-each-of-code-intels-findings.md)):
-- `code-intel review-context`, for the range in `CODE_INTEL_REVIEW_RANGE` (the uncommitted changes when it is
+- `code-intel review-context`, for the range in `CODE_INTEL_REVIEW_RANGE` (all that a pull request of the branch would hold when it is
   unset): every flag code-intel raises, with its proof and code;
 - `code-intel review-findings`: when `CODE_INTEL_REVIEW_FINDINGS` names a stored `code-intel review --format json`
   output, its issues numbered F1, F2, ... ("none given" otherwise). The model answers each one with a CONFIRMED or a

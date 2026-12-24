@@ -72,6 +72,12 @@ def _signed32(x: int) -> int:
 # -- SCIP model ----------------------------------------------------------------------------------------------------
 
 DEFINITION, IMPORT = 0x1, 0x2
+_UNITS = {1: ("utf-8", 1), 2: ("utf-16-le", 2), 3: ("utf-32-le", 4)}  # PositionEncoding -> how to write a text, and the bytes of one unit
+
+
+def _characters(text: str, column: int, unit: int) -> int:
+    code, size = _UNITS[unit]
+    return len(text.encode(code, "replace")[: size * column].decode(code, "replace"))
 
 
 @dataclass
@@ -115,6 +121,21 @@ class Document:
     language: str = ""
     occurrences: list[Occurrence] = field(default_factory=list)
     symbols: list[SymbolInfo] = field(default_factory=list)
+    position_encoding: int = 0  # what its columns count (`_UNITS`); 0 when the indexer does not say
+
+    def columns(self, occ: Occurrence, text: str) -> tuple[int, int] | None:
+        """Where *occ* begins and ends in its line, the *text*, in characters. An indexer that does not say what it counts
+        (scip-python) is asked by the text: only counted rightly does the range hold the name. None where that does not tell."""
+        if text[: occ.end_col].isascii():
+            return occ.col, occ.end_col
+        said = self.position_encoding in _UNITS
+        found = {
+            (_characters(text, occ.col, unit), _characters(text, occ.end_col, unit))
+            for unit in ([self.position_encoding] if said else _UNITS)
+        }
+        if len(found) > 1:
+            found = {(start, end) for start, end in found if text[start:end] == descriptor_name(occ.symbol)}
+        return found.pop() if len(found) == 1 else None
 
 
 @dataclass
@@ -204,6 +225,8 @@ def _document(buf: bytes) -> Document:
             doc.occurrences.append(_occurrence(v))
         elif num == 3:
             doc.symbols.append(_symbol_info(v))
+        elif num == 6:
+            doc.position_encoding = v
     return doc
 
 

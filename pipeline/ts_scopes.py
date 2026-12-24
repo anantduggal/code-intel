@@ -24,7 +24,7 @@ DECLARATIONS = frozenset(
         "abstract_class_declaration",
     }
 )
-# Subtrees no runtime call can sit in: type syntax and imports. The walk skips them (and leaves) because its cost is
+# Subtrees no runtime call can sit in: type syntax, imports, and the name that closes a tag. The walk skips them (and leaves) because its cost is
 # per visited node: on TanStack query (510 files) this cut the walk's visits from 142k, with identical edges.
 NO_CALLS = frozenset(
     {
@@ -41,6 +41,7 @@ NO_CALLS = frozenset(
         "asserts_annotation",
         "comment",
         "predefined_type",
+        "jsx_closing_element",
         "type_identifier",
         "nested_type_identifier",
         "generic_type",
@@ -99,6 +100,8 @@ def block_names(block: Node) -> set[str]:
     """Names a block binds for itself: its ``let``, ``const``, function and class declarations."""
     out: set[str] = set()
     for c in block.named_children:
+        if c.type == "export_statement":  # in a namespace
+            c = c.child_by_field_name("declaration") or c
         if c.type in ("switch_case", "switch_default"):
             out |= block_names(c)
         elif c.type in DECLARATIONS:
@@ -112,6 +115,8 @@ def block_names(block: Node) -> set[str]:
 def var_names(body: Node) -> set[str]:
     """Names a function body declares with ``var``, in any block of it but not in nested functions."""
     out: set[str] = set()
+    if b"var" not in (body.text or b""):  # nearly always: then its tree has none
+        return out
     stack = [body]
     while stack:
         for c in stack.pop().named_children:

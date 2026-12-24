@@ -245,7 +245,7 @@ EXAMPLE_REPLY_NAMES = {
     "callers": "quick_buy",
     "impact": "quick_buy",
     "context": "shop/cart.py",
-    "cypher": "bulk_discount",
+    "sql": "bulk_discount",
 }
 
 

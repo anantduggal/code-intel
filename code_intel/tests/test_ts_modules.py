@@ -325,6 +325,26 @@ def test_a_guessed_entry_gives_possible_links_only(tmp_path: Path) -> None:
         assert links == {("run", "helper"): 1.0, ("main", "run"): 1.0 if sure else 0.5}
 
 
+def test_what_a_guessed_entry_holds_is_only_possibly_used(tmp_path: Path) -> None:
+    """``made`` depends on ``run`` as surely as the file calls it, and a constant is no surer than a function."""
+    files = {
+        "package.json": '{"workspaces": ["p", "app"]}',
+        "p/package.json": '{"name": "p", "main": "./dist/index.js"}',
+        "p/src/index.ts": "export const LIMIT = 3\nexport function run() { return LIMIT }\n",
+        "app/package.json": '{"name": "app", "dependencies": {"p": "*"}}',
+        "app/use.ts": 'import { LIMIT, run } from "p"\nexport const made = run()\nexport function main() { return LIMIT }\n',
+    }
+    for told, sure in (({}, False), ({"p/tsconfig.json": '{"include": ["src"]}'}, True)):
+        g = build_graph(tmp_path / str(sure), {**files, **told})
+        links = {
+            (e.source_id.split(":")[1], e.target_id.split(":")[1]): e.confidence
+            for e in g.iter_edges()
+            if e.type in (EdgeType.CALLS, EdgeType.REFERENCES)
+        }
+        through = 1.0 if sure else 0.5
+        assert links == {("run", "LIMIT"): 1.0, ("use.ts", "run"): through, ("made", "run"): through, ("main", "LIMIT"): through}
+
+
 @pytest.mark.parametrize("first", ["by_name", "by_path"])
 def test_an_import_is_a_guess_only_where_it_goes_through_the_entry(tmp_path: Path, first: str) -> None:
     """The same function by the package's name, by the path of its file, and through a file that has it by the name."""

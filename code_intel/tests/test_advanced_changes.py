@@ -14,7 +14,7 @@ from click.testing import CliRunner
 from code_intel.advanced.changes import _epoch, changes, format_changes
 from code_intel.advanced.mcp import register_advanced_tools
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.models import Node
 from code_intel.tests.conftest import GitRepo
 from code_intel.tests.graph_fixture import build_python_graph
@@ -57,7 +57,7 @@ FINAL = {
 
 
 @pytest.fixture(scope="module")
-def shop(tmp_path_factory) -> tuple[KuzuAdapter, Path, Path, dict[str, str]]:
+def shop(tmp_path_factory) -> tuple[GraphStore, Path, Path, dict[str, str]]:
     repo = GitRepo(tmp_path_factory.mktemp("changes") / "repo")
     files = {"shop/__init__.py": "", "shop/money.py": MONEY, "shop/cart.py": CART, "shop/checkout.py": CHECKOUT, "tests/test_cart.py": TEST}
     history = [
@@ -84,17 +84,17 @@ def shop(tmp_path_factory) -> tuple[KuzuAdapter, Path, Path, dict[str, str]]:
     return adapter, repo.path, db, dict(zip(("intro", "save20", "rounded", "styled", "empty", "test"), shas, strict=True))
 
 
-def _graph(repo: GitRepo, files: dict[str, str], *extra: Node) -> tuple[KuzuAdapter, Path]:
+def _graph(repo: GitRepo, files: dict[str, str], *extra: Node) -> tuple[GraphStore, Path]:
     """The graph of ``files`` (the repository at HEAD) and ``extra`` nodes, loaded read-only, and where it is."""
     db = repo.path.parent / "graph.db"
     graph = build_python_graph(repo.path, files)
     for node in extra:
         graph.add_node(node)
-    writer = KuzuAdapter(db)
+    writer = GraphStore(db)
     writer.init_db()
     writer.bulk_load(graph)
     del writer
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
     return adapter, db
 
@@ -259,7 +259,7 @@ def test_the_cli_and_the_mcp_tool_give_the_answer_the_function_gives(shop):
     adapter, repo, db, _ = shop
     text = format_changes(changes(adapter, "cart_total", "v1", repo=repo))
     cli = CliRunner().invoke(changes_cmd, ["cart_total", "--since", "v1", "--db", str(db), "--repo", str(repo)])
-    assert (cli.exit_code, cli.output) == (0, text + "\n")
+    assert (cli.exit_code, cli.stdout) == (0, text + "\n")
     bad = CliRunner().invoke(changes_cmd, ["cart_total", "--since", "v9", "--db", str(db), "--repo", str(repo)])
     assert bad.exit_code == 2
 

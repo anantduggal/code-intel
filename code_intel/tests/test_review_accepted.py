@@ -1,0 +1,228 @@
+"""What the author names and accepts is left out after the search, and neither the search nor the check sees a word of it."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.review import accepted, backend
+from code_intel.review.accepted import Accepted, leave_out
+from code_intel.review.issues import Answer, Issue
+from code_intel.review.model import Report
+from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
+
+CART = "def total(items):\n    return sum(items)\n\n\ndef page(items):\n    return total(items) + 1\n"
+#: ``Rename ...`` is a claim that code-intel checks against the change, and its finding quotes the sentence.
+SAYS = (
+    "Easier totals\n\nRename `total` to `amount`. An empty cart\ngives `None` from now on, which the shop wants.\n<!-- a hidden word -->\n"
+)
+ACCEPTS = "An empty cart gives `None` from now on"
+ONCE = ["--draws", "1", "--checker", "none"]
+WAYS = {
+    "codex": ["--backend", "codex"],
+    "codex with the graph": ["--backend", "codex", "--reach"],
+    "claude": ["--backend", "claude", *ONCE],
+    "claude, checked by codex": ["--backend", "claude", "--draws", "1", "--checker", "codex"],
+    "claude in the folder": ["--backend", "claude-agent", *ONCE],
+    "claude without the graph": ["--backend", "claude", "--plain", *ONCE],
+    "each unit": ["--backend", "claude", "--units", "--units-only", *ONCE],
+    "each unit and the whole": ["--backend", "claude", "--units", *ONCE],
+}
+
+
+@pytest.fixture
+def shop(git_repo, monkeypatch, tmp_path):
+    """A shop with a changed cart. Both CLIs note what they are asked and name one problem, which the author's words accept."""
+    repo = git_repo("shop")
+    repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "0.1"\n')
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", CART)
+    repo.commit("shop")
+    repo.write("shop/cart.py", CART.replace("sum(items)", "sum(items) or None"))
+    repo.commit("empty carts")
+    (tmp_path / "says.md").write_text(SAYS)
+    problem = {"path": "shop/cart.py", "line": 2, "symbol": "total", "what": "None | for an empty cart", "severity": "high"}
+    verdict = {"id": 1, "real": "yes", "severity": "major", "new": "yes"}
+    said = {"walk": [], "verdict": "bug", "issues": [problem | {"confidence": 9, "evidence": []}], "verdicts": [verdict]}
+    real, asked = backend.subprocess.run, []
+
+    def fake(argv, **kw):
+        if argv[0] not in ("codex", "claude"):
+            return real(argv, **kw)
+        asked.append(kw["input"])
+        failed = repo.fails and _of_the_author(kw["input"])
+        reply = json.dumps(said | {"answers": [{"id": 1, "named": repo.named, "words": ACCEPTS}]})
+        if argv[0] == "codex":
+            Path(argv[argv.index("-o") + 1]).write_text("" if failed else reply)
+        out = json.dumps({"result": reply}) if argv[0] == "claude" and not failed else ""
+        return type("Proc", (), {"stdout": out, "stderr": "no network" if failed else "", "returncode": int(failed)})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake)
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude") else None)
+    monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: [])
+    monkeypatch.setenv("CODEX_API_KEY", "made-up")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    repo.asked, repo.says, repo.fails, repo.named = asked, str(tmp_path / "says.md"), False, "yes"
+    return repo
+
+
+def _of_the_author(question: str) -> bool:
+    return question.startswith(accepted.QUESTION.splitlines()[0])
+
+
+def _review(shop, *more: str, stdin: str | None = None, code: int = 0) -> str:
+    shop.asked.clear()
+    result = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", *more], input=stdin)
+    assert result.exit_code == code, result.output
+    return result.stdout
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_the_search_and_the_check_are_asked_the_same_with_and_without_the_author_s_words(shop, way):
+    shop.named = "no"
+    _review(shop, *WAYS[way])
+    without = sorted(shop.asked)
+    for how, stdin in ((shop.says, None), ("-", SAYS)):
+        out = json.loads(_review(shop, *WAYS[way], "--description", how, "--format", "json", stdin=stdin))
+        [one] = [question for question in shop.asked if _of_the_author(question)]
+        assert sorted(question for question in shop.asked if question != one) == without
+        assert "Easier totals" in one and "a hidden word" not in one and "Easier totals" not in "".join(without)
+        assert [i["what"] for i in out["issues"]] == ["None | for an empty cart"] and out["accepted"] == []
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_what_the_author_accepts_is_left_out_before_it_is_checked(shop, way):
+    out = json.loads(_review(shop, *WAYS[way], "--description", shop.says, "--format", "json"))
+    assert (out["issues"], [(a["what"], a["words"]) for a in out["accepted"]]) == ([], [("None | for an empty cart", ACCEPTS)])
+    assert _of_the_author(shop.asked[-1]) and not (out["rejected"] or out["unverified"])  # nobody is asked to check it
+
+
+def test_what_is_left_out_is_told_with_its_place_and_the_author_s_words(shop):
+    text = _review(shop, "--description", shop.says, "--fail-on", "minor")
+    assert (
+        text.count("No issues left; 1 left out, which the author names and accepts") == 2 and "No issues found" not in text
+    )  # above and below
+    assert f"  - HIGH shop/cart.py:2  None | for an empty cart  The author: “{ACCEPTS}”" in text
+    markdown = _review(shop, "--description", shop.says, "--format", "markdown")
+    assert f"- HIGH `shop/cart.py:2` None | for an empty cart The author: “{ACCEPTS}”" in markdown
+
+
+@pytest.mark.parametrize("way", ["codex", "claude"])
+def test_a_call_that_fails_leaves_every_issue_in_and_the_review_says_so(shop, way):
+    shop.fails = True
+    out = json.loads(_review(shop, *WAYS[way], "--description", shop.says, "--format", "json"))
+    assert (len(out["issues"]), out["accepted"]) == (1, [])
+    assert any(note.startswith("THE DESCRIPTION WAS NOT READ: nothing is left out") for note in out["notes"])
+
+
+@pytest.mark.parametrize("way", [WAYS["claude"], WAYS["codex with the graph"], ["--no-model"]], ids=["claude", "codex", "no model"])
+def test_where_the_text_and_the_change_do_not_agree_a_reader_is_told(shop, way):
+    """The model is not shown it, so nobody else would say it; and ``--fail-on warning`` can rest on it."""
+    title = "The description says `total` is renamed to `amount`, but `total` still exists"
+    told = f"{title} (the description says: “Rename `total` to `amount`.”)"
+    text = _review(shop, *way, "--description", shop.says, "--fail-on", "warning", code=1)
+    assert f"\nTHE DESCRIPTION AND THE CHANGE DO NOT AGREE\n  - shop/cart.py:1  {told}\n" in text
+    assert f"\n- `shop/cart.py:1` {told}\n" in _review(shop, *way, "--description", shop.says, "--format", "markdown")
+    assert "DO NOT AGREE" not in _review(shop, *way)
+
+
+def test_without_a_model_nobody_is_asked_and_the_text_is_checked_against_the_change(shop):
+    out = json.loads(_review(shop, "--no-model", "--description", shop.says, "--format", "json"))
+    assert not shop.asked and "description-claim-unmet" in {f["rule"] for f in out["findings"]}
+
+
+def _left_out(answers: object, said: str = SAYS) -> tuple[list[int], list[int], list[str]]:
+    """The lines of the issues that stay and of those that are left out, and the notes, for three issues and one answer."""
+    answer = Answer(issues=[Issue("major", "a.py", n, "x") for n in (1, 2, 3)])
+    leave_out(answer, said, lambda _question, _model: answers if isinstance(answers, str) else json.dumps({"answers": answers}), "m")
+    return [i.line or 0 for i in answer.issues], [a.issue.line or 0 for a in answer.accepted], answer.notes
+
+
+def _say(n: object, named: str, words: str = "") -> dict[str, object]:
+    return {"id": n, "named": named, "words": words}
+
+
+def test_only_words_that_stand_in_the_text_accept_an_issue():
+    rows = [_say(1, "yes", ACCEPTS), _say(2, "yes", "An empty cart gives 0"), _say("3", "no", ACCEPTS)]
+    note = "issue(s) stay: the model says the author accepts them, but quotes no words from the text with 8 letters or more"
+    assert _left_out(rows) == ([2, 3], [1], [f"1 of 3 {note}"])
+    assert _left_out([_say(1, "yes"), _say(2, "yes", " \n"), _say(3, "yes", "a hidden word")]) == ([1, 2, 3], [], [f"3 of 3 {note}"])
+    assert _left_out([_say(1, "yes", "e"), _say(2, "yes", "."), _say(3, "yes", "An empt")]) == (
+        [1, 2, 3],
+        [],
+        [f"3 of 3 {note}"],
+    )  # too few
+
+
+def test_of_a_no_and_a_yes_for_one_issue_the_no_counts():
+    for rows in ([_say(1, "no"), _say(1, "yes", ACCEPTS)], [_say(1, "yes", ACCEPTS), _say(1, "no")]):
+        assert _left_out([*rows, _say(2, "yes", ACCEPTS), _say(3, "no")])[:2] == ([1, 3], [2])
+
+
+@pytest.mark.parametrize("hides", ["<!--\n{}\n-->", "<!-- {}", "   <!--\n\n{}\n"])
+def test_what_a_pull_request_does_not_show_accepts_nothing(hides):
+    assert _left_out([_say(1, "yes", ACCEPTS)], "Easier totals\n" + hides.format(ACCEPTS))[:2] == ([1, 2, 3], [])
+    shown = f"Use `<!--` for a comment. {ACCEPTS}."  # in a line it hides nothing
+    assert _left_out([_say(1, "yes", ACCEPTS)], shown)[:2] == ([2, 3], [1])
+
+
+def test_nothing_that_is_printed_can_wipe_or_hide_the_rest():
+    """A terminal's control signs, and an open comment on a page."""
+    wipes = "\x1b[2K\x1b[1A\u202e<!-- An empty cart gives `None`"
+    report, one = (
+        Report("a", "b", "a" * 40, "b" * 40),
+        Issue("blocker", "a.py", 1, f"lost {wipes}", symbol="total", severity="high", also=[f"b.py:7, low: {wipes}"]),
+    )
+    answer = Answer(
+        issues=[Issue("minor", "b.py", 2, f"kept {wipes}", severity="low", severity_why=wipes, why=wipes, also=[wipes])],
+        accepted=[Accepted(one, wipes)],
+        model="m",
+    )
+    for shown in (render_answer(report, answer), render_answer_markdown(report, answer)):
+        assert not set(shown) & set("\x1b\u202e") and "An empty cart gives `None`" in shown and "HIGH" in shown and "b.py:7, low" in shown
+        assert "1 issue: 0 high, 0 medium, 1 low; 1 left out, which the author names and accepts" in shown
+    page = render_answer_markdown(report, answer)
+    assert page.count("<!--") == 1 and page.rstrip().endswith("-->")  # the line for machines at its end
+
+
+CODE = "Say so:\n```html\n<!-- cart -->\n<b>\n    empty\n</b>\n```\nor `` ` <!-- `` in it. \U0001f469\u200d\U0001f4bb \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+
+
+def test_code_in_a_remark_or_a_fix_stays_as_it_is_written():
+    """Its lines, its indentation, a comment in it, and the joiners of an emoji or a Persian word."""
+    issue = Issue("minor", "a.py", 1, CODE, fix=CODE, severity="low")
+    assert issue_comment(issue) == f"**LOW** · {CODE}\n\n**Fix:** {CODE}\n\n_Proof: minor._"
+    assert f"   fix        {CODE}\n" in render_answer(Report("a", "b", "a" * 40, "b" * 40), Answer(issues=[issue], model="m"))
+
+
+def test_a_finding_of_our_own_that_is_left_out_shows_what_it_rests_on(shop):
+    shop.write("shop/cart.py", CART.replace("def total(items)", "def total(items, rate)"))
+    shop.commit("a rate")
+    text = _review(shop, *WAYS["claude"], "--description", shop.says)
+    out = json.loads(_review(shop, *WAYS["claude"], "--description", shop.says, "--format", "json"))
+    [own] = [a for a in out["accepted"] if a["source"] != "model"]
+    left_out = text[text.index("LEFT OUT") :]
+    assert own["evidence"] and all(f"{e['path']}:{e['line']}" in left_out for e in own["evidence"][:4])
+
+
+def test_an_issue_without_an_answer_stays_and_is_counted():
+    stay, out, notes = _left_out([_say(2, "yes", ACCEPTS)])
+    assert (stay, out) == ([1, 3], [2]) and notes == ["2 of 3 issue(s) stay: the model did not say whether the author accepts them"]
+
+
+@pytest.mark.parametrize("answer", ["", "I cannot say.", "{", '{"answers": 3}', '{"other": []}', "[]"])
+def test_an_answer_that_cannot_be_read_leaves_every_issue_in(answer):
+    stay, out, [note] = _left_out(answer)
+    assert (stay, out) == ([1, 2, 3], []) and "not the JSON object that was asked for" in note
+
+
+@pytest.mark.parametrize(("said", "issues"), [("", 1), (" \n<!-- what does this change? -->\n", 1), (SAYS, 0)])
+def test_nobody_is_asked_about_nothing(said, issues):
+    asked: list[str] = []
+    answer = Answer(issues=[Issue("major", "a.py", 1, "x")] * issues)
+    leave_out(answer, said, lambda question, _model: asked.append(question) or "", "m")
+    assert not asked and len(answer.issues) == issues and not answer.notes

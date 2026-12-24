@@ -4,7 +4,7 @@ Every tool definition is sent to the model on every request, used or not. Measur
 set of a dozen tools cost about 10k input tokens per run and none was picked up. So the default surface is the five
 tools that answer the questions agents actually ask, and the rest is opt-in:
 
-    CODE_INTEL_TOOLS=core                      # default: search, callers, impact, context, cypher
+    CODE_INTEL_TOOLS=core                      # default: search, callers, impact, context, sql
     CODE_INTEL_TOOLS=core,dead_code,coupling   # core plus named extras
     CODE_INTEL_TOOLS=all                       # everything this install can serve
 """
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 ENV_VAR = "CODE_INTEL_TOOLS"
 
 #: The default surface, in the order the instructions mention them.
-CORE_TOOLS: tuple[str, ...] = ("search", "callers", "impact", "context", "cypher")
+CORE_TOOLS: tuple[str, ...] = ("search", "callers", "impact", "context", "sql")
 
 #: Served only when named in CODE_INTEL_TOOLS (or with "all").
 OPTIONAL_TOOLS: tuple[str, ...] = (
@@ -53,6 +53,9 @@ REVIEW_TOOL = "review_context"
 #: Every tool name CODE_INTEL_TOOLS may list one by one.
 _KNOWN_TOOLS: tuple[str, ...] = CORE_TOOLS + OPTIONAL_TOOLS
 
+#: Tools that have another name now. A setting that names the old one means the new one.
+_RENAMED = {"cypher": "sql"}
+
 #: Names that stand for a set of tools.
 _GROUPS: dict[str, tuple[str, ...]] = {"core": CORE_TOOLS, "all": _KNOWN_TOOLS, "advanced": ADVANCED_TOOLS}
 
@@ -61,7 +64,7 @@ def enabled_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
     """The tool names to serve, from ``CODE_INTEL_TOOLS``: comma-separated tool names and the groups ``core``,
     ``all`` and ``advanced``. Unset or empty means ``core``; an unknown name is logged and ignored."""
     raw = (env if env is not None else os.environ).get(ENV_VAR, "").strip()
-    names = {n.strip() for n in raw.split(",") if n.strip()} or {"core"}
+    names = {_RENAMED.get(n.strip(), n.strip()) for n in raw.split(",") if n.strip()} or {"core"}
     out: set[str] = set()
     for name in names:
         if name in _GROUPS:
@@ -125,6 +128,21 @@ def compact_tools(mcp: object) -> int:
     return saved
 
 
+#: Of the tools of a server Claude Code shows the model the names alone, until it searches for one: what they are for is read by nobody when
+#: the first step is chosen. A tool with this mark is there from the start with its description, unless who set the server up says otherwise
+#: (https://code.claude.com/docs/en/mcp, "Mark a tool to load upfront or stay deferred"). Other clients do not read it.
+SEEN_AT_ONCE = {"anthropic/alwaysLoad": True}
+#: Those that answer a first question. ``sql`` is for what they leave open, and the optional ones were asked for by name.
+FIRST_TOOLS = tuple(name for name in CORE_TOOLS if name != "sql")
+
+
+def show_first_tools(mcp: object) -> None:
+    """Mark the tools that answer a first question, so that they are seen from the start."""
+    for tool in mcp._tool_manager.list_tools():  # type: ignore[attr-defined]
+        if tool.name in FIRST_TOOLS:
+            tool.meta = {**(tool.meta or {}), **SEEN_AT_ONCE}
+
+
 def prune_tools(mcp: object, enabled: Iterable[str]) -> list[str]:
     """Remove every registered tool not in ``enabled``; returns the removed names."""
     keep = set(enabled)
@@ -141,7 +159,7 @@ def instructions(enabled: Iterable[str]) -> str:
     """Short server instructions: when to reach for these tools. The tool descriptions say what each one does."""
     on = set(enabled)
     extra = sorted(on - set(CORE_TOOLS) - {REVIEW_TOOL})
-    text = "Code graph of this repo: definitions, callers, change impact. Faster than grep."
+    text = "Code graph of this repo. Use before grep: how X works, who uses X, what breaks."
     if REVIEW_TOOL in on:
         text += f" {REVIEW_TOOL}: every flag code-intel's checks raise on the change under review, with its code."
     if extra:

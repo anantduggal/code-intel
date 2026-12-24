@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import textwrap
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -433,9 +434,8 @@ J_ORDERS_RUN, J_ORDERS_CHECK = f"{JO}:Orders.run:Method", f"{JO}:Orders.check:Me
 
 @pytest.fixture
 def java_pairs(tmp_path: Path) -> _Overlaid:
-    """The Java plug-in writes one edge per (caller, callee), at its first call, with a `sites` count. Here it linked
-    every add(..) of run() and check() to add(long), and missed check()'s total(). In fact run() calls add(long) once
-    and add(int) twice, check() only add(int)."""
+    """The Java plug-in writes one edge for each call. Here it linked every add(..) of run() and check() to add(long), and
+    missed check()'s total(). In fact run() calls add(long) once and add(int) twice, check() only add(int)."""
     src = textwrap.dedent("""\
         class Orders {
             void add(int n) { }
@@ -464,9 +464,9 @@ def java_pairs(tmp_path: Path) -> _Overlaid:
         Node(J_ORDERS_CHECK, "check", NodeKind.METHOD, JO, 12, 16),
     ]
     plugin = [
-        _plugin_edge(J_ORDERS_RUN, J_TOTAL, 6, sites=2),
-        _plugin_edge(J_ORDERS_RUN, J_ADD_LONG, 8, sites=3),
-        _plugin_edge(J_ORDERS_CHECK, J_ADD_LONG, 13, sites=1),
+        *(_plugin_edge(J_ORDERS_RUN, J_TOTAL, line) for line in (6, 7)),
+        *(_plugin_edge(J_ORDERS_RUN, J_ADD_LONG, line) for line in (8, 9, 10)),
+        _plugin_edge(J_ORDERS_CHECK, J_ADD_LONG, 13),
     ]
     sym = JAVA + "Orders#"
     o = _hand_occ
@@ -484,33 +484,81 @@ def java_pairs(tmp_path: Path) -> _Overlaid:
     return _overlay(g, ScipIndex("scip-java", "0", "", [Document(JO, "java", occs)]), tmp_path)
 
 
-def test_java_any_call_of_a_pair_confirms_its_one_edge(java_pairs: _Overlaid) -> None:
-    edge = java_pairs.after[(J_ORDERS_RUN, J_TOTAL)]
-    assert edge.metadata["resolution_tier"] == "scip" and edge.metadata["sites"] == 2
-
-
-def test_java_a_rival_overload_stays_while_the_index_makes_its_call(java_pairs: _Overlaid) -> None:
-    assert java_pairs.after[(J_ORDERS_RUN, J_ADD_LONG)].metadata["resolution_tier"] == "scip"  # right for add(2L)
-
-
-def test_java_a_rival_overload_goes_when_the_index_never_makes_its_call(java_pairs: _Overlaid) -> None:
-    assert (J_ORDERS_CHECK, J_ADD_LONG) not in java_pairs.after and java_pairs.stats.replaced == 1
-
-
-def test_java_an_added_pair_gets_one_edge_at_its_first_call_counting_them_all(java_pairs: _Overlaid) -> None:
-    def where(caller: str, callee: str) -> tuple[int, int]:
-        meta = java_pairs.after[(caller, callee)].metadata
-        return meta["call_line"], meta["sites"]
-
-    assert where(J_ORDERS_RUN, J_ADD_INT) == (8, 2)
-    assert where(J_ORDERS_CHECK, J_ADD_INT) == (13, 1)
-    assert where(J_ORDERS_CHECK, J_TOTAL) == (14, 2)
-
-
-def test_java_no_pair_ends_with_two_edges(java_pairs: _Overlaid) -> None:
-    assert len(java_pairs.graph.get_edges(edge_type=EdgeType.CALLS)) == len(java_pairs.after) == 5
+def test_java_each_call_is_settled_at_its_own_line(java_pairs: _Overlaid) -> None:
+    """Right calls are confirmed, a wrong overload goes and the index's comes in its place, and a missed call is added."""
+    found: dict[tuple[str, str], list[int]] = {}
+    for edge in java_pairs.graph.get_edges(edge_type=EdgeType.CALLS):
+        assert edge.metadata["resolution_tier"] == "scip"
+        found.setdefault((edge.source_id, edge.target_id), []).append(edge.metadata["call_line"])
+    assert {pair: sorted(lines) for pair, lines in found.items()} == {
+        (J_ORDERS_RUN, J_TOTAL): [6, 7],
+        (J_ORDERS_RUN, J_ADD_LONG): [9],  # add(2L)
+        (J_ORDERS_RUN, J_ADD_INT): [8, 10],
+        (J_ORDERS_CHECK, J_ADD_INT): [13],
+        (J_ORDERS_CHECK, J_TOTAL): [14, 15],
+    }
     s = java_pairs.stats
-    assert (s.call_sites, s.confirmed, s.added, s.replaced, s.kept) == (8, 3, 5, 1, 0)
+    assert (s.call_sites, s.confirmed, s.added, s.replaced, s.kept) == (8, 3, 5, 3, 0)
+
+
+def _on_one_line(
+    tmp_path: Path, line: str, encoding: int, units: Callable[[str], int], at: bool = True, name: str = "add"
+) -> list[tuple[str, list[int] | None, str]]:
+    """What becomes of two calls on one *line*, add(1) and add(2L), that the plug-in both linked to add(long)."""
+    line = line.replace("add", name)
+    src = f"class Orders {{\n    void {name}(int n) {{ }}\n    void {name}(long n) {{ }}\n    void run() {{\n        {line}\n    }}\n}}\n"
+    written = src.splitlines()[4]
+    first = written.index(f"{name}(1)")
+    second = written.index(f"{name}(2L)")
+    p = "Orders.java"
+    add_int, add_long, run = f"{p}:Orders.add(int):Method", f"{p}:Orders.add(long):Method", f"{p}:Orders.run:Method"
+    nodes = [
+        Node(f"{p}:Orders:Class", "Orders", NodeKind.CLASS, p, 1, 7),
+        Node(add_int, name, NodeKind.METHOD, p, 2, 2),
+        Node(add_long, name, NodeKind.METHOD, p, 3, 3),
+        Node(run, "run", NodeKind.METHOD, p, 4, 6),
+    ]
+    sym = JAVA + "Orders#" + (name if name.isascii() else f"`{name}`")
+    occurrences = [
+        _hand_occ(src, 0, "Orders", JAVA + "Orders#", end=6),
+        _hand_occ(src, 1, name, sym + "().", end=1),
+        _hand_occ(src, 2, name, sym + "(+1).", end=2),
+        _hand_occ(src, 3, "run", JAVA + "Orders#run().", end=5),
+        Occurrence(4, units(written[:first]), 4, units(written[: first + len(name)]), sym + "().", 0),
+        Occurrence(4, units(written[:second]), 4, units(written[: second + len(name)]), sym + "(+1).", 0),
+    ]
+    edges = [_plugin_edge(run, add_long, 5, **({"call_at": [5, column]} if at else {})) for column in (first, second)]
+    index = ScipIndex("scip-java", "0", "", [Document(p, "java", occurrences, position_encoding=encoding)])
+    g = _hand_graph(tmp_path, p, src, nodes, edges)
+    _overlay(g, index, tmp_path)
+    return sorted((e.target_id, e.metadata.get("call_at"), e.metadata["resolution_tier"]) for e in g.get_edges(edge_type=EdgeType.CALLS))
+
+
+@pytest.mark.parametrize("name", ["add", "café", "\u00e9t\u00e9"], ids=["ascii name", "accent at its end", "accents at both ends"])
+@pytest.mark.parametrize("line", ["add(1); add(2L);", "/* \U0001f600é */ add(1); add(2L);"], ids=["ascii", "emoji"])
+@pytest.mark.parametrize(
+    ("encoding", "units"),
+    [
+        (1, lambda text: len(text.encode())),
+        (2, lambda text: len(text.encode("utf-16-le")) // 2),
+        (3, len),
+        (0, lambda text: len(text.encode("utf-16-le")) // 2),  # scip-python does not say what it counts
+    ],
+    ids=["utf-8", "utf-16", "utf-32", "not said"],
+)
+def test_two_calls_on_one_line_are_settled_each_at_its_column(
+    tmp_path: Path, line: str, encoding: int, units: Callable[[str], int], name: str
+) -> None:
+    start = 8 + line.index("add(1)")
+    assert _on_one_line(tmp_path, line, encoding, units, name=name) == [
+        ("Orders.java:Orders.add(int):Method", [5, start], "scip"),
+        ("Orders.java:Orders.add(long):Method", [5, start + len(f"{name}(1); ")], "scip"),
+    ]
+
+
+def test_a_plugin_that_says_the_line_alone_is_settled_by_the_line(tmp_path: Path) -> None:
+    found = _on_one_line(tmp_path, "add(1); add(2L);", 1, len, at=False)
+    assert ("Orders.java:Orders.add(int):Method", [5, 8], "scip") in found
 
 
 def test_python_module_level_calls_stay_with_the_file(tmp_path: Path) -> None:

@@ -4,11 +4,12 @@ One family proposes, the other checks: a model is a poor judge of its own claims
 same mistake. Every candidate goes in one batch to the other family (Codex when Claude proposed), with what the
 reviewer was shown (code-intel's facts about the change), the code its cited facts point at, every call site of the
 function it is about (the graph's callers: the caller-precondition evidence), the code at the base and at the head
-around its place, and the diff. For each candidate the checker answers four things, each quoting the code:
+around its place, and the diff. For each candidate the checker answers five things, the first four quoting the code:
 - real: is the claim TRUE, would the failure it describes happen? yes, no, or unsure when it rests on code not shown;
 - severity, when real: major or minor;
 - new: did this change introduce or expose it, or did the base already have it unchanged?
-- reachable: can one of the listed call sites pass the input the failure needs? yes, no or unknown.
+- reachable: can one of the listed call sites pass the input the failure needs? yes, no or unknown;
+- same_as: which earlier candidate reports the same failure with the same cause, if one does.
 
 The checker's answer is a model's judgement, not evidence, so it never removes a candidate (a model allowed to
 dismiss findings misses confirmed bugs). What each answer does:
@@ -20,6 +21,7 @@ dismiss findings misses confirmed bugs). What each answer does:
   reachability verdict. Only complete, private caller sets qualify. Keep the issue as UNREACHABLE INPUT, minor,
   ranked last with the caller lines. A static proof still applies when the checker is off.
 - unsure, or no verdict: kept, marked UNVERIFIED, and counted.
+- same_as: the two are shown as one, with the words of both. Where they stand decides nothing: two failures often stand on one line.
 A check that cannot run at all keeps every issue, marked unverified, and the answer says so first. Evidence removes a
 candidate only earlier: grounding (stage 3) drops what the graph contradicts.
 
@@ -54,7 +56,7 @@ MAX_CONTEXT = 12_000  # characters of the reviewer's code-intel facts shown to t
 MAX_SITES = 8  # call sites of a candidate's function listed; a function with more is never "unreachable input"
 
 QUESTION = """You are checking another reviewer's candidate issues on a code change, before they are posted. For each \
-candidate answer four things from the code below, quoting the line that shows your answers:
+candidate answer five things from the code below, quoting the line that shows your answers:
 - "real": is the claim TRUE, would the failure it describes happen with the code at the head? "yes" when the code \
 shows it would; "no" only when the code shows it would not (the claim misreads the code, or the case it needs cannot \
 occur); "unsure" when the claim rests on code that is not shown here. How much it matters, whether it looks \
@@ -65,11 +67,14 @@ or a missing test, claims no failure: "no".
 - "new": "yes" when this change introduced or exposed it, "no" when the base already had the same defect unchanged.
 - "reachable": can one of the candidate's listed call sites pass the input the failure needs? "yes"; "no" only when \
 call sites are listed and none can; "unknown" otherwise.
+- "same_as": the id of an EARLIER candidate that reports the same failure with the same cause, in whatever words and at \
+whatever line; null when there is none. Two failures with one cause are two, and so is one kind of failure at two places.
 A citation marked "not a code-intel fact" supports nothing.
 
 Answer with one JSON object and nothing else:
 {{"verdicts": [{{"id": <candidate id>, "real": "yes|no|unsure", "severity": "major|minor", "new": "yes|no", \
-"reachable": "yes|no|unknown", "proof": "<one line of the code above that shows it>"}}]}}
+"reachable": "yes|no|unknown", "same_as": <id of an earlier candidate, or null>, \
+"proof": "<one line of the code above that shows it>"}}]}}
 
 ## The change
 ```diff
@@ -86,13 +91,15 @@ _ANSWERS = {"real": ("yes", "no", "unsure"), "severity": ("major", "minor"), "ne
 class Verdict(NamedTuple):
     """The checker's answer on one candidate: is the claim true (yes / no / unsure), the line it quotes, and, "" when
     it did not say: its severity (major / minor), whether the change introduced it (yes / no), and whether a listed
-    call site can pass the input the failure needs (yes / no / unknown)."""
+    call site can pass the input the failure needs (yes / no / unknown). *same_as*: the number of an earlier candidate that
+    reports the same failure."""
 
     real: str
     proof: str
     severity: str = ""
     new: str = ""
     reachable: str = ""
+    same_as: int | None = None
 
 
 @dataclass
@@ -104,6 +111,7 @@ class Checked:
     notes: list[str] = field(default_factory=list)
     rejected: int = 0  # candidates the other family said no to: kept, marked DISPUTED, ranked after the others
     unverified: int = 0  # candidates with no verdict: kept, marked UNVERIFIED
+    repeats: int = 0  # candidates that report the failure of another one: the two are shown as one, with the words of both
     unreachable: int = 0  # candidates no listed call site can reach: kept, marked UNREACHABLE INPUT, ranked last
     by: str = ""  # the checking model, "" when the check did not run
     error: str = ""  # why the check did not run at all; every candidate is then kept, unverified
@@ -116,10 +124,48 @@ def crosscheck(repo: Path, report: Report, issues: list[Issue], complete: Callab
     views = _batch_sites(report, issues)
     verdicts, error = verdicts_for(repo, report, issues, complete, model, diff, views)
     out, later = Checked(by="" if error else model, error=error), []
-    for issue, verdict, view in zip(issues, verdicts, views, strict=True):
+    shown = _put_together(issues, verdicts, views)
+    out.repeats = len(issues) - len(shown)
+    for issue, verdict, view in shown:
         _sort(out, later, issue, verdict, model, view)
     out.kept += later
     return out
+
+
+_Judged = tuple["Issue", Verdict | None, CallerView | None]
+
+
+def _put_together(issues: list[Issue], verdicts: list[Verdict | None], views: list[CallerView | None]) -> list[_Judged]:
+    """The candidates with their verdicts, those that the checker says are one failure as one. It has read them all, so what they say
+    decides, not where they stand. Two that its other answers part (one true and one not, one new and one old) stay two."""
+    from code_intel.review.issues import as_one
+
+    shown: list[_Judged] = []
+    at: list[int] = []  # where each candidate is among them
+    for n, (issue, verdict, view) in enumerate(zip(issues, verdicts, views, strict=True)):
+        first = (verdict.same_as or 0) - 1 if verdict else -1
+        if verdict and 0 <= first < n and _parts(*shown[at[first]][1:]) == _parts(verdict, view):
+            earlier, said, its_view = shown[at[first]]
+            shown[at[first]] = (as_one(earlier, issue), *_agreed(said, its_view, verdict, view))
+            at.append(at[first])
+        else:
+            at.append(len(shown))
+            shown.append((issue, verdict, view))
+    return shown
+
+
+def _parts(v: Verdict | None, view: CallerView | None) -> tuple[bool, bool, bool]:
+    """Not true, not new, not reachable: what puts two issues into different places of the review (:func:`_sort`)."""
+    return (v is not None and v.real == "no", v is not None and v.new == "no", bool(v and _excluded(view, v.reachable, v.proof)))
+
+
+def _agreed(
+    one: Verdict | None, its_view: CallerView | None, other: Verdict, view: CallerView | None
+) -> tuple[Verdict | None, CallerView | None]:
+    """The verdict on one failure from those on its two remarks, and the call sites that it speaks of: true when either is, and as severe
+    as the graver one says."""
+    said, sites = (other, view) if one is None or (one.real != "yes" and other.real == "yes") else (one, its_view)
+    return said._replace(severity="major") if one is not None and "major" in (one.severity, other.severity) else said, sites
 
 
 def unchecked(report: Report, issues: list[Issue], why: str) -> Checked:
@@ -392,5 +438,6 @@ def _verdicts(answer: str) -> dict[int, Verdict]:
                 said["severity"],
                 said["new"],
                 said["reachable"],
+                same if isinstance(same := r.get("same_as"), int) and not isinstance(same, bool) else None,
             )
     return out

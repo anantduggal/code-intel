@@ -61,9 +61,12 @@ _TICKED = re.compile(r"^\s*[-*]\s+`(?P<name>[^`]+)`:(?P<line>\d+)\s*(?:--\s*(?P<
 #: the review's graph tools: an id, two spaces, (path:line); a row may start with its depth and "test"
 _RELAY_ROW = re.compile(rf"^\s*(?:(?P<depth>\d+)\s+)?(?P<test>test\s+)?(?P<id>\S+)\s+\((?P<path>{_FILE})(?::(?P<line>\d+))?\)(?P<tail>.*)$")
 _RELAY_LABEL = re.compile(r"^(?P<label>callers|callees|subclasses|parents|used as a type by) \(\d+\):$")
+#: `callers`: what comes after those that call it, and a line of code of the row above
+_USES = re.compile(r"\d+ (?:refers? to it in other ways|more imports? it|(?P<named>more lines? of code names?))\b")
+_CODE_LINE = re.compile(r"^ {3}\d+ \| ")
 _NUMBERED = re.compile(r"^\s*(?:\d+\.|[-*])\s+")
 _DEPTH = re.compile(r"\bdepth (\d+)\b")
-_HOPS = re.compile(r"\((direct caller|\d+ hops?)\)")
+_HOPS = re.compile(r"\((direct caller|\d+ hops?)(?: via [^)]*)?\)")
 _MATCHED = re.compile(r"\bmatched:\s*(?P<words>[^-]+?)\s*(?:--|$)")
 
 
@@ -155,7 +158,12 @@ def _fact(tool: str, section: str, subject: str, who: str, row: str) -> str:
     if section == "definition":
         return f"{who} is where {s} is defined."
     if section == "callers":
-        return f"{who} calls {s}."
+        method = re.search(r", calls (`.+)$", row)  # of a class one of its methods
+        return f"{who} calls {method[1] if method else s}."
+    if section == "references":
+        return f"{who} refers to {s} without a call."
+    if section == "named":
+        return f"{who} has the name {s}, and no link says what is meant."
     if section == "callees":
         if tool == "impact" or depth:
             return f"{s} reaches {who} through its calls" + (f", {depth[1]} call(s) away" if depth else "") + "."
@@ -232,6 +240,14 @@ def reply_places(call: Call) -> list[Place]:
             if m:  # a heading that names the symbol asked about: its own place
                 add(m["path"], int(m["line"]), _end(m), _who(subject, "", m["path"], int(m["line"])), line, "definition")
             continue
+        if tool == "callers":
+            heading = _USES.match(line)
+            if heading:
+                section = "named" if heading["named"] else "references"
+                continue
+            if _CODE_LINE.match(line):  # of the user above it
+                continue
+            line = line.partition(" | ")[0] if section != "callers" else line
         label = _RELAY_LABEL.match(line.strip())
         if label:
             section = _section(tool, label["label"])

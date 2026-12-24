@@ -33,6 +33,8 @@ calls `ParamType.fail`, while `ctx.fail(` calls `Context.fail`, and grep shows b
   the same sha1. A hit in an edited file gets only its enclosing symbol, from a fresh parse, and is labelled as
   such. When `code-intel build` rewrites the graph, the next Grep starts a detached index refresh, at most once per
   10 minutes.
+  *Since 2026-12-23* the hook does not label what is old: it has graph and index brought up to date and waits, or says nothing.
+  Greps that run together share one update: it holds a lock of the system's to its end, however it ends.
 - **Safety.** The hook is silent when it has nothing to add, and on any error. It always exits 0.
 
 ## Alternatives

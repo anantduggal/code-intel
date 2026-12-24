@@ -19,6 +19,8 @@ import re
 
 from tree_sitter import Language, Node, Parser, Query, QueryCursor, Tree
 
+from pipeline.languages.ts_builtins import WRITES_FIRST_ARGUMENT
+
 _CALL_SIGNATURE = re.compile(rb"^([ \t]*)[ \t](?=<[\s\w$])", re.MULTILINE)
 _EXPORT_TYPE_STAR = re.compile(rb"^([ \t]*export[ \t]+)type(?=[ \t]*\*)", re.MULTILINE)
 
@@ -60,11 +62,18 @@ def called(call: Node) -> Node | None:
     return fn
 
 
-def prefixed(tree: Tree) -> dict[tuple[int, int, str], bool]:
+def marked(tree: Tree) -> dict[str, list[Node]]:
+    """What the call tracer has to know of a whole file before it follows its first line, asked in one go: each ``call`` with an
+    operator inside (:func:`prefixed`), what a value is ``assigned`` to outside of a declaration (``x = 1``, ``x ??= 1``, ``[x] = y``,
+    ``for (x of y)``), and each call that may be a ``writer`` of members, by its name: ``Object.assign(x, y)``."""
+    return QueryCursor(_marked_query(tree.language)).captures(tree.root_node)
+
+
+def prefixed(calls: list[Node]) -> dict[tuple[int, int, str], bool]:
     """Where the expressions stand that such an operator is really written before, ``await query<User>(id).first()`` as a
     whole, as (start, end, type); True where every operator is ``await``."""
     found = {}
-    for call in QueryCursor(_prefixed_query(tree.language)).captures(tree.root_node).get("call", []):
+    for call in calls:
         fn, only_awaits = call.child_by_field_name("function"), True
         while fn is not None and fn.type in _PREFIXED:
             only_awaits = only_awaits and fn.type == "await_expression"
@@ -82,5 +91,9 @@ POSTFIX = frozenset({"call_expression", "member_expression", "subscript_expressi
 
 
 @functools.cache
-def _prefixed_query(language: Language) -> Query:
-    return Query(language, "(call_expression function: [" + " ".join(f"({kind})" for kind in sorted(_PREFIXED)) + "]) @call")
+def _marked_query(language: Language) -> Query:
+    calls = "(call_expression function: [" + " ".join(f"({kind})" for kind in sorted(_PREFIXED)) + "]) @call"
+    assignments = "[(assignment_expression left: (_) @assigned) (augmented_assignment_expression left: (_) @assigned)]"
+    names = " ".join(f'"{name.partition(".")[2]}"' for name in sorted(WRITES_FIRST_ARGUMENT))
+    writers = f"((call_expression function: (member_expression property: (_) @named)) @writer (#any-of? @named {names}))"
+    return Query(language, f"{calls} {assignments} (for_in_statement !kind left: (_) @assigned) {writers}")

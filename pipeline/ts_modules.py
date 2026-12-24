@@ -82,6 +82,7 @@ class ModuleResolver:
         self._members: dict[str, dict[str, list[str]]] = {}
         self._workspaces: dict[str, list[str] | None] = {}
         self._found: dict[tuple[str, str, str | None], Resolved | None] = {}
+        self._outside: dict[tuple[str, str], bool] = {}  # (specifier, folder) -> whether it is a package
         self._layouts: dict[str, tuple[list[tuple[str, str]], list[str]]] = {}
 
     def resolve(self, specifier: str, importing: str, loaded_by: str | None = None) -> Resolved | None:
@@ -98,7 +99,12 @@ class ModuleResolver:
         """Whether a specifier that leads to no file here means a package from outside, or a module of Node.
         A package of this repository of which the entry is not found does not. What an alias or a ``baseUrl`` of the tsconfig
         covers may be a file that another program writes, so there a package.json has to name the package."""
-        folder = posixpath.dirname(importing)
+        key = (specifier, posixpath.dirname(importing))
+        if key not in self._outside:
+            self._outside[key] = self._is_package(*key)
+        return self._outside[key]
+
+    def _is_package(self, specifier: str, folder: str) -> bool:
         configs = self._governing(folder)
         aliases = (alias for options in configs if isinstance(paths := options.get("paths"), dict) for alias in paths)
         name = _PACKAGE.match(specifier)
@@ -107,8 +113,34 @@ class ModuleResolver:
         based = any(isinstance(options.get("baseUrl"), str) for options in configs)
         if is_node_module(specifier) or not (based or any(_matches(alias, specifier) for alias in aliases)):
             return True
+        return self._depends_on(name[0], folder)
+
+    def is_dependency(self, specifier: str, importing: str) -> bool:
+        """Whether a specifier means a module of Node, or a package from outside that a package.json around the file names."""
+        name, folder = _PACKAGE.match(specifier), posixpath.dirname(importing)
+        return is_node_module(specifier) or (name is not None and self._home(name[0], folder) is None and self._depends_on(name[0], folder))
+
+    def _depends_on(self, name: str, folder: str) -> bool:
         named = (package.get(field) for _, package in self._around(folder) for field in _DEPENDENCIES)
-        return any(isinstance(packages, dict) and name[0] in packages for packages in named)
+        return any(isinstance(packages, dict) and name in packages for packages in named)
+
+    def places(self, specifier: str, importing: str) -> list[str]:
+        """The paths that the project's own names for its folders give a specifier, whether or not a file is there: ``paths`` and
+        ``baseUrl`` of the tsconfig, ``imports`` of the package.json, a package of the repository."""
+        folder = posixpath.dirname(importing)
+        if specifier.startswith("#"):
+            home, package = self._scope(folder)
+            return [found for target in _export((package or {}).get("imports"), specifier) if (found := _join(home, target)) is not None]
+        for options in self._governing(folder):
+            if found := [path for target in self._targets(specifier, options) if (path := self._inside(target)) is not None]:
+                return found
+        name = _PACKAGE.match(specifier)
+        home = self._home(name[0], folder) if name is not None else None
+        if name is None or home is None:
+            return []
+        rest = specifier[name.end() :].lstrip("/")
+        exports = (self._package(home) or {}).get("exports")
+        return [found for target in (*_export(exports, f"./{rest}"), rest) if (found := _join(home, target)) is not None]
 
     def _resolve(self, specifier: str, folder: str, loaded_by: str | None) -> Resolved | None:
         if specifier.startswith("."):
@@ -181,6 +213,9 @@ class ModuleResolver:
         return self._configs[folder]
 
     def _mapped(self, specifier: str, options: dict[str, Any]) -> str | None:
+        return next((hit for target in self._targets(specifier, options) if (hit := self.file(self._inside(target))) is not None), None)
+
+    def _targets(self, specifier: str, options: dict[str, Any]) -> Iterator[Path]:
         base = options["baseUrl"] if isinstance(options.get("baseUrl"), str) else None
         paths = options["paths"] if isinstance(options.get("paths"), dict) else {}
         patterns = [p for p in paths if _matches(p, specifier)]
@@ -189,10 +224,9 @@ class ModuleResolver:
             before, _, after = pattern.partition("*")
             star = specifier[len(before) : len(specifier) - len(after)] if "*" in pattern else ""
             for target in paths[pattern] if isinstance(paths[pattern], list) else ():
-                hit = self.file(self._inside(Path(base or options["pathsBase"]) / str(target).replace("*", star, 1)))
-                if hit is not None:
-                    return hit
-        return self.file(self._inside(Path(base) / specifier)) if base else None
+                yield Path(base or options["pathsBase"]) / str(target).replace("*", star, 1)
+        if base:
+            yield Path(base) / specifier
 
     def _inside(self, path: Path) -> str | None:
         full = posixpath.normpath(str(path))
@@ -330,6 +364,79 @@ class ModuleResolver:
             return _Hit(hit) if hit is not None else None
         return found
 
+    def publishable(self) -> list[tuple[str, str]]:
+        """The packages of the repository that others can install: folder and name of each one that is not ``private``."""
+        found = []
+        for home in sorted({"", *self.folders}):
+            package = self._package(home) or {}
+            if isinstance(package.get("name"), str) and package.get("private") is not True:
+                found.append((home, package["name"]))
+        return found
+
+    def public_entries(self, home: str, named: list[tuple[str | None, str]]) -> list[str]:
+        """The source files behind the entries of a package, under every condition. ``named``: the sources that its build settings
+        name, each with the key that it stands under."""
+        package = self._package(home) or {}
+        exports = package.get("exports")
+        if exports is None:
+            ways = [[package[f] for f in _ENTRY_FIELDS if isinstance(package.get(f), str)]]
+            if not ways[0]:  # Node's own default
+                default = self.file(_join(home, "index"))
+                return [default] if default is not None else []
+        elif isinstance(exports, dict) and any(isinstance(k, str) and k.startswith(".") for k in exports):
+            ways = [_export(exports, key) for key in exports if "*" not in key]
+            ways += [_export(exports, name) for key in exports if "*" in key for name in self._names_like(home, key)]
+        else:
+            ways = [_export(exports, ".")]
+        found: dict[str, None] = {}
+        for nth, targets in enumerate(ways):
+            targets = [t for t in targets if t.endswith((*_COMPILED, *_SOURCE)) or not posixpath.splitext(t)[1]]
+            for target in targets:
+                hit = self.file(_join(home, target)) or self._named_source(target, named)
+                if hit is None and (guess := self._target(home, [target], targets, package.get("source") if nth == 0 else None)):
+                    hit = guess.path
+                if hit is not None:
+                    found[hit] = None
+        return list(found)
+
+    def _named_source(self, target: str, named: list[tuple[str | None, str]]) -> str | None:
+        """The one source that the build settings name for a compiled file: under its name (``index: "src/index.ts"``), or by a path
+        that ends like it."""
+        parts = _without_extension(posixpath.normpath(target)).split("/")
+        for start in range(1, len(parts)):  # the first folder is the output's own
+            name = "/".join(parts[start:])
+            for hits in (
+                {file for key, file in named if key == name},
+                {file for _, file in named if f"/{_without_extension(file)}".endswith(f"/{name}")},
+            ):
+                if len(hits) == 1:
+                    return hits.pop()
+        return None
+
+    def _names_like(self, home: str, key: str) -> list[str]:
+        """The names that a pattern (``./features/*``) can stand for: one for each end of the path of each source of the package."""
+        ends: dict[str, None] = {}
+        for file in sorted(self.files):
+            if below(file, home) and self.package_around(file) == home:
+                parts = _without_extension(file[len(home) + 1 :] if home else file).split("/")
+                ends.update((key.replace("*", "/".join(parts[start:])), None) for start in range(len(parts)))
+        return list(ends)
+
+    def config_files(self, home: str) -> list[str]:
+        """The settings of a package's tools beside its package.json: ``*.config.ts`` and the like."""
+        return sorted(f for f in self.files if posixpath.dirname(f) == home and ".config." in posixpath.basename(f))
+
+    def sources_in_scripts(self, home: str) -> list[str]:
+        """The source files that the commands of a package.json name: ``tsup src/index.ts``."""
+        scripts = (self._package(home) or {}).get("scripts")
+        words = [word for text in scripts.values() if isinstance(text, str) for word in text.split()] if isinstance(scripts, dict) else []
+        return [source for word in words if (source := self.source_named(home, word.strip("'\""))) is not None]
+
+    def source_named(self, home: str, written: str) -> str | None:
+        """The source file of a package that a text names by its path with its ending."""
+        path = _join(home, written) if written.endswith(_SOURCE) else None
+        return path if path in self.files else None
+
     def _target(self, home: str, targets: list[str], every: list[str], source: Any = None) -> _Hit | None:
         """The first file an entry names that is here, else the source of the compiled ones. *every* also has the files for
         the other ways of loading; *source* is what the package itself calls its source."""
@@ -410,6 +517,12 @@ class ModuleResolver:
                         outputs.append((folder[len(home) + 1 if home else 0 :], inside))
             self._layouts[home] = outputs, sorted(sources)
         return self._layouts[home]
+
+    def sources_of(self, path: str) -> list[str]:
+        """The path among the sources of one into a folder that a tsconfig writes to: src/shop/*.js for dist/shop/*.js. It may be a glob."""
+        home = next(self._around(posixpath.dirname(path)), ("", {}))[0]
+        inside = path[len(home) + 1 :] if home else path
+        return [posixpath.join(source, inside[len(out) + 1 :]) for out, source in self._layout(home)[0] if inside.startswith(f"{out}/")]
 
     def package_around(self, path: str) -> str:
         """The folder of the package that a file belongs to."""

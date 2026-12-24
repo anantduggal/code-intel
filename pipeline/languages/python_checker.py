@@ -7,6 +7,7 @@ the project's: those can name an interpreter, which it would start.
 
 from __future__ import annotations
 
+import ast
 import glob
 import hashlib
 import json
@@ -15,14 +16,20 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
+
+import tree_sitter_python
+from tree_sitter import Language, Parser
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from pipeline.checker import Answers, Declaration, Span, native_program
+from pipeline.parse_cache import cached_parse
+from pipeline.repo_files import noted
 from pipeline.source import read_source
 
 logger = logging.getLogger(__name__)
@@ -33,13 +40,19 @@ skip-interpreter-query = true
 check-unannotated-defs = true
 infer-return-types = "checked"
 """
+_PYTHON = Language(tree_sitter_python.language())
 _SECONDS = 300
 _INDEX_OF_CALLS = "pyrefly.pysa.json"
+_CONSTRUCTORS = ("__init__", "__new__")
 _PROJECT = "code-intel-asks"  # what the index calls the project, whatever name its own settings give it
 #: SCIP: the fields of Index, Document and Occurrence that are read, and the role of a definition (scip.proto).
 _DOCUMENTS, _PATH, _OCCURRENCES, _SYMBOLS, _RANGE, _SYMBOL, _ROLES, _DEFINITION = 2, 1, 2, 3, 1, 2, 3, 1
 #: The lines of a file that say what its classes are made of and which names it takes from others.
 _HEADERS = re.compile(rb"^[ \t]*(?:class\b[^:]*(?::|$)|(?:from|import)\b[^(\n]*(?:\([^)]*\))?|__all__\b.*)", re.MULTILINE)
+
+
+#: By the class's file and full name; by file and line for a class in a function, which has none.
+Constructors = Mapping[tuple[str, str | int], Sequence[tuple[str, bool]]]
 
 
 @dataclass
@@ -49,6 +62,22 @@ class PythonAnswers(Answers):
 
     calls: Mapping[tuple[str, Span], Sequence[Declaration]] = field(default_factory=dict)
     digests: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    project: frozenset[str] = frozenset()  # all files of the project, where it was asked of all
+    variables: Sequence[Declaration] = ()  # of classes and modules, each where it is named first
+    #: A class (file, full name) whose constructor Python makes from its fields (a dataclass, a named tuple), or a class above it:
+    #: the constructor's parameters in their order, each with whether it can be given by position.
+    constructors: Constructors = field(default_factory=dict)
+    #: A class whose ``__match_args__`` somebody wrote, in it or in the class above that it takes it from: the names in it.
+    patterns: Constructors = field(default_factory=dict)
+    #: An expression that can be of several classes at its place, with them: ``x`` in ``x.total``. None: one outside the repository.
+    several: Mapping[tuple[str, Span], Sequence[Declaration | None]] = field(default_factory=dict)
+
+    def constructor(self, class_: Declaration) -> Sequence[tuple[str, bool]]:
+        return next((self.constructors[key] for key in _keys(class_) if key in self.constructors), ())
+
+    def pattern(self, class_: Declaration) -> Sequence[tuple[str, bool]]:
+        """What ``case Row(a, b)`` reads by place: Python takes the names of the constructor that it makes, if nobody wrote others."""
+        return next((self.patterns[key] for key in _keys(class_) if key in self.patterns), self.constructor(class_))
 
     def called(self, file: str, span: Span) -> Sequence[Declaration] | None:
         return self.calls.get((file, span))
@@ -59,7 +88,7 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
     these are only some: the answers are those of a run over all, and it reads no more than they need."""
     program = native_program("python")
     paths = sorted(path for path in files if _is_text(path))
-    if program is None:
+    if program is None or noted().as_before:  # it reads the disk, and this build reads another text of these files
         return None
     if not paths:
         return PythonAnswers()
@@ -96,11 +125,27 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
             for run in runs:
                 run.kill()
                 run.wait()
-        if not names.exists() or not (calls / _INDEX_OF_CALLS).exists():
-            logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", [run.returncode for run in runs])
+        ends = [run.returncode for run in runs]
+        if min(ends) < 0 or not names.exists() or not (calls / _INDEX_OF_CALLS).exists():  # below 0: ended from outside, by its number
+            logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", ends)
             return None
-        modules = _Modules(roots, known)
-        return _read(names.read_bytes(), root, modules, _Report(calls, root).calls(set(paths)))
+        try:
+            report = _Report(calls, root)
+            answers = _read(
+                names.read_bytes(),
+                root,
+                _Modules(roots, known),
+                report.calls(set(paths)),
+                lambda files: (report.constructors(files), report.patterns(files)),
+                report.names_of_modules,
+                report.several(set(paths)),
+            )
+            if missing := {*paths} & {*report.files.values()} - answers.digests.keys():
+                raise ValueError(f"its index of names has nothing of {len(missing)} files that its calls name")
+        except (OSError, ValueError, LookupError) as error:  # written in part: a full disk, or not enough memory
+            logger.warning("pyrefly's report is not whole (exit %s, %s); calls are resolved without it", ends, error)
+            return None
+        return answers
 
 
 def _is_text(path: str) -> bool:
@@ -117,9 +162,18 @@ def _toml(texts: list[str]) -> str:
     return json.dumps(texts, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def ask_project(graph: KnowledgeGraph, root: Path) -> PythonAnswers | None:
-    """For a full build: what pyrefly says of every Python file."""
-    answers = ask(root, _python_files(graph))
+def ask_ahead(graph: KnowledgeGraph, root: Path, there: set[str], gone: set[str]) -> PythonAnswers | None:
+    """For an update of a graph that has no answers, as pyrefly gave none when it was made: what it says now of every Python file, with those
+    that have come or changed since (``there``), without those that are ``gone``. None again: a full build would get no more."""
+    project = frozenset((_python_files(graph) | {path for path in there if path.endswith(".py")}) - gone)
+    answers = ask(root, project)
+    return None if answers is None else replace(answers, project=project)
+
+
+def ask_project(graph: KnowledgeGraph, root: Path, said: Answers | None = None) -> PythonAnswers | None:
+    """For a full build: what pyrefly says of every Python file, or has ``said`` of these files a moment ago (:func:`ask_ahead`)."""
+    files = _python_files(graph)
+    answers = said if isinstance(said, PythonAnswers) and said.project == files else ask(root, files)
     if answers is not None:
         for path, digests in answers.digests.items():
             graph.set_checked(path, digests)
@@ -196,13 +250,19 @@ def _read(
     root: Path,
     modules: _Modules,
     calls: Mapping[tuple[str, Span], list[Declaration]],
+    made_in: Callable[[set[str]], tuple[Constructors, Constructors]] = lambda files: ({}, {}),
+    names_of_modules: Mapping[tuple[str, int, int], Declaration] = MappingProxyType({}),
+    several: Mapping[tuple[str, Span], Sequence[Declaration | None]] = MappingProxyType({}),
 ) -> PythonAnswers:
     declared: dict[object, dict[str, Declaration]] = {}  # by file: two projects can each have a module ``tests.common``
     used: list[tuple[tuple[str, int, int], object, bool]] = []
     signatures: dict[str, list[bytes]] = {}
     for document in (value for number, value in _fields(index) if number == _DOCUMENTS and isinstance(value, bytes)):
         parts = list(_fields(document))
-        path = next(value.decode() for number, value in parts if number == _PATH and isinstance(value, bytes))
+        path = dict(parts)[_PATH]
+        if not isinstance(path, bytes):
+            raise ValueError("a SCIP index with a document of no file")
+        path = path.decode()
         # what other files can see of it: each global symbol with its type, and the text that holds bases and imports
         signatures[path] = [
             value for number, value in parts if number == _SYMBOLS and isinstance(value, bytes) and b"local " not in value[:9]
@@ -223,19 +283,41 @@ def _read(
             if roles & _DEFINITION:
                 declared.setdefault(symbol, {}).setdefault(path, Declaration(*place, "" if text.startswith("local ") else _qualified(text)))
             used.append((place, symbol, _is_outside(text)))
-    places = _places(declared, used, modules)
+    places = {**{place: [d] for place, d in names_of_modules.items()}, **_places(declared, used, modules)}
+    constructors, patterns = made_in({*signatures, *(d.file for leads_to in places.values() for d in leads_to)})
+    made: dict[tuple[str, str | int], str] = {}
+    for (path, name), names in [*constructors.items(), *patterns.items()]:
+        made[path, name] = made.get((path, name), "") + repr(names)
+        if path in signatures:
+            signatures[path].append(repr((name, names)).encode())
     leads: dict[str, list[str]] = {path: [] for path in signatures}
     for place in sorted(places):  # without the lines of other files: a line more above a definition changes no link to it
         leads[place[0]].append(repr([(d.file, d.qualified) if d.file != place[0] else d for d in places[place]]))
+        leads[place[0]] += [made[key] for d in places[place] for key in _keys(d) if key in made]
     for path, span in sorted(calls):
         if path in leads:
             leads[path].append(repr([(d.file, d.qualified, d.everywhere) for d in calls[path, span]]))
+            leads[path] += [made[key] for d in calls[path, span] for key in _keys(d) if key in made]
+    for path, span in sorted(several):
+        if path in leads:
+            leads[path].append(repr([d and (d.file, d.qualified) for d in several[path, span]]))
     digests = {path: (_digest(sorted(signatures[path])), _digest([each.encode() for each in leads[path]])) for path in signatures}
-    return PythonAnswers(places, calls, digests)
+    variables = [
+        d
+        for symbol, files in declared.items()
+        if isinstance(symbol, str) and symbol.endswith(".") and not symbol.endswith(").")
+        for d in files.values()
+    ]
+    return PythonAnswers(places, calls, digests, variables=variables, constructors=constructors, patterns=patterns, several=several)
 
 
 def _digest(parts: Iterable[bytes]) -> str:
     return hashlib.sha256(b"\0".join(parts)).hexdigest()[:16]
+
+
+def _keys(class_: Declaration) -> tuple[tuple[str, str | int], ...]:
+    """One report has the full name of a class in a function, the other only its place."""
+    return (class_.file, class_.qualified), (class_.file, class_.line)
 
 
 class _Report:
@@ -249,6 +331,8 @@ class _Report:
             int(number): path for number, module in modules.items() if (path := _inside(module["source_path"].get("FileSystem"), root))
         }
         self._defined: dict[int, _Defined] = {}
+        #: Where a name stands for a variable of a module, noted by ``calls``: the index is silent after ``global x; x += 1``.
+        self.names_of_modules: dict[tuple[str, int, int], Declaration] = {}
 
     def defined(self, module: int) -> _Defined:
         if module not in self._defined:
@@ -268,6 +352,19 @@ class _Report:
         line, column = _start(place) if place else (0, 1)  # one that Python makes has no place
         return Declaration(self.files[module], line, column - 1, name, everywhere)
 
+    def variable(self, target: dict[str, Any]) -> Declaration | None:
+        module, name = target["module_id"], target["name"]
+        if module not in self.files or name not in self.defined(module).variables:
+            return None
+        line, column = _start(self.defined(module).variables[name])
+        return Declaration(self.files[module], line, column - 1, name)
+
+    def _taken(self, targets: list[dict[str, Any]], source: str) -> set[bool | None]:
+        """``_is_taken`` of the module of each target in the repository."""
+        return {
+            _is_taken(each["module_name"], self.files[each["module_id"]], source) for each in targets if each["module_id"] in self.files
+        }
+
     def calls(self, asked: set[str]) -> dict[tuple[str, Span], list[Declaration]]:
         out: dict[tuple[str, Span], list[Declaration]] = {}
         for module, path in self.files.items():
@@ -275,6 +372,11 @@ class _Report:
                 continue
             for expressions in json.loads((self.folder / "call_graphs" / self.names[module]).read_text())["call_graphs"].values():
                 for place, said in expressions.items():
+                    if len(used := (said.get("Identifier") or {}).get("global_targets", ())) == 1:
+                        line, column = _start(place)
+                        variable = self.variable(used[0])
+                        if variable is not None:
+                            self.names_of_modules[path, line, column - 1] = variable
                     call = said.get("Call")
                     if call is None or "|" in place:  # an implicit call has a mark behind its place
                         continue
@@ -284,13 +386,52 @@ class _Report:
                     if not named or any(target is None for target in named):
                         continue  # not resolved, or in a way that is not read here: the name may still say it
                     several = "unresolved" in call or len({json.dumps(target, sort_keys=True) for target in named}) > 1
-                    ours = [
-                        (target["module_name"], self.files[target["module_id"]]) for target in named if target["module_id"] in self.files
-                    ]
-                    if None in (taken := {_is_taken(name, file, path) for name, file in ours}):
+                    if None in (taken := self._taken(named, path)):
                         continue
                     said_of = [self.declaration(target, not several and False not in taken) for target in named]
                     out[path, _span(place)] = list(dict.fromkeys(d for d in said_of if d is not None))
+        return out
+
+    def several(self, asked: set[str]) -> dict[tuple[str, Span], list[Declaration | None]]:
+        """The expressions that can be of several classes where they stand, see :class:`PythonAnswers`."""
+        out: dict[tuple[str, Span], list[Declaration | None]] = {}
+        for module, path in self.files.items():
+            if path not in asked:
+                continue
+            for said in json.loads((self.folder / "type_of_expressions" / self.names[module]).read_text())["functions"].values():
+                classes = [[each["class"] for each in (type_.get("class_names") or {}).get("classes", ())] for type_ in said["type_table"]]
+                for place, number in said["locations"].items():
+                    known = any(each["module_id"] in self.files for each in classes[number])
+                    if len(classes[number]) > 1 and known and None not in self._taken(classes[number], path):
+                        out[path, _span(place)] = list(dict.fromkeys(self.declaration(each, False) for each in classes[number]))
+        return out
+
+    def patterns(self, files: Iterable[str]) -> Constructors:
+        """See :class:`PythonAnswers`."""
+        wanted = set(files)
+        out: dict[tuple[str, str | int], Sequence[tuple[str, bool]]] = {}
+        for module, path in self.files.items():
+            for number, class_ in self.defined(module).classes.items() if path in wanted else ():
+                line = [(module, number), *class_.above]
+                at, place = next(((at, said) for at, each in line if (said := self.defined(at).matched.get(each)) is not None), (0, ""))
+                if place:
+                    names = _names_written(read_source(self.root / self.files[at]), place) if at in self.files else ()
+                    out[path, self.defined(module).qualified(number) or _start(class_.place)[0]] = [(name, True) for name in names]
+        return out
+
+    def constructors(self, files: Iterable[str]) -> Constructors:
+        """Of the classes in ``files`` whose constructor Python makes, see :class:`PythonAnswers`."""
+        wanted = set(files)
+        out: dict[tuple[str, str | int], Sequence[tuple[str, bool]]] = {}
+        for module, path in self.files.items():
+            if path not in wanted:
+                continue
+            defined = self.defined(module)
+            for number, class_ in defined.classes.items():
+                line = [(module, number), *class_.above]
+                made = next((found for at, each in line if (found := self.defined(at).made.get(each)) is not None), ())
+                if made:
+                    out[path, defined.qualified(number) or _start(class_.place)[0]] = made
         return out
 
 
@@ -298,6 +439,7 @@ class _Class(NamedTuple):
     name: str
     place: str
     parent: Any  # what it is written in: "TopLevel", {"Class": ...}, {"Function": ...}
+    above: list[tuple[int, int]]  # the classes above it in the order of Python's lookup: module, class
 
 
 @dataclass
@@ -306,16 +448,30 @@ class _Defined:
 
     functions: dict[str, tuple[str, str]]  # its place and full name
     classes: dict[int, _Class]
+    made: dict[int, Sequence[tuple[str, bool]]]  # a class with a constructor of its own: the parameters if Python makes it, else none
+    variables: dict[str, str]  # of the module, each with its place
+    matched: dict[int, str]  # a class with a ``__match_args__`` of its own: where somebody wrote it, "" when Python makes it
 
     @classmethod
     def of(cls, report: dict[str, Any]) -> _Defined:
-        classes = {
-            int(number): _Class(said["name"], said.get("name_location", ""), said["parent"])
-            for number, said in report["class_definitions"].items()
-        }
-        defined = cls({}, classes)
+        classes = {}
+        for number, said in report["class_definitions"].items():
+            order = said.get("mro")
+            above = [(each["module_id"], each["class_id"]) for each in order.get("Resolved", ())] if isinstance(order, dict) else []
+            classes[int(number)] = _Class(said["name"], said.get("name_location", ""), said["parent"], above)
+        variables = {name: said["location"] for name, said in report["global_variables"].items() if said.get("location")}
+        defined, constructors = cls({}, classes, {}, variables, {}), dict[int, list[dict[str, Any]]]()
         for number, said in report["function_definitions"].items():
             defined.functions[number] = said.get("name_location", ""), defined._full_name(said["name"], said["parent"])
+            if said["name"] in _CONSTRUCTORS and (owner := (said.get("defining_class") or {}).get("class_id")) is not None:
+                constructors.setdefault(owner, []).append(said)
+        for owner, those in constructors.items():
+            by_python = all(said.get("is_def_statement") is False for said in those)
+            defined.made[owner] = max((_parameters(said) for said in those), key=len) if by_python else ()
+        for number, class_ in report["class_definitions"].items():
+            said = (class_.get("fields") or {}).get("__match_args__")
+            if said is not None and ("location" in said or int(number) in defined.made):  # else that of the class above
+                defined.matched[int(number)] = said.get("location", "")
         return defined
 
     def qualified(self, number: int) -> str:
@@ -328,6 +484,27 @@ class _Defined:
             return name
         around = self.qualified(parent["Class"]["class_id"]) if "Class" in parent else ""
         return f"{around}.{name}" if around else ""
+
+
+def _parameters(function: dict[str, Any]) -> list[tuple[str, bool]]:
+    """The named parameters behind ``self``, each with whether it can be given by position."""
+    said = function["undecorated_signatures"][0]["parameters"].get("List", ())
+    kinds = [(kind, each["name"]) for parameter in said for kind, each in parameter.items() if each.get("name")]
+    return [(name, kind in ("Pos", "PosOnly")) for kind, name in kinds[1:] if kind in ("Pos", "PosOnly", "KwOnly")]
+
+
+def _names_written(source: bytes, place: str) -> tuple[str, ...]:
+    """The names in ``__match_args__ = ("a", "b")`` at a place; none when they are worked out as the class is made."""
+    line, column = _start(place)
+    node = cached_parse(Parser(_PYTHON), source).root_node.descendant_for_point_range((line - 1, column - 1), (line - 1, column - 1))
+    while node is not None and node.type != "assignment":
+        node = node.parent
+    right = node.child_by_field_name("right") if node is not None else None
+    try:
+        found = ast.literal_eval((right.text or b"").decode()) if right is not None else ()
+    except (ValueError, SyntaxError):
+        return ()
+    return tuple(name for name in found if isinstance(name, str)) if isinstance(found, tuple) else ()
 
 
 def _span(place: str) -> Span:
@@ -414,9 +591,8 @@ def _is_outside(symbol: str) -> bool:
 
 
 def _qualified(symbol: str) -> str:
-    """``Cart.total`` of ``scip-python python . . `shop.cart`/Cart#total().``."""
-    names = symbol.rpartition("/")[2].split("#")
-    return ".".join(name.removesuffix(".").removesuffix("()") for name in names if name)
+    """``Cart.total`` of ``scip-python python . . `shop.cart`/Cart#total().``, ``make.Row`` of ``make().Row#``, in a function."""
+    return ".".join(name for name in re.split(r"[#.]|\(\)\.", symbol.rpartition("/")[2]) if name)
 
 
 class _Columns:
@@ -442,6 +618,8 @@ def _fields(message: bytes) -> Iterator[tuple[int, int | bytes]]:
             yield key >> 3, value
         elif key & 7 == 2:
             size, at = _number(message, at)
+            if size > len(message) - at:
+                raise ValueError("a SCIP index that ends in the middle")
             yield key >> 3, message[at : at + size]
             at += size
         else:

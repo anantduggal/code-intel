@@ -1,0 +1,2 @@
+A Python class that is written with the name of its module, shop.views.View, has EXTENDS links from its subclasses and the calls on values
+of its type, in every place that can name a class. A parameter that has the name of an import is not the import.

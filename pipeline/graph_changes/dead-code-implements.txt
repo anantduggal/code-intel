@@ -1,0 +1,2 @@
+An unused class that implements a protocol or an interface is dead, and a method that implements one of theirs lives as long as something
+uses its class or a class below it.

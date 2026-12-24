@@ -1,0 +1,1 @@
+In Python, a name under a decorator is typed by a declared Callable whose result is a union, by a class handed over as type[C], and through decorators that give back what they get.

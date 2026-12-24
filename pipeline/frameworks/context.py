@@ -19,6 +19,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline import repo_files
 from pipeline.source import read_source
+from pipeline.ts_components import code_of
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ _EXT_LANG: dict[str, str] = {
     ".jsx": "typescript",
     ".mjs": "typescript",
     ".cjs": "typescript",
+    ".vue": "typescript",
+    ".svelte": "typescript",
     ".go": "go",
     ".java": "java",
     ".kt": "kotlin",
@@ -131,6 +134,8 @@ class FrameworkCtx:
             src = self.source(graph_path)
             # "<T>x" is a type assertion in .ts and a JSX element in .tsx: each file gets the grammar it is written in
             plain = language == "typescript" and graph_path.endswith(_TS_PLAIN)
+            if language == "typescript" and src is not None and (component := code_of(graph_path, src)) is not None:
+                src, plain = component.source, component.language == "ts"
             parser = _parser("typescript-plain" if plain else language)
             tree = parser.parse(src) if src is not None and parser is not None else None
             self._trees[key] = tree
@@ -367,6 +372,11 @@ class FrameworkCtx:
                 if cand in known:
                     return cand
         return None
+
+    def noted(self, graph_path: str) -> Mapping[str, Any]:
+        """What the parser has noted about a file: its ``imports``, and the names that it reads (``name_reads``)."""
+        node = self.graph.get_node(f"{graph_path}:{PurePosixPath(graph_path).name}:File")
+        return (node.metadata or {}) if node is not None else {}
 
     @cached_property
     def _file_set(self) -> frozenset[str]:
