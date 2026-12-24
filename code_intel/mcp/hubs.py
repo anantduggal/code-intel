@@ -14,8 +14,8 @@ from code_intel.mcp.tools.impact import _traverse, dependent_weight, is_dependen
 _FILE = "hot_graph.json"
 # 2: only a direct use is in WILL BREAK (the tiers are stored); 3: a constructor is known by its edge; 4: a function given
 # as a value counts; 5: of equally sure edges a call is named before a type use; 6: the walk goes to the end; 7: a call through
-# an interface counts for each method that it may run
-_VERSION = 7
+# an interface counts for each method that it may run; 8: a direct use names what its links go to
+_VERSION = 8
 _LIMIT = 8
 _MAX_ROWS = 8192
 

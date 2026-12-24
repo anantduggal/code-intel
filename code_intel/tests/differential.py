@@ -297,6 +297,7 @@ class StepResult:
     incremental_search: SearchSidecars
     full_search: SearchSidecars
     db_diff: str = ""  # the databases themselves: "" when every row is equal
+    db_patched: bool = False  # the update changed rows, it did not write the whole graph anew
     db_sizes: tuple[int, int] = (0, 0)  # bytes of the database file: after the updates, and of the full build
     diff: Layer1Diff = field(init=False)
     coupling_missing: Counter = field(init=False)
@@ -349,7 +350,7 @@ def _coupling(graph: KnowledgeGraph) -> Counter:
 
 def as_it_was(folder: Path, *names: str) -> list[Path]:
     """The state that builds of these names, one after the other, left while they shared it: one CURRENT, each revision with
-    copies of the other names' last databases."""
+    copies of the other names' last databases. Kuzu wrote those, so this version cannot read them."""
     revisions: list[Path] = []
     for name in names:
         own = RevisionStore(state_of(folder / name))
@@ -358,7 +359,8 @@ def as_it_was(folder: Path, *names: str) -> list[Path]:
         there = folder / GRAPHS_DIR / built.rev
         there.parent.mkdir(exist_ok=True)
         shutil.move(built.path, there)
-        (there / "graph.db").rename(there / name)
+        (there / "graph.db").unlink()
+        (there / name).write_bytes(b"KUZU and more")
         for file in revisions[-1].glob("*.db") if revisions else ():
             shutil.copy2(file, there / file.name)
         shutil.rmtree(own.state_dir)
@@ -383,21 +385,17 @@ def build(repo: Path, db: Path, *, incremental: bool) -> str:
 def stored_db_rows(db: Path) -> tuple[Counter, Counter]:
     """Every row the database at ``db`` holds: nodes and edges with all their columns, as comparable tuples.
 
-    The pickles say what a build meant to store; this reads what the database holds. Edges are a multiset: a duplicate
-    row is a difference.
+    The pickles say what a build meant to store; this reads what the database holds. An incremental build patches a
+    copy of the previous revision's database (GraphStore.apply_delta), so only the database itself can show that the
+    patch landed exactly. Edges are a multiset: a duplicate row is a difference.
     """
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import SYMBOL_COLUMNS, GraphStore
 
-    def row(value: dict) -> tuple:
-        return tuple(sorted((k, json.dumps(v, sort_keys=True, default=str)) for k, v in value.items()
-                            if not k.startswith("_")))
-
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
     try:
-        nodes = Counter(row(r[0]) for r in adapter.query("MATCH (n:CodeNode) RETURN n"))
-        edges = Counter((r[0], r[1], row(r[2])) for r in adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) RETURN a.id, b.id, r"))
+        nodes = Counter(adapter.query(f"SELECT {SYMBOL_COLUMNS} FROM CodeNode"))  # without its number, which is the store's own
+        edges = Counter(adapter.query("SELECT * FROM CodeRelation"))
     finally:
         adapter.close()
     return nodes, edges
@@ -471,6 +469,7 @@ def run_replay(
                 incremental_search=load_search(inc_db),
                 full_search=load_search(full_db),
                 db_diff=stored_db_diff(inc_db, full_db),
+                db_patched="Database: patched" in out,
                 db_sizes=(resolve_graph(inc_db).stat().st_size, resolve_graph(full_db).stat().st_size),
             )
         )

@@ -27,6 +27,27 @@ KNOWN_ARCH = frozenset(
     "386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc ppc64 "
     "ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm".split()
 )
+# `go tool dist list`: the systems that Go builds for, each with its architectures
+PORTS = {
+    system: frozenset(archs.split())
+    for system, archs in {
+        "aix": "ppc64",
+        "android": "386 amd64 arm arm64",
+        "darwin": "amd64 arm64",
+        "dragonfly": "amd64",
+        "freebsd": "386 amd64 arm arm64",
+        "illumos": "amd64",
+        "ios": "amd64 arm64",
+        "js": "wasm",
+        "linux": "386 amd64 arm arm64 loong64 mips mips64 mips64le mipsle ppc64 ppc64le riscv64 s390x",
+        "netbsd": "386 amd64 arm arm64",
+        "openbsd": "386 amd64 arm arm64 ppc64 riscv64",
+        "plan9": "386 amd64 arm",
+        "solaris": "amd64",
+        "wasip1": "wasm",
+        "windows": "386 amd64 arm64",
+    }.items()
+}
 # internal/syslist.UnixOS: the systems with the tag `unix`
 UNIX_OS = frozenset("aix android darwin dragonfly freebsd hurd illumos ios linux netbsd openbsd solaris".split())
 _LIKE = {"android": "linux", "illumos": "solaris", "ios": "darwin"}  # matchTag: the system whose tag it has as well
@@ -213,6 +234,16 @@ class _Builds:
             self._alone[conditions] = [once & one for one in each]
         return self._alone[conditions]
 
+    def of_system(self, system: str) -> int:
+        """The builds for a system, without those of another one that has its tag as well."""
+        others = (self._having.get(other, 0) for other, like in _LIKE.items() if like == system)
+        return self._having.get(system, 0) & ~reduce(or_, others, 0)
+
+    def of_port(self, system: str) -> int:
+        """The builds that Go has for a system, on its architectures; as far as the conditions tell the two apart."""
+        on = [self._having[arch] for arch in PORTS[system] if arch in self._having]
+        return (self.of_system(system) if system in self._having else self.every) & (reduce(or_, on) if on else self.every)
+
     def compiling(self, condition: str) -> int:
         """The builds that compile a file with this condition."""
         parts: list[int] = []
@@ -286,6 +317,33 @@ def compiled_beside(condition: str, others: tuple[str, ...]) -> bool | None:
     own = builds.compiling(condition)
     both = own & reduce(or_, map(builds.compiling, others), 0)
     return both == own if both in (0, own) else None
+
+
+@dataclass(frozen=True)
+class Taken:
+    """Where builds without `-tags` had a name before a change, and have it no more."""
+
+    systems: tuple[str, ...]  # none where the conditions tell no systems apart
+    left: tuple[str, ...]  # the systems of which every build still has it
+    whole: bool  # each of the systems has it in no build now
+
+
+@cache
+def taken_away(before: tuple[str, ...], after: tuple[str, ...], promised: tuple[str, ...] = ("",), release: int = 0) -> Taken | None:
+    """What became of a name, by the build_condition of each of its declarations; ``promised``: of those that count alone;
+    ``release``: the N of the oldest Go 1.N that the module allows."""
+    builds = _Builds((*before, *after, *promised), release)
+    if not builds.known:
+        return None
+    each_system = {system: builds.of_port(system) for system in PORTS}
+    had, has, counts = (reduce(or_, map(builds.compiling, each), 0) & builds.plain for each in (before, after, promised))
+    lost = had & counts & ~has & reduce(or_, each_system.values())
+    if not lost:
+        return None
+    told_apart = len(set(each_system.values())) > 1
+    systems = tuple(system for system, own in each_system.items() if told_apart and own & lost)
+    left = tuple(system for system, own in each_system.items() if told_apart and own & has and not own & lost)
+    return Taken(systems, left, not any(each_system[system] & has for system in systems))
 
 
 def meant(caller: str, declared: tuple[str, ...], release: int = 0) -> tuple[int | None, tuple[int, ...]]:

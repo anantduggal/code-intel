@@ -214,7 +214,7 @@ def type_bounds(decl, source: bytes, gf: GoFile) -> tuple[GoType | None, ...]:
     return tuple(read_type(constraint, source, gf, within=decl) for _name, constraint in type_param_nodes(decl))
 
 
-_TYPE_ALIASES = {"any": "interface { }", "byte": "uint8", "rune": "int32"}
+TYPE_ALIASES = {"any": "interface { }", "byte": "uint8", "rune": "int32"}
 
 
 def numbered_params(node, source: bytes) -> dict[str, str]:
@@ -328,7 +328,7 @@ def type_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
             return of[name]
         if name in gf.own_keys:
             return gf.own_keys[name]
-        return _TYPE_ALIASES.get(name, name) if name in GO_BASIC_TYPES - gf.package.hides else f"{gf.home(name)}.{name}"
+        return TYPE_ALIASES.get(name, name) if name in GO_BASIC_TYPES - gf.package.hides else f"{gf.home(name)}.{name}"
     if node.type == "qualified_type":
         alias = text(node.child_by_field_name("package"), source)
         return f"{gf.imports.get(alias, alias)}.{text(node.child_by_field_name('name'), source)}"
@@ -517,15 +517,16 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
                 t, names = read(decl.child_by_field_name("type")), decl.children_by_field_name("name")
                 fields += [(text(name, source), t) for name in names]
                 if not names:
-                    fields.append((embedded_name(decl.child_by_field_name("type")), t))
+                    fields.append((embedded_name(decl.child_by_field_name("type"), source), t))
                     if isinstance(t, TypeRef):
                         embedded.append(t)
         return StructOf(tuple(fields), tuple(embedded))
 
-    def embedded_name(n) -> str:
-        """The field name of an embedded type: its own, without package and type arguments (Go spec, "Struct types")."""
-        while n is not None and n.type in ("pointer_type", "generic_type", "qualified_type", "parenthesized_type"):
-            n = n.child_by_field_name("name") or n.child_by_field_name("type") or next(iter(n.named_children), None)
-        return text(n, source) if n is not None else ""
-
     return read(node)
+
+
+def embedded_name(n: Node | None, source: bytes) -> str:
+    """The field name of an embedded type: its own, without package and type arguments (Go spec, "Struct types")."""
+    while n is not None and n.type in ("pointer_type", "generic_type", "qualified_type", "parenthesized_type"):
+        n = n.child_by_field_name("name") or n.child_by_field_name("type") or next(iter(n.named_children), None)
+    return text(n, source) if n is not None else ""

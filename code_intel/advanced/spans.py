@@ -33,7 +33,7 @@ from typing import Any, Literal, NamedTuple
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore, among
 from code_intel.mcp.formatting import stable_key
 from search.text_repr import resolve_source_path
 
@@ -55,8 +55,8 @@ _FORMS: list[tuple[str, str, frozenset[str] | None, tuple[str, ...]]] = [
 _COMPILED = [(label, re.compile(rx), exts, need) for label, rx, exts, need in _FORMS]
 #: A file is only scanned when it contains one of these (cheap pre-filter).
 _HINTS = ("span", "Span", "tracer", "Tracer", ".Start(", "logfire", "Effect.fn")
-_SOURCE_EXTS = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".go", ".java",
-                          ".kt", ".rb", ".rs", ".scala", ".cs", ".php", ".swift"})
+_SOURCE_EXTS = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".go",
+                          ".java", ".kt", ".rb", ".rs", ".scala", ".cs", ".php", ".swift"})
 _MAX_FILE_BYTES = 2_000_000
 _ATTRIBUTE_KINDS = ("Function", "Method", "Class", "Interface", "Component", "Hook", "Constant", "Endpoint",
                     "Workflow", "Activity")
@@ -240,13 +240,13 @@ _INDEXES: dict[tuple[Any, ...], SpanIndex] = {}
 _INDEXES_LOCK = threading.Lock()
 
 
-def span_index(adapter: KuzuAdapter, roots: dict[str, Path]) -> SpanIndex:
+def span_index(adapter: GraphStore, roots: dict[str, Path]) -> SpanIndex:
     """The process-wide index for this graph and these roots (created on first use)."""
     key = (id(adapter), tuple(sorted((k, str(v)) for k, v in roots.items())))
     with _INDEXES_LOCK:
         idx = _INDEXES.get(key)
         if idx is None:
-            files = [r[0] for r in adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' RETURN n.file_path")]
+            files = [r[0] for r in adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")]
             idx = _INDEXES[key] = SpanIndex(sorted(files), roots)
     return idx
 
@@ -264,7 +264,7 @@ class _Def(NamedTuple):
     end: int  # the start line, when the graph has no end line (or 0)
 
 
-def _attribute(adapter: KuzuAdapter, sites: list[SpanSite], texts: dict[str, list[str]]) -> dict[SpanSite, NodeInfo]:
+def _attribute(adapter: GraphStore, sites: list[SpanSite], texts: dict[str, list[str]]) -> dict[SpanSite, NodeInfo]:
     """The symbol each site belongs to: for a span in a decorator, the callable it decorates; else the innermost
     definition around the line; else its file. A site with none of these is left out."""
     files = sorted({s.file_path for s in sites})
@@ -285,11 +285,10 @@ def _attribute(adapter: KuzuAdapter, sites: list[SpanSite], texts: dict[str, lis
     return out
 
 
-def _definitions_by_file(adapter: KuzuAdapter, files: list[str]) -> dict[str, list[_Def]]:
+def _definitions_by_file(adapter: GraphStore, files: list[str]) -> dict[str, list[_Def]]:
     """The definitions of the kinds a span can belong to, in these files."""
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.file_path IN $files AND n.kind IN $kinds AND n.start_line IS NOT NULL "
-        "RETURN n.id",
+        f"SELECT id FROM CodeNode WHERE file_path {among('files')} AND kind {among('kinds')} AND start_line IS NOT NULL",
         {"files": files, "kinds": list(_ATTRIBUTE_KINDS)},
     )
     by_file: dict[str, list[_Def]] = {}
@@ -319,7 +318,7 @@ def _file_id(file_path: str) -> str:
     return f"{file_path}:{file_path.rsplit('/', 1)[-1]}:File"
 
 
-def _impact_summary(adapter: KuzuAdapter, match: SpanMatch) -> None:
+def _impact_summary(adapter: GraphStore, match: SpanMatch) -> None:
     from code_intel.mcp.tools.impact import _batch_bfs, _test_files
 
     if match.symbol is None or match.symbol.kind == "File":
@@ -336,7 +335,7 @@ def _impact_summary(adapter: KuzuAdapter, match: SpanMatch) -> None:
 
 
 def find_span(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     name: str,
     roots: dict[str, Path],
     *,
@@ -406,7 +405,7 @@ def _near_names(sites: list[SpanSite], q: str) -> list[str]:
 
 
 def _add_matches(
-    result: SpanResult, adapter: KuzuAdapter, hits: list[SpanSite], roots: dict[str, Path], *, max_sites: int,
+    result: SpanResult, adapter: GraphStore, hits: list[SpanSite], roots: dict[str, Path], *, max_sites: int,
     with_impact: bool,
 ) -> None:
     """Sort ``hits`` (literal names first, then by file and line) and add the first ``max_sites`` of them (at least

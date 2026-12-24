@@ -1,0 +1,2 @@
+A Python symbol under a decorator is suspected, not dead, unless the decorator is known to do no more than wrap it; so are the members of a class
+under such a one, inherited ones too, and the class of a member under it. dead_reason names the decorator.

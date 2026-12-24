@@ -16,6 +16,8 @@ An untouched environment: a test that changes the Python environment the tests
 run in (a sync, an install, a rebuild) fails by name.
 
 No forgotten scratch folder: a test that leaves a review's folder behind fails by name.
+
+No watcher of a graph outlives the test that made its server.
 """
 
 from __future__ import annotations
@@ -25,10 +27,14 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+
+from code_intel.mcp.graph_state import GraphFollower
 
 HERMETIC_GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -121,6 +127,43 @@ def _scratch_folders() -> int:
     return scratch._TERM.live if scratch else 0
 
 
+@contextmanager
+def watchers_end() -> Iterator[None]:
+    """Each watcher that a server starts in here is stopped at the end, and waited for.
+
+    A server watches its graph on a thread until Python collects the server, at any time later. The folder of the test was
+    gone by then, and the watcher said so in the log of whichever test ran at that moment, which failed for it."""
+    watch, started = GraphFollower.watch, list[tuple[threading.Event, set[threading.Thread]]]()
+
+    def noted(self: GraphFollower, interval: float = 0.05) -> threading.Event:
+        before = set(threading.enumerate())
+        stop = watch(self, interval)
+        started.append((stop, {t for t in set(threading.enumerate()) - before if t.name.startswith("graph-watch")}))
+        return stop
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(GraphFollower, "watch", noted)
+        yield
+    for stop, _ in started:
+        stop.set()
+    for _, watchers in started:
+        for watcher in watchers:
+            watcher.join(30)
+            assert not watcher.is_alive(), f"{watcher.name} does not end"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _watchers_end_with_their_module() -> Iterator[None]:
+    with watchers_end():
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _watchers_end_with_their_test() -> Iterator[None]:
+    with watchers_end():
+        yield
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _hermetic_git_env() -> Iterator[None]:
     saved = {k: os.environ.get(k) for k in HERMETIC_GIT_ENV}
@@ -140,6 +183,14 @@ def _no_settings_of_the_runner() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         for name in [n for n in os.environ if n.startswith("GITHUB_")]:
             patch.delenv(name)
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_cache_of_the_user(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """A question in a project without a graph builds one in the user's cache."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("cache")))
         yield
 
 

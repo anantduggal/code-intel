@@ -38,10 +38,14 @@ import uvicorn
 from click.core import ParameterSource
 
 from code_intel.commands import cli
-from code_intel.extras import has_extra
-from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh
+from code_intel.extras import EXTRA_PACKAGES, LOCAL_SEARCH, has_extra, how_to_add
+from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.current import inputs_digest, matching_revision, mounts
+from code_intel.freshness.options import BuildOptions
+from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
+from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
@@ -63,6 +67,7 @@ from pipeline.fingerprint import (
     BuildManifest,
     _git_rev_parse,
     create_manifest,
+    listed,
     source_states,
 )
 from pipeline.git_head import WorktreeStatus, damaged_branch, no_commit_yet, worktree_status
@@ -171,7 +176,7 @@ def _semantic_search_off_note() -> str:
     if name not in EMBED_MODELS:
         why, step = f"{EMBED_MODEL_ENV}={name!r} is not a supported model", "code-intel models list"
     elif importlib.util.find_spec("fastembed") is None:
-        why, step = "the local embedding library is not installed", "pip install 'fastembed>=0.10,<0.11' && code-intel models pull"
+        why, step = "the local embedding library is not installed", f"{how_to_add(LOCAL_SEARCH)} && code-intel models pull"
     else:
         why, step = f"the model {name} is not downloaded", "code-intel models pull"
     return f"  Semantic search is off: {why} (BM25 and exact-name search work without it).\n  Next: {step}"
@@ -220,7 +225,7 @@ def _ts_source(
 
 @click.command()
 @click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: all of it is built")
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Output KuzuDB path")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Where the graph is written")
 @click.option("--verbose", is_flag=True, default=False, help="Show progress for each stage")
 @click.option("--enrich", is_flag=True, default=False, help="Run Notion + Linear enrichment after graph build")
 @click.option("--full-enrichment", is_flag=True, default=False, help="Force complete re-enrichment (ignore incremental state)")
@@ -236,7 +241,9 @@ def _ts_source(
 @click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
 @click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
+@click.option("--wait", is_flag=True, default=False, help="Wait while another build runs here, instead of ending with exit code 3")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print a JSON summary (progress goes to stderr)")
+@click.option("--for-a-question", is_flag=True, default=False, hidden=True, help="Only what a question waits for")
 @profile_build  # times the whole publication: lock, stage, build, publish
 def build(
     repo: str,
@@ -250,7 +257,9 @@ def build(
     exclude_file: Path | None = None,
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
+    wait: bool = False,
     as_json: bool = False,
+    for_a_question: bool = False,
 ) -> None:
     """Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.
 
@@ -276,12 +285,12 @@ def build(
             require_files(repo_path)
     else:
         initial = worktree_status(repo_path) if incremental else None
-    store = RevisionStore(state_of(db))
+    store = RevisionStore(state_of(db), ours=Path(db).name != DATABASE)
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
         mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
-                                        frontend, exclude, exclude_file, config, no_language, initial)
+                                        frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
 
@@ -311,30 +320,34 @@ def require_files(repo_path: Path) -> None:
 def _publish_build(
     repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
-    config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None,
+    config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None, wait: bool, for_a_question: bool,
 ) -> tuple[str, Revision | None]:
     """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
     (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
-    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial)
+    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial, for_a_question)
               if incremental else None)
     if served is not None:
         return served
-    bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
-        with store.lock():
-            staging = store.stage(seed_from=store.input_dir())
+        with store.lock(wait):
+            before = store.input_dir()  # None: nothing was queryable before this build
+            queryable = BuildManifest.load(before) if before else None
+            # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
+            staging = store.stage(seed_from=before, seed_db=incremental)
             try:
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
-                    exclude, exclude_file, config, no_language,
+                    exclude, exclude_file, config, no_language, for_a_question,
                 )
                 manifest = BuildManifest.load(staging)
+                BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir).save(staging)
                 revision = store.publish(staging, manifest.be_commit_sha if manifest else "")
             except BaseException:
                 store.discard(staging)
                 raise
             record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
-                          incremental=went_incremental, update=not bootstrap, committed=history.committed if history else None)
+                          incremental=went_incremental, update=before is not None, committed=history.committed if history else None,
+                          new_commit=queryable is None or queryable.be_commit_sha != revision.sha)
             store.gc()
     except BuildLocked as exc:
         _fail(f"{exc}.", "try again when it finishes", code=3)
@@ -346,7 +359,7 @@ def _publish_build(
 
 def _stored_graph_serves(
     store: RevisionStore, repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
-    config: Path | None, no_language: tuple[str, ...], verbose: bool, initial: WorktreeStatus | None,
+    config: Path | None, no_language: tuple[str, ...], verbose: bool, initial: WorktreeStatus | None, for_a_question: bool,
 ) -> tuple[str, Revision | None] | None:
     """When a stored graph already is this build's result: the mode and revision ``_publish_build`` reports; else None.
 
@@ -355,7 +368,8 @@ def _stored_graph_serves(
     instead of a build.
     """
     started = time.perf_counter()
-    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial)
+    left: dict[str, str] | None = {} if for_a_question else None
+    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial, left=left)
     if match is None:
         return None
     if match == store.input_dir():
@@ -403,6 +417,7 @@ def _build_into(
     exclude_file: Path | None = None,
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
+    for_a_question: bool = False,
 ) -> tuple[bool, BuildHistory | None]:
     """Build in staging. Return whether the build was incremental and the history it observed."""
     repo_path = Path(repo).resolve()
@@ -414,13 +429,18 @@ def _build_into(
     except ConfigError as exc:
         _fail(str(exc))
     noted().scanner = scan.scanner
+    if for_a_question or incremental:
+        cannot_be_read = read_as_before(Path(db).parent, scan.scanner, mounts(scan, repo_path))
+        for why in cannot_be_read.values() if not for_a_question else ():
+            click.echo(f"  {why}")
     plugins = load_plugins()
     disabled = _disabled_languages(plugins, no_language, scan)
     if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
         from code_intel.workspace_build import build_workspace
 
         build_workspace(scan, repo_path, Path(db), plugins=plugins, disabled=disabled, frontend=frontend,
-                        incremental=incremental, enrich=enrich, verbose=verbose)
+                        incremental=incremental, enrich=enrich, verbose=verbose,
+                        digest=inputs_digest(scan, None, no_language))
         return False, None  # several repositories always build in full
     status = _require_git_repo(repo_path)
     if not status or not status.head:
@@ -438,7 +458,7 @@ def _build_into(
         require_files(frontend_root)
 
     def _say_what_was_left_out() -> None:  # at the end: only the stages know which project files they asked for
-        if not_read := left_out([repo_path, frontend_root], verbose, refused()):
+        if not_read := left_out([repo_path, frontend_root], scan.scanner, verbose, refused()):
             click.echo(f"  {not_read}")
 
     # ── Incremental build (Phase 46) ──
@@ -458,7 +478,8 @@ def _build_into(
                 click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
         try:
-            fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts, history=history)
+            fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts, history=history,
+                               for_a_question=for_a_question)
             if fallback is not None:
                 _log_inc(f"{fallback.reason} -- falling back to full build")
                 said = fallback.said
@@ -483,12 +504,6 @@ def _build_into(
         if verbose:
             elapsed = time.time() - start
             click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
-
-    # Initialize KuzuDB (clean build)
-    from code_intel.db import KuzuAdapter
-
-    adapter = KuzuAdapter(db_path)
-    adapter.drop_and_recreate()
 
     # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──
     from pipeline.build import legacy_plans
@@ -554,13 +569,16 @@ def _build_into(
 
     build_stats = compute_build_stats(graph)
 
-    # ── Persist graph to KuzuDB ──
-    _log("Saving to KuzuDB...")
+    # ── Persist the graph ──
+    from code_intel.db import GraphStore
+
+    _log("Saving the graph...")
     stage("database")
+    db_path.unlink(missing_ok=True)  # in the staging folder: a copy of the graph before, when an update became a full build
+    adapter = GraphStore(db_path)
+    adapter.init_db()
     adapter.bulk_load(graph)
-    if not enrich:
-        # Only enrichment queries the database again. Release its native buffers
-        # before pickle and search allocate their own graph-sized structures.
+    if not enrich:  # only enrichment asks the database again
         adapter.close()
 
     # ── Serialize pickle for incremental builds (Phase 46) ──
@@ -718,9 +736,12 @@ def _build_into(
     manifest_out.checkers, manifest_out.unanswered = checker.answered(graph), checker.unanswered(graph)
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
-    manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())
+    manifest_out.read_files = as_noted(source_states(scan, repo_path, frontend_root, ts.real_paths, noted()), {"": repo_path})
+    manifest_out.as_before = sorted(noted().as_before)
+    keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
+    manifest_out.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
     _say_what_was_left_out()
@@ -733,7 +754,7 @@ _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 @click.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
-@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (env CODE_INTEL_DB)")
+@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database (env CODE_INTEL_DB)")
 @click.option("--repo", envvar="CODE_INTEL_REPO", default=None, help="Repository the graph was built from (env CODE_INTEL_REPO; default: recorded at build time)")
 @click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
 @click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
@@ -752,7 +773,7 @@ def serve(
     # Imported here: fastapi + mcp cost ~0.35-1 s at import, which every other command would pay.
     from code_intel.explorer.app import create_serve_app
 
-    db_path = _validate_db(db)
+    db_path = _validate_db(str(up_to_date(db, repo)))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
     if review_context:  # read by every revision the server loads (code_intel.mcp.flagged)
         os.environ["CODE_INTEL_REVIEW_CONTEXT"] = str(Path(review_context).resolve())
@@ -781,7 +802,7 @@ def serve(
 
 
 @click.command()
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database")
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="Claude model for synthesis")
 @click.option("--recent", is_flag=True, default=False, help="Synthesize all changes since last run")
 @click.argument("scope", required=False)
@@ -794,7 +815,7 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     # Validate the optional 'synthesis' extra and ANTHROPIC_API_KEY before doing any work
 
     if not has_extra("synthesis"):
-        _fail("synthesize needs the optional 'synthesis' extra.", "pip install 'code-intel[synthesis]'")
+        _fail("synthesize needs the optional 'synthesis' extra.", how_to_add(*EXTRA_PACKAGES["synthesis"]))
     if not os.getenv("ANTHROPIC_API_KEY"):
         _fail("ANTHROPIC_API_KEY not set.",
               "export ANTHROPIC_API_KEY=..., or use `code-intel docs` for module docs that need no LLM")
@@ -811,15 +832,15 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     if not recent and not scope:
         _fail("Provide a SCOPE (PR number or commit range) or use --recent.")
 
-    db_path = _validate_db(db)
+    db_path = _validate_db(str(up_to_date(db)))
 
     scope_str = "recent" if recent else scope
     assert scope_str is not None  # guaranteed by validation above
 
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    adapter = KuzuAdapter(db_path)
-    adapter.init_db()
+    adapter = GraphStore(db_path)
+    adapter.init_db(read_only=True)
 
     # Create IntentStore if Pinecone key available (graceful degradation)
     intent_store = None
@@ -997,7 +1018,8 @@ def _report_check(
 @click.command()
 @click.option("--repo", default=".", show_default=True, help="Repository root the graph was built from")
 @click.option("--db", default=None, help="Graph to document (default: <repo>/.code-intel/graph.db)")
-@click.option("--out", default="docs/code-intel", show_default=True, help="Output folder, relative to --repo unless absolute")
+@click.option("--out", default="docs/code-intel", show_default=True,
+              help="Output folder, unless absolute from the top of --repo or, when that is not typed, of the repository one stands in")
 @click.option("--module", "modules", multiple=True, metavar="PATH", type=CODE_OR_FOLDER, help="Only this folder and its subfolders (repeatable)")
 @click.option("--include-tests", is_flag=True, default=False, help="Also write pages for test folders")
 @click.option("--no-git", is_flag=True, default=False, help="Leave out owners and recent changes (no git log)")
@@ -1022,13 +1044,17 @@ def docs(
     from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
 
     repo_path = Path(repo).resolve()
+    # the graph that is typed can be of another repository: it is read there, and what is written goes where one stands
+    typed = click.get_current_context().get_parameter_source("repo") is not ParameterSource.DEFAULT
+    home = repo_path if typed else repository_of(Path.cwd())
+    again = f"code-intel docs --repo {repo}" if home == repo_path else f"code-intel docs --db {db}"
+    out_dir = (home / out).resolve()  # an absolute one is itself
+    if leads_out(home, out):
+        _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"{again} --out {out_dir}, if you want the pages there")
     asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
-    db_path = resolve_graph(asked)
+    db_path = up_to_date(asked)
     if not (graph_dir(db_path) / "graph.pickle").exists():
         _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: {how_to_build(asked, repo_path)}")
-    out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
-    if leads_out(repo_path, out):
-        _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
     opts = DocsOptions(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
         dry_run=dry_run or check,
@@ -1067,7 +1093,7 @@ def docs(
             for rel in rels:
                 click.echo(f"    {label:8s}{rel}")
     if check and result.stale:
-        _fail(f"the docs in {out_dir} are out of date.", f"code-intel docs --repo {repo} --out {out}")
+        _fail(f"the docs in {out_dir} are out of date.", f"{again} --out {out}")
 
 
 @click.command()

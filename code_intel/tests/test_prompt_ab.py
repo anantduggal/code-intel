@@ -9,6 +9,8 @@ import pytest
 
 from eval.review import prompt_ab as ab
 
+pytestmark = pytest.mark.measuring
+
 FRAME = 'You are reviewing ONE unit.\n\n## diff\n    41 +  return None\n\nAnswer each question for this unit, from the code shown:\n1. ...\n{"answers": [], "issues": []}\n'
 BLOCK = "First, name one input whose RESULT differs between base and head.\n\n"
 KEY = '"behaviour_diff": "<one line>", '

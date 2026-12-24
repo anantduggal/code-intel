@@ -25,7 +25,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.gitutil import GitError, run_git
@@ -34,11 +34,9 @@ from code_intel.advanced.losses import losses
 from code_intel.advanced.resolve import SYMBOL_KINDS, NodeInfo, not_found_text, resolution_note, resolve
 from code_intel.advanced.tests_for import is_test_file
 from code_intel.advanced.why import LOG_FORMAT, CommitWhy, parse_log
+from code_intel.db import LINKS, GraphStore
 from code_intel.gitref import BadRef, check_ref
 from code_intel.review.linemap import Diff, FileDiff, LineIndex, parse_unified
-
-if TYPE_CHECKING:
-    from code_intel.db import KuzuAdapter
 
 DEFAULT_SINCE = "30 days ago"
 DEFAULT_MAX_COMMITS = 8
@@ -133,7 +131,7 @@ class ChangesResult:
 
 
 def changes(
-    adapter: KuzuAdapter, target: str = "", since: str = DEFAULT_SINCE, *, repo: str | Path, max_commits: int = DEFAULT_MAX_COMMITS
+    adapter: GraphStore, target: str = "", since: str = DEFAULT_SINCE, *, repo: str | Path, max_commits: int = DEFAULT_MAX_COMMITS
 ) -> ChangesResult:
     """What changed in ``target`` (a symbol, a file, a folder, or "" for the repository) since ``since``."""
     result = ChangesResult(query=target, since=since)
@@ -153,7 +151,7 @@ def changes(
     return result
 
 
-def _fill(adapter: KuzuAdapter, root: Path, result: ChangesResult, max_commits: int) -> None:
+def _fill(adapter: GraphStore, root: Path, result: ChangesResult, max_commits: int) -> None:
     assert result.window is not None and result.area is not None
     window, area = result.window, result.area
     neighbours = _neighbours(adapter, area.node) if area.node else {}
@@ -164,7 +162,7 @@ def _fill(adapter: KuzuAdapter, root: Path, result: ChangesResult, max_commits: 
     result.commits, result.total_commits = _commits(root, window, area, max_commits, moved_from)
 
 
-def _paths(adapter: KuzuAdapter, area: Area, neighbours: dict[str, str]) -> tuple[str, ...]:
+def _paths(adapter: GraphStore, area: Area, neighbours: dict[str, str]) -> tuple[str, ...]:
     """What the diff reads: the area's paths and the files of a symbol's callers and callees (none: everything)."""
     if not area.paths:
         return ()
@@ -249,7 +247,7 @@ def _commit_date(repo: Path, sha: str) -> str:
 # -- the target -----------------------------------------------------------------------------------------------------
 
 
-def read_target(adapter: KuzuAdapter, target: str) -> tuple[Area | None, str]:
+def read_target(adapter: GraphStore, target: str) -> tuple[Area | None, str]:
     """The area ``target`` names: "" the repository, a folder, a file or a symbol; or None and what to say."""
     text = target.strip().removeprefix("./")
     if not text.strip("/"):
@@ -270,8 +268,8 @@ def read_target(adapter: KuzuAdapter, target: str) -> tuple[Area | None, str]:
     return Area("symbol", label, (node.file_path,), node, resolution_note("target", res)), ""
 
 
-def _is_folder(adapter: KuzuAdapter, folder: str) -> bool:
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.file_path STARTS WITH $prefix RETURN n.id LIMIT 1", {"prefix": folder + "/"})
+def _is_folder(adapter: GraphStore, folder: str) -> bool:
+    rows = adapter.query("SELECT id FROM CodeNode WHERE starts_with(file_path, :prefix) LIMIT 1", {"prefix": folder + "/"})
     return bool(rows)
 
 
@@ -289,10 +287,12 @@ def _in_area(node: NodeInfo, area: Area) -> bool:
     return node.file_path == target.file_path and start <= _span(node)[0] <= end
 
 
-def _neighbours(adapter: KuzuAdapter, node: NodeInfo) -> dict[str, str]:
+def _neighbours(adapter: GraphStore, node: NodeInfo) -> dict[str, str]:
     """The symbol's direct callers and callees: id -> "caller" / "callee" (a recursive call is neither)."""
     rows = adapter.query(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' AND (a.id = $id OR b.id = $id) RETURN a.id, b.id",
+        # two questions, not an OR: that would read every link
+        f"SELECT a.id, b.id FROM {LINKS} WHERE r.type = 'CALLS' AND a.id = :id "
+        f"UNION SELECT a.id, b.id FROM {LINKS} WHERE r.type = 'CALLS' AND b.id = :id",
         {"id": node.id},
     )
     out: dict[str, str] = {}
@@ -340,7 +340,7 @@ def _renames(repo: Path, base: str, paths: set[str | None]) -> list[tuple[str, s
     return [(old, new) for old, new in zip(fields[1::3], fields[2::3], strict=False) if old in paths or new in paths]
 
 
-def _touched(adapter: KuzuAdapter, root: Path, diff: Diff) -> list[Changed]:
+def _touched(adapter: GraphStore, root: Path, diff: Diff) -> list[Changed]:
     """Each symbol the diff touches: the added lines in it, and the lines it lost."""
     files = [f for f in diff.files if f.new_path]
     by_file, infos = _symbols_by_file(adapter, [f.new_path or "" for f in files])
@@ -355,7 +355,7 @@ def _touched(adapter: KuzuAdapter, root: Path, diff: Diff) -> list[Changed]:
     return [Changed(infos[i], a, r, _is_new(infos[i], added)) for i, (a, r) in counts.items()]
 
 
-def _symbols_by_file(adapter: KuzuAdapter, paths: list[str]) -> tuple[dict[str, list[NodeInfo]], dict[str, NodeInfo]]:
+def _symbols_by_file(adapter: GraphStore, paths: list[str]) -> tuple[dict[str, list[NodeInfo]], dict[str, NodeInfo]]:
     """The symbols with a line span in ``paths``, by file, and by id."""
     view = as_view(adapter)
     infos = view.infos(view.in_files(paths, SYMBOL_KINDS))

@@ -26,7 +26,6 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from pipeline import repo_files
-from pipeline.scan import tracked_files
 
 _SUFFIXES = (".sh", ".bash", ".zsh", ".yml", ".yaml")
 _NAMES = frozenset({"Makefile", "makefile", "GNUmakefile", "Dockerfile", "Procfile", "justfile", "Justfile"})
@@ -69,11 +68,12 @@ def _refs(repo_path: Path) -> Iterator[tuple[str, str]]:
 
 
 def _commands(text: str) -> Iterator[str]:
-    """Each command of *text*: continuation lines joined, comments dropped, split at ``&&``, ``;``, ``|`` and the
-    like."""
-    text = _COMMENT.sub("", text.replace("\\\r\n", " ").replace("\\\n", " "))
-    for line in text.splitlines():
-        yield from _SEGMENT.split(line)
+    """Each command of *text* that can name a script: continuation lines joined, comments dropped, split at ``&&``, ``;``, ``|``
+    and the like."""
+    for line in text.replace("\\\r\n", " ").replace("\\\n", " ").split("\n"):
+        if ".py" in line:  # hardly any: the others are not taken apart
+            for part in _COMMENT.sub("", line).splitlines():
+                yield from _SEGMENT.split(part)
 
 
 def _script(tokens: list[str]) -> str | None:
@@ -123,7 +123,7 @@ def _launcher_script(args: list[str]) -> str | None:
 def _launchers(repo_path: Path) -> list[str]:
     """Tracked launcher files, at most _MAX_FILES of them; none outside a git repository."""
     try:
-        names = tracked_files(repo_path)
+        names = repo_files.all_files(repo_path)
     except (OSError, subprocess.CalledProcessError):
         return []
     repo_files.look_for(*_NAMES, endings=_SUFFIXES)

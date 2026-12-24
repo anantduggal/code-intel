@@ -11,10 +11,9 @@ adopt one, this hook brings graph answers to the tool they already use. After ea
 Rules this script keeps:
 - **Fast.** Standard library only; it never imports code_intel. It reads the sidecar SQLite index written by
   ``code_intel.agent.grep_index``. Run it as ``python -I -S grep_hook.py --index <path>``.
-- **Never wrong about lines.** A hit is annotated from the graph only when its file still matches the indexed size
-  and mtime, or else its sha1. In an edited file only the enclosing symbol is given, from a fresh parse.
-- **Fresh after rebuilds.** When the graph has been rebuilt since the index was made, a background refresh starts,
-  at most one per 10 minutes. None where a link would lead it out of the index's folder: the answer says so.
+- **Of the code as it is now.** Every indexed file must still have the size and mtime, or else the digest, that the graph saw,
+  and git must hold the same files. Where not, the graph and this index are brought up to date first, and the hook waits
+  for that. When it takes longer than Claude Code waits for a hook, this Grep gets nothing and the next one has it.
 - **Silent when it has nothing to add**, and silent on any error: a hook must never break the agent's Grep.
 - **Bounded output**, at about 3,000 characters.
 
@@ -24,12 +23,17 @@ default.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
 import sqlite3
 import sys
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import subprocess
 
 MAX_HITS = 80  # hit lines examined
 MAX_HIT_LINES = 40  # hit lines annotated
@@ -37,8 +41,18 @@ MAX_CHARS = 3000
 MAX_IDENTS = 3
 MAX_DEFS = 4
 MAX_CALLERS = 8
-MAX_AST_FILES = 3  # edited files given a fresh parse per call
-REFRESH_EVERY_S = 600
+MISSING = "missing"
+WAIT_S = 8  # for an update; ``setup`` gives the hook 10 seconds
+# The tables of the index, which code_intel.agent.grep_index writes. An index names its format by this text, so one with other
+# tables is never read. When a column comes to mean something else, say so here in a comment of the SQL.
+SCHEMA = """
+CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, sha256 TEXT, waited INTEGER);
+CREATE TABLE defs (path TEXT, start INTEGER, end INTEGER, qual TEXT, kind TEXT, sid TEXT);
+CREATE TABLE calls (path TEXT, line INTEGER, caller TEXT, caller_qual TEXT, callee TEXT, callee_path TEXT,
+                    callee_qual TEXT, uncertain INTEGER);
+CREATE TABLE names (name TEXT, sid TEXT, path TEXT, start INTEGER, kind TEXT, n_callers INTEGER);
+"""
 
 HIT = re.compile(r"^(.+?):(\d+):")
 STOP = {
@@ -87,32 +101,52 @@ class Index:
         self.con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         self.meta = dict(self.con.execute("SELECT k, v FROM meta"))
         self.root = root
-        self._fresh: dict[str, bool | None] = {}
+        self._moved: dict[str, bool] = {}
+        # From the folder of the index, so that a project can be moved or copied with both. An index from before holds a whole
+        # path, and lies beside its graph.
+        db = self.meta.get("db", "")
+        self.db = os.path.join(os.path.dirname(os.path.abspath(path)), os.path.basename(db) if os.path.isabs(db) else db)
 
-    def fresh(self, rel: str) -> bool | None:
-        """True: the file matches the graph; False: edited since; None: not a file the graph indexed."""
-        if rel in self._fresh:
-            return self._fresh[rel]
-        row = self.con.execute("SELECT size, mtime_ns, sha1 FROM files WHERE path = ?", (rel,)).fetchone()
-        ok: bool | None
-        if row is None:
-            ok = None
-        else:
-            try:
-                st = os.stat(os.path.join(self.root, rel))
-                if st.st_size != row[0]:
-                    ok = False
-                elif st.st_mtime_ns == row[1]:
-                    ok = True
-                else:
-                    import hashlib
+    def behind(self) -> bool:
+        """Whether the graph was built again, a file changed, came or went, or git names other files, since this index was made. Of the
+        files only those that a question waits for (code_intel.freshness.current.waited_for)."""
+        if self.meta.get("format") != SCHEMA:
+            return True
+        try:
+            built = os.stat(graph_pickle(self.db))
+        except OSError:
+            return True
+        if f"{built.st_size}:{built.st_mtime_ns}" != self.meta.get("graph_stamp"):
+            return True
+        if any(not self._as_read(*row) for row in self.con.execute("SELECT path, size, mtime_ns, sha256 FROM files WHERE waited")):
+            return True
+        return names_digest(with_endings(files_of(self.root), json.loads(self.meta["waits"]))) != self.meta.get("names")
 
-                    with open(os.path.join(self.root, rel), "rb") as fh:
-                        ok = hashlib.sha1(fh.read()).hexdigest() == row[2]
-            except OSError:
-                ok = False
-        self._fresh[rel] = ok
-        return ok
+    def _as_read(self, rel: str, size: int, mtime_ns: int, sha256: str) -> bool:
+        path = os.path.join(self.root, rel)
+        if sha256 == MISSING:  # git names it, and it was not on disk
+            return not os.path.exists(path)
+        try:
+            now = os.stat(path)
+            if now.st_mtime_ns == mtime_ns and now.st_size == size:
+                return True
+            import hashlib
+
+            with open(path, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest() == sha256
+        except OSError:
+            return False
+
+    def holds(self, rel: str) -> bool:
+        """Whether the index knows the lines of the file as it is now."""
+        return self.con.execute("SELECT 1 FROM files WHERE path = ?", (rel,)).fetchone() is not None and not self.moved(rel)
+
+    def moved(self, rel: str) -> bool:
+        """Whether the file was edited since and nobody waits for that, so that its lines stand elsewhere now."""
+        if rel not in self._moved:
+            row = self.con.execute("SELECT path, size, mtime_ns, sha256 FROM files WHERE path = ? AND NOT waited", (rel,)).fetchone()
+            self._moved[rel] = row is not None and not self._as_read(*row)
+        return self._moved[rel]
 
     def enclosing(self, rel: str, line: int):
         return self.con.execute(
@@ -122,54 +156,16 @@ class Index:
 
     def callees(self, rel: str, line: int) -> list[str]:
         return [
-            r[0]
-            for r in self.con.execute(
-                "SELECT DISTINCT callee_qual FROM calls WHERE path = ? AND line = ? ORDER BY callee_qual", (rel, line)
+            callee + (" (uncertain)" if uncertain else "")
+            for callee, uncertain in self.con.execute(
+                "SELECT callee_qual, min(uncertain) FROM calls WHERE path = ? AND line = ? GROUP BY callee_qual ORDER BY callee_qual",
+                (rel, line),
             )
         ]
 
     def n_callers(self, sid: str) -> int:
         r = self.con.execute("SELECT n_callers FROM names WHERE sid = ?", (sid,)).fetchone()
         return int(r[0]) if r else 0
-
-
-def _ast_enclosing(root: str, rel: str, lines: list[int]) -> dict[int, str]:
-    """Fresh innermost def per line, for a file edited since the graph was built. None for one behind a symbolic link:
-    it may lead out of the repository, and this script cannot import what tells (pipeline.scan.leads_out)."""
-    import ast
-
-    path = root
-    for part in rel.split("/"):
-        path = os.path.join(path, part)
-        if os.path.islink(path):
-            return {}
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            tree = ast.parse(fh.read())
-    except (OSError, SyntaxError, ValueError):
-        return {}
-    spans: list[tuple[int, int, str]] = []
-
-    def walk(node, stack):
-        for ch in ast.iter_child_nodes(node):
-            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                q = [*stack, ch.name]
-                first = min([ch.lineno] + [d.lineno for d in ch.decorator_list])
-                spans.append((first, ch.end_lineno or ch.lineno, ".".join(q)))
-                walk(ch, q)
-            else:
-                walk(ch, stack)
-
-    walk(tree, [])
-    out = {}
-    for ln in lines:
-        best = None
-        for a, b, q in spans:
-            if a <= ln <= b and (best is None or a >= best[0]):
-                best = (a, q)
-        if best:
-            out[ln] = best[1]
-    return out
 
 
 def _rel(path: str, cwd: str, root: str) -> str | None:
@@ -199,31 +195,20 @@ def hit_lines(idx: Index, content: str, cwd: str) -> tuple[list[str], dict]:
         if ln not in by_file[rel]:
             by_file[rel].append(ln)
     out: list[str] = []
-    stats = {"hits": n, "annotated": 0, "stale_files": 0, "resolved": 0}
-    ast_files = 0
+    stats = {"hits": n, "annotated": 0, "resolved": 0}
     for rel in order:
-        ok = idx.fresh(rel)
-        if ok is None:
+        if not idx.holds(rel):
             continue
         rows: list[str] = []
-        if ok:
-            for ln in by_file[rel]:
-                enc = idx.enclosing(rel, ln)
-                cal = idx.callees(rel, ln)
-                if enc and enc[2] == ln:
-                    rows.append(f"  {ln}: def {enc[0]} ({idx.n_callers(enc[3])} resolved callers)")
-                elif enc or cal:
-                    where = f"in {enc[0]}" if enc else "module level"
-                    rows.append(f"  {ln}: {where}" + (f" -> calls {', '.join(cal)}" if cal else ""))
-                    stats["resolved"] += bool(cal)
-        else:
-            stats["stale_files"] += 1
-            if ast_files < MAX_AST_FILES:
-                ast_files += 1
-                enc = _ast_enclosing(idx.root, rel, by_file[rel])
-                rows = [
-                    f"  {ln}: in {enc[ln]} (file edited since the graph was built; callee not resolved)" for ln in by_file[rel] if ln in enc
-                ]
+        for ln in by_file[rel]:
+            enc = idx.enclosing(rel, ln)
+            cal = idx.callees(rel, ln)
+            if enc and enc[2] == ln:
+                rows.append(f"  {ln}: def {enc[0]} ({idx.n_callers(enc[3])} resolved callers)")
+            elif enc or cal:
+                where = f"in {enc[0]}" if enc else "module level"
+                rows.append(f"  {ln}: {where}" + (f" -> calls {', '.join(cal)}" if cal else ""))
+                stats["resolved"] += bool(cal)
         if rows:
             out.append(rel)
             out.extend(rows)
@@ -243,19 +228,23 @@ def ident_lines(idx: Index, pattern: str) -> list[str]:
             "ORDER BY t, n_callers DESC, path LIMIT ?",
             (name, MAX_DEFS + 1),
         ).fetchall()
+        rows = [row for row in rows if not idx.moved(row[1])]
         if not rows:
             continue
         total = idx.con.execute("SELECT count(*) FROM names WHERE name = ?", (name,)).fetchone()[0]
-        out.append(f"`{name}`: {total} definition(s) in the graph" + (", showing the first {MAX_DEFS}" if total > MAX_DEFS else ""))
+        out.append(f"`{name}`: {total} definition(s) in the graph" + (f", showing the first {MAX_DEFS}" if total > MAX_DEFS else ""))
         for sid, path, start, kind, n, _t in rows[:MAX_DEFS]:
             qual = sid.rsplit(":", 1)[0][len(path) + 1 :]
-            callers = idx.con.execute(
-                "SELECT caller_qual, path, min(line) FROM calls WHERE callee = ? GROUP BY caller ORDER BY path, min(line) LIMIT ?",
-                (sid, MAX_CALLERS),
-            ).fetchall()
+            found = idx.con.execute(
+                "SELECT caller_qual, path, min(line), uncertain FROM calls c WHERE callee = ? AND uncertain = "  # its first sure call
+                "(SELECT min(uncertain) FROM calls WHERE callee = c.callee AND caller = c.caller) "
+                "GROUP BY caller ORDER BY path, min(line)",
+                (sid,),
+            )
+            callers = list(itertools.islice((row for row in found if not idx.moved(row[1])), MAX_CALLERS))
             line = f"- {path}:{qual} ({kind}, line {start}): {n} resolved caller(s)"
             if callers:
-                line += ": " + "; ".join(f"{cq} ({cp}:{cl})" for cq, cp, cl in callers)
+                line += ": " + "; ".join(f"{cq} ({cp}:{cl}{', uncertain' if doubt else ''})" for cq, cp, cl, doubt in callers)
                 if n > len(callers):
                     line += f"; +{n - len(callers)} more"
             out.append(line)
@@ -288,51 +277,96 @@ def link_beside(index_path: str, lock: str) -> str:
     return folder if os.path.islink(folder) else next(filter(os.path.islink, paths), "")
 
 
-def maybe_refresh(idx: Index, index_path: str) -> str:
-    """Start a background refresh if the graph was rebuilt after the index was made; what to say about it, or ""."""
-    m = idx.meta
-    try:
-        st = os.stat(graph_pickle(m["db"]))
-    except (OSError, KeyError):
-        return ""
-    if f"{st.st_size}:{st.st_mtime_ns}" == m.get("graph_stamp"):
-        return ""
-    lock = os.path.splitext(index_path)[0] + ".refreshing"
-    if link := link_beside(index_path, lock):
-        return f"(the graph was rebuilt, but not this index, because {link} is a link: caller counts may lag)"
-    refreshing = "(the graph was rebuilt; this index is refreshing, so caller counts may lag)"
-    try:
-        if time.time() - os.stat(lock).st_mtime < REFRESH_EVERY_S:
-            return refreshing
-    except OSError:
-        pass
+def files_of(root: str) -> list[str]:
+    """The project's files as code_intel.pipeline's scan lists them: those that git holds, and new ones that it does not ignore.
+    None where git gives no answer."""
     import subprocess
 
+    ask = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]  # no program of the project's
     try:
-        with open(lock, "w") as fh:
-            fh.write(str(os.getpid()))
-        subprocess.Popen(
-            [
-                sys.executable,  # this one, never a program that a file in the repository names
-                "-P",
-                "-m",
-                "code_intel.agent.grep_index",
-                "--db",
-                m["db"],
-                "--repo",
-                m["root"],
-                "--out",
-                index_path,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            cwd=os.path.dirname(index_path) or ".",
-        )
+        said = subprocess.run(ask, cwd=root, capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return sorted({os.fsdecode(name) for name in said.split(b"\0") if name})
+
+
+def with_endings(names: list[str], endings: list[str] | None) -> list[str]:
+    return names if endings is None else [name for name in names if os.path.splitext(name)[1] in endings]
+
+
+def names_digest(names: list[str]) -> str:
+    import hashlib
+
+    return hashlib.sha256(b"\0".join(map(os.fsencode, names))).hexdigest()
+
+
+def hold(lock: str) -> int | None:
+    """The lock of the update, or None while another one has it. The system keeps it for as long as a process has the file open,
+    and gives it back however that one ends, so nobody has to find out whether an update is still alive."""
+    held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(held, 1 << 20, os.SEEK_SET)  # behind what is written in it, which others read
+            msvcrt.locking(held, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        return ""
-    return refreshing
+        os.close(held)
+        return None
+    return held
+
+
+def _begin(command: list[str], held: int, folder: str) -> subprocess.Popen[bytes]:
+    """Start the update and give it the lock. On Windows a lock cannot be given: there the update takes it as its first step, and
+    ends when another one was faster."""
+    import subprocess
+
+    os.ftruncate(held, 0)
+    nowhere, given = subprocess.DEVNULL, () if os.name == "nt" else (held,)
+    return subprocess.Popen(command, stdin=nowhere, stdout=nowhere, stderr=nowhere, start_new_session=True, cwd=folder, pass_fds=given)
+
+
+def bring_up_to_date(idx: Index, index_path: str) -> bool:
+    """Have the graph and this index brought up to date with the files, and wait. Whether they are. One that takes longer goes on
+    for the next Grep, and Greps that run together share one."""
+    lock = os.path.splitext(index_path)[0] + ".refreshing"
+    if "db" not in idx.meta or link_beside(index_path, lock):
+        return False
+    until = time.monotonic() + WAIT_S
+    command = [sys.executable, "-P", "-m", "code_intel.agent.grep_index"]  # this one, never a program that a file names
+    command += ["--db", idx.db, "--out", index_path]
+    update, waited = None, False
+    try:
+        while True:
+            held = hold(lock) if update is None or update.poll() is not None else None
+            if held is not None:  # nobody updates: it is done, was ended before its end, or nobody has begun
+                try:
+                    if not Index(index_path, idx.root).behind():
+                        return True
+                    if waited and os.fstat(held).st_size:  # it says that it failed
+                        return False
+                    update = _begin(command, held, os.path.dirname(lock) or ".")
+                finally:
+                    os.close(held)
+            waited = True
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.02)
+    except OSError:
+        return False
 
 
 def annotate(data: dict, index_path: str) -> tuple[str, dict]:
@@ -346,10 +380,11 @@ def annotate(data: dict, index_path: str) -> tuple[str, dict]:
     # realpath: on macOS /var is /private/var, and the hook's cwd and CLAUDE_PROJECT_DIR may spell it differently
     cwd = os.path.realpath(data.get("cwd") or os.getcwd())
     root = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or cwd)
-    if root != cwd and not cwd.startswith(root + os.sep):
-        root = cwd
     idx = Index(index_path, root)
-    behind = maybe_refresh(idx, index_path)
+    if idx.behind():
+        if not bring_up_to_date(idx, index_path):
+            return "", {"behind": True}
+        idx = Index(index_path, root)
     mode = tr.get("mode") or ti.get("output_mode") or "files_with_matches"
     parts: list[str] = []
     stats: dict = {"mode": mode}
@@ -369,8 +404,6 @@ def annotate(data: dict, index_path: str) -> tuple[str, dict]:
         parts.extend(il)
     if not parts:
         return "", stats
-    if behind:
-        parts.append(behind)
     text = "\n".join(parts)
     if len(text) > MAX_CHARS:
         text = text[: MAX_CHARS - 40].rsplit("\n", 1)[0] + "\n(code-intel annotations truncated)"

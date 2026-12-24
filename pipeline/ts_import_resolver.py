@@ -6,11 +6,12 @@ Each import is looked up in the files it can name; no name is searched for acros
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_files import frontend_files
@@ -55,9 +56,10 @@ def resolve_ts_imports(
     modules = LOADED[frontend_root.resolve()] = module_resolver(graph, frontend_root)
 
     before = graph.edge_count
+    exports = _Exports(graph, modules)
     for node in frontend_files(graph, changed_files):
         if node.metadata and "imports" in node.metadata:
-            _link_imports(graph, node, node.metadata["imports"], modules)
+            _link_imports(graph, node, node.metadata["imports"], modules, exports)
     logger.info("TS import resolver created %d edges", graph.edge_count - before)
 
     return graph
@@ -65,11 +67,15 @@ def resolve_ts_imports(
 
 class _Specifier(TypedDict):
     name: str
+    at: NotRequired[list[int]]  # where it is written: [line, column]
     type_only: NotRequired[bool]
+    default: NotRequired[bool]  # ``import Home from './x'``: the name is this file's own
 
 
 class _Import(TypedDict):
     source: str
+    whole: NotRequired[bool]  # used other than by the names of its exports
+    at: NotRequired[list[int]]  # where the module is written
     type_only: NotRequired[bool]
     specifiers: NotRequired[list[_Specifier]]
     reexport: NotRequired[bool]
@@ -77,11 +83,43 @@ class _Import(TypedDict):
     loaded_by: NotRequired[str]
 
 
+class _Exports:
+    """What the files of a graph export."""
+
+    def __init__(self, graph: KnowledgeGraph, modules: ModuleResolver) -> None:
+        self._graph, self._modules = graph, modules
+        self.default: dict[str, str] = {}
+        self._of: dict[str, set[str]] = defaultdict(set)
+        for node in graph.iter_nodes():
+            marks = node.metadata or {}
+            if node.kind == NodeKind.METHOD:  # it carries the marks of its class
+                continue
+            if marks.get("default_export"):
+                self.default[node.file_path] = node.id
+            if marks.get("exported"):
+                self._of[node.file_path].add(node.id)
+
+    def every(self, file: str) -> set[str]:
+        """All that a file exports, with what ``export * from`` passes on."""
+        reached, todo = {file}, [file]
+        while todo:
+            path = todo.pop()
+            node = self._graph.get_node(f"{path}:{Path(path).name}:File")
+            for item in (node.metadata or {}).get("imports", ()) if node is not None else ():
+                if item.get("reexport") and not item.get("specifiers"):
+                    found = self._modules.resolve(item["source"], path.removeprefix("frontend/"), None)
+                    if found is not None and (passed := f"frontend/{found.path}") not in reached:
+                        reached.add(passed)
+                        todo.append(passed)
+        return set().union(*(self._of.get(path, ()) for path in reached))
+
+
 def _link_imports(
     graph: KnowledgeGraph,
     node: Node,
     imports: list[_Import],
     modules: ModuleResolver,
+    exports: _Exports,
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
@@ -99,25 +137,40 @@ def _link_imports(
         if resolved.guess:
             marks["guess"] = True
         metadata = {"resolution_method": resolved.how, "source_specifier": specifier, **marks}
+        destination = f"{target}:{Path(target).name}:File"
+        edge = Edge(source, destination, EdgeType.IMPORTS, confidence, metadata | ({"call_at": item["at"]} if "at" in item else {}))
         if target not in seen:
-            destination = f"{target}:{Path(target).name}:File"
-            seen[target] = Edge(source, destination, EdgeType.IMPORTS, confidence, dict(metadata))
-            graph.add_edge(seen[target])
+            seen[target] = edge
+            graph.add_edge(edge)
         else:
+            add_places(seen[target], edge)
             seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
             # What another import of the same file uses can still have come by a guess.
             seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
+        if target in exports.default and _takes_the_default(item):
+            used.add(exports.default[target])
+        if item.get("whole"):
+            used |= exports.every(target)
         for spec in item.get("specifiers", []):
             symbol = _find_symbol_in_file(spec["name"], target, graph)
             if symbol is None:
                 continue
             is_type = spec.get("type_only", False) or item.get("type_only", False)
             kind = EdgeType.USES_TYPE if is_type else EdgeType.IMPORTS
-            graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata}))
+            place = {"call_at": spec["at"]} if "at" in spec else {}
+            graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata, **place}))
             if not is_type:
                 used.add(symbol)
     kept = {key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}
     node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
+
+
+def _takes_the_default(item: _Import) -> bool:
+    """Whether an import may use what the module exports as its default. The importer calls it as it likes, so no name says it:
+    ``import Home from './x'``, ``export { default } from './x'``, ``import * as x``, and ``import('./x')``, which gives the whole module."""
+    specifiers = item.get("specifiers", [])
+    whole = item.get("loaded_by") == "import" or (not specifiers and "loaded_by" in item)
+    return whole or any(spec.get("default") or spec["name"] == "default" or spec["name"].startswith("* as ") for spec in specifiers)
 
 
 def imports_that_move(graph: KnowledgeGraph, before: list[Node], now: list[Node], frontend_root: Path) -> set[str]:

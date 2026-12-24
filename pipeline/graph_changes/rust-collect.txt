@@ -1,0 +1,1 @@
+Rust uses the resolved iterator element type for collect placeholders in call expressions.

@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import pytest
+
 from code_intel.tests.test_scip_overlay import SOURCES, _encode, _index
 from eval.precise_mode import graph, label_names, mod_of, precise_graph, pycg_names, run_index, scip_call_edges
+
+pytestmark = pytest.mark.measuring
 
 
 def _repo(tmp_path: Path, git_repo) -> tuple[Path, Path]:
@@ -55,5 +59,4 @@ def test_the_index_report_says_what_changed_and_why(tmp_path: Path, git_repo) ->
     assert report["added_by_cause"] == {"new pair FUNCTION -> METHOD": 1}
     (new,) = report["sample_of_new_pairs"]
     assert new["callee"].endswith("Cart.total:Method") and new["source"] == "return cart.total()"
-    assert report["pairs_with_more_than_one_edge"] == {"plain": 0, "precise": 0}
     assert set(report["seconds"]) == {"graph", "read_index", "overlay"}

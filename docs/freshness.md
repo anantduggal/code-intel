@@ -13,18 +13,46 @@ code-intel keeps the graph current as the code changes, without blocking the age
   graphs/.staging-*/         # a build in progress (never read)
   build.lock                 # one build at a time
   freshness.jsonl            # one record per publish (see "Freshness SLO")
+  .gitignore                 # "*": git leaves the folder out; nothing in it is meant to be committed
 ```
 
 - `<rev>` is `<UTC timestamp>-<commit sha12>`. The 3 newest revisions are kept, and CURRENT is never removed.
 - A build that fails publishes nothing, and the previous revision stays current.
-- A second build while one is running exits with code **3** ("another build is running"). A post-merge hook or a watcher can treat that as "already catching up".
+- A second build while one is running exits with code **3** ("another build is running"), or waits for its end with `--wait`. A post-merge hook or a watcher can treat that as "already catching up".
 - Servers (`code-intel serve`, and the stdio server `python -P -m code_intel.mcp.server`) open the graph read-only, so builds never wait for them.
 - Any code that reads a graph goes through `resolve_graph()` / `graph_dir()` (`code_intel/freshness/revisions.py`), never `Path(db).parent`.
 
 Why revisions and a pointer, and what lost: [decision 0040](decisions/0040-published-graph-revisions.md).
-- Each server checks CURRENT on every request, and every 50 ms on a watcher thread; each check costs one `stat` (about 5 µs). When CURRENT has moved, the server loads the new revision and swaps it in. The watcher usually does this before any request asks, so the first answer after a build does not pay the load. A request that arrives while the load runs waits for it and gets the new revision's answer. Requests already running finish on the revision they started with. No restart is needed.
+- Each server follows what others publish, too: it checks CURRENT on every request, and every 50 ms on a watcher thread; each check costs one `stat` (about 5 µs). When CURRENT has moved, the server loads the new revision and swaps it in. The watcher usually does this before any request asks, so the first answer after a build does not pay the load. A request that arrives while the load runs waits for it and gets the new revision's answer. Requests already running finish on the revision they started with. No restart is needed.
 - A state directory from before revisions (files directly in `.code-intel/`) is read as it is, and the first build migrates it.
 - `--db FOLDER/graph.db` keeps its state in that folder. Any other name has a state directory of its own beside it (`one.db.code-intel/` for `one.db`), so a folder can hold the graphs of several projects.
+
+## A question brings the graph up to date
+
+Every question of the command line (`callers`, `impact`, `where`, `dead`, `diff-impact`, `trace`, `why`, `tests-for`, `prepush`,
+`docs` and the others with `--db`), every tool call and resource of a server, and every request of the explorer first compares the
+graph with the files. Nothing differs: it answers. Something does, a saved
+edit, another branch, a new commit: it updates the graph as `build --incremental` does, with the options of the last build, and
+then answers. On the command line a line on stderr says so.
+
+**It waits for edits in Python, TypeScript and JavaScript.** In Go, Rust, Java, Kotlin, C and C++ an update still takes long, so after
+an edit there it answers from the last build as before, and names the changed file on stderr. `code-intel build --incremental` brings
+it in. In a project that has such files, it also leaves everything else that needs a build of the whole graph to the next build: a
+change of `go.mod` or `pyproject.toml`, a commit in which no Python, TypeScript or JavaScript changed.
+
+- Another build runs: the question waits for it and compares again.
+- A server has the update run in a process of its own and serves other requests meanwhile. Questions that wait together share one
+  comparison. An update that fails is told in the answer, and no older answer is given in its place.
+- No graph yet: the first question builds one, in `~/.cache/code-intel/graphs/` (or under `$XDG_CACHE_HOME`), so nothing is
+  created in a project that has no `.code-intel/`. `code-intel build` makes the project's own, which is used from then on. The
+  graphs of projects that are gone, such as a removed worktree, are deleted there. A server starts without a graph and lists its
+  tools at once.
+- A graph beside which you may not write (a read-only folder, a link that several worktrees share) is brought up to date in that
+  same folder of yours, for the project you ask in. Where your home cannot be written either, it is a temporary folder.
+- A project that was moved or copied with its `.code-intel/` is asked for its own files.
+- A graph whose project is not on this machine has nothing to compare with, and answers as it was built; `--repo` says where the
+  project is now. The same holds where git gives no answer, and for a revision that `--db` names by its own path
+  (`graphs/<rev>/graph.db`).
 
 ## Incremental builds
 
@@ -51,7 +79,9 @@ code-intel status [--repo .] [--db .code-intel/graph.db] [--json] [--max-lag SEC
 - how many commits behind it is, and how long the oldest commit missing from the graph has waited;
 - the Layer-2 state (`complete` or `pending`);
 - whether a build is running;
-- the p50/p95 time from commit to queryable graph, and of build time, over the last 20 updates. The first build of
-  a state directory is not an update: its lag is the age of the checkout, so it is logged but not counted.
+- the p50/p95 build time over the last 20 updates, and for those that brought a new commit, the p50/p95 time from the
+  moment the commit reached this checkout (by a commit, pull, switch or clone, as git's log of HEAD has it) until the
+  graph had it. An edit without a commit has a build time only. The first build of a state directory is not an update,
+  so it is logged but not counted.
 
 Exit codes: **1** when there is no graph, and **4** with `--max-lag` when the graph is behind for longer than that. CI jobs and monitors can enforce the SLO with them.

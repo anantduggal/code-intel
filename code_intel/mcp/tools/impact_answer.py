@@ -6,31 +6,40 @@ The traversal is ``impact._batch_bfs`` (reverse CALLS, confidence tiers); this m
 2. the production code affected, most certain first (then the fewest hops), grouped by file, with names that the
    other tools accept back;
 3. the tests to run, as files;
-4. how complete the answer is: "no callers found" is not proof of safety, and a depth that was asked for makes it a lower bound.
+4. how complete the answer is: "no callers found" is not proof of safety, and a depth that was asked for leaves farther callers out.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
+from code_intel.constants import NodeKind
+from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, called_through
-from code_intel.mcp.formatting import qualified_name_of, stable_key
+from code_intel.mcp.formatting import format_places, qualified_name_of, stable_key
+from code_intel.mcp.room import Place, Room
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _seed_members, callees_by_depth, surest_first, through_text
+from code_intel.mcp.tools.impact import (
+    _seed_members,
+    _surest_and_nearest,
+    callees_by_depth,
+    through_text,
+    who_reaches,
+)
 from search.symbols import looks_like_test_path
 from search.text_repr import resolve_source_path
 
-#: Production symbols and test files listed by default; include=["all"] lists every symbol and test.
-_DEFAULT_SHOWN = 15
-_DEFAULT_TEST_FILES = 10
 #: Callees by depth: deepest walk, most listed, and lines of each callee's code shown.
 MAX_CALLEE_DEPTH = 3
 _CALLEES_SHOWN = 30
 _CODE_LINES = 3
+#: What an answer without a user says of the risk. No graph knows every call.
+UNSEEN = "Risk unknown, not zero: calls through dynamic dispatch, callbacks, reflection, strings or code outside this index are not seen."
+#: Of a row, the ones it uses on the way that are named.
+_WAYS_SHOWN = 4
 
 
 def _n(count: int, word: str) -> str:
@@ -67,31 +76,52 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
         return adapter.more_callers(frontier, seen)
     frontier = [*frontier, *called_through(frontier, StoredFits(adapter))]
     rows = adapter.query(
-        "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'CALLS' RETURN DISTINCT c.id",
+        f"SELECT DISTINCT a.id FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'CALLS'",
         {"ids": frontier},
     )
     return any(r[0] not in seen for r in rows)
 
 
-def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> list[str]:
-    """The symbols, each with its line and how sure it is affected, under their files, in the order given. Of test code,
-    with the tests in it (*cases*), what is no test says so, and a file is only the heading."""
-    by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> list[tuple[str, list[Place]]]:
+    """The symbols, each with its line and how sure it is affected, in the order given: a text for each, and its place. The first of a
+    file stands under the file's name. Of test code, with the tests in it (*cases*), what is no test says so, and a file is only that
+    name."""
+    blocks: list[tuple[str, list[Place]]] = []
+    under = None
     for s in symbols:
-        by_file[s["file_path"]].append(s)
-    lines: list[str] = []
-    for path, syms in by_file.items():
-        lines.append(f"{path}")
-        for s in syms:
-            if cases is not None and s["kind"] == "File":
-                continue
+        path = s["file_path"]
+        lines = [path] if path != under else []
+        under = path
+        if cases is None or s["kind"] != "File":
             direct = "direct caller" if s["via"] == "CALLS" else "uses it directly"
-            how = direct if s["depth"] == 1 else f"{s['depth']} hops"
+            how = direct if s["depth"] == 1 else f"{s['depth']} hops{_via(s)}"
+            how += f" at {places}" if (places := format_places(s.get("called_at", []))) else ""
             how += f", {through_text(s['through'])}" if "through" in s else ""
             line = f":{s['start_line']}" if s["start_line"] is not None else ""
+            how += ", possible" if s.get("possible") else ""
             helper = ", no test itself" if cases is not None and s["id"] not in cases else ""
             lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {_TIER_WORDS[s['tier']]} ({how}{helper})")
-    return lines
+        if lines:
+            blocks.append(("\n".join(lines), [(path, s["start_line"] or 1)]))
+    return blocks
+
+
+def _together(symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The symbols of each file together, the files in the order of their first one."""
+    files = {path: n for n, path in enumerate(dict.fromkeys(s["file_path"] for s in symbols))}
+    return sorted(symbols, key=lambda s: files[s["file_path"]])
+
+
+def _via(row: dict[str, Any]) -> str:
+    """Whom a row beyond the first step uses on the way, each with where it stands and the lines where it is used."""
+    ways = []
+    for on, places in row.get("next", ())[:_WAYS_SHOWN]:
+        path, _, _ = on["id"].partition(":")
+        line = f":{on['start_line']}" if on.get("start_line") is not None else ""
+        at = format_places([place[:2] for place in places])
+        ways.append(f"`{qualified_name_of(on['id'])}` [{path}{line}]{f' at {at}' if at else ''}")
+    left = len(row.get("next", ())) - len(ways)
+    return f" via {', '.join(ways)}{f' and {left} more' if left > 0 else ''}" if ways else ""
 
 
 def format_impact_answer(
@@ -108,12 +138,11 @@ def format_impact_answer(
     target = qualified_name_of(node_id, row[1])
     loc = f"{row[3]}:{row[4]}" if row[4] is not None else row[3]
 
-    tiers = _batch_bfs(adapter, node_id, max_depth)
-    affected = [dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]]
+    affected, shape = who_reaches(node_id, adapter, max_depth)
     prod = [s for s in affected if not _is_test(s, symbols)]
     tests = [s for s in affected if _is_test(s, symbols)]
     cases = [s for s in tests if _is_case(s, adapter)]
-    prod.sort(key=surest_first)
+    prod.sort(key=_surest_and_nearest)
     nearest: dict[str, tuple] = {}  # test file -> its closest test's key: the files to run, nearest first
     for s in tests:
         key = stable_key(s)
@@ -124,49 +153,86 @@ def format_impact_answer(
     files = {s["file_path"] for s in prod}
 
     parts: list[str] = [staleness_header] if staleness_header else []
-    if not affected:
-        parts.append(f"## Changing `{target}` [{loc}]: no callers found\n")
-        parts.append(
-            "Risk unknown, not zero: calls through dynamic dispatch, callbacks, reflection, strings or code outside "
-            "this index are not seen. Check with `grep -rn` before assuming it is safe."
-        )
+    if not affected and not shape:
+        users = "nobody found that sets or reads it" if node_id.endswith(f":{NodeKind.FIELD}") else "no callers found"
+        parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
+        parts.append(f"{UNSEEN} Check with `grep -rn` before assuming it is safe.")
         return "\n".join(parts)
 
     held = f"{_n(len(cases), 'test')} in {_n(len({s['file_path'] for s in cases}), 'file')}"
     if not cases:
         held = f"test code in {_n(len(test_files), 'file')}" if test_files else "no tests"
-    parts.append(f"## Changing `{target}` [{loc}] affects {_n(len(prod), 'symbol')} in {_n(len(files), 'file')}" + f", and {held}\n")
+    possible = sum(s.get("possible", False) for s in prod)
+    doubt = f", {possible} of them only possible" if possible else ""
+    parts.append(f"## Changing `{target}` [{loc}] affects {_n(len(prod), 'symbol')} in {_n(len(files), 'file')}{doubt}, and {held}\n")
 
-    everything = include is not None and "all" in include
-    shown = prod if everything else prod[:_DEFAULT_SHOWN]
-    parts += _by_file(shown)
-    depth = f", max_depth={max_depth}" if max_depth is not None else ""
-    all_of_it = f'`impact(symbol="{node_id}"{depth}, include=["all"])`'
-    if len(prod) > len(shown):
-        parts.append(f"… {_n(len(prod) - len(shown), 'more production symbol')}: {all_of_it}")
-
+    tested = sorted(tests, key=lambda s: (order[s["file_path"]], stable_key(s)))
+    of_prod, of_tests = _by_file(_together(prod)), _by_file(tested, {s["id"] for s in cases})
+    everything = (include is not None and "all" in include) or sum(len(block) + 1 for block, _ in [*of_prod, *of_tests]) <= Room().left
+    last = [*_only_its_shape(shape), *_beyond(node_id, adapter, max_depth, affected)]
+    if everything and affected:
+        far = "to the end" if max_depth is None else f"up to {_n(max_depth, 'step')}"
+        parts.append(f"All that the graph has {far}, tests among it. Each row beyond the first step names whom it uses on the way (via).\n")
+    if not everything:  # as much as an answer holds, the surest and nearest first, and the rest by file and line
+        return "\n".join([*parts, *_in_room(_by_file(prod), of_tests, test_files), *last])
+    parts += [block for block, _ in of_prod]
     if test_files:
-        listed = test_files if everything else test_files[:_DEFAULT_TEST_FILES]
-        parts.append(f"\nTests to run ({_n(len(test_files), 'file')}): {', '.join(listed)}")
-        if everything:
-            parts += _by_file(sorted(tests, key=lambda s: (order[s["file_path"]], stable_key(s))), {s["id"] for s in cases})
-        else:
-            left = [_n(len(test_files) - len(listed), "more test file")] if len(test_files) > len(listed) else []
-            left += [f"{_n(len(cases), 'test')} by file and line"] if cases else []
-            parts += [f"… {', and '.join(left)}: {all_of_it}"] if left else []
+        parts += [f"\nTests to run ({_n(len(test_files), 'file')}): {', '.join(test_files)}", *(block for block, _ in of_tests)]
+    return "\n".join(parts + last)
 
+
+def _only_its_shape(rows: list[dict[str, Any]]) -> list[str]:
+    """Those that need the signature alone, by file."""
+    if not rows:
+        return []
+    blocks: list[tuple[str, list[Place]]] = []
+    under = None
+    for row in rows:
+        at = format_places([place[:2] for place in row["called_at"]])
+        path, line = row["file_path"], f":{row['start_line']}" if row["start_line"] is not None else ""
+        heading = f"{path}\n" if path != under else ""
+        under = path
+        blocks.append((f"{heading}- `{qualified_name_of(row['id'], row['name'])}`{line}{f' at {at}' if at else ''}", [(path, row["start_line"] or 1)]))
+    head = (
+        f"\n{_n(len(rows), 'place')} only need{'s' if len(rows) == 1 else ''} its shape and run{'s' if len(rows) == 1 else ''} nothing: a value is "
+        "taken as an interface there, or a type implements one. A changed signature breaks it:"
+    )
+    return [head, *Room().show(blocks, "impact")]
+
+
+def impact_of_each(
+    asked: str, ids: list[str], adapter: Any, max_depth: int | None, staleness_header: str, symbols: Any, include: list[str] | None
+) -> str | None:
+    """One answer for a name of several symbols, each under a heading of its own. None where all of them have no room in it."""
+    told, room = [f"`{asked}` names {len(ids)} symbols, each under a heading of its own."], Room().left
+    for node_id in ids:
+        told.append(format_impact_answer(node_id, adapter, max_depth, symbols=symbols, include=include))
+        room -= len(told[-1])
+        if room < 0:
+            return None
+    return staleness_header + "\n\n".join(told)
+
+
+def _in_room(of_prod: list[tuple[str, list[Place]]], of_tests: list[tuple[str, list[Place]]], test_files: list[str]) -> list[str]:
+    """The production symbols and the tests as far as there is room, the nearest first, and the rest by file and line."""
+    room = Room()
+    parts = room.show(of_prod, "impact")
+    if test_files:
+        parts += [f"\nTests to run ({_n(len(test_files), 'file')}):", *room.show(of_tests, "impact")]
+    return parts
+
+
+def _beyond(node_id: str, adapter: Any, max_depth: int | None, affected: list[dict[str, Any]]) -> list[str]:
+    """That there is more, where a depth was asked for and callers stand beyond it."""
     if max_depth is None:
-        return "\n".join(parts)
+        return []
     # Code that builds the object is "direct" but was found one hop further, so at 2 hops its callers were not searched.
     last = (1, 2) if max_depth == 2 else (max_depth,)
     deepest = [s["id"] for s in affected if s["depth"] in last]
     searched = {node_id, *_seed_members(adapter, node_id), *(s["id"] for s in affected)}
     if _more_callers_beyond(adapter, deepest, searched):
-        parts.append(
-            f"\nLower bound: the search stopped at {max_depth} hops and there are callers beyond; "
-            f'`impact(symbol="{node_id}")` searches to the end.'
-        )
-    return "\n".join(parts)
+        return [f"\nUsers farther away than {_n(max_depth, 'step')} are left out, as asked."]
+    return []
 
 
 def _code_lines(roots: dict[str, Path], file_path: str, start_line: int | None, cache: dict[str, list[str]]) -> list[str]:

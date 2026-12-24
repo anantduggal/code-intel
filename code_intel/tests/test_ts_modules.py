@@ -3,7 +3,7 @@
 import json
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -325,6 +325,26 @@ def test_a_guessed_entry_gives_possible_links_only(tmp_path: Path) -> None:
         assert links == {("run", "helper"): 1.0, ("main", "run"): 1.0 if sure else 0.5}
 
 
+def test_what_a_guessed_entry_holds_is_only_possibly_used(tmp_path: Path) -> None:
+    """``made`` depends on ``run`` as surely as the file calls it, and a constant is no surer than a function."""
+    files = {
+        "package.json": '{"workspaces": ["p", "app"]}',
+        "p/package.json": '{"name": "p", "main": "./dist/index.js"}',
+        "p/src/index.ts": "export const LIMIT = 3\nexport function run() { return LIMIT }\n",
+        "app/package.json": '{"name": "app", "dependencies": {"p": "*"}}',
+        "app/use.ts": 'import { LIMIT, run } from "p"\nexport const made = run()\nexport function main() { return LIMIT }\n',
+    }
+    for told, sure in (({}, False), ({"p/tsconfig.json": '{"include": ["src"]}'}, True)):
+        g = build_graph(tmp_path / str(sure), {**files, **told})
+        links = {
+            (e.source_id.split(":")[1], e.target_id.split(":")[1]): e.confidence
+            for e in g.iter_edges()
+            if e.type in (EdgeType.CALLS, EdgeType.REFERENCES)
+        }
+        through = 1.0 if sure else 0.5
+        assert links == {("run", "LIMIT"): 1.0, ("use.ts", "run"): through, ("made", "run"): through, ("main", "LIMIT"): through}
+
+
 @pytest.mark.parametrize("first", ["by_name", "by_path"])
 def test_an_import_is_a_guess_only_where_it_goes_through_the_entry(tmp_path: Path, first: str) -> None:
     """The same function by the package's name, by the path of its file, and through a file that has it by the name."""
@@ -480,6 +500,34 @@ def test_the_nearest_package_file_says_what_its_own_names_mean(tmp_path: Path) -
         "map/deep/entry.js": None,
     }
     assert _answers(_resolver(tmp_path, files), "map/deep/entry.js", ["#util"]) == ["map/util.js"]
+
+
+class _Counted(set[str]):
+    """Folders that count how many of them somebody goes through."""
+
+    seen = 0
+
+    def __iter__(self) -> Iterator[str]:
+        for folder in super().__iter__():
+            self.seen += 1
+            yield folder
+
+
+def test_the_source_of_an_entry_is_not_looked_for_in_all_folders_of_the_project(tmp_path: Path) -> None:
+    """300 packages, and none says from where its ``dist`` is built. A package may have hundreds of entries, and each is asked for by itself."""
+    files: dict[str, object] = {
+        "package.json": {"workspaces": ["packages/*", "app"], "name": "root"},
+        "app/package.json": {"name": "app", "dependencies": {f"p{n}": "*" for n in range(300)}},
+        "app/use.ts": None,
+    }
+    for n in range(300):
+        files[f"packages/p{n}/package.json"] = {"name": f"p{n}", "main": "./dist/index.js"}
+        files[f"packages/p{n}/code/index.ts"] = files[f"packages/p{n}/code/deep/other.ts"] = None
+    modules = _resolver(tmp_path, files)
+    assert _answers(modules, "app/use.ts", ["p0"]) == ["packages/p0/code/index.ts"]  # reads the workspace, once for all
+    modules.folders = counted = _Counted(modules.folders)
+    assert _answers(modules, "app/use.ts", ["p7", "p250"]) == ["packages/p7/code/index.ts", "packages/p250/code/index.ts"]
+    assert counted.seen == 0
 
 
 @pytest.mark.parametrize("covers", [{}, {"baseUrl": "."}, {"paths": {"*": ["./types/*"]}}], ids=["nothing", "baseUrl", "alias"])

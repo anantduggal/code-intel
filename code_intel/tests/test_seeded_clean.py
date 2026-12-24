@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from eval.review import seeded
+
+pytestmark = pytest.mark.measuring
 
 
 def clean(sha, *severities):

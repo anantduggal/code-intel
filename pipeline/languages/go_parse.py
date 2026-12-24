@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Generator, Iterator
+from typing import TYPE_CHECKING, TypeAlias, TypeVar
 
 from pipeline.languages.engine import Grammar, text
 from pipeline.languages.go_types import type_param_nodes
@@ -15,6 +15,32 @@ if TYPE_CHECKING:
 _TOKEN = re.compile(  # Go spec, "Comments", "Rune literals" and "String literals": what stands in one is no code
     rb"""//[^\n]*|/\*.*?\*/|`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'|\bnew(?=\s*\()|[()]""", re.S
 )
+
+
+_Answer = TypeVar("_Answer")
+# a function that asks others like it, or itself, by `yield` and goes on with their answer
+Asking: TypeAlias = Generator["Asking[_Answer]", _Answer, _Answer]
+
+
+def settled(asking: Asking[_Answer]) -> _Answer:
+    """The answer of such a function. Its questions wait in a list and not on Python's stack, so an expression may be as deep as it
+    likes: generated code writes a text as a sum of thousands of lines, and each `+` holds the ones before it."""
+    waiting: list[Asking[_Answer]] = []
+    given: list[_Answer] = []  # the answer to the last question, until it is handed on
+    question: Asking[_Answer] | None = asking
+    while True:
+        try:
+            if question is None:
+                question = waiting[-1].send(given.pop())
+            else:
+                waiting.append(question)
+                question = next(question)
+        except StopIteration as done:
+            waiting.pop()
+            question = None
+            given.append(done.value)
+            if not waiting:
+                return given.pop()
 
 
 def parse_go(grammar: Grammar, source: bytes) -> Tree:
@@ -72,31 +98,36 @@ _DECLARING = {
 _FUNCTIONS = ("function_declaration", "method_declaration", "func_literal")
 
 
-def not_declared(root: Node, source: bytes) -> set[str]:
-    """The names with which a file selects something exported, as with the name of a package, where no block around the
-    place declares them: each is imported, or declared in the package, or the language's own."""
-    out: set[str] = set()
-    blocks: list[set[str]] = [set()]
+def in_scope(root: Node, source: bytes) -> Iterator[tuple[Node, list[dict[str, Node]]]]:
+    """Each node of a file in the order of the text, with the names that are declared where it stands, each with the node that
+    declares it: of the file first, the innermost block last. The lists change as the walk goes on."""
+    blocks: list[dict[str, Node]] = [{}]
     todo: list[Node | list[Node] | None] = [root]  # names: declared from here on; None: the end of a block
     while todo:
         node = todo.pop()
         if node is None:
             blocks.pop()
         elif isinstance(node, list):
-            blocks[-1] |= {text(name, source) for name in node}
+            blocks[-1].update((text(name, source), name) for name in node)
         else:
-            if node.type in ("selector_expression", "qualified_type"):
-                before, name = (
-                    part(node, f) for f in (("operand", "field") if node.type == "selector_expression" else ("package", "name"))
-                )
-                if before.type in ("identifier", "package_identifier") and text(name, source)[:1].isupper():
-                    out |= {text(before, source)}.difference(*blocks)
+            yield node, blocks
             if node.type in ("type_spec", "type_alias"):  # the type sees its own name
-                blocks[-1].add(text(part(node, "name"), source))
+                blocks[-1][text(part(node, "name"), source)] = part(node, "name")
             if node.type in _BLOCKS:
-                blocks.append({text(name, source) for name, _constraint in type_param_nodes(node)})
+                blocks.append({text(name, source): name for name, _constraint in type_param_nodes(node)})
                 todo.append(None)
             todo += reversed(_in_order(node))
+
+
+def not_declared(root: Node, source: bytes) -> set[str]:
+    """The names with which a file selects something exported, as with the name of a package, where no block around the
+    place declares them: each is imported, or declared in the package, or the language's own."""
+    out: set[str] = set()
+    for node, blocks in in_scope(root, source):
+        if node.type in ("selector_expression", "qualified_type"):
+            before, name = (part(node, f) for f in (("operand", "field") if node.type == "selector_expression" else ("package", "name")))
+            if before.type in ("identifier", "package_identifier") and text(name, source)[:1].isupper():
+                out |= {text(before, source)}.difference(*blocks)
     return out
 
 
@@ -125,6 +156,18 @@ def _names_in(node: Node, field: str) -> list[Node]:
     """The names in a field that holds one, or several in a list."""
     found = node.children_by_field_name(field)
     return [n for each in found for n in (each.named_children if each.type == "expression_list" else [each]) if n.type == "identifier"]
+
+
+def top_level(root: Node, source: bytes, *, types_only: bool = False) -> set[str]:
+    """The names a file declares at package level."""
+    out: set[str] = set()
+    for decl in root.named_children:
+        if decl.type == "type_declaration" or (not types_only and decl.type in ("var_declaration", "const_declaration")):
+            specs = [s for c in decl.named_children for s in (c.named_children if c.type == "var_spec_list" else [c])]
+            out.update(text(name, source) for spec in specs for name in spec.children_by_field_name("name"))
+        elif decl.type == "function_declaration" and not types_only:
+            out.add(text(part(decl, "name"), source))
+    return out
 
 
 def _calls_of_new(source: bytes) -> Iterator[tuple[int, int]]:

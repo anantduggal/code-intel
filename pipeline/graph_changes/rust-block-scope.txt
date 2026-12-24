@@ -1,0 +1,1 @@
+A Rust name that a `let` binds in an inner block ends with the block, and `_` counts among the parameters of a closure: calls after the block, and on the parameters behind `_`, lead to the right type.

@@ -10,6 +10,8 @@ import pytest
 
 from code_intel.tests.conftest import GitRepo
 
+pytestmark = pytest.mark.measuring
+
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/changelog.py"
 BASE = "# Changelog\n\n## Unreleased\n\n### Added\n- Old.\n\n### Fixed\n- Previous.\n\n## v1\n\n### Added\n- Original.\n"
 

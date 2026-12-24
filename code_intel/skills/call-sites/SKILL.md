@@ -20,7 +20,8 @@ hit in one class; your job is to decide only the lines it could not.
 2. **Run it once:** `code-intel sites <target>` (add `--tests` when tests count, `--alias <other name>` for a
    re-export or an assignment alias that is not an `import … as`).
 3. **Read only what is open.** The sections are:
-   - `CALLS THE TARGET`: graph-confirmed. Do not re-read these.
+   - `CALLS THE TARGET`: graph-confirmed. Do not re-read these, except a line marked `(uncertain)`: that call may reach the target
+     or another definition (a method that a subclass overrides), so read what the receiver can be.
    - `CALLS ANOTHER SYMBOL WITH THIS NAME`: the graph resolved them elsewhere (it names where). Exclude them, unless a
      line's receiver plainly has the target's type.
    - `UNRESOLVED CALLS`, `OTHER CODE REFERENCES`, `STRING LITERALS THAT ARE EXACTLY THE NAME`, `GRAPH-ONLY`: open.

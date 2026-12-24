@@ -1,0 +1,1 @@
+In Java, each call has a link of its own, with line and column, in place of one link for each pair with a count.

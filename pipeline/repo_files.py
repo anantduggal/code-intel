@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
-from pipeline.scan import Scanner, files_named, leads_out
+from pipeline.scan import Scanner, files_named, leads_out, tracked_files
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -77,7 +77,8 @@ class LookedFor:
 @dataclass
 class RepoReads:
     """One build's notes. ``links``: asked by a stage that an update runs for the changed files only, so a change needs
-    a full build. ``whole_graph``: asked only by stages that every update runs over the whole graph."""
+    a full build. ``whole_graph``: asked only by stages that every update runs over the whole graph. ``python_tests``: what pytest takes
+    for a test, by project (``pipeline.package_names``)."""
 
     links: LookedFor = field(default_factory=LookedFor)
     whole_graph: LookedFor = field(default_factory=LookedFor)
@@ -87,6 +88,11 @@ class RepoReads:
     late: set[Path] = field(default_factory=set)  # of the files in ``states``, those that changed or came after that
     at_start: Mapping[str, FileState] | None = None  # by graph path, what an update found when it looked for changes
     folders: dict[str, str] = field(default_factory=dict)  # folder that no scan lists -> its state, see `look_in`
+    unparsed: set[Path] = field(default_factory=set)  # the Python files that have a syntax error
+    as_before: dict[str, FileState | None] = field(
+        default_factory=dict
+    )  # by graph path, those read as an earlier build read them, if any did
+    python_tests: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def includes(self, path: str, in_git: bool = True) -> bool:
         return any(notes.asks_whether_exists(path, in_git) for notes in (self.links, self.whole_graph))
@@ -98,12 +104,15 @@ class RepoReads:
         folders: dict[str, list[str]] = {}
         for folder, state in sorted(self.folders.items()):
             folders.setdefault(state, []).append(folder)
-        return {"links": self.links.to_json(), "whole_graph": self.whole_graph.to_json(), "folders": folders}
+        tests = {project: sorted(told) for project, told in sorted(self.python_tests.items())}
+        return {"links": self.links.to_json(), "whole_graph": self.whole_graph.to_json(), "folders": folders, "python_tests": tests}
 
     @classmethod
     def from_json(cls, stored: Mapping[str, Mapping[str, Iterable[str]]]) -> RepoReads:
         folders = {folder: state for state, those in stored.get("folders", {}).items() for folder in those}
-        return cls(LookedFor.from_json(stored.get("links", {})), LookedFor.from_json(stored.get("whole_graph", {})), folders=folders)
+        tests = {project: frozenset(told) for project, told in stored.get("python_tests", {}).items()}
+        links, whole_graph = (LookedFor.from_json(stored.get(kind, {})) for kind in ("links", "whole_graph"))
+        return cls(links, whole_graph, folders=folders, python_tests=tests)
 
     def changed_folder(self) -> str | None:
         """A folder of ``folders`` that is not in the state noted."""
@@ -114,7 +123,8 @@ class RepoReads:
         """These notes, and what ``other`` looked for."""
         links, whole_graph = self.links.merge(other.links), self.whole_graph.merge(other.whole_graph)
         states, folders = {**other.states, **self.states}, {**other.folders, **self.folders}
-        return replace(self, links=links, whole_graph=whole_graph, states=states, folders=folders)
+        tests = {**other.python_tests, **self.python_tests}
+        return replace(self, links=links, whole_graph=whole_graph, states=states, folders=folders, python_tests=tests)
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
@@ -164,6 +174,12 @@ def look_for(*names: str, endings: Iterable[str] = ()) -> None:
     notes = _notes()
     notes.names.update(map(folded, names))
     notes.endings.update(endings)
+
+
+def all_files(root: Path) -> list[str]:
+    """The files of the repository at ``root``, from the build's own list; outside a build git is asked for one."""
+    scanner = noted().scanner
+    return scanner.files(root) if scanner is not None else tracked_files(root)
 
 
 def named(root: Path, name: str) -> list[Path]:

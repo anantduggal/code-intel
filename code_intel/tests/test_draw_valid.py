@@ -9,6 +9,8 @@ import pytest
 
 from eval.review import draw_valid as dv
 
+pytestmark = pytest.mark.measuring
+
 
 def review(**stats):
     return {"issues": [], "stats": stats}

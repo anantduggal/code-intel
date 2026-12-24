@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import SCOPE_KINDS
+from code_intel.db import among, by_place
+from code_intel.git_settings import without_writing
 from code_intel.gitref import why_git_failed
 from code_intel.review.snapshot import PLAIN_GIT
 from code_intel.review.touched import TouchedSymbol
@@ -57,7 +59,8 @@ def run_git_diff(repo: str, spec: str | None) -> str:
         *git_diff_args(spec), "--",
     ]
     try:
-        proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60, check=False)
+        with without_writing(repo) as env:
+            proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise DiffError(f"git diff failed: {exc}") from exc
     if proc.returncode != 0:
@@ -169,9 +172,8 @@ def symbols_in_files(adapter: Any, paths: list[str]) -> list[dict[str, Any]]:
     if not paths:
         return []
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.file_path IN $files AND n.kind IN $kinds "
-        "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test "
-        "ORDER BY n.file_path, n.start_line, n.id",
+        "SELECT id, name, kind, file_path, start_line, end_line, is_test FROM CodeNode "
+        f"WHERE file_path {among('files')} AND kind {among('kinds')} ORDER BY {by_place()}",
         {"files": paths, "kinds": sorted(SCOPE_KINDS)},
     )
     return [

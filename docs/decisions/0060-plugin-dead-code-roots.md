@@ -116,7 +116,9 @@ python -m eval.rustc_dead_code plant --repo <repo> --dest <copy>     # then coll
 ## Consequences
 
 - `code-intel dead` reports Rust functions and methods, each with a reason that names the root or the caller.
-- Any plug-in can join dead code by setting the two keys, without an edit to dead code.
+- Any plug-in can join dead code by setting the two keys, without an edit to dead code. It then says so of its files
+  with `uses_are_resolved` (`pipeline/languages/base.py`, key `dead_code_uses` on the File node), and the evidence of
+  each verdict names that proof. Symbols of a file that has neither this mark nor the names that it reads get no verdict.
 - A language plug-in's roots are the ones the language itself makes (`main`, a trait impl, a library's public API).
   What a framework calls on the code's behalf (a route handler, a hook) belongs to the framework plug-ins of
   [0065](0065-framework-plugins.md); dead code reads both.

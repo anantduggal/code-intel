@@ -21,13 +21,13 @@ from pathlib import Path
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.advanced.gitutil import run_git
 from code_intel.advanced.why import _select, format_why, why
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 
 
-def sample(adapter: KuzuAdapter, n: int, seed: int) -> list[dict]:
+def sample(adapter: GraphStore, n: int, seed: int) -> list[dict]:
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] AND n.is_test = false "
-        "AND n.end_line - n.start_line >= 2 RETURN n.id, n.file_path, n.start_line, n.end_line")
+        "SELECT n.id, n.file_path, n.start_line, n.end_line FROM CodeNode n WHERE n.kind IN ('Function', 'Method', "
+        "'Class') AND n.is_test = false AND n.end_line - n.start_line >= 2")
     rows = [r for r in rows if "test" not in r[1].lower() and not r[1].startswith(("docs/", "examples/"))]
     rows.sort()
     picked = random.Random(seed).sample(rows, min(n, len(rows)))
@@ -41,7 +41,7 @@ def oracle(git_dir: Path, path: str, start: int, end: int) -> list[str]:
 
 def main() -> None:
     db, git_dir, n, seed, out = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[5])
-    a = KuzuAdapter(db)
+    a = GraphStore(db)
     a.init_db(read_only=True)
     sample_path = out.with_suffix(".sample.json")
     if sample_path.exists():

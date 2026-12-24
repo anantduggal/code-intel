@@ -8,7 +8,7 @@ flowchart LR
     resolve --> sem["entry points, heritage,<br/>types, API calls"]
     sem --> global["communities, processes,<br/>dead code, coupling"]
   end
-  global --> store[("KuzuDB graph<br/>+ graph.pickle")]
+  global --> store[("graph.db (SQLite)<br/>+ graph.pickle")]
   global --> idx[("BM25, symbol and<br/>literal indexes")]
   store --> mcp["MCP server<br/>(stdio / HTTP)"]
   idx --> mcp
@@ -32,7 +32,7 @@ flowchart LR
 | `eval/` | the scorers behind every number in these docs |
 
 Why these pieces:
-- KuzuDB, and the seam planned in front of it: [decision 0001](decisions/0001-kuzu-and-the-graphstore-seam.md);
+- SQLite for the stored graph: [decision 0155](decisions/0155-the-graph-is-stored-in-sqlite.md);
 - bm25s for lexical search: [decision 0002](decisions/0002-bm25s.md);
 - five MCP tools by default: [decision 0005](decisions/0005-five-tool-mcp-surface.md).
 
@@ -48,7 +48,7 @@ maps, the most-called symbols and dead code, generated from the current source.
    files; call resolution binds each call to a definition at a recorded tier, or leaves it out.
 3. **Whole-graph stages.** Entry points, heritage, types, communities (Leiden), processes, dead code (several
    passes from alive roots) and git co-change coupling.
-4. **Persist.** Bulk-load KuzuDB, pickle the in-memory graph for incremental builds and `code-intel docs`, write the
+4. **Persist.** Write the graph to SQLite, pickle the in-memory graph for incremental builds and `code-intel docs`, write the
    search indexes and the manifest.
 
 ## Incremental builds

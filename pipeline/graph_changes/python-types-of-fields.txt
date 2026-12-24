@@ -1,0 +1,2 @@
+USES_TYPE links also start at a Python class, for the types of its fields (context "field"), and at a function or a file, for its annotated
+variables (context "variable"). Functions inside functions have the links of their parameters and results, too.

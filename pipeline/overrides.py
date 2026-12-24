@@ -7,6 +7,10 @@ an ``Exception`` subclass is not one). A third-party base is not installed where
 cannot be listed, so every method of a class built on one is kept, with the base named. Bases are followed through
 in-repo parent classes.
 
+TypeScript and JavaScript say it in the class, too: React calls ``componentDidCatch`` of a ``React.Component``, Node ``_transform`` of a
+stream, the browser ``connectedCallback`` of an ``HTMLElement``. The call tracer, which follows the names, notes such a base
+(``outside_bases``); what it defines is not known here, so all methods but the private ones are kept.
+
 Why: on the DEV repositories of a public labelled benchmark (skylos-groundtruth), overrides of Trainer, nn.Module and
 HTTPServer methods were reported dead, and so was everything only they call.
 """
@@ -24,6 +28,7 @@ import sys
 import sysconfig
 import warnings
 from collections import defaultdict
+from itertools import chain
 from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
@@ -35,6 +40,10 @@ from pipeline.py_imports import bound_names, imported_module, module_keys, recor
 from pipeline.source import read_source_text
 
 logger = logging.getLogger(__name__)
+
+#: On a class or interface of TypeScript or JavaScript: the bases in its head that are none of the project's, each with its ``name`` and
+#: the ``package`` that exports it, or, where it cannot be followed, what is written there (``unknown``)
+OUTSIDE_BASES = "outside_bases"
 
 #: Stdlib modules not imported to list a base class's methods: importing them has visible effects.
 _NO_INTROSPECT = frozenset(
@@ -52,6 +61,7 @@ _NO_INTROSPECT = frozenset(
 class _Base(NamedTuple):
     expr: str  # as written in the class statement: ``nn.Module``
     methods: frozenset[str] | None  # what the base defines; None: a third-party base, which cannot be listed
+    where: str = "defined outside the repo"
 
 
 def override_roots(
@@ -67,8 +77,11 @@ def override_roots(
     roots: dict[str, str] = {}
     for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
         method = symbol_by_id.get(edge.target_id)
-        if method is not None and method.kind == NodeKind.METHOD and edge.source_id in symbol_by_id:
-            listed_only = edge.source_id in framework_classes
+        if method is None or method.kind != NodeKind.METHOD or (method.metadata or {}).get("private"):
+            continue
+        if edge.source_id in symbol_by_id:
+            # of a TypeScript class a plug-in knows its own calls alone, not what the base calls (``getInitialProps`` of Next's Document)
+            listed_only = edge.source_id in framework_classes and method.file_path.endswith((".py", ".pyi"))
             reason = classes.override_reason(edge.source_id, method.name.rsplit(".", 1)[-1], listed_only)
             if reason:
                 roots[edge.target_id] = reason
@@ -89,6 +102,13 @@ class _Classes:
             target = symbol_by_id.get(edge.target_id)
             if target is not None and target.kind == NodeKind.CLASS:
                 self._parents[edge.source_id].add(edge.target_id)
+        self._outside = {
+            n.id: [_outside_base(base) for base in bases] for n in graph.iter_nodes() if (bases := (n.metadata or {}).get(OUTSIDE_BASES))
+        }
+        if self._outside:  # an interface can stand between a class and such a base
+            for edge in chain(graph.get_edges(edge_type=EdgeType.EXTENDS), graph.get_edges(edge_type=EdgeType.IMPLEMENTS)):
+                if (edge.metadata or {}).get("language") == "typescript":
+                    self._parents[edge.source_id].add(edge.target_id)
         self._bound: dict[str, dict[str, str]] = {}
         self._inherited: dict[str, list[_Base]] = {}
 
@@ -97,7 +117,7 @@ class _Classes:
         With *listed_only*, only a base whose methods can be listed counts."""
         for base in self._inherited_bases(class_id):
             if base.methods is None and not listed_only:
-                return f"alive_override: may override a method of {base.expr} (defined outside the repo)"
+                return f"alive_override: may override a method of {base.expr} ({base.where})"
             if base.methods is not None and method in base.methods:
                 return f"alive_override: overrides {base.expr}.{method}"
         return None
@@ -114,11 +134,14 @@ class _Classes:
         return self._inherited[class_id]
 
     def _own_bases(self, class_id: str) -> list[_Base]:
-        node = self._symbols[class_id]
+        node = self._symbols.get(class_id)
+        written = (node.metadata or {}).get("base_classes") if node is not None else None
+        if node is None or not written:  # only Python's parser writes these
+            return self._outside.get(class_id, [])
         internal = {self._symbols[p].name.rsplit(".", 1)[-1] for p in self._parents.get(class_id, ())}
         bound = self._bound_in(node.file_path)
         out = []
-        for base in (node.metadata or {}).get("base_classes") or ():
+        for base in written:
             expr = base.split("[", 1)[0].strip()
             if "=" in base or expr in ("", "object") or expr.rsplit(".", 1)[-1] in internal:
                 continue
@@ -185,6 +208,12 @@ class _Classes:
         if node is None:
             return []
         return [m for rec in records(node) if rec.get("is_star") and (m := imported_module(file_path, rec))]
+
+
+def _outside_base(noted: dict[str, str]) -> _Base:
+    if "unknown" in noted:
+        return _Base(noted["unknown"], None, "which cannot be followed")
+    return _Base(" of ".join(part for part in (noted["name"], noted.get("package")) if part), None)
 
 
 def _module_files(files: dict[str, Node]) -> dict[str, list[str]]:

@@ -29,10 +29,11 @@ from code_intel.graph import KnowledgeGraph
 # "unwrap": a call past a decorator, through __wrapped__ or inspect.unwrap (pipeline/frameworks/wrapped_calls.py).
 # "constructor_init": a constructed class to the __init__ it runs (pipeline/call_tracer.py, _add_constructor_inits).
 # "checker": what the language's own type checker says (pipeline/checker.py).
+# "fixture": a test to the fixtures that pytest runs for it (pipeline/py_fixtures.py).
 # A step that adds a new tier registers it here, or `code-intel check` fails every graph that has one.
 CALL_RESOLUTION_TIERS = frozenset(
     {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip", "test_client",
-     "request", "unwrap", "constructor_init", "checker"}
+     "request", "unwrap", "constructor_init", "checker", "fixture"}
 )
 
 # Node kinds that are not tied to a source file.
@@ -305,7 +306,7 @@ def node_key_attrs(node) -> tuple:
     )
 
 
-#: Every column the database stores for a node (KuzuAdapter's node rows; ``repo`` is derived from id, kind and metadata).
+#: Every column the database stores for a node (GraphStore's node rows; ``repo`` is derived from id, kind and metadata).
 STORED_NODE_COLUMNS = ("name", "kind", "file_path", "start_line", "end_line", "docstring", "size_bytes", "line_count",
                        "qualified_name", "decorators", "parameters", "is_async", "is_test", "source", "metadata")
 

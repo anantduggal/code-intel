@@ -15,7 +15,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.api_surface import _unlisted_clients
 from code_intel.tests.differential import Repo, load
@@ -51,6 +51,10 @@ SHARED = {
     "web/lib/client.ts": 'import axios from "axios"\nexport const api = axios.create({ baseURL: "/api" })\nexport const items = axios.create({ baseURL: "/api/items" })\nexport default api\n',
     "web/lib/shop.ts": 'import { ofetch } from "ofetch"\nexport const shop = ofetch.create({ baseURL: "/api" })\n',
     "web/lib/index.ts": 'export { api } from "./client"\nexport * from "./paths"\n',
+    "web/lib/helpers.ts": 'export const asPost = (o: RequestInit) => { o.method = "POST" }\nexport const show = (o: object) => console.log("options", o)\n'
+    'export function reset(this: any) { this.items = "/api/other" }\n',
+    "web/lib/config.ts": 'import axios from "axios"\nexport const config = { headers: {} }\n'
+    'export class Shop {\n  private http = axios.create()\n  list() { return this.http.get("/other", config) }\n}\n',
     "web/lib/paths.ts": 'export const BASE = "/api"\nexport const PATHS = { items: `${BASE}/items` }\nexport const HOST = process.env.API_URL\n',
 }
 LIST, ADD, ONE, DROP = "list_items", "add_item", "one_item", "drop_item"
@@ -191,7 +195,430 @@ ROWS: dict[str, tuple[str, dict[str, float]]] = {
     ),
     "not_an_address": ('import _ from "lodash"\nexport const send = () => _.get({}, "a.b")', {}),
 }
+
+_SENDS = 'return fetch("/api/items", init)\n}'
+_AXIOS = 'import axios from "axios"\n'
+#: An object that is changed after it was written: what it gives for that key is not known.
+CHANGED: dict[str, tuple[str, dict[str, float]]] = {
+    "in_a_branch": (
+        "export function send(body?: string) {\n  const init: RequestInit = { headers: {} }\n"
+        '  if (body) { init.method = "POST"; init.body = body }\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "over_a_value": (
+        'export function send() {\n  const init = { method: "GET" }\n  init.method = "POST"\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "in_brackets": ('export function send() {\n  const init: any = {}\n  init["method"] = "POST"\n  ' + _SENDS, {LIST: 0.6, ADD: 0.6}),
+    "by_a_computed_key": (
+        "export function send(key: string) {\n  const init: any = {}\n  init[key] = key\n  " + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "taken_away": (
+        'export function send() {\n  const init: any = { method: "POST" }\n  delete init.method\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_pattern": (
+        "export function send(of: string[]) {\n  const init: any = {};\n  [init.method] = of\n  " + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_assign": (
+        'export function send() {\n  const init = {}\n  Object.assign(init, { method: "POST" })\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_function_of_the_project": (
+        'const asPost = (o: RequestInit) => { o.method = "POST" }\n'
+        "export function send() {\n  const init = {}\n  asPost(init)\n  " + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_function_of_a_package": (
+        'import _ from "lodash"\nexport function send(more: object) {\n  const init = {}\n  _.merge(init, more)\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_another_name": (
+        'export function send() {\n  const init = {}\n  const same: RequestInit = init\n  same.method = "POST"\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_its_own_method": (
+        'export function send() {\n  const init = { method: "GET", post() { this.method = "POST" } }\n  init.post()\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "of_the_file": (
+        'const init: RequestInit = {}\nexport const prepare = () => { init.method = "POST" }\n'
+        'export const send = () => fetch("/api/items", init)',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "a_base": (
+        _AXIOS
+        + 'const config = { baseURL: "/api" }\nconfig.baseURL = "https://other.example"\nexport const send = () => axios.get("/items", config)',
+        {LIST: 0.6},
+    ),
+    "a_base_that_is_added": (
+        _AXIOS
+        + 'const config: any = {}\nconfig.baseURL = "https://other.example"\nexport const send = () => axios.get("/api/items", config)',
+        {LIST: 0.6},
+    ),
+    "the_base_of_a_client": (
+        _AXIOS + 'const config = { baseURL: "/api" }\nconfig.baseURL = "https://other.example"\nconst http = axios.create(config)\n'
+        'export const send = () => http.get("/items")',
+        {LIST: 0.6},
+    ),
+    "a_path": ('const PATHS = { items: "/api/items" }\nPATHS.items = "/other"\nexport const send = () => fetch(PATHS.items)', {LIST: 0.6}),
+    "a_path_deeper": (
+        'const PATHS = { shop: { items: "/api/items" } }\nPATHS.shop.items = "/other"\nexport const send = () => fetch(PATHS.shop.items)',
+        {LIST: 0.6},
+    ),
+    "a_path_by_another_name": (
+        'const PATHS = { shop: { items: "/api/items" } }\nconst { shop } = PATHS\nshop.items = "/other"\n'
+        "export const send = () => fetch(PATHS.shop.items)",
+        {LIST: 0.6},
+    ),
+    "by_a_function_of_another_file": (
+        'import { asPost } from "./lib/helpers"\nexport function send() {\n  const init = {}\n  asPost(init)\n  ' + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_global_that_nothing_declares": (
+        "export function send(more: object) {\n  const init = {}\n  $.extend(init, more)\n  " + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_required_function": (
+        'function send(more) {\n  const init = {}\n  require("lodash").merge(init, more)\n  ' + _SENDS + "\nmodule.exports = { send }",
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_method_beside_a_client": (
+        _AXIOS + 'export class Shop {\n  private request = axios.create()\n  prepare(o: any) { o.method = "POST" }\n'
+        '  send() { const config: any = {}; this.prepare(config); return this.request("/api/items", config) }\n}',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_callback": (
+        "export function send(more: object) {\n  const init: any = {}\n"
+        "  Object.entries(more).reduce((all, [key, value]) => { all[key] = value; return all }, init)\n  " + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "a_path_in_a_list": (
+        'const PATHS = { shop: { items: "/api/items" } }\nfor (const shop of Object.values(PATHS)) shop.items = "/other"\n'
+        "export const send = () => fetch(PATHS.shop.items)",
+        {LIST: 0.6},
+    ),
+    # what another function or another name does with it is not looked at
+    "by_nobody_we_know_of": (
+        'import { show } from "./lib/helpers"\nexport function send() {\n  const init = { method: "POST" }\n  show(init)\n  ' + _SENDS,
+        {ADD: 0.6, LIST: 0.6},
+    ),
+    "a_path_that_goes_on": (
+        'const SHOP = { items: "/api/items" } as const\nexport const usePaths = () => ({ SHOP })\nexport const send = () => fetch(SHOP.items)',
+        {LIST: 0.6},
+    ),
+    "in_another_object": (
+        'import { asPost } from "./lib/helpers"\nexport function send() {\n  const init = {}\n  const context = { init }\n'
+        "  asPost(context.init)\n  " + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "as_const": (  # TypeScript 6.0.3 lets it go to a parameter that may be written to
+        'import { asPost } from "./lib/helpers"\nexport function send() {\n  const init = { method: "GET" } as const\n  asPost(init)\n  '
+        + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_setter": (
+        'export function send() {\n  const init = { method: "GET", set verb(v: string) { this.method = v } }\n  init.verb = "POST"\n  '
+        + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "the_method_alone": (
+        'export function send(body?: string) {\n  const how = { method: "GET" }\n  if (body) how.method = "POST"\n'
+        '  return fetch("/api/items", { method: how.method, body })\n}',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_function_put_on_it": (
+        'const PATHS: any = { items: "/api/items" }\nPATHS.use = function (base: string) { this.items = base + this.items }\nPATHS.use("/v2")\n'
+        "export const send = () => fetch(PATHS.items)",
+        {LIST: 0.6},
+    ),
+    "by_its_own_function_deeper": (
+        'const PATHS = { shop: { items: "/api/items", use: (function (this: any) { return { go: () => { this.items = "/other" } } }) as any } }\n'
+        "PATHS.shop.use().go()\nexport const send = () => fetch(PATHS.shop.items)",
+        {LIST: 0.6},
+    ),
+    "by_a_function_that_stands_elsewhere": (
+        'function asPost(this: any) { this.method = "POST" }\nexport function send() {\n  const init: any = { asPost }\n  init.asPost()\n  '
+        + _SENDS,
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_function_beside_the_export": (
+        'const init = { method: "GET" }\nexport default { init, asPost() { this.init.method = "POST" } }\n'
+        'export const send = () => fetch("/api/items", init)',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "an_open_request_that_goes_on": (
+        "export function send(run: (o: object) => void) {\n  const context = { xhr: new XMLHttpRequest() }\n  run(context)\n"
+        '  context.xhr.open("GET", "/api/items")\n}',
+        {LIST: 0.6},
+    ),
+    **{
+        name: ("export function send(more: any, tag: any) {\n  const init: any = {};\n  " + line + "\n  " + _SENDS, {LIST: 0.6, ADD: 0.6})
+        for name, line in {
+            "in_a_copied_literal": 'Object.assign(more, { init })\n  more.init.method = "POST"',
+            "in_a_listed_literal": 'for (const one of Object.values({ init })) one.method = "POST"',
+            "by_a_tag": "tag`send ${init}`",
+            "by_a_loop": 'for (init.method of ["POST"]) console.log(init)',
+            "if_it_has_none": 'init.method ||= "POST"',
+            "behind_a_default": '(init ?? {}).method = "POST"',
+            "behind_a_choice": '(more ? init : {}).method = "POST"',
+            "behind_a_condition": '(more && init).method = "POST"',
+            "by_a_pattern_of_names": '({ how: init.method } = { how: "POST" })',
+            "in_a_list": "more.push([init])",
+            "given_back": "if (more) return init",
+            "thrown": "if (more) throw init",
+        }.items()
+    },
+    # and these change nothing of what the request needs
+    "by_a_typed_call": (
+        _AXIOS + "export async function send(body: string) {\n  const config = { headers: {} }\n"
+        '  const { data } = await axios.post<string>("/api/items", body, config)\n  return data\n}',
+        {ADD: 0.95},
+    ),
+    "a_name_in_a_type": (
+        "type Send = (init: RequestInit) => void\ninterface Api { send(init: RequestInit): void }\ndeclare function run(init: RequestInit): void\n"
+        "function twice(init: string): void\nfunction twice(init: unknown) { console.log(init) }\n"
+        'const init = { method: "POST" }\nexport const send = () => fetch("/api/items", init)',
+        {ADD: 0.95},
+    ),
+    "an_import_under_another_name": (
+        'import { config as shared } from "./lib/config"\nconst config = { method: "POST" }\n'
+        'export const send = () => { console.log(shared); return fetch("/api/items", config) }',
+        {ADD: 0.95},
+    ),
+    "a_path_as_a_default": (
+        'const PATHS = { items: "/api/items" }\nexport const table = ({ url = PATHS.items }) => url\n'
+        "export const open = (more: any) => { const { url = PATHS.items } = more; return url }\nexport const send = () => fetch(PATHS.items)",
+        {LIST: 0.95},
+    ),
+    "for_a_client_of_a_namespace": (
+        'import * as lib from "./lib/client"\nconst config = { headers: {} }\nexport const send = () => lib.api.get("/items", config)',
+        {LIST: 0.95},
+    ),
+    "for_the_window": (
+        'const init = { method: "POST" }\nexport const log = () => window.fetch("/other", init)\nexport const send = () => fetch("/api/items", init)',
+        {ADD: 0.95},
+    ),
+    "another_key": (
+        'export function send(token: string) {\n  const init: any = { method: "POST", headers: {} }\n  init.body = "x"\n'
+        '  init.headers.Authorization = token\n  init.headers["X-Id"] = token\n  ' + _SENDS,
+        {ADD: 0.95},
+    ),
+    "another_object": (
+        'export function send() {\n  const init = { method: "POST" }\n  { const init: any = {}; init.method = "GET" }\n  ' + _SENDS,
+        {ADD: 0.95},
+    ),
+    "only_read": (
+        'export function send() {\n  const init = { method: "POST" }\n  console.log(init, JSON.stringify(init), init.method)\n'
+        "  const { method } = init\n  if (init && method) console.log({ ...init })\n  " + _SENDS,
+        {ADD: 0.95},
+    ),
+    "for_two_requests": (
+        'const init = { method: "POST" }\nexport const send = () => { fetch("/other", init); return fetch("/api/items", init) }',
+        {ADD: 0.95},
+    ),
+    "for_two_requests_of_clients": (
+        _AXIOS + 'import { api } from "./lib/client"\nconst config = { headers: {} }\n'
+        "export class Shop {\n  private http = axios.create()\n"
+        '  send() { axios.get("/other", config); api.get("/other", config); this.http.get("/other", config); return this.http.get("/api/items", config) }\n}',
+        {LIST: 0.95},
+    ),
+    "for_two_clients": (
+        _AXIOS + "const config = { headers: {} }\nexport class Shop {\n  private one = axios.create()\n  private two = axios.create()\n"
+        '  send() { return this.one.get("/api/items", config) }\n  more() { return this.two.get("/other", config) }\n}',
+        {LIST: 0.95},
+    ),
+    "for_a_client_of_another_file": (
+        _AXIOS + 'import { config } from "./lib/config"\nexport const send = () => axios.get("/api/items", config)',
+        {LIST: 0.95},
+    ),
+    "written_to_the_log": (
+        'export function send() {\n  const init = { method: "POST" }\n  console.debug({ url: "/api/items", init })\n  ' + _SENDS,
+        {ADD: 0.95},
+    ),
+    "paths_that_are_listed": (
+        'const PATHS = { items: "/api/items", shop: { list: "/api/shop" } }\nexport const all = Object.values(PATHS)\n'
+        "export const more = Object.assign({}, PATHS)\nexport default Object.freeze(PATHS)\nexport const send = () => fetch(PATHS.items)",
+        {LIST: 0.95},
+    ),
+    "for_a_required_client": (
+        'const fetch = require("node-fetch")\nconst init = { method: "POST" }\nconst log = () => fetch("/other", init)\n'
+        'const send = () => fetch("/api/items", init)\nmodule.exports = { log, send }',
+        {ADD: 0.95},
+    ),
+    "paths_that_are_exported": (
+        'const SHOP = { items: "/api/items" }\nexport const ALL = { ...SHOP }\nexport { SHOP }\nexport default { SHOP }\n'
+        "export type Path = keyof typeof SHOP\nexport const send = () => fetch(SHOP.items)",
+        {LIST: 0.95},
+    ),
+    "paths_with_functions": (
+        'const PATHS = { base: "/api", items: "/api/items", one(id: string) { return `${this.base}/items/${id}` } }\n'
+        'export const send = () => { console.log(PATHS.one("5")); return fetch(PATHS.items) }',
+        {LIST: 0.95},
+    ),
+    "a_longer_name": (
+        'export function send() {\n  const init = { method: "POST" }\n  const \u00e4init: any = {}\n  \u00e4init.method = "GET"\n  '
+        + _SENDS,
+        {ADD: 0.95},
+    ),
+    "a_local_object_that_hides_an_import": (
+        'import * as api from "./lib/helpers"\nexport async function send() {\n'
+        '  const api = { show: async (o: object) => o, init: { method: "POST" } }\n  await api.show(api.init)\n'
+        '  return fetch("/api/items", api.init)\n}',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "by_a_function_put_on_it_that_another_file_calls": (
+        'const client: any = { base: "/api" }\nclient.configure = function (base: string) { this.base = base }\n'
+        'export const send = () => fetch(client.base + "/items")\nexport default client',
+        {LIST: 0.6},
+    ),
+    "by_a_function_put_in_the_place_of_another": (
+        'const api: any = { items: "/api/items", init() {} }\napi.init = function () { this.items = "/api/other" }\napi.init()\n'
+        "export const send = () => fetch(api.items)",
+        {LIST: 0.6},
+    ),
+    "by_a_function_of_another_file_in_its_place": (
+        'import { reset } from "./lib/helpers"\nconst api: any = { items: "/api/items", init() {} }\napi.init = reset\napi.init()\n'
+        "export const send = () => fetch(api.items)",
+        {LIST: 0.6},
+    ),
+    "by_a_function_in_a_call": (
+        'import { debounce } from "lodash"\nconst api: any = { items: "/api/items", use: debounce(function (this: any, b: string) { this.items = b }) }\n'
+        "export const send = () => fetch(api.items)\nexport default api",
+        {LIST: 0.6},
+    ),
+    "by_a_computed_function": (
+        'import { reset } from "./lib/helpers"\nconst key = "go"\nconst api: any = { items: "/api/items", go() {}, [key]: reset }\napi.go()\n'
+        "export const send = () => fetch(api.items)",
+        {LIST: 0.6},
+    ),
+    "by_a_function_under_a_computed_key": (
+        'import { reset } from "./lib/helpers"\nconst api: any = { items: "/api/items" }\n'
+        "export const add = (name: string) => { api[name] = () => 1 }\nexport const run = (kind: string) => api[kind]()\nadd(String(reset))\n"
+        "export const send = () => fetch(api.items)",
+        {LIST: 0.6},
+    ),
+    "by_one_function_of_two_objects": (
+        'const api: any = { shop: { items: "/api/items" } }\napi.shop.use = api.use = function (b: string) { this.items = b }\n'
+        "export const send = () => fetch(api.shop.items)\nexport default api",
+        {LIST: 0.6},
+    ),
+    # one function in several places of an object, which has no `this` and so changes nothing by being called there
+    "by_one_function_without_this_of_two_objects": (
+        'const API = { items: { path: "/api/items", parse: rows }, orders: { path: "/api/orders", parse: rows } }\n'
+        "function rows(data: any) { return data.rows }\n"
+        "export const send = () => fetch(API.items.path).then((r) => r.json()).then(API.items.parse)",
+        {LIST: 0.95},
+    ),
+    "by_one_handler_at_two_levels": (
+        "function onError(e: Error) { console.error(e) }\n"
+        'export const send = () => {\n  const init: any = { method: "POST", onError, hooks: { onError } }\n  return fetch("/api/items", init)\n}',
+        {ADD: 0.95},
+    ),
+    "by_one_function_that_is_put_on_two": (
+        'const API: any = { items: { path: "/api/items" }, orders: {} }\nAPI.items.parse = API.orders.parse = function (d: any) { return d.rows }\n'
+        "export const send = () => fetch(API.items.path)",
+        {LIST: 0.95},
+    ),
+    "by_a_function_exported_at_two_levels": (
+        'const PATHS = { items: "/api/items" }\nfunction list() { return fetch(PATHS.items) }\n'
+        "module.exports = { PATHS, list, v1: { list } }\nexport const send = () => fetch(PATHS.items)",
+        {LIST: 0.95},
+    ),
+    "beside_an_exported_named_function_that_writes": (
+        'const init: any = { method: "GET" }\nfunction asPost(this: any) { this.init.method = "POST" }\n'
+        'export default { init, asPost }\nexport const send = () => fetch("/api/items", init)',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "in_an_exported_list": (
+        'const init: any = { method: "GET" }\nexport default { all: [init], asPost() { this.all[0].method = "POST" } } as any\n'
+        'export const send = () => fetch("/api/items", init)',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "beside_an_exported_function_that_writes": (
+        'const init: any = { method: "GET" }\nexport default { init, asPost() { this.init.method = "POST" } } as any\n'
+        'export const send = () => fetch("/api/items", init)',
+        {LIST: 0.6, ADD: 0.6},
+    ),
+    "a_comment_with_the_word_this": (
+        'const PATHS = { items: "/api/items" }\nexport const send = () => fetch(PATHS.items)\n'
+        'export default {\n  // the paths of this service\n  PATHS,\n  about: "all of this service",\n}',
+        {LIST: 0.95},
+    ),
+    "exported_beside_methods": (
+        'const PATHS = { items: "/api/items" }\nexport const send = () => fetch(PATHS.items)\n'
+        "export default {\n  PATHS,\n  async list() { return [] },\n  async count() { return (await this.list()).length },\n}",
+        {LIST: 0.95},
+    ),
+    "exported_beside_a_function_that_reads_it": (
+        'const PATHS: any = { items: "/api/items" }\nexport const send = () => fetch(PATHS.items)\n'
+        "export default { PATHS, url(name: string) { return this.PATHS[name] } }",
+        {LIST: 0.95},
+    ),
+    "exported_beside_a_function_that_writes_another_key": (
+        'const init: any = { method: "POST" }\nexport const send = () => fetch("/api/items", init)\n'
+        "export default { init, sign(token: string) { this.init.headers = { token } } }",
+        {ADD: 0.95},
+    ),
+    "exported_beside_a_named_function": (
+        'const PATHS = { items: "/api/items" }\nexport const send = () => fetch(PATHS.items)\nfunction list() { return [] }\n'
+        "export default { PATHS, list, count() { return this.list().length } }",
+        {LIST: 0.95},
+    ),
+    "a_type_for_this": (
+        'const PATHS = { items: "/api/items", one(this: any, id: string) { return this.items + id } }\n'
+        "export const send = () => fetch(PATHS.items)",
+        {LIST: 0.95},
+    ),
+    "functions_put_on_in_functions": (
+        'const api: any = { items: "/api/items" }\napi.a = api.b = function () { '
+        + "this.a = this.b = function () { " * 40
+        + "this.n = 1"
+        + " }" * 41
+        + "\nexport const send = () => fetch(api.items)",
+        {LIST: 0.95},
+    ),
+    "exported_as_const": (
+        'const PATHS = { items: "/api/items" }\nexport const send = () => fetch(PATHS.items)\nexport default { PATHS } as const',
+        {LIST: 0.95},
+    ),
+    "logged_with_a_cast": (
+        'const init = { method: "POST" }\nexport const send = () => { console.log({ init } as any); return fetch("/api/items", init) }',
+        {ADD: 0.95},
+    ),
+    "asked_for_a_key": (
+        'const PATHS = { items: "/api/items" }\nexport const known = (name: string) => Object.hasOwn(PATHS, name)\n'
+        "export const send = () => fetch(PATHS.items)",
+        {LIST: 0.95},
+    ),
+    "copied_into_a_name": (
+        'export function send() {\n  const init = { method: "POST" }\n  let method: string;\n  ({ method } = init)\n  console.log(method)\n  '
+        + _SENDS,
+        {ADD: 0.95},
+    ),
+    "an_arrow_function_under_a_name": (
+        'const itemPath = (id: string) => `/api/items/${id}`\nconst PATHS = { items: "/api/items", itemPath }\n'
+        'export const send = () => { console.log(PATHS.itemPath("5")); return fetch(PATHS.items) }',
+        {LIST: 0.95},
+    ),
+    "a_tag_of_the_same_name.tsx": (
+        'const form = { method: "POST" }\nexport const Page = () => <form onSubmit={() => fetch("/api/items", form)}><input /></form>',
+        {ADD: 0.95},
+    ),
+    "a_function_beside_the_path": (
+        'const PATHS = { items: "/api/items", item: (id: string) => `/api/items/${id}` }\n'
+        'export const send = () => { console.log(PATHS.item("5")); return fetch(PATHS.items) }',
+        {LIST: 0.95},
+    ),
+}
+ROWS |= {f"changed_{name}": row for name, row in CHANGED.items()}
 DEPENDENCIES = {"axios": "1", "ky": "1", "ofetch": "1", "node-fetch": "2", "some-router": "1", "lodash": "4"}
+
+
+def _file(name: str) -> str:
+    return f"web/{name}" if name.endswith(".tsx") else f"web/{name}.ts"
 
 
 def _build(repo: Repo, db: Path, *mode: str) -> KnowledgeGraph:
@@ -214,7 +641,7 @@ def built(database: Path) -> KnowledgeGraph:
     for path, text in SHARED.items():
         repo.write(path, text)
     for name, (text, _) in ROWS.items():
-        repo.write(f"web/{name}.ts", text + "\n")
+        repo.write(_file(name), text + "\n")
     repo.commit("base")
     return _build(repo, database)
 
@@ -230,7 +657,7 @@ def _reached(graph: KnowledgeGraph, file: str) -> dict[str, float]:
 
 @pytest.mark.parametrize("name", ROWS)
 def test_the_sending_function_calls_the_handler(built: KnowledgeGraph, name: str) -> None:
-    assert _reached(built, f"web/{name}.ts") == ROWS[name][1]
+    assert _reached(built, _file(name)) == ROWS[name][1]
 
 
 def test_the_link_starts_at_the_function_that_sends(built: KnowledgeGraph) -> None:
@@ -276,6 +703,40 @@ SET_LATER: dict[str, tuple[dict[str, str], dict[str, float]]] = {
 }
 
 
+def test_no_link_is_lost_where_the_options_may_change(tmp_path: Path) -> None:
+    """Four methods on one path: too many to name them all, and the one that the code says stays."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("web/package.json", json.dumps({"name": "web"}))
+    routes = "".join(
+        f'\n\n@app.{verb}("/api/orders/{{id}}")\ndef {verb}_order(id: int):\n    return id\n' for verb in ("get", "put", "patch", "delete")
+    )
+    repo.write("server/main.py", "from fastapi import FastAPI\n\napp = FastAPI()\n" + routes)
+    repo.write("web/send.ts", 'import { log } from "winston"\nexport function send(id: number) {\n  const init = { method: "PUT" }\n  log(init)\n'
+               "  return fetch(`/api/orders/${id}`, init)\n}\n")  # fmt: skip
+    repo.write(
+        "web/root.ts", 'const init: RequestInit = {}\ninit.signal = null\ninit.method = "GET"\nexport const send = () => fetch("/", init)\n'
+    )
+    repo.write("server/root.py", 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/")\ndef root():\n    return 1\n')
+    repo.commit("base")
+    graph = _build(repo, tmp_path / "graph.db")
+    links = {(e.source_id.split(":")[0], e.target_id.split(":")[1], e.confidence) for e in graph.get_edges(EdgeType.CALLS)}
+    assert {link for link in links if link[0].startswith("web/")} == {("web/send.ts", "put_order", 0.6), ("web/root.ts", "root", 0.6)}
+
+
+def test_an_update_sees_an_object_change_in_another_file(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("web/package.json", json.dumps({"name": "web"}))
+    repo.write("server/main.py", ROUTES)
+    repo.write("web/send.ts", 'import { PATHS } from "./index"\nexport const send = () => fetch(PATHS.items)\n')
+    repo.write("web/index.ts", 'export * from "./paths"\n')
+    paths = 'export const PATHS = { items: "/api/items" }\n'
+    for step, (more, sure) in enumerate([("", 0.95), ('PATHS.items = "/other"\n', 0.6), ("", 0.95)]):
+        repo.write("web/paths.ts", paths + more)
+        repo.commit(f"step {step}")
+        graph = _build(repo, tmp_path / "graph.db", *(["--incremental"] if step else []))
+        assert _reached(graph, "web/send.ts") == {LIST: sure}
+
+
 @pytest.mark.parametrize("name", SET_LATER)
 def test_a_base_address_that_another_file_sets(tmp_path: Path, name: str) -> None:
     files, reached = SET_LATER[name]
@@ -295,7 +756,7 @@ def test_two_requests_on_one_line_that_differ_in_the_host_only(built: KnowledgeG
 
 def _unlisted(db: Path) -> dict[str, dict[str, int]]:
     """What the api_surface tool reads from the database: package -> file -> calls."""
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
     try:
         return _unlisted_clients(adapter)

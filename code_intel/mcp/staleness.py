@@ -26,7 +26,7 @@ def check_staleness(repo_path: str, db_path: str | Path) -> tuple[bool, int]:
 
     Args:
         repo_path: Path to the git repository root.
-        db_path: Path to the KuzuDB database directory (e.g. ``.code-intel/graph.db``).
+        db_path: Path to the graph database (e.g. ``.code-intel/graph.db``).
 
     Returns:
         A ``(is_stale, commits_behind)`` tuple.  ``is_stale`` is True when

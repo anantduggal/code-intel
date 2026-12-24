@@ -4,12 +4,11 @@
 first, by hop distance in the graph, and prints the command that runs them. It works for a function, method,
 class or file, and with `--diff RANGE` for everything a change touches. It reads Python, Go, Rust and JS/TS.
 
-```bash
-code-intel tests-for Context.invoke
-code-intel tests-for --diff main...HEAD             # a PR: the code it changes
-code-intel tests-for --diff HEAD --command          # uncommitted changes; print only the commands, for CI
-code-intel tests-for parse_args --json
-```
+| Command | The tests for |
+|---|---|
+| `code-intel tests-for Context.invoke` | a symbol; with `--json` for scripts |
+| `code-intel tests-for --diff main...HEAD` | a pull request: the code it changes |
+| `code-intel tests-for --diff HEAD --command` | the uncommitted changes; prints only the commands, for CI |
 
 ## Turn it on in the MCP server
 
@@ -105,13 +104,13 @@ The commands, bars and data are in `eval/tests_for/README.md`. The design, and w
 ## From Python
 
 `code-intel review` and `code-intel pr` can ask the same question in-process. `select_tests` reads the graph
-through a view: the Kuzu database, or the graph `review` builds in memory for each side of a change.
+through a view: the stored graph, or the graph `review` builds in memory for each side of a change.
 
 ```python
-from code_intel.advanced.graphview import KuzuView, MemoryView
+from code_intel.advanced.graphview import MemoryView, StoreView
 from code_intel.advanced.tests_for import select_tests
 
-hits = select_tests(KuzuView(adapter), targets, roots={"": repo_root})          # a built database
+hits = select_tests(StoreView(store), targets, roots={"": repo_root})          # a built database
 hits = select_tests(MemoryView(snapshot.graph), targets, read_text=read_file)  # an in-memory graph
 ```
 
@@ -128,7 +127,7 @@ hits = select_tests(MemoryView(snapshot.graph), targets, read_text=read_file)  #
   fields rather than taking the first N.
 
 Both views give the same selection, hit for hit. This is checked on every read of a test graph, and on click's
-review graph for all 365 measured functions. Through the in-memory view a call takes 33 ms at p50 (Kuzu: 103 ms).
+review graph for all 365 measured functions. Through the in-memory view a call takes 33 ms at p50.
 
 ## Not yet
 

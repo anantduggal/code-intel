@@ -1,27 +1,144 @@
+"""The stored code graph: one SQLite file with a row for each symbol and a row for each link.
+
+A symbol has a number of its own, ``num``, and a link holds two numbers: ids are long, and a graph has several links for
+each symbol. A build writes the file in its private staging folder and publishes the folder whole
+(:mod:`code_intel.freshness.revisions`). A published file is never changed, so readers need no lock and may lie in a
+folder that nobody can write to.
+
+The code asks in SQL, with these names: ``a`` is where a link starts, ``r`` the link and ``b`` where it leads (:data:`LINKS`).
+Only what comes with Python is used, and no feature newer than SQLite 3.9 (2015).
+"""
+
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
-import random
-from collections.abc import Iterable
-from dataclasses import fields
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any
 
-import kuzu
+import click
 
-from code_intel.constants import EdgeType, NodeKind
-from code_intel.cypher_conditions import with_safe_conditions
-from code_intel.graph import KnowledgeGraph, outranks
-from code_intel.models import Edge, GraphDelta, Node
+from code_intel import question
+from code_intel.freshness.revisions import resolve_graph
+from code_intel.graph import KnowledgeGraph, one_for_each_pair
+from code_intel.models import Edge, Node
+
+if TYPE_CHECKING:
+    import pyarrow
+
+    from code_intel.freshness.delta import StorageDelta
 
 logger = logging.getLogger(__name__)
 
-# Bound temporary Arrow buffers independently of the DELETE parameter limit.
-_COPY_ROWS = 1_000_000
-_BATCH_SIZE = 2000
+_COLUMNS = {
+    "id": "TEXT NOT NULL",
+    "name": "TEXT",
+    "kind": "TEXT",
+    "file_path": "TEXT",
+    "start_line": "INTEGER",
+    "end_line": "INTEGER",
+    "docstring": "TEXT",
+    "size_bytes": "INTEGER",
+    "line_count": "INTEGER",
+    "qualified_name": "TEXT",
+    "decorators": "TEXT",
+    "parameters": "TEXT",
+    "is_async": "BOOLEAN",
+    "is_test": "BOOLEAN",
+    "source": "TEXT",
+    "repo": "TEXT",
+    "metadata": "TEXT",
+}
+#: Every column of a symbol, in the order :meth:`GraphStore.find_node` gives them.
+SYMBOL_COLUMNS = ", ".join(_COLUMNS)
+
+_TABLES = (
+    f"CREATE TABLE CodeNode (num INTEGER PRIMARY KEY, {', '.join(f'{name} {kind}' for name, kind in _COLUMNS.items())})",
+    "CREATE TABLE Link (source INTEGER NOT NULL REFERENCES CodeNode(num), target INTEGER NOT NULL REFERENCES CodeNode(num), "
+    "type TEXT NOT NULL, confidence REAL, metadata TEXT, PRIMARY KEY (source, target, type)) WITHOUT ROWID",
+    "CREATE VIEW CodeRelation AS SELECT s.id AS source_id, t.id AS target_id, l.type AS type, l.confidence AS confidence, "
+    "l.metadata AS metadata FROM Link l JOIN CodeNode s ON s.num = l.source JOIN CodeNode t ON t.num = l.target",
+)
+#: Made after the rows are in, which is faster than keeping them up to date row by row.
+_INDEXES = (
+    "CREATE UNIQUE INDEX symbol_id ON CodeNode (id)",
+    "CREATE INDEX symbols_in_file ON CodeNode (file_path)",
+    "CREATE INDEX links_into ON Link (target, type)",
+)
+
+#: Every link ``r`` with the symbols at its two ends: ``a`` where it starts, ``b`` where it leads. For ``FROM``.
+LINKS = "Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target"
+
+_INSERT_NODE = f"INSERT INTO CodeNode VALUES ({', '.join('?' * (len(_COLUMNS) + 1))})"
+_UPDATE_NODE = f"UPDATE CodeNode SET {', '.join(f'{name} = ?' for name in _COLUMNS)} WHERE num = ?"
+_INSERT_LINK = "INSERT INTO Link VALUES (?, ?, ?, ?, ?)"
+_DELETE_LINK = "DELETE FROM Link WHERE source = ? AND target = ? AND type = ?"
+
+#: A question that somebody else wrote may never end, or want more memory and disk than there is.
+LONGEST_QUESTION_S = 10.0
+LARGEST_REPLY = 1 << 20
+MOST_MEMORY = 1 << 28
+LARGEST_SORT = 1 << 30
+#: What SQLite says of a file that is damaged.
+_DAMAGED = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+
+
+class UnreadableDatabase(click.ClickException):
+    """The file is no graph that this version can read. It ends any command with this sentence, not with a traceback."""
+
+    def __init__(self, path: Path) -> None:
+        if path.is_dir():
+            super().__init__(f"{path} is a folder. --db names the file of a graph, such as {path / 'graph.db'}.")
+        elif path.exists() and not os.access(path, os.R_OK):
+            super().__init__(f"This user may not read {path}.")
+        else:
+            super().__init__(f"{path} holds no graph that this version of code-intel can read. Run `code-intel build` to build it again.")
+
+
+class BadQuestion(ValueError):
+    """A question to :meth:`GraphStore.ask` without an answer. ``refused``: it would do more than read the graph."""
+
+    def __init__(self, reason: str, *, refused: bool = False) -> None:
+        super().__init__(reason)
+        self.refused = refused
+
+
+def _room_to_sort() -> tuple[dict[str, str], int]:
+    """The folder for the files that a question sorts in, as SQLite reads it, and how large the system lets one be:
+    0 where nothing can be written, in a sandbox for example."""
+    try:
+        folder = {"SQLITE_TMPDIR": tempfile.gettempdir()}
+    except FileNotFoundError:
+        return {}, 0
+    if os.name == "nt":  # it limits no file
+        return folder, LARGEST_SORT
+    import resource  # not on Windows
+
+    allowed, _ = resource.getrlimit(resource.RLIMIT_FSIZE)  # `ulimit -f`
+    return folder, LARGEST_SORT if allowed == resource.RLIM_INFINITY else min(allowed, LARGEST_SORT)
+
+
+def among(parameter: str) -> str:
+    """``IN`` the list that is given as ``:parameter``, however long it is (SQLite takes no list, but it reads JSON)."""
+    return f"IN (SELECT value FROM json_each(:{parameter}))"
+
+
+def by_place(symbol: str = "") -> str:
+    """For ``ORDER BY``: a symbol's path, known lines before unknown, line, id."""
+    at = f"{symbol}." if symbol else ""
+    return f"{at}file_path, {at}start_line IS NULL, {at}start_line, {at}id"
+
+
+def surest_first(symbol: str) -> str:
+    """For ``ORDER BY``: the links ``r`` without a confidence, then from the highest down; ties by the *symbol*'s place."""
+    return f"r.confidence IS NOT NULL, r.confidence DESC, {by_place(symbol)}"
 
 
 def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> str:
@@ -42,417 +159,225 @@ def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> st
     return "be"
 
 
-#: Address space Kuzu reserves for each open database. Kuzu's default, 8 TB, exhausts a process after about 14
-#: opens ("Mmap for size 8796093022208 failed"). 64 GiB allows hundreds and is ~40x the largest graph we build
-#: (Django, 1.5 GB). Override with CODE_INTEL_KUZU_MAX_DB_SIZE (bytes; Kuzu requires a power of two).
-DEFAULT_MAX_DB_SIZE = 1 << 36
-MAX_DB_SIZE_ENV = "CODE_INTEL_KUZU_MAX_DB_SIZE"
+def kept_edges(edges: Iterable[Edge], node_ids: set[str]) -> list[Edge]:
+    """The edges that are stored: both ends are there, and there is one for each source, target and type (``one_for_each_pair``)."""
+    best, dangling, _ = one_for_each_pair(edges, node_ids)
+    if dangling:
+        logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
+    return list(best.values())
 
 
-def max_db_size() -> int:
-    raw = os.environ.get(MAX_DB_SIZE_ENV, "").strip()
-    if not raw:
-        return DEFAULT_MAX_DB_SIZE
-    try:
-        size = int(raw)
-    except ValueError:
-        size = 0
-    if size <= 0 or size & (size - 1):
-        logger.warning("%s=%r is not a power of two in bytes; using %d", MAX_DB_SIZE_ENV, raw, DEFAULT_MAX_DB_SIZE)
-        return DEFAULT_MAX_DB_SIZE
-    return size
+def _node_row(node: Node) -> tuple[Any, ...]:
+    metadata = json.dumps(node.metadata) if node.metadata is not None else None
+    decorators = json.dumps(node.decorators) if node.decorators is not None else None
+    return (
+        node.id, node.name, node.kind.value, node.file_path, node.start_line, node.end_line, node.docstring, node.size_bytes,
+        node.line_count, node.qualified_name, decorators, node.parameters, node.is_async, node.is_test, node.source,
+        _derive_repo(node.id, node.kind.value, metadata), metadata,
+    )  # fmt: skip
 
 
-def _buffer_pool_size(path: str | Path, read_only: bool) -> int:
-    """The buffer pool for one open: bounded for a reader of a small graph, Kuzu's native sizing otherwise.
-
-    A reader of an existing graph up to 1 GiB gets four times the file, at least 512 MiB, so a host with a lot of RAM
-    does not size every reader and revision swap for itself. A writer always gets native sizing: it may reload whole
-    tables (a broad delta) or bulk-load the graph again (the fallback), and that COPY working set is unknown at open.
-    Bounded, VS Code's incremental builds and then their fallback failed with "Buffer manager exception: ... buffer
-    pool is full", and so did 1 of 40 click steps. New and large databases get native sizing either way.
-    """
-    if not read_only:
-        return 0
-    try:
-        size = Path(path).stat().st_size
-    except OSError:
-        return 0
-    if not size or size > 1 << 30:
-        return 0
-    return max(512 << 20, 4 * size)
+def _link_rows(edges: Iterable[Edge], number: Mapping[str, int]) -> list[tuple[Any, ...]]:
+    """In the order of the table's key, which is how SQLite writes them fastest."""
+    rows = [(number[e.source_id], number[e.target_id], e.type.value, e.confidence, json.dumps(e.metadata)) for e in edges]
+    return sorted(rows, key=lambda row: row[:3])
 
 
-def open_database(path: str | Path, read_only: bool = False) -> kuzu.Database:
-    """Every Kuzu database in code-intel is opened here, with a bounded address-space reservation."""
-    return kuzu.Database(
-        str(path), read_only=read_only, max_db_size=max_db_size(), buffer_pool_size=_buffer_pool_size(path, read_only),
-        # Kuzu 0.11.3 can change a packed string index's bit width when appending a null without
-        # repacking the old rows. A later scan then reads other symbols' values or past the file.
-        compression=False,
-        # COPY allocates buffers per worker. Limit the writer's concurrency on large hosts
-        # instead of shrinking its buffer pool, which can make a broad refresh fail.
-        max_num_threads=0 if read_only else min(2, os.cpu_count() or 1),
-    )
-
-
-#: What a node says, in the columns of the table; ``repo`` is derived from it.
-_NODE_COLUMNS = tuple(column.name for column in fields(Node))
-
-
-class KuzuAdapter:
-    """Persistence layer for the code knowledge graph using KuzuDB.
-
-    Persists an in-memory KnowledgeGraph to disk via bulk_load() and provides
-    Cypher query capabilities for the MCP server and web explorer.
-    """
+class GraphStore:
+    """The graph in one database file, open for reading or for writing."""
 
     def __init__(self, db_path: str | Path) -> None:
-        from code_intel.freshness.revisions import resolve_graph
-
-        # `<state>/graph.db` names the published revision, never a file of its own: opening it in place would
-        # create an empty database (read-write) or fail (read-only). Paths inside a revision or staging dir,
-        # and the legacy layout, resolve to themselves.
-        self._db_path = str(resolve_graph(db_path))
+        # `<state>/graph.db` names the published revision, never a file of its own. Paths inside a revision or staging
+        # dir, and the legacy layout, resolve to themselves.
+        self._path = resolve_graph(db_path)
         self.read_only = False
-        self._db: kuzu.Database | None = None
-        self._conn: kuzu.Connection | None = None
+        self._conn: sqlite3.Connection | None = None
 
     @property
     def path(self) -> Path:
-        """The database file this adapter opens: a published revision's ``graph.db``, resolved once, here. The
+        """The database file this store opens: a published revision's ``graph.db``, resolved once, here. The
         build's other files for that revision (``graph.pickle``, the manifest) sit beside it."""
-        return Path(self._db_path)
+        return self._path
 
     def init_db(self, read_only: bool = False) -> None:
-        """Open the database. Read-write (the default) also creates the schema; servers open it ``read_only``."""
-        self._db = open_database(self._db_path, read_only=read_only)
+        """Open the file. For writing (the default) it is made when it is not there; servers and commands open it
+        ``read_only``. :class:`UnreadableDatabase` for a file that holds anything else, which is left as it is."""
         self.read_only = read_only
-        self._conn = kuzu.Connection(self._db)
-        if not read_only:
-            self._create_schema()
+        self.close()
+        try:
+            conn = self._conn = self._connect("mode=rwc")
+            conn.execute("PRAGMA trusted_schema = OFF")  # nothing in the file itself calls our functions
+            made = {sql for (sql,) in conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")}
+        except sqlite3.DatabaseError:
+            if self._conn is None and not read_only:  # nothing can be written there, and SQLite says why
+                raise
+            made = None
+        if made == set() and not read_only:
+            self.bulk_load(KnowledgeGraph())
+        elif made != {*_TABLES, *_INDEXES}:
+            self.close()
+            raise UnreadableDatabase(self._path)
+
+    def _connect(self, how: str) -> sqlite3.Connection:
+        return question.connect(self._uri(how))
+
+    def _uri(self, how: str) -> str:
+        """The file, opened *how*, or for reading alone when the store is ``read_only``."""
+        if self.read_only:
+            # immutable: nobody changes a published file. SQLite then takes no lock and reads no journal that lies beside it.
+            how = "mode=ro&immutable=1"
+        return f"{self._path.resolve().as_uri()}?{how}"
+
+    def is_readable(self) -> bool:
+        """Whether the file is there and holds a graph that this version can read."""
+        if not self._path.is_file():
+            return False
+        try:
+            with GraphStore(self._path) as store:
+                store.init_db(read_only=True)
+        except UnreadableDatabase:
+            return False
+        return True
 
     def close(self) -> None:
-        """Close the connection and the database (idempotent). Their address space is released now, not at GC."""
+        """Close the file (idempotent)."""
         if self._conn is not None:
             self._conn.close()
-            self._conn = None
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        self._conn = None
 
-    def __enter__(self) -> KuzuAdapter:
+    def __enter__(self) -> GraphStore:
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _create_schema(self) -> None:
-        """Create CodeNode and CodeRelation tables if they don't exist."""
-        conn = self._get_conn()
-        conn.execute(
-            "CREATE NODE TABLE IF NOT EXISTS CodeNode("
-            "    id STRING PRIMARY KEY,"
-            "    name STRING,"
-            "    kind STRING,"
-            "    file_path STRING,"
-            "    start_line INT64,"
-            "    end_line INT64,"
-            "    docstring STRING,"
-            "    size_bytes INT64,"
-            "    line_count INT64,"
-            "    qualified_name STRING,"
-            "    decorators STRING,"
-            "    parameters STRING,"
-            "    is_async BOOLEAN,"
-            "    is_test BOOLEAN,"
-            "    source STRING,"
-            "    repo STRING,"
-            "    metadata STRING"
-            ")"
-        )
-        conn.execute(
-            "CREATE REL TABLE IF NOT EXISTS CodeRelation("
-            "    FROM CodeNode TO CodeNode,"
-            "    type STRING,"
-            "    confidence DOUBLE DEFAULT 1.0,"
-            "    metadata STRING"
-            ")"
-        )
+    def _connection(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("The graph is not open. Call init_db() first.")
+        return self._conn
 
-    def bulk_load(self, graph: KnowledgeGraph) -> None:
-        """Load nodes before relations, skipping unresolved endpoints."""
-        self._copy_nodes(graph.nodes())
-        self._copy_edges(graph.iter_edges(), graph.node_ids())
+    @contextmanager
+    def _unless_damaged(self) -> Iterator[None]:
+        """SQLite reads a page when it needs it: damage behind the first one shows at a question, not when the file is opened."""
+        try:
+            yield
+        except sqlite3.DatabaseError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF in _DAMAGED:  # the lowest byte is the kind of error
+                raise UnreadableDatabase(self._path) from exc
+            raise
 
-    def nodes(self) -> KnowledgeGraph:
-        """The stored nodes without their links: enough to make a search of a graph beside which no index lies."""
-        graph = KnowledgeGraph()
-        columns = ", ".join(f"n.{name}" for name in _NODE_COLUMNS)
-        for row in self.query(f"MATCH (n:CodeNode) RETURN {columns} ORDER BY n.id"):
-            stored = dict(zip(_NODE_COLUMNS, row, strict=True))
-            read = {name: json.loads(text) if (text := stored[name]) is not None else None for name in ("decorators", "metadata")}
-            graph.add_node(Node(**{**stored, **read, "kind": NodeKind(stored["kind"])}))
-        return graph
+    # -- asking ---------------------------------------------------------------------------------------------------
 
-    def _copy_nodes(self, nodes: list[Node]) -> None:
-        """Use typed Arrow arrays even when an entire column is null."""
-        import pyarrow as pa
+    def query(self, sql: str, parameters: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
+        """The rows of one question. A parameter that is a list is read with :func:`among`."""
+        given = {name: json.dumps(list(v)) if isinstance(v, (list, tuple, set)) else v for name, v in (parameters or {}).items()}
+        with self._unless_damaged():
+            return self._connection().execute(sql, given).fetchall()
 
-        conn = self._get_conn()
-        for start in range(0, len(nodes), _COPY_ROWS):
-            batch = nodes[start:start + _COPY_ROWS]
-            metadata = [json.dumps(n.metadata) if n.metadata is not None else None for n in batch]
-            node_table = pa.table({
-                "id": [n.id for n in batch],
-                "name": [n.name for n in batch],
-                "kind": [n.kind.value for n in batch],
-                "file_path": [n.file_path for n in batch],
-                "start_line": pa.array([n.start_line for n in batch], pa.int64()),
-                "end_line": pa.array([n.end_line for n in batch], pa.int64()),
-                "docstring": pa.array([n.docstring for n in batch], pa.string()),
-                "size_bytes": pa.array([n.size_bytes for n in batch], pa.int64()),
-                "line_count": pa.array([n.line_count for n in batch], pa.int64()),
-                "qualified_name": pa.array([n.qualified_name for n in batch], pa.string()),
-                "decorators": pa.array([json.dumps(n.decorators) if n.decorators is not None else None
-                                        for n in batch], pa.string()),
-                "parameters": pa.array([n.parameters for n in batch], pa.string()),
-                "is_async": pa.array([n.is_async for n in batch], pa.bool_()),
-                "is_test": pa.array([n.is_test for n in batch], pa.bool_()),
-                "source": pa.array([n.source for n in batch], pa.string()),
-                "repo": [_derive_repo(n.id, n.kind.value, meta) for n, meta in zip(batch, metadata)],
-                "metadata": pa.array(metadata, pa.string()),
-            })
-            conn.execute("COPY CodeNode FROM node_table")
-            del node_table  # COPY resolves this local by name. Free it before the next batch.
+    def ask(self, sql: str, most: int) -> tuple[list[str], list[tuple[Any, ...]], bool]:
+        """A question that somebody else wrote: one ``SELECT``, which can do nothing but read the graph
+        (:mod:`code_intel.question`). The names of the columns, at most *most* rows and :data:`LARGEST_REPLY` of them, and
+        whether there are more. :class:`BadQuestion` says why there is no answer. The caller waits."""
+        self._connection()
+        # its own clock is for when nobody waits here
+        limits = {"room": LARGEST_REPLY, "memory": MOST_MEMORY, "seconds": LONGEST_QUESTION_S + 1}
+        folder, disk = _room_to_sort()
+        asked = json.dumps({"uri": self._uri("mode=ro"), "sql": sql, "most": most, "disk": disk, **limits}).encode()
+        command = [sys.executable, "-I", "-S", "-B", question.__file__]
+        try:
+            done = subprocess.run(command, input=asked, capture_output=True, timeout=LONGEST_QUESTION_S, env={**folder, **os.environ})
+        except subprocess.TimeoutExpired as exc:
+            raise BadQuestion(f"ended after {LONGEST_QUESTION_S:g} seconds") from exc
+        if done.returncode != 0:
+            raise BadQuestion(f"it ended without an answer (exit code {done.returncode})")
+        reply = json.loads(done.stdout)
+        if "error" in reply:
+            kind = (reply["code"] or 0) & 0xFF  # the lowest byte is the kind of error
+            if kind in _DAMAGED or not self._path.is_file():
+                raise UnreadableDatabase(self._path)
+            if reply["code"] in (sqlite3.SQLITE_IOERR_WRITE, sqlite3.SQLITE_FULL):
+                raise BadQuestion(f"it sorts more than there is room for on the disk, {LARGEST_SORT >> 30} GB at most")
+            refused = kind == sqlite3.SQLITE_AUTH
+            raise BadQuestion("only a SELECT may run here" if refused else reply["error"], refused=refused)
+        if not reply["columns"]:
+            raise BadQuestion("there is no SELECT in it")
+        if reply["more"] and not reply["rows"]:
+            raise BadQuestion(f"one row of it holds more than {LARGEST_REPLY >> 20} MB")
+        return reply["columns"], [tuple(row) for row in reply["rows"]], reply["more"]
 
-    def _copy_edges(self, edges: Iterable[Edge], node_ids: set[str]) -> int:
-        """Keep one edge per triple, as ``outranks`` ranks them."""
-        import pyarrow as pa
-
-        best: dict[tuple[str, str, EdgeType], Edge] = {}
-        dangling = 0
-        for edge in edges:
-            if edge.source_id not in node_ids or edge.target_id not in node_ids:
-                dangling += 1
-                continue
-            key = (edge.source_id, edge.target_id, edge.type)
-            previous = best.get(key)
-            if previous is None or outranks(edge, previous):
-                best[key] = edge
-        if dangling:
-            logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
-
-        conn = self._get_conn()
-        unique = list(best.values())
-        for start in range(0, len(unique), _COPY_ROWS):
-            batch = unique[start:start + _COPY_ROWS]
-            edge_table = pa.table({
-                "from": [e.source_id for e in batch],
-                "to": [e.target_id for e in batch],
-                "type": [e.type.value for e in batch],
-                "confidence": pa.array([e.confidence for e in batch], pa.float64()),
-                "metadata": [json.dumps(e.metadata) for e in batch],
-            })
-            conn.execute("COPY CodeRelation FROM edge_table")
-            del edge_table
-        return len(unique)
-
-    def drop_and_recreate(self) -> None:
-        """An empty database with the schema, in a new file: Kuzu 0.11.3 keeps the rows it deletes in the old one."""
-        self.close()
-        for name in (self.path.name, f"{self.path.name}.wal"):
-            self.path.with_name(name).unlink(missing_ok=True)
-        self.init_db()
-
-    def query(self, cypher: str, parameters: dict[str, Any] | None = None) -> list[list[Any]]:
-        """Execute parameterized Cypher and return results as list of rows."""
-        # Kuzu gives a row as a dict only after ``rows_as_dict``, which nothing here calls.
-        return cast("list[list[Any]]", self._execute(cypher, parameters).get_all())
-
-    def _execute(self, cypher: str, parameters: dict[str, Any] | None = None) -> kuzu.QueryResult:
-        """Run one query, with its conditions in the form that Kuzu tests on the right rows."""
-        result = self._get_conn().execute(with_safe_conditions(cypher), parameters or {})
-        if isinstance(result, list):
-            raise TypeError("Multiple statements not supported; pass a single Cypher query.")
-        return result
-
-    def read_columns(self, cypher: str):
-        """Export one scan without building a Python list per result row."""
-        with self._execute(cypher) as result:
-            return result.get_as_arrow()
-
-    def find_node(self, node_id: str) -> list[Any] | None:
-        """Find a node by ID. Returns the row or None if not found."""
-        rows = self.query("MATCH (n:CodeNode) WHERE n.id = $node_id RETURN n.*", {"node_id": node_id})
+    def find_node(self, node_id: str) -> tuple[Any, ...] | None:
+        """The row of a symbol (:data:`SYMBOL_COLUMNS`), or None for an id the graph does not have."""
+        rows = self.query(f"SELECT {SYMBOL_COLUMNS} FROM CodeNode WHERE id = :id", {"id": node_id})
         return rows[0] if rows else None
 
-    def find_edges_by_type(self, edge_type: EdgeType) -> list[list[Any]]:
-        """Find all edges of a given type."""
-        return self.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = $edge_type RETURN a.id, r.type, r.confidence, r.metadata, b.id",
-            {"edge_type": edge_type.value},
-        )
+    def symbol_table(self) -> pyarrow.Table:
+        """Every symbol: its number in the database, then its columns."""
+        kinds = [kind.split()[0] for kind in _COLUMNS.values()]
+        return self._table(f"SELECT num, {SYMBOL_COLUMNS} FROM CodeNode ORDER BY num", ["INTEGER", *kinds])
 
-    def find_neighbors(self, node_id: str) -> list[list[Any]]:
-        """Find all neighbors of a node (both incoming and outgoing)."""
-        return self.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]-(b:CodeNode) WHERE a.id = $node_id RETURN b.id, b.name, b.kind, r.type, r.confidence",
-            {"node_id": node_id},
-        )
+    def link_table(self) -> pyarrow.Table:
+        """Every link: the numbers of its two symbols, its type, its confidence and its metadata."""
+        return self._table("SELECT source, target, type, confidence, metadata FROM Link", ["INTEGER", "INTEGER", "TEXT", "REAL", "TEXT"])
 
-    def query_read_only(self, cypher: str, parameters: dict[str, Any] | None = None) -> list[list[Any]]:
-        """Execute Cypher in a read-only transaction (safety net for cypher tool).
+    def _table(self, sql: str, kinds: list[str]) -> pyarrow.Table:
+        import pyarrow as pa  # it costs a process 40 ms and more, and only the server needs it
 
-        Wraps the query in ``BEGIN TRANSACTION READ ONLY`` / ``COMMIT`` to
-        ensure no writes can occur even if keyword rejection is bypassed.
+        types = {"INTEGER": pa.int64(), "TEXT": pa.string(), "BOOLEAN": pa.bool_(), "REAL": pa.float64()}
+        rows = self.query(sql)
+        columns = zip(*rows, strict=True) if rows else [()] * len(kinds)
+        arrays = [pa.array(column, types[kind]) for column, kind in zip(columns, kinds, strict=True)]
+        return pa.table(arrays, names=[str(i) for i in range(len(kinds))])
 
-        Args:
-            cypher: The Cypher query to execute.
-            parameters: Optional query parameters.
+    # -- writing --------------------------------------------------------------------------------------------------
 
-        Returns:
-            List of result rows.
-
-        Raises:
-            TypeError: If multiple statements are passed.
-            Exception: Re-raises any KuzuDB execution error after rollback.
-        """
-        conn = self._get_conn()
-        conn.execute("BEGIN TRANSACTION READ ONLY")
+    @contextmanager
+    def _transaction(self, *, check_links: bool) -> Iterator[sqlite3.Connection]:
+        """All of it is stored, or nothing. ``check_links``: refuse to delete a symbol that still has a link."""
+        conn = self._connection()
+        conn.execute(f"PRAGMA foreign_keys = {int(check_links)}")
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            rows = self._execute(cypher, parameters).get_all()
-            conn.execute("COMMIT")
-            return rows
-        except Exception:
-            with contextlib.suppress(RuntimeError):  # Kuzu has ended the transaction already when a query fails
+            with self._unless_damaged():
+                yield conn
+                conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
 
-    def delta_load(self, delta: GraphDelta, graph: KnowledgeGraph) -> None:
-        """Apply a GraphDelta to KuzuDB via batch DELETE, COPY FROM, and UNWIND SET.
+    def bulk_load(self, graph: KnowledgeGraph) -> None:
+        """Store the whole graph in place of what is there. An edge without both its symbols is left out."""
+        with self._transaction(check_links=False) as conn:
+            for kind, name in (("VIEW", "CodeRelation"), ("TABLE", "Link"), ("TABLE", "CodeNode")):
+                conn.execute(f"DROP {kind} IF EXISTS {name}")
+            for table in _TABLES:
+                conn.execute(table)
+            number = {node.id: num for num, node in enumerate(graph.iter_nodes(), 1)}
+            conn.executemany(_INSERT_NODE, ((number[node.id], *_node_row(node)) for node in graph.iter_nodes()))
+            conn.executemany(_INSERT_LINK, _link_rows(kept_edges(graph.iter_edges(), graph.node_ids()), number))
+            for index in _INDEXES:
+                conn.execute(index)
 
-        Orchestrates 4 steps:
-        1. DETACH DELETE removed nodes (cascades to connected edges)
-        2. COPY FROM added nodes (reuses _copy_nodes)
-        3. COPY FROM added edges (dedup + dangling filter, reuses _copy_edges)
-        4. UNWIND SET for metadata-only modifications
-
-        Args:
-            delta: The structural diff to apply.
-            graph: Target graph, retained for compatibility with existing callers.
-        """
-        import time
-
-        conn = self._get_conn()
-        t0 = time.time()
-
-        # Step 1: DETACH DELETE removed nodes (batch by _BATCH_SIZE)
-        if delta.removed_node_ids:
-            for i in range(0, len(delta.removed_node_ids), _BATCH_SIZE):
-                batch_ids = delta.removed_node_ids[i : i + _BATCH_SIZE]
-                self.query(
-                    "MATCH (n:CodeNode) WHERE n.id IN $ids DETACH DELETE n",
-                    {"ids": batch_ids},
-                )
-
-        t1 = time.time()
-        logger.info("Delta step 1 (DETACH DELETE %d nodes): %.1fs", len(delta.removed_node_ids), t1 - t0)
-
-        self._copy_nodes(delta.added_nodes)
-        t2 = time.time()
-        logger.info("Delta step 2 (COPY FROM %d nodes): %.1fs", len(delta.added_nodes), t2 - t1)
-
-        # Incremental walks can contain folders that were never persisted.
-        added_count = 0
-        if delta.added_edges:
-            stored_ids = {row[0] for row in self.query("MATCH (n:CodeNode) RETURN n.id")}
-            added_count = self._copy_edges(delta.added_edges, stored_ids)
-        t3 = time.time()
-        logger.info("Delta step 3 (COPY FROM %d edges): %.1fs", added_count, t3 - t2)
-
-        # Step 4: Batch SET for metadata-only modifications (UNWIND per D-13)
-        if delta.modified_nodes:
-            updates = [{"id": n.id, "meta": json.dumps(n.metadata) if n.metadata else None} for n in delta.modified_nodes]
-            conn.execute(
-                "UNWIND $updates AS upd MATCH (n:CodeNode) WHERE n.id = upd.id SET n.metadata = upd.meta",
-                {"updates": updates},
-            )
-
-        t4 = time.time()
-        logger.info("Delta step 4 (UNWIND SET %d modified): %.1fs", len(delta.modified_nodes), t4 - t3)
-
-        logger.info(
-            "Delta applied in %.1fs: %d nodes removed, %d added, %d modified, %d edges added",
-            t4 - t0,
-            len(delta.removed_node_ids),
-            len(delta.added_nodes),
-            len(delta.modified_nodes),
-            added_count,
-        )
-
-    def _sanity_check(self, graph: KnowledgeGraph) -> bool:
-        """Validate KuzuDB state matches in-memory graph via count + spot-check.
-
-        1. Count check: compare KuzuDB node count with graph.node_count
-        2. Spot-check: sample up to 50 random nodes and verify kind/name/file_path match
-
-        Returns:
-            True if count matches AND zero mismatches in spot-check.
-        """
-        conn = self._get_conn()
-
-        # Count check
-        result = conn.execute("MATCH (n:CodeNode) RETURN count(n)")
-        kuzu_count = result.get_all()[0][0]
-        if kuzu_count != graph.node_count:
-            logger.warning(
-                "Sanity check FAILED: KuzuDB has %d nodes, graph has %d",
-                kuzu_count,
-                graph.node_count,
-            )
+    def apply_delta(self, graph: KnowledgeGraph, delta: StorageDelta | None) -> bool:
+        """Store ``graph`` by changing only the rows that ``delta`` names. Without one, or when it says that nearly all of
+        it changed, everything is written. Whether only rows were changed."""
+        if delta is None or delta.full:
+            self.bulk_load(graph)
             return False
-
-        # Spot-check: sample up to 50 random nodes
-        all_ids = list(graph.node_ids())
-        sample_size = min(50, len(all_ids))
-        if sample_size == 0:
-            return True
-
-        sample_ids = random.sample(all_ids, sample_size)
-        mismatches = 0
-        for nid in sample_ids:
-            rows = conn.execute(
-                "MATCH (n:CodeNode) WHERE n.id = $id RETURN n.kind, n.name, n.file_path",
-                {"id": nid},
-            ).get_all()
-            if not rows:
-                logger.warning("Sanity check: node %s missing from KuzuDB", nid)
-                mismatches += 1
-                continue
-            kuzu_kind, kuzu_name, kuzu_file_path = rows[0]
-            graph_node = graph.get_node(nid)
-            if graph_node is None:
-                mismatches += 1
-                continue
-            if kuzu_kind != graph_node.kind.value:
-                logger.warning("Sanity check: node %s kind mismatch: %s vs %s", nid, kuzu_kind, graph_node.kind.value)
-                mismatches += 1
-            if kuzu_name != graph_node.name:
-                logger.warning("Sanity check: node %s name mismatch: %s vs %s", nid, kuzu_name, graph_node.name)
-                mismatches += 1
-            if kuzu_file_path != graph_node.file_path:
-                logger.warning("Sanity check: node %s file_path mismatch: %s vs %s", nid, kuzu_file_path, graph_node.file_path)
-                mismatches += 1
-
-        if mismatches > 0:
-            logger.warning("Sanity check FAILED: %d mismatches in %d spot-checked nodes", mismatches, sample_size)
-            return False
-
+        named = {n.id for n in delta.nodes_upsert}.union(delta.nodes_delete)
+        for source, target, _ in delta.edges_delete:
+            named.update((source, target))
+        for edge in delta.edges_upsert:
+            named.update((edge.source_id, edge.target_id))
+        with self._transaction(check_links=True) as conn:
+            number = dict(self.query(f"SELECT id, num FROM CodeNode WHERE id {among('ids')}", {"ids": sorted(named)}))
+            gone = [*delta.edges_delete, *((e.source_id, e.target_id, e.type.value) for e in delta.edges_upsert)]
+            conn.executemany(_DELETE_LINK, ((number[s], number[t], kind) for s, t, kind in gone if s in number and t in number))
+            conn.executemany("DELETE FROM CodeNode WHERE num = ?", ((number.pop(i),) for i in delta.nodes_delete))
+            for node in delta.nodes_upsert:
+                if node.id in number:  # it keeps its number, and with it the links that did not change
+                    conn.execute(_UPDATE_NODE, (*_node_row(node), number[node.id]))
+                else:
+                    number[node.id] = conn.execute(_INSERT_NODE, (None, *_node_row(node))).lastrowid or 0
+            conn.executemany(_INSERT_LINK, _link_rows(delta.edges_upsert, number))
         return True
-
-    def _get_conn(self) -> kuzu.Connection:
-        """Get the active connection, raising if not initialized."""
-        if self._conn is None:
-            raise RuntimeError("Database not initialized. Call init_db() first.")
-        return self._conn

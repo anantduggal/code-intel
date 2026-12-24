@@ -4,18 +4,20 @@ The questions the MCP tools answer for an agent, as tables for a person: who cal
 where a name is defined, what is dead, and what a diff can break. The commands use the same traversal as the MCP tools,
 so the terminal and an agent give the same answer for the same graph.
 
-```bash
-code-intel build                             # once; then code-intel build --incremental after changes
-code-intel where format_price                # every definition of a name, with callers and dead/alive
-code-intel callers Cart.add_item             # who calls it, and who only refers to it
-code-intel impact shop/cart.py:42 --depth 2  # dependents by tier, and the tests that reach the symbol
-code-intel dead shop/ --possibly             # confirmed and suspected dead code under a path
-code-intel diff-impact main...HEAD           # what this branch changes, and what to check before merging
-```
+Build the graph once with `code-intel build`; after an edit in Python, TypeScript or JavaScript the next question updates it by itself. Then ask:
+
+| Command | Answers |
+|---|---|
+| `code-intel where format_price` | every definition of a name, with callers and dead/alive |
+| `code-intel callers Cart.add_item` | who calls it, and who only refers to it |
+| `code-intel impact shop/cart.py:42 --depth 2` | dependents by tier, and the tests that reach the symbol |
+| `code-intel dead shop/ --possibly` | confirmed and suspected dead code under a path |
+| `code-intel diff-impact main...HEAD` | what this branch changes, and what to check before merging |
 
 Every command takes `--json` (for scripts and agents), `--db` (default: the graph of `--repo`) and `--repo` (default: the
-repository you stand in, from any folder of it). Each warns when the graph was built at a commit other than `HEAD`,
-because answers from an old graph can be wrong.
+repository you stand in, from any folder of it). Each answers for the files as they are now, saved or committed: it compares
+them with the graph and [updates it first](freshness.md#a-question-brings-the-graph-up-to-date) when Python, TypeScript or
+JavaScript differs. An edited file of another language counts from the next build on, and the answer names it.
 
 ## What the answers look like
 
@@ -97,10 +99,10 @@ extends it) stands in a table of its own. `conf` is the edge's confidence (see [
 $ code-intel callers Cart.add_item
 Callers of Method shop.cart:Cart.add_item  shop/cart.py:8
 2 callers
-caller       ┃ kind     ┃ where                ┃ via   ┃ conf
-━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━
-quick_buy    │ Function │ shop/checkout.py:4   │ CALLS │ 0.80
-test_receipt │ Function │ tests/test_cart.py:4 │ CALLS │ 0.80
+caller       ┃ kind     ┃ where                ┃ at ┃ via   ┃ conf
+━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━╇━━━━━
+quick_buy    │ Function │ shop/checkout.py:4   │ 6  │ CALLS │ 0.80
+test_receipt │ Function │ tests/test_cart.py:4 │ 6  │ CALLS │ 0.80
 ```
 
 `impact` follows dependents to the end: who calls a caller, and who calls that one. `--depth` stops it earlier. The
@@ -113,15 +115,15 @@ Impact of Method shop.cart:Cart.add_item  shop/cart.py:8
 3 dependents: 2 will break  1 likely affected
 
 WILL BREAK (2)
-symbol       ┃ kind     ┃ where                ┃ depth ┃ via   ┃ conf
-━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━╇━━━━━
-quick_buy    │ Function │ shop/checkout.py:4   │ 1     │ CALLS │ 0.80
-test_receipt │ Function │ tests/test_cart.py:4 │ 1     │ CALLS │ 0.80
+symbol       ┃ kind     ┃ where                ┃ at ┃ depth ┃ via   ┃ conf
+━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━╇━━━━━━━╇━━━━━
+quick_buy    │ Function │ shop/checkout.py:4   │ 6  │ 1     │ CALLS │ 0.80
+test_receipt │ Function │ tests/test_cart.py:4 │ 6  │ 1     │ CALLS │ 0.80
 
 LIKELY AFFECTED (1)
-symbol      ┃ kind ┃ where            ┃ depth ┃ via     ┃ conf
-━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━╇━━━━━
-__init__.py │ File │ shop/__init__.py │ 2     │ IMPORTS │ 0.72
+symbol      ┃ kind ┃ where            ┃ at ┃ depth ┃ via     ┃ conf
+━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━╇━━━━━━━━━╇━━━━━
+__init__.py │ File │ shop/__init__.py │    │ 2     │ IMPORTS │ 0.72
 
 Tests that reach it: tests/test_cart.py
 Files most likely to change with it: shop/checkout.py, tests/test_cart.py, shop/__init__.py
@@ -192,7 +194,7 @@ It reports:
 - the changed symbols (a symbol the diff adds is marked `added`);
 - every dependent by tier;
 - **callers outside the diff**: code that depends on the change but that the diff does not touch, which is the part
-  a reviewer has not seen;
+  a reviewer has not seen, with every line that calls or uses what changed;
 - **what still uses a definition the diff deletes**: that code will break. The function around the use is in the tiers too
   (via `REMOVED`); a use at module level has none and is in this list alone. A use that another definition answers now, and
   one the code does not settle (`x.name` on an object of unknown class, a guarded import), are listed apart;
@@ -201,14 +203,14 @@ It reports:
 - hubs it touches (8+ callers), and whether any test reaches them;
 - the tests to run.
 
-```bash
-code-intel diff-impact                       # working tree against HEAD
-code-intel diff-impact main                  # working tree against main
-code-intel diff-impact main...HEAD           # this branch since it left main, as a pull request shows it
-code-intel diff-impact --json                # the same report as JSON (the `tests` key lists the tests to run)
-```
+| Command | Compares |
+|---|---|
+| `code-intel diff-impact` | the working tree against `HEAD` |
+| `code-intel diff-impact main` | the working tree against `main` |
+| `code-intel diff-impact main...HEAD` | this branch since it left `main`, as a pull request shows it |
+| `code-intel diff-impact --json` | the working tree against `HEAD`, as JSON (the `tests` key lists the tests to run) |
 
-Build the graph at the diff's new side (check it out, then `code-intel build --incremental`).
+Check the diff's new side out: the graph follows the files that you have.
 
 On the shop from [What the answers look like](#what-the-answers-look-like), give `format_price` a thousands
 separator:
@@ -217,10 +219,6 @@ separator:
  def format_price(cents):
 -    return f"${cents / 100:.2f}"
 +    return f"${cents / 100:,.2f}"
-```
-
-```console
-$ code-intel build --incremental
 ```
 
 ```console
@@ -234,21 +232,21 @@ symbol       ┃ kind     ┃ where             ┃ change   ┃ lines ┃ calle
 format_price │ Function │ shop/pricing.py:1 │ modified │ 1     │ 1
 
 Callers outside the diff (1): check these
-caller       ┃ where           ┃ tier       ┃ calls        ┃ via
-━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━
-Cart.receipt │ shop/cart.py:14 │ WILL BREAK │ format_price │ CALLS
+caller       ┃ where           ┃ at ┃ tier       ┃ calls        ┃ via
+━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━
+Cart.receipt │ shop/cart.py:14 │ 15 │ WILL BREAK │ format_price │ CALLS
 
 LIKELY AFFECTED, indirect (2)
-symbol       ┃ where                ┃ depth ┃ reaches
-━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━
-quick_buy    │ shop/checkout.py:4   │ 2     │ format_price
-test_receipt │ tests/test_cart.py:4 │ 2     │ format_price
+symbol       ┃ where                ┃ at ┃ depth ┃ reaches
+━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━╇━━━━━━━━━━━━━
+quick_buy    │ shop/checkout.py:4   │    │ 2     │ format_price
+test_receipt │ tests/test_cart.py:4 │    │ 2     │ format_price
 
 Tests to run: tests/test_cart.py
   python -m pytest tests/test_cart.py
 ```
 
 The hunk falls inside `format_price`, so it is the one changed symbol, not every function in `shop/pricing.py`.
-`Cart.receipt` calls it from outside the diff. `quick_buy` and the test reach it through `receipt`, two hops away,
+`Cart.receipt` calls it from outside the diff, in line 15. `quick_buy` and the test reach it through `receipt`, two hops away,
 and `tests/test_cart.py` is the test to run.
 [Pull requests](pull-requests.md) covers the same report posted on GitHub and checked before a push.

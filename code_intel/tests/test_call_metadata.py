@@ -16,7 +16,7 @@ import tree_sitter_python
 from tree_sitter import Language, Parser
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.call_tracer import (
@@ -196,20 +196,19 @@ class TestParseCallNodeArgCount:
 
 
 # ---------------------------------------------------------------------------
-# Cypher CONTAINS filtering integration tests
+# Filtering by metadata, integration tests
 # ---------------------------------------------------------------------------
 
 
-class TestCypherMetadataFiltering:
-    """Integration tests: Cypher CONTAINS queries filter persisted CALLS edge metadata.
+class TestMetadataFiltering:
+    """Integration tests: queries filter persisted CALLS edge metadata.
 
     Builds a minimal KnowledgeGraph with 4 Function nodes and 3 CALLS edges,
-    persists to a temporary KuzuDB, then verifies that CONTAINS-based Cypher
-    queries correctly filter edges by call_type and is_method metadata fields.
+    stores it in a temporary file, then verifies that queries correctly filter edges by call_type and is_method metadata fields.
     """
 
     def _build_loaded_adapter(self, db_path):
-        """Construct a KuzuAdapter with a pre-loaded test graph."""
+        """Construct a GraphStore with a pre-loaded test graph."""
         graph = KnowledgeGraph()
 
         # 4 Function nodes
@@ -266,37 +265,34 @@ class TestCypherMetadataFiltering:
             },
         ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
 
     def test_filter_by_call_type_simple(self, tmp_path):
-        """Cypher CONTAINS on call_type='simple' returns exactly 2 edges."""
+        """A query for call_type='simple' returns exactly 2 edges."""
         adapter = self._build_loaded_adapter(tmp_path / "db1")
         result = adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-            "WHERE r.type = 'CALLS' AND r.metadata CONTAINS '\"call_type\": \"simple\"' "
-            "RETURN count(*)"
+            "SELECT count(*) FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target WHERE "
+            "r.type = 'CALLS' AND instr(r.metadata, '\"call_type\": \"simple\"') > 0"
         )
-        assert result == [[2]]
+        assert result == [(2,)]
 
     def test_filter_by_is_method_true(self, tmp_path):
-        """Cypher CONTAINS on is_method=true returns exactly 1 edge."""
+        """A query for is_method=true returns exactly 1 edge."""
         adapter = self._build_loaded_adapter(tmp_path / "db2")
         result = adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-            "WHERE r.type = 'CALLS' AND r.metadata CONTAINS '\"is_method\": true' "
-            "RETURN count(*)"
+            "SELECT count(*) FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target WHERE "
+            "r.type = 'CALLS' AND instr(r.metadata, '\"is_method\": true') > 0"
         )
-        assert result == [[1]]
+        assert result == [(1,)]
 
     def test_filter_by_call_type_no_match(self, tmp_path):
-        """Cypher CONTAINS on call_type='attribute' returns 0 (no such edges)."""
+        """A query for call_type='attribute' returns 0 (no such edges)."""
         adapter = self._build_loaded_adapter(tmp_path / "db3")
         result = adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-            "WHERE r.type = 'CALLS' AND r.metadata CONTAINS '\"call_type\": \"attribute\"' "
-            "RETURN count(*)"
+            "SELECT count(*) FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target WHERE "
+            "r.type = 'CALLS' AND instr(r.metadata, '\"call_type\": \"attribute\"') > 0"
         )
-        assert result == [[0]]
+        assert result == [(0,)]

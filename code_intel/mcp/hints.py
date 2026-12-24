@@ -28,7 +28,7 @@ def query_hints(result_count: int, has_process_groups: bool, top_node_id: str | 
         lines.append("- Run impact on a symbol to understand what breaks if it changes")
     else:
         lines.append("- Try a broader search term or different keywords")
-        lines.append("- Use cypher for direct graph queries if you know the structure")
+        lines.append("- Use sql for direct graph queries if you know the structure")
 
     return "\n".join(lines)
 
@@ -190,29 +190,11 @@ def api_surface_hints(match_count: int, unmatched_fe_count: int, uncalled_be_cou
         lines.append("- Run context on a BE endpoint handler to explore its full implementation")
     else:
         lines.append("- Try a broader path or different module name")
-        lines.append("- Use cypher for direct graph queries if you know the endpoint structure")
+        lines.append("- Use sql for direct graph queries if you know the endpoint structure")
 
     if unmatched_fe_count > 0:
         lines.append("- Unmatched FE calls may indicate missing BE endpoints or URL mismatch")
     if uncalled_be_count > 0:
         lines.append("- Uncalled BE endpoints may be dead code -- verify with dead_code tool")
-
-    return "\n".join(lines)
-
-
-def cypher_hints(row_count: int) -> str:
-    """Generate next-step hints for the cypher tool.
-
-    Args:
-        row_count: Number of rows returned by the query.
-    """
-    lines = ["\n## Next Steps\n"]
-
-    if row_count > 0:
-        lines.append("- Refine your query with additional WHERE clauses or different RETURN columns")
-        lines.append("- Use the schema resource for node/edge property reference")
-    else:
-        lines.append("- Check your query syntax and property names")
-        lines.append("- Use the schema resource (`repo://schema`) to discover available node types and properties")
 
     return "\n".join(lines)
