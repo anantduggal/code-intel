@@ -37,6 +37,10 @@ all of them when there are several, and `metadata.built` those that build a valu
   A private import is visible to the module and its descendants. A restricted import such as `pub(super) use`
   widens that scope to the named ancestor and its descendants. Lookup follows a shared route once and
   remembers the answer for this build, including when the name is absent.
+- **A `use` inside a function** holds in the block it is written in. A name there means what the innermost block's
+  `use` brings in, the named ones before the globs, and only then what the module says. This goes for types too:
+  `use model::*; let p: Pt = load(); p.show()` calls `model::Pt::show`, also where the module has a `Pt` of its own.
+  A glob does not bring in a type or module that is private to where it comes from.
 
 ## How method calls are resolved
 
