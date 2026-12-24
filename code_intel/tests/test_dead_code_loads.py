@@ -55,6 +55,10 @@ LOADED = {
     ),
     "one_of_two": f"const m = await import(process.argv[2] ? './plugins/one.js' : './plugins/two.js')\n{RUN}",
     "each_of_a_list": f"const all = ['./plugins/two.js', './plugins/one.js'] as const\nfor (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n",
+    "a_list_that_is_read_elsewhere_too": (
+        "const all = ['./plugins/one.js']\nconsole.log(all.length, all.includes('x'), all[0], all.map((path) => path))\n"
+        f"export type Path = (typeof all)[number]\nfor (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n"
+    ),
     "a_list_in_its_place": f"for (const path of ['./plugins/one']) {{\n  const m = await import(path)\n  {RUN}}}\n",
     "a_list_that_is_mapped": f"const all = ['./plugins/one.ts']\nfor (const m of await Promise.all(all.map((path) => import(path)))) {RUN}",
     "required": f"{NAME}const m = require(`./plugins/${{name}}`)\n{RUN}",
@@ -194,6 +198,39 @@ def test_a_load_by_an_unknown_path_puts_no_named_export_in_doubt(tmp_path: Path,
     """Else one ``require(path)`` in a generated file empties the list of a whole project."""
     files = {"src/other.ts": "export function lonely() {\n  return 1\n}\nexport const LIMIT = 5\n", "src/use.ts": PERHAPS[name]}
     assert _dead(tmp_path, files) == {"lonely": "confirmed"}
+
+
+CHANGED = {
+    "pushed": "all.push('./other.js')",
+    "pushed_in_a_branch": "if (process.argv[2]) all.push('./other.js')",
+    "put_before": "all.unshift('./other.js')",
+    "written_to": "all[1] = './other.js'",
+    "handed_on": "function fill(paths: string[]) { paths.push('./other.js') }\nfill(all)",
+    "in_an_object": "const held = { all }\nheld.all.push('./other.js')",
+    "by_a_second_name": "const same = all\nsame.push('./other.js')",
+    "exported": "export { all }\nimport './fill'",
+}
+
+
+@pytest.mark.parametrize("written", ["['./plugins/one.js']", "[] as string[]"])
+@pytest.mark.parametrize("name", CHANGED)
+def test_a_list_that_code_changes_may_hold_more_paths(tmp_path: Path, name: str, written: str) -> None:
+    use = f"const all = {written}\n{CHANGED[name]}\nfor (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n"
+    fill = "import { all } from './use'\nall.push('./other.js')\n"
+    said = _dead(tmp_path, {"src/plugins/one.ts": PLUGIN, "src/other.ts": OTHER, "src/use.ts": use, "src/fill.ts": fill})
+    assert said == {"spare": "confirmed", "lonely": "perhaps_loaded"} | ({} if "one" in written else {"run": "perhaps_loaded"})
+
+
+@pytest.mark.parametrize("where", ["there", "here"])
+def test_a_list_of_another_file_may_hold_more_paths(tmp_path: Path, where: str) -> None:
+    add = "all.push('./other.js')\n"
+    files = {
+        "src/plugins/one.ts": PLUGIN,
+        "src/other.ts": OTHER,
+        "src/list.ts": f"export const all = ['./plugins/one.js']\n{add if where == 'there' else ''}",
+        "src/use.ts": f"import {{ all }} from './list'\n{add if where == 'here' else ''}for (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n",
+    }
+    assert _dead(tmp_path, files) == {"spare": "confirmed", "lonely": "perhaps_loaded"}
 
 
 NOT_MEANT = {

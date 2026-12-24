@@ -132,15 +132,27 @@ class Loads:
 
     def _ways(self, m: Module, path: SyntaxNode) -> list[tuple[Module, SyntaxNode]]:
         """(module, expression) for each value that a path may have: ``dev ? "./a.js" : "./b.js"``, and ``for (const path of paths)`` or
-        ``paths.map((path) => import(path))`` over a list that is written out."""
+        ``paths.map((path) => import(path))`` over a list that is written out. One that code may change holds more than is written."""
         if path.type == "ternary_expression":
             sides = [path.child_by_field_name("consequence"), path.child_by_field_name("alternative")]
             return [way for side in sides if side is not None for way in self._ways(m, side)]
         gone_through = _gone_through(path) if path.type == "identifier" else None
-        held = (m, gone_through) if gone_through is None or gone_through.type == "array" else self.tr.requests.declared(m, gone_through)
-        if held is None or held[1] is None or held[1].type != "array":
+        if gone_through is None:
             return [(m, path)]
-        return [(held[0], one) for one in held[1].named_children if one.type != "comment"]
+        home, array = (m, gone_through) if gone_through.type == "array" else self.tr.requests.declared(m, gone_through) or (m, path)
+        if array.type != "array":
+            return [(m, path)]
+        written = [(home, one) for one in array.named_children if one.type != "comment"]
+        return [*written, (m, path)] if gone_through is not array and self._may_grow(m, home, array) else written
+
+    def _may_grow(self, m: Module, home: Module, array: SyntaxNode) -> bool:
+        """Whether some code may add to a list that has a name: in its file, or in another one that can reach it."""
+        holder = array.parent
+        while holder is not None and holder.type != "variable_declarator":
+            holder = holder.parent
+        name = _text(holder.child_by_field_name("name")) if holder is not None else ""
+        is_exported = any(export[:2] == ("local", name) for export in home.exports.values())
+        return home is not m or is_exported or self.tr.requests.changes.may_grow(home, array)
 
     def _glob(self, walker: _Walker, call: SyntaxNode, arguments: list[SyntaxNode]) -> None:
         """``import.meta.glob(["./plugins/*.ts", "!**/x.ts"], { import: "default" })`` (https://vite.dev/guide/features#glob-import)."""
