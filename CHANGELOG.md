@@ -349,6 +349,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A project with a `new` between two calls builds again.** One line such as `Array.from(new Set(map(rows, (r) => r.id)))` in a TypeScript or JavaScript
+  file ended the build in an `AttributeError` and left no graph.
 - **A name that a file only passed on is missed when it goes.** `shop/api.py` had `from shop.tax import rate`, and `desk.py` calls `api.rate()`. When a
   change deletes that import, or moves it into a function, `desk.py` fails, and `code-intel diff-impact` and `code-intel review` said nothing: the
   definition is still there. Both now name the places that still take the name from there, also as a value, as a base class, as a constant, or when it is
