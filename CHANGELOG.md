@@ -247,6 +247,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript or JavaScript function that calls itself is no longer linked to another one of the same name.** In `const use = function f(n) { return f(n - 1) }` the
+  call led to a different `f` of the file, as certain. The same held for a class written as a value, and for what a `namespace` exports: inside it, its own
+  `f` is meant and not the one around it. Existing graphs are rebuilt once.
 - **A TypeScript or JavaScript field that a class sets more than once stands for each value.** With `this.store = new Shop()` in the
   constructor and `this.store = new Order()` in a method, `this.store.save()` was linked to `Shop.save`, for certain; both are
   possible links now. A field that only another method sets had no link and has one, and in `this.store = store` the parameter
