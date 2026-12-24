@@ -152,7 +152,7 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
 
     Ranked by hop distance: tests that reach it in the graph first (through pytest fixtures too), then tests that
     hold an object of a class whose method reaches it ("may"), then tests named after it. Prints the pytest,
-    go test, cargo test or vitest command for the closest 25, and for all of them.
+    go test, cargo test or npm script command for the closest 25, and for all of them.
     """
     from code_intel.advanced.tests_for import format_tests_for, tests_for
     from search.build import load_source_roots
