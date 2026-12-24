@@ -327,6 +327,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A value that Vue or Svelte keeps for a component has its type.** After `const shop = ref(new Shop())` or `let shop = $state(new Shop())`, `shop.value.save()` in the script
+  and `@click="shop.save()"` in the markup lead to `Shop.save`. The same goes for `reactive`, `computed`, `defineProps`, `$derived` and the stores of Svelte
+  (`$items`). Existing graphs are rebuilt once.
 - **`code-intel dead` no longer names the functions of a MkDocs hook file.** MkDocs calls `on_config`, `on_page_markdown` and the
   other events of the files that `hooks:` in `mkdocs.yml` lists; no code does, so they were listed as confirmed dead, and a site whose
   hooks are deleted builds without what they add. A function there that is no event is still listed, and so is one in a file that no
