@@ -22,25 +22,28 @@ import re
 import textwrap
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
-from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKind
+from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.agent_guides import folder_purposes
+from pipeline.config_paths import config_paths
 from pipeline.handed_over import handed_over
 from pipeline.languages.of_file import is_python
 from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
+from pipeline.module_effects import ModuleEffects
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
+from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
 from pipeline.test_paths import is_test_path
@@ -621,20 +624,20 @@ def _detect_dead_sccs(
 
 
 def _framework_roots(
-    graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node]
+    graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node], roots: Sequence[tuple[str, Path]]
 ) -> tuple[dict[str, str], frozenset[str]]:
     """The framework plug-ins' roots among the symbols, and the classes they claim by a base or a route. A user's
     ``[dead_code] alive_patterns`` (the config plug-in) or a path in a settings file keeps a class without saying which of its
     methods run, so neither claims one."""
     from pipeline.frameworks.stage import framework_alive_roots
 
-    roots = {nid: r for nid, r in framework_alive_roots(graph, repo_path).items() if nid in symbol_by_id}
+    alive = {nid: r for nid, r in framework_alive_roots(graph, repo_path, roots).items() if nid in symbol_by_id}
     claimed = frozenset(
         nid
-        for nid, reason in roots.items()
+        for nid, reason in alive.items()
         if symbol_by_id[nid].kind == NodeKind.CLASS and not reason.startswith(("alive_framework: config:", "alive_framework: settings:"))
     )
-    return roots, claimed
+    return alive, claimed
 
 
 #: Stands for a symbol's whole path in a string, among the names that are read.
@@ -922,9 +925,10 @@ def _detect_suspected(
     caller_confidence: dict[tuple[str, str], float],
     test_node_ids: set[str],
     in_live_text: set[str],
+    extended: set[str],
 ) -> dict[str, str]:
     """Find suspected-dead symbols (test-only callers or single low-confidence caller). None of *in_live_text*: other code than
-    the tests holds their path in a string."""
+    the tests holds their path in a string. And of the classes *extended* by other code than the tests, none for its test-only callers."""
     suspected: dict[str, str] = {}
 
     for nid in symbol_ids - dead_candidates:
@@ -939,7 +943,7 @@ def _detect_suspected(
             continue  # All callers are dead; should already be dead_candidate
 
         # Check: all live callers are in test files
-        if all(c in test_node_ids for c in live_callers):
+        if nid not in extended and all(c in test_node_ids for c in live_callers):
             suspected[nid] = "only reachable through test files"
             continue
 
@@ -962,13 +966,53 @@ def _detect_suspected(
 _DEPRECATED_DIR_RE: re.Pattern[str] = re.compile(r"\b(legacy|deprecated)\b", re.IGNORECASE)
 
 
+#: The methods of a class that run where somebody makes an object of it, or a class below it.
+_RUN_BY_ITS_USERS = frozenset({"__init__", "__new__", "__post_init__", "__init_subclass__"})
+
+
+def _warns_that_it_goes(node: Node, imports: Sequence[Mapping[str, Any]], categories: Container[str]) -> bool:
+    """Whether a def itself calls ``warnings.warn(..., DeprecationWarning)``, or ``warn(DeprecationWarning(...))``; of a class, whether what
+    its users run does. Not one that catches the warning or has a def that gives it inside, and no class that is such a warning."""
+    try:
+        (own,) = ast.parse(textwrap.dedent(node.source or "")).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    parts = own.body if isinstance(own, ast.ClassDef) else [own]
+    todo: list[ast.AST] = []
+    for each in parts:
+        if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef)) and (each is own or each.name in _RUN_BY_ITS_USERS):
+            todo += each.body
+    while todo:
+        each = todo.pop()
+        if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(each, ast.Call) and ("warnings", "warn") in imported_as(imports, ast.unparse(each.func)):
+            given = (*each.args, *(keyword.value for keyword in each.keywords))
+            named = (value.func if isinstance(value, ast.Call) else value for value in given)
+            if any(ast.unparse(name).rpartition(".")[2] in categories for name in named if isinstance(name, (ast.Name, ast.Attribute))):
+                return True
+        todo += ast.iter_child_nodes(each)
+    return False
+
+
+def _deprecation_warnings(graph: KnowledgeGraph) -> set[str]:
+    """What Python's warnings for what goes are called, and the classes of the repository below them."""
+    names = {"DeprecationWarning", "PendingDeprecationWarning"}
+    below = [(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.get_edges(edge_type=EdgeType.EXTENDS)]
+    while more := {cls for cls, base in below if base in names} - names:
+        names |= more
+    return names
+
+
 def _detect_deprecated(
     symbol_ids: set[str],
     symbol_by_id: dict[str, Node],
     repo_path: Path,
+    graph: KnowledgeGraph,
 ) -> dict[str, str]:
     """Detect deprecated symbols via decorators, DeprecationWarning, and AGENTS.md."""
     deprecated: dict[str, str] = {}
+    categories = _deprecation_warnings(graph)
 
     for nid in symbol_ids:
         node = symbol_by_id[nid]
@@ -978,9 +1022,10 @@ def _detect_deprecated(
                 if _DEPRECATED_RE.search(dec):
                     deprecated[nid] = f"deprecated_decorator: {dec}"
                     break
-        # Check source for DeprecationWarning
-        if nid not in deprecated and node.source and "DeprecationWarning" in node.source:
-            deprecated[nid] = "deprecated_warning: DeprecationWarning in source"
+        if nid not in deprecated and node.source and "warn" in node.source and is_python(node):
+            file_node = graph.get_node(f"{node.file_path}:{Path(node.file_path).name}:{NodeKind.FILE}")
+            if _warns_that_it_goes(node, records(file_node), categories):
+                deprecated[nid] = "deprecated_warning: it warns with a DeprecationWarning"
 
     # AGENTS.md directory-level deprecated detection
     intents = folder_purposes(repo_path)
@@ -1805,7 +1850,8 @@ def _entry_point_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[s
 
 
 def _is_dispatch(edge: Edge) -> bool:
-    return (edge.metadata or {}).get("resolution_tier") == "override_dispatch"
+    """A link to a method that may run: only on an object of its class, which somebody has to make."""
+    return (edge.metadata or {}).get("resolution_tier") in ("override_dispatch", USED_ON_VALUE)
 
 
 def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
@@ -1848,10 +1894,11 @@ def _unread_nested_lines(graph: KnowledgeGraph) -> dict[str, set[int]]:
 
 
 def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
-    subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
-    kept every override of a never-built subclass alive. The same holds for a method that implements another, which
-    whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody calls that."""
+    """An override reached by dispatch (``self.m()`` in a base class), or a method by what is used on a value, runs only on
+    an instance of its class or of a subclass, so those classes are its users, not the calling site (rapid type analysis).
+    Taking the calling site kept every override of a never-built subclass alive. The same holds for a method that implements
+    another, which whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody
+    calls that."""
     dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
     implementing = [e for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if e.source_id.endswith(f":{NodeKind.METHOD}")]
     if not dispatch and not implementing:
@@ -1922,6 +1969,7 @@ def detect_dead_code(
     graph: KnowledgeGraph,
     repo_path: Path,
     classifiers: list[Classifier] | None = None,
+    frontend_root: Path | None = None,
 ) -> KnowledgeGraph:
     """Detect dead, suspected, and deprecated symbols.
 
@@ -1930,11 +1978,13 @@ def detect_dead_code(
         repo_path: Absolute path to the repository root.
         classifiers: Optional list of alive classifiers. Defaults to
             DEFAULT_CLASSIFIERS if not provided.
+        frontend_root: The ``--frontend`` repository, whose files the graph holds under ``frontend/``.
 
     Returns:
         The same KnowledgeGraph with dead_status metadata on every symbol node.
     """
     active_classifiers = classifiers if classifiers is not None else DEFAULT_CLASSIFIERS
+    roots = [("", repo_path)] + ([("frontend/", frontend_root)] if frontend_root is not None else [])
 
     # 1. Collect symbol nodes
     symbol_by_id: dict[str, Node] = {}
@@ -1964,15 +2014,19 @@ def detect_dead_code(
     for user, used, confidence in _implied_uses(graph):
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)
+    file_ids = {node.file_path: node.id for node in files}
     # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
     for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
         used = symbol_by_id.get(edge.target_id) if edge.type == EdgeType.REFERENCES else None
-        if used is not None and (used.metadata or {}).get("other_name"):
-            continue  # ``OLD = Order``: the name-read rule sees every read of it, a link only the places that hand it on
-        callers_of[edge.target_id].add(edge.source_id)
-        pair = (edge.source_id, edge.target_id)
+        if used is not None and used.kind == NodeKind.CONSTANT and is_python(used):
+            continue  # the name-read rule judges it, by every read of its name, also where no link can say whose it is
+        user, source = symbol_by_id.get(edge.source_id) if edge.type == EdgeType.REFERENCES else None, edge.source_id
+        if user is not None and user.kind == NodeKind.CONSTANT and is_python(user):
+            source = file_ids[user.file_path]  # ``TABLE = {"a": table}``: the file runs that line, whoever asks for TABLE, a framework too
+        callers_of[edge.target_id].add(source)
+        pair = (source, edge.target_id)
         caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
     # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
     # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
@@ -1982,7 +2036,8 @@ def detect_dead_code(
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
     loaded, perhaps_loaded = loaded_exports(graph)
-    given, perhaps_given = handed_over(graph, given_paths(graph))
+    sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE]
+    given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
     perhaps_loaded = perhaps_given | perhaps_loaded
     for loader, targets in loaded.items():
         for target in targets:
@@ -2064,7 +2119,7 @@ def detect_dead_code(
         alive_reasons.setdefault(nid, reason)
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks). Computed
     # first: a class a plug-in claims is left to it by the override rule, but overrides keep their place as reasons.
-    framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
+    framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id, roots)
     overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
     for nid, reason in overrides.items():
         if is_python(symbol_by_id[nid]):
@@ -2088,6 +2143,12 @@ def detect_dead_code(
     # Of a base in TypeScript nothing says which methods it calls: any reason that knows more comes first
     for nid, reason in overrides.items():
         alive_reasons.setdefault(nid, reason)
+
+    # Nor does a special method keep its own class alive (``isinstance(other, Pair)`` in ``Pair.__eq__``): Python calls it on an
+    # object of the class, so somebody else must have made one.
+    for method, cls in _method_classes(graph).items():
+        if alive_reasons.get(method, "").startswith("alive_dunder"):
+            callers_of.get(cls, set()).discard(method)
 
     # 3a'''''. What a language plug-in cannot judge: something it cannot read may use the symbol (a Rust attribute macro). Such a
     # symbol keeps what it uses, and where nothing else uses it, it is suspected with that reason (rust_macros.py)
@@ -2130,7 +2191,9 @@ def detect_dead_code(
     # it: at most suspected
     perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
     others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
-    unseen = unseen_uses(graph, others, repo_path)
+    # a Rust call on a value of unknown type (rust_unplaced.py)
+    unplaced = {nid: reason for nid, node in others.items() if isinstance(reason := (node.metadata or {}).get("dead_code_unplaced"), str)}
+    unseen = unseen_uses(graph, others, repo_path) | unplaced
     if in_doubt := perhaps_loaded | unseen:
         before, found = found.candidates, dead_without(alive_reasons | unsure | in_doubt)
         for nid in sorted(before - found.candidates - in_doubt.keys()):
@@ -2145,7 +2208,10 @@ def detect_dead_code(
         if _is_test_site(node):
             test_node_ids.add(node.id)
 
-    suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text)
+    extended = {e.target_id for e in graph.get_edges(edge_type=EdgeType.EXTENDS) if e.source_id not in test_node_ids}
+    suspected = _detect_suspected(
+        symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text, extended
+    )
     suspected |= perhaps_loaded
 
     for nid, reason in unsure.items():
@@ -2153,7 +2219,7 @@ def detect_dead_code(
             suspected[nid] = reason
 
     # 7. Deprecated detection
-    deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path)
+    deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path, graph)
 
     # 7b. Compare forward vs bottom-up classifications
     _compare_classifications(
@@ -2166,6 +2232,8 @@ def detect_dead_code(
         node = symbol_by_id[nid]
         if node.metadata is None:
             node.metadata = {}
+        if "handed" in node.metadata and (nid in dead_candidates or nid in unseen or nid in suspected):
+            continue  # ``app.get("/x", (c) => ...)`` in a function is in use when that is: its row says it for all of them
 
         if nid in dead_candidates:
             node.metadata["dead_status"] = "dead"
@@ -2182,7 +2250,7 @@ def detect_dead_code(
             node.metadata["dead_status"] = "suspected"
             node.metadata["dead_confidence"] = 0.7
             node.metadata["dead_reason"] = f"not seen in use, but {unseen[nid]}"
-            node.metadata["dead_detail"] = "unseen_use"
+            node.metadata["dead_detail"] = "unplaced_call" if nid in unplaced else "unseen_use"
         elif nid in name_read_gaps:
             node.metadata["dead_status"] = "alive"
             node.metadata["alive_reason"] = f"kept alive: {name_read_gaps[nid]}"
@@ -2252,7 +2320,7 @@ def detect_dead_code(
     )
 
     # 9b. Imports nothing reads (Python): what the parser found unread, minus re-exports and kept-on-purpose imports
-    dead_import_count = mark_dead_imports(graph)
+    dead_import_count = mark_dead_imports(graph, ModuleEffects(graph, repo_path).run_by)
     logger.info("%d dead imports", dead_import_count)
 
     # 10. Build report list (DEAD-009)

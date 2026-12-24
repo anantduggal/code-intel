@@ -16,6 +16,7 @@ from code_intel.cli_graph.render import Out, render_report
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.removed import removed_impact
 from code_intel.review import removed_uses as removed_uses_module
+from code_intel.review.engine import review
 from code_intel.review.findings import _mark_covered
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Verdict, lines_naming, named_in_code, removed_uses
@@ -406,6 +407,9 @@ SETTLED = {
         "an except clause for the project's own error": (
             {"lib/errors.py": "class ImportError(Exception):\n    pass\n"},
             "from lib.errors import ImportError\n\n\ndef bill():\n    try:\n        from lib.core import fetch_rate\n    except ImportError:\n        return 0\n    return fetch_rate(1)\n"),
+        "a with statement that waits for another error": ({}, "import unittest\n\nfrom lib import core\n\n\ndef bill():\n    with unittest.TestCase().assertRaises(ValueError):\n        core.fetch_rate(1)\n"),
+        "a with statement that is handed something else": ({}, "import contextlib\n\nfrom lib import core\n\n\n@contextlib.contextmanager\ndef timed(say):\n    yield\n\n\ndef bill():\n    with timed(print):\n        core.fetch_rate(1)\n"),
+        "an annotation that is run": ({}, "from lib import core\n\n\nclass Bill:\n    rate: core.fetch_rate = 1\n\n\nbill = Bill\n"),
         "a default value of the same name": ({}, "from lib.core import fetch_rate\n\n\ndef bill(x=1, fetch_rate=fetch_rate):\n    return fetch_rate(x)\n"),
         "a class with a constant of that name": ({}, "from lib.core import fetch_rate\n\n\nclass Bill:\n    fetch_rate = 5\n\n    def total(self):\n        return fetch_rate(1)\n\n\nbill = Bill().total\n"),
         "a namespace package": ({"nsp/core.py": GONE}, "import nsp.core\n\n\ndef bill():\n    return nsp.core.fetch_rate(1)\n"),
@@ -423,6 +427,9 @@ SETTLED = {
         "a module that writes its globals": ({"lib/core.py": GONE + "\n\nglobals()['fetch' + '_rate'] = keep\n"}, "from lib.core import fetch_rate" + USE),
         "an except clause for ImportError": ({}, "try:\n    from lib.core import fetch_rate\nexcept ImportError:\n    fetch_rate = int" + USE),
         "suppressed": ({}, "import contextlib\n\nfrom lib import core\n\n\ndef bill():\n    with contextlib.suppress(AttributeError):\n        return core.fetch_rate(1)\n"),
+        "a test that waits for the error": ({}, "import unittest\n\nfrom lib import core\n\n\ndef bill():\n    with unittest.TestCase().assertRaises(AttributeError):\n        core.fetch_rate(1)\n"),
+        "an annotation that is never run": ({}, "from __future__ import annotations\n\nfrom lib import core\n\n\ndef pay(x: core.fetch_rate = None):\n    return 1\n\n\ndef bill():\n    return pay()\n"),
+        "an annotation of a function's own variable": ({}, "from lib import core\n\n\ndef bill():\n    x: core.fetch_rate = 1\n    return x\n"),
         "asked for first": ({}, "from lib import core\n\n\ndef bill():\n    return core.fetch_rate(1) if hasattr(core, 'fetch_rate') else 0\n"),
         "an import for a type checker": ({}, "from __future__ import annotations\n\nimport typing\n\nif typing.TYPE_CHECKING:\n    from lib.core import fetch_rate\n\n\ndef bill():\n    return 1\n"),
         "a string of that shape": ({}, "SEEN = []\n\n\ndef bill():\n    SEEN.append('core.fetch_rate')\n"),
@@ -473,6 +480,186 @@ def test_each_use_gets_the_answer_that_running_the_code_gives(tmp_path, answer, 
     ).returncode
     if answer != "unclear":
         assert bool(code) is (answer == "broken")
+
+
+RATE, TOTAL = "def rate(x):\n    return x\n\n\n", "def total(x):\n    return x\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "now", "broken"),
+    [
+        ("lib/tax.py", {"lib/tax/__init__.py": "from .parts import rate\n\n\n" + TOTAL, "lib/tax/parts.py": RATE}, {}),
+        ("lib/tax.py", {"lib/tax/__init__.py": "from .parts import total\n", "lib/tax/parts.py": TOTAL}, {"bill": ["rate"]}),
+        ("lib/tax/__init__.py", {"lib/tax.py": TOTAL}, {"bill": ["rate"]}),
+    ],
+    ids=["a package that passes it on", "a package that does not", "a package made a module"],
+)
+def test_a_module_that_is_in_another_file_now_has_the_names_that_it_gives(tmp_path, before, now, broken):
+    """Another ``rate``, of a file that is gone as well, is not told with it."""
+    user = "from lib import tax\n\n\ndef bill():\n    return tax.rate(1)\n"
+    base = {"app/bill.py": user, before: RATE + TOTAL, "lib/old.py": RATE}
+    assert _broken(_impact(tmp_path, base, {before: None, "lib/old.py": None, **now})) == broken
+
+
+RUNS = '\n\nif __name__ == "__main__":\n    print(fetch_rate(1))\n'
+INIT = {"app/tools/__init__.py": ""}
+OF_ITS_OWN = "import kit.core\nfrom kit import data\n\ntry:\n    from kit import _speed\nexcept ImportError:\n    _speed = None\n\n\n"
+#: Another file of the last name that an import has: where it stood, who takes the name and how, what is told of that line, and what else is
+#: there. The file loses the name; where it is not there itself after the change, it is deleted.
+LAST_NAMES = {
+    "of Python's own library": ("app/tools/enum.py", "app/bill.py", "from enum import fetch_rate\n", None, INIT),
+    "of an installed one": ("app/tools/click.py", "app/bill.py", "from click import fetch_rate\n", None, INIT),
+    "beside it in a package, as an installed one": (
+        "web/pay/redis.py",
+        "web/pay/bill.py",
+        "from redis import fetch_rate\n",
+        "unclear",
+        {"web/pay/run.py": 'from web.pay.redis import keep\n\nif __name__ == "__main__":\n    keep(1)\n'},
+    ),
+    "beside it in a package that says so by a dot": (
+        "web/pay/redis.py",
+        "web/pay/bill.py",
+        "from redis import fetch_rate\n",
+        "unclear",
+        {"web/pay/run.py": "from .redis import keep\n"},
+    ),
+    "beside it in a folder of packages that have no file of their own": (
+        "web/redis.py",
+        "web/bill.py",
+        "from redis import fetch_rate\n",
+        "unclear",
+        {"web/pay/rates.py": "keep = 1\n", "run.py": "from web.pay.rates import keep\n"},
+    ),
+    "that takes from the library of its name itself": (
+        "web/redis.py",
+        "web/bill.py",
+        "from redis import fetch_rate\n",
+        None,
+        {"web/redis.py": "from redis import Redis\n\n\n" + LIB},
+    ),
+    "of the package that the user is in": (
+        "backend/store/db.py",
+        "backend/store/main.py",
+        "from store.db import fetch_rate\n",
+        "broken",
+        {},
+    ),
+    "of a folder that no setting names": ("backend/store/db.py", "jobs/run.py", "from store.db import fetch_rate\n", "unclear", {}),
+    "beside a script": ("tools/statistics.py", "tools/run.py", "from statistics import fetch_rate\n", "broken", {}),
+    "beside a script, as one that Python has before it looks in any folder": (
+        "tools/io.py",
+        "tools/run.py",
+        "from io import fetch_rate\n",
+        None,
+        {},
+    ),
+    "beside a script that a test takes from a package": (
+        "tools/ab/rates.py",
+        "tools/ab/run.py",
+        f"from rates import fetch_rate\n{RUNS}",
+        "broken",
+        {"tests/test_run.py": "from tools.ab import run\n"},
+    ),
+    "beside a script that a test takes by its folder, as one of Python's own": (
+        "tools/statistics.py",
+        "tools/run.py",
+        "from statistics import fetch_rate\n",
+        "unclear",
+        {"tests/test_run.py": "from tools import run\n"},
+    ),
+    "beside a script in a folder that has the name of a library": (
+        "examples/click/rates.py",
+        "examples/click/run.py",
+        "from click import echo\n\nfrom rates import fetch_rate\n",
+        "broken",
+        {},
+    ),
+    "beside a script, a package that takes its own parts by its name": (
+        "tools/kit/__init__.py",
+        "tools/run.py",
+        "from kit import fetch_rate\n",
+        "broken",
+        {"tools/kit/core.py": "", "tools/kit/data/rates.py": "", "tools/kit/__init__.py": OF_ITS_OWN + LIB},
+    ),
+    "beside a script in a package": ("app/tools/rates.py", "app/tools/run.py", "from rates import fetch_rate\n", "unclear", INIT),
+}
+
+
+@pytest.mark.parametrize(("file", "user", "text", "told", "others"), LAST_NAMES.values(), ids=LAST_NAMES)
+def test_an_import_means_the_file_that_python_finds(tmp_path, file, user, text, told, others):
+    base = {file: LIB, user: text, **others}
+    report = _impact(tmp_path, base, {file: base[file].replace(LIB, GONE)})
+    line = text.splitlines().index(next(at for at in text.splitlines() if "import fetch_rate" in at)) + 1
+    assert (_said_of(report, file, user, line), _is_reviewed(tmp_path, user, line)) == (told, told == "broken" or user == "jobs/run.py")
+
+
+#: A file that is deleted, who takes the name from its module, and what stays in its folder.
+DELETED = {
+    "beside a script": ("tools/statistics.py", "tools/run.py", "statistics", None),
+    "at the top": ("statistics.py", "run.py", "statistics", None),
+    "out of a folder beside a script": ("backend/store/db.py", "backend/run.py", "store.db", "backend/store/api.py"),
+    "out of a package at the top that has a name of Python's": ("platform/rates.py", "run.py", "platform.rates", "platform/__init__.py"),
+}
+
+
+@pytest.mark.parametrize(("file", "user", "module", "stays"), DELETED.values(), ids=DELETED)
+def test_a_file_that_is_deleted_leaves_its_name_to_a_library_where_nothing_else_has_it(tmp_path, file, user, module, stays):
+    base = {file: LIB, user: f"from {module} import fetch_rate\n", **({stays: "keep = 1\n"} if stays is not None else {})}
+    report = _impact(tmp_path, base, {file: None})
+    assert _said_of(report, file, user, 1) == ("broken" if stays is not None else "unclear")
+    assert _is_reviewed(tmp_path, user, 1) == (stays is not None or "/" not in file)
+
+
+def _said_of(report: dict, file: str, user: str, line: int) -> str | None:
+    """What ``diff-impact`` says of a line of *user* that has the name that *file* lost."""
+    of = [x for x in report["removed"] if x["file_path"] == file]
+    said = {kind: [x for each in of for x in each[key]] for kind, key in (("broken", "referenced_by"), ("unclear", "unclear"))}
+    return next((kind for kind, refs in said.items() if any(x["file_path"] == user and line in x["lines"] for x in refs)), None)
+
+
+def _is_reviewed(tmp_path, user: str, line: int) -> bool:
+    return any((e.path, e.line) == (user, line) for f in review(tmp_path / "repo", "HEAD~1..HEAD").findings for e in f.evidence)
+
+
+PAYS, ADDS = "    def pay(self):\n        return 1\n\n", "    def add(self):\n        return 2\n"
+TILL = "from lib.shop import Cart\n\n\nclass Till(Cart):\n    def pay(self):\n        return 3\n"
+OF_TWO = "try:\n    from .fast import Cart\nexcept ImportError:\n    from .cart import Cart\n"
+#: What stands before the method in lib/shop.py and, without the method, in lib/shop/cart.py; the other new files; whether it surely breaks.
+SPLITS = {
+    "plain": ("class Cart:\n", {}, True),
+    "a class below has one of its own": ("class Cart:\n", {"app/till.py": TILL}, False),
+    "a class of a library above": ("from threading import Thread\n\n\nclass Cart(Thread):\n", {}, False),
+    "one of two classes": ("class Cart:\n", {"lib/shop/__init__.py": OF_TWO, "lib/shop/fast.py": f"class Cart:\n{ADDS}"}, False),
+}
+
+
+@pytest.mark.parametrize(("head", "others", "sure"), SPLITS.values(), ids=SPLITS)
+def test_a_method_that_a_class_lost_on_its_way_to_another_file_breaks_its_users(tmp_path, head, others, sure):
+    user = "from lib import shop\n\n\ndef bill():\n    return shop.Cart().pay()\n\n\ndef more():\n    return shop.Cart().add()\n"
+    parts = {"lib/shop/__init__.py": "from .cart import Cart\n", "lib/shop/cart.py": f'"""The cart."""\n\n\n{head}{ADDS}', **others}
+    _check_split(tmp_path, {"app/bill.py": user, "lib/shop.py": head + PAYS + ADDS}, parts, sure=sure)
+
+
+def test_a_method_that_a_class_above_lost_on_its_way_to_another_file_breaks_its_users(tmp_path):
+    """The package does not give that class itself."""
+    user = "from lib import shop\n\n\ndef bill():\n    return shop.Cart().pay()\n"
+    cart = f"class Cart(_Base):\n{ADDS}"
+    parts = {
+        "lib/shop/__init__.py": "from .cart import Cart\n",
+        "lib/shop/base.py": "class _Base:\n    size = 1\n",
+        "lib/shop/cart.py": f"from .base import _Base\n\n\n{cart}",
+    }
+    _check_split(tmp_path, {"app/bill.py": user, "lib/shop.py": f"class _Base:\n    size = 1\n\n{PAYS}\n{cart}"}, parts, sure=True)
+
+
+def _check_split(tmp_path, base: dict[str, str], parts: dict[str, str], *, sure: bool) -> None:
+    """Both commands name the call of ``pay`` on line 5, and nothing else."""
+    report = _impact(tmp_path, base, {"lib/shop.py": None, **parts})
+    broken = [(x["name"], ref["file_path"], line) for x in report["removed"] for ref in x["referenced_by"] for line in ref["lines"]]
+    call = [("pay", "app/bill.py", 5)]
+    assert (broken, _unclear(report)) == ((call, []) if sure else ([], call))
+    findings = [f for f in review(tmp_path / "repo", "HEAD~1..HEAD").findings if f.rule == "removed-still-referenced"]
+    assert [(e.path, e.line) for f in findings for e in f.evidence] == [("app/bill.py", 5)]
 
 
 def test_a_function_removed_from_a_file_that_is_renamed_breaks_its_neighbour(tmp_path):

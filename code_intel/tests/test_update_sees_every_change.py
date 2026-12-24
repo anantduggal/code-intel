@@ -15,7 +15,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo, run_replay
 from pipeline.fingerprint import create_manifest
 from pipeline.heritage import analyze_heritage
@@ -184,7 +184,7 @@ def test_an_edit_committed_while_a_build_runs_is_read_by_the_next_update(tmp_pat
         assert CliRunner().invoke(cli, build).exit_code == 0
     output = CliRunner().invoke(cli, [*build, "--incremental"]).output
     assert "Incremental build complete" in output and "falling back" not in output, output
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     assert "late" in {node.name for node in graph.iter_nodes()}
 
 
@@ -206,7 +206,7 @@ def test_a_project_file_written_after_a_build_asked_for_it_is_read_by_the_next_u
     def dead_status(db: Path, *options: str) -> str:
         result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options])
         assert result.exit_code == 0, result.output
-        graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+        graph = load_graph(graph_dir(db))
         return next((node.metadata or {})["dead_status"] for node in graph.iter_nodes() if node.id.startswith("hooks/idle.py:main"))
 
     with monkeypatch.context() as patch:
@@ -289,7 +289,7 @@ def test_a_frontend_that_is_no_longer_given_leaves_the_graph(tmp_path: Path) -> 
         db = tmp_path / name / "graph.db"
         result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options])
         assert result.exit_code == 0, result.output
-        graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+        graph = load_graph(graph_dir(db))
         return sorted(map(repr, chain(graph.iter_nodes(), graph.iter_edges())))
 
     assert any("src/a.ts:far" in row for row in build("kept", "--frontend", str(frontend.path)))

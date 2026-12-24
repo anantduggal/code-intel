@@ -66,7 +66,7 @@ def repo(tmp_path: Path) -> Repo:
 
 def test_who_uses_a_python_class_is_named_with_every_line(repo: Repo) -> None:
     build(repo.path, _db(repo), incremental=False)
-    places = {"send": [[9, 11], [10, 15], [11, 5]], "use.py": [[4, 4], [16, 20]], "post": [[4, 16]]}
+    places = {"send": [[9, 11], [10, 15], [11, 5]], "use.py": [[4, 4], [16, 20]], "late": [[17, 11]], "post": [[4, 16]]}
     # who is affected in use.py is `send`: that its file imports it, too, counts nobody twice
     assert _users(repo, "Mail") == {"callers": places, "impact": {user: at for user, at in places.items() if user != "use.py"}}
     listed = {line.split()[0]: line for line in _asked(repo, "callers", "Mail").splitlines() if ".py" in line}

@@ -129,7 +129,7 @@ def test_hybrid_mode_fuses_the_semantic_list(shop):
     assert results[0].semantic_rank == 1
 
 
-def test_index_without_symbols_json_falls_back_to_the_graph_pickle(shop):
+def test_index_without_symbols_json_falls_back_to_the_graph(shop):
     repo, index_dir, _ = shop
     (index_dir / SYMBOLS_FILE).unlink()
     assert load_symbol_index(index_dir) is not None

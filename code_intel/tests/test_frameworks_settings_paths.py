@@ -6,8 +6,8 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo
 from code_intel.tests.graph_fixture import build_graph
 from pipeline import repo_files
@@ -177,7 +177,7 @@ def test_an_update_sees_the_path_come_and_go(tmp_path: Path) -> None:
         result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose", *mode])
         assert result.exit_code == 0, result.output
         assert ("Incremental build complete" in result.output) == bool(mode), result.output
-        return _alive(KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")[0])
+        return _alive(load_graph(db.parent))
 
     repo.write("src/api.py", PY)
     repo.write("langgraph.json", "{}\n")

@@ -54,7 +54,7 @@ def build_workspace(
     digest: str,
 ) -> None:
     """Build every repository of ``scan.config`` into one graph and write what a single build writes (database,
-    pickle, search indexes, manifest) plus ``workspace.json``, next to ``db_path``. ``--frontend`` is refused (a
+    search indexes, manifest) plus ``workspace.json``, next to ``db_path``. ``--frontend`` is refused (a
     frontend is one more ``[[repos]]`` entry); ``--incremental`` runs a full build and ``--enrich`` is skipped, each
     saying so. ``digest`` is that of the build's inputs (:func:`code_intel.freshness.current.inputs_digest`)."""
     if frontend:
@@ -198,6 +198,8 @@ def _write_outputs(
     """What a single build writes, with the same calls and options, plus ``workspace.json``, which maps each mount back
     to its repository. code_intel/tests/test_workspace_build.py checks the file list against a single build's."""
     from code_intel.db import GraphStore
+    from code_intel.skills.sites import Mounts
+    from code_intel.skills.words import renew
     from search.bm25 import build_bm25_index
     from search.build import write_search_indexes
     from search.text_repr import generate_text_representations
@@ -209,15 +211,14 @@ def _write_outputs(
     adapter = GraphStore(db_path)
     adapter.init_db()
     adapter.bulk_load(graph)
-    log("Serializing graph pickle...")
-    pickle_checksum = KnowledgeGraph.serialize(graph, symtab, output_dir / "graph.pickle")
+    roots = {r.mount: r.root for r in workspace.repos}
+    renew(adapter, Mounts.by_root(roots))
     log("Building search indexes...")
     text = generate_text_representations(graph)
-    roots = {r.mount: r.root for r in workspace.repos}
     write_search_indexes(graph, output_dir, text, build_bm25=build_bm25_index, source_roots=roots, embedder="auto")
     _write_embeddings(text, output_dir)
     workspace.save_sidecar(output_dir)
-    _write_manifest(graph, symtab, workspace, scans, config_dir, output_dir, pickle_checksum, digest, commits)
+    _write_manifest(graph, workspace, scans, config_dir, output_dir, digest, commits)
 
 
 def _write_embeddings(text: dict[str, str], output_dir: Path) -> None:
@@ -232,20 +233,17 @@ def _write_embeddings(text: dict[str, str], output_dir: Path) -> None:
 
 def _write_manifest(
     graph: KnowledgeGraph,
-    symtab: SymbolTable,
     workspace: Workspace,
     scans: dict[str, ScanContext],
     config_dir: Path,
     output_dir: Path,
-    pickle_checksum: str,
     digest: str,
     commits: dict[str, str],
 ) -> None:
     from pipeline.fingerprint import create_manifest, listed
 
-    manifest = create_manifest(_root_repository(workspace).root, None, graph.node_count, graph.edge_count, symtab)
+    manifest = create_manifest(_root_repository(workspace).root, None, graph.node_count, graph.edge_count)
     manifest.repo_root = str(config_dir.resolve())  # the workspace folder: its .code-intel.toml names every repository
-    manifest.pickle_checksum = pickle_checksum
     manifest.path_filter = workspace_fingerprint(workspace, scans)
     manifest.inputs_digest = digest
     manifest.commits = commits

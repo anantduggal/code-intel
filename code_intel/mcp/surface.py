@@ -96,7 +96,6 @@ def compact_schema(schema: Any) -> Any:
     if not isinstance(schema, dict):
         return schema
     # Under a name map (a dict under "properties", ...) the names stay, "title" too; each schema in it is compacted.
-    # One call per level, inline: a nested schema costs one stack frame per level, as before.
     out = {
         key: {name: compact_schema(sub) for name, sub in value.items()}
         if key in _NAME_MAPS and isinstance(value, dict)

@@ -44,16 +44,45 @@ def test_deep_expression_inside_a_function_keeps_its_calls(tmp_path: Path) -> No
 
 def test_walkers_keep_the_recursive_pre_order() -> None:
     from code_intel.graph import KnowledgeGraph
-    from pipeline.call_tracer import PY_LANGUAGE, _walk_for_calls, _walk_scope_statement
+    from pipeline.call_tracer import PY_LANGUAGE, _Found, _Named, _walk_for_calls, _walk_scope_statement
 
     tree = Parser(PY_LANGUAGE).parse(b"a(b(c()), d())\n")
     statement = tree.root_node.children[0]
-    in_body: list[Any] = []
+    nothing = _Named(frozenset(), frozenset())
+    in_body = _Found(nothing)
     _walk_for_calls(statement, in_body, "src", "m.py", None)
-    at_module: list[Any] = []
+    at_module = _Found(nothing)
     _walk_scope_statement(statement, at_module, "m.py", "m.py:m.py:File", KnowledgeGraph(), None, None)
     for out in (in_body, at_module):
-        assert [r.call_name for r in out if not r.as_value and not r.as_read] == ["a", "b", "c", "d"]
+        assert [r.call_name for r in out if not r.as_value] == ["a", "b", "c", "d"]
+
+
+@pytest.mark.parametrize(
+    ("code", "read"),
+    [
+        ("class Cart(Base[T], lib.Other, make(x), metaclass=M): ...\n", {"Base": "base", "T": "", "Other": "base", "x": "", "M": ""}),
+        (
+            "total: Annotated[Optional[Order], Query(LIMIT)] = START\n",
+            {"Annotated": "type", "Optional": "type", "Order": "type", "LIMIT": "", "START": ""},
+        ),
+        ("TEXT = " + " + ".join(["NAME"] * 5_000) + "\n", {"NAME": ""}),
+    ],
+    ids=["a class", "a written type", "a long sum"],
+)
+def test_a_walk_hands_down_what_it_stands_in(code: str, read: dict[str, str]) -> None:
+    """A climb from each name of the sum goes through all of it, and each step of it searches from the top of the file."""
+    from pipeline.call_tracer import PY_LANGUAGE, _Stands
+
+    [statement] = Parser(PY_LANGUAGE).parse(code.encode()).root_node.children
+    start = statement.child_by_field_name("superclasses") or statement  # a header is walked from what it holds
+    stack, stands, found = [start], _Stands(start), dict[str, set[str]]()
+    while stack:
+        node = stack.pop()
+        inside = stands.enter(node, node.type)
+        if node.type == "identifier":
+            found.setdefault((node.text or b"").decode(), set()).add(inside)
+        stack.extend(reversed(node.children))
+    assert {name: found[name] for name in read} == {name: {inside} for name, inside in read.items()}
 
 
 class _NoWayUp:

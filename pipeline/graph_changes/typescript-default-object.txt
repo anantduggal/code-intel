@@ -1,0 +1,1 @@
+In TypeScript and JavaScript, an object literal that is the default export of a file is a value of that file: calls of its functions through an import are linked.

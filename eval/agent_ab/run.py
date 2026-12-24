@@ -519,8 +519,8 @@ def ensure_hook_index(py: str, gdb: Path, export: Path) -> Path:
     """Arm G: the grep-hook index of a cached graph, built once (from the export, whose file stats every work dir
     keeps: copytree copies mtimes)."""
     idx = gdb.parent / "grep_hook.sqlite"
-    pk = published_db(gdb).parent / "graph.pickle"
-    if idx.exists() and pk.exists() and idx.stat().st_mtime_ns >= pk.stat().st_mtime_ns:
+    graph = published_db(gdb)
+    if idx.exists() and graph.exists() and idx.stat().st_mtime_ns >= graph.stat().st_mtime_ns:
         return idx
     r = subprocess.run(
         [py, "-P", "-m", "code_intel.agent.grep_index", "--db", str(gdb), "--repo", str(export), "--out", str(idx)],

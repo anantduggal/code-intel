@@ -3,6 +3,7 @@ is not said to break. Each case is a two-commit repository with a graph built at
 
 from __future__ import annotations
 
+import ast
 import itertools
 import sys
 import types
@@ -10,12 +11,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.db import GraphStore
 from code_intel.explorer.changes import changes_payload
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.report import build_report
+from code_intel.review.class_fields import field_lines
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
 from code_intel.tests.test_tier_rule import _built
@@ -174,7 +178,7 @@ LANGUAGES: dict[str, tuple[dict[str, str], str, tuple[str, str], tuple[str, str]
 
 
 #: Those whose fields are symbols of the graph, linked from who sets and who reads them
-LINKED = ("python", "go")
+LINKED = ("python", "typescript", "go")
 
 
 def _changed(tmp_path: Path, files: dict[str, str], path: str, *edits: tuple[str, str]) -> tuple[GraphStore, dict[str, Any]]:
@@ -482,6 +486,108 @@ def test_a_comment_on_a_field_changes_no_code(tmp_path: Path) -> None:
         assert ([c["change"] for c in report["changed"]], report["fields"], report["counts"]["affected"]) == (["text"], [], 0), language
 
 
+#: A file with one class around a field, by language, and what the field is written as: first one way, then in others
+CLASSES = {
+    "a.py": "class Till:\n    {}\n",
+    "a.tsx": "export class Till {{\n  {}\n}}\n",
+    "a.go": "package a\n\ntype Till struct {{\n\t{}\n}}\n",
+    "a.rs": "pub struct Till {{\n    {}\n}}\n",
+}
+SAME = {
+    "a.py": [
+        ("kind = 'a'", ['kind = "a"', "kind = ('a')", 'kind = (\n        "a"  # why\n    )', "kind = '' 'a'"]),
+        ("rows = {'a': 0xff}", ['rows = {"a": 0xFF}', "rows = {\n        'a': 0xff,\n    }"]),
+    ],
+    "a.tsx": [
+        ("kind = 'it\\'s';", ['kind = "it\'s"', "kind = ('it\\'s');", "kind =\n    // why\n    'it\\'s';"]),
+        ("at = { 'x': 0xFF, y: [1, 2] };", ["at = { x: 0xff, 'y': [1, 2] }", "at = {\n    'x': 0xFF,\n    y: [1, 2,],\n  };"]),
+        ("kind = 'a';", ["kind = `a`;"]),
+        ("rates = [0.5, 5, 1e5];", ["rates = [.50, 5., 1.0E+5];"]),
+        ("names: [string];", ["names: [\n    string,\n  ];"]),
+        ("rows = new Map();", ["rows = new Map;"]),
+        ("sort: { 'a': string };", ["sort: { a: string };"]),
+        ("'sort': string;", ["sort: string;"]),
+        ("ways = [(n) => n];", ["ways = [n => n]"]),
+        ("ways = [(n) => (n + 1)];", ["ways = [(n) => n + 1];"]),
+        ("line = `a ${go('b')}`;", ['line = `a ${go("b")}`']),
+        ("runs = [() => { go(); }];", ["runs = [() => { ;go() }]"]),
+        (
+            "sort: { a: 'x' | 'y'; b: 1 };",
+            ['sort: { a: ("x" | "y"), b: 1 }', "sort: {\n    a:\n      | 'x'\n      | 'y';\n    b: 1;\n  };"],
+        ),
+    ],
+    "a.go": [
+        ("Rows [0X1F]int", ["Rows [0x1f]int", "Rows [0X1F](int)", "Rows [0X1F]int // why"]),
+        ("Pay func(int) (error)", ["Pay func(int) error"]),
+        ("Pay func(int, string)", ["Pay func(\n\t\tint,\n\t\tstring,\n\t)"]),
+    ],
+    "a.rs": [
+        (
+            "pub rows: [u8; 1_000],",
+            ["pub rows: [u8; 1000],", "pub rows: [(u8); 1_000],", "pub rows: [\n        u8; // why\n        1_000\n    ],"],
+        ),
+    ],
+}
+OTHER = {
+    "a.py": [("kind = ('a')", ["kind = ('a',)", "kind = 'A'", "kind = b'a'"]), ("rows = 'a', 'b'", ["rows = 'a' 'b'"])],
+    "a.tsx": [
+        ("cut = /,/;", ["cut = /;/;"]),
+        ("cut = / /;", ["cut = /  /;"]),
+        ("names: [string];", ["names: string;"]),
+        ("kind = '\\n';", ["kind = 'n';"]),
+        ("row = [1, , 2];", ["row = [1, 2];"]),
+        ("row = [, 1];", ["row = [1];"]),
+        ("runs = [() => { for (; a; ) go(); }];", ["runs = [() => { for (; ; a) go(); }];"]),
+        ("sum = (a + b) * c;", ["sum = a + b * c;"]),
+        ("line = `a ${b}`;", ["line = `a  ${b}`;", "line = `a ${c}`;"]),
+        ("end = (a?.b).c;", ["end = a?.b.c;"]),
+        ("ways = [() => ({ a: 1 })];", ["ways = [() => { a: 1 }];"]),
+        ("end = (a?.b)!.c;", ["end = a?.b!.c;"]),
+        ("path = String.raw`\\'a`;", ["path = String.raw`'a`;"]),
+        ("text = <p>a{'\\n'}b</p>;", ["text = <p>a\\nb</p>;"]),
+        ("text = <p>a&nbsp;b</p>;", ["text = <p>a{'&nbsp;'}b</p>;"]),
+        ("rate = 1e5;", ["rate = 1e6;", "rate = 1;"]),
+        ("sort: 'x' | 'y';", ["sort: 'x' & 'y';"]),
+    ],
+    "a.go": [("Rows [2]int", ["Rows [3]int", "Rows []int"]), ("Go chan (<-chan int)", ["Go chan<- chan int"])],
+    "a.rs": [("pub one: (u8),", ["pub one: (u8,),"]), ("#[doc = f!(1; 2)] pub a: u8,", ["#[doc = f!(1, 2)] pub a: u8,"])],
+}
+
+
+@pytest.mark.parametrize("path", CLASSES)
+def test_a_field_changes_by_what_it_says_not_by_how_it_is_written(tmp_path: Path, path: str) -> None:
+    """What Black, Prettier, gofmt and rustfmt may do to it is no change, nor is a comment within it; a comma that makes a tuple is one."""
+
+    def says(field: str) -> dict[str, tuple[str, ...]]:
+        lines = field_lines(path, CLASSES[path].format(field).encode())
+        assert lines is not None and lines.fields, field
+        return {f.name: f.code for f in lines.fields}
+
+    for table, is_same in ((SAME, True), (OTHER, False)):
+        for before, others in table[path]:
+            assert {after: says(after) == says(before) for after in others} == dict.fromkeys(others, is_same), before
+    (before, (after, *_)), *_ = SAME[path]
+    _, report = _changed(tmp_path / "same", {path: CLASSES[path].format(before)}, path, (before, after))
+    assert ([c["change"] for c in report["changed"]], report["fields"]) == (["text"], [])
+    (before, (after, *_)), *_ = OTHER[path]
+    _, report = _changed(tmp_path / "other", {path: CLASSES[path].format(before)}, path, (before, after))
+    assert [f["change"] for f in report["fields"]] == ["changed"]
+
+
+def test_a_field_in_the_syntax_of_a_newer_python_is_compared_by_its_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python 3.11 cannot read ``f"{row["a"]}"``."""
+    real = ast.parse
+
+    def of_311(source: bytes | str, *more: Any, **named: Any) -> ast.AST:
+        if '{row["' in (source.decode() if isinstance(source, bytes) else source):
+            raise SyntaxError
+        return real(source, *more, **named)
+
+    monkeypatch.setattr(ast, "parse", of_311)
+    one, other = (field_lines("a.py", CLASSES["a.py"].format(f'name = f"{{row["{key}"]}}"').encode()) for key in "ab")
+    assert one is not None and other is not None and one.fields[0].code != other.fields[0].code
+
+
 def test_the_places_are_those_of_the_commit_whatever_is_checked_out(tmp_path: Path) -> None:
     files, path, edit, _, _ = LANGUAGES["python"]
     adapter, _ = _changed(tmp_path, files, path, edit)
@@ -523,6 +629,26 @@ def test_who_sets_and_who_reads_a_changed_field_is_told_by_its_links(tmp_path: P
     assert "; 1 other place in code names it, unproven: use.py:6" in reply
     page = render_markdown(report)
     assert "| field | change | set in | read in | only named in |" in page
+
+
+def test_a_field_that_surely_is_another_types_is_no_place_of_the_changed_one(tmp_path: Path) -> None:
+    """The graph links ``b.total`` to ``Bill.total``: only the lines that nothing decides may be of ``Order.total``."""
+    bill = """package shop
+
+type Bill struct {
+	total int
+}
+
+func sum(b *Bill) int { return b.total }
+
+func clear(b *Bill) {
+	b.total = 3
+}
+"""
+    adapter, report = _changed(tmp_path, {**GO, "bill.go": bill}, "order.go", ("total int", "total int64"))
+    assert "bill.go" not in _field(report, "total")[1]  # nor where Bill declares its own
+    run = CliRunner().invoke(cli, ["sites", "--name", "total", "--db", str(adapter.path), "--repo", str(tmp_path / "repo")])
+    assert all(f"bill.go:{line}  " in run.output for line in (4, 7, 10))  # asked for the word, each line that has it is told
 
 
 @pytest.mark.parametrize("change", [("total: int = 0", "total: float = 0"), ("    total: int = 0\n", "")], ids=["changed", "removed"])

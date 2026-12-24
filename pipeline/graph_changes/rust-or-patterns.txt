@@ -1,0 +1,1 @@
+Rust names that the sides of an or-pattern bind, `A(x) | B(x)`, have their types, so the calls on them have links.

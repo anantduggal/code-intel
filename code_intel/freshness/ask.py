@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, ParamSpec, TypeVar
 import click
 from click.core import ParameterSource
 
-from code_intel.db import GraphStore
+from code_intel.db import GraphStore, UnreadableDatabase
 from code_intel.freshness.revisions import (
     CURRENT_FILE,
     DATABASE,
@@ -56,6 +56,7 @@ _BESIDE = (
     "graph.pickle", "manifest.json", "build_options.json", "hot_graph.json", "symbols.json", "names.json", "neighbours.npz",
     "text_representations.json", "search_manifest.json", "bm25_index.json", "bm25_index.parts", "bm25_body.json", "bm25_body.parts",
     "embedding_index.npy", "embedding_index_doc_ids.json", "embedding_local.npy", "embedding_local_doc_ids.json", "embedding_manifest.json",
+    "sources.sha256", "texts",
 )  # fmt: skip
 #: So many of the files that cannot be read are told with their line.
 _TOLD = 3
@@ -177,6 +178,8 @@ def _note(
     from code_intel.freshness.options import project_of
     from code_intel.freshness.unreadable import place
     from code_intel.repo_config import ConfigError
+    from code_intel.skills.sites import Mounts
+    from code_intel.skills.words import differences
     from pipeline.fingerprint import BuildManifest
     from pipeline.languages.of_file import is_program
 
@@ -191,11 +194,17 @@ def _note(
             return certain or goes_by(manifest, names or manifest.listed, root, *_given(options))
         return False
 
+    def directory() -> dict[str, tuple[list[str], list[str]]]:
+        with contextlib.suppress(UnreadableDatabase), contextlib.closing(GraphStore(graph / DATABASE)) as adapter:
+            adapter.init_db(read_only=True)
+            return differences(adapter, Mounts.by_root(mounted))
+        return {}  # a damaged one: who opens it for the answer says so
+
     with contextlib.suppress(ConfigError, RuntimeError, subprocess.SubprocessError):  # settings or a branch that broke just now
         mounted = repositories(root, *_given(options))
         if (read := read_of(manifest, mounted)) is not None:
             edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted)
-            look.note(graph, read, manifest.looked_for.folders, given, went_by, left, edited, others, is_program)
+            look.note(graph, read, manifest.looked_for.folders, given, went_by, left, edited, others, is_program, directory)
 
 
 def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:
@@ -237,7 +246,7 @@ def _in_this_version(database: Path) -> Path:
 
     def start(own: RevisionStore) -> None:
         with contextlib.suppress(UnreadableGraph):  # then who opens the database says so
-            graph, _ = KnowledgeGraph.deserialize(content)
+            graph = KnowledgeGraph.of_an_older_version(content)
             staging = own.stage()
             for path in ours:
                 if path.is_dir():

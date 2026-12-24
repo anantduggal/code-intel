@@ -7,10 +7,10 @@ Nothing here formats text, so the PR comment and ``code-intel prepush`` reuse th
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from code_intel.cli_graph.resolve import caller_counts
-from code_intel.constants import DEFINITION_KINDS, RUNS
+from code_intel.constants import DEFINITION_KINDS, MAY_RUN, RUNS, USED_ON_VALUE
 from code_intel.db import LINKS, among
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
@@ -23,6 +23,9 @@ from code_intel.mcp.tools.impact import (
     who_reaches,
 )
 from code_intel.mcp.tools.users import users_of
+
+if TYPE_CHECKING:
+    from code_intel.mcp.code import Source
 
 TIER_KEYS = {"WILL BREAK": "will_break", "LIKELY AFFECTED": "likely_affected", "MAY NEED TESTING": "may_need_testing"}
 
@@ -66,9 +69,12 @@ def sort_affected(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                                        r.get("file_path") or "", r.get("start_line") or 0))
 
 
-def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[str, Any]:
-    """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved. ``depth``: the
-    hops to follow, all of them without it."""
+def impact_data(adapter: Any, node_id: str, depth: int | None = None, source: Source | None = None) -> dict[str, Any]:
+    """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved, and the lines of code that
+    may use it and that no link explains. ``depth``: the hops to follow, all of them without it. ``source``: the files of the project;
+    without them no line is looked for."""
+    from code_intel.mcp.tools.unexplained import unexplained  # here: its search asks this module what a symbol is
+
     seed = node_info(adapter, node_id)
     reached, shape = who_reaches(node_id, adapter, depth)
     tiers = {t: [row for row in reached if row["tier"] == t] for t in _TIER_ORDER}
@@ -84,15 +90,26 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
         "tiers": {TIER_KEYS[t]: sort_affected([_slim(s) for s in tiers[t]]) for t in _TIER_ORDER},
         "counts": {TIER_KEYS[t]: len(tiers[t]) for t in _TIER_ORDER},
         "needs_only_its_shape": [{**_slim(s), "called_at": s["called_at"]} for s in shape],
+        **unexplained(node_id, reached, depth, adapter, source, adapter)._asdict(),
         "callees": [_slim(c) for c in callees],
         "tests": _test_files(tiers),
         "top_files": top_files,
     }
 
 
+def _whys(adapter: Any, targets: list[str]) -> dict[tuple[str, str], str]:
+    """(caller, target) -> why a link of theirs is there though nothing in the code says the type (pipeline/used_values.py)."""
+    rows = adapter.query(
+        f"SELECT a.id, b.id, r.metadata FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'CALLS' AND instr(r.metadata, :tier) > 0",
+        {"ids": targets, "tier": USED_ON_VALUE},
+    )
+    return {(caller, target): why for caller, target, meta in rows if (why := json.loads(meta).get("why"))}
+
+
 def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
-    """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, or sets or reads a field, and
-    ``references``, what refers to it (passes it on, extends, imports or type-references it): of what runs it, too, only where that has a place of its own."""
+    """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it (``may_call`` of their ``count`` only may),
+    or sets or reads a field, and ``references``, what refers to it (passes it on, extends, imports or type-references it): of what runs it,
+    too, only where that has a place of its own."""
     seed = node_info(adapter, node_id)
     members = _seed_members(adapter, node_id)
     running, others = users_of(adapter, node_id, members)
@@ -100,18 +117,31 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
     if members:
         for r in adapter.query(f"SELECT id, name FROM CodeNode WHERE id {among('ids')}", {"ids": members}):
             target_names[r[0]] = r[1]
+    whys = _whys(adapter, [node_id, *members])
+    # The first: a sure one never stands below those that only may be one, of which there can be many.
     callers, references = (
         sorted(
             (
                 {**_slim(r), "called_at": r["places"], "target": target_names.get(r["target_id"], r["target_id"])}
                 | ({"values": r["values"]} if "values" in r else {})
+                | _why(r, whys)
                 for r in rows
             ),
-            key=lambda c: (c["is_test"], c["via"] != "CALLS", c["via"] == "READS", c["file_path"] or "", c["start_line"] or 0),
+            key=lambda c: (
+                c["confidence"] <= MAY_RUN, c["is_test"], c["via"] != "CALLS", c["via"] == "READS", c["file_path"] or "", c["start_line"] or 0
+            ),
         )
         for rows in (running, others)
     )
-    return {"symbol": seed, "callers": callers, "count": len({r["id"] for r in running}), "references": references}
+    calling = {r["id"] for r in running}
+    may_call = {r["id"] for r in running if r["via"] in RUNS} - {r["id"] for r in running if r["confidence"] > MAY_RUN}
+    return {"symbol": seed, "callers": callers, "count": len(calling), "may_call": len(may_call), "references": references}
+
+
+def _why(row: dict[str, Any], whys: dict[tuple[str, str], str]) -> dict[str, Any]:
+    """``why`` the surest link of a user is there, where it is such a one."""
+    why = whys.get((row["id"], row["target_id"])) if row["via"] == "CALLS" and row["confidence"] == MAY_RUN else None
+    return {"why": why} if why else {}
 
 
 def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:

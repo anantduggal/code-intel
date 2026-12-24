@@ -65,7 +65,8 @@ def called(call: Node) -> Node | None:
 def marked(tree: Tree) -> dict[str, list[Node]]:
     """What the call tracer has to know of a whole file before it follows its first line, asked in one go: each ``call`` with an
     operator inside (:func:`prefixed`), what a value is ``assigned`` to outside of a declaration (``x = 1``, ``x ??= 1``, ``[x] = y``,
-    ``for (x of y)``), and each call that may be a ``writer`` of members, by its name: ``Object.assign(x, y)``."""
+    ``for (x of y)``), each call that may be a ``writer`` of members, by its name: ``Object.assign(x, y)``,
+    and each ``check``: ``x instanceof Box``."""
     return QueryCursor(_marked_query(tree.language)).captures(tree.root_node)
 
 
@@ -96,4 +97,5 @@ def _marked_query(language: Language) -> Query:
     assignments = "[(assignment_expression left: (_) @assigned) (augmented_assignment_expression left: (_) @assigned)]"
     names = " ".join(f'"{name.partition(".")[2]}"' for name in sorted(WRITES_FIRST_ARGUMENT))
     writers = f"((call_expression function: (member_expression property: (_) @named)) @writer (#any-of? @named {names}))"
-    return Query(language, f"{calls} {assignments} (for_in_statement !kind left: (_) @assigned) {writers}")
+    checks = '(binary_expression operator: "instanceof") @check'
+    return Query(language, f"{calls} {assignments} (for_in_statement !kind left: (_) @assigned) {writers} {checks}")

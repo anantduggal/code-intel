@@ -16,6 +16,7 @@ import builtins
 import collections.abc
 import copy
 import enum
+import json
 import re
 import sys
 import tomllib
@@ -25,13 +26,16 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cached_property
+from importlib.machinery import BuiltinImporter, FrozenImporter
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, TypeAlias
 
 from code_intel.constants import NodeKind
 from code_intel.db import LINKS
+from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from code_intel.review.checks import Index, class_id_of, code_uses, module_file, qual_of
+from code_intel.review.bound_again import lines_bound_again
+from code_intel.review.checks import Index, class_id_of, code_uses, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
@@ -40,8 +44,10 @@ from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles
 from code_intel.review.word_search import lines_naming
+from pipeline.import_resolver import ModuleFiles
 from pipeline.languages import code_that_can_use
 from pipeline.languages.of_file import as_text_says, as_written, is_python, is_python_text, suffix
+from pipeline.py_imports import PyImport, records
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -88,6 +94,10 @@ class _Side(Protocol):
 
     def files(self) -> set[str]: ...
 
+    def imports(self) -> dict[str, list[PyImport]]:
+        """What the build wrote down of the imports of each Python file."""
+        ...
+
     def bases(self) -> Iterable[tuple[str, str]]:
         """(class, base) for each base in the graph."""
         ...
@@ -96,6 +106,10 @@ class _Side(Protocol):
 
     def before(self, path: str) -> str | None:
         """The file on the old side, by its path there."""
+        ...
+
+    def folder(self) -> Path:
+        """Where the settings of its projects stand."""
         ...
 
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
@@ -118,6 +132,12 @@ class _Stored:
     def files(self) -> set[str]:
         return {r[0] for r in self.adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
 
+    def imports(self) -> dict[str, list[PyImport]]:
+        rows = self.adapter.query(
+            "SELECT file_path, json_extract(metadata, '$.py_imports') AS found FROM CodeNode WHERE kind = 'File' AND found IS NOT NULL"
+        )  # what a file has there in all is eight times as long
+        return {path: json.loads(found) for path, found in rows}
+
     def bases(self) -> Iterable[tuple[str, str]]:
         return self.adapter.query(
             f"SELECT a.id, b.id FROM {LINKS} WHERE r.type IN ('EXTENDS', 'IMPLEMENTS') AND a.kind = 'Class' AND b.kind = 'Class'"
@@ -136,6 +156,9 @@ class _Stored:
         source = read_blob(self.repo, self.diff.base, path)
         return source.decode("utf-8", "replace") if source is not None else None
 
+    def folder(self) -> Path:
+        return self.repo
+
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
         return lines_naming(self.repo, self.diff.head, names)
 
@@ -153,6 +176,9 @@ class _InMemory:
     def files(self) -> set[str]:
         return self.head.walked
 
+    def imports(self) -> dict[str, list[PyImport]]:
+        return {n.file_path: records(n) for n in self.head.nodes.values() if n.kind == NodeKind.FILE}
+
     def bases(self) -> Iterable[tuple[str, str]]:
         classes = (n.id for n in self.head.nodes.values() if n.kind == NodeKind.CLASS)
         return [(c, b) for c in classes for b in self.head.parents(c)]
@@ -162,6 +188,10 @@ class _InMemory:
 
     def before(self, path: str) -> str | None:
         return "\n".join(self.base.snap.lines(path)) if path in self.base.walked else None
+
+    def folder(self) -> Path:
+        """Not the scratch copy of a commit, which is not always there."""
+        return self.head.snap.repo or self.head.snap.home
 
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
         snap = self.head.snap
@@ -183,13 +213,29 @@ def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]
 
 
 def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
-    """The uses left of each *removed* definition, by its id. Dunder methods are used without being named, and a
-    function defined in another is used only there: neither is looked for."""
-    wanted = [n for n in removed if not is_dunder(n.name) and not (n.kind == NodeKind.FUNCTION and "." in qual_of(n.id))]
+    """The uses left of each *removed* definition, by its id. Dunder methods are used without being named: they are not looked for.
+    A function defined in another is used only there, and of its uses only those are named that surely have found something else."""
+    named = [n for n in removed if not is_dunder(n.name)]
+    inner = [n for n in named if n.kind == NodeKind.FUNCTION and "." in qual_of(n.id)]
+    left = {n.id: found for n in inner if (found := _bound_again(head, n))}
+    wanted = [n for n in named if n not in inner]
     if not wanted:
-        return {}
+        return left
     hits = head.side.lines_with(sorted({n.name for n in wanted}))
-    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n, head.text)) for n in wanted if class_id_of(n) not in head.gone}
+    for n in wanted:
+        if asked := head.lost_by(n):
+            uses = {use for one in asked for use in _uses_of(head, one, _related(hits.get(n.name, {}), one, head.text))}
+            left[n.id] = sorted(uses, key=lambda u: (u.path, u.line))
+    return left
+
+
+def _bound_again(head: _Head, gone: Node) -> list[Use]:
+    home = head.moved.get(gone.file_path, gone.file_path)
+    module = head.module(home) if is_python(gone) and home in head.files else None
+    if module is None:
+        return []
+    lines = lines_bound_again(module, qual_of(gone.id).rpartition(".")[0], gone.name, lambda by, name: head.is_no_function(home, by, name))
+    return [Use(home, line, Verdict.FOUND) for line in sorted(lines)]
 
 
 def is_dunder(name: str) -> bool:
@@ -258,23 +304,29 @@ def _by_text(head: _Head, path: str, gone: Node, lines: dict[int, str]) -> set[U
 def _verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict | None:
     owner = class_id_of(gone)
     found = _name_verdict(head, module, ref, gone) if owner is None else _member_verdict(head, module, ref, gone.name, owner)
-    return Verdict.UNCLEAR if found is Verdict.BROKEN and (ref.optional or head.guarded(module, ref)) else found
+    # an annotation that never runs (``x: core.rate`` in a function) is read by a type checker alone
+    goes_on = ref.at.unread or ref.optional or head.guarded(module, ref)
+    return Verdict.UNCLEAR if found is Verdict.BROKEN and goes_on else found
 
 
 def _name_verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict | None:
     """A use of a removed module-level function or class. One read from a value that no import of the file names is not
     looked at: it would have to be the module itself, passed around as an object."""
     if ref.path:
-        return head.lost(head.dotted_module(ref.path), ref.path, gone)
+        ends_so = f"/{gone.file_path.removesuffix('.py').removesuffix('/__init__')}".endswith(f"/{ref.path.replace('.', '/')}")
+        pythons = ref.path.partition(".")[0] in sys.stdlib_module_names
+        return head.lost(head.dotted_module(ref.path), gone, may_be=ends_so and not pythons)  # a text need not say the whole name
     if ref.imported is not None:
-        if head.from_a_library(module.path, ref.imported.module):
+        may_be = head.can_mean(module.path, ref.imported.module, gone.file_path)
+        if not may_be and head.from_a_library(module.path, ref.imported.module):
             return Verdict.FOUND  # that one's name, and no use of the removed one
-        return head.lost(head.resolve_module(module.path, ref.imported.module), ref.imported.module, gone)
+        return head.lost(head.resolve_module(module.path, ref.imported.module), gone, may_be=may_be)
     if ref.on is not None:
         thing = head.type_of(module, ref.on, ref.at)
         if thing is None or thing.what not in ("module", "unsure"):
             return None
-        return head.lost(thing.id if thing.what == "module" else None, thing.id, gone)
+        may_be = thing.what == "unsure" and head.can_mean(module.path, thing.id, gone.file_path)
+        return head.lost(thing.id if thing.what == "module" else None, gone, may_be=may_be)
     bound = module.binding(ref.bare, ref.at)
     if bound is not None and not ref.at.unread:
         bound = (head.at_run_time(module, bound[0]), bound[1])
@@ -342,6 +394,23 @@ _NOT_SAID: _Things = frozenset({None})
 _PARSER, _OPTIONS = (f"{c.__module__}.{c.__name__}" for c in (argparse.ArgumentParser, argparse.Namespace))
 
 
+def _folder_of(file: str, module: str) -> PurePosixPath:
+    """Where Python found the first word of the *module* that this *file* is; a setting can give a module a folder of another name."""
+    return PurePosixPath(file.removesuffix(".py").removesuffix("/__init__").removesuffix(module.replace(".", "/")))
+
+
+def _is_around(file: str, module: str, path: str) -> bool:
+    """The file at *path* is itself in the package that *module*, which the *file* has, starts with: ``app.db`` in ``backend/app/main.py``.
+    So Python looks in the folder above that package, or the import has never worked."""
+    return PurePosixPath(path).is_relative_to(_folder_of(file, module) / module.partition(".")[0])
+
+
+def _other_form(path: str) -> str:
+    """The other file that the same module can be in: ``core/__init__.py`` for ``core.py``."""
+    file = PurePosixPath(path)
+    return f"{file.parent}.py" if file.name == "__init__.py" else f"{file.with_suffix('')}/__init__.py"
+
+
 @dataclass
 class _Head:
     side: _Side
@@ -357,6 +426,10 @@ class _Head:
         return self.side.files()
 
     @cached_property
+    def _decorators(self) -> Decorators:
+        return Decorators(self)
+
+    @cached_property
     def _lazy(self) -> bool:
         """The project runs on Python 3.14 and later alone, which reads an annotation only when something asks for it."""
         try:
@@ -369,13 +442,6 @@ class _Head:
     @cached_property
     def ts(self) -> TsFiles:
         return TsFiles(self.files, self.text, self.side.leads)
-
-    @cached_property
-    def _by_tail(self) -> dict[str, list[str]]:
-        out: defaultdict[str, list[str]] = defaultdict(list)
-        for path in self.files:
-            out[PurePosixPath(path).name].append(path)
-        return out
 
     @cached_property
     def _folders(self) -> set[str]:
@@ -404,32 +470,147 @@ class _Head:
             self._modules[path] = _parsed(path, self.text(path), lazy=self._lazy) if path in self.files else None
         return self._modules[path]
 
+    def _path_before(self, path: str) -> str | None:
+        """Where the module that the changed file at *path* (now or before) holds was before. One that became a package was in ``core.py`` and
+        not in ``core/__init__.py``, whatever file git pairs with that; and the other way round."""
+        f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
+        if f is None or f.old_path == path:
+            return f and f.old_path
+        return other if (other := _other_form(path)) in self._deleted else f.old_path
+
+    def _path_now(self, path: str) -> str:
+        """Where the module that was at *path* is now, if it is there."""
+        return other if path in self._deleted and (other := _other_form(path)) in self.files else path
+
     def _before(self, path: str) -> dict[str, Bindings]:
-        """What the file, by its path now or its old one, bound at its top level before."""
+        """What the module in this file, by its path now or its old one, bound at its top level before."""
         if path not in self._old:
-            f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
-            source = self.side.before(f.old_path) if f is not None and f.old_path else None
+            was = self._path_before(path)
+            source = self.side.before(was) if was else None
             old = _parsed(path, source) if source is not None else None
             self._old[path] = old.bound_in(old.tree) if old is not None else {}
         return self._old[path]
 
+    def lost_by(self, gone: Node) -> list[Node]:
+        """*gone* as it is asked for. A method whose class went, too: one of each class that its old place can give now, if none of these has
+        the name, itself or from above. None where no such class is there: an object of it comes only from code that names the class, which
+        has a row of its own."""
+        owner = class_id_of(gone)
+        if owner not in self.gone:
+            return [gone]
+        now = self._classes_now(gone.file_path, qual_of(owner)) if is_python(gone) else set[str]()
+        if any(self._has(above, gone.name) for cid in now for above in self._line(cid)):
+            return []
+        there = [cid.rsplit(":", 2)[:2] for cid in sorted(now)]
+        return [replace(gone, file_path=path, id=f"{path}:{qual}.{gone.name}:{gone.kind}") for path, qual in there]
+
+    def _classes_now(self, path: str, qual: str) -> set[str]:
+        """The classes that the module which was at *path* can give under this name; if none, those of the name above any that it gives, as
+        one that the parts of a package keep to themselves."""
+
+        def given(written: str) -> set[str]:
+            things: _Things = frozenset({_Thing("module", self._path_now(path))})
+            for part in written.split("."):
+                things = _of_each(things, lambda on, name=part: self._attribute(on, name))
+            return {thing.id for thing in things if thing is not None and thing.what == "class"}
+
+        if found := given(qual):
+            return found
+        module = self.module(self._path_now(path))
+        names = module.bound_in(module.tree) if module is not None else {}
+        return {above for name in names for cid in given(name) for above in self._line(cid) if above.rsplit(":", 2)[1] == qual}
+
     # -- modules
 
-    def _candidates(self, path: str, written: str) -> list[str]:
-        """The files an import in *path* can mean (``..pkg.mod``, ``pkg.mod``): the one Python's search finds from the
-        repository's root, else every file whose path ends that way."""
-        for there in (self.files, self._deleted):
-            found = module_file(there.__contains__, path, written)
-            if found is not None:
-                return [found]
-        if written.startswith(".") or not written:
+    @cached_property
+    def _modules_by_name(self) -> ModuleFiles:
+        """Which file an import means, by the rules and the settings that a build goes by. A file that is gone is there as long as nothing
+        took its place."""
+        there, imports = KnowledgeGraph(), self.side.imports()
+        for path in sorted(self.files | {p for p in self._deleted if _other_form(p) not in self.files}):
+            name = PurePosixPath(path).name
+            there.add_node(
+                Node(f"{path}:{name}:{NodeKind.FILE}", name, NodeKind.FILE, path, metadata={"py_imports": imports.get(path, [])})
+            )
+        return ModuleFiles(there, self.side.folder())
+
+    def files_of(self, path: str, written: str) -> list[str]:
+        """The files an import in *path* can mean (``..pkg.mod``, ``pkg.mod``), and "" for a library's where it can be that one: a single
+        file is certain."""
+        module = written.lstrip(".")
+        if not written or (written.startswith(".") and not path):
             return []
-        stem = written.replace(".", "/")
-        ends = [p for p in self._by_tail.get(f"{PurePosixPath(stem).name}.py", []) if p.endswith(f"/{stem}.py")]
-        return ends + [p for p in self._by_tail.get("__init__.py", []) if p.endswith(f"/{stem}/__init__.py")]
+        dots = len(written) - len(module)
+        may_be, certain = self._modules_by_name.options(path, dots, module)
+        found = [file for name in may_be if (file := self._modules_by_name.files.get(name)) is not None]
+        there = None if dots else self._modules_by_name.beside(path, module)
+        if there is not None and found in ([], [there]):
+            return self._file_beside(there, module)
+        if not certain and len(own := [file for file in found if _is_around(file, module, path)]) == 1:
+            return own
+        by_python = (
+            not dots and module.partition(".")[0] in sys.stdlib_module_names and not all(self._has_the_name(at, module) for at in found)
+        )
+        return found if (certain and not by_python) or not found else [*found, ""]
+
+    def _file_beside(self, there: str, module: str) -> list[str]:
+        """What an import of the absolute *module* means in the folder of the file *there*, which has the name. Python looks first in the
+        folder of the program that was started, and for a module of a package in the folder above that."""
+        folder = str(_folder_of(there, module))
+        if self._takes_from(there, module):
+            return []  # nothing takes a name from itself: a library has the name, too
+        if BuiltinImporter.find_spec(top := module.partition(".")[0]) or FrozenImporter.find_spec(top):
+            return []  # ``time``, ``io``: Python has it before it looks into any folder
+        if f"{folder}/__init__.py" in self.files:
+            return []
+        first = self._starts_in(folder) or not self._modules_by_name.is_a_package(folder.replace("/", "."))
+        return [there] if first and self._has_the_name(there, module) else [there, ""]  # what the file gave can come from a library now
+
+    def _has_the_name(self, file: str, module: str) -> bool:
+        """The first word of the *module*, whose *file* this is or was, still means something there: the file, or others in its folder."""
+        package = f"{_folder_of(file, module) / module.partition('.')[0]}/"
+        return file in self.files or any(path.startswith(package) for path in self.files)
+
+    def _takes_from(self, path: str, module: str) -> bool:
+        """The file at *path* takes a name from a *module*, or did before the change. A package can: its parts have its name."""
+        if path.endswith("/__init__.py"):
+            return False
+        now = self.module(path)
+        bound = [*now.bound_in(now.tree).values()] if now is not None else []
+        return any(by is not None and by.module == module for each in (*bound, *self._before(path).values()) for by in each)
+
+    def _starts_in(self, folder: str) -> bool:
+        """A program is started in the *folder*: a file there says what it does as one, and takes nothing by the folder's name, which it
+        would not find."""
+        name = folder.replace("/", ".")
+        there = (path for path in self._programs if str(PurePosixPath(path).parent) == folder)
+        return any(not self._modules_by_name.takes_through(name, path) for path in there)
+
+    @cached_property
+    def _programs(self) -> list[str]:
+        """The files with ``if __name__ == "__main__":``."""
+        found = self.side.lines_with(["__main__"]).get("__main__", {})
+        return [path for path, lines in found.items() if any("__name__" in text for text in lines.values())]
+
+    def can_mean(self, path: str, written: str, file: str) -> bool:
+        """Whether an import in *path* can mean this *file*, be it that the program is started with the one at *path*, in a package."""
+        if file in self.files_of(path, written):
+            return True
+        beside = not written.startswith(".") and self._modules_by_name.beside(path, written) == file
+        return beside and written.partition(".")[0] not in sys.stdlib_module_names and not self._takes_from(file, written)
+
+    def surely_takes(self, path: str, file: str) -> bool:
+        """Whether an import in *path* surely means this *file*, where one at least has its name; True where none has."""
+        asked = [
+            ("." * rec.get("dot_count", 0) + rec.get("module_path", ""), rec) for rec in self._modules_by_name.imports_of.get(path, ())
+        ]
+        if path == file or not any(self._modules_by_name.beside(path, module) == file for module, _ in asked if not module.startswith(".")):
+            return True
+        ways = {way for module, rec in asked for way in (module, *(f"{module.rstrip('.')}.{n[0]}" for n in rec.get("names", ())))}
+        return any(self.files_of(path, way) == [file] for way in ways)
 
     def resolve_module(self, path: str, written: str) -> str | None:
-        found = self._candidates(path, written)
+        found = self.files_of(path, written)
         return found[0] if len(found) == 1 else None
 
     def dotted_module(self, dotted: str) -> str | None:
@@ -447,10 +628,10 @@ class _Head:
             return thing.id if thing is not None and thing.what == "class" else None
         return None
 
-    def lost(self, path: str | None, written: str, gone: Node) -> Verdict | None:
-        """The module at *path* no longer has *gone*'s name; without a path, *written* may mean one of several files."""
+    def lost(self, path: str | None, gone: Node, *, may_be: bool) -> Verdict | None:
+        """The module at *path* no longer has *gone*'s name; None where it is not certain which that is: it *may be* *gone*'s."""
         if path is None:
-            return Verdict.UNCLEAR if gone.file_path in self._candidates("", written) else None
+            return Verdict.UNCLEAR if may_be else None
         return _as_verdict(self.find(path, gone.name, gone))
 
     def find(self, path: str, name: str, gone: Node) -> _Found:
@@ -537,9 +718,9 @@ class _Head:
         module = self.module(path)
         if by.name is None:
             return _Found.OTHER
-        found = self._candidates(path, by.module)
+        found = self.files_of(path, by.module)
         if len(found) != 1:
-            if by.name == gone.name and gone.file_path in found:
+            if by.name == gone.name and self.can_mean(path, by.module, gone.file_path):
                 return _Found.UNKNOWN
             # a library's: the import gives the name or ends the module there, unless the code around goes on without it
             sure = (
@@ -556,7 +737,7 @@ class _Head:
     def from_a_library(self, path: str, written: str) -> bool:
         """The import is of no package of this repository. One of this repository whose file is not here is nowhere."""
         top = written.partition(".")[0]
-        return bool(top) and top not in self._folders and not self._candidates(path, written) and not self._candidates("", top)
+        return bool(top) and top not in self._folders and not self.files_of(path, written) and not self.files_of("", top)
 
     def at_run_time(self, module: Module, bound: Bindings) -> Bindings:
         """The bindings that a running program has: an import for type checkers alone gives it no name. A module that can change
@@ -588,8 +769,7 @@ class _Head:
     def _was(self, path: str, name: str, gone: Node) -> bool:
         """The file at *path* had *gone* under *name* before: its own definition, or one it took from elsewhere. Another
         definition of that name that the diff removed is that one's to report."""
-        f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
-        old = f.old_path if f is not None and f.old_path else path
+        old = self._path_before(path) or path
         if self.moved.get(old, old) == gone.file_path or old == gone.file_path:
             return True
         return name in self._before(path) and not any(f"{old}:{name}:{kind}" in self.gone for kind in (NodeKind.FUNCTION, NodeKind.CLASS))
@@ -598,10 +778,29 @@ class _Head:
         folder = PurePosixPath(path)
         if folder.name != "__init__.py":
             return None
-        return next(
-            (p for p in (f"{folder.parent}/{name}.py", f"{folder.parent}/{name}/__init__.py") if p in self.files or p in self._deleted),
-            None,
-        )
+        forms = (f"{folder.parent}/{name}.py", f"{folder.parent}/{name}/__init__.py")
+        return next((p for there in (self.files, self._deleted) for p in forms if p in there), None)  # a module can have become a package
+
+    def is_no_function(self, path: str, by: Import, attribute: str = "", seen: frozenset[tuple[str, str]] = frozenset()) -> bool:
+        """What an import in the file at *path* names, or an *attribute* of it, is known to be nothing that can be called: a module or a
+        constant. Of the standard library, only of what this program has loaded itself. *seen*: the names that led here; files that
+        import one from each other say nothing of it."""
+        names = [n for n in (by.name, attribute) if n]
+        there = self.resolve_module(path, by.module)
+        while there is not None and names and (inner := self._submodule(there, names[0])) is not None:
+            there, names = inner, names[1:]
+        if not names:
+            return True
+        if there is None:
+            found: object = sys.modules.get(by.module) if by.module.partition(".")[0] in sys.stdlib_module_names else None
+            for name in names:
+                found = getattr(found, name, None)
+            return found is not None and not callable(found)
+        module = self.module(there)
+        bound = module.bound_in(module.tree).get(names[0], []) if module is not None else []
+        if module is not None and len(names) == len(bound) == 1 and (further := bound[0]) is not None:
+            return (there, names[0]) not in seen and self.is_no_function(there, further, seen=seen | {(there, names[0])})
+        return module is not None and len(names) == 1 and bound != [] and names[0] not in module.defined
 
     # -- what stands around a use
 
@@ -623,9 +822,17 @@ class _Head:
             else:
                 calls = [i.context_expr for i in getattr(guard, "items", ()) if isinstance(i.context_expr, ast.Call)]
                 caught = [a for c in calls if module.origin(c.func, at) == "contextlib.suppress" for a in c.args]
+                # ``with pytest.raises(ImportError):``, ``self.assertRaises``: who hands an error itself to a ``with`` waits for it
+                caught += [c.args[0] for c in calls if c.args and self._names_an_error(module, c.args[0], at)]
             if any(self._catches(module, c, at, error) for c in caught):
                 return True
         return False
+
+    def _names_an_error(self, module: Module, said: ast.expr, at: Place) -> bool:
+        """``ImportError``, ``(ValueError, ImportError)``, and not ``print``."""
+        names = [module.origin(one, at) or "" for one in (said.elts if isinstance(said, ast.Tuple) else [said])]
+        known = [getattr(builtins, name.removeprefix("builtins."), None) for name in names if name.startswith("builtins.")]
+        return any(isinstance(one, type) and issubclass(one, BaseException) for one in known)
 
     def _catches(self, module: Module, caught: ast.expr | None, at: Place, error: type[Exception]) -> bool:
         """``except caught`` takes *error*, or may: a class of this repository is never the base of a builtin error, but
@@ -729,7 +936,7 @@ class _Head:
         if said is None:
             return True
         there, node = said
-        stands = Decorators(self).stands(there, node, there.place[id(node)])
+        stands = self._decorators.stands(there, node, there.place[id(node)])
         return None if stands is None else stands is Stands.CLASS
 
     def is_library(self, module: Module, node: ast.expr, at: Place) -> bool:
@@ -816,7 +1023,7 @@ class _Head:
 
     def _written(self, path: str, written: str) -> _Thing:
         """The module an import names."""
-        found = self._candidates(path, written)
+        found = self.files_of(path, written)
         if found:
             return _Thing("module", found[0]) if len(found) == 1 else _Thing("unsure", written)
         return _Thing("package", written) if written.startswith(".") or written in self._folders else _EXTERNAL
@@ -940,8 +1147,13 @@ class _Head:
         written = module.origin(annotation, at) or ""
         if _builtin_class(written) or written == _OPTIONS:
             return _Thing("external", _OPTIONS) if written == _OPTIONS else _EXTERNAL
-        named = self.type_of(module, _read_later(annotation), at)
-        return _Thing("instance", named.id) if named is not None and named.what == "class" else None
+        named = self.class_named(module, annotation, at)
+        return _Thing("instance", named) if named is not None else None
+
+    def class_named(self, module: Module, name: ast.expr, at: Place) -> str | None:
+        """The id of the class of the project that a name in an annotation stands for."""
+        named = self.type_of(module, _read_later(name), at)
+        return named.id if named is not None and named.what == "class" else None
 
     # -- classes
 

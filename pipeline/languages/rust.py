@@ -28,7 +28,7 @@ import re
 import tomllib
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -101,10 +101,27 @@ class Module:
     uses: list[Use] = field(default_factory=list)  # module-level `use` bindings (incl. `pub use` re-exports)
     macro_use: bool = False  # declared `#[macro_use] mod x`: its macros stay visible after the declaration
     public_children: set[str] = field(default_factory=set)  # visibility belongs to the binding, not the file
+    child_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)  # of each `mod x` that is not `pub`: the module that sees it
+    within: Module | None = None  # of the items in a function's body: what stands around them (`inside_function`)
+    own: dict[str, list[Item]] = field(default_factory=dict)  # those items
+    own_uses: list[Use] = field(default_factory=list)  # the `use`s that hold in the whole body
 
     @property
     def qual(self) -> str:
         return "::".join((self.crate.name, *self.path))
+
+    @property
+    def real(self) -> Module:
+        return self if self.within is None else self.within.real
+
+    def inside_function(self) -> Module:
+        """The module in which a function's own items look up their names: the function's items and `use`s first, then this one. It has no
+        name, so `self`, `super` and `crate` mean here what they mean in this one (Rust Reference, scopes of names: item scopes)."""
+        return replace(self, within=self, own=defaultdict(list), own_uses=[])
+
+    def lets_see(self, scope: tuple[str, ...], requester: Module) -> bool:
+        """Whether ``requester`` stands in the module ``scope`` of this crate, or below it."""
+        return requester.crate is self.crate and requester.path[:len(scope)] == scope
 
 
 @dataclass
@@ -120,14 +137,14 @@ class Use:
     target: tuple | None = None  # resolved: ("module", Module) | ("item", Item) | ("variant", Item, name) | ("external", segs)
     public: bool = False  # `pub use`: a re-export (a library's public API, dead-code roots)
     scope: tuple[str, ...] | None = None  # restricted visibility, relative to the crate root
+    block: tuple[int, int] | None = None  # in a function: the bytes of the block it is written in, where it holds
 
     def visible_from(self, requester: Module) -> bool:
         # Rust Reference, items.use.visibility and vis.access: a private binding is visible in the
         # defining module and its descendants. pub(in ...) moves that boundary to an ancestor.
         if self.public:
             return True
-        scope = self.scope if self.scope is not None else self.module.path
-        return requester.crate is self.module.crate and requester.path[:len(scope)] == scope
+        return self.module.lets_see(self.scope if self.scope is not None else self.module.path, requester)
 
 
 @dataclass
@@ -156,9 +173,11 @@ class Item:
     blanket_members: dict[str, Item] | None = None  # methods from the same impl of a trait for a type parameter
     await_output: tuple[Module, str] | None = None
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
+    scope: tuple[str, ...] | None = None  # not `pub`: the module that sees it, with all below, relative to the crate root
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
     block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
+    inner_attributes: list[tuple[str, int]] = field(default_factory=list)  # types: (attribute, line) of each on a field or a variant
 
 
 Resolved = (tuple[Literal["module"], Module] | tuple[Literal["item"], Item]
@@ -286,6 +305,7 @@ class _RepoState:
     uses: list[Use] = field(default_factory=list)  # every binding, module- and function-level
     bodies: dict[str, list[tuple[str, int, int]]] = field(default_factory=lambda: defaultdict(list))  # path -> callers
     derefs: list[tuple[Module, tuple[str, ...] | None, str, str]] = field(default_factory=list)
+    unsure_methods: dict[str, str] = field(default_factory=dict)  # methods that a call without a link may mean: why (rust_unplaced.py)
     locals_of: dict[str, dict[str, Item]] = field(default_factory=dict)
     resolver: Resolver | None = None
     assoc_links: list[tuple[Module, tuple[str, ...] | None, str, tuple[str, ...] | None, str, str]] = field(default_factory=list)
@@ -408,8 +428,7 @@ class RustPlugin(BaseLanguagePlugin):
                 ext_id = f"<external>:{crate}:ExternalModule"
                 if crate not in externals:
                     externals.add(crate)
-                    graph.add_node(Node(id=ext_id, name=crate, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
-                                        metadata={"language": "rust"}))
+                    graph.add_node(Node(id=ext_id, name=crate, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>"))
                 key = (src_id, ext_id)
                 stats["external"] += 1
             else:
@@ -615,7 +634,7 @@ class RustPlugin(BaseLanguagePlugin):
                 if found is None and (t is None or t[0] != "external"):
                     cands = by_crate[module.crate.root].get(name, [])
                     same = [c for c in cands if c.module is module]
-                    found = same[0] if same else (cands[0] if len(cands) == 1 else None)
+                    found = same[0] if same else (cands[0] if len(cands) == 1 and cands[0].module.within is None else None)  # none of a function
                 cache[key] = found
             return cache[key]
 
@@ -977,8 +996,9 @@ class Resolver:
         self._answers: dict[tuple, tuple | None] = {}
 
     def crate_root(self, module: Module) -> Module:
+        module = module.real
         while module.parent is not None:
-            module = module.parent
+            module = module.parent.real
         return module
 
     def extern(self, module: Module, name: str):
@@ -1042,9 +1062,9 @@ class Resolver:
         elif first in ("crate", "$crate"):
             cur = ("module", self.crate_root(module))
         elif first == "self":
-            cur = ("module", module)
+            cur = ("module", module.real)
         elif first == "super":
-            cur = ("module", module.parent or module)
+            cur = ("module", module.parent or module.real)
         else:
             cur = (yield module, first, module, macro and not rest, ns if not rest else "type") or self.extern(module, first)
         for i, seg in enumerate(rest):
@@ -1094,6 +1114,10 @@ class Resolver:
         return items[0] if items else None
 
     def _in_module(self, module: Module, name: str, requester: Module, *, macro: bool, ns: str) -> _Steps:
+        if module.within is not None:
+            pick = self._pick(module.own.get(name) or [], ns) if not macro else None
+            found = ("item", pick) if pick is not None else (yield from self._by_uses(module.own_uses, (name,), requester, macro=macro, ns=ns))
+            return found if found is not None else (yield module.within, name, requester, macro, ns)
         if macro:
             items = module.items.get(name + "!")
             if items:
@@ -1123,6 +1147,42 @@ class Resolver:
                 elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                     return ("variant", t[1], name)
         return None
+
+    def by_uses(self, uses: list[Use], segs: tuple[str, ...], requester: Module, ns: str) -> tuple | None:
+        return self._run(self._by_uses(uses, segs, requester, macro=False, ns=ns))
+
+    def _by_uses(self, uses: list[Use], segs: tuple[str, ...], requester: Module, *, macro: bool, ns: str) -> _Steps:
+        """What the `use`s of one block in a function say of a path: the ones that name its first segment, then the globs. A type or module
+        that ``requester`` may not see is not brought in by a glob, and what a glob of another crate brings in is not known."""
+        for use in uses:
+            if not use.glob and use.name == segs[0]:
+                found = yield from self._path(use.module, (*use.path, *segs[1:]), macro=macro, ns=ns)
+                if found is not None:
+                    return found
+        for use in uses:
+            within = (yield from self._path(use.module, use.path, ns="type")) if use.glob else None
+            if within is None or within[0] == "external":
+                continue
+            if within[0] == "item":
+                if within[1].kind == "enum" and ns != "type" and len(segs) == 1 and segs[0] in within[1].variants:
+                    return ("variant", within[1], segs[0])
+                continue
+            found = yield within[1], segs[0], requester, macro, ns if len(segs) == 1 else "type"
+            if ns == "type" and found is not None and not self._may_see(within[1], found, segs[0], requester):
+                continue
+            for i, segment in enumerate(segs[1:], 2):
+                found = (yield from self._member(found, segment, requester, macro=macro, ns=ns if i == len(segs) else "type")) if found is not None else None
+            if found is not None:
+                return found
+        return None
+
+    @staticmethod
+    def _may_see(within: Module, found: tuple, name: str, requester: Module) -> bool:
+        if found[0] == "item":
+            return found[1].scope is None or found[1].module.lets_see(found[1].scope, requester)
+        if found[0] == "module" and within.children.get(name) is found[1]:
+            return name in within.public_children or within.lets_see(within.child_scopes.get(name, ()), requester)
+        return True
 
     def target_file(self, target) -> str | None:
         if target is None or target[0] == "external":
@@ -1205,10 +1265,14 @@ class _Emitter:
             self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
         if name in module.children and self._vis(decl) == "pub":
             module.public_children.add(name)
+        elif (scope := self._scope(decl, module)) is not None:
+            module.child_scopes[name] = scope
 
     def _add(self, *, kind: NodeKind, symbol: str, name: str, qual: str, decl, parent_id: str, is_test: bool,
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
         node_id, qual = self.ids.add(symbol, kind, qual)
+        if item is not None:
+            item.scope = self._scope(decl, item.module)
         attrs, doc = self._leading(decl)
         around = self._around(decl)
         cfgs = self._cfgs(attrs, around)
@@ -1272,6 +1336,7 @@ class _Emitter:
             self._body(node.id, child)
             if in_fn:
                 self.locals_of.setdefault(parent_id, {})[name] = self.st.items[node.id]
+                module.own[name].append(self.st.items[node.id])
             if not prefix or not in_fn:
                 module.items[name].append(self.st.items[node.id])
             self._nested(child, module, f"{prefix}{name}.", node.id, node.is_test)
@@ -1287,6 +1352,7 @@ class _Emitter:
                 module.items[name].append(item)
             else:
                 self.locals_of.setdefault(parent_id, {})[name] = item
+                module.own[name].append(item)
             if t == "trait_item":
                 body = child.child_by_field_name("body")
                 if body is not None:
@@ -1308,7 +1374,7 @@ class _Emitter:
         elif t == "macro_definition" and name_node is not None:
             name = self.t(name_node)
             if not in_fn:
-                self.macro_rules[id(module), name] = child
+                self.macro_rules[id(module.real), name] = child
             qual = self._q(module, prefix, f"{name}!")
             item = Item(name, "macro", "", module)
             node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
@@ -1349,7 +1415,10 @@ class _Emitter:
             for use in self._uses(child, module):
                 self.st.uses.append(use)
                 if in_fn:
+                    use.block = child.parent.start_byte, child.parent.end_byte
                     self.st.fn_uses[parent_id].append(use)
+                    if child.parent.parent is not None and child.parent.parent.type == "function_item":
+                        module.own_uses.append(use)
                 else:
                     module.uses.append(use)
         elif not in_fn and (inv := self._item_macro(child, module)) is not None:
@@ -1394,7 +1463,7 @@ class _Emitter:
             return None
         name = self.t(mac)
         while module is not None:
-            definition = self.macro_rules.get((id(module), name))
+            definition = self.macro_rules.get((id(module.real), name))
             if definition is not None:
                 break
             module = module.parent
@@ -1480,11 +1549,12 @@ class _Emitter:
         body = fn_decl.child_by_field_name("body")
         if body is None:
             return
+        inside = module.inside_function()
         stack = list(reversed(body.named_children))
         while stack:
             n = stack.pop()
             if n.type in _ITEM_TYPES:
-                self.item(n, module, prefix=prefix, parent_id=parent_id, is_test=is_test, in_fn=True)
+                self.item(n, inside, prefix=prefix, parent_id=parent_id, is_test=is_test, in_fn=True)
                 continue
             if n.type in ("closure_expression",) or n.type.endswith("_expression") or n.type in (
                     "block", "expression_statement", "let_declaration", "if_expression", "match_arm", "match_block",
@@ -1526,20 +1596,27 @@ class _Emitter:
             if arg is None:
                 return []
             bindings = _flatten_use(arg, self.src, ())
+        scope = self._scope(decl, module)
+        return [Use(n, p, g, module, self.rf.path, line, public=scope is None, scope=scope) for n, p, g in bindings]
+
+    def _scope(self, decl, module: Module) -> tuple[str, ...] | None:
+        """The module that sees a declaration of ``module``, with all below it; None for `pub`."""
         visibility = next((c for c in decl.named_children if c.type == "visibility_modifier"), None)
-        public = visibility is not None and self.t(visibility) == "pub"
+        if visibility is None:
+            return module.path
+        if self.t(visibility) == "pub":
+            return None
+        # Rust Reference vis.scoped: the restriction names the module itself or an ancestor.
         scope = module.path
-        if visibility is not None and not public:
-            # Rust Reference vis.scoped: the restriction names the module itself or an ancestor.
-            path = next((c for c in visibility.named_children if not c.is_extra), None)
-            for segment in _segs(path, self.src):
-                if segment == "crate":
-                    scope = ()
-                elif segment == "super":
-                    scope = scope[:-1]
-                elif segment != "self":
-                    scope = (*scope, segment)
-        return [Use(n, p, g, module, self.rf.path, line, public=public, scope=scope) for n, p, g in bindings]
+        path = next((c for c in visibility.named_children if not c.is_extra), None)
+        for segment in _segs(path, self.src):
+            if segment == "crate":
+                scope = ()
+            elif segment == "super":
+                scope = scope[:-1]
+            elif segment != "self":
+                scope = (*scope, segment)
+        return scope
 
     def _type_path(self, ty) -> tuple[str, ...] | None:
         """Path segments of a (self or trait) type: ``&mut foo::Bar<T>`` -> (foo, Bar); None for non-path types."""
@@ -1587,6 +1664,9 @@ class _Emitter:
     def _type_info(self, decl, item: Item) -> None:
         item.generics = self._generics(decl)
         body = decl.child_by_field_name("body")
+        parts = body.named_children if body is not None and decl.type != "trait_item" else []
+        inside = [part for variant in parts if variant.type == "enum_variant" for fields in variant.named_children for part in fields.named_children]
+        item.inner_attributes = [(self.t(a)[2:-1].strip(), a.start_point[0] + 1) for a in (*parts, *inside) if a.type == "attribute_item"]
         if decl.type in ("struct_item", "union_item") and body is not None:
             if body.type == "field_declaration_list":
                 for fd in body.named_children:

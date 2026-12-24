@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from importlib import metadata
 from pathlib import PurePosixPath
 from typing import cast
 
-from pipeline.languages.base import PHASES, BaseLanguagePlugin, LanguagePlugin, RepoCtx
+from pipeline.languages.base import PHASES, UPDATED_BY_FILE, BaseLanguagePlugin, LanguagePlugin, RepoCtx
+from pipeline.plug_ins import declared
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,7 @@ ENTRY_POINT_GROUP = "code_intel.languages"
 __all__ = [
     "ENTRY_POINT_GROUP",
     "PHASES",
+    "UPDATED_BY_FILE",
     "BaseLanguagePlugin",
     "LanguagePlugin",
     "PluginInfo",
@@ -78,7 +79,7 @@ def discover() -> list[PluginInfo]:
     infos = [PluginInfo(p, p.id, "builtin") for p in _builtins()]
     seen = {i.id for i in infos}
     try:
-        eps = sorted(metadata.entry_points(group=ENTRY_POINT_GROUP), key=lambda e: e.name)
+        eps = declared(ENTRY_POINT_GROUP)
     except Exception as exc:  # pragma: no cover - broken environment metadata
         logger.warning("Could not list %s entry points: %s", ENTRY_POINT_GROUP, exc)
         eps = []

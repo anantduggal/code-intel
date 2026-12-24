@@ -16,12 +16,14 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import yaml
 
 from pipeline import repo_files
+from pipeline.ts_framework_paths import frameworks_of, options_of, project_of
 from pipeline.tsconfig import config_at, read_tsconfig, source_layout
 
 # What an import without an extension may mean, in TypeScript's order; a bundler also tries the last four.
@@ -83,12 +85,21 @@ class ModuleResolver:
             self._folders_in[posixpath.dirname(folder)].append(folder)
         self._packages: dict[str, dict[str, Any] | None] = {}
         self._configs: dict[str, list[dict[str, Any]]] = {}
+        self._governed: dict[str, list[dict[str, Any]]] = {}  # the same, with what a framework gives
+        self._projects: dict[str, str | None] = {}  # folder -> the project of a framework that it is in
+        self._generated: dict[str, dict[str, Any] | None] = {}  # folder of a project -> what its framework would write into a tsconfig
         self._members: dict[str, dict[str, list[str]]] = {}
         self._workspaces: dict[str, list[str] | None] = {}
         self._found: dict[tuple[str, str, str | None], Resolved | None] = {}
         self._outside: dict[tuple[str, str], bool] = {}  # (specifier, folder) -> whether it is a package
         self._layouts: dict[str, tuple[list[tuple[str, str]], list[str]]] = {}
 
+    @cached_property
+    def _in_order(self) -> list[str]:
+        """The files sorted once: each package with a tsconfig asks for them."""
+        return sorted(self.files)
+
+    @repo_files.ts_import_lookup
     def resolve(self, specifier: str, importing: str, loaded_by: str | None = None) -> Resolved | None:
         """*loaded_by* is ``require`` for a call of it, ``import`` for ``import()``, None for an import statement."""
         folder = posixpath.dirname(importing)
@@ -99,6 +110,7 @@ class ModuleResolver:
             self._found[key] = self._resolve(specifier, folder, loaded_by)
         return self._found[key]
 
+    @repo_files.ts_import_lookup
     def is_package(self, specifier: str, importing: str) -> bool:
         """Whether a specifier that leads to no file here means a package from outside, or a module of Node.
         A package of this repository of which the entry is not found does not. What an alias or a ``baseUrl`` of the tsconfig
@@ -119,6 +131,13 @@ class ModuleResolver:
             return True
         return self._depends_on(name[0], folder)
 
+    def of_settings(self, question: str, text: str, importing: str) -> bool | list[str]:
+        """The answer to one of three questions about a text that is no import. A file notes what it asked, and an update asks it again."""
+        if question == "package":
+            return self.is_dependency(text, importing)
+        return self.places(text, importing) if question == "places" else self.sources_of(text)
+
+    @repo_files.ts_import_lookup
     def is_dependency(self, specifier: str, importing: str) -> bool:
         """Whether a specifier means a module of Node, or a package from outside that a package.json around the file names."""
         name, folder = _PACKAGE.match(specifier), posixpath.dirname(importing)
@@ -128,6 +147,7 @@ class ModuleResolver:
         named = (package.get(field) for _, package in self._around(folder) for field in _DEPENDENCIES)
         return any(isinstance(packages, dict) and name in packages for packages in named)
 
+    @repo_files.ts_import_lookup
     def places(self, specifier: str, importing: str) -> list[str]:
         """The paths that the project's own names for its folders give a specifier, whether or not a file is there: ``paths`` and
         ``baseUrl`` of the tsconfig, ``imports`` of the package.json, a package of the repository."""
@@ -194,13 +214,35 @@ class ModuleResolver:
     # -- tsconfig --------------------------------------------------------------------------------------------------
 
     def _by_config(self, specifier: str, folder: str) -> str | None:
-        configs = self._governing(folder)
+        configs = self._written(folder)
         found = [hit for c in configs if (hit := self._mapped(specifier, c)) is not None]
+        if not found and (given := self._by_framework(folder)) is not None:
+            return self._mapped(specifier, given)
         # the nearest config decides; of the projects it only refers to, all that know the name have to agree
         return found[0] if found and (len(set(found)) == 1 or self._mapped(specifier, configs[0]) is not None) else None
 
     def _governing(self, folder: str) -> list[dict[str, Any]]:
-        """The options of the nearest tsconfig.json or jsconfig.json, then those of the projects it refers to."""
+        """The options of the nearest tsconfig.json or jsconfig.json, then those of the projects it refers to, and at last those that the
+        framework of the package gives it."""
+        if folder not in self._governed:
+            given = self._by_framework(folder)
+            self._governed[folder] = [*self._written(folder), *([given] if given is not None else [])]
+        return self._governed[folder]
+
+    def _by_framework(self, folder: str) -> dict[str, Any] | None:
+        """The options that a framework would write for the project that a folder is in."""
+        if folder not in self._projects:
+            home, package = next(self._around(folder), ("", None))
+            self._projects[folder] = project = (
+                project_of(self.root, home, folder) if package is not None and frameworks_of(package) else None
+            )
+            if package is not None and project is not None and project not in self._generated:
+                self._generated[project] = options_of(self.root, home, project, package, self.files)
+        project = self._projects[folder]
+        return self._generated[project] if project is not None else None
+
+    def _written(self, folder: str) -> list[dict[str, Any]]:
+        """The options that a file says."""
         if folder not in self._configs:
             found: list[dict[str, Any]] = []
             here = self.root / folder
@@ -212,7 +254,7 @@ class ModuleResolver:
                     path = nearest.parent / str(reference.get("path", "")) if isinstance(reference, dict) else nearest
                     found.append(_options(read_tsconfig(self.root, config_at(path)) or {}))
             elif folder:
-                found = self._governing(posixpath.dirname(folder))
+                found = self._written(posixpath.dirname(folder))
             self._configs[folder] = found
         return self._configs[folder]
 
@@ -254,10 +296,6 @@ class ModuleResolver:
             package = self._package(parent)
             if package and ("name" in package or any(d in package for d in _DEPENDENCIES)):
                 yield parent, package
-
-    def app_of(self, file: str) -> str:
-        """The folder of the package a file belongs to, "" for the root or when it belongs to none."""
-        return next(self._around(posixpath.dirname(file)), ("",))[0]
 
     def _scope(self, folder: str) -> tuple[str, dict[str, Any] | None]:
         """The nearest package.json and its folder: it says how files are loaded, and what ``#names`` mean."""
@@ -523,7 +561,7 @@ class ModuleResolver:
             for mount in ("", "frontend/"):  # a build may read this repository beside another one
                 repo_files.look_for_module(mount + (f"{home}/tsconfig" if home else "tsconfig"))
             for path in sorted((self.root / home).glob("tsconfig.*json")):
-                pairs, common = source_layout(self.root, path.relative_to(self.root).as_posix(), sorted(self.files))
+                pairs, common = source_layout(self.root, path.relative_to(self.root).as_posix(), self._in_order)
                 sources |= {inside for inside in [self._inside(common) if common is not None else None] if inside is not None}
                 for out, source in pairs:
                     folder, inside = self._inside(out), self._inside(source)
@@ -532,14 +570,16 @@ class ModuleResolver:
             self._layouts[home] = outputs, sorted(sources)
         return self._layouts[home]
 
+    @repo_files.ts_import_lookup
     def sources_of(self, path: str) -> list[str]:
         """The path among the sources of one into a folder that a tsconfig writes to: src/shop/*.js for dist/shop/*.js. It may be a glob."""
         home = next(self._around(posixpath.dirname(path)), ("", {}))[0]
         inside = path[len(home) + 1 :] if home else path
         return [posixpath.join(source, inside[len(out) + 1 :]) for out, source in self._layout(home)[0] if inside.startswith(f"{out}/")]
 
+    @repo_files.ts_import_lookup
     def package_around(self, path: str) -> str:
-        """The folder of the package that a file belongs to."""
+        """The folder of the package that a file belongs to, "" for the root or when it belongs to none."""
         return next((home for home, _ in self._around(posixpath.dirname(path))), "")
 
 

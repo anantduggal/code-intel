@@ -73,15 +73,11 @@ class Loads:
 
     def file(self, path: str, imports: Iterable[Mapping[str, object]]) -> None:
         """The imports of a file that the walk begins with. Only a file whose path ends like the import can be meant."""
-        file = _inside(path)
         for item in imports:
             source = str(item["source"])
             if source.startswith(".") or item.get("type_only") or SCHEME.match(source):
                 continue
-            if (
-                self.tr.resolver.is_dependency(source, file)
-                or self.tr.resolver.resolve(source, file, _text_of(item.get("loaded_by"))) is not None
-            ):
+            if "leads_to" in item or item.get("named"):
                 continue
             named = item.get("specifiers")
             specifiers = named if isinstance(named, list) else []
@@ -119,8 +115,7 @@ class Loads:
         path = unwrap_expression(path)
         if path.type in ("string", "template_string") and not any(c.type == "template_substitution" for c in path.named_children):
             return
-        root = walker.m.tree.root_node
-        takes = WHOLE if loads_a_whole(call, is_require, root, root.text or b"") else DEFAULT
+        takes = WHOLE if loads_a_whole(call, is_require, walker.m.tree.root_node, walker.m.source) else DEFAULT
         named = [] if is_require else [_text(taken) for taken in taken_from(call, is_require)]
         if takes == DEFAULT and named and DEFAULT not in named:
             return  # ``const { setup } = await import(path)``: the names that a file reads speak for these
@@ -165,7 +160,7 @@ class Loads:
             return  # the text of the files or their addresses; none of them runs
         wanted = requests.option(walker.m, options, "import")
         takes = requests.text(walker.m, wanted) if wanted is not None else WHOLE
-        app, places, without = self.tr.resolver.app_of(_inside(walker.m.path)), [], []
+        app, places, without = self.tr.resolver.package_around(_inside(walker.m.path)), [], []
         for text in texts:
             pattern = text.removeprefix("!")
             if pattern.startswith("/"):  # from the root of the project
@@ -215,9 +210,9 @@ class Loads:
             whole = [posixpath.join(posixpath.dirname(file), text)]
         elif text.startswith((ANY, "/")):
             return [(_glob_of(text if text.startswith(ANY) else f"{ANY}{text}", write), False)]
-        elif SCHEME.match(text) or self.tr.resolver.is_dependency(text, file):
+        elif SCHEME.match(text) or self.tr.of_settings(path, "package", text):
             return []
-        elif not (whole := self.tr.resolver.places(text, file)):
+        elif not (whole := self.tr.of_settings(path, "places", text)):
             rest = text.partition("/")[2]  # what an alias stands for is not known; behind it the path is the file's
             return [(_glob_of(f"{ANY}/{rest}", write), False)] if rest.strip(f"{ANY}/") else []
         out = []

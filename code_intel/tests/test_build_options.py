@@ -8,7 +8,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo
 
 
@@ -31,7 +31,7 @@ def _build(repo: Repo, db: Path, *extra: str) -> str:
 
 
 def _files(db: Path) -> set[str]:
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     return {node.file_path for node in graph.iter_nodes() if node.start_line}
 
 

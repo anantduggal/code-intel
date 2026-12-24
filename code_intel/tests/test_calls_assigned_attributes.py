@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.constants import MAY_RUN
+from code_intel.constants import MAY_RUN, USED_ON_VALUE, EdgeType
+from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, call_pairs, called_by
 
@@ -81,10 +82,16 @@ POSSIBLE = {
 }
 
 
+def _by_type(graph: KnowledgeGraph, caller: str) -> set[str]:
+    """What the caller calls because a type says so, and not since a value without one could be anything that has ``go``."""
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=caller)
+    return {e.target_id.split(":")[1] for e in calls if e.metadata["resolution_tier"] != USED_ON_VALUE}
+
+
 def _called(tmp_path, body: str, use: str, other: str = "pass") -> set[str]:
     app = CLASS.format(body=body, use=use, other=other)
     graph = build_python_graph(tmp_path / "repo", {"lib.py": LIB, "app.py": app}, dead_code=False)
-    return {t.split(":")[1] for s, t in call_pairs(graph) if s == "app.py:Page.use:Method"}
+    return _by_type(graph, "app.py:Page.use:Method")
 
 
 @pytest.mark.parametrize(("body", "use"), FOUND.values(), ids=FOUND)
@@ -215,7 +222,7 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path):
             ("gone", write("pass", other)),
         ],
     )
-    got = [{t.split(":")[1] for s, t in call_pairs(step.full) if s == "sub.py:Sub.run:Method"} for step in steps]
+    got = [_by_type(step.full, "sub.py:Sub.run:Method") for step in steps]
     assert got == [set(), {"Item.go"}, {"Other.go"}, set()]
     for step in steps[1:]:
         assert step.incremental_path_taken, step.name

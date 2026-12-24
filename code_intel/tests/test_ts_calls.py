@@ -860,7 +860,7 @@ export const own = () => { app.get("/", (c: any) => c.json()) }
         e.confidence for e in g.iter_edges() if e.type == EdgeType.CALLS and ":disagree:" in e.source_id and ":Ctx." in e.target_id
     } == {0.5}
     del calls["disagree"]
-    assert calls == {"path": json, "only": json, "pair": json, "typed": json, "returned": json, "option": json, "arity": {"Row.save"}}
+    assert calls == {"path.app.get#1": json, "only": json, "pair": json, "typed": json, "returned": json, "option": json, "arity": {"Row.save"}}
 
 
 def _calls(tmp_path: Path, files: dict[str, str], of: str, sure: bool = True) -> dict[str, set[str]]:
@@ -1278,6 +1278,7 @@ _MAKE = """export function make() {
   return { set: () => 1, reset() { return 2 }, late: function () { return 5 }, read, held, get size() { return 6 } }
 }
 """
+_GIVEN_BACK = {("make", "make.read", False), ("make", "make.held", False)}  # what the function in `_MAKE` names in its object
 
 
 def test_a_call_on_a_built_object_goes_to_the_function_it_holds(tmp_path: Path) -> None:
@@ -1437,6 +1438,7 @@ export function inner() { const api = 1; return api }
     }
     assert _references(tmp_path / "links", files) == {
         ("api", "make", True), ("alias", "api", False), ("apply", "api", False), ("second", "alias", False), ("space", "api", False),
+        *_GIVEN_BACK,
     }  # fmt: skip
     # The module's code calls make when it loads, whether or not anyone reads the value.
     assert {k for k, v in _calls(tmp_path / "calls", files, "make.ts").items() if "make" in v} == {"make.ts"}
@@ -1482,7 +1484,7 @@ export function d(x = passed) { return x }
 """,
     }
     taken = {("make.ts", "make.set", False), ("make.ts", "make.reset", False)}  # the file takes both out of what ``make`` gives
-    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")} | taken
+    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")} | taken | _GIVEN_BACK
 
 
 def test_members_of_joined_types_and_of_several_bases(tmp_path: Path) -> None:
@@ -1822,11 +1824,12 @@ export function local() { class A { go() {} } const x: A = new A(); x.go() }
         "plain": a,
         "comment": a,
         "receiver": a,
-        "union": b,
+        "union.pick#1": b,
         "number": a,
         "inferred": a,
         "second": b,
-        "counted": a | b,
+        "counted.many#1": a,
+        "counted.many#3": b,
         "after": b,
     }
 
@@ -1924,7 +1927,7 @@ export function changed() { changing() }
     }  # fmt: skip
     assert links[EdgeType.REFERENCES] == {
         "second": {"add"}, "third": {"append"}, "space": {"add"}, "built": {"Line"}, "append": {"add"}, "Sub": {"Line"},
-        "add": insert, "typed": insert,  # what they are made of
+        "add": insert, "typed": insert, "Line": {"Row"},  # what they are made of
         "one.ts": insert, "changed": insert,  # by the two `let`, which are no symbols
     }  # fmt: skip
     assert not [n.id for n in g.iter_nodes() if n.name in ("add", "append", "Line") and (n.metadata or {}).get("dead_status") == "dead"]
@@ -2356,6 +2359,7 @@ show(new Bill())
 def test_a_function_that_is_named_without_a_call_is_used_there(tmp_path: Path) -> None:
     files = {
         "core.ts": """export class Core {
+  constructor() {}
   save() { return 1 }
   static make() { return new Core() }
 }
@@ -2378,6 +2382,7 @@ export function by_a_text(core: Core) { return [2].map(core["save"]) }
 export function replaces(core: Core) { core.save = () => 2; core["save"] = () => 3; (core.save) = () => 4 }
 export function calls(core: Core) { return check(core.save()) }
 export function shadows(check: number) { return check }
+export function class_of(core: Core) { return core.constructor }
 export const table = { check, make: Core.make }
 """,
     }

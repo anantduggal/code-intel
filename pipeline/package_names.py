@@ -23,7 +23,7 @@ import re
 import shlex
 import stat
 import tomllib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -38,17 +38,37 @@ _SEPARATORS = re.compile("[,\n]")
 def declared_import_names(repo_path: Path, py_paths: Iterable[str]) -> frozenset[str]:
     """Top-level names the packaging metadata of *repo_path* declares. *py_paths*: the repository-relative Python
     files."""
+    names = _declared(repo_path, py_paths)
+    repo_files.noted().python_names = names
+    return names
+
+
+def says_the_same(repo_path: Path, py_paths: Iterable[str], reads: repo_files.RepoReads) -> bool:
+    """Whether the settings of the projects declare the same names, install from the same folders and name the same tests as when
+    *reads* was noted. That is all that a graph takes from them, whatever else was edited."""
+    folders = ProjectFolders(repo_path)
+    same = all(folders.read_named(project) == found for project, found in reads.python_folders.items())
+    return same and tests_say_the_same(repo_path, reads) and reads.python_names in (None, _declared(repo_path, py_paths))
+
+
+@repo_files.python_settings
+def _declared(repo_path: Path, py_paths: Iterable[str]) -> frozenset[str]:
+    return names_declared(lambda path: read_small(repo_path, repo_path / path), py_paths)
+
+
+def names_declared(text: Callable[[str], str], py_paths: Iterable[str]) -> frozenset[str]:
+    """The same for files that are not on the disk. *text*: that of a repository-relative path, "" when it is not there."""
     names: set[str] = set()
-    for project in _project_dirs(repo_path, list(py_paths)):
-        names.update(_setup_py(read_small(repo_path, project / "setup.py")))
-        names.update(_setup_cfg(read_small(repo_path, project / "setup.cfg")))
-        names.update(_pyproject_names(pyproject(repo_path, project)))
+    for folder in _project_dirs(py_paths):
+        names.update(_setup_py(text(f"{folder}setup.py")))
+        names.update(_setup_cfg(text(f"{folder}setup.cfg")))
+        names.update(_pyproject_names(_toml(text(f"{folder}pyproject.toml"))))
     return frozenset(top for name in names for top in _tops(name))
 
 
-def _project_dirs(repo_path: Path, paths: list[str]) -> list[Path]:
-    dirs = {"/".join(Path(p).parts[:i]) for p in paths for i in range(len(Path(p).parts))}
-    return [repo_path / d if d else repo_path for d in sorted(dirs)]
+def _project_dirs(paths: Iterable[str]) -> list[str]:
+    """Every folder above one of the files, with the slash that ends it; "" is the top."""
+    return sorted({"".join(f"{part}/" for part in p.split("/")[:i]) for p in paths for i in range(len(p.split("/")))})
 
 
 def tests_say_the_same(repo_path: Path, reads: repo_files.RepoReads) -> bool:
@@ -67,16 +87,19 @@ class ProjectFolders:
     def __init__(self, repo_path: Path) -> None:
         self._repo = repo_path
         self._around: dict[str, str] = {}
-        self._named = functools.cache(self._read_named)
+        self._named = functools.cache(self._note_named)
         self._tests = functools.cache(self._note_tests)
 
     def around(self, path: str) -> str:
         """The nearest folder above ``path`` that is a project; the top of the repository is one."""
         folder = path.rpartition("/")[0]
         if folder not in self._around:
-            found = not folder or any(repo_files.is_file(self._repo, self._repo / folder / name) for name in self._SETTINGS)
-            self._around[folder] = folder if found else self.around(folder)
+            self._around[folder] = folder if not folder or self._has_settings(folder) else self.around(folder)
         return self._around[folder]
+
+    @repo_files.python_settings
+    def _has_settings(self, folder: str) -> bool:
+        return any(repo_files.is_file(self._repo, self._repo / folder / name) for name in self._SETTINGS)
 
     def installs(self, folder: str, top: str) -> bool:
         """Whether a project takes the package or module ``top`` from ``folder``: its own folder, the ``src`` in it (the two
@@ -97,7 +120,12 @@ class ProjectFolders:
         folder, where scripts and tests stand beside the packages."""
         return folder != self.around(f"{folder}/") and self.installs(folder, top)
 
-    def _read_named(self, project: str) -> frozenset[str]:
+    def _note_named(self, project: str) -> frozenset[str]:
+        found = repo_files.noted().python_folders[project] = self.read_named(project)
+        return found
+
+    @repo_files.python_settings
+    def read_named(self, project: str) -> frozenset[str]:
         """What the project's settings say that Python imports from, relative to it: ``python/`` for each package in a
         folder, ``python/shop`` for one package. Each setting is one that its tool defines for this (decision 0161 has the
         pages). That any other setting names a folder says nothing: it may leave it out."""
@@ -175,6 +203,7 @@ class ProjectFolders:
         found = repo_files.noted().python_tests[project] = self.read_tests(project)
         return found
 
+    @repo_files.python_settings
     def read_tests(self, project: str) -> frozenset[str]:
         """The project's settings for pytest that say what a test is, each with one of its words; empty when it has none for pytest."""
         at = self._repo / project

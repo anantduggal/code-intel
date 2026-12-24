@@ -104,7 +104,7 @@ def test_worktree_adds_untracked_sources_without_publishing_a_dirty_graph(git_re
 
 @pytest.mark.parametrize(
     ("path", "reason"),
-    [(".gitattributes", "export rules"), ("main.go", "changed language"), ("new.ts", "the first or the last TypeScript")],
+    [(".gitattributes", "export rules"), ("new.ts", "the first or the last TypeScript")],
 )
 def test_unsupported_edits_explain_the_full_build(git_repo, path, reason):
     repo, _, _, base = _history(git_repo)
@@ -418,14 +418,16 @@ def test_a_typescript_change_gives_the_graph_of_a_full_build(git_repo, tmp_path,
         ("src/tsconfig.json", "{}\n"),
         ("config/base.json", '{"compilerOptions": {"strict": false}}\n'),  # what web/tsconfig.json extends
         ("package.json", '{"name": "shop", "imports": {"#price": "./src/lib/price.ts"}}\n'),
+        ("web/package.json", '{"name": "web", "version": "1.0.1", "dependencies": {"react": "19.0.0"}}\n'),  # moves no import
     ],
 )
-def test_a_project_file_that_decides_imports_asks_for_a_full_build(git_repo, tmp_path, path, text):
+def test_a_project_file_that_decides_imports_is_followed(git_repo, tmp_path, path, text):
     """Known from what the base's build looked for, also when the base came out of the cache."""
     repo = git_repo()
     more = {
         "config/base.json": "{}\n",
         "web/tsconfig.json": '{"extends": "../config/base.json"}\n',
+        "web/package.json": '{"name": "web", "version": "1.0.0"}\n',
         "web/a.ts": "import { b } from 'b'\n\nexport const a = () => b()\n",
         "web/b.ts": "export const b = () => 1\n",
     }
@@ -439,7 +441,7 @@ def test_a_project_file_that_decides_imports_asks_for_a_full_build(git_repo, tmp
     events = []
     with SnapshotBuilder(repo.path, tmp_path / "cache", events.append) as builder:
         _, after, _ = builder.pair(base, head)
-    assert events[0].startswith("Review graph cache hit") and f"({path} changed, which decides links" in events[1]
+    assert events[0].startswith("Review graph cache hit") and f"Review graph refreshed from {base[:12]} to {head[:12]}" in events
     assert _shape(after.graph) == _clean(repo, head)
 
 

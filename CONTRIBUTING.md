@@ -119,7 +119,7 @@ the first sentence of its help. Import heavy libraries inside the function: a qu
 1. Create a new file in `code_intel/mcp/tools/`.
 2. Define a function decorated with `@mcp_server.tool()`.
 3. Accept a `scope: ScopeType = None` parameter and use `build_scope_clause` or `filter_results_by_scope` of `code_intel.mcp.scope`, so results are consistent with the rest of the suite.
-4. Import and register it in `code_intel/mcp/server.py`.
+4. Import and register it in `code_intel/mcp/stdio_server.py`.
 5. Add tests under `code_intel/tests/test_<tool_name>_tool.py`. See `test_api_surface_tool.py` for the pattern.
 
 ## How to add a new language

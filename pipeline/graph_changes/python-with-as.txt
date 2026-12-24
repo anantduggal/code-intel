@@ -1,0 +1,2 @@
+In Python, the name that a with statement gives is what entering the value returns: a @contextmanager yields it, __enter__ returns it. The same
+source has more call links, and where __enter__ returns another object they go to the methods of that one.

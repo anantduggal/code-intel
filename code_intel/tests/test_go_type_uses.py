@@ -102,8 +102,12 @@ def test_a_type_has_one_link_from_each_user_with_every_place_that_names_it(tmp_p
     graph = link_module(tmp_path, {"lib/lib.go": "package lib\ntype Mail struct{ A int }\n", "ship/ship.go": SHIPPED})
     links = {e.source_id.split(":")[1]: e.metadata or {} for e in graph.added if e.type == EdgeType.USES_TYPE}
     assert len([e for e in graph.added if e.type == EdgeType.USES_TYPE]) == 3
-    assert {user: places_of(said) for user, said in links.items()} == {"Send": [[5], [6], [8]], "deliver": [[12]], "Box": [[15], [16]]}
-    assert "places" not in links["deliver"], "one place is said by the line of the link"
+    assert {user: places_of(said) for user, said in links.items()} == {
+        "Send": [[5, 14], [6, 16], [8, 27], [8, 41]],
+        "deliver": [[12, 19]],
+        "Box": [[15, 16], [16, 18]],
+    }
+    assert "places" not in links["deliver"], "one place is said by `call_at`"
 
 
 def test_who_uses_a_type_is_told_with_every_line(tmp_path: Path) -> None:
@@ -116,7 +120,7 @@ def test_who_uses_a_type_is_told_with_every_line(tmp_path: Path) -> None:
     build(repo.path, db, incremental=False)
     asked = CliRunner().invoke(cli, ["callers", "Mail", "--json", "--db", str(db), "--repo", str(repo.path)], catch_exceptions=False)
     told = {row["name"]: row["called_at"] for row in json.loads(asked.stdout)["references"] if row["via"] == "USES_TYPE"}
-    assert told == {"Send": [[5], [6], [8]], "deliver": [[12]], "Box": [[15], [16]]}
+    assert told == {"Send": [[5, 14], [6, 16], [8, 27], [8, 41]], "deliver": [[12, 19]], "Box": [[15, 16], [16, 18]]}
 
 
 def test_the_link_says_where_the_type_is_named(tmp_path: Path) -> None:

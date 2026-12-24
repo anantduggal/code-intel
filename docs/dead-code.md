@@ -44,6 +44,14 @@ A symbol is confirmed dead only when every gate came back empty:
     the file's name (`**/*.entity.ts`), by an import of that package in the file, or by a name that the files have in
     common and the project itself takes from fewer than half of them (`default` in a folder of routes). All sources, which
     a tool only reads, as Tailwind does, change no verdict, and neither does an alias (`"@": "./src"`);
+  - by a configuration that names its path: a value of a JSON or YAML file (`"globalSetup": "./config/setup.ts"`,
+    `<rootDir>` too) or a word of a command: a script in `package.json` (`kysely migrate --folder src/migrations`), `run:`
+    of a workflow, `command:` of a container. A text of several words is a command where it has an option, `&&`, `||` or
+    `cd`. Its paths count from the folder of the file, from the root, from where a `cd` in it goes, and from each folder
+    that the file names (`working-directory: packages/api`, `build: ./api`). It is "possibly
+    dead", as in the settings that a file exports, and the reason names the line. A key names nothing, and neither does a
+    tsconfig, what stands under `files`, `include`, `exclude` or `ignore`, a file that a script runs (`node
+    scripts/seed.mjs`), npm's own fields and lock files;
 - no use of it in live code, in Go, Rust, C and C++: there each use is resolved to the definition that it means, so a
   name is not only compared;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
@@ -70,7 +78,14 @@ the uses ([ADR 0060](decisions/0060-plugin-dead-code-roots.md)).
   of the file, or `import shop.cart` followed by `cart.Money`.
 
 Not listed:
-- imports marked `# noqa` or `# noqa: F401`;
+- imports that a comment for a linter keeps, on the line (`# noqa`, `# noqa: F401`, `# pylint: disable=unused-import`) or
+  for the whole file or a part of it (`# ruff: noqa`, `# ruff: disable[F401]`, `# flake8: noqa`, `# pylint: skip-file`);
+- an import of a module of the repository which does something as it runs: `from . import tasks`, whose functions stand
+  under `@app.task`, or `import shop.models`, whose classes a base registers. Only defs, classes on bases that take no
+  note of them, and plain values count as nothing done. It is listed where an import further up in the file, one that is
+  read and always runs, has run the module already. One further down does not count: `import shop.env` may be there for
+  what stands between them. An import of a name, `from shop.models import Order`, is listed when nobody reads the name,
+  and its evidence says what else the import runs, with the line: `import shop.models` keeps that alone;
 - `try` / `except ImportError` availability probes;
 - `x as x` re-exports;
 - `find as __getattr__` and `find as __dir__` at the top of a module: Python itself asks a module for these two names;
@@ -81,7 +96,8 @@ A function's own unused import is listed even when the module imports the same n
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
 have a single low-confidence caller, that are deprecated, that only a load by an unknown path or a
-package may mean (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, or that may have a
+package may mean (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, that a Rust call on a value of unknown type
+may mean (`unplaced_call`), or that may have a
 use which the repository does not show
 ([ADR 0166](decisions/0166-dead-is-said-only-where-no-use-can-be-hidden.md)). The reason says which: "not seen in use, but handed to
 @nox.session, whose code is not in this repository", "handed to @task (shop/jobs.py:12), which may do more than

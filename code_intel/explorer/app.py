@@ -21,7 +21,7 @@ import tempfile
 from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult
+from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
@@ -123,6 +124,9 @@ def _hybrid_fallback_warning() -> str:
             f"For hybrid search, {missing}set GCP_CREDENTIALS_JSON.\n\n")
 
 _VALID_MODES = {"hybrid", "bm25", "semantic"}
+_DIRECTIONS = ("callers", "callees", "both")
+#: The schema names the words, so no model has to guess them; another one is answered by the tool itself.
+Direction = Annotated[str, Field(json_schema_extra={"enum": [*_DIRECTIONS]})]
 
 
 def _resolve_search_mode(
@@ -431,20 +435,20 @@ def register_tools(
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
     async def impact(
-        symbol: str, max_depth: int | None = None, include: list[str] | None = None, direction: str = "callers"
+        symbol: str, max_depth: int | None = None, include: list[str] | None = None, direction: Direction = "callers"
     ) -> str | CallToolResult:
-        if direction not in ("callers", "callees", "both"):
+        if direction not in _DIRECTIONS:
             return tool_error(Status.BAD_INPUT, f"direction is callers, callees or both, not {direction!r}")
         r, asked = _resolve(symbol), normalize_name_query(symbol)
         index = search_engine.symbols if search_engine is not None else None
         named = symbols_of(asked, r.candidates, graph) if direction == "callers" else []
-        if len(named) > 1 and (each := impact_of_each(asked, named, graph, max_depth, staleness_header, index, include)):
+        if len(named) > 1 and (each := impact_of_each(asked, named, graph, max_depth, staleness_header, index, include, source, adapter)):
             return marked(each)
         if r.node_id is None:
             return _unresolved(r)
         parts = []
         if direction != "callees":
-            parts.append(format_impact_answer(r.node_id, graph, max_depth, staleness_header, symbols=index, include=include))
+            parts.append(format_impact_answer(r.node_id, graph, max_depth, staleness_header, index, include, source, adapter))
         if direction != "callers":
             depth = MAX_CALLEE_DEPTH if max_depth is None else max_depth
             parts.append(format_callees(r.node_id, graph, depth, "" if parts else staleness_header, roots=roots))
