@@ -9,13 +9,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.db import LINKS, GraphStore, among
+from code_intel.db import GraphStore
 from code_intel.mcp.code import Source, cut
 from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualified_name_of, stable_key
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.users import users_of
-from code_intel.skills.sites import AT_LINE, DEPENDENT_EDGES, OPEN_CLASSES, Mounts, find_sites
+from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, find_sites
 from search.symbols import GROUP_KINDS
 
 _ROOM_BESIDE_MANY = 4_000  # of each, for the other lines of the text where the answer is of several symbols
@@ -261,18 +261,11 @@ class _InText:
                     found.no_code.add(place)
                 else:
                     found.no_use.setdefault(place, _IS_NO_USE[hit.cls])
-        found._sort_imports(set(ids), store)
+            found._sort_imports(set(ids), {mounts.to_graph(path): to for path, to in sites.leads.items()})
         return found
 
-    def _sort_imports(self, ids: set[str], store: GraphStore) -> None:
+    def _sort_imports(self, ids: set[str], leads: Mapping[str, set[str]]) -> None:
         """An import is of the symbol to which the links of its file lead, where they lead to one of the name."""
-        rows = store.query(
-            f"SELECT DISTINCT a.file_path, b.id FROM {LINKS} WHERE r.type {among('types')} AND b.name = :name",
-            {"name": self.name, "types": list(DEPENDENT_EDGES)},
-        )
-        leads: dict[str, set[str]] = {}
-        for path, imported in rows:
-            leads.setdefault(path, set()).add(imported)
         for path, to in leads.items():
             for line in self.imports.get(path, ()):
                 if to <= ids:

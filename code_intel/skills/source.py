@@ -395,7 +395,7 @@ class PythonView:
 
     root: Node
     source: bytes
-    locals_of: dict[str, set[tuple[int, int]]] = field(default_factory=dict)  # name -> (line, byte col) of its local uses
+    locals_of: dict[tuple[int, str], set[tuple[int, int]]] = field(default_factory=dict)  # a statement, a name -> its local uses there
 
     @classmethod
     def parse(cls, text: str) -> PythonView | None:
@@ -459,7 +459,7 @@ class PythonView:
     def stands(self, m: Match) -> Stands:
         """A bare name is no method but in the body of a class (reference, Attribute references and Class definitions)."""
         node, *around = self._around(m)
-        if around and around[0].type == "attribute" and around[0].child_by_field_name("attribute") == node:
+        if _is_member(node, around):
             return Stands.CODE
         inner = node
         for outer in around:
@@ -478,17 +478,30 @@ class PythonView:
             return None
 
     def local(self, m: Match) -> bool:
-        """The use at the match is local by Python's scoping rule (see `SourceView.local`). A name's local uses are
-        found once, from the parsed tree, and kept."""
-        if m.name not in self.locals_of:
-            tree = self._as_python_reads_it
-            self.locals_of[m.name] = _local_uses(tree, m.name) if tree is not None else set()
+        """The use at the match is local by Python's scoping rule (see `SourceView.local`). What a name is in a statement of the file is
+        found once, from that one alone: nothing around it is a function."""
+        node, *around = self._around(m)
+        if _is_member(node, around) or (tree := self._as_python_reads_it) is None:  # ``x.name`` is looked up on x, never in a scope
+            return False
+        statement = next((n for n, part in enumerate(tree.body) if _first_line(part) <= m.line <= (part.end_lineno or part.lineno)), -1)
+        if (statement, m.name) not in self.locals_of:
+            self.locals_of[statement, m.name] = _local_uses(tree.body[statement], m.name) if statement >= 0 else set()
         byte_col = len(m.text[: m.col].encode("utf-8"))  # the parser's columns count UTF-8 bytes, a match's characters
-        return (m.line, byte_col) in self.locals_of[m.name]
+        return (m.line, byte_col) in self.locals_of[statement, m.name]
 
 
 _DEFINITIONS = frozenset({"function_definition", "class_definition"})  # as the grammar of Python names them
 _IMPORTS = frozenset({"import_statement", "import_from_statement", "future_import_statement"})
+
+
+def _is_member(node: Node, around: Sequence[Node]) -> bool:
+    """``name`` of ``x.name``."""
+    return bool(around) and around[0].type == "attribute" and around[0].child_by_field_name("attribute") == node
+
+
+def _first_line(statement: ast.stmt) -> int:
+    """Its decorators stand above it."""
+    return min([statement.lineno, *(d.lineno for d in getattr(statement, "decorator_list", ()))])
 
 
 def _text_of(node: Node | None) -> str:
@@ -528,11 +541,11 @@ class _Binding(Enum):
     CLASS = "class"  # a class body: open there; skipped by the functions inside it
 
 
-def _local_uses(tree: ast.Module, name: str) -> set[tuple[int, int]]:
-    """(line, UTF-8 byte column) of every local use of ``name``: parameters, keyword labels, names a function binds
-    for itself."""
+def _local_uses(statement: ast.stmt, name: str) -> set[tuple[int, int]]:
+    """(line, UTF-8 byte column) of every local use of ``name`` in a statement of a file: parameters, keyword labels, names a function
+    binds for itself."""
     out: set[tuple[int, int]] = set()
-    _visit(tree, name, (), out)
+    _visit(statement, name, (), out)
     return out
 
 

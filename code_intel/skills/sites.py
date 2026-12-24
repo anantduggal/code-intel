@@ -193,6 +193,7 @@ class Sites:
     names: list[str]
     hits: list[Hit] = field(default_factory=list)
     graph_only: list[GraphOnly] = field(default_factory=list)
+    leads: dict[str, set[str]] = field(default_factory=dict)  # by file, the symbols of the name that its links lead to
     notes: list[str] = field(default_factory=list)
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives the symbol there
     mounts: Mounts = field(default_factory=Mounts)  # how the report names a graph symbol's file
@@ -279,7 +280,7 @@ def find_sites(
         hits, cover = file_at(path).classify(in_file, edges)
         sites.hits += hits
         covered |= cover
-    sites.graph_only = edges.uncovered(covered)
+    sites.graph_only, sites.leads = edges.uncovered(covered), edges.leads
     sites.notes += _coverage_notes(set(indexed), {m.path for m in matches})
     return sites
 
@@ -353,6 +354,7 @@ class _Edges:
     into_target: dict[str, GraphOnly]  # caller id -> its first edge into the target itself
     certain: set[tuple[str, int]]  # (file, call line) where a call surely reaches the target
     of_method: bool  # the target is a method
+    leads: dict[str, set[str]]  # file -> the symbols of the name that its links lead to
 
     @classmethod
     def load(cls, adapter: GraphStore, target: Target, names: list[str], mounts: Mounts) -> _Edges:
@@ -364,9 +366,12 @@ class _Edges:
             {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
         )
         by_symbol = partial(defaultdict, set)
-        edges = cls(target.id, defaultdict(by_symbol), defaultdict(set), defaultdict(by_symbol), {}, set(), target.kind == "Method")
+        edges = cls(
+            target.id, defaultdict(by_symbol), defaultdict(set), defaultdict(by_symbol), {}, set(), target.kind == "Method", by_symbol()
+        )
         for caller, graph_file, meta, confidence, edge_type, callee, caller_is_test in rows:
             caller_file = mounts.to_text(graph_file or "")
+            edges.leads[caller_file].add(callee)
             places = places_at(confidence, meta)
             lines = doubtful_lines(places)
             for line, *more in places if caller_file else ():
