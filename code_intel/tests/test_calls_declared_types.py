@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+from code_intel.constants import MAY_RUN
+from code_intel.tests.graph_fixture import build_python_graph, call_pairs, called_by
 
 MODELS = (
     "class Cart:\n"
@@ -213,7 +214,7 @@ def test_method_return_types_and_with_as(tmp_path: Path) -> None:
     assert TOTAL in _targets(g, "shop/flow.py:outside:Function")
 
 
-def test_unknown_or_conflicting_types_give_no_edge(tmp_path: Path) -> None:
+def test_an_attribute_of_two_classes_may_call_the_one_that_has_the_method(tmp_path: Path) -> None:
     g = _graph(
         tmp_path,
         (
@@ -235,7 +236,7 @@ def test_unknown_or_conflicting_types_give_no_edge(tmp_path: Path) -> None:
             "        self.mystery.total()\n"
         ),
     )
-    assert _targets(g, "shop/flow.py:Mixed.go:Method") == set()
+    assert called_by(g, "shop/flow.py:Mixed.go:Method") == {TOTAL: [MAY_RUN]}  # self.item; nothing says what ``mystery`` is
 
 
 def test_per_clause_except_for_elements_class_aliases_and_agreeing_hints(tmp_path: Path) -> None:
@@ -289,7 +290,7 @@ def test_class_attribute_holding_a_class_constructs_it(tmp_path: Path) -> None:
     assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:Store.open:Method")
 
 
-def test_disagreeing_hints_still_give_no_edge(tmp_path: Path) -> None:
+def test_a_local_of_two_classes_may_call_either(tmp_path: Path) -> None:
     g = _graph(
         tmp_path,
         (
@@ -302,7 +303,8 @@ def test_disagreeing_hints_still_give_no_edge(tmp_path: Path) -> None:
             "    thing.ship()\n"
         ),
     )
-    assert _targets(g, "shop/flow.py:run:Function") & {TOTAL, SHIP} == set()
+    called = called_by(g, "shop/flow.py:run:Function")
+    assert (called[TOTAL], called[SHIP]) == ([MAY_RUN], [MAY_RUN])
 
 
 def test_an_unannotated_parameter_is_not_a_class_alias(tmp_path: Path) -> None:
@@ -385,14 +387,8 @@ def test_properties_conditionals_and_self_attribute_reads(tmp_path: Path) -> Non
     )
     got = _targets(g, "shop/flow.py:Store.run:Method")
     assert {SHIP, TOTAL} <= got
-    rows = [
-        (s, t, (e.metadata or {}).get("line"))
-        for e in g.iter_edges()
-        if e.type == "CALLS"
-        for s, t in [(e.source_id, e.target_id)]
-        if s == "shop/flow.py:Store.run:Method" and t == SHIP
-    ]
-    assert len(rows) == 1  # only self.order.ship(): ``mixed`` is Cart or Order, so it has no type
+    ships = called_by(g, "shop/flow.py:Store.run:Method")[SHIP]
+    assert len(ships) == 2 and ships[0] == MAY_RUN < ships[1]  # ``mixed`` is Cart or Order; self.order is an Order
 
 
 def test_an_attribute_assigned_a_parenthesized_value(tmp_path: Path) -> None:
@@ -539,7 +535,7 @@ def test_an_element_of_a_class_that_declares_its_iterator_has_that_type(tmp_path
     assert TOTAL in _targets(g, "shop/flow.py:again:Function")
 
 
-def test_an_element_is_untyped_when_union_members_disagree_or_the_iterator_is_undeclared(tmp_path: Path) -> None:
+def test_an_element_of_one_of_two_lists_may_be_either_and_an_undeclared_iterator_gives_none(tmp_path: Path) -> None:
     g = _graph(
         tmp_path,
         (
@@ -555,7 +551,7 @@ def test_an_element_is_untyped_when_union_members_disagree_or_the_iterator_is_un
             "        y.total()\n"
         ),
     )
-    assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
+    assert called_by(g, "shop/flow.py:run:Function") == {TOTAL: [MAY_RUN]}
 
 
 def test_a_two_name_loop_target_unpacks_the_declared_element_of_its_iterable(tmp_path: Path) -> None:

@@ -195,16 +195,18 @@ class _TypeParser:
         return self.type(depth + 1)
 
     def _tuple(self, depth: int):
+        """`(A, B)`, `(A,)`, `()`; `(dyn A + Send)` without a comma is the type in the brackets."""
         self.take()
-        elems = []
+        elems, comma = [], False
         while self.peek() not in (")", ""):
             elems.append(self.type(depth + 1))
             if self.peek() == ",":
                 self.take()
+                comma = True
             elif self.peek() != ")":
                 return None
         self.take()
-        return ("tuple", elems)
+        return ("tuple", elems) if comma or not elems else elems[0]
 
     def _slice(self, depth: int):
         """`[T]` and `[T; N]`: a slice of T."""

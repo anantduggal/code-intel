@@ -122,7 +122,8 @@ class ServingGraph:
         fits = (kinds == self.types.index("IMPLEMENTS")).nonzero()[0] if "IMPLEMENTS" in self.types else ()
         links = [(self.ids[starts[i]], self.ids[ends[i]], None if math.isnan(confidence[i]) else float(confidence[i])) for i in fits]
         methods = sorted({i for link in links for i in link[:2]})
-        self.fits = HeldFits(StoredFits(db).marks(methods) if methods else {}, links)
+        marks, others = StoredFits(db).marked(methods) if methods else ({}, frozenset())
+        self.fits = HeldFits(marks, links, others)
 
     def _row(self, index: int) -> Row:
         # The starting symbol of a query may have been reached as a neighbour

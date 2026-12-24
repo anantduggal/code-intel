@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
-from code_intel.freshness.unreadable import as_noted, keep_texts, without_what_cannot_be_read
+from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
@@ -364,10 +364,10 @@ def _find_changes(
     if waits is None and (folder := manifest.looked_for.changed_folder()):
         return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
-    if for_a_question:
-        now = without_what_cannot_be_read(manifest.read_files, now, {"": repo_path}, left)
     if waits is not None:
         now = without_what_is_left(manifest, now, waits, left)
+    now = as_read_here(now)
+    left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
     if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
@@ -934,7 +934,7 @@ def _write_search_and_manifest(
         manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
     manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
     manifest.as_before = sorted(noted().as_before)
-    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.be_paths)
+    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)

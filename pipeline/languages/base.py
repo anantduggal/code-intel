@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from code_intel.constants import NodeKind
 
 if TYPE_CHECKING:
+    from tree_sitter import Tree
+
     from code_intel.graph import KnowledgeGraph
     from pipeline.checker import Answers
     from pipeline.scan import ScanContext
@@ -133,6 +135,11 @@ class BaseLanguagePlugin:
     def owns(self, rel_path: str) -> bool:
         """True when the path's extension is one of ``extensions``."""
         return Path(rel_path).suffix in self.extensions
+
+    def tree(self, path: str, source: bytes) -> Tree | None:
+        """The syntax tree of one file. None for a plug-in that has no grammar of its own."""
+        grammar = getattr(self, "_grammar", None)
+        return grammar.parse(source) if grammar is not None else None
 
     def walk(self, ctx: RepoCtx):
         """None: no skeleton of its own. In the root repository the full walk already lists this plug-in's files (its

@@ -1,5 +1,5 @@
-"""The 3D explorer: its built assets are committed and served at /explorer, `explore` serves them with the bridge, and
-every question the page asks (code_intel/explorer/page.py) is answered through /api/mcp."""
+"""The explorer: its built assets are committed and served at /explorer, `explore` serves them with the bridge, and the bridge
+gives the tools' own answers."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import RUNS, EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.explorer.app import create_serve_app
 from code_intel.freshness.revisions import resolve_graph
@@ -89,43 +89,6 @@ def test_serve_mounts_the_explorer(db):
         assert client.get(asset).status_code == 200
 
 
-def test_the_page_gets_its_answers_by_name(db):
-    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
-
-        def ask(question: str, **values: object):
-            return _payload(client, "page", {"question": question, **values})
-
-        assert ask("totals") == {"nodes": 10, "edges": 15, "communities": 2}
-        # galaxy: communities with >= 3 members, then the links between them
-        comms = ask("communities", min_members=3, limit=6000)
-        assert [(c["name"], c["members"]) for c in comms] == [("shop/cart", 4), ("shop/orders", 4)]
-        assert ask("communities", min_members=5, limit=6000) == []
-        assert ask("community_links", limit=5000) == [{"source": "community:1:Community", "target": "community:0:Community", "weight": 1}]
-        # drill: members by structural degree, the total, and the links touching a page
-        page = ask("members", community="community:0:Community", offset=0, limit=3)
-        assert (page["members"][0]["name"], page["members"][0]["degree"], len(page["members"]), page["total"]) == ("cart_total", 4, 3, 4)
-        rest = ask("members", community="community:0:Community", offset=3, limit=3)
-        assert not {m["id"] for m in rest["members"]} & {m["id"] for m in page["members"]} and len(rest["members"]) == 1
-        ids = [m["id"] for m in [*page["members"], *rest["members"]]]
-        assert len(ask("links_of", ids=ids, limit=5000)) == 4  # three inside, one from the other community
-        assert {d["id"]: d["degree"] for d in ask("degrees", ids=ids)} == {
-            m["id"]: m["degree"] for m in [*page["members"], *rest["members"]]
-        }
-        # detail panel: callers / callees and the symbol's own row, for an id holding a quote
-        odd = "shop/odd.py:it's_odd:Function"
-        assert [(c["direction"], c["type"], c["name"]) for c in ask("connections", id=odd, limit=500)] == [("out", "CALLS", "order_total")]
-        assert [c["direction"] for c in ask("connections", id="shop/orders.py:order_total:Function", limit=500)] == ["in"] * 3
-        info = ask("node", id=odd)
-        assert info["communityName"] == "shop/orders" and json.loads(info["metadata"])["dead_status"] == "dead"
-        assert ask("node", id="no such symbol") is None
-
-
-@pytest.mark.parametrize("arguments", [{}, {"question": "no_such"}, {"question": "node"}, {"question": "node", "id": "a", "sql": "DELETE"}])
-def test_a_question_that_there_is_not_is_an_error(db, arguments):
-    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
-        assert "error" in _tool(client, "page", arguments)
-
-
 def test_explore_serves_the_explorer_with_the_bridge(db, monkeypatch):
     from code_intel import cli
     from code_intel.explorer import command
@@ -145,7 +108,7 @@ def test_explore_serves_the_explorer_with_the_bridge(db, monkeypatch):
 
 def test_explore_opens_the_page_with_an_overlay(db, monkeypatch):
     """`explore --changes/--dead/--path` print (and open) the page's own overlay URL; the page reads it back
-    (src/lib/hash.ts, whose test pins the same strings)."""
+    (src/lib/place.ts, whose test pins the same strings)."""
     from code_intel import cli
     from code_intel.explorer import command
 
@@ -181,22 +144,6 @@ def _tool(client: TestClient, name: str, arguments: dict) -> dict:
     return client.post("/api/mcp", json=body).json()
 
 
-def test_search_box_queries(db):
-    """The search box asks the bridge's `query` branch first; with no search index it asks for a part of the name, then
-    for the hits with their community."""
-    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
-        no_index = _tool(client, "query", {"query": "cart", "top_k": 12})
-        text = no_index["result"]["content"][0]["text"]
-        with pytest.raises(json.JSONDecodeError):  # the frontend treats a non-JSON answer as "no engine"
-            json.loads(text)
-        ids = _payload(client, "page", {"question": "named", "text": "Total", "limit": 12})
-        assert ids == ["shop/cart.py:cart_total:Function", "shop/orders.py:order_total:Function"]
-        hits = _payload(client, "page", {"question": "with_communities", "ids": ids})
-        assert {r["id"]: r["communityName"] for r in hits} == {ids[0]: "shop/cart", ids[1]: "shop/orders"}
-        quoted = _payload(client, "page", {"question": "named", "text": "it's", "limit": 12})
-        assert quoted == ["shop/odd.py:it's_odd:Function"]
-
-
 def test_impact_branch_matches_the_impact_tool(db):
     """The overlay's blast radius is the `impact` tool's own BFS: same members, same tiers, ranked, capped."""
     from code_intel.mcp.tools.impact import _batch_bfs
@@ -215,19 +162,6 @@ def test_impact_branch_matches_the_impact_tool(db):
     assert payload["total"] == 4 and payload["truncated"] is False and payload["callees"] == []
     order = [(-s["path_confidence"], s["depth"], s["id"]) for s in payload["affected"]]
     assert order == sorted(order)
-
-
-def test_dead_code_overlay_selects_what_the_dead_code_tool_reports(db):
-    from code_intel.mcp.tools.dead_code import _query_dead_symbols
-
-    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
-        flagged = _payload(client, "page", {"question": "dead"})
-    adapter = GraphStore(db)
-    adapter.init_db(read_only=True)
-    tool = _query_dead_symbols(adapter, None)
-    assert {m["id"] for m in flagged} == {t["id"] for t in tool} == {"shop/odd.py:it's_odd:Function"}
-    assert flagged[0]["communityId"] == "community:1:Community"
-    assert json.loads(flagged[0]["metadata"])["dead_reason"] == tool[0]["dead_reason"]
 
 
 def _git_repo_with_a_change(root: Path) -> dict[str, str]:
@@ -320,7 +254,12 @@ def test_trace_branch_is_the_trace_tools_answer(db):
 
     adapter = GraphStore(db)
     adapter.init_db(read_only=True)
-    want = trace(adapter, src, dst).as_dict()
+    # "Calls only" follows what runs what, as in a drawing, and leads from a route to its handler.
+    assert got["edge_types"] == [*RUNS, "ROUTES_TO"]
+    want = trace(adapter, src, dst, edge_types=got["edge_types"]).as_dict()
+    # What the page says of it comes along: how each step leads on, and whether that is sure.
+    assert [(step.pop("how"), step.pop("sure")) for step in got["paths"][0]["steps"]] == [("", True), ("calls it", True)]
+    assert got["paths"][0].pop("sure")
     assert {k: v for k, v in got.items() if k != "elapsed_ms"} == {k: v for k, v in want.items() if k != "elapsed_ms"}
     # No path the other way: the answer says so and offers the reverse path, which the page draws instead.
     assert back["paths"] == [] and [s["id"] for s in back["reverse"]["steps"]] == [src, dst]

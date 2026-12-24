@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hmac
 import json
 import logging
@@ -33,11 +34,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.trace import DEFAULT_MAX_HOPS, DEFAULT_MAX_PATHS, TRACE_EDGE_TYPES
 from code_intel.advanced.trace import trace as trace_paths
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, SYMBOL_COLUMNS, BadQuestion, GraphStore, UnreadableDatabase, among, by_place
-from code_intel.explorer import page
 from code_intel.explorer.changes import changes_payload
-from code_intel.explorer.outside_groups import outside_groups
+from code_intel.explorer.drawing import draw, how
+from code_intel.explorer.project import SURE, Project, about, find
 from code_intel.extras import EXTRA_PACKAGES, MissingExtraError, has_extra, has_module, how_to_add
 from code_intel.freshness.options import project_of
 from code_intel.freshness.revisions import graph_dir, resolve_graph, state_of
@@ -138,8 +139,8 @@ def register_tools(
     adapter: GraphStore,
     repo_path: str | None = None,
     db_path: Path | None = None,
-) -> None:
-    """Register MCP tools against the FastMCP instance.
+) -> ServingGraph | GraphStore:
+    """Register MCP tools against the FastMCP instance; returns the graph that they read, in memory where it can be held.
 
     Args:
         mcp: The FastMCP server instance to register tools on.
@@ -615,6 +616,7 @@ def register_tools(
     prune_tools(mcp, enabled_tools() | set(advanced) | ({REVIEW_TOOL} if review is not None else set()))
     compact_tools(mcp)
     show_first_tools(mcp)
+    return graph
 
 
 def _build_process_groups(
@@ -704,15 +706,22 @@ def trace_payload(adapter: GraphStore, args: dict[str, Any]) -> dict[str, Any]:
     """The path overlay's answer: the `trace` tool's own search and ranking as JSON, hops capped at 8, paths at 10.
 
     Served to the local page whether or not the opt-in MCP tool is enabled, since it only reads. `all_edges` means
-    the tool's whole TRACE_EDGE_TYPES list, so the page keeps no copy of it."""
-    types = tuple(TRACE_EDGE_TYPES) if args.get("all_edges") else (args.get("edge_types") or None)
+    the tool's whole TRACE_EDGE_TYPES list, so the page keeps no copy of it. Without it a path follows what runs what, as "calls only"
+    does in a drawing, and leads from a route to its handler."""
+    types = tuple(TRACE_EDGE_TYPES) if args.get("all_edges") else (args.get("edge_types") or (*RUNS, EdgeType.ROUTES_TO))
     result = trace_paths(
         adapter, str(args.get("source", "")), str(args.get("target", "")),
         max_hops=max(1, min(int(args.get("max_hops", DEFAULT_MAX_HOPS)), 8)),
         max_paths=max(1, min(int(args.get("max_paths", DEFAULT_MAX_PATHS)), 10)),
         edge_types=types,
     )
-    return result.as_dict()
+    said = result.as_dict()
+    for way in [*said["paths"], *([said["reverse"]] if said["reverse"] else [])]:
+        way["sure"] = way["confidence"] >= SURE
+        for step in way["steps"]:
+            step["sure"] = step["edge_confidence"] >= SURE
+            step["how"] = how(step["via"], step["edge_confidence"], step["called_at"]) if step["via"] else ""
+    return said
 
 
 def _empty_graph(load: Callable[[Path, str | None], GraphState]) -> GraphState:
@@ -782,8 +791,8 @@ def create_mcp_server(
         revision_adapter = GraphStore(path)
         revision_adapter.init_db(read_only=True)
         inner = FastMCP(name=_MCP_NAME)
-        register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
-        return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner)
+        graph = register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
+        return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner, graph=graph)
 
     follower = GraphFollower(db_path, load, given)
     can_build = project_of(db_path, given) is not None
@@ -908,10 +917,7 @@ def create_serve_app(
                 """The rows, each value under the name its column has in the query."""
                 return [dict(zip(columns.split(", "), row, strict=True)) for row in _adapter.query(f"SELECT {columns} {source}", params)]
 
-            if tool_name == "page":
-                values = {key: value for key, value in tool_args.items() if key != "question"}
-                content = [{"type": "text", "text": json.dumps(page.answer(_adapter, str(tool_args.get("question")), values), default=str)}]
-            elif tool_name in ("query", "search"):
+            if tool_name in ("query", "search"):
                 if _engine is None:
                     content = [{"type": "text", "text": "Search index not available."}]
                 else:
@@ -933,12 +939,19 @@ def create_serve_app(
                 # The changes overlay: a diff's blast radius as lists (diff_impact's pieces; see changes.py).
                 payload = changes_payload(_adapter, str(repo_root), tool_args.get("ref"), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]
-            elif tool_name == "outside_groups":
-                wanted = int(tool_args.get("min_members", 3)), int(tool_args.get("room", 80))
-                inside = [str(path) for path in tool_args.get("inside") or ()]
-                payload = state.cached(
-                    f"outside_groups {wanted} {inside}", lambda: outside_groups(_adapter, Path(repo_root), state_of(follower.db), *wanted, inside)
-                )
+            elif tool_name in ("drawing", "find"):
+                # What the page draws, and its search box (see drawing.py).
+                project = state.cached("project", lambda: Project(_adapter, Path(repo_root), state_of(follower.db), state.graph))
+                payload: Any
+                if tool_name == "find":
+                    payload = find(project, _engine, str(tool_args.get("text", "")))
+                else:
+                    scope, question = ({k: str(v) for k, v in (tool_args.get(name) or {}).items()} for name in ("scope", "question"))
+                    asked = (scope, question, int(tool_args.get("names") or 0))
+                    # A diff is of the files as they are now, all else of this build: the last ones are kept.
+                    drawn = state.cached("drawn", lambda: functools.lru_cache(32)(lambda key: draw(project, *json.loads(key))))
+                    payload = draw(project, *asked) if "changes" in question else drawn(json.dumps(asked))
+                    payload = about(project) | payload
                 content = [{"type": "text", "text": json.dumps(payload)}]
             elif tool_name == "trace":
                 content = [{"type": "text", "text": json.dumps(trace_payload(_adapter, tool_args), default=str)}]

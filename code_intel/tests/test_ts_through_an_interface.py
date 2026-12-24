@@ -36,8 +36,10 @@ export class Plain { add(route: string) {} }
 export class Taken extends Plain implements Router<string> {}
 export class Apart { add(route: string) {} }
 export class Beside extends Plain { static add(route: string) {} }
+export class Box { get size() { return 1 } set size(n: number) {} }
+export class Big extends Box { set size(n: number) {} get size() { return 2 } }
 """,
-    "use.ts": """import { Job, type Late, type Router, type Send, type Shape, type Smart, type Table } from "./own"
+    "use.ts": """import { type Box, Job, type Late, type Router, type Send, type Shape, type Smart, type Table } from "./own"
 export function by_interface(r: Router<string>) { r.add("x") }
 export function by_type(s: Shape) { return s.area() }
 export function by_property(t: Table) { t.add("x") }
@@ -48,6 +50,8 @@ export function by_middle(s: Send) { return s.own() }
 export function by_last(l: Late) { return l.own() }
 export function by_class(s: Smart<string>) { s.add("x") }
 export function by_static() { return Job.make() }
+export function by_reading(b: Box) { return b.size }
+export function by_writing(b: Box) { b.size = 2 }
 """,
 }
 SURE = ""
@@ -70,6 +74,8 @@ def test_each_caller_through_an_interface_or_a_base_is_named(tmp_path: Path) -> 
         "Beside.add": {},
         "Job.make": {"by_static": SURE},
         "Send.make": {},  # ``Job.make()`` runs that of ``Job``
+        "Big.size": {"by_writing": "Box.size#2"},
+        "Big.size#2": {"by_reading": "Box.size"},  # the getter for the getter, in whatever order they stand
     }
     with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()

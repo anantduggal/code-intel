@@ -92,6 +92,8 @@
   build again.
 
 ### Added
+- **Rust: who calls a method through its trait.** With `for flag in FLAGS.iter() { flag.name_long() }` over `&dyn Flag`,
+  `callers`, `impact` and `trace` of `<Threads as Flag>::name_long` show these calls, as possible ones. They showed none.
 - **"What is built on this class?" has an answer in TypeScript and JavaScript.** A class or interface is linked to each class, interface or type of the
   project that its head names with `extends` or `implements`, also through an import, another name or `export *`. So `impact` of a base class names the
   classes below it, and `context` shows what a class is built on. Before, no TypeScript class had these links. Existing graphs are rebuilt once.
@@ -255,6 +257,20 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a call on what another call gave back is linked in more places.** After `self.stream = env.open()`, where `env` is a parameter with a type, and
+  after `reply = await client.get()`, calls on `self.stream` and `reply` had no link.
+  **Fewer wrong links.** A method is looked up in the base classes in Python's own order, also through `super()`. A class method without a return
+  annotation gives what its body returns, not always its own class. A value that is an object of one of several classes gives a possible link to the
+  method of each; it had none, or one that passed for certain. A property that a subclass replaces by a plain value is not linked where that value is
+  read. `isinstance(self, C)` counts for calls on `self`.
+- **A TypeScript getter runs where it is read, and a setter where it is written.** `box.size` leads to `get size()`, and so do
+  `box["size"]` and `const { size } = box`, so `callers` and `impact` of a getter name who reads it. A getter that an
+  abstract class declares is a symbol. A getter, a setter and a static member of one name are three symbols, not one.
+  Existing graphs are rebuilt once.
+- **A half-written line takes no function out of the answers any more, in any language.** An open brace, bracket or string above a
+  function in TypeScript, JavaScript, Go, Rust, Java and others put the functions below it out of the graph until the line was finished.
+  Now such a file stays as it was when it could be read last, and the answer names the line. An error that takes nothing away holds
+  nothing up. `code-intel build --incremental` does the same; `code-intel build` reads what is on the disk.
 - **`code-intel dead` no longer calls the default export of a plug-in confirmed dead:** a file that code loads by a path
   with a computed part (``import(`./plugins/${name}.ts`)``, `require(path.join(__dirname, "plugins", name))`), by
   `import.meta.glob` or by `require.context` is used. Where nothing says which file a load means, a default export that
@@ -821,6 +837,12 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel explore` shows at one look what a project is made of, what hangs on what, and what breaks if you change something.** In
+  place of a cloud of dots in space there is one drawing: every part with its name and size, users at the top, what they rest on at the
+  bottom, and in red what can break, by name. A click opens a folder, a file or a function; a function stands between what uses it, with
+  the line of code, and what it uses; a route stands between who sends a request to it and its handler. Red is only what is sure, what
+  only may be says so and is counted apart, for dead code in the grades of `code-intel dead`. Search, changes, paths and groups are
+  there as before, and old links still work. The page's script is a sixth of its size.
 - **The graph is stored in SQLite instead of Kuzu.** Kuzu is no longer maintained. An update after an edit of a Python or
   TypeScript file needs less time and memory, `impact` on a symbol with thousands of dependents answers sooner, and the file `graph.db`
   is less than half as big.
