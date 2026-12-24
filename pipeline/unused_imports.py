@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from code_intel.constants import NodeKind
+from code_intel.constants import MODULE_HOOKS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.py_imports import PACKAGE_INITS, PyImport, imported_module, module_keys, records
@@ -340,7 +340,7 @@ def mark_dead_imports(graph: KnowledgeGraph) -> int:
     uses = _module_uses(files) if unread else defaultdict(_ModuleUses)
     dead = 0
     for fp, imports in unread.items():
-        found = [_dead(u) for u in imports if not u.flag_set & _KEPT and not uses[fp].keeps(u.bound, files)]
+        found = [_dead(u) for u in imports if not u.flag_set & _KEPT and not _is_module_hook(u) and not uses[fp].keeps(u.bound, files)]
         if found:
             files[fp].metadata = {**(files[fp].metadata or {}), "dead_imports": [list(d) for d in found]}
             dead += len(found)
@@ -360,6 +360,11 @@ def _unread_by_file(files: Mapping[str, Node]) -> dict[str, list[UnreadImport]]:
 def unread_imports_of(file_node: Node) -> list[UnreadImport]:
     """The imports that a file never reads, as they are stored on it."""
     return [UnreadImport(*row) for row in (file_node.metadata or {}).get("unread_imports") or ()]
+
+
+def _is_module_hook(u: UnreadImport) -> bool:
+    """``from shop.tools import find as __getattr__`` at the top of a module: Python itself reads that name."""
+    return u.bound in MODULE_HOOKS and NESTED not in u.flag_set
 
 
 def _dead(u: UnreadImport) -> DeadImport:

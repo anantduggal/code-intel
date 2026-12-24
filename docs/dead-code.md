@@ -60,6 +60,7 @@ Not listed:
 - imports marked `# noqa` or `# noqa: F401`;
 - `try` / `except ImportError` availability probes;
 - `x as x` re-exports;
+- `find as __getattr__` and `find as __dir__` at the top of a module: Python itself asks a module for these two names;
 - `__future__` imports;
 - imports in a package `__init__`, which re-exports for importers outside the repository.
 
