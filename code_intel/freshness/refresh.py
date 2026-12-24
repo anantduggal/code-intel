@@ -421,9 +421,6 @@ def _find_changes(
         return Fallback(f"{decides} changed, which decides links in files that did not")
     if (decides := python_settings_changed(repo_path, work.graph, looked_for, changed, beside)) is not None:
         return Fallback(f"{decides} changed what a Python project installs or tests, which decides links in files that did not")
-    moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
-    if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
-        return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
     programs = {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language}
     be, fe = by_language(changed, programs)
     whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs)
