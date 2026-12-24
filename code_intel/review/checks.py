@@ -935,12 +935,17 @@ class _Names:
     def __init__(self, ctx: Context, gone: Node, said: Mapping[tuple[str, int], set[Verdict]] | None) -> None:
         self._ctx, self._gone, self._said = ctx, gone, said
         self._does: dict[str, dict[int, set[Does]] | None] = {}
+        self._takes: dict[str, bool] = {}
 
     def at(self, path: str, line: int) -> bool:
         if self._ctx.head.is_python(path):
             module = self._ctx.names.module(path)
             if self._said is None or module is None:
                 return True  # not looked for, or a file that cannot be parsed
+            if path not in self._takes:
+                self._takes[path] = self._ctx.names.surely_takes(path, self._gone.file_path)
+            if not self._takes[path]:
+                return False  # the build links an import to the file beside it, and it can be a library's
             there = self._said.get((path, line), set())  # what is loaded, read behind a dot or imported there, and no name that is set
             looked_up = there - {"unseen"} if class_id_of(self._gone) is not None else there
             return bool(looked_up) or line in module.said_otherwise(self._gone.name)
