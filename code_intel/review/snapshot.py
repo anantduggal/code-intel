@@ -329,6 +329,11 @@ def review_cache(repo: Path) -> Path:
     return repo / STATE_DIR / "review-cache"
 
 
+def _has_a_limit(repo: Path, cache: Path) -> bool:
+    """Whether it is that folder itself: where a link leads, nothing may change, not even the time of a file."""
+    return cache.resolve() == review_cache(repo.resolve())
+
+
 def _end_old_graphs(cache: Path, used: Set[str]) -> None:
     """Delete all graphs but the :data:`KEPT_GRAPHS` used last and the ``used`` ones, and what killed writers left. Nothing else."""
     try:
@@ -414,7 +419,7 @@ class SnapshotBuilder:
 
     def _end_old_graphs(self, *sides: Side) -> None:
         self._used |= {side.kept_as for side in sides}
-        if self.cache_dir is not None and self.cache_dir.resolve() == review_cache(self.repo):  # not where a link leads elsewhere
+        if self.cache_dir is not None and _has_a_limit(self.repo, self.cache_dir):
             _end_old_graphs(self.cache_dir, self._used)
 
     def _snapshot(self, ref: str, sha: str, side: Side) -> Snapshot:
@@ -497,7 +502,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
     then) and the seconds that took. A module function, so a worker process can run it for one side of a review."""
     t = time.perf_counter()
     path = cache_dir / f"{tree_id(repo, sha)}-{version}.pickle" if cache_dir is not None else None
-    kept, held = _load(path) if path is not None else None, _held(repo, sha)
+    kept, held = _load(path, repo) if path is not None else None, _held(repo, sha)
     if kept is not None:
         log(f"Review graph cache hit for {sha[:12]}")
         if kept.files is not None:
@@ -518,14 +523,15 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
     return Side(kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
 
 
-def _load(path: Path) -> _Kept | None:
+def _load(path: Path, repo: Path) -> _Kept | None:
     try:
         with path.open("rb") as f:
             kept = _Kept(*GraphReader(f).load())
         LookedFor.from_json(kept.asked), frozenset(kept.files or ()), frozenset(kept.languages)  # one of another form ends here
         if isinstance(kept.graph, KnowledgeGraph):
-            with contextlib.suppress(OSError):  # a folder that can only be read
-                os.utime(path)  # by which the graphs used last are known
+            if _has_a_limit(repo, path.parent):
+                with contextlib.suppress(OSError):  # a folder that can only be read
+                    os.utime(path)  # by which the graphs used last are known
             return kept
     except FileNotFoundError:
         return None
@@ -555,7 +561,7 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
     cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
     if cached:
         for commit, tree in _ancestors(repo, sha):
-            if tree in cached and (kept := _load(cached.pop(tree))) is not None:
+            if tree in cached and (kept := _load(cached.pop(tree), repo)) is not None:
                 return _Seed(commit, kept.graph, LookedFor.from_json(kept.asked))
     return None
 
