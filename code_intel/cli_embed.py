@@ -8,6 +8,7 @@ from pathlib import Path
 
 import click
 
+from code_intel.extras import LOCAL_SEARCH, how_to_add
 from search.local_embed import DEFAULT_MODEL, DEFAULT_MODEL_DIR, MODEL_DIR_ENV, MODEL_ENV, MODELS, quiet_onnxruntime
 
 
@@ -74,7 +75,7 @@ def pull(name: str | None) -> None:
         import onnxruntime
         from fastembed import TextEmbedding
     except ImportError as exc:
-        raise click.ClickException("install fastembed first: pip install 'fastembed>=0.10,<0.11' (Python 3.11-3.12)") from exc
+        raise click.ClickException(f"install fastembed first: {how_to_add(LOCAL_SEARCH)}") from exc
     if hasattr(onnxruntime, "disable_telemetry_events"):
         onnxruntime.disable_telemetry_events()
     model_dir = _model_dir()

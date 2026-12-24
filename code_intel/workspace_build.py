@@ -23,6 +23,7 @@ import click
 
 from code_intel.cli import _fail, require_files  # the CLI's one error style; cli imports this module only inside build
 from code_intel.freshness.current import workspace_commits, workspace_fingerprint, workspace_scans, workspace_states
+from code_intel.freshness.unreadable import as_noted, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
 from pipeline.repo_files import noted, refused
@@ -248,7 +249,10 @@ def _write_manifest(
     manifest.inputs_digest = digest
     manifest.commits = commits
     manifest.looked_for = noted()
-    manifest.read_files = workspace_states(workspace, scans, noted())
+    mounted = {repo.mount: repo.root for repo in workspace.repos}
+    manifest.read_files = as_noted(workspace_states(workspace, scans, noted()), mounted)
+    manifest.as_before = sorted(noted().as_before)
+    keep_texts(output_dir, manifest.read_files, mounted)
     manifest.excluded = _excluded(scans)
     manifest.save(output_dir)
 

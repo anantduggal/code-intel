@@ -215,7 +215,7 @@ class Requests:
         if bound is not None and bound[0] == "local":
             _, at, name = bound
             value = _unwrap(at.variables.get(name, (None, None))[1])
-            return (at, value) if value is not None and name not in self.tr.assigned_in(at, at.tree.root_node) else None
+            return (at, value) if value is not None and name not in at.assigned else None
         if node.type != "member_expression":
             return None
         held = self.declared(m, _unwrap(node.child_by_field_name("object")))

@@ -11,6 +11,7 @@ from typing import Any, TypedDict
 from code_intel.db import KuzuAdapter
 from code_intel.dispatch import called_through
 from code_intel.graph import Place, joined_places, places_at, sure_places
+from code_intel.mcp.code import Source
 from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of, stable_key
 from code_intel.mcp.hints import context_hints
 from code_intel.mcp.scope import ScopeType, build_scope_clause, filter_results_by_scope
@@ -52,8 +53,11 @@ _COL_REPO = 15
 _COL_METADATA = 16
 
 _TOP_N = 10
-_SECTION_TAGS = frozenset({"callers", "callees", "processes", "community", "heritage", "types", "skills"})  # what "all" expands
+_SECTION_TAGS = frozenset({"code", "callers", "callees", "processes", "community", "heritage", "types", "skills"})  # what "all" expands
 _COMMUNITY_PEERS = 5
+#: Characters of code in one answer, beside other sections and alone. An agent's client refuses an answer that is too long.
+CODE_ROOM, CODE_ALONE = 12_000, 60_000
+_SHARE = 1_000  # of them each of several symbols has in one answer, whatever the others take
 
 
 def format_context(
@@ -63,7 +67,8 @@ def format_context(
     include_hints: bool = True,
     include: list[str] | None = None,
     scope: ScopeType = None,
-    source_roots: dict[str, Path] | None = None,
+    source: Source | None = None,
+    code_room: int | None = None,
 ) -> str:
     """Build a 360-degree context view for a symbol.
 
@@ -74,8 +79,9 @@ def format_context(
         include_hints: Include the Next Steps hint section (default True).
         include: Sections to expand. None = compact overview with counts only.
             ``["all"]`` = full output. ``["callers"]`` = expand only callers.
-            Valid tags: callers, callees, processes, community, heritage, types, skills, all.
-        source_roots: Source directories for optional skill discovery.
+            Valid tags: code, callers, callees, processes, community, heritage, types, skills, all.
+        source: The files the graph was built from, for the code and for skill discovery.
+        code_room: Characters for the code, where one answer holds several symbols.
         scope: Repo filter for callers/callees/outgoing edges. None = all repos.
 
     Returns:
@@ -97,7 +103,15 @@ def format_context(
     expanded = _SECTION_TAGS if expand_all else tags
 
     parts = [staleness_header] if staleness_header else []
-    parts += _identity(row)
+    now = source.now(row) if source is not None else row
+    code = source.code_of(now) if source is not None and now is not None and "code" in expanded else None
+    parts += _identity(now or row, code.lines if code is not None else [])
+    if code is not None:
+        alone = tags == {"code"}
+        room = code_room or (CODE_ALONE if alone else CODE_ROOM)
+        parts += [code.shown(room, "" if alone else ', or context with include=["code"]'), ""]
+    elif source is not None and now is None:
+        parts += [source.why_gone(row), ""]
 
     # Filter before truncating so scoped counts and displayed rows agree.
     if isinstance(adapter, ServingGraph):
@@ -120,8 +134,8 @@ def format_context(
     children = _query_incoming_heritage(adapter, symbol_id)  # Q3b, after the community's peers (Q4)
     parts += _heritage_section(parents, children, "heritage" in expanded)
     parts += _list_section("Types", outgoing.get("USES_TYPE", []), _type_bullet, "types" in expanded)
-    if source_roots and "skills" in expanded:
-        parts += _guidance_section(row[_COL_FILE_PATH], source_roots)
+    if source is not None and source.roots and "skills" in expanded:
+        parts += _guidance_section(row[_COL_FILE_PATH], source.roots)
     if include_hints:
         parts.append(
             context_hints(
@@ -136,9 +150,25 @@ def format_context(
     return "\n".join(parts)
 
 
-def _identity(row: list[Any]) -> list[str]:
-    """The symbol's name, kind and location, its signature, and its docstring cut to ``_DOCSTRING_CHARS``."""
-    start_line, docstring, parameters = row[_COL_START_LINE], row[_COL_DOCSTRING], row[_COL_PARAMETERS]
+def about_each(names: list[str], about: Callable[[str, int], str], *, alone: bool) -> str:
+    """One answer for several symbols: what ``about`` says of each with so much room for its code. The first ones get most of it.
+    ``alone``: only their code is asked for."""
+    told: list[str] = []
+    room = CODE_ALONE if alone else CODE_ROOM
+    for later, name in zip(range(len(names) - 1, -1, -1), names, strict=True):
+        told.append(about(name, max(_SHARE, room - _SHARE * later)))
+        room -= len(told[-1])
+        if later and sum(map(len, told)) > CODE_ALONE:
+            told.append(f"Not in this answer, for its length: {', '.join(names[-later:])}. Ask for them again.")
+            break
+    return "\n\n---\n\n".join(told)
+
+
+def _identity(row: list[Any], code: list[str]) -> list[str]:
+    """The symbol's name, kind and location, its signature, and its docstring cut to ``_DOCSTRING_CHARS``; the last two only
+    where the ``code`` below does not show them."""
+    start_line, docstring = row[_COL_START_LINE], "" if _holds(code, row[_COL_DOCSTRING]) else row[_COL_DOCSTRING]
+    parameters = row[_COL_PARAMETERS] if not code else ""
     loc = f"{row[_COL_FILE_PATH]}:{start_line}" if start_line is not None else row[_COL_FILE_PATH]
     lines = [f"# {row[_COL_NAME]}\n", f"**Kind:** {row[_COL_KIND]} | **File:** {loc}"]
     if parameters:
@@ -148,6 +178,12 @@ def _identity(row: list[Any]) -> list[str]:
             docstring = docstring[:_DOCSTRING_CHARS].rstrip() + f" ... (+{len(docstring) - _DOCSTRING_CHARS} chars)"
         lines.append(f"**Docstring:**\n```\n{docstring}\n```")
     return [*lines, ""]
+
+
+def _holds(code: list[str], docstring: str | None) -> bool:
+    """Whether the code shows the docstring: the first line that says something stands in it."""
+    first = next((line.strip() for line in (docstring or "").splitlines() if line.strip()), "")
+    return any(first in line for line in code)
 
 
 def _calls_section(title: str, edges: list[dict[str, Any]], total: int, expanded: bool, hint: str) -> list[str]:

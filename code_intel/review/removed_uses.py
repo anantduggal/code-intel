@@ -100,6 +100,10 @@ class _Side(Protocol):
         """name -> path -> line number -> text, for each line that has the name as a word."""
         ...
 
+    def leads(self, path: str, specifier: str) -> str | None:
+        """The file that an import of a TypeScript or JavaScript file leads to, as the build resolved it."""
+        ...
+
 
 @dataclass
 class _Stored:
@@ -134,6 +138,9 @@ class _Stored:
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
         return lines_naming(self.repo, self.diff.head, names)
 
+    def leads(self, path: str, specifier: str) -> str | None:
+        """Not asked here: such a use stays unclear, and is told as that."""
+
 
 @dataclass
 class _InMemory:
@@ -162,6 +169,10 @@ class _InMemory:
             if snap.repo is not None
             else lines_naming(snap.home, snap.sha if snap.sha == WORKTREE else None, names)
         )
+
+    def leads(self, path: str, specifier: str) -> str | None:
+        links = self.head.outgoing.get(f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}", ())
+        return next((self.head.file_of(e.target_id) for e in links if (e.metadata or {}).get("source_specifier") == specifier), None)
 
 
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
@@ -359,7 +370,7 @@ class _Head:
 
     @cached_property
     def ts(self) -> TsFiles:
-        return TsFiles(self.files, self.text)
+        return TsFiles(self.files, self.text, self.side.leads)
 
     @cached_property
     def _by_tail(self) -> dict[str, list[str]]:

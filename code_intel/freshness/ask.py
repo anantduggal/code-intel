@@ -19,7 +19,7 @@ from typing import ParamSpec, TypeVar
 import click
 from click.core import ParameterSource
 
-from code_intel.freshness.current import git_answers, has_same_inputs, matching_revision
+from code_intel.freshness.current import git_answers, has_same_inputs, matching_revision, repositories
 from code_intel.freshness.options import BuildOptions, project_of
 from code_intel.freshness.revisions import (
     DATABASE,
@@ -33,6 +33,7 @@ from code_intel.freshness.revisions import (
     state_dir_of,
     state_of,
 )
+from code_intel.freshness.unreadable import named
 from pipeline.fingerprint import BuildManifest
 from pipeline.git_head import worktree_status
 
@@ -41,6 +42,8 @@ R = TypeVar("R")
 
 #: Marks a command that answers from a graph (:func:`from_the_code_as_it_is`).
 ASKS = "asks_the_code_as_it_is"
+#: So many of the files that cannot be read are told with their line.
+_TOLD = 3
 #: In the folder of a private graph: the path of its project.
 _PROJECT_FILE = "PROJECT"
 
@@ -86,7 +89,7 @@ def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = 
     there = resolve_graph(db).exists()
     if root is None or (there and not git_answers(root, *_given(options))):
         return resolve_graph(db)
-    home, left = db, set[str]()
+    home, left = db, dict[str, str]()
     while True:
         store = RevisionStore(state_of(home))
         if _is_current(store, root, options, left):
@@ -98,7 +101,8 @@ def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = 
         elif not store.wait():  # a build that ran may have been just the one that is needed
             last = store.input_dir()
             _update(home, root, options, last, apart=apart)
-            if left and _still_left(left, last, store.input_dir()):
+            made = store.input_dir()
+            if left := _still_left(left, last, made) | _cannot_be_read(made, root, options):
                 tell(_as_of_the_last_build(left))
             return resolve_graph(home)
 
@@ -165,21 +169,33 @@ def _given(options: BuildOptions) -> tuple[str, tuple[str, ...], Path | None, Pa
     return options.frontend, options.exclude, exclude_file, config, options.no_language
 
 
-def _still_left(left: set[str], last: Path | None, now: Path | None) -> bool:
-    """Whether the update left these files as they were. One that had to build the whole graph has read them."""
+def _still_left(left: dict[str, str], last: Path | None, now: Path | None) -> dict[str, str]:
+    """Those of these edits that the update left to the next build. One that had to build the whole graph has read them."""
     if last is None or now is None:
-        return False
+        return {}
     before, after = ((manifest.read_files or {}) if (manifest := BuildManifest.load(folder)) else {} for folder in (last, now))
-    return all(before.get(path) == after.get(path) for path in left)
+    return {path: why for path, why in left.items() if not why and before.get(path) == after.get(path)}
 
 
-def _as_of_the_last_build(left: set[str]) -> str:
-    """What the answer lacks: the edits of a language whose update takes longer than a question should wait."""
-    changed, it = (f"{min(left)} changed", "it") if len(left) == 1 else (f"{min(left)} and {len(left) - 1} more files changed", "them")
-    return f"{changed} since the graph was built; the answer has {it} as before. `code-intel build --incremental` brings {it} in."
+def _cannot_be_read(graph: Path | None, root: Path, options: BuildOptions) -> dict[str, str]:
+    """The files that the build of this graph could not read, with what the answer says of each."""
+    manifest = BuildManifest.load(graph) if graph is not None else None
+    return named(manifest, repositories(root, *_given(options))) if manifest is not None else {}
 
 
-def _is_current(store: RevisionStore, root: Path, options: BuildOptions, left: set[str]) -> bool:
+def _as_of_the_last_build(left: dict[str, str]) -> str:
+    """What the answer lacks: a Python file that cannot be read now, and the edits of a language whose update takes longer than a question
+    should wait."""
+    said = [why for _, why in sorted(left.items()) if why]
+    said[_TOLD:] = [f"{len(said) - _TOLD} more Python files cannot be read."] if len(said) > _TOLD else []
+    if others := [path for path, why in left.items() if not why]:
+        more = f"{min(others)} and {len(others) - 1} more files changed"
+        changed, it = (f"{others[0]} changed", "it") if len(others) == 1 else (more, "them")
+        said.append(f"{changed} since the graph was built; the answer has {it} as before. `code-intel build --incremental` brings {it} in.")
+    return " ".join(said)
+
+
+def _is_current(store: RevisionStore, root: Path, options: BuildOptions, left: dict[str, str]) -> bool:
     current = store.input_dir()
     if current is None:
         return False
