@@ -35,7 +35,7 @@ from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
 from pipeline.class_scope import class_in_scope, names_in_full
-from pipeline.import_resolver import ModuleFiles
+from pipeline.import_resolver import ModuleFiles, loaders, waits_for
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
@@ -2852,7 +2852,7 @@ class _ClassResolver:
         head, _, attr = receiver.rpartition(".")
         if not head:
             return self._name_origin(file_path, attr) if attr.isidentifier() else None
-        module_id = self.imports.get((file_path, head))
+        module_id = self.imports.get((file_path, head)) or self.module_of(head, file_path)
         if module_id is None or not module_id.endswith(f":{NodeKind.FILE}"):
             return None
         return module_id.rsplit(":", 2)[0], attr
@@ -2911,7 +2911,7 @@ class _ClassResolver:
 
     def _dotted(self, name: str, file_path: str) -> str | None:
         """What ``shop.views.View`` names: from the longest part that an import of the file binds (``import shop.views``, ``from shop
-        import views``) on, step by step, a module's member, a module it imports, or a class nested in a class."""
+        import views``) on, step by step, a module's member, a module it imports or that lies in its folder, or a class nested in a class."""
         parts = name.split(".")
         at = next((n for n in range(len(parts) - 1, 0, -1) if (file_path, ".".join(parts[:n])) in self.imports), 0)
         found = self.imports.get((file_path, ".".join(parts[:at]))) if at else None
@@ -2921,10 +2921,37 @@ class _ClassResolver:
             path, qualified, kind = found.rsplit(":", 2)
             if kind == NodeKind.FILE:
                 imported = self.imports.get((path, part)) or ""
-                found = self.module_member(found, part) or (imported if imported.endswith(f":{NodeKind.FILE}") else None)
+                found = self.module_member(found, part) or (imported if imported.endswith(f":{NodeKind.FILE}") else self._submodule(path, part))
             else:
                 found = _existing(self.graph, f"{path}:{qualified}.{part}:{NodeKind.CLASS}") if kind == NodeKind.CLASS else None
         return found
+
+    def module_of(self, name: str, file_path: str) -> str | None:
+        """The module that ``shop.auth`` is where the file imports ``shop`` alone; None when it is something else."""
+        found = self._dotted(name, file_path) if "." in name else None
+        return found if found is not None and found.endswith(f":{NodeKind.FILE}") else None
+
+    def _submodule(self, package: str, name: str) -> str | None:
+        """The module ``name`` in the folder of ``package``, an ``__init__.py`` that does not bind the name itself: Python puts it there when
+        any file loads it (``from .auth import Token`` in the package, too). Where none does, ``shop.auth`` is an error."""
+        folder, _, file = package.rpartition("/")
+        scope = read_module_scope(self.repo_path / package) if file == "__init__.py" and self.repo_path is not None else None
+        if scope is None or name in scope.names or name in scope.imports or self._star_source(package, name) is not None:
+            return None
+        found = None
+        for path in (f"{folder}/{name}.py", f"{folder}/{name}/__init__.py"):  # with both, Python takes the folder
+            self._note(path)  # it can come later
+            found = _existing(self.graph, f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}") or found
+        if found is None:
+            return None
+        module = found.rsplit(":", 2)[0]
+        loader = self._loaders.get(module)
+        self._note(loader or waits_for(module))
+        return found if loader is not None else None
+
+    @functools.cached_property
+    def _loaders(self) -> dict[str, str]:
+        return loaders(self.graph)
 
     def from_hint(
         self,
@@ -4734,7 +4761,7 @@ def _resolve_tier2(
     if call.call_type == "attribute" and call.receiver:
         target_id = import_name_index.get((call.caller_file, call.receiver))
         if target_id is None and classes is not None:
-            target_id = classes.star_member(call.caller_file, call.receiver)
+            target_id = classes.star_member(call.caller_file, call.receiver) or classes.module_of(call.receiver, call.caller_file)
         if target_id is not None:
             # The import resolves to a class -- look up the method on it -- or to a
             # module: a name it defines at top level, else one it imports (re-export).
