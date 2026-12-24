@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
+from pipeline.languages.base import uses_are_resolved
 from pipeline.languages.rust import Module
 from pipeline.source import read_source
 
@@ -322,11 +323,14 @@ def mark_roots(graph, st: _RepoState) -> Counter:
         trait_impl={method_id: "::".join(trait_path) for method_id, _m, _s, _p, trait_path in st.impl_links if trait_path},
     )
     stats: Counter = Counter()
+    judged: set[str] = set()
     for node_id, item in st.items.items():
         node = graph.get_node(node_id)
         if node is None or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or item.kind == "macro":
             continue
         stats[_mark(node, roots.reason(node_id, item, node) if not node.metadata.get("orphan") else None)] += 1
+        judged.add(node.file_path)
+    uses_are_resolved(graph, judged)
     return stats
 
 

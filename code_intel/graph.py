@@ -14,7 +14,7 @@ from code_intel.models import Edge, GraphDelta, Node
 from pipeline.symbol_table import SymbolTable
 
 # Language plug-ins write these during tracing (decision 0060). They are inputs to global analysis.
-_DEAD_CODE_INPUTS = frozenset({"dead_code_root", "dead_code_roots", "dead_code_refs"})
+_DEAD_CODE_INPUTS = frozenset({"dead_code_root", "dead_code_roots", "dead_code_refs", "dead_code_uses"})
 
 
 def _clear_dead_code_results(node: Node) -> None:

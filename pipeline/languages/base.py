@@ -11,10 +11,12 @@ group; see ``pipeline/languages/__init__.py``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+
+from code_intel.constants import NodeKind
 
 if TYPE_CHECKING:
     from code_intel.graph import KnowledgeGraph
@@ -84,6 +86,15 @@ class LanguagePlugin(Protocol):
 
     def trace_calls(self, graph: KnowledgeGraph, symtab: SymbolTable, ctx: RepoCtx) -> KnowledgeGraph:
         """Add CALLS edges, each with a resolution_tier; ``ctx.answers`` decide where they say something."""
+
+
+def uses_are_resolved(graph: KnowledgeGraph, paths: Iterable[str]) -> None:
+    """Say of files that their plug-in looked up what each use of a name in them means: dead code then gives a verdict on
+    their symbols without the names that are read (decision 0060)."""
+    for path in set(paths):
+        node = graph.get_node(f"{path}:{path.rsplit('/', 1)[-1]}:{NodeKind.FILE}")
+        if node is not None:
+            node.metadata = {**(node.metadata or {}), "dead_code_uses": "resolved"}
 
 
 class BaseLanguagePlugin:
