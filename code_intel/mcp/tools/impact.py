@@ -760,7 +760,7 @@ def who_reaches(node_id: str, adapter: Any, max_depth: int | None = None) -> tup
     name_places(adapter, tiers)
     rows = {s["id"]: dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]}
     links = {(a, b): row for a, on in steps.items() for b, row in on.items()}
-    hops, sure = _hops(links, own, max_depth), _hops([pair for pair, row in links.items() if not only_possible(row)], own, max_depth)
+    hops, sure = _hops(links, own, max_depth), _hops({pair: row for pair, row in links.items() if not only_possible(row)}, own, max_depth)
     for a, row in rows.items():
         row["possible"] = a not in sure
     ways = {
@@ -790,14 +790,21 @@ def _each_place_once(rows: list[dict[str, Any]], more_than_imports: set[str]) ->
     return [s for s in rows if not (s["kind"] == "File" and s["via"] == "IMPORTS" and s["file_path"] in using and s["id"] not in more_than_imports)]
 
 
-def _hops(links: Iterable[tuple[str, str]], own: set[str], max_depth: int | None) -> dict[str, int]:
-    """How many steps each one stands from what the walk began with, by these links alone: who -> on what."""
+def _hops(links: Mapping[tuple[str, str], Dependent], own: set[str], max_depth: int | None) -> dict[str, int]:
+    """How many steps each one stands from what the walk began with, by these links alone: who and on what -> the link. As in `_traverse`,
+    a class that runs its constructor is no step for who makes one."""
     users: dict[str, list[str]] = defaultdict(list)
     for a, b in links:
         users[b].append(a)
     hops, level = dict.fromkeys(own, 0), set(own)
-    while level and (max_depth is None or max(hops[i] for i in level) < max_depth):
-        level = {a for b in level for a in users[b] if a not in hops and (hops.setdefault(a, hops[b] + 1))}
+    for depth in _steps(max_depth):
+        level = {a for b in level for a in users[b] if a not in hops}
+        if depth == 1:
+            built = {a for a in level if any(links[a, b]["constructs"] for b in own if (a, b) in links)}
+            level |= {a for b in built for a in users[b] if a not in hops and links[a, b]["via"] == EdgeType.CALLS}
+        if not level:
+            break
+        hops.update(dict.fromkeys(level, depth))
     return {i: n for i, n in hops.items() if i not in own}
 
 
@@ -839,9 +846,13 @@ def batch_bfs_each(
     seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
     known = Dependents()
     level = {s for found in seeds.values() for s in found}
-    for _ in _steps(max_depth):
+    for depth in _steps(max_depth):
         known.read(sorted(level), fits_of(adapter), partial(_links_into, adapter))
-        level = {c["id"] for c in known.into(level, once=True) if c["kind"] != "File" and c["id"] not in known}
+        users = list(known.into(level, once=True))
+        if depth == 1 and (built := {c["id"] for c in users if c["constructs"]}):
+            known.read(sorted(built), fits_of(adapter), partial(_links_into, adapter))
+            users += known.into(built, once=True)
+        level = {c["id"] for c in users if c["kind"] != "File" and c["id"] not in known}
         if not level:
             break
 
@@ -866,30 +877,26 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
     """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
     last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
     ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
-    never names the interface, and breaks only when that method changes: a direct use, not one that will break.
+    never names the interface, and breaks only when that method changes: a direct use, not one that will break. Who calls a class that runs
+    a seed as its constructor uses the seed directly: that class is no step of its own.
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
     needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest."""
     uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
-    built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
     found: dict[str, dict[str, Any]] = {}
     confidence: dict[str, float] = dict.fromkeys(seeds, 1.0)
-    level: set[str] = set(seeds)
-    for depth in _steps(max_depth):
-        ordered = sorted(level, key=lambda s: (-confidence[s], s))
-        asked = ([s for s in ordered if s not in declared], [s for s in ordered if s in declared])  # the two count differently
+
+    def step(callers: Iterable[Dependent], depth: int) -> set[str]:
+        """Takes these links in, and gives who is to be asked next."""
         surest: dict[str, tuple[float, Dependent]] = {}  # caller -> its surest path of this step, and the last edge of it
-        for caller in sorted((c for ids in asked if ids for c in callers_for(ids)), key=_edge_order):
+        for caller in sorted(callers, key=_edge_order):
             sure = confidence[caller["target_id"]] * caller["confidence"]
             if steps is not None:
                 steps.setdefault(caller["id"], {}).setdefault(caller["target_id"], caller)
-            direct = caller["target_id"] not in declared if depth == 1 else depth == 2 and caller["target_id"] in built
-            if direct and (depth == 1 or caller["via"] == "CALLS"):
+            if depth == 1 and caller["target_id"] not in declared:
                 add_uses(linked.setdefault(caller["id"], {}), dict([linked_to(caller)]))
                 if caller["id"] not in uses or sure > uses[caller["id"]]["confidence"]:
-                    uses[caller["id"]] = caller | {"confidence": sure}
-                if depth == 1 and caller["constructs"]:
-                    built.add(caller["id"])
+                    uses[caller["id"]] = {**caller, "confidence": sure}
             if caller["id"] not in surest or sure > surest[caller["id"]][0]:
                 surest[caller["id"]] = (sure, caller)
         level = set()
@@ -903,19 +910,29 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
                 found[caller_id] = _affected_symbol(caller, depth, sure)
             if caller["kind"] != "File":  # an importer or module-scope caller: nothing depends on a file's code
                 level.add(caller_id)
+        return level
+
+    level = set(seeds)
+    for depth in _steps(max_depth):
+        ordered = sorted(level, key=lambda s: (-confidence[s], s))
+        asked = ([s for s in ordered if s not in declared], [s for s in ordered if s in declared])  # the two count differently
+        callers = [c for ids in asked if ids for c in callers_for(ids)]
+        level = step(callers, depth)
+        if depth == 1 and (built := sorted({c["id"] for c in callers if c["constructs"]}.difference(seeds))):
+            level |= step((c for c in callers_for(built) if c["via"] == EdgeType.CALLS), depth)
         if not level:
             break
     return _label(found.values(), uses, linked)
 
 
 def _label(rows: Iterable[dict[str, Any]], uses: dict[str, Dependent], linked: dict[str, dict[str, float]]) -> dict[str, list[dict[str, Any]]]:
-    """The rows under their tiers: a direct use of a seed is at depth 1 whatever longer path is surer, and only a sure one
-    is in WILL BREAK. The surest rows come first in every tier. A direct one has what it ``uses``, for ``name_places``."""
+    """The rows under their tiers: only a sure direct use of a seed is in WILL BREAK. The surest rows come first in every tier. A direct
+    one has what it ``uses``, for ``name_places``."""
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
     for sym in sorted(rows, key=lambda s: _TIER_ORDER.index(_certainty(s["path_confidence"]))):
         use = uses.get(sym["id"])
         if use:
-            sym = {**(sym if sym["depth"] == 1 else _affected_symbol(use, 1, sym["path_confidence"])), "uses": linked[sym["id"]]}
+            sym = {**sym, "uses": linked[sym["id"]]}
         out[_classify_tier(sym["path_confidence"], use["confidence"] if use else 0.0)].append(sym)
     return out
 

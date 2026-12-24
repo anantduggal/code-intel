@@ -7,7 +7,7 @@ Nothing here formats text, so the PR comment and ``code-intel prepush`` reuse th
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from code_intel.cli_graph.resolve import caller_counts
 from code_intel.constants import DEFINITION_KINDS, RUNS
@@ -23,6 +23,9 @@ from code_intel.mcp.tools.impact import (
     who_reaches,
 )
 from code_intel.mcp.tools.users import users_of
+
+if TYPE_CHECKING:
+    from code_intel.mcp.code import Source
 
 TIER_KEYS = {"WILL BREAK": "will_break", "LIKELY AFFECTED": "likely_affected", "MAY NEED TESTING": "may_need_testing"}
 
@@ -66,9 +69,12 @@ def sort_affected(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                                        r.get("file_path") or "", r.get("start_line") or 0))
 
 
-def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[str, Any]:
-    """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved. ``depth``: the
-    hops to follow, all of them without it."""
+def impact_data(adapter: Any, node_id: str, depth: int | None = None, source: Source | None = None) -> dict[str, Any]:
+    """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved, and the lines of code that
+    may use it and that no link explains. ``depth``: the hops to follow, all of them without it. ``source``: the files of the project;
+    without them no line is looked for."""
+    from code_intel.mcp.tools.unexplained import unexplained  # here: its search asks this module what a symbol is
+
     seed = node_info(adapter, node_id)
     reached, shape = who_reaches(node_id, adapter, depth)
     tiers = {t: [row for row in reached if row["tier"] == t] for t in _TIER_ORDER}
@@ -84,6 +90,7 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
         "tiers": {TIER_KEYS[t]: sort_affected([_slim(s) for s in tiers[t]]) for t in _TIER_ORDER},
         "counts": {TIER_KEYS[t]: len(tiers[t]) for t in _TIER_ORDER},
         "needs_only_its_shape": [{**_slim(s), "called_at": s["called_at"]} for s in shape],
+        **unexplained(node_id, reached, depth, adapter, source, adapter)._asdict(),
         "callees": [_slim(c) for c in callees],
         "tests": _test_files(tiers),
         "top_files": top_files,
