@@ -42,6 +42,7 @@ from code_intel.skills.source import (
     is_a_name,
     names_itself,
     receiver,
+    runs_as_text,
     search,
     use_shape,
     view_of,
@@ -126,7 +127,9 @@ KINDS: dict[str, Kind] = {
     "unresolved-call": Kind("UNRESOLVED CALLS: read each line; the receiver's type decides", open=True, evidence=True),
     "reference": Kind("OTHER CODE REFERENCES (passed, assigned, attribute): read for indirect calls", open=True, evidence=True),
     "name-string": Kind(
-        "STRING LITERALS THAT ARE EXACTLY THE NAME (getattr, registries, config keys): possible dynamic use", open=True, evidence=True
+        "STRINGS THAT ARE THE NAME (getattr, registries, config keys) OR RUN IT (python -c, eval): possible dynamic use",
+        open=True,
+        evidence=True,
     ),
     "calls-other": Kind("CALLS ANOTHER SYMBOL WITH THIS NAME"),
     "import": Kind("IMPORTS / RE-EXPORTS", evidence=True),
@@ -596,7 +599,7 @@ class _File:
             return "unindexed"
         literal = self.view.text_at(m)
         if literal is not None:
-            return "name-string" if names_itself(literal, m.name) else "text"
+            return "name-string" if names_itself(literal, m.name) or (runs_as_text(m) and not self.view.in_docs(m)) else "text"
         if self.view.defines(m):
             return "definition"
         return "import" if self.view.imports(m) else ""

@@ -328,6 +328,21 @@ def test_impact_names_what_it_did_not_look_at_and_is_not_whole(tmp_path: Path, m
     assert "\nNot looked at for lines without a link: `total`, `pay`. `callers` has them for each." in said and "Whole" not in said
 
 
+def test_the_names_whose_lines_have_no_room_are_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nobody can ask `callers` for a name that the answer only counts."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("lib.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n\n\ndef pay():\n    return total()\n")
+    repo.write(
+        "later.py", "import lib\n\n\ndef show(name):\n    getattr(lib, 'price')()\n    getattr(lib, 'total')()\n    getattr(lib, 'pay')()\n"
+    )
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    monkeypatch.setattr(unexplained, "_ROOM_OPEN", 1)
+    assert "- `price`: later.py: 5\n- and 2 lines for 2 more names, `callers` has them: `total`, `pay`" in _told(
+        repo.path, "price", "impact"
+    )
+
+
 def test_impact_names_what_it_did_not_look_at_though_another_has_the_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = Repo(tmp_path / "repo")
     repo.write("lib.py", "def price():\n    return 1\n")
@@ -461,6 +476,41 @@ export class Kept {
 export class Pair {
   twin() { return new Pair() }
 }
+@keep({
+  path: 'routed',
+})
+// what comes first
+export class Routed {}
+""",
+    "pages.tsx": """export function Home() { return <p>home</p> }
+export function Aside() { return <p>aside</p> }
+export function Shown() { return <main><Aside /></main> }
+export function useCart() { return 1 }
+export function useAny(hook: any) { return hook() }
+const PAGES = [{ page: Home }]
+export function App() { const Page = PAGES[0].page; useAny(useCart); return <Page /> }
+""",
+    "text.py": """import subprocess
+import sys
+
+
+def paid(n):
+    return n
+
+
+def taxed(n):
+    return n
+
+
+def named(n):
+    "Never call text.named(1) twice."
+    return n
+
+
+def start():
+    subprocess.run([sys.executable, "-c", "import text; text.paid(4)"])
+    print("named in a sentence, not in code")
+    return eval("taxed(3)")
 """,
     "go.mod": "module shop\n\ngo 1.22\n",
     "shop.go": """package shop
@@ -529,6 +579,13 @@ def test_who_makes_one_is_a_step_from_its_constructor_and_who_calls_that_two(hol
         ("lib.py:renamed:Function", {}, {}, {"renamed": [["kept.py", 17]]}),
         ("kept.py:nightly:Function", {}, {}, {"nightly": [["kept.py", 11]]}),
         ("shop.ts:Kept.jump:Method", {}, {}, {"jump": [["shop.ts", 15]]}),
+        ("shop.ts:Routed:Class", {}, {}, {"Routed": [["shop.ts", 21]]}),
+        ("pages.tsx:Home:Component", {}, {}, {"Home": [["pages.tsx", 6]]}),
+        ("pages.tsx:Aside:Component", {}, {}, {}),
+        ("pages.tsx:useCart:Hook", {}, {}, {"useCart": [["pages.tsx", 7]]}),
+        ("text.py:paid:Function", {"paid": [["text.py", 19]]}, {}, {}),
+        ("text.py:taxed:Function", {"taxed": [["text.py", 21]]}, {}, {}),
+        ("text.py:named:Function", {}, {}, {}),
     ],
     ids=[
         "a script",
@@ -545,6 +602,13 @@ def test_who_makes_one_is_a_step_from_its_constructor_and_who_calls_that_two(hol
         "a table, under another name",
         "a decorator",
         "a decorator in TypeScript",
+        "one over several lines",
+        "a component in a table",
+        "one that is only shown",
+        "a hook that is handed on",
+        "code for another Python",
+        "code for eval",
+        "a docstring and a sentence",
     ],
 )
 def test_impact_names_each_line_that_may_use_it_and_is_whole_without_any(

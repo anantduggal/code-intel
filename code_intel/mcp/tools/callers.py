@@ -3,7 +3,6 @@ that nobody has to run one."""
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -18,19 +17,19 @@ from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualifi
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.users import users_of
+from code_intel.skills.grammar import under_a_decorator
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
 from pipeline.doc_paths import is_docs
 from pipeline.languages.of_file import suffix
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 from search.symbols import GROUP_KINDS
 
 _ROOM_BESIDE_MANY = 4_000  # of each, for the other lines of the text where the answer is of several symbols
 _ROOM_NO_CODE = 1_500  # for the lines that are no code
 _IDS = 60  # symbols of one name in a list to choose from
 #: What can be run from where it was handed to; a type is only named there.
-_CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS})
-_TYPESCRIPT = frozenset({".ts", ".tsx", ".mts", ".cts"})
-_DECORATOR = re.compile(r"\s*@(?:[\w$]+\.)*([\w$]+)")
+_CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
 #: What a user does with the symbol, by the type of its link.
 _DOES = {
     "RENDERS": "renders it",
@@ -190,15 +189,12 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
         path, start = nodes[i][3], nodes[i][4]
         yield from ((i, (path, line)) for line, *_ in places_at(confidence, metadata) if start is not None and line < start)
     # In TypeScript a decorator has no link at all.
-    above = {i: (node[3], node[4]) for i, node in nodes.items() if node[4] is not None and suffix(node[3]) in _TYPESCRIPT}
-    lines, named = source.lines_of({path for path, _ in above.values()}), dict[str, list[tuple[str, Place]]]()
-    for i, (path, start) in above.items():
-        for number in range(min(start, len(lines.get(path, ()))), 0, -1):
-            words = _DECORATOR.match(lines[path][number - 1])
-            if words is not None:
-                named.setdefault(words[1], []).append((i, (path, number)))
-            elif number < start:
-                break
+    begins = {(node[3], str(node[1]), node[4]): i for i, node in nodes.items()}
+    named = dict[str, list[tuple[str, Place]]]()
+    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in _TS_EXTENSIONS}).items():
+        for name, line, decorator, at in under_a_decorator("\n".join(lines).encode(), suffix(path)):
+            if (path, name, line) in begins:
+                named.setdefault(decorator, []).append((begins[path, name, line], (path, at)))
     ours = store.query(f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind = 'Function'", {"names": list(named)})
     yield from (found for (name,) in ours for found in named[name])
 

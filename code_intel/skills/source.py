@@ -76,6 +76,9 @@ _SLASH_COMMENTS = frozenset(
     {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".java", ".rs", ".kt", ".kts", ".scala", ".c", ".h"}
     | {".cc", ".cpp", ".hpp", ".cs", ".swift", ".php", ".dart", ".vue", ".svelte"}
 )
+#: What stands before a name in code that is a text: what is given to ``eval``, and an import.
+_EVALUATED = re.compile(r"""\b(?:eval|exec|Function|setTimeout|setInterval)\(\s*[rbuf]*["'`][^"'`]*$""")
+_BROUGHT_IN = re.compile(r"\bfrom\s+[\w.]+\s+import\s+(?:[\w, ]+,\s*)?$")
 #: Languages where ``$`` is a letter like any other.
 _DOLLAR_IN_A_NAME = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".java"})
 
@@ -362,6 +365,14 @@ def names_itself(literal: str, name: str) -> bool:
     return v == name or v.endswith(("." + name, ":" + name, "/" + name))
 
 
+def runs_as_text(m: Match) -> bool:
+    """Whether the words around the match are code that runs the name, or brings it in, though they stand in a string: ``lib.pay(4)`` for
+    ``python -c``, ``from lib import pay``, and ``pay(4)`` where ``eval`` gets it. A name in a sentence is none."""
+    called = m.text[m.col + len(m.name) :].lstrip().startswith("(")
+    before = m.text[max(m.col - _AROUND, 0) : m.col]
+    return (called and (before.endswith(".") or _EVALUATED.search(before) is not None)) or _BROUGHT_IN.search(before) is not None
+
+
 def innermost(spans: Sequence[Span], line: int) -> str:
     """The name of the smallest span holding ``line`` (the first one on a tie), or ``""``."""
     best: Span | None = None
@@ -400,6 +411,10 @@ class SourceView(Protocol):
     def text_at(self, m: Match) -> str | None:
         """None when the match is code. In a string or comment: the string's value when the match sits in a one-line
         string literal, else ``""``."""
+        ...
+
+    def in_docs(self, m: Match) -> bool:
+        """The match is in a comment or in a docstring, which nothing runs. Asked where `text_at` says text."""
         ...
 
     def defines(self, m: Match) -> bool:
@@ -467,6 +482,10 @@ class LineView:
         if open_quote is None or (open_quote == "`" and line.in_template_code(m.col)):
             return None
         return line.literal(m.col, self.quotes)
+
+    def in_docs(self, m: Match) -> bool:
+        line = _line(m.text)
+        return line.is_comment or (self.slash_comments and line.in_comment(m.col, self.quotes))
 
     def defines(self, m: Match) -> bool:
         """A defining keyword right before the match, or the graph has a def of this name starting on this line and
@@ -556,6 +575,11 @@ class PythonView:
                     self.values[node.start_byte] = _literal(_text_of(node)) if node.start_point.row == node.end_point.row else ""
                 return self.values[node.start_byte]
         return None
+
+    def in_docs(self, m: Match) -> bool:
+        """A string that is a statement of its own is a docstring, wherever it stands."""
+        string = next((node for node in self._around(m) if node.type == "string"), None)
+        return string is None or (string.parent is not None and string.parent.type == "expression_statement")
 
     def defines(self, m: Match) -> bool:
         """The match is the name of a def or class."""

@@ -53,7 +53,8 @@ def _by_name(lines: dict[str, list[Place]], where: str, why: str, does: str = "n
     for n, (name, places) in enumerate(lines.items()):
         if room <= 0:
             left = [*lines.values()][n:]
-            told.append(f"- and {counted(sum(map(len, left)), 'line')} for {counted(len(left), 'more name')}: `callers` has them")
+            others = ", ".join(f"`{other}`" for other in [*lines][n:])
+            told.append(f"- and {counted(sum(map(len, left)), 'line')} for {counted(len(left), 'more name')}, `callers` has them: {others}")
             break
         told.append(f"- `{name}`: {Room(by_line=_ROOM_OF_A_NAME).by_file(places, f'sites {name}')}")
         room -= len(told[-1])
