@@ -12,7 +12,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 |---|---|
 | `File`, `Folder` | the repository tree (tracked files only) |
 | `Function`, `Method`, `Class`, `Constant` | definitions, in every language a plug-in covers |
-| `Field` | what a class keeps under a name: declared in its body, or first set by `self.x = ...` in a method. Python, where a type checker is asked (`CODE_INTEL_CHECKER`, [configuration](configuration.md)) |
+| `Field` | what a class keeps under a name: declared in its body, or first set by `self.x = ...` in a method. Python: whose field `order.total` is, the types in the code say, or a type checker where one is asked (`CODE_INTEL_CHECKER`, [configuration](configuration.md)) |
 | `Interface`, `TypeAlias`, `Enum` | type definitions |
 | `Component`, `Hook` | React components and hooks (TS/TSX) |
 | `ExternalModule` | a package imported from outside the repository |

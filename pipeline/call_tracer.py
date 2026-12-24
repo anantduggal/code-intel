@@ -14,6 +14,7 @@ Resolution tiers (first match wins):
 from __future__ import annotations
 
 import abc
+import ast
 import bisect
 import builtins
 import collections.abc
@@ -32,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import tree_sitter_python
-from tree_sitter import Language, Parser
+from tree_sitter import Language, Parser, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
@@ -59,6 +60,7 @@ from pipeline.py_declared_types import (
 )
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
+from pipeline.py_field_links import FieldLinks, Fields, declared_in, given_to_fields, one_line, use_of, user_of
 from pipeline.py_fixtures import Fixtures, may_ask
 from pipeline.py_imports import (
     OWN_IMPORTS,
@@ -129,6 +131,8 @@ class RawCall:
     written: tuple[int, int] | None = None  # The place of the variable, for a call through one: ``at`` is that of its value
     call_at: tuple[int, int] | None = None  # Where the call's name is written, the column in characters; None where none is
     set_anew: bool = False  # The receiver is a parameter with a written type that the function sets to another value, too
+    sets: str | None = None  # What the place sets the attribute to, as it is written (``cart.size = 4``, ``+= 1``)
+    only_sets: bool = False  # ... and it takes no value there: nothing but a field's link
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +172,7 @@ def trace_calls(
     value_stats = _ResolutionStats()  # names used as values, kept apart from the calls' counts
     read_stats = _ResolutionStats()  # attributes loaded under a property's name, kept apart too
     properties = _property_names(graph)
+    fields = _FieldUses(graph, classes, changed_files) if answers is None else None  # a checker says it better: ``pipeline.py_fields``
     too_deep = 0
     symbol = symbol_at(graph, classes._source) if answers is not None else None
     for file_node in graph.iter_nodes():
@@ -189,7 +194,9 @@ def trace_calls(
             classes.imports.own = classes.own_imports.seen_from(call.caller_node_id)
             for edge in _links(*classes.ways.answers(functools.partial(_use_before_the_dot, call, classes))):
                 graph.add_edge(edge)
-            if call.as_read and call.call_name not in properties:
+            if fields is not None:
+                fields.note(call)
+            if call.as_read and (call.only_sets or call.call_name not in properties):
                 continue  # no property has that name: nothing a read of it could run
             counted = read_stats if call.as_read else value_stats if call.as_value else stats
 
@@ -228,6 +235,8 @@ def trace_calls(
             if said is not None and not is_open:
                 again = any(classes.is_bound_again(edge.target_id) for edge in constants)
                 links = _checked(call, links, said, graph, classes, sure=not (undecided or call.one_of or again))
+            if fields is not None and call.span is not None:
+                fields.note_built(call, links)
             links = constants + links
             for edge in links:
                 unless = (edge.metadata or {}).pop(_DISPATCH_IF, None)
@@ -241,6 +250,8 @@ def trace_calls(
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
+        if fields is not None:
+            fields.done(path)
         classes.imports.own = _NONE_OF_ITS_OWN
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
@@ -275,6 +286,234 @@ def trace_calls(
     )
 
     return graph
+
+
+#: Before a name that is asked for as a field of a class, not as a method: no name in Python begins so.
+_FIELD = "="
+
+_CLASS_PATTERNS = Query(PY_LANGUAGE, "(class_pattern) @pattern")
+
+
+class _FieldUses:
+    """Who reads and who sets a field, where no type checker is asked: whose field ``cart.size`` is, is the question whose method
+    ``cart.size()`` would be."""
+
+    def __init__(self, graph: KnowledgeGraph, classes: _ClassResolver, files: set[str] | None) -> None:
+        self._graph, self._classes = graph, classes
+        held = defaultdict[str, dict[int, str]](dict)
+        for node in graph.iter_nodes():
+            if node.kind == NodeKind.CLASS and node.file_path.endswith(".py") and node.start_line and (files is None or node.file_path in files):
+                held[node.file_path][node.start_line] = node.id
+        asked = files if files is not None else held.keys()
+        named = (each for path in sorted(held) for each in declared_in(path, held[path], classes._defs(path)))
+        declared = [each for each in named if classes.lookup(each.owner, each.name) is None]  # ``self.size = 4`` of a property runs its setter
+        self._links = FieldLinks()
+        Fields(graph, classes._lineage, asked).declare(declared, self._links)
+        self._links.into(graph)
+        for node in graph.iter_nodes():
+            if node.kind == NodeKind.FIELD and node.file_path.endswith(".py"):
+                classes.fields[(node.metadata or {})["owner"], node.name] = node.id
+        self._names = {name for _, name in classes.fields}
+        self._links, self._seen = FieldLinks(), dict[tuple[object, ...], list[tuple[str, bool]]]()
+        self._made: dict[str, dict[str, tuple[bool, tuple[str, ...]]]] = {}
+
+    def note(self, call: RawCall) -> None:
+        if call.call_name not in self._names or call.call_type in ("simple", "path", "named") or call.unread or call.postponed:
+            return
+        key = (call.caller_node_id, call.call_type, call.receiver, *(call.attr_chain or ()), call.receiver_hint, call.one_of, call.call_name)
+        if key not in self._seen:
+            self._seen[key] = self._fields_of(call)
+        for target, sure in self._seen[key]:
+            if not call.only_sets:
+                self._links.add(call.caller_node_id, target, EdgeType.READS, call.call_line, sure=sure)
+            if call.sets is not None:
+                self._links.add(call.caller_node_id, target, EdgeType.WRITES, call.call_line, call.sets, sure)
+
+    def _fields_of(self, call: RawCall) -> list[tuple[str, bool]]:
+        """The fields that the attribute can be, each with whether it is that one for certain."""
+        name = f"{_FIELD}{call.call_name}"
+        classes, asked = self._classes, replace(call, call_name=name, attr_chain=[*call.attr_chain[:-1], name] if call.attr_chain else None)
+        classes.imports.own = classes.own_imports.seen_from(call.caller_node_id)
+        classes.beside = set()
+        found, unsure = classes.ways.each(
+            lambda: _resolve_tier3(asked, classes.methods, classes.imports, classes.same_file, self._graph, classes))
+        others = classes.beside - {_NOBODY_KNOWS} if not call.set_anew else ()
+        unsure = unsure or call.one_of or any(_has_method(each, call.call_name) for each in others)
+        return [(edge.target_id, edge.confidence > MAY_RUN) for edge in _links(found, unsure)]
+
+    def note_built(self, call: RawCall, links: Sequence[Edge]) -> None:
+        """``Order(4)`` and ``Order(total=4)`` set the fields that the constructor keeps them in."""
+        built = [edge for edge in links if edge.target_id.endswith(f":{NodeKind.CLASS}")]
+        made = {edge.target_id: parameters for edge in built if (parameters := self._parameters(edge.target_id))}
+        if not made or call.span is None:
+            return
+        line, column, end_line, end_column = call.span
+        tree = cached_parse(Parser(PY_LANGUAGE), self._classes._source(call.caller_file))
+        node = tree.root_node.descendant_for_point_range((line - 1, column), (end_line - 1, end_column))
+        arguments = node.child_by_field_name("arguments") if node is not None and node.type == "call" else None
+        if node is None or arguments is None:
+            return
+        named = [(name_text(a.child_by_field_name("name")), a.child_by_field_name("value"), True) for a in arguments.named_children if a.type == "keyword_argument"]
+        for edge in built:
+            self._note_lineage(edge.target_id)
+            parameters = made.get(edge.target_id, {})
+            places = [(name, by_place) for name, (by_place, _) in parameters.items()]
+            for name, part, sure in [*given_to_fields(node, places), *named] if parameters else ():
+                for kept in parameters.get(name, (False, ()))[1]:
+                    if (target := self._classes.lookup(edge.target_id, f"{_FIELD}{kept}")) is not None:
+                        sure = sure and len(links) == 1 and edge.confidence > MAY_RUN
+                        self._links.add(call.caller_node_id, target, EdgeType.WRITES, part.start_point[0] + 1, one_line(part), sure)
+
+    def _note_lineage(self, class_id: str) -> None:
+        """What a class above declares decides, too: a change of it is a change for who builds this one."""
+        for cid in self._classes._lineage(class_id):
+            self._classes._note(cid.rsplit(":", 2)[0])
+
+    def _parameters(self, class_id: str) -> dict[str, tuple[bool, tuple[str, ...]]]:
+        """The parameters of a class's constructor, each with whether it can be given by its place, and the fields that it is kept in."""
+        if class_id not in self._made:
+            classes, lineage = self._classes, self._classes._lineage(class_id)
+            own = classes.lookup(class_id, "__init__")
+            if own is not None:
+                self._made[class_id] = self._kept_by(own)
+            elif classes.lookup(class_id, "__new__") is not None:
+                self._made[class_id] = {}
+            else:  # Python makes it, or a library does: by their places only the fields of a dataclass and a named tuple
+                by_place = [cid for cid in lineage if self._is_by_place(cid)]
+                asked = reversed(by_place or lineage)
+                self._made[class_id] = {name: (place, (name,)) for cid in asked for name, place in self._fields_in(cid, bool(by_place)).items()}
+        return self._made[class_id]
+
+    def _matched(self, class_id: str) -> list[tuple[str, bool]]:
+        """What ``case Row(a, b)`` reads by its place: the names in ``__match_args__``, or those that a dataclass and a named tuple have there."""
+        for cid in self._classes._lineage(class_id):
+            if (field := self._classes.fields.get((cid, "__match_args__"))) is not None:
+                node = self._graph.get_node(field)
+                try:
+                    names = ast.literal_eval(((node.metadata if node is not None else None) or {}).get("default") or "()")
+                except (ValueError, SyntaxError):  # worked out as the class is made
+                    return []
+                return [(name, True) for name in names if isinstance(name, str)] if isinstance(names, tuple) else []
+            if self._is_by_place(cid):
+                return [(name, True) for name, (place, _) in self._parameters(cid).items() if place]
+        return []
+
+    def _note_patterns(self, path: str) -> None:
+        source = self._classes._source(path)
+        root = cached_parse(Parser(PY_LANGUAGE), source).root_node if b"case" in source else None
+        for pattern in QueryCursor(_CLASS_PATTERNS).captures(root).get("pattern", ()) if root is not None else ():
+            user = user_of(self._graph, path, pattern)
+            self._classes.imports.own = self._classes.own_imports.seen_from(user)
+            found, unsure = self._classes.ways.answers(functools.partial(self._classes.class_ref, name_text(pattern.named_children[0]), path))
+            for cls in filter(None, found):
+                self._note_lineage(cls)
+                for name, part, sure in given_to_fields(pattern, self._matched(cls)):
+                    if (target := self._classes.lookup(cls, f"{_FIELD}{name}")) is not None:
+                        self._links.add(user, target, EdgeType.READS, part.start_point[0] + 1, sure=sure and not unsure and len(found) == 1)
+
+    def _kept_by(self, method_id: str) -> dict[str, tuple[bool, tuple[str, ...]]]:
+        """``def __init__(self, total): self.total = total``: outside any branch, where no statement before it sets ``total`` to something else,
+        and none behind it the field."""
+        written, _ = self._written(method_id)
+        body = written.child_by_field_name("body") if written is not None else None
+        if written is None or body is None:
+            return {}
+        own, *names = [*_param_names(written.child_by_field_name("parameters"))] or [""]
+        as_given, kept = set(names), dict[str, str]()  # field -> the parameter
+        for statement in body.named_children:
+            for again in _own_fields_set(statement, own):
+                kept.pop(again, None)
+            stored = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else statement
+            target, value = (stored.child_by_field_name(part) for part in ("left", "right")) if stored.type == "assignment" else (None, None)
+            if target is not None and value is not None and target.type == "attribute" and value.type == "identifier":
+                if name_text(target.child_by_field_name("object")) == own and name_text(value) in as_given:
+                    kept[name_text(target.child_by_field_name("attribute"))] = name_text(value)
+            as_given -= _bound_anywhere_in(statement)
+        return {name: (by_place, tuple(at for at, held in kept.items() if held == name)) for name, by_place in _given_by(written)}
+
+    def _written(self, class_id: str) -> tuple[SyntaxNode | None, str]:
+        node = self._graph.get_node(class_id)
+        return (self._classes._defs(node.file_path).get(node.start_line or 0), node.file_path) if node is not None else (None, "")
+
+    def _is_by_place(self, class_id: str) -> bool:
+        """Whether it is a dataclass or a named tuple, by the imports of its file."""
+        written, path = self._written(class_id)
+        if written is None:
+            return False
+        around, bases = written.parent, written.child_by_field_name("superclasses")
+        for each in around.named_children if around is not None and around.type == "decorated_definition" else ():
+            called = each.named_children[0] if each.type == "decorator" else None
+            options = called.child_by_field_name("arguments") if called is not None and called.type == "call" else None
+            name = name_text(called.child_by_field_name("function") if called is not None and options is not None else called) if called is not None else ""
+            if ("dataclasses", "dataclass") in self._classes.imported_as(path, name):
+                return not _has_option(options, "kw_only", "true")
+        return any(self._classes.typing_name(path, name_text(base)) == "NamedTuple" for base in (bases.named_children if bases is not None else ()))
+
+    def _fields_in(self, class_id: str, by_place: bool) -> dict[str, bool]:
+        """The fields with a type in the body of a class that its constructor takes, in their order."""
+        written, path = self._written(class_id)
+        body = written.child_by_field_name("body") if written is not None else None
+        found: dict[str, bool] = {}
+        for statement, _ in scope_statements(body) if body is not None else ():
+            stored = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else None
+            name, written_type = (stored.child_by_field_name(part) for part in ("left", "type")) if stored is not None and stored.type == "assignment" else (None, None)
+            if stored is None or name is None or written_type is None or name.type != "identifier":
+                continue
+            kind = self._classes.typing_name(path, name_text(written_type).partition("[")[0])
+            if kind is None and ("dataclasses", "KW_ONLY") in self._classes.imported_as(path, name_text(written_type)):
+                by_place = False  # those behind it are given by their names alone
+                continue
+            value = stored.child_by_field_name("right")
+            options = value.child_by_field_name("arguments") if value is not None and value.type == "call" else None
+            if kind != "ClassVar" and not _has_option(options, "init", "false"):
+                found[name_text(name)] = by_place and not _has_option(options, "kw_only", "true")
+        return found
+
+    def done(self, path: str) -> None:
+        """At the end of a file."""
+        self._note_patterns(path)
+        self._links.into(self._graph)
+        self._links = FieldLinks()
+        self._seen.clear()
+
+
+def _in_statement(statement: SyntaxNode, kinds: Collection[str]) -> Iterator[SyntaxNode]:
+    """The nodes of these kinds in a statement, itself among them; not those in a function or class inside."""
+    todo = [statement]
+    while todo:
+        node = todo.pop()
+        if node.type in kinds:
+            yield node
+        todo += [child for child in node.named_children if child.type not in _SCOPE_NODES]
+
+
+def _bound_anywhere_in(statement: SyntaxNode) -> set[str]:
+    return {name for node in _in_statement(statement, _LOCAL_BINDING_TYPES) for name in _names_bound_by(node)}
+
+
+def _own_fields_set(statement: SyntaxNode, own: str) -> set[str]:
+    """The ``x`` of each ``own.x`` that a statement sets or deletes."""
+    parts = ((node.child_by_field_name("object"), node.child_by_field_name("attribute")) for node in _in_statement(statement, ("attribute",)))
+    return {name_text(name) for held, name in parts if held is not None and name is not None and name_text(held) == own and use_of(name).writes}
+
+
+def _given_by(function: SyntaxNode) -> list[tuple[str, bool]]:
+    """The parameters behind a method's own object, each with whether a call can give it by its place."""
+    found: list[tuple[str, bool]] = []
+    parameters, by_place = function.child_by_field_name("parameters"), True
+    for each in [p for p in parameters.named_children if p.type != "comment"][1:] if parameters is not None else ():
+        name = each.child_by_field_name("name") or (each.named_children[0] if each.type == "typed_parameter" else each)
+        by_place = by_place and name.type not in ("list_splat_pattern", "keyword_separator")
+        if name.type == "identifier":
+            found.append((name_text(name), by_place))
+    return found
+
+
+def _has_option(arguments: SyntaxNode | None, name: str, value: str) -> bool:
+    """Whether a call gives ``name=<value>``, a constant by its kind in the syntax tree (``true``)."""
+    options = [a for a in (arguments.named_children if arguments is not None else ()) if a.type == "keyword_argument"]
+    given = [a.child_by_field_name("value") for a in options if name_text(a.child_by_field_name("name")) == name]
+    return any(each is not None and each.type == value for each in given)
 
 
 _DISPATCH_TIER = "override_dispatch"
@@ -1868,11 +2107,15 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
                 enclosing_class_id=enclosing_class_id, as_value=True,
             ))
         return
-    if not value and not (node.type == "attribute" and _is_load(node)):
+    use = use_of(node.child_by_field_name("attribute")) if node.type == "attribute" and node.parent.type in _MAY_SET else None
+    only_sets = use is not None and use.writes and not use.reads
+    value = value and not only_sets  # ``del (cart.size, cart.tax)``
+    if not value and not only_sets and not (node.type == "attribute" and _is_load(node)):
         return
     raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id)
     if raw is not None:
-        raw.as_value, raw.as_read = value, not value
+        raw.as_value, raw.as_read, raw.only_sets = value, not value, only_sets
+        raw.sets = use.value if use is not None and use.writes else None
         out.append(raw)
 
 
@@ -2424,6 +2667,10 @@ def _collect_class_value(
 
 #: Statements that may store into ``self.x``, and the field that holds the target.
 _STORE_FIELDS = {"assignment": "left", "augmented_assignment": "left", "for_statement": "left", "as_pattern": "alias"}
+#: Where an attribute stands that is set or deleted; of a group of targets (``a.x, b.y = pair``) each does.
+_MAY_SET = frozenset(_STORE_FIELDS) | _TARGET_GROUPS | {
+    "for_in_clause", "delete_statement", "expression_list", "as_pattern_target", "tuple", "list", "parenthesized_expression",
+}
 
 
 def _collect_self_assignments(
@@ -3075,6 +3322,7 @@ class _ClassResolver:
         self.own_imports = _OwnImports(graph)
         self.same_file = same_file_index
         self.methods = class_method_index
+        self.fields: dict[tuple[str, str], str] = {}  # (class, name) -> its field, see ``_FieldUses``
         self.repo_path = repo_path  # module type aliases are read from source: None, none are expanded
         # The type sources of the file whose call is being resolved (trace_calls sets it): every file whose
         # declarations the resolution reads, so an incremental build re-traces the caller when one changes.
@@ -4781,6 +5029,8 @@ class _ClassResolver:
         return self._memo(self._method_cache, (class_id, method_name), None, self._lookup, class_id, method_name)
 
     def _lookup(self, class_id: str, method_name: str) -> str | None:
+        if method_name.startswith(_FIELD):
+            return self._nearest(class_id, lambda cid: self.fields.get((cid, method_name[len(_FIELD):])))
         found = self._nearest(class_id, lambda cid: self.methods.get((cid, method_name)))
         if found is None or not _is_property(self.graph.get_node(found)):
             return found
