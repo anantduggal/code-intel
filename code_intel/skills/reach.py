@@ -5,14 +5,14 @@ costs more than a line that is read for nothing. A string is never ruled out: a 
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from code_intel.skills.grammar import Home, home_of
+from code_intel.skills.grammar import Home
 
 if TYPE_CHECKING:
     from code_intel.skills.sites import Target
+    from code_intel.skills.source import SourceView
 
 
 @dataclass(frozen=True)
@@ -28,12 +28,12 @@ class Reach:
         kind, path = self.target.kind, self.target.file_path
         return kind in ("Function", "Method", "Component") or (kind == "Class" and not path.endswith(".rs"))
 
-    def read_in(self, source: bytes) -> Reach:
+    def read_in(self, view: SourceView) -> Reach:
         """The same, with what the file says that defines it."""
         one = self.target
         if not one.id.endswith(f".{one.name}:Function") or not one.start_line or not one.end_line:  # as the graph calls one in another
             return self
-        return replace(self, home=home_of(source, os.path.splitext(one.file_path)[1], one.start_line, one.end_line, one.name))
+        return replace(self, home=view.home(one.start_line, one.end_line, one.name))
 
     def holds(self, path: str, line: int) -> bool:
         """Whether a word in code there can be the symbol."""

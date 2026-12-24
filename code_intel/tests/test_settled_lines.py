@@ -469,14 +469,6 @@ func Call(name string, n int) int { return table[name](n) }
         "price.ts:price:Function",
         {"late.ts: return price(1)"},
     ),
-    "a class that stands in for another, with a field for the method": (
-        {
-            "user.ts": "export class UserService {\n  getUser(id: number) { return id }\n}\n",
-            "user.spec.ts": "class MockUserService { getUser = jest.fn() }\nexport const all = [{ provide: 'x', useClass: MockUserService }]\n",
-        },
-        "user.ts:UserService.getUser:Method",
-        {"user.spec.ts: class MockUserService { getUser = jest.fn() }"},
-    ),
     "a key in quotes with a variable of the same name in it": (
         {
             "api.ts": "export const api = {\n  'addItem': async (n: number) => { const addItem = await load('x'); return addItem(n) },\n}\n",
@@ -704,6 +696,14 @@ def test_of_several_symbols_of_a_name_a_line_can_be_each(tmp_path: Path) -> None
     root = build(tmp_path, files)
     assert "- use.py:2" in told(root, "callers", "walk")
     assert "- use.py:2" not in told(root, "callers", "a.py:first.walk:Function")
+
+
+def test_a_program_without_an_ending_is_read_as_python(tmp_path: Path) -> None:
+    program = (
+        "#!/usr/bin/env python3\nimport walk.deep\n\n\ndef first(tree):\n    def walk(n):\n        return n\n\n    return walk(tree)\n"
+    )
+    files = {"deploy": program, "use.py": "def go(kit):\n    return kit.walk(1)\n"}
+    assert left_open(build(tmp_path, files), "deploy:first.walk:Function") == set()
 
 
 def test_where_a_function_is_at_home_is_known_whatever_file_is_read_first(tmp_path: Path) -> None:

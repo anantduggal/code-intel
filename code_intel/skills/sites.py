@@ -389,7 +389,7 @@ class _Question:
         here = [m for name in names for m in matches.get(name, ())]
         if here:
             self.matches[file.path] = sorted([*self.matches.get(file.path, ()), *here])
-            self.reach = [one.read_in(file.view.source) if one.target.file_path == file.path else one for one in self.reach]
+            self.reach = [one.read_in(file.view) if one.target.file_path == file.path else one for one in self.reach]
             self.found[file.path] = file.classify(self.matches[file.path], self.edges, self.reach)
         return bool(here)
 
@@ -626,7 +626,7 @@ class _File:
             use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
         if use.cls in _SHADOWABLE or (use.cls == "import" and edges.of_method):  # what the grammar can call text, or no method
             stands = self.view.stands(m)
-            if stands is Stands.IMPORT and edges.of_method and os.path.splitext(self.path)[1] in THROUGH_ITS_OWNER:
+            if stands is Stands.IMPORT and edges.of_method and suffix(self.path) in THROUGH_ITS_OWNER:
                 stands = Stands.ALONE  # what an import brings in is no method there
             if stands not in (Stands.CODE, Stands.ALONE) or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)

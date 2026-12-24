@@ -52,7 +52,7 @@ class Home(NamedTuple):
     last: int
 
 
-def _at(source: bytes, extension: str, line: int, column: int, name: str) -> Node | None:
+def node_at(source: bytes, extension: str, line: int, column: int, name: str) -> Node | None:
     tree = _tree(source, extension)
     return tree.descendant_for_point_range((line - 1, column), (line - 1, column + len(name.encode()))) if tree is not None else None
 
@@ -65,7 +65,7 @@ def _up(node: Node | None) -> Iterator[Node]:
 
 def stands_at(source: bytes, extension: str, line: int, column: int, name: str) -> Stands:
     """``line`` counts from 1, ``column`` in bytes from 0."""
-    node = _at(source, extension, line, column, name)
+    node = node_at(source, extension, line, column, name)
     if node is None:
         return Stands.CODE
     parent = around = node.parent
@@ -152,16 +152,15 @@ def _hands_on_names(node: Node) -> bool:
     return node.type == "export_statement" and node.child_by_field_name("source") is not None
 
 
-def names_a_module(source: bytes, extension: str, line: int, column: int, name: str) -> bool:
-    """Whether the word stands in the path of an import that says by name what it brings in, not by ``*`` nor as the module or its default:
+def names_a_module(node: Node | None) -> bool:
+    """Whether the word at this node stands in the path of an import that says by name what it brings in, not by ``*`` nor as the module or its default:
     ``from a.f import x``, ``import { x } from "a/f"``, ``use a::f::x``, a package of Go. The language looks for a file or a package there,
     never for a function or a class."""
-    node = _at(source, extension, line, column, name)
     inner = node
     for around in _up(node):
         if around.type == "import_from_statement":
             return around.child_by_field_name("module_name") == inner and not any(one.type == "wildcard_import" for one in around.children)
-        if around.type == "import_statement" and extension in (".py", ".pyi"):
+        if around.type == "import_statement" and inner is not None and inner.type in ("dotted_name", "aliased_import"):  # Python's
             return not any(child.type == "aliased_import" for child in around.named_children)
         if around.type == "import_spec":
             return inner == around.child_by_field_name("path")
@@ -183,11 +182,11 @@ def _brings_in_names(statement: Node) -> bool:
     return not any(_word(one.child_by_field_name("name")) == "default" for part in parts for one in part.named_children)
 
 
-def home_of(source: bytes, extension: str, first: int, last: int, name: str) -> Home | None:
+def home_of(tree: Node, source: bytes, first: int, last: int, name: str) -> Home | None:
     """Python and TypeScript: the function in which the definition of ``name`` on these lines stands, where it alone can name it, for nothing
     is done with it there but to call it: a function in a function. None for every other one, and where that cannot be told."""
-    tree, word = _tree(source, extension) if extension in (".py", *_TS_EXTENSIONS) and name.isascii() else None, name.encode()
-    defined = next((node for node in _defined_in(tree, first, last) if _is_named(node, word)), None) if tree is not None else None
+    word = name.encode()
+    defined = next((node for node in _defined_in(tree, first, last) if _is_named(node, word)), None) if name.isascii() else None
     if defined is None or defined.type not in ("function_definition", "function_declaration", "variable_declarator"):
         return None
     around = defined.parent

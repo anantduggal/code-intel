@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
-from code_intel.skills.grammar import Stands, names_a_module, stands_at
+from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, stands_at
 from pipeline.languages.of_file import is_python_text, suffix
 from pipeline.scan import leads_out
 from pipeline.ts_file_walker import _TS_EXTENSIONS
@@ -448,6 +448,10 @@ class SourceView(Protocol):
         """The match is a word in the path of a module that an import names."""
         ...
 
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """The function that alone can name the function defined on these lines (see `home_of`)."""
+        ...
+
     @property
     def source(self) -> bytes:
         """The text of the file."""
@@ -541,7 +545,12 @@ class LineView:
         """By the file's grammar, too, which is asked only where the line can be such an import."""
         if self._extension in _IMPORTS_FROM and not _IMPORTS_FROM[self._extension].search(m.text):
             return False
-        return names_a_module(self.source, self._extension, m.line, _line(m.text).byte_column(m.col), m.name)
+        return names_a_module(node_at(self.source, self._extension, m.line, _line(m.text).byte_column(m.col), m.name))
+
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """TypeScript."""
+        tree = _tree(self.source, self._extension) if self._extension in _TS_EXTENSIONS else None
+        return home_of(tree, self.source, first, last, name) if tree is not None else None
 
     @property
     def _extension(self) -> str:
@@ -645,7 +654,11 @@ class PythonView:
 
     def names_a_module(self, m: Match) -> bool:
         """The match is in ``a.b`` of ``from a.b import x`` or of ``import a.b`` (reference, The import statement)."""
-        return names_a_module(self.source, ".py", m.line, _line(m.text).byte_column(m.col), m.name)
+        return names_a_module(next(self._around(m), None))
+
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """Of a function in a function, as `home_of` has it."""
+        return home_of(self.root, self.source, first, last, name)
 
     def local(self, m: Match) -> bool:
         """The use at the match is local by Python's scoping rule (see `SourceView.local`). What a name is in a statement of the file is
