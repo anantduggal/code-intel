@@ -301,6 +301,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go 1.27: a method with type parameters of its own is read.** `func (s *Shelf) Find[K comparable, V any](key K, or V) V` was
+  left out with everything the parser took for a part of it. The method, its calls and what it gives back have their links now,
+  so `s.Find("a", Item{}).Sell()` leads to `Item.Sell`, as does `s.One[Item](x).Sell()`, where the type is written. A local function named `make` no longer spoils its file either.
 - **Python: a call of an object is linked to its `__call__`.** After `fail = Fail()`, `fail("...")` had no link, and neither had `self.check(x)` where
   `check` holds such an object or `make()(x)`, so `impact` on `Fail.__call__` named no caller. A call of a parameter or attribute declared
   `type[Cart]` is linked to `Cart`, and `self.Item()` to a class `Item` nested in the class. After `add = Cart().add`, `add(1)` is linked to `Cart.add`.
