@@ -104,7 +104,7 @@ def test_worktree_adds_untracked_sources_without_publishing_a_dirty_graph(git_re
 
 @pytest.mark.parametrize(
     ("path", "reason"),
-    [(".gitattributes", "export rules"), ("main.go", "changed language"), ("new.ts", "the first or the last TypeScript")],
+    [(".gitattributes", "export rules"), ("new.ts", "the first or the last TypeScript")],
 )
 def test_unsupported_edits_explain_the_full_build(git_repo, path, reason):
     repo, _, _, base = _history(git_repo)

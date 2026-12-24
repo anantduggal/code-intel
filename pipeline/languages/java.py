@@ -521,8 +521,7 @@ class JavaPlugin(BaseLanguagePlugin):
                     target = f"<external>:{pkg}:ExternalModule"
                     if pkg not in externals:
                         externals.add(pkg)
-                        graph.add_node(Node(id=target, name=pkg, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
-                                            metadata={"language": "java"}))
+                        graph.add_node(Node(id=target, name=pkg, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>"))
                     stats["external"] += 1
                     if pkg in by_package:  # a package the repository defines, yet the name is not one of its types
                         stats["unresolved_first_party"] += 1

@@ -339,6 +339,24 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`callers` and `impact` name the line `self.price = getattr(shop, "price")` for the function `price` again.** The line where a field begins was left out whole,
+  as another definition of the name, though it can have the name a second time.
+- `code-intel review` lost every issue of a model's answer that quotes a pattern such as `\d` or `\x1b` with a single
+  backslash, which JSON does not allow, and stopped at one that quotes half of an emoji. Both are read now, also in the
+  answer of the model that checks the issues.
+- **An agent window keeps code-intel when its old server dies right after an upgrade.** The window looked for the new program only when the next question came: a
+  server that died before that took the connection with it. Now the installed version is looked at once more, also in the middle of an installation, and
+  a new one gets the questions that were open.
+- `docs/typescript.md` no longer shows a table typed in by hand, counted with a judge that left out calls of functions taken from an
+  object; it leads to `docs/benchmarks.md`, whose numbers a script writes.
+- **Python: who sets a constant is told, with the line and the value.** `conf.MODE = "off"`, and `MODE = "off"` in a function that says
+  `global MODE`, stood among those that read it, or nowhere. `callers`, `impact` and the explorer name them as those that set it now, as
+  they do for a field. And what stands in a constant is used by that constant: after `TABLE = {"a": table}` the way from `table` goes on to
+  who uses `TABLE`; it ended at the file. Existing graphs are rebuilt once.
+- **Python: a call on an item of a list that your code writes out or fills is found.** After `args = [p for p in params if isinstance(p,
+  Argument)]`, `for arg in args: arg.show()` had no link, so "who calls `Argument.show`" left it out. The same for `[Cart(), Cart()]`, a
+  list that begins empty and gets its items by `append`, a set, the values of a dict, `a, b = Cart(), Bill()`, and a list that a field
+  holds. An `isinstance` in a comprehension says what its variable is, as in an `if` statement. Existing graphs are rebuilt once.
 - **Python: a name that only one function imports is no name of its module.** After `from shop.tax import rate` moved from the top of `api.py`
   into a function, `api.rate()` in another file kept its link to `rate`, given as certain, though Python fails there. A name that the
   function declares `global` keeps it. And where a file
@@ -1248,6 +1266,19 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` of a name with very many symbols answers at once.** The answer is the list of these symbols, for all of them have no room in one. Before that was
+  known, the files were searched for the lines that no link explains, for one symbol after the other, and what was found was thrown away: 1.5 seconds
+  for a name of 15 methods in a Go project.
+- **An edit in a TypeScript or JavaScript project is answered sooner.** After an edit an update traced every file again that imports the
+  edited one, directly or through others. Now it asks first whether the edited file shows them something else. The inside of a function
+  hardly ever does: then only the edited file is read. A review of such a change is ready sooner, too.
+  - Your next build builds the graph once in full.
+- **An edit of a Go, Rust, Java, Kotlin, C or C++ file no longer builds the Python and TypeScript beside it again.**
+  `code-intel build --incremental` built the whole graph after such an edit. Now it does all files of the edited language
+  again (Java together with Kotlin, C with C++), and the other languages keep their part of the graph. After an edit of a file
+  that these languages read, such as `go.mod`, `Cargo.toml` or a header, it does the same. So do reviews.
+  - In a project all in one of these languages an edit takes as long as before.
+  - Your next build builds the graph once in full.
 - **An edit of a file that more than 500 others import is an update, too.** `code-intel build --incremental` built everything again then. For
   TypeScript it reads the files again that import the changed one, and the rest of the graph stays.
 - **`callers`, `impact` and `sites` open only the files that hold the name.** They read every file of the project for each question. A build notes now which

@@ -392,7 +392,8 @@ def _keyword_before(m: Match) -> bool:
     return m.text[_line(m.text).last(r"\W", end) + 1 : end] in _DEFINING_KEYWORDS
 
 
-def _first_on_line(m: Match) -> bool:
+def first_on_line(m: Match) -> bool:
+    """The match is the first place of its name on the line."""
     letter = rf"[\w{re.escape(also_in_a_name(m.path))}]"
     return _line(m.text).next(rf"(?<!{letter}){re.escape(m.name)}(?!{letter})", 0) == m.col
 
@@ -490,7 +491,7 @@ class LineView:
     def defines(self, m: Match) -> bool:
         """A defining keyword right before the match, or the graph has a def of this name starting on this line and
         the match is the name's first whole-word occurrence on it."""
-        return _keyword_before(m) or (m.name in self.def_starts.get(m.line, ()) and _first_on_line(m))
+        return _keyword_before(m) or (m.name in self.def_starts.get(m.line, ()) and first_on_line(m))
 
     def imports(self, m: Match) -> bool:
         """The line starts like an import or re-export: ``import``, ``from x import``, ``export {``, ``export *``,

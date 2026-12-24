@@ -23,6 +23,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from code_intel.review.replies import plain_escapes
 from code_intel.review.verify import Verifier, claim_of
 
 if TYPE_CHECKING:
@@ -71,7 +72,7 @@ class DesignNote:
 
 def parse_design(text: str) -> list[dict[str, Any]]:
     """The ``design`` list of the first JSON object in *text* (tolerant of prose around it)."""
-    m = re.search(r"\{.*\}", text or "", re.DOTALL)
+    m = re.search(r"\{.*\}", plain_escapes(text), re.DOTALL)
     try:
         data = json.loads(m.group(0)) if m else {}
     except json.JSONDecodeError:

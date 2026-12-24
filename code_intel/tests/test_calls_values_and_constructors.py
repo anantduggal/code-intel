@@ -211,8 +211,11 @@ def test_a_function_passed_stored_or_registered_is_referenced_from_its_scope(tmp
     run = _edges(graph, EdgeType.REFERENCES, f"{APP_ID}:run:Function")
     assert {f"{JOBS_ID}:nightly:Function", f"{APP_ID}:on_done:Function"} <= set(run)
     assert run[f"{JOBS_ID}:nightly:Function"].get("call_line") in (22, 24)  # the Thread target or the submit
-    module = _edges(graph, EdgeType.REFERENCES, f"{APP_ID}:app.py:File")
-    assert {f"{APP_ID}:handle_get:Function", f"{JOBS_ID}:search:Function", f"{JOBS_ID}:fetch:Function"} <= set(module)
+    assert set(_edges(graph, EdgeType.REFERENCES, f"{APP_ID}:HANDLERS:Constant")) == {f"{APP_ID}:handle_get:Function"}
+    assert set(_edges(graph, EdgeType.REFERENCES, f"{APP_ID}:TOOLS:Constant")) == {
+        f"{JOBS_ID}:search:Function",
+        f"{JOBS_ID}:fetch:Function",
+    }
 
 
 def test_a_bound_method_passed_as_a_value_is_referenced(tmp_path: Path) -> None:

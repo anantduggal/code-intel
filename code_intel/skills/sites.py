@@ -38,6 +38,7 @@ from code_intel.skills.source import (
     Shape,
     SourceView,
     Span,
+    first_on_line,
     innermost,
     is_a_name,
     names_itself,
@@ -314,7 +315,7 @@ def find_sites_of_each(
     if renamed := [(q, set().union(*q.other_names.values())) for q in each if q.other_names]:
         where = {path for q, _ in renamed for path in (*q.other_names, *q.linked)}
         others = {name for _, names in renamed for name in names}
-        for file, matches in files.each(files.search(others, where), others):
+        for file, matches in files.each(files.search(others, where), others, names):
             for q, names in renamed:
                 if file.path in q.linked:
                     q.note_imported_names(file, matches, names)
@@ -350,12 +351,15 @@ class _Files:
             found.setdefault(m.path, {}).setdefault(m.name, []).append(m)
         return found
 
-    def each(self, found: _Found, names: Collection[str]) -> Iterator[tuple[_File, dict[str, list[Match]]]]:
-        """Each file that has one of these names, in path order, read when it is its turn."""
+    def each(self, found: _Found, names: Collection[str], known: Collection[str] = ()) -> Iterator[tuple[_File, dict[str, list[Match]]]]:
+        """Each file that has one of these names, in path order, read when it is its turn. ``known``: the names whose places there were found
+        before, and are judged once more."""
         paths = sorted(path for path, by_name in found.items() if not by_name.keys().isdisjoint(names))
         spans = _graph_spans(self._adapter, {self.indexed[path] for path in paths if path in self.indexed})
+        fields = _fields_of_a_name(self._adapter, {*names, *known})
         for path in paths:
-            yield _File.open(self._root, path, spans.get(self.indexed.get(path, ""), []), path in self.indexed), found[path]
+            stored = self.indexed.get(path, "")
+            yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, fields.get(stored, {})), found[path]
 
 
 @dataclass
@@ -557,14 +561,15 @@ class _File:
     is_test: bool
     view: SourceView
     graph_spans: list[Span]  # the graph's defs in this file
+    fields: Mapping[int, Collection[str]]  # the names of the fields that begin on a line, of those that are looked for
 
     @classmethod
-    def open(cls, root: Path, path: str, spans: list[Span], indexed: bool) -> _File:
-        """Read the file. ``spans``: the graph's defs in it, where the graph parsed it (``indexed``)."""
+    def open(cls, root: Path, path: str, spans: list[Span], indexed: bool, fields: Mapping[int, Collection[str]]) -> _File:
+        """Read the file. ``spans`` and ``fields``: the graph's defs in it, where the graph parsed it (``indexed``)."""
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
-        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans)
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans, fields)
 
     def classify(self, matches: list[Match], edges: _Edges) -> tuple[list[Hit], set[str]]:
         """One hit per (line, class), and the graph defs (or ``file:<path>`` at module level) whose code uses can
@@ -599,6 +604,10 @@ class _File:
             enclosing = _scope_around_definition(enclosing, m.name)
         nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
         use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "")
+        if use.cls in OPEN_CLASSES and edges.target and m.name in self.fields.get(m.line, ()) and first_on_line(m):
+            use = _Use(
+                "definition"
+            )  # of a field. What else the line has of the name stands for itself: ``self.price = getattr(shop, "price")``
         if use.cls in _SHADOWABLE and edges.target and self.view.local(m):  # open, but scope rules settle it: not
             use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
         if use.cls in _SHADOWABLE or (use.cls == "import" and edges.of_method):  # what the grammar can call text, or no method
@@ -681,6 +690,15 @@ def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[
     found: dict[str, list[Span]] = defaultdict(list)
     for path, start, end, node_id in rows:
         found[path].append(Span(int(start), int(end), node_id))
+    return found
+
+
+def _fields_of_a_name(adapter: GraphStore, names: Collection[str]) -> dict[str, dict[int, set[str]]]:
+    """By file and line, which of these names a field has that begins there."""
+    asked = f"SELECT file_path, start_line, name FROM CodeNode WHERE name {among('names')} AND kind {among('fields')} AND start_line IS NOT NULL"
+    found: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for path, line, name in adapter.query(asked, {"names": sorted(names), "fields": [kind.value for kind in ASIDE_KINDS]}):
+        found[path][int(line)].add(name)
     return found
 
 
