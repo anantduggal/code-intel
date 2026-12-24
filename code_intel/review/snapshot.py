@@ -2,7 +2,7 @@
 
 A review compares two graphs: the code before the change and the code after it. Each side is built in memory
 from the files of one tree, with the stages a review reads (symbols, imports, calls, heritage, types, entry
-points, dead code) and without the slow, repo-global ones (communities, processes, coupling, KuzuDB, search
+points, dead code) and without the slow, repo-global ones (communities, processes, coupling, the database, search
 indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched; the
 folder goes when the review ends, also when it is stopped (:mod:`code_intel.review.scratch`).
 

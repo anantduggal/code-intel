@@ -17,6 +17,7 @@ from typing import Any
 
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
+from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, called_through
 from code_intel.mcp.formatting import format_places, qualified_name_of, stable_key
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
@@ -75,7 +76,7 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
         return adapter.more_callers(frontier, seen)
     frontier = [*frontier, *called_through(frontier, StoredFits(adapter))]
     rows = adapter.query(
-        "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'CALLS' RETURN DISTINCT c.id",
+        f"SELECT DISTINCT a.id FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'CALLS'",
         {"ids": frontier},
     )
     return any(r[0] not in seen for r in rows)

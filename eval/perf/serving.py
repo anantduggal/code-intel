@@ -58,13 +58,13 @@ def summarize(label, elapsed, responses, results):
 
 
 async def run(args, seeds):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.explorer.app import create_mcp_server
     from code_intel.mcp.tools.context import format_context
     from code_intel.mcp.tools.impact import format_impact
 
     start = time.perf_counter()
-    adapter = KuzuAdapter(args.state / "graph.db")
+    adapter = GraphStore(args.state / "graph.db")
     adapter.init_db(read_only=True)
     if args.mode == "mcp":
         server = create_mcp_server(args.state / "graph.db", adapter=adapter)
@@ -88,15 +88,15 @@ async def run(args, seeds):
                 hashes.append(hashlib.sha256(text.encode()).hexdigest())
             summarize(label, elapsed, hashes, results)
     else:
-        for label in ("context", "callers", "impact", "search", "cypher"):
+        for label in ("context", "callers", "impact", "search", "sql"):
             ids = seeds["context"] if label == "callers" else seeds.get(label, seeds["context"][:50])
             elapsed, hashes = [], []
             for sid in ids:
                 params = {"symbol": sid}
                 if label == "search":
                     params = {"query": sid}
-                elif label == "cypher":
-                    params = {"query": "MATCH (n:CodeNode) RETURN count(n)"}
+                elif label == "sql":
+                    params = {"query": "SELECT count(*) FROM CodeNode n"}
                 start = time.perf_counter()
                 answer = await server.call_tool(label, params)
                 elapsed.append(1000 * (time.perf_counter() - start))

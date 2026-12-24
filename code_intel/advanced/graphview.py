@@ -1,10 +1,10 @@
-"""Read-only graph access for test selection, over the Kuzu database or an in-memory ``KnowledgeGraph``.
+"""Read-only graph access for test selection, over the stored graph or an in-memory ``KnowledgeGraph``.
 
-``tests_for`` asks the graph a fixed set of questions. :class:`KuzuView` answers them with the batched Cypher the
+``tests_for`` asks the graph a fixed set of questions. :class:`StoreView` answers them with the batched queries the
 tool ran before this module existed, so its results and latency are unchanged. :class:`MemoryView` answers the same
 questions from indexes over a :class:`~code_intel.graph.KnowledgeGraph`. That is the graph ``code-intel review``
 builds in memory for each side of a change, with no database. Without it, ``review`` could only run a weaker copy
-of the selection. A test builds one graph, loads it into Kuzu, and checks that both views select the same tests.
+of the selection. A test builds one graph, stores it, and checks that both views select the same tests.
 
 MemoryView reads the graph the way the database loader stores it:
 - an edge with an end that is not a node is dropped;
@@ -31,7 +31,7 @@ from code_intel.advanced.trace import (
     _call_via,
     through_interfaces,
 )
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import HeldFits, groups_through
 from code_intel.graph import places_at
 from code_intel.mcp.tools.impact import dependent_weight
@@ -106,15 +106,15 @@ class GraphView(Protocol):
         ...
 
 
-def as_view(graph: GraphView | KuzuAdapter) -> GraphView:
-    """A view over ``graph``: an adapter is wrapped in a :class:`KuzuView`; a view is returned as it is."""
-    return KuzuView(graph) if isinstance(graph, KuzuAdapter) else graph
+def as_view(graph: GraphView | GraphStore) -> GraphView:
+    """A view over ``graph``: an adapter is wrapped in a :class:`StoreView`; a view is returned as it is."""
+    return StoreView(graph) if isinstance(graph, GraphStore) else graph
 
 
-class KuzuView:
-    """:class:`GraphView` over the Kuzu database: one Cypher query per read."""
+class StoreView:
+    """:class:`GraphView` over the stored graph: one query per read."""
 
-    def __init__(self, adapter: KuzuAdapter) -> None:
+    def __init__(self, adapter: GraphStore) -> None:
         self.adapter = adapter
 
     def infos(self, ids: Iterable[str]) -> dict[str, NodeInfo]:
@@ -128,9 +128,7 @@ class KuzuView:
         ids = list(ids)
         if not ids:
             return {}
-        return dict(
-            self.adapter.query(f"MATCH (n:CodeNode) WHERE n.id IN $ids AND n.{name} IS NOT NULL RETURN n.id, n.{name}", {"ids": ids})
-        )
+        return dict(self.adapter.query(f"SELECT id, {name} FROM CodeNode WHERE id {among('ids')} AND {name} IS NOT NULL", {"ids": ids}))
 
     def in_files(self, paths: Iterable[str], kinds: Iterable[str]) -> list[str]:
         """See :meth:`GraphView.in_files`."""
@@ -138,15 +136,15 @@ class KuzuView:
         if not paths:
             return []
         rows = self.adapter.query(
-            "MATCH (n:CodeNode) WHERE n.file_path IN $files AND n.kind IN $kinds RETURN n.id", {"files": paths, "kinds": list(kinds)}
+            f"SELECT id FROM CodeNode WHERE file_path {among('files')} AND kind {among('kinds')}", {"files": paths, "kinds": list(kinds)}
         )
         return [r[0] for r in rows]
 
     def test_candidates(self) -> list[str]:
         """See :meth:`GraphView.test_candidates`."""
         rows = self.adapter.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method'] AND (n.is_test OR n.name STARTS WITH 'test' "
-            "OR n.name STARTS WITH 'Test') RETURN n.id"
+            "SELECT id FROM CodeNode WHERE kind IN ('Function', 'Method') "
+            "AND (is_test OR starts_with(name, 'test') OR starts_with(name, 'Test'))"
         )
         return [r[0] for r in rows]
 
@@ -154,8 +152,8 @@ class KuzuView:
         """See :meth:`GraphView.rust_attrs`."""
         return dict(
             self.adapter.query(
-                "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method'] AND n.file_path ENDS WITH '.rs' "
-                "AND n.decorators IS NOT NULL RETURN n.id, n.decorators"
+                "SELECT id, decorators FROM CodeNode WHERE kind IN ('Function', 'Method') AND ends_with(file_path, '.rs') "
+                "AND decorators IS NOT NULL"
             )
         )
 
@@ -163,16 +161,16 @@ class KuzuView:
         """See :meth:`GraphView.test_side_params`."""
         return dict(
             self.adapter.query(
-                "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method'] AND n.parameters IS NOT NULL "
-                "AND (n.is_test OR n.file_path CONTAINS 'test') RETURN n.id, n.parameters"
+                "SELECT id, parameters FROM CodeNode WHERE kind IN ('Function', 'Method') AND parameters IS NOT NULL "
+                "AND (is_test OR instr(file_path, 'test') > 0)"
             )
         )
 
     def fixture_constructs(self) -> list[tuple[str, str]]:
         """See :meth:`GraphView.fixture_constructs`."""
         rows = self.adapter.query(
-            "MATCH (f:CodeNode)-[r:CodeRelation]->(c:CodeNode) WHERE f.kind IN ['Function', 'Method'] AND "
-            "f.decorators CONTAINS 'fixture' AND r.type = 'CALLS' AND c.kind = 'Class' RETURN f.id, c.id"
+            f"SELECT a.id, b.id FROM {LINKS} WHERE a.kind IN ('Function', 'Method') AND instr(a.decorators, 'fixture') > 0 "
+            "AND r.type = 'CALLS' AND b.kind = 'Class'"
         )
         return [(f, c) for f, c in rows]
 
@@ -181,11 +179,10 @@ class KuzuView:
         ids = list(ids)
         if not ids:
             return []
-        where = " AND m.kind IN $kinds" if kinds is not None else ""
+        where = f" AND b.kind {among('kinds')}" if kinds is not None else ""
         params: dict[str, Any] = {"ids": ids, **({"kinds": list(kinds)} if kinds is not None else {})}
         rows = self.adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES'"
-            f"{where} RETURN a.id, m.id, m.name, m.kind",
+            f"SELECT a.id, b.id, b.name, b.kind FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'DEFINES'{where}",
             params,
         )
         return [(a, m, name or "", kind or "") for a, m, name, kind in rows]
@@ -196,8 +193,7 @@ class KuzuView:
         if not ids:
             return []
         rows = self.adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE m.id IN $ids AND r.type = 'DEFINES' "
-            "AND c.kind IN $kinds RETURN m.id, c.id",
+            f"SELECT b.id, a.id FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'DEFINES' AND a.kind {among('kinds')}",
             {"ids": ids, "kinds": list(kinds)},
         )
         return [(m, c) for m, c in rows]
@@ -208,7 +204,7 @@ class KuzuView:
         if not ids:
             return []
         rows = self.adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE c.id IN $ids AND r.type = 'EXTENDS' RETURN c.id, b.id",
+            f"SELECT a.id, b.id FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'EXTENDS'",
             {"ids": ids},
         )
         return [(c, b) for c, b in rows]
@@ -219,7 +215,7 @@ class KuzuView:
         if not ids:
             return []
         rows = self.adapter.query(
-            "MATCH (f:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'IMPORTS' RETURN t.id, f.id, f.file_path",
+            f"SELECT b.id, a.id, a.file_path FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'IMPORTS'",
             {"ids": ids},
         )
         return [(t, f, fp or "") for t, f, fp in rows]

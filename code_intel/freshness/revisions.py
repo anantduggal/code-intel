@@ -8,9 +8,8 @@ Layout of a state directory (default ``.code-intel/``)::
     graphs/<rev>/        graph.db, graph.pickle, manifest.json, search sidecars, caches
     graphs/.staging-*/   a build in progress, never read
 
-A build never writes into a directory a reader has open, so it no longer
-collides with Kuzu's lock (one read-write *or* many read-only holders per
-database): servers keep serving the old revision until they reopen. A crash
+A build never writes into a directory a reader has open: servers keep serving
+the old revision until they reopen, and need no lock to read it. A crash
 before publish leaves CURRENT unchanged. Readers resolve CURRENT whenever they
 open the graph.
 
@@ -62,14 +61,16 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # The database itself is rebuilt by every build; everything else (pickle, manifest,
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
+# graph.db.wal and graph.db.lock: beside a graph from before December 2026.
 _NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
     """Copy ``src`` to the new path ``dst``; a copy-on-write clone where the file system has one.
 
-    Every build starts by copying the published revision's files that it reads or extends into staging (pickle, search
-    indexes, embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
+    Every build starts by copying the published revision into staging: the database for an incremental build (which
+    patches it, GraphStore.apply_delta; 83 MB on Django) and the sidecars it reads or extends (pickle, search indexes,
+    embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
     until they change: on APFS a clone took 0.1-0.3 ms for 1-80 MB, where ``shutil.copy2`` took 150 ms for 80 MB.
     Elsewhere it is a plain copy. A symlink is followed, as by ``shutil.copy2``. Returns "clone" or "copy".
 
@@ -105,9 +106,9 @@ def _clone_or_copy(src: Path, dst: Path) -> str:
     return "copy"
 
 
-def _seed(source: Path, staging: Path) -> None:
-    """Copy the previous state's files into staging, as clones where the file system has them. Not the database: every build
-    writes a new one."""
+def _seed(source: Path, staging: Path, with_database: bool = False) -> None:
+    """Copy the previous state's files into staging, as clones where the file system has them. The database only
+    ``with_database``, and never one of another name (:func:`_is_named`)."""
     for item in source.iterdir():
         if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX) or _is_named(item):
             continue
@@ -116,6 +117,8 @@ def _seed(source: Path, staging: Path) -> None:
             _seed(item, staging / item.name)
         else:
             clone_or_copy(item, staging / item.name)
+    if with_database and (source / DATABASE).is_file():
+        clone_or_copy(source / DATABASE, staging / DATABASE)
 
 
 def _is_named(file: Path) -> bool:
@@ -278,13 +281,16 @@ class RevisionStore:
 
     # -- writing ------------------------------------------------------------
 
-    def stage(self, seed_from: Path | None = None) -> Path:
-        """Create a staging directory, seeded with the previous state's files."""
+    def stage(self, seed_from: Path | None = None, seed_db: bool = False) -> Path:
+        """Create a staging directory, seeded with the previous state's files.
+
+        The database is copied only with ``seed_db`` (incremental builds patch it; a full build writes a new one).
+        """
         make_state_dir(self.graphs, ours=not _keeps_itself_out(self.state_dir, self._ours))  # a build reads what git does not ignore
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():
-            _seed(seed_from, staging)
+            _seed(seed_from, staging, seed_db)
         return staging
 
     def publish(self, staging: Path, sha: str = "") -> Revision:

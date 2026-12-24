@@ -14,8 +14,7 @@ symbol at a time; this answers for a whole area in one call. Every line is count
 - External: the packages it imports, by the number of its files that import them.
 - Layout and communities: where its symbols are, and the graph's clusters they belong to.
 
-The scope is a condition on the node in each query, never a list of ids: on django, ``s.id IN $ids`` for the
-12,808 symbols under ``django/`` takes 1.3 s a query, a path prefix 36 ms.
+The scope is a condition on the node in each query, never a list of ids: a folder can hold most of the graph.
 """
 
 from __future__ import annotations
@@ -26,16 +25,14 @@ import os
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.resolve import SYMBOL_KINDS, NodeInfo, matching_nodes
 from code_intel.advanced.tests_for import is_test_file
 from code_intel.advanced.trace import TRACE_EDGE_TYPES
 from code_intel.constants import EdgeType, NodeKind
-
-if TYPE_CHECKING:
-    from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore, among
 
 #: Most items listed in each section of the answer (``--json`` gives up to ``_JSON_LIMIT``).
 DEFAULT_LIMIT = 6
@@ -52,9 +49,9 @@ _FAR = "o.id, o.name, o.kind, o.file_path, o.is_test"
 
 @dataclass(frozen=True)
 class Scope:
-    """What an overview covers, as a Cypher condition on the scope's node ``s``.
+    """What an overview covers, as an SQL condition on the scope's symbol ``s``.
 
-    A community adds a pattern (``joins``): its members are the nodes with a MEMBER_OF edge to it.
+    A community adds two tables (``joins``): its members are the symbols with a MEMBER_OF link to it.
     """
 
     kind: str  # "repo", "folder", "file" or "community"
@@ -64,10 +61,9 @@ class Scope:
     joins: str = ""
     note: str = ""  # how the target was read, when that is not obvious
 
-    def match(self, pattern: str = "(s:CodeNode)") -> str:
-        """A MATCH clause for ``pattern`` (which binds ``s``), restricted to the scope."""
-        joins = f", {self.joins}" if self.joins else ""
-        return f"MATCH {pattern}{joins} WHERE ({self.where}) AND s.kind IN $scope_kinds"
+    def source(self, tables: str = "CodeNode s") -> str:
+        """FROM ``tables`` (one of them is ``s``), restricted to the scope."""
+        return f"FROM {tables}{self.joins} WHERE ({self.where}) AND s.kind {among('scope_kinds')}"
 
     def place(self, path: str) -> str:
         """The place a file outside the scope is counted under: its folder (its file, next to a file)."""
@@ -206,13 +202,13 @@ class _Tally:
             self.outside_files[sid].add(path)
 
 
-def overview(adapter: KuzuAdapter, target: str = "", *, limit: int = DEFAULT_LIMIT) -> OverviewResult:
+def overview(adapter: GraphStore, target: str = "", *, limit: int = DEFAULT_LIMIT) -> OverviewResult:
     """The overview of ``target``: a folder or file path, a community (its id or name), or "" for the repository."""
     scope, suggestions = resolve_scope(adapter, target)
     if scope is None:
         return OverviewResult(query=target, error=f"no single folder, file or community matches '{target}'", suggestions=suggestions)
     params = {**scope.params, "scope_kinds": _SCOPE_KINDS}
-    nodes = {n.id: n for n in matching_nodes(adapter, scope.match(), params, alias="s")}
+    nodes = {n.id: n for n in matching_nodes(adapter, scope.source(), params, alias="s")}
     if not nodes:
         return OverviewResult(query=target, scope=scope, error=f"{scope.label} holds no code the graph knows")
     tally = _Tally(scope, nodes)
@@ -220,20 +216,24 @@ def overview(adapter: KuzuAdapter, target: str = "", *, limit: int = DEFAULT_LIM
     return _result(target, scope, tally, limit)
 
 
-def _count_edges(adapter: KuzuAdapter, scope: Scope, params: dict[str, Any], tally: _Tally) -> None:
+def _count_edges(adapter: GraphStore, scope: Scope, params: dict[str, Any], tally: _Tally) -> None:
     """One query each way: the edges out of the scope, then the edges into it (``s`` is the end in the scope)."""
     edge = {**params, "types": [*TRACE_EDGE_TYPES, _MEMBER_OF]}
-    returns = f" AND r.type IN $types RETURN s.id, r.type, {_FAR}"
-    for row in adapter.query(scope.match("(s:CodeNode)-[r:CodeRelation]->(o:CodeNode)") + returns, edge):
+
+    def edges(near: str, far: str) -> list[Any]:
+        tables = f"CodeNode s JOIN Link r ON r.{near} = s.num JOIN CodeNode o ON o.num = r.{far}"
+        return adapter.query(f"SELECT s.id, r.type, {_FAR} {scope.source(tables)} AND r.type {among('types')}", edge)
+
+    for row in edges("source", "target"):
         sid, etype, oid, name, kind, path, _ = _filled(row)
         tally.outgoing(sid, etype, oid, name, kind, path)
-    for row in adapter.query(scope.match("(o:CodeNode)-[r:CodeRelation]->(s:CodeNode)") + returns, edge):
+    for row in edges("target", "source"):
         sid, etype, oid, _, _, path, is_test = _filled(row)
         tally.incoming(sid, etype, oid, path, _is_test(is_test, path))
 
 
 def _filled(row: list[Any]) -> list[Any]:
-    """An edge row with an empty string for each missing name, kind or path (Kuzu gives None)."""
+    """An edge row with an empty string for each missing name, kind or path."""
     return [*row[:3], *(v or "" for v in row[3:6]), row[6]]
 
 
@@ -337,7 +337,7 @@ _NOUNS = {NodeKind.TYPE_ALIAS.value: "type alias"}
 # -- what the target names --------------------------------------------------------------------------------------
 
 
-def resolve_scope(adapter: KuzuAdapter, target: str) -> tuple[Scope | None, list[str]]:
+def resolve_scope(adapter: GraphStore, target: str) -> tuple[Scope | None, list[str]]:
     """The scope ``target`` names, tried in order: the repository, a file, a folder, a community; or None and the
     nearest paths and community names."""
     path = target.strip().removeprefix("./").strip("/")
@@ -350,32 +350,31 @@ def resolve_scope(adapter: KuzuAdapter, target: str) -> tuple[Scope | None, list
     return None, _suggestions(adapter, path)
 
 
-def _file_scope(adapter: KuzuAdapter, path: str) -> Scope | None:
+def _file_scope(adapter: GraphStore, path: str) -> Scope | None:
     # An exact path, or a unique path that ends with it (``click/core.py`` for ``src/click/core.py``).
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind = 'File' AND (n.file_path = $path OR ends_with(n.file_path, $slash)) "
-        "RETURN n.file_path ORDER BY size(n.file_path) LIMIT 2",
+        "SELECT file_path FROM CodeNode WHERE kind = 'File' AND (file_path = :path OR ends_with(file_path, :slash)) "
+        "ORDER BY length(file_path) LIMIT 2",
         {"path": path, "slash": "/" + path},
     )
     if not rows or (len(rows) > 1 and rows[0][0] != path):
         return None
     found = rows[0][0]
     note = "" if found == path else f"read as {found}"
-    return Scope("file", found, "s.file_path = $path", {"path": found}, note=note)
+    return Scope("file", found, "s.file_path = :path", {"path": found}, note=note)
 
 
-def _folder_scope(adapter: KuzuAdapter, path: str) -> Scope | None:
+def _folder_scope(adapter: GraphStore, path: str) -> Scope | None:
     prefix = path + "/"
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.file_path STARTS WITH $prefix RETURN n.id LIMIT 1", {"prefix": prefix})
-    return Scope("folder", prefix, "s.file_path STARTS WITH $prefix", {"prefix": prefix}) if rows else None
+    rows = adapter.query("SELECT id FROM CodeNode WHERE starts_with(file_path, :prefix) LIMIT 1", {"prefix": prefix})
+    return Scope("folder", prefix, "starts_with(s.file_path, :prefix)", {"prefix": prefix}) if rows else None
 
 
-def _community_scope(adapter: KuzuAdapter, name: str) -> Scope | None:
+def _community_scope(adapter: GraphStore, name: str) -> Scope | None:
     # By id ("community:12:Community" or "community:12"), else by name, case-insensitive. Names repeat (the
     # graph labels a cluster by its folders), so the largest of a name is taken, and the note says so.
     rows = adapter.query(
-        "MATCH (c:CodeNode) WHERE c.kind = 'Community' AND (c.id = $name OR c.id = $id OR lower(c.name) = $lower) "
-        "RETURN c.id, c.name, c.metadata",
+        "SELECT id, name, metadata FROM CodeNode WHERE kind = 'Community' AND (id = :name OR id = :id OR lower(name) = :lower)",
         {"name": name, "id": f"{name}:Community", "lower": name.lower()},
     )
     if not rows:
@@ -383,8 +382,8 @@ def _community_scope(adapter: KuzuAdapter, name: str) -> Scope | None:
     rows.sort(key=lambda r: (-_members(r[2]), r[0]))
     cid, label = rows[0][0], rows[0][1]
     note = f"the largest of {len(rows)} communities named '{label}'" if len(rows) > 1 else ""
-    joins = "(s)-[m:CodeRelation]->(c:CodeNode)"
-    return Scope("community", f"community '{label}' ({cid})", "m.type = 'MEMBER_OF' AND c.id = $cid", {"cid": cid}, joins=joins, note=note)
+    joins = " JOIN Link m ON m.source = s.num JOIN CodeNode c ON c.num = m.target"
+    return Scope("community", f"community '{label}' ({cid})", "m.type = 'MEMBER_OF' AND c.id = :cid", {"cid": cid}, joins=joins, note=note)
 
 
 def _members(metadata: Any) -> int:
@@ -394,14 +393,14 @@ def _members(metadata: Any) -> int:
         return 0
 
 
-def _suggestions(adapter: KuzuAdapter, path: str) -> list[str]:
+def _suggestions(adapter: GraphStore, path: str) -> list[str]:
     """Paths whose name holds or nearly spells the target's last part (``carts`` finds ``cart.py``), shortest
     first, and communities whose name holds it."""
     part = path.rsplit("/", 1)[-1].lower()
     if len(part) < 2:
         return []
     paths = sorted(
-        (r[0] for r in adapter.query("MATCH (n:CodeNode) WHERE n.kind IN ['Folder', 'File'] RETURN n.file_path")), key=lambda p: (len(p), p)
+        (r[0] for r in adapter.query("SELECT file_path FROM CodeNode WHERE kind IN ('Folder', 'File')")), key=lambda p: (len(p), p)
     )
     stems: defaultdict[str, list[str]] = defaultdict(list)
     for p in paths:
@@ -409,7 +408,7 @@ def _suggestions(adapter: KuzuAdapter, path: str) -> list[str]:
     near = [p for stem in difflib.get_close_matches(part, stems, n=5, cutoff=0.75) for p in stems[stem]]
     found = dict.fromkeys([*(p for p in paths if part in p.lower()), *near])
     names = adapter.query(
-        "MATCH (c:CodeNode) WHERE c.kind = 'Community' AND lower(c.name) CONTAINS $part RETURN DISTINCT c.name ORDER BY c.name LIMIT 3",
+        "SELECT DISTINCT name FROM CodeNode WHERE kind = 'Community' AND instr(lower(name), :part) > 0 ORDER BY name LIMIT 3",
         {"part": part},
     )
     return list(found)[:5] + [f"community '{r[0]}'" for r in names]

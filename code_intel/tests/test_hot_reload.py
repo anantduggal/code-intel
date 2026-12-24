@@ -61,7 +61,7 @@ def _call(mcp, tool: str, args: dict) -> str:
 
 
 def _names(mcp) -> str:
-    return _call(mcp, "cypher", {"query": "MATCH (n:CodeNode) RETURN n.name"})
+    return _call(mcp, "sql", {"query": "SELECT name FROM CodeNode"})
 
 
 def test_a_question_moves_a_running_server_to_a_new_revision(tmp_path: Path) -> None:
@@ -85,7 +85,7 @@ def test_a_question_moves_a_running_server_to_a_new_revision(tmp_path: Path) -> 
     state = _follower(mcp).get()
     assert state.rev == _current_rev(db) not in (first.rev, torn) and state.db_path == resolve_graph(db)
     # a request already holding the old state still reads its revision
-    old = {row[0] for row in first.adapter.query("MATCH (n:CodeNode) RETURN n.name")}
+    old = {row[0] for row in first.adapter.query("SELECT name FROM CodeNode")}
     assert "apply_discount" not in old and "Cart" in old
 
 
@@ -157,17 +157,17 @@ def test_http_server_health_and_bridge_follow_the_revision(tmp_path: Path) -> No
     repo = _shop(tmp_path)
     db = tmp_path / ".code-intel" / "graph.db"
     _build(repo, db)
-    count = {
+    named = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {"name": "cypher", "arguments": {"query": "MATCH (n:CodeNode) WHERE n.name = 'apply_discount' RETURN count(n) AS c"}},
+        "params": {"name": "page", "arguments": {"question": "named", "text": "apply_discount", "limit": 5}},
     }
     search = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "query", "arguments": {"query": "apply_discount"}}}
     with TestClient(create_serve_app(db), base_url="http://localhost") as client:
         rev1 = client.get("/health").json()["revision"]
         assert rev1 == _current_rev(db)
-        assert json.loads(client.post("/api/mcp", json=count).json()["result"]["content"][0]["text"]) == [{"c": 0}]
+        assert json.loads(client.post("/api/mcp", json=named).json()["result"]["content"][0]["text"]) == []
 
         repo.write("shop/cart/discount.py", DISCOUNT)
         repo.commit("add discount")
@@ -175,6 +175,7 @@ def test_http_server_health_and_bridge_follow_the_revision(tmp_path: Path) -> No
 
         rev2 = client.get("/health").json()["revision"]
         assert rev2 != rev1 and rev2 == _current_rev(db)
-        assert json.loads(client.post("/api/mcp", json=count).json()["result"]["content"][0]["text"]) == [{"c": 1}]
+        found = json.loads(client.post("/api/mcp", json=named).json()["result"]["content"][0]["text"])
+        assert found == ["shop/cart/discount.py:apply_discount:Function"]
         hits = json.loads(client.post("/api/mcp", json=search).json()["result"]["content"][0]["text"])
         assert any(h["node_id"].startswith("shop/cart/discount.py:apply_discount") for h in hits)

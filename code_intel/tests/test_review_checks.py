@@ -2153,7 +2153,7 @@ def test_report_context_outlives_the_scratch_folder(shop):
 def cart_pr(tmp_path_factory):
     """feat-pr's shop repo, where the pull request adds a required parameter to ``cart_total``: the dependency
     report lists its callers; only the graph checks can say that those calls now raise TypeError."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
     from code_intel.tests.review_fixture import BASE_FILES, CART_BASE
     from code_intel.tests.review_fixture import git as g
@@ -2167,9 +2167,8 @@ def cart_pr(tmp_path_factory):
     graph = build_python_graph(root, head)
     g(root, "commit", "-q", "-am", "feature: totals per currency")
     db = tmp_path_factory.mktemp("cartdb") / "graph.db"
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
-    adapter.drop_and_recreate()
     adapter.bulk_load(graph)
     del adapter
     return root, db

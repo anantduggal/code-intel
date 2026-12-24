@@ -32,7 +32,7 @@ from code_intel.repo_top import graph_meant, how_to_build, refuse_another, repos
     "--db",
     envvar="CODE_INTEL_DB",
     default=None,
-    help="Path to KuzuDB database directory (env CODE_INTEL_DB; default: the graph of --repo, else of the repository one stands in).",
+    help="Path to the graph database (env CODE_INTEL_DB; default: the graph of --repo, else of the repository one stands in).",
 )
 @click.option(
     "--repo",

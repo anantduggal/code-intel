@@ -1,7 +1,7 @@
 """Build the grep-hook sidecar index: a small SQLite file derived from a built graph.
 
 The Grep hook (``code_intel/agent/grep_hook.py``) runs once per Grep call, so it must start in milliseconds. It cannot
-import code_intel or open the Kuzu graph. Instead it reads this index: definitions with their line spans, every
+import code_intel or open the graph. Instead it reads this index: definitions with their line spans, every
 resolved CALLS edge with its call-site line, and what the graph's build read of each file: size, mtime and digest.
 
 Built by ``code-intel setup --grep-hook``. The hook compares it with the files at each call. Where they differ it has this module

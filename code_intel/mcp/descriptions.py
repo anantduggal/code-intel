@@ -19,8 +19,7 @@ CONTEXT_DESCRIPTION = "Tell me about X, or X, Y, Z: code, callers, callees. incl
 
 #: What a model needs to write most queries. The full schema (every kind and edge type) is in the reply to a query
 #: that fails, and in repo://schema.
-CYPHER_DESCRIPTION = (
-    "Any other question about the code graph, as read-only Cypher over CodeNode(id, name, kind, file_path, "
-    "start_line) and CodeRelation(type: CALLS, IMPORTS, DEFINES, EXTENDS). E.g. MATCH (a:CodeNode)-[:CodeRelation "
-    "{type:'CALLS'}]->(b:CodeNode {name:'f'}) RETURN a.name, a.file_path"
+SQL_DESCRIPTION = (
+    "Any other question about the code graph: one SELECT (SQLite) over CodeNode(id, name, file_path, start_line, kind: Class, "
+    "Function, Method, File) and CodeRelation(source_id, target_id, type: CALLS, IMPORTS, DEFINES, EXTENDS)"
 )

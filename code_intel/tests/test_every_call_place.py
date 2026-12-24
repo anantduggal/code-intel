@@ -17,10 +17,10 @@ from code_intel.agent.grep_hook import Index, hit_lines, ident_lines
 from code_intel.agent.grep_index import build_index
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore
 from code_intel.explorer.app import create_mcp_server, impact_payload, trace_payload
 from code_intel.explorer.changes import changes_payload
-from code_intel.freshness.revisions import graph_dir
+from code_intel.explorer.page import answer
 from code_intel.graph import KnowledgeGraph, one_for_each_pair, places_of
 from code_intel.mcp.formatting import format_places
 from code_intel.models import Edge, Node
@@ -74,9 +74,12 @@ def _told(repo: Repo, tool: str, **given: object) -> str:
 
 
 def _links(db: Path) -> list[list[Any]]:
-    with KuzuAdapter(graph_dir(db) / "graph.db") as store:
+    with GraphStore(db) as store:
         store.init_db(read_only=True)
-        return sorted(store.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) RETURN a.id, b.id, r.type, r.confidence, r.metadata"))
+        return [
+            list(row)
+            for row in store.query(f"SELECT a.id, b.id, r.type, r.confidence, r.metadata FROM {LINKS} ORDER BY a.id, b.id, r.type")
+        ]
 
 
 def test_callers_names_every_place(repo: Repo) -> None:
@@ -354,12 +357,15 @@ def test_the_page_is_given_every_place(repo: Repo) -> None:
     repo.write("lib.py", "def price(x, rate=2):\n    return x * rate\n")
     repo.commit("another rate")
     build(repo.path, _db(repo), incremental=False)
-    with KuzuAdapter(graph_dir(_db(repo)) / "graph.db") as store:
+    with GraphStore(_db(repo)) as store:
         store.init_db(read_only=True)
         for given in (impact_payload(store, "lib.py:price:Function"), changes_payload(store, str(repo.path), "HEAD~1..HEAD")):
             (order,) = (row for row in given["affected"] if row["name"] == "order")
             assert [line for line, _ in order["called_at"]] == [5, 8, 9]
             assert "uses" not in order  # what the places were found with
+        linked: Any = answer(store, "connections", {"id": "lib.py:price:Function", "limit": 9})
+        callers = {row["name"]: row["called_at"] for row in linked if row["type"] == "CALLS"}
+        assert [line for line, _ in callers["order"]] == [5, 8, 9] and callers["once"] == [[17, 11]]
         (path,) = trace_payload(store, {"source": "order", "target": "price"})["paths"]
         assert [line for line, _ in path["steps"][1]["called_at"]] == [5, 8, 9]
 
@@ -472,10 +478,13 @@ def test_the_page_is_told_which_places_are_only_possible(repo: Repo) -> None:
     repo.write("jobs.py", (JOBS + BOTH).replace("return 1\n", "return 5\n"))
     repo.commit("another mail")
     build(repo.path, _db(repo), incremental=False)
-    with KuzuAdapter(graph_dir(_db(repo)) / "graph.db") as store:
+    with GraphStore(_db(repo)) as store:
         store.init_db(read_only=True)
         changed = changes_payload(store, str(repo.path), "HEAD~1..HEAD")["affected"]
+        linked: Any = answer(store, "connections", {"id": "jobs.py:Mail.run:Method", "limit": 9})
     assert _places_of(changed, "use") == [(15, 0.6)] and _places_of(changed, "both") == [(27, 0.6), (28, None)]
+    callers = {row["name"]: row["called_at"] for row in linked if row["type"] == "CALLS"}
+    assert callers == {"use": [[15, 8, 0.6]], "each": [[22, 12, 0.6]], "both": [[27, 8, 0.6], [28, 16]]}
 
 
 def test_a_call_is_no_surer_for_what_else_its_row_stands_for(repo: Repo) -> None:

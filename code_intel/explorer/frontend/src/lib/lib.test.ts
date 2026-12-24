@@ -7,7 +7,7 @@ import { computeLayout, extendLayout, fibonacciShell, targetRadius } from "./lay
 import { deadByStar } from "./dead.ts";
 import { whyEmpty } from "./empty.ts";
 import { lightenTowardWhite, regionsFor, stellarColor } from "./colors.ts";
-import { cypherForIds, cypherString, ID_CHUNK } from "../api/rpc.ts";
+import { ask } from "../api/rpc.ts";
 import { firstShown, pathEdgeKeys, pathHops, pathTint, pickPath } from "./path.ts";
 import { formatPlaces, linesOf } from "./utils.ts";
 import { PATH_COLORS } from "./colors.ts";
@@ -56,24 +56,16 @@ test("an overlay rides in the URL: each kind round-trips, and a link reads as ty
   assert.equal(nameFromId("pkg/b.py:Store.save:Method"), "Store.save");
 });
 
-test("an id list comes back whole: the bridge's default LIMIT (100 rows) does not cut it", async () => {
-  const sent: string[] = [];
+test("ask sends a question by name with its values, and no query text", async () => {
   const realFetch = globalThis.fetch;
-  // The bridge as the page sees it: every listed id matches one row; LIMIT 100 unless the query names one; SKIP kept.
-  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
-    const query: string = JSON.parse(String(init?.body)).params.arguments.query;
-    sent.push(query);
-    const ids = [...query.matchAll(/'([^']*)'/g)].map((m) => m[1]);
-    const limit = Number(/LIMIT (\d+)/.exec(query)?.[1] ?? 100);
-    const skip = Number(/SKIP (\d+)/.exec(query)?.[1] ?? 0);
-    const text = JSON.stringify(ids.slice(skip, skip + limit).map((id) => ({ id })));
-    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } }));
+  let sent: unknown;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    sent = JSON.parse(String(init?.body)).params;
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: '[{"id":"a"}]' }] } }));
   }) as typeof fetch;
   try {
-    const ids = Array.from({ length: 450 }, (_, i) => `pkg/m.py:f${i}:Function`);
-    const rows = await cypherForIds<{ id: string }>(ids, (list) => `MATCH (n:CodeNode) WHERE n.id IN ${list} RETURN n.id AS id ORDER BY id`);
-    assert.deepEqual(rows.map((r) => r.id), ids);
-    assert.equal(sent.length, Math.ceil(ids.length / ID_CHUNK), "one request per chunk");
+    assert.deepEqual(await ask("degrees", { ids: ["it's"] }), [{ id: "a" }]);
+    assert.deepEqual(sent, { name: "page", arguments: { question: "degrees", ids: ["it's"] } });
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -115,12 +107,6 @@ test("colours and regions", () => {
   assert.equal(stellarColor(100), "#a9c4ff");
   assert.equal(lightenTowardWhite("#000000", 1), "#ffffff");
   assert.deepEqual(regionsFor([["django/db/models"], ["django/contrib/admin"], ["tests/x"]]), ["django/db", "django/contrib", "tests"]);
-});
-
-test("cypherString builds quote-safe literals", () => {
-  assert.equal(cypherString("plain"), "'plain'");
-  assert.equal(cypherString("a\\b"), "'a\\\\b'");
-  assert.equal(cypherString("it's"), `'it' + "'" + 's'`);
 });
 
 function step(id: string, via: string | null = "CALLS"): TraceStep {

@@ -152,32 +152,22 @@ def calibrate(args: argparse.Namespace) -> None:
           f"jedi DISAGREE on a correct edge: {right_disagree} of {sum(v for (label, _), v in tally.items() if label == 'correct')}")
 
 
-def _rows(conn: Any, cypher: str) -> list[list[Any]]:
-    """Every row of one read query (``execute`` returns a list of results only for several statements)."""
-    res = conn.execute(cypher)
-    if isinstance(res, list):
-        raise TypeError("one Cypher statement at a time")
-    return res.get_all()
-
-
 def grade_edges(args: argparse.Namespace) -> None:
-    import kuzu
-
-    from code_intel.db import open_database
-    from code_intel.freshness.revisions import resolve_graph
+    from code_intel.db import GraphStore
 
     oracle = Oracle(Path(args.src))
-    # A build publishes the database under <state>/graphs/<revision>/, not at the --db path itself.
-    conn = kuzu.Connection(open_database(resolve_graph(args.db), read_only=True))
+    graph = GraphStore(args.db)
+    graph.init_db(read_only=True)
     spans: dict[str, tuple[int, int]] = {}
     methods_at: dict[str, list[tuple[int, int, str]]] = {}
-    for nid, kind, fp, start, end in _rows(conn, "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] "
-                                                 "RETURN n.id, n.kind, n.file_path, n.start_line, n.end_line"):
+    for nid, kind, fp, start, end in graph.query("SELECT n.id, n.kind, n.file_path, n.start_line, n.end_line FROM "
+                                                 "CodeNode n WHERE n.kind IN ('Function', 'Method', 'Class')"):
         spans[nid] = (start or 0, end or 0)
         if kind == "Method":
             methods_at.setdefault(fp, []).append((start or 0, end or 0, nid))
     parents: dict[str, set[str]] = {}
-    for a_id, b_id in _rows(conn, "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'EXTENDS' RETURN a.id, b.id"):
+    for a_id, b_id in graph.query("SELECT a.id, b.id FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON "
+                                  "b.num = r.target WHERE r.type = 'EXTENDS'"):
         parents.setdefault(a_id, set()).add(b_id)
 
     def class_of(method_id: str) -> str:
@@ -207,14 +197,14 @@ def grade_edges(args: argparse.Namespace) -> None:
             return False
         return is_override
 
-    res = conn.execute(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' "
-        "RETURN a.id, a.file_path, b.id, b.kind, b.file_path, r.metadata"
+    calls = graph.query(
+        "SELECT a.id, a.file_path, b.id, b.kind, b.file_path, r.metadata FROM Link r JOIN CodeNode a ON a.num = "
+        "r.source JOIN CodeNode b ON b.num = r.target WHERE r.type = 'CALLS'"
     )
     tally: Counter = Counter()
     with contextlib.ExitStack() as stack:
         out = stack.enter_context(open(args.out, "w", encoding="utf-8")) if args.out else None
-        _grade_rows(res, out, tally, oracle, spans, override_check)
+        _grade_rows(calls, out, tally, oracle, spans, override_check)
     print(f"CALLS graded by jedi: {args.db}")
     _report(tally, "tier")
     a, x, d, u = (sum(v for (_, k), v in tally.items() if k == verdict) for verdict in VERDICTS)
@@ -222,10 +212,9 @@ def grade_edges(args: argparse.Namespace) -> None:
           f"precision={(a + x) / (a + x + d):.3f}" if a + x + d else "  no edges")
 
 
-def _grade_rows(res, out, tally: Counter, oracle, spans: dict, override_check) -> None:
+def _grade_rows(calls, out, tally: Counter, oracle, spans: dict, override_check) -> None:
     """Judge each CALLS row with Jedi, tally (tier, verdict), and write one JSON line per edge to ``out``."""
-    while res.has_next():
-        src_id, caller_file, dst_id, kind, callee_file, meta = res.get_next()
+    for src_id, caller_file, dst_id, kind, callee_file, meta in calls:
         meta = json.loads(meta) if meta else {}
         tier = meta.get("resolution_tier", "?")
         line = int(meta.get("source_line") or 0)

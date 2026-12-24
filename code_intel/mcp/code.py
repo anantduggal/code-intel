@@ -6,6 +6,7 @@ import functools
 import io
 import re
 import tokenize
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -27,8 +28,8 @@ _BEFORE = frozenset({"decorator", "attribute_item", "annotated_expression"})
 
 _LONGEST = 400  # characters shown of one line
 
-#: A symbol as the graph has it: a row of ``KuzuAdapter.find_node``, and the columns that are read here.
-Row = list[Any]
+#: A symbol as the graph has it: a row of ``GraphStore.find_node``, and the columns that are read here.
+Row = Sequence[Any]
 _ID, _NAME, _PATH, _LINE, _END, _DOCSTRING, _PARAMETERS = 0, 1, 3, 4, 5, 6, 11
 
 
@@ -84,8 +85,14 @@ class Source:
             node = _parsed_again(row[_ID].removeprefix(prefix), self.roots[prefix], file_path.removeprefix(prefix)) if there else None
             if node is None or node.start_line is None:
                 return None
-            row = list(row)
-            row[_LINE], row[_END], row[_DOCSTRING], row[_PARAMETERS] = node.start_line, node.end_line, node.docstring, node.parameters
+            again = list(row)
+            again[_LINE], again[_END], again[_DOCSTRING], again[_PARAMETERS] = (
+                node.start_line,
+                node.end_line,
+                node.docstring,
+                node.parameters,
+            )
+            row = again
         return row if path is None or not there or _is_certain(path.read_bytes(), path.suffix, row) else None
 
     def why_gone(self, row: Row) -> str:

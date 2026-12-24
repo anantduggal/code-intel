@@ -42,7 +42,7 @@ That command replays every Grep call in the batch's transcripts through the hook
   - in-process work: 2.6 ms at p50, 9.6 ms at p95;
   - wall time including interpreter start: 42 ms at p50 on a machine at load 29, of which about 35 ms is the start.
 
-  The hook imports only the standard library (`python -I -S`), never code_intel or Kuzu.
+  The hook imports only the standard library (`python -I -S`), never code_intel or the graph's database.
 - **Tokens:** about 250 per annotated Grep. 82% of the replayed calls got an annotation, and output is capped at
   3,000 characters.
 

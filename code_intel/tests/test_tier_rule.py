@@ -12,7 +12,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.cli_graph.queries import impact_data
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
@@ -128,7 +128,7 @@ LANGUAGES = {
 }
 
 
-def _built(tmp_path, files: dict[str, str]) -> KuzuAdapter:
+def _built(tmp_path, files: dict[str, str]) -> GraphStore:
     repo = tmp_path / "repo"
     for path, text in files.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
@@ -138,19 +138,19 @@ def _built(tmp_path, files: dict[str, str]) -> KuzuAdapter:
     db = tmp_path / "out" / "graph.db"
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
     assert result.exit_code == 0, result.output
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
     return adapter
 
 
-def _graph(tmp_path, edges: list[tuple[str, str, float]]) -> tuple[KuzuAdapter, KnowledgeGraph]:
+def _graph(tmp_path, edges: list[tuple[str, str, float]]) -> tuple[GraphStore, KnowledgeGraph]:
     """Functions named by one word each, and who calls whom."""
     graph = KnowledgeGraph()
     for name in sorted({n for a, b, _ in edges for n in (a, b)}):
         graph.add_node(Node(f"a.py:{name}:Function", name, NodeKind.FUNCTION, "a.py", start_line=1))
     for caller, target, confidence in edges:
         graph.add_edge(Edge(f"a.py:{caller}:Function", f"a.py:{target}:Function", EdgeType.CALLS, confidence))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter, graph
@@ -189,7 +189,7 @@ def test_a_constructor_is_known_by_its_edge_whatever_its_name(tmp_path, tier):
         graph.add_edge(
             Edge(source_id=ids[source], target_id=ids[target], type=EdgeType.CALLS, confidence=1.0, metadata={"resolution_tier": how})
         )
-    adapter = KuzuAdapter(tmp_path / "g.db")
+    adapter = GraphStore(tmp_path / "g.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     save_hubs(graph, tmp_path)
@@ -234,7 +234,7 @@ def test_shortcuts_saved_under_the_old_rule_are_not_used(tmp_path):
 
 
 @pytest.fixture
-def many(tmp_path) -> KuzuAdapter:
+def many(tmp_path) -> GraphStore:
     """Two direct callers; 30 sure callers of those; 5 unsure direct ones."""
     return _graph(
         tmp_path,

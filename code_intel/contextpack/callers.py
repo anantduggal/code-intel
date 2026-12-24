@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from code_intel.advanced.budget import Budget
 from code_intel.advanced.resolve import NodeInfo, describe_candidates, not_found_text, qualified_name, resolve
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import Place, places_at
 from code_intel.mcp.formatting import format_places
 from code_intel.mcp.tools.impact import _is_test_path
@@ -39,7 +39,7 @@ def _reference(path: str, name: str) -> str:
     return value if value.isprintable() else ascii(value)
 
 
-def _target(adapter: KuzuAdapter, symbol: str) -> NodeInfo:
+def _target(adapter: GraphStore, symbol: str) -> NodeInfo:
     match = resolve(adapter, symbol)
     if not match.best or match.how.startswith("nearest"):
         raise ValueError(not_found_text("target", match))
@@ -50,12 +50,11 @@ def _target(adapter: KuzuAdapter, symbol: str) -> NodeInfo:
     return match.best
 
 
-def _calls(adapter: KuzuAdapter, frontier: dict[str, int]) -> Iterator[Call]:
+def _calls(adapter: GraphStore, frontier: dict[str, int]) -> Iterator[Call]:
     # The generic impact query mixes dependency types and drops call-site metadata.
     rows = adapter.query(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-        "WHERE b.id IN $ids AND r.type = 'CALLS' AND a.kind IN ['Function', 'Method'] "
-        "RETURN a.id, a.name, a.file_path, a.start_line, a.is_test, b.id, r.confidence, r.metadata",
+        f"SELECT a.id, a.name, a.file_path, a.start_line, a.is_test, b.id, r.confidence, r.metadata FROM {LINKS} "
+        f"WHERE b.id {among('ids')} AND r.type = 'CALLS' AND a.kind IN ('Function', 'Method')",
         {"ids": list(frontier)},
     )
     for caller, name, path, start, test, parent, confidence, metadata in rows:
@@ -74,7 +73,7 @@ def _calls(adapter: KuzuAdapter, frontier: dict[str, int]) -> Iterator[Call]:
         )
 
 
-def direct_callers(adapter: KuzuAdapter, ids: list[str]) -> list[list[Call]]:
+def direct_callers(adapter: GraphStore, ids: list[str]) -> list[list[Call]]:
     """One ranked list per target, retaining shared callers and collapsing repeated calls within each list."""
     by_target: list[dict[str, Call]] = [{} for _ in ids]
     for call in _calls(adapter, {node: i for i, node in enumerate(ids)}):
@@ -84,7 +83,7 @@ def direct_callers(adapter: KuzuAdapter, ids: list[str]) -> list[list[Call]]:
     return [sorted(group.values(), key=Call.rank) for group in by_target]
 
 
-def _incoming(adapter: KuzuAdapter, frontier: dict[str, int], seen: set[str]) -> list[Call]:
+def _incoming(adapter: GraphStore, frontier: dict[str, int], seen: set[str]) -> list[Call]:
     best: dict[str, Call] = {}
     for call in sorted(_calls(adapter, frontier), key=Call.rank):
         if call.caller not in seen:
@@ -92,7 +91,7 @@ def _incoming(adapter: KuzuAdapter, frontier: dict[str, int], seen: set[str]) ->
     return list(best.values())
 
 
-def caller_pack(adapter: KuzuAdapter, symbol: str, *, depth: int, budget: int) -> str:
+def caller_pack(adapter: GraphStore, symbol: str, *, depth: int, budget: int) -> str:
     """Return a prefix of the caller tree in which every parent is present, or reject an unclear seed."""
     target = _target(adapter, symbol)
     out = Budget(budget)

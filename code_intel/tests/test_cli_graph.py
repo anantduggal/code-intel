@@ -27,9 +27,9 @@ def shop(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def adapter(shop):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    a = KuzuAdapter(shop[1])
+    a = GraphStore(shop[1])
     a.init_db(read_only=True)
     return a
 
@@ -130,11 +130,11 @@ def many_runs(tmp_path_factory):
 
 def test_the_best_of_many_definitions_is_chosen_from_all_of_them(many_runs):
     from code_intel.cli_graph.resolve import resolve
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.mcp.resolve import resolve_symbol
     from code_intel.mcp.serving import ServingGraph
 
-    with KuzuAdapter(many_runs[1]) as adapter:
+    with GraphStore(many_runs[1]) as adapter:
         adapter.init_db(read_only=True)
         for name in ("run", "RUN"):
             found = resolve(adapter, name)
@@ -147,7 +147,7 @@ def test_the_best_of_many_definitions_is_chosen_from_all_of_them(many_runs):
 
 def test_a_name_that_two_classes_have_is_not_clear_however_many_methods_share_it(tmp_path):
     from code_intel.cli_graph.resolve import resolve
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
     g = KnowledgeGraph()
     first, second = "app/one.py:Job:Class", "app/two.py:Job:Class"
@@ -156,7 +156,7 @@ def test_a_name_that_two_classes_have_is_not_clear_however_many_methods_share_it
         path, _, kind = node_id.split(":")
         g.add_node(Node(id=node_id, name="Job", kind=NodeKind(kind), file_path=path, start_line=1, end_line=2))
     load_graph_db(g, tmp_path / "graph.db")
-    with KuzuAdapter(tmp_path / "graph.db") as adapter:
+    with GraphStore(tmp_path / "graph.db") as adapter:
         adapter.init_db(read_only=True)
         found = resolve(adapter, "Job")
     assert found.node_id is None and [c["id"] for c in found.candidates[:2]] == [first, second]
@@ -276,14 +276,13 @@ def test_missing_graph_is_a_clean_error(tmp_path):
 def test_a_fully_dotted_method_path_resolves(tmp_path):
     """`pkg.mod.Class.method` is stored as `pkg.mod:Class.method`; the split point is found, the package may be left out."""
     from code_intel.cli_graph.resolve import resolve
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
 
     files = {"src/shop/__init__.py": "", "src/shop/cart.py": "class Cart:\n    def add_item(self, x):\n        return x\n"}
     root = write_repo(tmp_path / "repo", files)
-    a = KuzuAdapter(tmp_path / "g.db")
+    a = GraphStore(tmp_path / "g.db")
     a.init_db()
-    a.drop_and_recreate()
     a.bulk_load(build_python_graph(root, files))
     want = "src/shop/cart.py:Cart.add_item:Method"
     for typed in ("Cart.add_item", "src.shop.cart.Cart.add_item", "shop.cart.Cart.add_item"):

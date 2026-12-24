@@ -13,7 +13,7 @@ Signals, strongest first:
 3. **Names.** Tests named after the target (``test_parse_args`` for ``parse_args``), for tests no path reached.
    A low score, and labelled, because a name match is a guess.
 
-The graph is read through a :class:`~code_intel.advanced.graphview.GraphView`: the Kuzu database, or the in-memory
+The graph is read through a :class:`~code_intel.advanced.graphview.GraphView`: the stored graph, or the in-memory
 graph ``code-intel review`` builds for each side of a change.
 
 A test is a test function or method (``test*`` / ``Test*``) in test code; in TS/JS the test file itself (``it`` /
@@ -48,7 +48,7 @@ from code_intel.advanced.resolve import (
 )
 from code_intel.advanced.trace import EdgeInfo
 from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from pipeline.py_imports import bound_by
 from search.text_repr import resolve_source_path
@@ -154,7 +154,7 @@ _RUST_TEST_ATTR = re.compile(r"^(?:[\w:]+::)?(?:test|rstest|test_case|quickcheck
 _GO_TEST = re.compile(r"^Test(?![a-z])")
 
 
-def rust_tests(graph: GraphView | KuzuAdapter, ids: list[str] | None = None) -> set[str]:
+def rust_tests(graph: GraphView | GraphStore, ids: list[str] | None = None) -> set[str]:
     """Ids of Rust functions with a test attribute (``#[test]``, ``#[tokio::test]``, ``#[rstest]``, ...)."""
     wanted = set(ids) if ids is not None else None
     return {nid for nid, attrs in as_view(graph).rust_attrs().items() if (wanted is None or nid in wanted) and is_rust_test(attrs)}
@@ -589,7 +589,7 @@ _Best = dict[_State, tuple[int, float, str]]  # state -> (depth, path confidence
 
 
 def dependents(
-    graph: GraphView | KuzuAdapter,
+    graph: GraphView | GraphStore,
     seeds: set[str],
     max_depth: int,
     roots: dict[str, Path] | None = None,
@@ -685,7 +685,7 @@ def _relax(
 
     ``start``: the frontier's confidences, read as this level began. A frontier node can be reached again in the same level, along a better
     path; reading its new confidence would make the result depend on the order the store returns edges in (on
-    click's review graph, Kuzu and the in-memory graph then scored 149 of 365 selections differently).
+    click's review graph, the database and the in-memory graph then scored 149 of 365 selections differently).
     """
     reached: set[_State] = set()
     for src, dst, info in edges:
@@ -800,7 +800,7 @@ def _members(view: GraphView, node: NodeInfo) -> list[str]:
 
 
 def select_tests(
-    graph: GraphView | KuzuAdapter,
+    graph: GraphView | GraphStore,
     targets: list[NodeInfo],
     *,
     max_depth: int = DEFAULT_MAX_DEPTH,
@@ -809,7 +809,7 @@ def select_tests(
 ) -> list[SelectedTest]:
     """Ranked tests for ``targets`` (each test once, at its best signal): a one-off :class:`Selector`'s answer.
 
-    ``graph``: the Kuzu adapter, or any :class:`~code_intel.advanced.graphview.GraphView` (``MemoryView`` over the
+    ``graph``: the store, or any :class:`~code_intel.advanced.graphview.GraphView` (``MemoryView`` over the
     in-memory graph of a review). The source, from ``roots`` (graph path prefix -> folder) or ``read_text`` (graph
     path -> text), lets the search read class names in code and calls on fixture objects. Without it, Python files
     fall back to the name reads the build stores, and fixture-object calls are skipped.
@@ -830,7 +830,7 @@ class Selector:
     graph, and answers as :func:`select_tests` does. Keep one per graph snapshot: kept text is not read again.
     """
 
-    def __init__(self, graph: GraphView | KuzuAdapter, *, roots: dict[str, Path] | None = None, read_text: ReadText | None = None) -> None:
+    def __init__(self, graph: GraphView | GraphStore, *, roots: dict[str, Path] | None = None, read_text: ReadText | None = None) -> None:
         self.view = as_view(graph)
         self.source = Source(roots, read_text)
         self._mentions = _Mentions(self.view, self.source)
@@ -1075,7 +1075,7 @@ def _diff_targets(view: GraphView, repo: Path, spec: str | None) -> tuple[list[N
 
 
 def tests_for(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     target: str | None = None,
     *,
     diff: str | None = None,

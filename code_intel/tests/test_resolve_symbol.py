@@ -26,8 +26,8 @@ class Adapter:
         self.asked.append(("find_node", node_id))
         return (node_id,) if node_id in self.known else None
 
-    def query(self, cypher: str, params: dict[str, Any]) -> list[list[str]]:
-        self.asked.append(("query", cypher, params))
+    def query(self, sql: str, params: dict[str, Any]) -> list[list[str]]:
+        self.asked.append(("query", sql, params))
         return [[r] for r in self.rows]
 
 
@@ -267,7 +267,7 @@ def test_without_an_index_the_database_is_asked_for_the_name_as_typed() -> None:
     assert resolve_symbol("Total", adapter, None) == Resolution("a.py:Total:Function")
     assert adapter.asked[1] == (
         "query",
-        "MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id",
+        "SELECT id FROM CodeNode WHERE name = :q AND kind <> 'File' ORDER BY id",
         {"q": "Total"},
     )
 

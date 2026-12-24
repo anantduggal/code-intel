@@ -6,13 +6,9 @@ import asyncio
 import json
 from pathlib import Path
 
-import pytest
-
 from code_intel.mcp.flagged import DIVIDER, ENV, TOP, Flagged
-from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
+from code_intel.tests.mcp_fixture import build_mcp_db
 from search.symbols import SymbolEntry, SymbolIndex
-
-pytestmark = pytest.mark.usefixtures("release_databases")
 
 #: f2 flags apply_discount (shop/cart.py:10-14) and a call site inside checkout (shop/checkout.py:3-7), 4 lines below
 #: checkout's first line; f1 flags a place no reply here names.

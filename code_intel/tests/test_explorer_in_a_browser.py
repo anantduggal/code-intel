@@ -21,7 +21,7 @@ import uvicorn
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_serve_app
 from code_intel.tests import browser
 from code_intel.tests.browser import Browser, Page
@@ -182,10 +182,10 @@ def test_a_browser_that_nobody_can_talk_to_is_ended(tmp_path: Path, monkeypatch:
 
 def _flagged(db: Path) -> list[tuple[str, str]]:
     """Name and status of what the build flagged, counted node by node."""
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
     try:
-        rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Class', 'Method'] RETURN n.name, n.metadata")
+        rows = adapter.query("SELECT name, metadata FROM CodeNode WHERE kind IN ('Function', 'Class', 'Method')")
     finally:
         adapter.close()
     known = [(name, json.loads(metadata or "{}")) for name, metadata in rows]

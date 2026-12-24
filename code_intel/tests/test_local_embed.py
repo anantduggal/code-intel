@@ -144,13 +144,13 @@ def test_hybrid_engine_with_local_semantic(shop):
 
 
 def test_server_prefers_the_local_index(shop, monkeypatch):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.explorer.app import create_mcp_server
 
     root, index_dir, graph = shop
     embedder = _embedder()
     _index(root, graph, index_dir, embedder)
-    with KuzuAdapter(index_dir / "graph.db") as w:
+    with GraphStore(index_dir / "graph.db") as w:
         w.init_db()
         w.bulk_load(graph)
     monkeypatch.setattr(local_embed, "load_local_embedder", lambda env=None: embedder)
@@ -168,7 +168,7 @@ def test_a_question_goes_to_gemini_only_where_the_local_model_is_off(shop, monke
     leaves the search to the Gemini index, as in a graph that was built with ``off``."""
     import asyncio
 
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.explorer import app
     from search.embeddings import EmbeddingIndex
 
@@ -177,7 +177,7 @@ def test_a_question_goes_to_gemini_only_where_the_local_model_is_off(shop, monke
     _index(root, graph, index_dir, embedder)
     ids = embeddable_ids(graph)
     EmbeddingIndex(doc_ids=ids, matrix=np.eye(len(ids), DIM, dtype=np.float32)).save(index_dir / "embedding_index")
-    with KuzuAdapter(index_dir / "graph.db") as w:
+    with GraphStore(index_dir / "graph.db") as w:
         w.init_db()
         w.bulk_load(graph)
     asked: list[str] = []

@@ -60,7 +60,7 @@ def free_port(port: int) -> int | None:
 
 @click.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on (the next ones are tried if busy)")
-@click.option("--db", default=".code-intel/graph.db", show_default=True, help="Path to KuzuDB database")
+@click.option("--db", default=".code-intel/graph.db", show_default=True, help="Path to the graph database")
 @click.option("--no-browser", is_flag=True, default=False, help="Print the URL without opening a browser")
 @click.option(
     "--changes",

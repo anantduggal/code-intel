@@ -197,16 +197,17 @@ def _write_outputs(
 ) -> None:
     """What a single build writes, with the same calls and options, plus ``workspace.json``, which maps each mount back
     to its repository. code_intel/tests/test_workspace_build.py checks the file list against a single build's."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from search.bm25 import build_bm25_index
     from search.build import write_search_indexes
     from search.text_repr import generate_text_representations
 
     output_dir = db_path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
-    log("Saving to KuzuDB...")
-    adapter = KuzuAdapter(db_path)
-    adapter.drop_and_recreate()
+    log("Saving the graph...")
+    db_path.unlink(missing_ok=True)  # in the staging folder: a copy of the graph before
+    adapter = GraphStore(db_path)
+    adapter.init_db()
     adapter.bulk_load(graph)
     log("Serializing graph pickle...")
     pickle_checksum = KnowledgeGraph.serialize(graph, symtab, output_dir / "graph.pickle")

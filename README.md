@@ -27,7 +27,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **Precise mode:** `build --scip index.scip` lays a SCIP index's calls over the graph, site by site, where only
   types tell the target. On the PyCG micro-benchmark, CALLS recall goes from 0.406 to 0.463 and precision from 0.887
   to 0.877 (`eval/precise_mode.py pycg`). Without `--scip` nothing changes ([Precise mode](docs/precise-mode.md)).
-- **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
+- **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `sql`), to keep tool
   definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
   history behind a symbol), `tests_for` (the tests that exercise a symbol or a diff), `overview` (the shape of a
   folder, file or community), `changes` (what changed lately, in and around a symbol, file or folder) and more are
@@ -129,7 +129,7 @@ Each core tool takes a symbol name or an id. Each answers in plain text, or fail
 | `callers` | Who calls X? Direct callers with file:line |
 | `context` | Tell me about X, or X, Y, Z: the code as the file is now, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |
-| `cypher` | Any other question about the graph: read-only Cypher (MATCH ... RETURN only) |
+| `sql` | Any other question about the graph: one read-only SELECT |
 
 More tools are opt-in. Set `CODE_INTEL_TOOLS=all`, or name some, e.g. `CODE_INTEL_TOOLS=core,dead_code,coupling`.
 These keep the optional `scope` parameter (`fe` / `be` / null).

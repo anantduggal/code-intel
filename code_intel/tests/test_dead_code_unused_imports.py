@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.dead_code import dead_code_data
 from code_intel.tests.graph_fixture import build_python_graph
@@ -270,7 +270,7 @@ def test_imports_in_a_package_init_are_not_reported(tmp_path: Path) -> None:
 
 def test_dead_code_data_lists_dead_imports_with_the_symbols(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path / "repo", {"shop/cart.py": "import json\n\n\ndef _unused():\n    return 1\n"})
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     data = dead_code_data(db)

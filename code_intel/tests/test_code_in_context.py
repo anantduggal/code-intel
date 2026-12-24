@@ -9,16 +9,13 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.mcp.code import Source
 from code_intel.mcp.tools.context import format_context
 from code_intel.tests.graph_fixture import build_graph
-from code_intel.tests.mcp_fixture import release_databases  # noqa: F401
 from search.build import load_source_roots
-
-pytestmark = pytest.mark.usefixtures("release_databases")
 
 PRICE = '''import functools
 
@@ -70,9 +67,9 @@ def ask(shop: Path, symbol: str, **more: list[str]) -> str:
 def ask_as_built(shop: Path, symbol: str) -> str:
     """The answer from the graph as it was before an edit. A server brings its graph up to date first, as far as a file can be read."""
     path = resolve_graph(shop / "out" / "graph.db")
-    with contextlib.closing(KuzuAdapter(path)) as adapter:
+    with contextlib.closing(GraphStore(path)) as adapter:
         adapter.init_db(read_only=True)
-        ids = [row[0] for row in adapter.query("MATCH (n:CodeNode) RETURN n.id")]
+        ids = [row[0] for row in adapter.query("SELECT id FROM CodeNode")]
         node_id = next(i for i in ids if i == symbol or i.rsplit(":", 1)[0].split(":", 1)[-1] == symbol)
         source = Source(load_source_roots(graph_dir(path), shop / "repo"), graph_dir(path))
         return format_context(node_id, adapter, "", include_hints=False, include=["code", "callers", "callees"], source=source)

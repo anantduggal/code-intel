@@ -82,6 +82,8 @@ export interface NodeConnection {
   name: string;
   kind: string;
   file_path: string;
+  /** The places of its calls, in the file of the one who calls. */
+  called_at?: Place[];
 }
 
 export interface NodeInfo {

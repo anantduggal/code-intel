@@ -17,13 +17,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, Protocol, TypedDict
+from typing import Any, NamedTuple, NotRequired, Protocol, TypedDict
 
 from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import KnowledgeGraph
-
-if TYPE_CHECKING:
-    from code_intel.db import KuzuAdapter
 
 DISPATCHES = "dispatches"
 #: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
@@ -183,19 +181,19 @@ class Dependents:
 class StoredFits:
     """:class:`Fits` of the database."""
 
-    def __init__(self, adapter: KuzuAdapter) -> None:
+    def __init__(self, adapter: GraphStore) -> None:
         self._query = adapter.query
 
     def marks(self, ids: Collection[str]) -> dict[str, str]:
         """See :meth:`Fits.marks`."""
-        rows = self._query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": list(ids)})
+        rows = self._query(f"SELECT id, metadata FROM CodeNode WHERE id {among('ids')}", {"ids": list(ids)})
         return {i: mark for i, metadata in rows if (mark := _mark(metadata))}
 
     def implements(self, ids: Collection[str], *, into: bool) -> list[Fit]:
         """See :meth:`Fits.implements`."""
-        rows = self._query(  # asking the database for the mark (CONTAINS) made this query three times as slow
-            f"MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE {'b' if into else 'a'}.id IN $ids "
-            "AND r.type = 'IMPLEMENTS' RETURN a.id, b.id, a.metadata, b.metadata, r.confidence",
+        rows = self._query(
+            f"SELECT a.id, b.id, a.metadata, b.metadata, r.confidence FROM {LINKS} WHERE {'b' if into else 'a'}.id {among('ids')} "
+            "AND r.type = 'IMPLEMENTS'",
             {"ids": list(ids)},
         )
         return [Fit(a, b, _mark(of_a) == b, sure if sure is not None else MAY_RUN) for a, b, of_a, of_b, sure in rows if _mark(of_b)]

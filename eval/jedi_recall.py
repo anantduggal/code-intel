@@ -59,16 +59,18 @@ def _shape(fn) -> str:
 
 
 def _load_graph(db: str):
-    from code_intel.db import KuzuAdapter  # opens through open_database (bounded address-space reservation)
+    from code_intel.db import GraphStore
 
-    graph = KuzuAdapter(db)
+    graph = GraphStore(db)
     graph.init_db(read_only=True)
     try:
         nodes = graph.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'File'] "
-            "RETURN n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line"
+            "SELECT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line FROM CodeNode n WHERE n.kind IN "
+            "('Function', 'Method', 'Class', 'File')"
         )
-        calls = graph.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' RETURN a.id, b.id")
+        calls = graph.query(
+            "SELECT a.id, b.id FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target WHERE r.type = 'CALLS'"
+        )
     finally:
         graph.close()
     by_file: dict[str, list[tuple[int, int, str, str, str]]] = defaultdict(list)

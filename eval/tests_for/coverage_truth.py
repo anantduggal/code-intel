@@ -32,7 +32,7 @@ from code_intel.advanced.tests_for import (
     runner_id,
     tests_for,
 )
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 
 DIRECT = {"calls", "fixture", "fixture call", "is the test"}
 NAMES = {"name", "file", "imports"}
@@ -42,13 +42,13 @@ def norm(ctx: str) -> str:
     return re.sub(r"\[.*\]$", "", ctx.split("|", 1)[0])
 
 
-def truth_sets(a: KuzuAdapter, root: Path, cov: Path, prefix: str) -> tuple[dict[str, set[str]], set[str]]:
+def truth_sets(a: GraphStore, root: Path, cov: Path, prefix: str) -> tuple[dict[str, set[str]], set[str]]:
     data = CoverageData(basename=str(cov))
     data.read()
     # pytest writes a context's file relative to its rootdir (rich: "test_align.py::..."); map it onto the
     # repository path the graph uses ("tests/test_align.py::...") by a unique path suffix.
-    test_files = [r[0] for r in a.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.is_test RETURN n.file_path")]
-    test_files += [r[0] for r in a.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path CONTAINS 'test' RETURN n.file_path")]
+    test_files = [r[0] for r in a.query("SELECT n.file_path FROM CodeNode n WHERE n.kind = 'File' AND n.is_test")]
+    test_files += [r[0] for r in a.query("SELECT n.file_path FROM CodeNode n WHERE n.kind = 'File' AND instr(n.file_path, 'test') > 0")]
     fix_cache: dict[str, str] = {}
 
     def fix(ctx_id: str) -> str:
@@ -74,7 +74,7 @@ def truth_sets(a: KuzuAdapter, root: Path, cov: Path, prefix: str) -> tuple[dict
             if tests:
                 lines[ln] = tests
         by_file[rel] = lines
-    rows = a.query("MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method'] AND n.file_path STARTS WITH $p RETURN n.id", {"p": prefix})
+    rows = a.query("SELECT n.id FROM CodeNode n WHERE n.kind IN ('Function', 'Method') AND starts_with(n.file_path, :p)", {"p": prefix})
     funcs = node_infos(a, [r[0] for r in rows])
     per_file: dict[str, list] = {}
     for f in funcs.values():
@@ -99,7 +99,7 @@ def truth_sets(a: KuzuAdapter, root: Path, cov: Path, prefix: str) -> tuple[dict
     return truth, all_tests
 
 
-def calls_only_baseline(a: KuzuAdapter, fid: str, infos_cache: dict, depth: int = 4) -> set[str]:
+def calls_only_baseline(a: GraphStore, fid: str, infos_cache: dict, depth: int = 4) -> set[str]:
     """Reverse CALLS search to ``depth`` hops through any caller, collecting test functions (review's rule)."""
     found: set[str] = set()
     seen = {fid}
@@ -111,7 +111,9 @@ def calls_only_baseline(a: KuzuAdapter, fid: str, infos_cache: dict, depth: int 
         callers = [
             r[0]
             for r in a.query(
-                "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id = $id AND r.type = 'CALLS' RETURN s.id", {"id": cur}
+                "SELECT s.id FROM Link r JOIN CodeNode s ON s.num = r.source JOIN CodeNode t ON t.num = r.target WHERE "
+                "t.id = :id AND r.type = 'CALLS'",
+                {"id": cur},
             )
         ]
         new = [c for c in callers if c not in seen]
@@ -129,7 +131,7 @@ def calls_only_baseline(a: KuzuAdapter, fid: str, infos_cache: dict, depth: int 
 
 def main() -> None:
     db, root, cov, prefix, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5])
-    a = KuzuAdapter(db)
+    a = GraphStore(db)
     a.init_db(read_only=True)
     truth, all_tests = truth_sets(a, root, cov, prefix)
     n_suite = len(all_tests)

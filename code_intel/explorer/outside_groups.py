@@ -6,8 +6,7 @@ while there is room, else the files that hold them, else folders, of which the l
 Whatever the size, each definition is in a star or in a node that is drawn, and a node that stands for files can be asked for
 what is in them, down to the names.
 
-Why a module and not cypher from the page: the choice between the three needs all definitions at once, and the bridge gives
-the page at most 1,000 rows a query.
+Why the server and not the page: the choice between the three needs all definitions at once.
 """
 
 from __future__ import annotations
@@ -21,25 +20,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from code_intel.constants import SCOPE_KINDS, EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, among, by_place
+from code_intel.explorer.page import STRUCTURAL
 from code_intel.freshness.revisions import graph_dir
-
-#: The links that are drawn: between code and code (STRUCTURAL_EDGES of the page's useGraphData.ts).
-DRAWN_LINKS = (
-    EdgeType.CALLS,
-    EdgeType.IMPORTS,
-    EdgeType.EXTENDS,
-    EdgeType.IMPLEMENTS,
-    EdgeType.USES_TYPE,
-    EdgeType.RENDERS,
-    EdgeType.USES_HOOK,
-    EdgeType.ROUTES_TO,
-    EdgeType.CALLS_ENDPOINT,
-)
 
 
 def outside_groups(
-    adapter: KuzuAdapter, repo: Path, state_dir: Path, min_members: int, room: int, inside: Collection[str] = ()
+    store: GraphStore, repo: Path, state_dir: Path, min_members: int, room: int, inside: Collection[str] = ()
 ) -> dict[str, Any]:
     """The nodes and links to draw beside the communities of ``min_members`` and more, at most ``room`` nodes.
 
@@ -47,28 +34,19 @@ def outside_groups(
     ``count`` is how many definitions they stand for, each node's ``count`` its own share. ``looked_at`` is there only for a
     graph without any definition: what the build of ``repo`` had before it, so that the page can say why nothing came of it.
     """
-    found = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN $kinds RETURN n.id, n.name, n.kind, n.file_path, n.start_line ORDER BY n.file_path, n.start_line, n.id",
+    found = store.query(
+        f"SELECT id, name, kind, file_path, start_line FROM CodeNode WHERE kind {among('kinds')} ORDER BY {by_place()}",
         {"kinds": sorted(SCOPE_KINDS)},
     )
-    group_of = dict(
-        adapter.query(
-            "MATCH (m:CodeNode)-[r:CodeRelation]->(c:CodeNode) WHERE r.type = $type RETURN m.id, c.id", {"type": EdgeType.MEMBER_OF}
-        )
-    )
+    group_of = dict(store.query(f"SELECT a.id, b.id FROM {LINKS} WHERE r.type = 'MEMBER_OF'"))
     sizes = Counter(group_of.values())
     wanted = set(inside)
     outside = [row for row in found if sizes[group_of.get(row[0], "")] < min_members and (not wanted or row[3] in wanted)]
-    by_file: dict[str, list[list[Any]]] = defaultdict(list)
+    by_file: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
     for row in outside:
         by_file[row[3]].append(row)
 
-    places = {
-        path: node_id
-        for node_id, path in adapter.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN $kinds RETURN n.id, n.file_path", {"kinds": [NodeKind.FILE, NodeKind.FOLDER]}
-        )
-    }
+    places = dict(store.query("SELECT file_path, id FROM CodeNode WHERE kind IN ('File', 'Folder')"))
     named = len(by_file) == 1 or len(outside) + len(by_file) <= room
     parts = (
         {path: [path] for path in by_file}
@@ -104,9 +82,7 @@ def outside_groups(
         drawn_as |= {row[0]: row[0] for row in outside}
     drawn_as |= {member: group for member, group in group_of.items() if sizes[group] >= min_members}
     beside = {node["id"] for node in nodes}
-    for source, target, kind in adapter.query(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type IN $types RETURN a.id, b.id, r.type", {"types": list(DRAWN_LINKS)}
-    ):
+    for source, target, kind in store.query(f"SELECT a.id, b.id, r.type FROM {LINKS} WHERE r.type {among('types')}", {"types": STRUCTURAL}):
         a, b = drawn_as.get(source), drawn_as.get(target)
         if a and b and a != b and (a in beside or b in beside):  # between two stars: the page's own query
             links[a, b, kind] += 1
@@ -114,7 +90,7 @@ def outside_groups(
         "count": len(outside),
         "nodes": nodes,
         "edges": [{"source": a, "target": b, "type": kind, "weight": n} for (a, b, kind), n in sorted(links.items())],
-        "looked_at": None if found else looked_at(adapter, repo, state_dir),
+        "looked_at": None if found else looked_at(store, repo, state_dir),
     }
 
 
@@ -153,7 +129,7 @@ def folders_that_fit(counts: dict[str, int], room: int) -> dict[str, list[str]]:
     return parts
 
 
-def looked_at(adapter: KuzuAdapter, repo: Path, state_dir: Path) -> dict[str, Any]:
+def looked_at(store: GraphStore, repo: Path, state_dir: Path) -> dict[str, Any]:
     """What a build without a definition had before it: the project's files by ending, how many files of code it read and how many
     it skipped, and what git ignores, without the graph's own folder *state_dir*. The graph itself has no node for a file of text."""
     from pipeline.languages import load_plugins
@@ -166,8 +142,8 @@ def looked_at(adapter: KuzuAdapter, repo: Path, state_dir: Path) -> dict[str, An
     try:
         files, ignored = foreign(scanner.files(repo)), sorted(foreign(scanner.ignored(repo)))
     except (OSError, subprocess.CalledProcessError):  # no repository here (any more): what the graph has
-        files = [path for (path,) in adapter.query("MATCH (n:CodeNode) WHERE n.kind = $kind RETURN n.file_path", {"kind": NodeKind.FILE})]
-    manifest = graph_dir(Path(adapter.path)) / "manifest.json"
+        files = [path for (path,) in store.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")]
+    manifest = graph_dir(Path(store.path)) / "manifest.json"
     record = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
     plugins = [plugin for plugin in load_plugins() if plugin.available()]
     off = set(record.get("languages_off") or ())
@@ -178,7 +154,7 @@ def looked_at(adapter: KuzuAdapter, repo: Path, state_dir: Path) -> dict[str, An
         "read": len(read),
         "skipped": len(code) - len(read),
         "endings": Counter(PurePosixPath(path).suffix or PurePosixPath(path).name for path in files).most_common(),
-        "constants": adapter.query("MATCH (n:CodeNode) WHERE n.kind = $kind RETURN count(n)", {"kind": NodeKind.CONSTANT})[0][0],
+        "constants": store.query("SELECT count(*) FROM CodeNode WHERE kind = 'Constant'")[0][0],
         "ignored": ignored,
         "languages": sorted(plugin.display_name or plugin.id for plugin in plugins if plugin.id not in off),
         "languages_off": sorted(plugin.display_name or plugin.id for plugin in plugins if plugin.id in off),

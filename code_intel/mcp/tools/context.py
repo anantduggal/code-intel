@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, by_place, surest_first
 from code_intel.dispatch import called_through
 from code_intel.graph import Place, joined_places, places_at, sure_places
 from code_intel.mcp.code import Source
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 #: Docstring characters shown; the rest is summarised as "(+N chars)" (a long docstring buried the callers).
 _DOCSTRING_CHARS = 600
 
-# KuzuAdapter.find_node returns n.* columns in this order:
+# GraphStore.find_node returns n.* columns in this order:
 _COL_ID = 0
 _COL_NAME = 1
 _COL_KIND = 2
@@ -62,7 +62,7 @@ _SHARE = 1_000  # of them each of several symbols has in one answer, whatever th
 
 def format_context(
     symbol_id: str,
-    adapter: KuzuAdapter | ServingGraph,
+    adapter: GraphStore | ServingGraph,
     staleness_header: str,
     include_hints: bool = True,
     include: list[str] | None = None,
@@ -74,7 +74,7 @@ def format_context(
 
     Args:
         symbol_id: The composite node ID (``file_path:name:kind``).
-        adapter: KuzuAdapter for Cypher queries.
+        adapter: The stored graph.
         staleness_header: Pre-formatted staleness warning (may be empty).
         include_hints: Include the Next Steps hint section (default True).
         include: Sections to expand. None = compact overview with counts only.
@@ -164,7 +164,7 @@ def about_each(names: list[str], about: Callable[[str, int], str], *, alone: boo
     return "\n\n---\n\n".join(told)
 
 
-def _identity(row: list[Any], code: list[str]) -> list[str]:
+def _identity(row: Sequence[Any], code: list[str]) -> list[str]:
     """The symbol's name, kind and location, its signature, and its docstring cut to ``_DOCSTRING_CHARS``; the last two only
     where the ``code`` below does not show them."""
     start_line, docstring = row[_COL_START_LINE], "" if _holds(code, row[_COL_DOCSTRING]) else row[_COL_DOCSTRING]
@@ -232,7 +232,7 @@ def _type_bullet(used_type: dict[str, Any]) -> str:
 
 
 def _community_section(
-    adapter: KuzuAdapter | ServingGraph, symbol_id: str, member_of: list[dict[str, Any]], expanded: bool
+    adapter: GraphStore | ServingGraph, symbol_id: str, member_of: list[dict[str, Any]], expanded: bool
 ) -> list[str]:
     """The symbol's community: its name and peer count when compact; expanded, its metadata (its size, when that is a
     number) and its top peers. Reads the peers from the graph (Q4)."""
@@ -270,7 +270,7 @@ def _guidance_section(file_path: str, source_roots: dict[str, Path]) -> list[str
 
 
 def _query_callers_callees(
-    adapter: KuzuAdapter, symbol_id: str, limit: int, scope: ScopeType = None
+    adapter: GraphStore, symbol_id: str, limit: int, scope: ScopeType = None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Q2: Fetch callers and callees in a single UNION ALL query.
 
@@ -279,23 +279,18 @@ def _query_callers_callees(
 
     When ``scope`` is set, only callers/callees matching the repo scope are returned.
     """
-    caller_clause, caller_params = build_scope_clause("caller", scope, param_name="scope_caller")
-    callee_clause, callee_params = build_scope_clause("callee", scope, param_name="scope_callee")
-    cypher = (
-        "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-        f"WHERE target.id = $sid AND r.type = 'CALLS'{caller_clause} "
-        "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, r.confidence, 'caller', r.metadata "
-        "ORDER BY r.confidence DESC, caller.file_path, caller.start_line, caller.id LIMIT $lim "
-        "UNION ALL "
-        "MATCH (source:CodeNode)-[r2:CodeRelation]->(callee:CodeNode) "
-        f"WHERE source.id = $sid AND r2.type = 'CALLS'{callee_clause} "
-        "RETURN callee.id, callee.name, callee.kind, callee.file_path, callee.start_line, r2.confidence, 'callee', r2.metadata "
-        "ORDER BY r2.confidence DESC, callee.file_path, callee.start_line, callee.id LIMIT $lim"
+    caller_clause, caller_params = build_scope_clause("a", scope, param_name="scope_caller")
+    callee_clause, callee_params = build_scope_clause("b", scope, param_name="scope_callee")
+    sql = (
+        "SELECT * FROM (SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, 'caller', r.metadata "
+        f"FROM {LINKS} WHERE b.id = :sid AND r.type = 'CALLS'{caller_clause} ORDER BY {surest_first('a')} LIMIT :lim) "
+        "UNION ALL SELECT * FROM (SELECT b.id, b.name, b.kind, b.file_path, b.start_line, r.confidence, 'callee', r.metadata "
+        f"FROM {LINKS} WHERE a.id = :sid AND r.type = 'CALLS'{callee_clause} ORDER BY {surest_first('b')} LIMIT :lim)"
     )
     params: dict[str, Any] = {"sid": symbol_id, "lim": limit}
     params.update(caller_params)
     params.update(callee_params)
-    rows = adapter.query(cypher, params)
+    rows = adapter.query(sql, params)
 
     callers: list[dict[str, Any]] = []
     callees: list[dict[str, Any]] = []
@@ -318,7 +313,7 @@ def _query_callers_callees(
 
 
 def _query_outgoing_edges(
-    adapter: KuzuAdapter | ServingGraph, symbol_id: str, scope: ScopeType = None
+    adapter: GraphStore | ServingGraph, symbol_id: str, scope: ScopeType = None
 ) -> dict[str, list[dict[str, Any]]]:
     """Q3: Fetch all outgoing non-CALLS edges in a single query.
 
@@ -329,16 +324,14 @@ def _query_outgoing_edges(
     """
     if isinstance(adapter, ServingGraph):
         return adapter.relations(symbol_id, scope)
-    scope_clause, scope_params = build_scope_clause("other", scope)
-    cypher = (
-        "MATCH (sym:CodeNode)-[r:CodeRelation]->(other:CodeNode) "
-        f"WHERE sym.id = $sid AND r.type <> 'CALLS'{scope_clause} "
-        "RETURN other.id, other.name, other.kind, other.file_path, r.type, other.metadata "
-        "ORDER BY r.type, other.file_path, other.start_line, other.id"
+    scope_clause, scope_params = build_scope_clause("b", scope)
+    sql = (
+        f"SELECT b.id, b.name, b.kind, b.file_path, r.type, b.metadata FROM {LINKS} "
+        f"WHERE a.id = :sid AND r.type <> 'CALLS'{scope_clause} ORDER BY r.type, {by_place('b')}"
     )
     params: dict[str, Any] = {"sid": symbol_id}
     params.update(scope_params)
-    rows = adapter.query(cypher, params)
+    rows = adapter.query(sql, params)
 
     result: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
@@ -356,48 +349,42 @@ def _query_outgoing_edges(
     return result
 
 
-def _query_incoming_heritage(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[dict[str, Any]]:
+def _query_incoming_heritage(adapter: GraphStore | ServingGraph, symbol_id: str) -> list[dict[str, Any]]:
     """Q3b: Fetch incoming EXTENDS/IMPLEMENTS edges (heritage children)."""
     if isinstance(adapter, ServingGraph):
         return adapter.children(symbol_id)
-    cypher = (
-        "MATCH (child:CodeNode)-[r:CodeRelation]->(sym:CodeNode) "
-        "WHERE sym.id = $sid AND (r.type = 'EXTENDS' OR r.type = 'IMPLEMENTS') "
-        "RETURN child.id, child.name, child.kind, r.type "
-        "ORDER BY r.type, child.file_path, child.start_line, child.id"
+    sql = (
+        f"SELECT a.id, a.name, a.kind, r.type FROM {LINKS} "
+        f"WHERE b.id = :sid AND r.type IN ('EXTENDS', 'IMPLEMENTS') ORDER BY r.type, {by_place('a')}"
     )
-    rows = adapter.query(cypher, {"sid": symbol_id})
+    rows = adapter.query(sql, {"sid": symbol_id})
     return [{"id": r[0], "name": r[1], "kind": r[2], "rel_type": r[3]} for r in rows]
 
 
 def _query_community_peers(
-    adapter: KuzuAdapter | ServingGraph, comm_id: str, symbol_id: str, limit: int
+    adapter: GraphStore | ServingGraph, comm_id: str, symbol_id: str, limit: int
 ) -> list[dict[str, Any]]:
     """Q4 (conditional): Fetch community peers, excluding the target symbol."""
     if isinstance(adapter, ServingGraph):
         return adapter.peers(comm_id, symbol_id, limit)
-    cypher = (
-        "MATCH (peer:CodeNode)-[r:CodeRelation]->(comm:CodeNode) "
-        "WHERE comm.id = $cid AND r.type = 'MEMBER_OF' AND peer.id <> $sid "
-        "RETURN peer.id, peer.name, peer.kind, peer.file_path "
-        "ORDER BY peer.file_path, peer.start_line, peer.id LIMIT $lim"
+    sql = (
+        f"SELECT a.id, a.name, a.kind, a.file_path FROM {LINKS} "
+        f"WHERE b.id = :cid AND r.type = 'MEMBER_OF' AND a.id <> :sid ORDER BY {by_place('a')} LIMIT :lim"
     )
-    rows = adapter.query(cypher, {"cid": comm_id, "sid": symbol_id, "lim": limit})
+    rows = adapter.query(sql, {"cid": comm_id, "sid": symbol_id, "lim": limit})
     return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3]} for r in rows]
 
 
-def _count_callers_callees(adapter: KuzuAdapter, symbol_id: str, scope: ScopeType = None) -> tuple[int, int]:
+def _count_callers_callees(adapter: GraphStore, symbol_id: str, scope: ScopeType = None) -> tuple[int, int]:
     """True numbers of distinct callers and callees (the lists themselves are capped at the top N)."""
-    caller_clause, caller_params = build_scope_clause("caller", scope, param_name="scope_caller")
-    callee_clause, callee_params = build_scope_clause("callee", scope, param_name="scope_callee")
+    caller_clause, caller_params = build_scope_clause("a", scope, param_name="scope_caller")
+    callee_clause, callee_params = build_scope_clause("b", scope, param_name="scope_callee")
     n_callers = adapter.query(
-        "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-        f"WHERE target.id = $sid AND r.type = 'CALLS'{caller_clause} RETURN count(DISTINCT caller.id)",
+        f"SELECT count(DISTINCT a.id) FROM {LINKS} WHERE b.id = :sid AND r.type = 'CALLS'{caller_clause}",
         {"sid": symbol_id, **caller_params},
     )[0][0]
     n_callees = adapter.query(
-        "MATCH (source:CodeNode)-[r:CodeRelation]->(callee:CodeNode) "
-        f"WHERE source.id = $sid AND r.type = 'CALLS'{callee_clause} RETURN count(DISTINCT callee.id)",
+        f"SELECT count(DISTINCT b.id) FROM {LINKS} WHERE a.id = :sid AND r.type = 'CALLS'{callee_clause}",
         {"sid": symbol_id, **callee_params},
     )[0][0]
     return int(n_callers), int(n_callees)
@@ -416,7 +403,7 @@ class _Possible(TypedDict):
 
 
 def _through_interfaces(
-    adapter: KuzuAdapter | ServingGraph, symbol_id: str, scope: ScopeType, *listed: list[dict[str, Any]]
+    adapter: GraphStore | ServingGraph, symbol_id: str, scope: ScopeType, *listed: list[dict[str, Any]]
 ) -> tuple[list[_Possible], list[_Possible]]:
     """Who may run the symbol by a call to an interface's method, and what its own such calls may run, each with that method as
     ``through`` and the places of these calls. Those that a call names are no part of it: where they are ``listed`` (callers,

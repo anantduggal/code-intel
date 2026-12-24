@@ -8,13 +8,13 @@ respects the optional path filter.
 from __future__ import annotations
 
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.dead_code import _query_dead_symbols, format_dead_code
 from code_intel.models import Node
 
 
-def _build_mixed_graph(db_path) -> KuzuAdapter:
+def _build_mixed_graph(db_path) -> GraphStore:
     """Build a fixture graph with 6 symbols: 2 alive, 2 dead, 1 suspected, 1 deprecated."""
     graph = KnowledgeGraph()
 
@@ -74,7 +74,7 @@ def _build_mixed_graph(db_path) -> KuzuAdapter:
         metadata={"dead_status": "deprecated", "dead_reason": "replaced by new_func", "dead_detail": "decorator"},
     ))
 
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter
@@ -149,7 +149,7 @@ def test_dead_detail_missing_backward_compat(tmp_path):
         start_line=1,
         metadata={"dead_status": "dead", "dead_reason": "no callers"},
     ))
-    adapter = KuzuAdapter(tmp_path / "db_compat")
+    adapter = GraphStore(tmp_path / "db_compat")
     adapter.init_db()
     adapter.bulk_load(graph)
 

@@ -233,10 +233,11 @@ def test_all_rows_after_a_module_joins_and_leaves_a_larger_project(tmp_path) -> 
         assert step.db_diff == "", (step.name, step.db_diff)
 
 
-def test_the_database_does_not_grow_with_updates(replay: list[StepResult]) -> None:
-    """Each update writes a new file. Changed in place, a file kept what was deleted: 2.2 GB in the end, not 66 MB."""
-    grown = {step.name: step.db_sizes for step in replay if step.db_sizes[0] > 1.2 * step.db_sizes[1]}
-    assert len(replay) >= 10 and not grown
+def test_updates_change_rows_and_the_database_does_not_grow(replay: list[StepResult]) -> None:
+    """SQLite writes new rows where deleted ones were. Kuzu, before it, kept those in the file, which grew to 2.2 GB."""
+    # A thrown away edit writes nothing: the graph from before it is published again.
+    assert len(replay) >= 10 and [step.name for step in replay if not step.db_patched] == ["dirty_reverted"]
+    assert not {step.name: step.db_sizes for step in replay if step.db_sizes[0] > 1.2 * step.db_sizes[1]}
 
 
 def test_non_source_commit_refreshes_file_rows(replay: list[StepResult]) -> None:

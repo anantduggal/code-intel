@@ -14,7 +14,7 @@ from click.testing import CliRunner
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.spans import _INDEXES, extract_spans, find_span, format_span
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.tests.graph_fixture import build_python_graph
 
 ORDERS = (
@@ -55,12 +55,12 @@ SHIP = "shop/orders.py:OrderService.ship:Method"
 
 
 @pytest.fixture()
-def shop(tmp_path) -> tuple[KuzuAdapter, Path, Path]:
+def shop(tmp_path) -> tuple[GraphStore, Path, Path]:
     repo = tmp_path / "repo"
     graph = build_python_graph(repo, SHOP)
     db = repo / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter, repo, db
@@ -158,7 +158,7 @@ def test_output_is_token_budgeted(tmp_path) -> None:
     )
     repo = tmp_path / "repo"
     graph = build_python_graph(repo, {"shop/jobs.py": body})
-    adapter = KuzuAdapter(tmp_path / "jobs.db")
+    adapter = GraphStore(tmp_path / "jobs.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     result = find_span(adapter, "jobs.step", {"": repo}, max_sites=60)
