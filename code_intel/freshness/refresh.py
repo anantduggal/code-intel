@@ -55,7 +55,7 @@ from pipeline.git_head import WorktreeStatus
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.languages import load_plugins
-from pipeline.languages.python_checker import ask_again
+from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
 from pipeline.name_cascade import (
     Definition,
@@ -96,9 +96,11 @@ MAX_CASCADE_FILES = 500  # files requiring a fresh parse, including dependents w
 
 @dataclass(frozen=True)
 class Fallback:
-    """Why this refresh needs a full build instead; the build logs "<reason> -- falling back to full build"."""
+    """Why this refresh needs a full build instead; the build logs "<reason> -- falling back to full build". ``said``: by language, what a
+    type checker has said of the whole project on the way, which the full build then does not ask again."""
 
     reason: str
+    said: Mapping[str, checker.Answers] = field(default_factory=dict)
 
 
 @dataclass
@@ -317,6 +319,13 @@ def refresh(
     changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history)
     if isinstance(changes, Fallback):
         return changes
+    if work.graph.unanswered:
+        if work.graph.unanswered != {"python"}:  # an update asks Python's checker alone
+            return Fallback("The stored build is without the answer of a type checker")
+        stage("checker")
+        answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
+        if answers is not None:
+            return Fallback("The type checker answers now, and its links are missing", {"python": answers})
     refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     if refused:
         return refused
@@ -404,7 +413,7 @@ def _usable_manifest(
         return Fallback("The stored graph uses a different format")
     if manifest.languages_off != sorted(disabled):  # an update parses changed files only
         return Fallback("The stored build had other languages, or did not record them")
-    if manifest.checkers != checker.asked():  # an update asks about changed files only
+    if sorted([*manifest.checkers, *manifest.unanswered]) != checker.asked():  # an update asks about changed files only
         return Fallback("The stored build has the answers of other type checkers")
     distance = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
     if distance is None and not _git_sha_exists(repo_path, manifest.be_commit_sha):
@@ -846,7 +855,7 @@ def _reresolve(
         held = scan.walk_kwargs("be", repo_path)["files"]
         python = _resolve_python_imports(work, python, repo_path, held, log)
         answers = None
-        if checker.wanted():
+        if checker.wanted() and "python" not in work.graph.unanswered:  # else it was asked about all of them just now
             stage("checker")
             answers, moved = ask_again(work.graph, repo_path, python)
             checker.note_answer(work.graph, "python", answers)
@@ -1005,7 +1014,7 @@ def _write_search_and_manifest(
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.languages_off = sorted(disabled)
-    manifest.checkers = checker.answered(work.graph)
+    manifest.checkers, manifest.unanswered = checker.answered(work.graph), checker.unanswered(work.graph)
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)

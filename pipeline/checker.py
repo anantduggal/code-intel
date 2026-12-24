@@ -94,6 +94,11 @@ def answered(graph: KnowledgeGraph) -> list[str]:
     return [said for said in asked() if said.partition(" ")[0] not in graph.unanswered]
 
 
+def unanswered(graph: KnowledgeGraph) -> list[str]:
+    """Those of ``asked`` that gave no answer when the graph was made."""
+    return [said for said in asked() if said.partition(" ")[0] in graph.unanswered]
+
+
 def _version(language: str, program: Path) -> str:
     """By the installed package, without a start of the program; for one that is no package (a checkout), by its file."""
     try:

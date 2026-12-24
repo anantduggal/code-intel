@@ -13,7 +13,9 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.review.engine import review
 from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
+from pipeline import call_tracer, checker
 from pipeline.checker import TIER, native_program
+from pipeline.languages import python_checker
 
 pytestmark = [
     pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed"),
@@ -121,3 +123,120 @@ def test_a_review_takes_no_graph_that_was_made_without_the_checker(
         with SnapshotBuilder(repo.path, tmp_path / "cache") as builder:
             said.append(_said_by_the_checker(builder.at("HEAD").graph))
     assert said == [set(), {"pay", "more"}, set()]
+
+
+@pytest.fixture
+def asked(monkeypatch: pytest.MonkeyPatch, repo: Repo) -> list[str]:
+    """A word for each question to the checker. The repository has enough files for an update of two."""
+    for n in range(9):
+        repo.write(f"shop/beside{n}.py", f"N = {n}\n")
+    repo.commit("beside")
+    questions: list[str] = []
+    real = python_checker.ask
+    monkeypatch.setattr(python_checker, "ask", lambda *args: questions.append("asks") or real(*args))
+    return questions
+
+
+def _was_full(said: str) -> bool:
+    return "falling back to full build" in said
+
+
+def test_a_checker_that_never_answers_makes_no_update_a_full_build(tmp_path: Path, repo: Repo, killed, asked) -> None:
+    here, whole = tmp_path / "here" / "graph.db", tmp_path / "whole" / "graph.db"
+    killed(True)
+    build(repo.path, here, incremental=False)
+    for _ in range(2):
+        asked.clear()
+        assert not _was_full(build(repo.path, here, incremental=True))
+        assert asked == ["asks"]
+    repo.write("shop/more.py", SHOP["shop/more.py"] + "\n\ndef last(cart: Cart):\n    cart.total()\n")
+    repo.write("shop/new.py", "from shop.more import last\n\n\ndef new():\n    last(None)\n")
+    repo.commit("two")
+    asked.clear()
+    assert not _was_full(build(repo.path, here, incremental=True))
+    assert asked == ["asks"]  # of the whole project, and not once more of the edited files alone
+    build(repo.path, whole, incremental=False)
+    assert stored_db_diff(here, whole) == "" and load(here).unanswered == {"python"}
+    killed(False)
+    build(repo.path, here, incremental=True)
+    assert _said_by_the_checker(load(here)) >= {"pay", "more"}  # nobody has touched pay.py, and nothing was edited since
+
+
+def test_beside_a_checker_that_never_answers_an_update_reads_the_edited_file_alone(
+    tmp_path: Path, repo: Repo, killed, asked, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read: list[str] = []
+    real = call_tracer._extract_calls_from_file
+    monkeypatch.setattr(call_tracer, "_extract_calls_from_file", lambda path, *more: read.append(path) or real(path, *more))
+    db = tmp_path / "graph" / "graph.db"
+    killed(True)
+    build(repo.path, db, incremental=False)
+    read.clear()
+    repo.write("shop/beside0.py", "def beside(): ...\n")
+    build(repo.path, db, incremental=True)
+    assert read == ["shop/beside0.py"]
+
+
+def test_one_answer_is_enough_for_the_whole_run(tmp_path: Path, repo: Repo, killed, asked, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It answers once, and would be killed if it was asked again."""
+    db = tmp_path / "graph" / "graph.db"
+    killed(True)
+    build(repo.path, db, incremental=False)
+    repo.write("shop/new.py", "from shop.more import more\n\n\ndef new():\n    more([])\n")
+    (repo.path / "shop/pay.py").unlink()
+    repo.commit("two")
+    killed(False)
+    real = python_checker.ask
+
+    def once(*args):
+        said = real(*args)
+        killed(True)
+        return said
+
+    monkeypatch.setattr(python_checker, "ask", once)
+    asked.clear()
+    assert _was_full(build(repo.path, db, incremental=True))
+    assert asked == ["asks"]
+    assert _said_by_the_checker(load(db)) == {"more"} and not load(db).unanswered
+    assert "Graph is current" in build(repo.path, db, incremental=True)
+
+
+def test_a_file_that_is_saved_while_the_checker_answers_is_read_again(tmp_path: Path, repo: Repo, killed, asked, monkeypatch) -> None:
+    """The full build reads a newer text than the one that the answer is about."""
+    here, whole = tmp_path / "here" / "graph.db", tmp_path / "whole" / "graph.db"
+    killed(True)
+    build(repo.path, here, incremental=False)
+    killed(False)
+    real = python_checker.ask
+
+    def and_somebody_saves(*args):
+        said = real(*args)
+        repo.write("shop/pay.py", "# pay\n" + SHOP["shop/pay.py"].replace("Cart", "Box"))
+        return said
+
+    with monkeypatch.context() as during:
+        during.setattr(python_checker, "ask", and_somebody_saves)
+        assert _was_full(build(repo.path, here, incremental=True))
+    build(repo.path, here, incremental=True)
+    build(repo.path, whole, incremental=False)
+    assert stored_db_diff(here, whole) == ""
+    pays = {e.target_id for e in load(here).get_edges(EdgeType.CALLS) if e.source_id.startswith("shop/pay.py")}
+    assert pays == {"shop/cart.py:Box.total:Method"}
+
+
+@pytest.mark.parametrize("change", ["another version", "switched on"])
+def test_another_checker_than_the_one_that_was_asked_is_a_full_build(
+    tmp_path: Path, repo: Repo, killed, asked, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    db = tmp_path / "graph" / "graph.db"
+    killed(True)
+    if change == "switched on":
+        monkeypatch.setenv("CODE_INTEL_CHECKER", "0")
+    build(repo.path, db, incremental=False)
+    if change == "switched on":
+        monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
+    else:
+        monkeypatch.setattr(checker, "_version", lambda *_: "another")
+    asked.clear()
+    assert _was_full(build(repo.path, db, incremental=True))
+    assert asked == ["asks"]
