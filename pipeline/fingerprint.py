@@ -25,7 +25,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_read, aside, file_state, is_source, was_read
+from pipeline.file_state import (
+    FOLDER,
+    MISSING,
+    MIXED,
+    UNREAD,
+    FileState,
+    as_read,
+    aside,
+    file_state,
+    is_source,
+    is_unparsed,
+    unparsed,
+    was_read,
+)
 from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked, suffix
 from pipeline.git_head import damaged_branch
 from pipeline.languages import all_extensions, load_plugins
@@ -290,7 +303,8 @@ def source_states(
             elif state is not None and state != UNREAD and not indexed and (owned(rel) or rel not in tracked):
                 state = aside(state, is_ignored)
             if state is not None:
-                states[mount + rel.removesuffix("/")] = state
+                known = stored_state is not None and is_unparsed(stored_state) and unparsed(state) == stored_state
+                states[mount + rel.removesuffix("/")] = stored_state if known and stored_state is not None else state
     return states
 
 

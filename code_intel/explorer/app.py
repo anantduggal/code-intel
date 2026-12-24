@@ -38,9 +38,10 @@ from code_intel.db import LINKS, SYMBOL_COLUMNS, BadQuestion, GraphStore, Unread
 from code_intel.explorer import page
 from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.outside_groups import outside_groups
-from code_intel.extras import MissingExtraError, has_module
+from code_intel.extras import EXTRA_PACKAGES, MissingExtraError, has_extra, has_module, how_to_add
 from code_intel.freshness.options import project_of
 from code_intel.freshness.revisions import graph_dir, resolve_graph, state_of
+from code_intel.mcp.code import Source
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -48,7 +49,7 @@ from code_intel.mcp.descriptions import (
     SEARCH_DESCRIPTION,
     SQL_DESCRIPTION,
 )
-from code_intel.mcp.envelope import Status, ref_error, tool_error
+from code_intel.mcp.envelope import Status, ref_error, text_of, tool_error
 from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.mcp.resolve import Resolution, resolve_symbol
@@ -58,7 +59,7 @@ from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, pr
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.callers import format_callers
-from code_intel.mcp.tools.context import format_context
+from code_intel.mcp.tools.context import about_each, format_context
 from code_intel.mcp.tools.coupling import format_coupling
 from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
@@ -99,14 +100,14 @@ def _intent_tools_status() -> tuple[bool, str]:
     if not os.getenv("PINECONE_API_KEY"):
         return False, "PINECONE_API_KEY not set"
     if not has_module("pinecone"):
-        return False, "the optional 'intent' extra is not installed (pip install 'code-intel[intent]')"
+        return False, f"the optional 'intent' extra is not installed ({how_to_add(*EXTRA_PACKAGES['intent'])})"
     return True, ""
 
 
-_HYBRID_FALLBACK_WARNING = (
-    "Warning: Hybrid unavailable (embeddings not configured) -- BM25 only. "
-    "For hybrid search, install code-intel[embeddings] and set GCP_CREDENTIALS_JSON.\n\n"
-)
+def _hybrid_fallback_warning() -> str:
+    missing = "" if has_extra("embeddings") else f"the user can run {how_to_add(*EXTRA_PACKAGES['embeddings'])} and "
+    return ("Warning: Hybrid unavailable (embeddings not configured) -- BM25 only. "
+            f"For hybrid search, {missing}set GCP_CREDENTIALS_JSON.\n\n")
 
 _VALID_MODES = {"hybrid", "bm25", "semantic"}
 
@@ -216,6 +217,7 @@ def register_tools(
     embeddings_available = (embedding_index is not None and genai_client is not None) or local is not None
     search_engine: SearchEngine | None = None
     roots = load_source_roots(files, repo_path) if files else {}
+    source = Source(roots, files) if files else None
     if bm25_index is not None:
         semantic = local[0] if local is not None else None
         if embeddings_available and embedding_index is not None and cached_embed is not None:
@@ -327,7 +329,7 @@ def register_tools(
         process_groups = _build_process_groups(results, graph) if needs_groups else None
 
         # Build warning prefix if fallback
-        warning = _HYBRID_FALLBACK_WARNING if fallback else ""
+        warning = _hybrid_fallback_warning() if fallback else ""
 
         return warning + marked(format_query_results(
             results, process_groups, staleness_header + search_engine.notice,
@@ -369,12 +371,20 @@ def register_tools(
 
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
-        r = _resolve(symbol)
+        whole, names = _resolve(symbol), [name for name in map(str.strip, symbol.split(",")) if name]
+        if whole.node_id is not None or whole.candidates or len(names) < 2:
+            return _about(whole, include)
+        found = {name: _resolve(name) for name in names}
+        if all(r.node_id is None for r in found.values()):
+            return tool_error(Status.NOT_FOUND, "\n\n".join(r.message for r in found.values()))
+        return about_each(list(found), lambda name, room: text_of(_about(found[name], include, room)), alone=include == ["code"])
+
+    def _about(r: Resolution, include: list[str] | None, code_room: int | None = None) -> str | CallToolResult:
         if r.node_id is None:
             return _unresolved(r)
         return marked(r.message + format_context(
-            r.node_id, graph, staleness_header, include_hints=False, include=include or ["callers", "callees"],
-            source_roots=roots,
+            r.node_id, graph, staleness_header, include_hints=False, include=include or ["code", "callers", "callees"], source=source,
+            code_room=code_room,
         ))
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)

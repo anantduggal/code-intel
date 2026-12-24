@@ -151,3 +151,67 @@ def test_a_call_with_type_arguments_behind_a_star(tmp_path: Path, call: str) -> 
     where, name = ("lib/lib.go" if "lib." in call else "a.go"), "One" if "One" in call else "Make"
     graph = link_module(tmp_path, {"lib/lib.go": f"package lib\n{lib}", "a.go": code})
     assert graph.calls("a.go:f") == [f"{where}:{name}", f"{where}:Tree.Get"]
+
+
+_CART_AND_ORDER = """
+    package app
+    type Cart struct{}
+    func (Cart) Add() {}
+    type Order struct{}
+    func (Order) Add() {}
+"""
+
+
+def test_the_same_method_on_other_type_arguments_gives_another_type(tmp_path: Path) -> None:
+    """Two uses of a generic type are equal as types: an answer kept for one must not be given for the other."""
+    code = (
+        _CART_AND_ORDER
+        + """
+        type Box[T any] struct{ held T }
+        func (b Box[T]) Get() T { return b.held }
+        func first(b Box[Cart]) { b.Get().Add(); b.held.Add() }
+        func second(b Box[Order]) { b.Get().Add(); b.held.Add() }
+    """
+    )
+    graph = link_module(tmp_path, {"a.go": code})
+    assert {name: graph.calls(f"a.go:{name}") for name in ("first", "second")} == {
+        "first": ["a.go:Cart.Add", "a.go:Box.Get", "a.go:Cart.Add"],
+        "second": ["a.go:Order.Add", "a.go:Box.Get", "a.go:Order.Add"],
+    }
+
+
+def test_type_parameters_of_one_name_have_their_own_constraint(tmp_path: Path) -> None:
+    """`T` of one function is not `T` of the next."""
+    code = """
+        package app
+        type Adder interface{ Add() }
+        type Other interface{ Add() }
+        func first[T Adder](x T) { x.Add() }
+        func second[T Other](x T) { x.Add() }
+    """
+    graph = link_module(tmp_path, {"a.go": code})
+    assert {name: graph.calls(f"a.go:{name}") for name in ("first", "second")} == {
+        "first": ["a.go:Adder.Add"],
+        "second": ["a.go:Other.Add"],
+    }
+
+
+def test_types_of_one_name_in_two_functions_and_in_two_blocks(tmp_path: Path) -> None:
+    """Each is the one of its block, also where one function has two of a name."""
+    code = (
+        _CART_AND_ORDER
+        + """
+        func early(a interface{ Add() }) { a.Add() }
+        func first() { type part struct{ Cart }; type own struct{ part }; own{}.Add(); early(own{}) }
+        func second() { type part struct{ Order }; type own struct{ part }; own{}.Add(); early(own{}) }
+        func third(b bool) {
+            if b { type own struct{ Cart }; own{}.Add() } else { type own struct{ Order }; own{}.Add() }
+        }
+    """
+    )
+    graph = link_module(tmp_path, {"a.go": code})
+    assert [[t for t in graph.calls(f"a.go:{name}") if t.endswith(".Add")] for name in ("first", "second", "third")] == [
+        ["a.go:Cart.Add"],
+        ["a.go:Order.Add"],
+        ["a.go:Cart.Add", "a.go:Order.Add"],
+    ]

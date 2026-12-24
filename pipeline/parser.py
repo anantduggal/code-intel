@@ -19,6 +19,7 @@ from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import class_attr_types, name_text, return_annotation, scope_statements
 from pipeline.py_recover import Gap, recovered
+from pipeline.repo_files import noted
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 
@@ -67,6 +68,8 @@ def parse_repo(
         file_path = node.file_path
         extracted = extract_file_symbols(repo_path, file_path, parser)
         if extracted is None:
+            if _is_unparsable(repo_path, file_path):
+                noted().unparsed.add(repo_path / file_path)
             continue
         symbol_nodes, defines_edges, tree, gaps = extracted
 
@@ -110,17 +113,25 @@ def skip_reason(file_path: str, tree: Tree | None = None) -> str | None:
     return None
 
 
+def _is_unparsable(repo_path: Path, file_path: str) -> bool:
+    try:
+        return skip_reason(file_path, parse_tree(read_source(repo_path / file_path))) == UNPARSABLE
+    except OSError:
+        return False
+
+
 def parse_tree(source: bytes) -> Tree:
     """*source* as :func:`parse_repo` parses it (cached by content)."""
     return cached_parse(Parser(PY_LANGUAGE), source)
 
 
 def extract_file_symbols(
-    repo_path: Path, file_path: str, parser: Parser | None = None,
+    repo_path: Path, file_path: str, parser: Parser | None = None, *, broken: bool = False,
 ) -> tuple[list[Node], list[Edge], Tree, tuple[Gap, ...]] | None:
     """The symbol nodes and DEFINES edges a build extracts from one Python file, with its tree and the statements
     read edited because tree-sitter-python cannot parse them as written (:mod:`pipeline.py_recover`). None for a file
-    the build skips (:func:`skip_reason`: generated code, or a syntax error CPython reports too) or cannot read."""
+    the build skips (:func:`skip_reason`: generated code, or a syntax error CPython reports too) or cannot read.
+    ``broken``: of a file with a syntax error what its tree still has, too."""
     if skip_reason(file_path) is not None:
         return None
     try:
@@ -128,7 +139,7 @@ def extract_file_symbols(
     except OSError:
         return None
     tree = cached_parse(parser or Parser(PY_LANGUAGE), source)
-    if skip_reason(file_path, tree) is not None:
+    if not broken and skip_reason(file_path, tree) is not None:
         return None
     nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), _is_test_file(file_path))
     recovery = recovered(source)

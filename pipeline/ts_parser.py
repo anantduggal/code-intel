@@ -1205,6 +1205,8 @@ _NODE_MODULE = ("module", "node:module")
 def replaces_require(root: Any) -> bool:
     """Whether a file has its own top-level ``require``, which then loads no module. One made by Node's
     ``createRequire`` (node:module) does load."""
+    if b"require" not in root.text:  # nearly always
+        return False
     loaders: set[str] = set()
     own = False
     for child in root.named_children:

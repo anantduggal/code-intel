@@ -127,7 +127,7 @@ Each core tool takes a symbol name or an id. Each answers in plain text, or fail
 |------|-------------|
 | `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, with [local embeddings](docs/local-embeddings.md)). A pasted issue, traceback or long question works too ([docs](docs/issue-search.md)) |
 | `callers` | Who calls X? Direct callers with file:line |
-| `context` | Tell me about X: signature, docstring, callers, callees (`include` for more) |
+| `context` | Tell me about X, or X, Y, Z: the code as the file is now, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |
 | `sql` | Any other question about the graph: one read-only SELECT |
 

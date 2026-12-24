@@ -28,6 +28,12 @@ def each_file_once() -> Iterator[None]:
         _texts = None
 
 
+def read_instead(path: Path, text: bytes) -> None:
+    """Whoever reads the file until :func:`each_file_once` ends gets this ``text``."""
+    assert _texts is not None
+    _texts[str(path.absolute())] = text
+
+
 def read_source(path: Path) -> bytes:
     """Return the bytes used by the parsers, preserving original line endings."""
     if _texts is None:

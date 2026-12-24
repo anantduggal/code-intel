@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
+from code_intel.freshness.unreadable import as_noted, keep_texts, without_what_cannot_be_read
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
@@ -199,7 +200,7 @@ def refresh(
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
-    left: set[str] | None = set() if for_a_question else None
+    left: dict[str, str] | None = {} if for_a_question else None
     if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left):
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
@@ -241,7 +242,7 @@ def refresh(
         disabled,
         ts_real_paths,
         be_head=history.head if history else None,
-        waits=changes.waits,
+        changes=changes,
     )
     log("Incremental build complete")
     return None
@@ -359,10 +360,12 @@ def _find_changes(
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
-    waits, left = waited_for(manifest) if for_a_question else None, set[str]()
+    waits, left = waited_for(manifest) if for_a_question else None, dict[str, str]()
     if waits is None and (folder := manifest.looked_for.changed_folder()):
         return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
+    if for_a_question:
+        now = without_what_cannot_be_read(manifest.read_files, now, {"": repo_path}, left)
     if waits is not None:
         now = without_what_is_left(manifest, now, waits, left)
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
@@ -886,7 +889,7 @@ def _write_search_and_manifest(
     ts_real_paths: bool = False,
     *,
     be_head: str | None,
-    waits: frozenset[str] | None,
+    changes: _Changes,
 ) -> None:
     """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
@@ -926,8 +929,10 @@ def _write_search_and_manifest(
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
-    if waits is not None:
-        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, waits, set())
+    if changes.waits is not None:
+        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
+    manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
+    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.be_paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)

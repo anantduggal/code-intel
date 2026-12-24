@@ -92,6 +92,11 @@
   build again.
 
 ### Added
+- **`context` gives an agent the code of a symbol, and answers for several names at once.** It gave the signature and the callers, so
+  the agent opened the file next. Now the whole definition stands in the answer, with its line numbers, its decorators and the comment
+  on it, as the file is at that moment, also when it was edited after the last build. Of a long one the answer has the first 12,000
+  characters and says where the others are; `include=["code"]` gives five times as much. `context("total, Cart.add")` asks for two.
+  Beside a syntax error a function is shown whole or not at all: then the answer names the line that cannot be read.
 - **Python: a call on what a pytest fixture gives has a link.** In `def test_total(cart): cart.total()` the call now leads to `Cart.total`
   when the fixture `cart` returns or yields a `Cart`. The fixture is the one that pytest finds: in the class, in the file, in the nearest
   `conftest.py`. So `impact` and `callers` name tests that they missed. Existing graphs are rebuilt once.
@@ -247,6 +252,32 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer names an app factory that a Python string starts.** `wsgi_app = "shop.web:create_app()"` in `gunicorn.conf.py`
+  gives the server the function `create_app`. With the `()` behind it the path was not read, and the function was listed as confirmed dead.
+- **The command that code-intel prints for an optional part works where code-intel is installed.** It said
+  `pip install 'code-intel[intent]'` or `pip install 'fastembed...'`. code-intel is installed from its repository, not by its
+  bare name, so that command did not install it. And after `uv tool install` your `pip` belongs to another environment. Now
+  the command names the environment that runs and only the missing packages. For `uv tool` it repeats your installation, with
+  its version and all you added to it, plus the missing package. Where that has an address that can hold a password, it asks
+  you to repeat your own command and names no address. Local search also works on Python 3.13.
+- **Rust follows calls through functions and methods created by local macros.** A macro that
+  writes a getter returning `Item` now lets `getter().price()` reach `Item::price`.
+- **A removed Go function is called a break for others only where a release promised it.** Go lets any module import a
+  package outside `internal`, so the review took every exported function for public API, also in a program that nobody
+  imports. It now asks the module's stable releases, by Go's own rule: a tag from v1 on that is no
+  pre-release and whose go.mod names this module. The highest one from before the change counts, on whatever branch its tag
+  stands, and each one that lies inside the change. A change that gives the module its next major version (`/v2`) breaks
+  nobody. Where a clone does not hold the releases, the review says that it could not tell, and why.
+- **In the middle of an edit a Python file keeps its place in the answers.** While it had a syntax error, a question took all its
+  functions out of the graph: `callers`, `impact` and `context` said that there was no such symbol, or no caller. Now the answers have
+  the file as it was when Python could read it last, and name the line that cannot be read.
+- **Dead code: "dead" is said only where there can be no use that the repository does not show.** A function under `@nox.session`, a method
+  that Python itself calls, Sphinx's `conf.py` and the public methods of Flask were called dead with confidence 1.0. They are alive now, or
+  suspected with the reason. Existing graphs are rebuilt once.
+- **`code-intel dead` says how it looked for uses in Go, Rust, C and C++.** The evidence of a dead function there read
+  "name reads not collected for this language", as if nobody had looked. Each use is resolved to the definition that it
+  means, which is the stronger proof, and the evidence says so now. A language plug-in from outside that traces calls and
+  does not say that it finds the other uses gets no verdict any more.
 - An update keeps the calls and base classes of a class that a Python file imports under two names (`from shop import Box`
   and `from shop import Box as Default`). It lost those of one name until the next full build.
 - **Rust follows calls on the result of `.await`.** When a future and its output both have a method
@@ -741,6 +772,12 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A build of a TypeScript or JavaScript project takes about a seventh less processor time** (8 to 22 % in seven projects). The call
+  tracer walked the code again to find which names it assigns and which members it writes. Now it asks once for each file.
+- The slowest test, of an index of the Python checker that ends anywhere, and the one of a long chain of imports take seconds.
+- Run Python 3.13 on owner pull requests and check all supported Python versions on the combined commit.
+- Main reuses a successful full test run on the same commit. Linux and macOS test logs show the slowest tests.
+- A build of a Go project works out what a method or field of a type means once, not at every place that names it.
 - **A build of a TypeScript or JavaScript project looks through each file once for its imports, inner functions and the
   names that it reads**, where it went through the file three times. The graph is the same, line by line.
 - **The Grep hook (`setup --grep-hook`) answers for the code as it is now.** The first Grep after an edit waits until the graph is up to
