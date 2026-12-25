@@ -9,9 +9,10 @@ import sys
 
 import pytest
 
-from code_intel.review import code_of
+from code_intel.review import code_of, word_search
 from code_intel.review.engine import review
 from code_intel.review.graph_tools import impact
+from code_intel.review.snapshot import tracked_at
 
 
 @pytest.fixture
@@ -305,6 +306,78 @@ def test_a_folder_is_said_in_every_way_that_people_say_it(index):
     assert code_of.search(ix, "nowhere", "*.py") == "Nothing matches in *.py."
     for path in ("*.go", "lib"):
         assert code_of.search(ix, "total", path) == f"No file of the project is at {path!r}."
+
+
+@pytest.mark.parametrize("path", ["app/[post-id]/*.tsx", "app/[z-a].tsx", "{,}/{,}"])
+def test_a_path_that_can_mean_nothing_means_no_file(index, path):
+    ix = index({"app/page.tsx": "total = 1\n"})
+    assert code_of.search(ix, "total", path) == f"No file of the project is at {path!r}."
+
+
+@pytest.mark.parametrize(
+    ("path", "files"), [("*_" * 10 + "*.py", 1), ("*_" * 10 + "*.go", 0), ("**/" * 6 + "x.ts", 1), ("**/" * 6 + "y.ts", 0)]
+)
+def test_a_path_of_many_stars_is_answered(index, path, files):
+    """A search that tries each way to share a long name out among the stars does not end."""
+    ix = index({f"{'_' * 240}.py": "total = 1\n", f"{'a/' * 200}x.ts": "total = 2\n"})
+    said = code_of.search(ix, "total", path)
+    assert said.startswith("1 lines match, in 1 files") if files else said == f"No file of the project is at {path!r}.", said
+
+
+@pytest.mark.parametrize("path", ["src", "src/*.py", "pay.py"])
+def test_a_file_that_is_too_much_for_git_does_not_end_the_search_elsewhere(index, monkeypatch, path):
+    asked, real = [], word_search.git
+    monkeypatch.setattr(word_search, "git", lambda folder, *args, **kw: asked.append(args) or real(folder, *args, **kw))
+    ix = index({"src/pay.py": "routed = 1\n", "long.txt": f"{'a' * 26}! aab\n"})  # "match limit exceeded", says a git with Perl's patterns
+    asked.clear()
+    assert code_of.search(ix, "(a+)+b|routed", path) == "1 lines match, in 1 files: src/pay.py (1)\n  (src/pay.py:1)  routed = 1"
+    assert {args[args.index("--") + 1 :] for args in asked if "--" in args} == {(":(glob)src/pay.py",)}
+
+
+def test_what_a_file_or_folder_is_called_is_no_pattern(index):
+    names = [
+        "lit{a,b}/r.py",
+        "lita/r.py",
+        "app/[id]/p.tsx",
+        "app/i/p.tsx",
+        "back\\slash.py",
+        "caf\u00e9/r.py",
+        "w*/r.py",
+        "wide/r.py",
+    ]
+    ix = index(dict.fromkeys(names, "total = 1\n"))
+    for path, files in {
+        "lit{a,b}/*.py": ["lit{a,b}/r.py"],
+        "lit{a,c}/*.py": ["lita/r.py"],
+        "app/[id]/*.tsx": ["app/[id]/p.tsx"],
+        "app/[id]*": ["app/[id]/p.tsx"],
+        "app/[ij]": ["app/i/p.tsx"],
+        "app/[^j]/*": ["app/i/p.tsx"],
+        "back\\*": ["back\\slash.py"],
+        "caf\u00e9/*.py": ["caf\u00e9/r.py"],
+        "w*/*.py": ["w*/r.py"],
+        "app/**.tsx": ["app/[id]/p.tsx", "app/i/p.tsx"],
+        "{lita,wide/}/*.{py, go}": ["lita/r.py", "wide/r.py"],
+    }.items():
+        said = code_of.search(ix, "total", path).partition("\n")[0]
+        assert said == f"{len(files)} lines match, in {len(files)} files: {', '.join(f'{file} (1)' for file in files)}", path
+
+
+def test_a_name_that_git_holds_in_other_bytes_is_found_by_its_folder(index):
+    ix = index({"src/pay.py": "total = 1\n"})
+    folder = ix.snap.repo
+    held = subprocess.run(["git", "rev-parse", "HEAD:src/pay.py"], cwd=folder, capture_output=True, check=True).stdout.strip()
+    # in latin-1, and with the accent apart from its letter; not every disk takes such names, so only git gets them
+    rows = b"".join(b"100644 " + held + b"\tsrc/" + name + b"\n" for name in (b"caf\xe9.py", "cafe\u0301.py".encode()))
+    subprocess.run(["git", "update-index", "--add", "--index-info"], cwd=folder, input=rows, check=True)
+    tree = subprocess.run(["git", "write-tree"], cwd=folder, capture_output=True, text=True, check=True).stdout.strip()
+    ix.snap.sha, ix.snap.files = tree, tracked_at(folder, tree)
+    assert "in 3 files: src/cafe\u0301.py (1), src/caf\ufffd.py (1), src/pay.py (1)" in code_of.search(ix, "total", "src/*.py")
+
+
+def test_braces_that_stand_for_too_many_paths_are_said_to_be_ours(index):
+    said = code_of.search(index({"a/b.py": "total = 1\n"}), "total", "{a,b}" * 13)
+    assert said == "The braces of this path stand for more than 100 paths: name fewer."
 
 
 def test_a_name_that_an_import_has_too_is_one_name(index):

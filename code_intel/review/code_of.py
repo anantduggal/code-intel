@@ -233,9 +233,13 @@ def search(ix: Index, pattern: str, path: str = "") -> str:
         return f"{path!r} is no folder and no pattern in here."
     try:
         meant = files_meant(path, ix.snap.files)
-        if not any(map(meant, ix.snap.files)):
-            return f"No file of the project is at {path!r}."
-        counts, found = places_matching(*_where_git_looks(ix), pattern, meant, most=_MOST_MATCHES)
+    except ValueError as exc:
+        return str(exc)
+    if not meant:
+        return f"No file of the project is at {path!r}."
+    try:
+        named = meant if len(meant) < len(ix.snap.files) else ()
+        counts, found = places_matching(*_where_git_looks(ix), pattern, named, most=_MOST_MATCHES)
     except (RuntimeError, ValueError) as exc:
         return f"git cannot look for that: {exc}"
     if not counts:
