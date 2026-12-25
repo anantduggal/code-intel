@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`impact` finds who sends an event also for the second function that is given for it.** After `bus.on('order:done', { before, after: () => load() })`
+  it said "none found" for `after`, though a page sends 'order:done'.
 - **`callers` and `impact` name a call through a field again.** After `self.price = price` the line `self.price(2)` runs the function `price`, and it
   stood under "Not it", for the field has the same name. It is listed for you to read now, once code hands the function on by its own name: as a
   value, `Till(price)` or `Till { price }` in Rust, as what it gives for that, `price.s(3)`, or to a decorator of the project. To call it, to compare
