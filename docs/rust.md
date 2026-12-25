@@ -27,7 +27,8 @@ all of them when there are several, and `metadata.built` those that build a valu
 (`x.lines[0] = line`) is put into the field. Possible writes are `&mut x.paid`, `ref mut` in a pattern and `*x.count = 1`. A literal that is
 given to a macro which may take it for a pattern (`case![Open { since }]`) is a possible read and a possible write. A name that a pattern
 gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `impact` of `Order.paid` answer with who sets and who reads it, and
-where the type has a method of that name, with the callers of the method as well. Search and dead code leave fields out.
+where the type has a method of that name, with the callers of the method as well. Of a type that stands twice under two `cfg`s each version is
+asked that can be built with the place, and `Handle.raw` finds the field in each version that has it. Search and dead code leave fields out.
 
 ## How the crate and module structure is found
 
