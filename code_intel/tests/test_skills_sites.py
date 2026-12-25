@@ -120,7 +120,8 @@ def test_the_links_into_a_name_are_found_by_the_symbols_that_have_it(
     monkeypatch.setattr(GraphStore, "query", noted)
     find_sites(adapter, CART_TOTAL, shop[0])
     of_links = [query(adapter, f"EXPLAIN QUERY PLAN {sql}", given) for sql, given in asked if " Link " in sql]
-    assert of_links and all(any("links_into (target=?" in step for *_, step in plan) for plan in of_links)
+    by_index = ("SEARCH r USING INDEX links_into (target=?", "SEARCH r USING PRIMARY KEY (source=?")  # into some symbols, or out of them
+    assert of_links and all(any(step.startswith(by_index) for *_, step in plan) for plan in of_links)
 
 
 def class_at(sites: Sites, path: str, line: int) -> str:

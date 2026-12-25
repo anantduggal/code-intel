@@ -37,6 +37,27 @@ all of them when there are several, and `metadata.built` those that build a valu
 `schema_for!(Twig)`, has no link. In the body of a
 `macro_rules!` the macro is the user, and the name is looked up where the macro is used; where nobody uses it, the link is possible only.
 
+**Uses of a constant.** Who names a `const`, a `static` or an associated constant has a `REFERENCES` link to it, and who sets a `static mut`
+(`COUNT = 1`, `ROWS[0] = 1`) a `WRITES` link with `metadata.values`; one that lends it, `&mut COUNT`, possibly sets it. `metadata.call_at` is the
+first place, `metadata.places` holds all when there are several. The user is the function, or outside of one the type, the signature or the constant
+whose text names it: `struct Buf { all: [u8; LEN] }`, `enum Way { A = LEN as isize }`, `const MAX: usize = LEN`. Uses are read in patterns (`LEN =>
+..`, `0..=LEN`), as a const argument (`Of::<LEN>`), in what a macro is given, in the format string of one of std's (`"{LEN}"`, `"{x:LEN$}"`) and in the
+body of a `macro_rules!`, where the macro is the user. A name in a pattern is the constant only where one of that name is in scope in a build that has
+this code, and never in a `for`, a parameter or a `let` without an `else`; a const parameter, a variable, a type and a constant of a block inside hide
+it. A constant that stands in another one's value, in a type or in a macro's words is no symbol. `T::MAX` with `T: Size` is the constant of the trait, and that
+of each impl has an `IMPLEMENTS` link to it; so is `<G<u16> as Size>::MAX` where an impl is for some arguments only, `impl Size for G<u8>`, and `<&Buf
+as Size>::MAX`.
+
+A link is possible only (0.6) where
+- a macro may do anything with the name or the text that it is given, or nobody uses the macro whose body names it;
+- one of several impls without a trait is meant, `impl G<u8>` and `impl G<u16>`. `G::<u16>::MAX` is certain, and `G::<Short>::MAX`, by
+  another name of the type, is not. Nor is `G::<N>::MAX` with a constant or a parameter, or `G::<u32>::MAX` where a trait has the constant for it;
+- two traits of a type have the constant, `S::MAX`: the one in scope is meant;
+- a type of another crate may have such a constant itself, `u8::BITS` beside `impl Size for u8`.
+
+The head of an impl (`impl Tr<LEN> for Buf`), an associated type and the bounds of a trait have no user yet, nor has `Self::MAX` in an impl for
+`Option<Buf>`, `[Buf; 2]` or a tuple.
+
 **Fields.** Each named, tuple and variant field is a node (`src/lib.rs:Order.paid:Field`, `State.Open.since`, `Pair.0`) that names its type in
 `metadata.owner`. A function has a `READS` or `WRITES` link to a field, with its `lines` and, where it sets the field, `values`. Whose field
 `x.paid` is, the type of `x` says: where the plug-in cannot tell the type, there is no link. What is put into an entry of a field
@@ -122,6 +143,9 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use i
   that it can be is a possible call (0.6), with their number in `metadata.one_of`.
 - **A type that a macro writes** (`seek!(pub enum Seek { .. })`) has no node. Its methods belong to the `Seek` of the module where its own `impl Seek` stands,
   so a value of that type leads to them, also where several files have a `Seek` each.
+- **What is for a reference or a pointer** (`impl Mark for &Boxed`, `impl Mark for Box<Boxed>`) is not the type's own: a path, `Boxed::mark(&b)`, does not
+  lead to the first, and a call on a box asks the second before it looks at what is in it. Whose an impl with arguments is, `impl Mark for Cache<u8>`,
+  the values of a struct can say, `Cache(1u8)`; where nobody here can, each method that it can be is a possible call.
 - **An impl for a type parameter** (`impl<T: Named> Tag for T`, for `&T` too) gives its methods to each type that meets the bounds, after the type's
   own methods and those of the traits written for it. The trait must be in scope. A bound of the workspace is met by an impl of the project, one
   such impl may lead to the next (four steps); one of std or of another crate by the project's own impl or derive. Of a type of another crate

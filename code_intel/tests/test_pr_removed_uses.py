@@ -6,10 +6,12 @@ gone from under it; ``unclear`` is what it lists without a verdict.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
 from collections.abc import Mapping
+from typing import NamedTuple
 
 import pytest
 
@@ -23,7 +25,7 @@ from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Verdict, lines_naming, named_in_code, removed_uses
 from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.graph_fixture import write_repo
-from code_intel.tests.review_fixture import git
+from code_intel.tests.review_fixture import assert_none_answers_for_another, git
 from code_intel.tests.test_pr_report import _report
 
 LIB = """def keep(x):
@@ -63,6 +65,61 @@ def _unclear(report: dict) -> list[tuple[str, str, int]]:
     return [(x["name"], ref["file_path"], line) for x in report["removed"] for ref in x["unclear"] for line in ref["lines"]]
 
 
+#: What all cases have in common, files too: a module of one is not to be taken for another's. A case's number behind these names makes them its
+#: own, so that many cases stand side by side in one repository. ``_rate`` stands alone where code puts a name together.
+SHARED = r"\b(lib|app|core|fetch_rate|_rate|apply_rule)"
+
+
+class Seen(NamedTuple):
+    """What one case's part of the report says: who breaks and by what, which files use what is gone, what is unclear, and who
+    stands outside the change."""
+
+    broken: dict[str, list[str]]
+    users: list[str]
+    unclear: list[tuple[str, str, int]]
+    outside: list[str]
+
+
+def _own(n: int, files: Mapping[str, str | None]) -> dict[str, str | None]:
+    return {re.sub(rf"{SHARED}\b", rf"\g<1>{n}", path): text and re.sub(rf"{SHARED}\b", rf"\g<1>{n}", text) for path, text in files.items()}
+
+
+def _side_by_side(tmp_path, cases: Mapping[str, tuple[dict[str, str], dict[str, str]]]) -> dict[str, Seen]:
+    """One report for all *cases*, a base and a head each: what it says about each."""
+    base, head, sides = {}, {}, {}
+    for n, (case, (before, after)) in enumerate(cases.items()):
+        files = {"lib/__init__.py": "", "app/__init__.py": "", "lib/core.py": LIB, **before}
+        sides[case] = _own(n, files), _own(n, {**files, "lib/core.py": GONE, **after})
+        base |= sides[case][0]
+        head |= sides[case][1]
+    assert_none_answers_for_another(sides)
+    report, said = _report(tmp_path, base, head), [Seen({}, [], [], []) for _ in cases]
+
+    def at(path: str) -> tuple[Seen, re.Pattern[str]]:
+        n = path.partition("/")[0].removeprefix("lib").removeprefix("app")
+        return said[int(n)], re.compile(rf"{SHARED}{n}\b")
+
+    for r in report["tiers"]["will_break"]:
+        if r["via"] == "REMOVED":
+            seen, own = at(r["file_path"])
+            seen.broken[own.sub(r"\1", r["name"])] = [own.sub(r"\1", name) for name in r["reaches"]]
+    for x in report["removed"]:
+        for ref in x["referenced_by"]:
+            seen, own = at(ref["file_path"])
+            seen.users.append(own.sub(r"\1", ref["file_path"]))
+        for ref in x["unclear"]:
+            seen, own = at(ref["file_path"])
+            seen.unclear.extend((own.sub(r"\1", x["name"]), own.sub(r"\1", ref["file_path"]), line) for line in ref["lines"])
+    for r in report["outside_callers"]:
+        seen, own = at(r["file_path"])
+        seen.outside.append(own.sub(r"\1", r["name"]))
+    assert (report["counts"]["unclear_uses"], report["counts"]["removed_referenced"]) == (
+        sum(len(seen.unclear) for seen in said),
+        sum(1 for x in report["removed"] if x["referenced_by"]),
+    )
+    return dict(zip(cases, said, strict=True))
+
+
 FUNCTION_USERS = {
     "from import": "from lib.core import fetch_rate\n\n\ndef bill(x):\n    return fetch_rate(x)\n",
     "import as": "from lib.core import fetch_rate as fr\n\n\ndef bill(x):\n    return fr(x)\n",
@@ -75,15 +132,6 @@ FUNCTION_USERS = {
     "a patched path": "from unittest import mock\n\n\ndef bill(x):\n    with mock.patch('lib.core.fetch_rate'):\n        return x\n",
     "a decorator": "from lib.core import fetch_rate\n\n\n@fetch_rate\ndef bill(x):\n    return x\n",
 }
-
-
-@pytest.mark.parametrize("user", FUNCTION_USERS.values(), ids=FUNCTION_USERS)
-def test_code_that_still_uses_a_removed_function_will_break(tmp_path, user):
-    report = _impact(tmp_path, {"app/bill.py": user}, {})
-    assert _broken(report) == {"bill": ["fetch_rate"]}
-    assert [r["name"] for r in report["outside_callers"]] == ["bill"]
-    (gone,) = (x for x in report["removed"] if x["name"] == "fetch_rate")
-    assert [ref["file_path"] for ref in gone["referenced_by"]] == ["app/bill.py"]
 
 
 @pytest.mark.parametrize("user", ["from import", "module attribute", "relative import"])
@@ -126,12 +174,6 @@ STILL_FINE = {
 }
 
 
-@pytest.mark.parametrize(("base", "head"), STILL_FINE.values(), ids=STILL_FINE)
-def test_code_that_does_not_use_the_removed_function_is_not_listed(tmp_path, base, head):
-    report = _impact(tmp_path, base, head)
-    assert _broken(report) == {} and _unclear(report) == []
-
-
 METHOD_USERS = {
     "self": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def bill(self, x):\n        return self.apply_rule(x)\n",
     "self, two classes down": "from lib.core import Special\n\n\nclass Mine(Special):\n    def bill(self, x):\n        return self.apply_rule(x)\n",
@@ -148,13 +190,6 @@ METHOD_USERS = {
 TWIN = {"app/twin.py": "class Twin:\n    def apply_rule(self, x):\n        return x\n"}
 
 
-@pytest.mark.parametrize("user", METHOD_USERS.values(), ids=METHOD_USERS)
-def test_a_receiver_whose_class_lost_the_method_will_break(tmp_path, user):
-    report = _impact(tmp_path, {**TWIN, "app/bill.py": user}, {})
-    assert list(_broken(report).values()) == [["apply_rule"]]
-    assert _unclear(report) == []
-
-
 METHOD_FINE = {
     "a class that defines it": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def apply_rule(self, x):\n        return x\n\n    def bill(self, x):\n        return self.apply_rule(x)\n",
     "an attribute set on the object": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def __init__(self, f):\n        self.apply_rule = f\n\n    def bill(self, x):\n        return self.apply_rule(x)\n",
@@ -162,12 +197,6 @@ METHOD_FINE = {
     "an unrelated object": "from app.twin import Twin\n\n\ndef bill(x):\n    return Twin().apply_rule(x)\n",
     "another library's module": "import vendor\n\n\ndef bill(x):\n    return vendor.apply_rule(x)\n",
 }
-
-
-@pytest.mark.parametrize("user", METHOD_FINE.values(), ids=METHOD_FINE)
-def test_a_receiver_that_still_has_the_method_is_not_listed(tmp_path, user):
-    report = _impact(tmp_path, {**TWIN, "app/bill.py": user}, {})
-    assert _broken(report) == {} and _unclear(report) == []
 
 
 def test_a_receiver_that_now_gets_the_inherited_method_is_likely_affected(tmp_path):
@@ -194,12 +223,52 @@ UNSETTLED = {
 }
 
 
-@pytest.mark.parametrize(("extra", "user", "line"), UNSETTLED.values(), ids=UNSETTLED)
-def test_a_use_the_code_cannot_settle_is_listed_and_counted_not_called_broken(tmp_path, extra, user, line):
-    report = _impact(tmp_path, {**extra, "app/bill.py": user}, {})
-    assert _broken(report) == {}
-    assert _unclear(report) == [("apply_rule", "app/bill.py", line)]
-    assert (report["counts"]["unclear_uses"], report["counts"]["removed_referenced"]) == (1, 0)
+#: A script's options have a name of their own for each option: no method of a class, unless the object may be another one.
+OPTIONS = {
+    "a variable": ("import argparse", "    parser = argparse.ArgumentParser()\n    args = parser.parse_args(argv)\n", True),
+    "in one line": ("from argparse import ArgumentParser", "    args = ArgumentParser(prog='x').parse_args()\n", True),
+    "into an object given": ("import argparse", "    args = argparse.ArgumentParser().parse_args(argv, make())\n", False),
+    "into an object given by name": ("import argparse", "    args = argparse.ArgumentParser().parse_args(argv, namespace=make())\n", False),
+    "another parser": ("import argparse, own", "    parser = own.Parser()\n    args = parser.parse_args(argv)\n", False),
+    "a parser that may be another": (
+        "import argparse, own",
+        "    parser = argparse.ArgumentParser()\n    if argv:\n        parser = own.Parser()\n    args = parser.parse_args()\n",
+        False,
+    ),
+}
+
+
+def test_each_use_of_what_is_gone_is_broken_or_unclear_or_none(tmp_path):
+    script = "{}\n\n\ndef main(argv, make):\n{}    return args.apply_rule\n"
+    cases = {
+        **{f"a function: {k}": (({"app/bill.py": user}, {}), {"bill": ["fetch_rate"]}, []) for k, user in FUNCTION_USERS.items()},
+        **{f"no use: {k}": (case, {}, []) for k, case in STILL_FINE.items()},
+        **{
+            f"a method: {k}": (
+                ({**TWIN, "app/bill.py": user}, {}),
+                {"apply_rule" if k == "an override that calls super" else "bill": ["apply_rule"]},
+                [],
+            )
+            for k, user in METHOD_USERS.items()
+        },
+        **{f"still there: {k}": (({**TWIN, "app/bill.py": user}, {}), {}, []) for k, user in METHOD_FINE.items()},
+        **{
+            f"unclear: {k}": (({**extra, "app/bill.py": user}, {}), {}, [("apply_rule", "app/bill.py", line)])
+            for k, (extra, user, line) in UNSETTLED.items()
+        },
+        **{
+            f"an option: {k}": (
+                ({**TWIN, "app/run.py": script.format(head, made)}, {}),
+                {},
+                [] if known else [("apply_rule", "app/run.py", script.format(head, made).count("\n"))],
+            )
+            for k, (head, made, known) in OPTIONS.items()
+        },
+    }
+    new = {"no use: the old module imports it from the new one": ["bill"]}  # it calls the one that the change adds
+    assert _side_by_side(tmp_path, {k: files for k, (files, _, _) in cases.items()}) == {
+        k: Seen(broken, ["app/bill.py"] if broken else [], unclear, new.get(k, list(broken))) for k, (_, broken, unclear) in cases.items()
+    }
 
 
 def test_a_use_is_counted_once_when_two_classes_lost_a_method_of_its_name(tmp_path):
@@ -263,28 +332,6 @@ def test_every_file_that_has_the_name_is_read(tmp_path):
     }
     (gone,) = (x for x in _impact(tmp_path, base, {"lib/core.py": head})["removed"] if x["name"] == "of")
     assert (gone["referenced_by"], gone["unclear"]) == ([{"file_path": "app/z.py", "lines": [3, 5]}], [])
-
-
-OPTIONS = {
-    "a variable": ("import argparse", "    parser = argparse.ArgumentParser()\n    args = parser.parse_args(argv)\n", True),
-    "in one line": ("from argparse import ArgumentParser", "    args = ArgumentParser(prog='x').parse_args()\n", True),
-    "into an object given": ("import argparse", "    args = argparse.ArgumentParser().parse_args(argv, make())\n", False),
-    "into an object given by name": ("import argparse", "    args = argparse.ArgumentParser().parse_args(argv, namespace=make())\n", False),
-    "another parser": ("import argparse, own", "    parser = own.Parser()\n    args = parser.parse_args(argv)\n", False),
-    "a parser that may be another": (
-        "import argparse, own",
-        "    parser = argparse.ArgumentParser()\n    if argv:\n        parser = own.Parser()\n    args = parser.parse_args()\n",
-        False,
-    ),
-}
-
-
-@pytest.mark.parametrize(("head", "made", "known"), OPTIONS.values(), ids=OPTIONS)
-def test_an_option_of_a_script_is_no_method_of_a_class(tmp_path, head, made, known):
-    script = f"{head}\n\n\ndef main(argv, make):\n{made}    return args.apply_rule\n"
-    report = _impact(tmp_path, {**TWIN, "app/run.py": script}, {})
-    assert _unclear(report) == ([] if known else [("apply_rule", "app/run.py", script.count("\n"))])
-    assert _broken(report) == {}
 
 
 @pytest.mark.parametrize("base", ["", "(argparse.Namespace)"], ids=["a class of its own", "a class of options"])
@@ -458,29 +505,30 @@ SETTLED = {
 }  # fmt: skip
 
 
-@pytest.mark.parametrize(
-    ("answer", "extra", "user"),
-    [(answer, *case) for answer, cases in SETTLED.items() for case in cases.values()],
-    ids=[f"{answer}: {name}" for answer, cases in SETTLED.items() for name in cases],
-)
-def test_each_use_gets_the_answer_that_running_the_code_gives(tmp_path, answer, extra, user):
-    before = {path: text.replace(GONE, LIB) for path, text in extra.items()}
-    if "lib/core.py" in extra:
-        before["lib/core.py"] = LIB
-    report = _impact(tmp_path, {"app/bill.py": user, **before}, extra)
-    used = {key: [r["file_path"] for x in report["removed"] for r in x[key]] for key in ("referenced_by", "unclear")}
-    assert bool(used["referenced_by"]) is (answer == "broken"), report["removed"]
-    assert bool(used["unclear"]) is (answer == "unclear"), report["removed"]
+def test_each_use_gets_the_answer_that_running_the_code_gives(tmp_path):
+    cases, answers = {}, {}
+    for answer, group in SETTLED.items():
+        for name, (extra, user) in group.items():
+            before = {path: text.replace(GONE, LIB) for path, text in extra.items()} | (
+                {"lib/core.py": LIB} if "lib/core.py" in extra else {}
+            )
+            cases[name], answers[name] = ({"app/bill.py": user, **before}, extra), answer
+    seen = _side_by_side(tmp_path, cases)
+    assert {name: (bool(x.users), bool(x.unclear)) for name, x in seen.items()} == {
+        name: (answer == "broken", answer == "unclear") for name, answer in answers.items()
+    }
 
-    here = tmp_path / "run"
-    for path, text in {"lib/__init__.py": "", "app/__init__.py": "", "lib/core.py": GONE, "app/bill.py": user, **extra}.items():
-        (here / path).parent.mkdir(parents=True, exist_ok=True)
-        (here / path).write_text(text)
-    code = subprocess.run(
-        [sys.executable, "-B", "-c", "from app.bill import bill; bill()"], cwd=here, capture_output=True, check=False
-    ).returncode
-    if answer != "unclear":
-        assert bool(code) is (answer == "broken")
+    run = """import importlib, json
+fails = []
+for n in range(%d):
+    try:
+        importlib.import_module(f"app{n}.bill").bill()
+    except Exception:
+        fails.append(n)
+print(json.dumps(fails))"""
+    said = subprocess.run([sys.executable, "-B", "-c", run % len(cases)], cwd=tmp_path / "repo", capture_output=True, text=True, check=True)
+    fails = [list(cases)[n] for n in json.loads(said.stdout.splitlines()[-1])]
+    assert [name for name in fails if answers[name] != "unclear"] == [name for name, answer in answers.items() if answer == "broken"]
 
 
 PAPERS = """class Paper:

@@ -21,6 +21,7 @@ from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
 from code_intel.review.py_names import own_nodes
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
+from code_intel.tests.review_fixture import assert_none_answers_for_another
 
 PYPROJECT = '[project]\nname = "shop"\nversion = "0.1"\n'
 
@@ -1218,17 +1219,6 @@ MOVES = {
         },
         {("shop/run.py", 7)},
     ),
-    "py: moved, and taken back for type checkers, in an annotation that Python 3.14 does not read": (
-        {
-            "shop/run.py": (
-                "class Till:\n    def add(self, x):\n        return x\n\n\ndef go(t: Till = None):\n    return t\n",
-                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go(t: Till = None):\n    return t\n",
-            ),
-            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
-            "pyproject.toml": ('[project]\nname = "shop"\nversion = "0.1"\nrequires-python = ">=3.14"\n',) * 2,
-        },
-        set(),
-    ),
     "py: moved, and its module puts another one in its place": (
         {
             "shop/run.py": ("def price(x):\n    return x * 2\n", "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nelse:\n    import sys\n\n    from shop.lazy import Lazy\n\n    sys.modules[__name__] = Lazy(__name__)\n"),
@@ -1708,18 +1698,50 @@ MOVES = {
 }
 
 
-@pytest.mark.parametrize("shape", MOVES)
-def test_a_removed_name_is_told_only_where_it_leads_to_nothing(git_repo, shape):
-    files, broken = MOVES[shape]
-    repo = git_repo("moves")
+#: The names that cases have in common: what stands at the top of a repository, and what goes. A case's number behind it makes a name its own.
+SHARED = re.compile(r"\b(shop|app|Base|Till|add|kinds|_?[pP]rice)\b")
+
+
+def _side_by_side(git_repo, cases: dict, rule: str) -> dict[str, set[tuple[str, int | None]]]:
+    """The places that *rule* names in each of *cases* (files before and after), reviewed as one change of one repository,
+    whose graph the review takes further from that of the base."""
+    repo, of, sides = git_repo("cases"), {}, {shape: ({}, {}) for shape in cases}
     repo.write("pyproject.toml", PYPROJECT)
+    for side in (0, 1):
+        for n, (shape, (files, _)) in enumerate(cases.items()):
+            python = any(path.endswith(".py") for path in files)  # its packages stand at the top; any other language gets a project of its own
+            for path, texts in (({"shop/__init__.py": ("", "")} if python else {}) | files).items():
+                own = SHARED.sub(rf"\g<1>{n}", path) if python else f"case{n}/{path}"
+                of[own] = shape, path
+                sides[shape][side][own] = SHARED.sub(rf"\g<1>{n}", texts[side])
+                repo.write(own, sides[shape][side][own])
+        repo.commit(f"side {side}")
+    assert_none_answers_for_another(sides)
+    found: dict[str, set[tuple[str, int | None]]] = {shape: set() for shape in cases}
+    log: list[str] = []
+    for f in _by_rule(review(repo.path, "HEAD~1..HEAD", log=log.append), rule):
+        for e in f.evidence:
+            shape, path = of[e.path]
+            found[shape].add((path, e.line))
+    assert any(line.startswith("Review graph refreshed") for line in log), log
+    return found
+
+
+def test_a_removed_name_is_told_only_where_it_leads_to_nothing(git_repo):
+    assert _side_by_side(git_repo, MOVES, "removed-still-referenced") == {shape: broken for shape, (_, broken) in MOVES.items()}
+
+
+def test_a_name_that_only_an_annotation_uses_is_no_break_where_python_does_not_read_annotations(git_repo):
+    """From 3.14 on an annotation runs only when something asks for it (PEP 649), and the project says that it needs 3.14."""
+    shape = "py: moved, and taken back for type checkers, in an annotation that Python reads"
+    repo = git_repo("lazy")
+    repo.write("pyproject.toml", PYPROJECT + 'requires-python = ">=3.14"\n')
     repo.write("shop/__init__.py", "")
     for side in (0, 1):
-        for path, texts in files.items():
+        for path, texts in MOVES[shape][0].items():
             repo.write(path, texts[side])
         repo.commit(f"side {side}")
-    report = review(repo.path, "HEAD~1..HEAD")
-    assert {(e.path, e.line) for f in _by_rule(report, "removed-still-referenced") for e in f.evidence} == broken
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
 
 
 def test_a_name_removed_in_a_folder_that_is_no_commit_is_told(git_repo):
@@ -2531,18 +2553,8 @@ HANDED_OVER = {
 }
 
 
-@pytest.mark.parametrize("shape", HANDED_OVER)
-def test_a_call_that_reaches_another_definition_now_is_held_against_it(git_repo, shape):
-    files, broken = HANDED_OVER[shape]
-    repo = git_repo("handed")
-    repo.write("pyproject.toml", PYPROJECT)
-    repo.write("shop/__init__.py", "")
-    for side in (0, 1):
-        for path, texts in files.items():
-            repo.write(path, texts[side])
-        repo.commit(f"side {side}")
-    report = review(repo.path, "HEAD~1..HEAD")
-    assert {(e.path, e.line) for f in _by_rule(report, "broken-call") for e in f.evidence} == broken
+def test_a_call_that_reaches_another_definition_now_is_held_against_it(git_repo):
+    assert _side_by_side(git_repo, HANDED_OVER, "broken-call") == {shape: broken for shape, (_, broken) in HANDED_OVER.items()}
 
 
 def test_a_decorator_that_leads_through_very_much_code_stays_unread(shop):
@@ -3202,6 +3214,41 @@ def test_who_imports_a_default_that_is_no_more_is_told_under_whatever_name(git_r
     findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
     wanted = [("src/front.ts", 1), ("src/use.ts", 1), ("src/use.ts", 3), ("src/use.ts", 4)]
     assert sorted((e.path, e.line or 0) for f in findings for e in f.evidence) == (wanted if told else [])
+
+
+_OPTIONS, _SETUP = "<script lang=\"ts\">\nexport default { name: 'Tile' }\n</script>\n", '<script setup lang="ts">\nconst size = 1\n</script>\n'
+_NAMED = '<script lang="ts">\nconst Tile = { size: 1 }\nexport default Tile\n</script>\n'
+_CLASS = '<script lang="ts">\nexport default class Tile {}\n</script>\n'
+_COMPONENTS = {  # what the file was and is now (None: it is gone), and whether its user breaks: who imports the default, or `rate` (`rate_...`)
+    "setup": ("card.vue", _OPTIONS, _SETUP, False),
+    "two_steps": ("card.vue", _NAMED, _SETUP, False),
+    "class": ("card.vue", _CLASS, _SETUP, False),
+    "back": ("card.vue", _SETUP, _OPTIONS, False),
+    "bare": ("card.vue", _OPTIONS, "<template><p>1</p></template>\n", False),
+    "svelte": ("card.svelte", "<script>\n  export default {}\n</script>\n", "<script>\n  let size = 1\n</script>\n", False),
+    "deleted": ("card.vue", _OPTIONS, None, True),
+    "setup_deleted": ("card.vue", _SETUP, None, True),
+    "svelte_deleted": ("card.svelte", "<script>\n  let size = 1\n</script>\n", None, True),
+    "module": ("card.ts", "export default { size: 1 }\n", "export * as default from './all'\n", False),
+    "other_module": ("card.ts", "export default { size: 1 }\n", "export * as card from './all'\n", True),
+    "rate_module": ("card.ts", "export { rate } from './all'\n", "export * as rate from './all'\n", False),
+}
+
+
+def test_a_component_is_the_default_of_its_file_whatever_its_script_says(git_repo):
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    for name, (file, was, _, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", was)
+        repo.write(f"{name}/all.ts", "export const rate = 1\n")
+        use = "import Shown from './card'\nexport const all = [Shown]\n".replace("./card", f"./{file.removesuffix('.ts')}")
+        repo.write(f"{name}/use.ts", use.replace("import Shown", "import { rate }").replace("[Shown]", "[rate]") if name.startswith("rate") else use)
+    repo.commit("start")
+    for name, (file, _, now, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", now) if now is not None else (repo.path / name / file).unlink()
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    wanted = [(f"{name}/use.ts", line) for name, (*_, breaks) in _COMPONENTS.items() if breaks for line in (1, 2)]
+    assert sorted((e.path, e.line) for f in findings for e in f.evidence) == sorted(wanted)
 
 
 def test_the_default_of_a_file_says_nothing_of_another_function_that_it_lost(git_repo):

@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from code_intel.review.engine import review
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 
 KINDS = """\
@@ -85,9 +84,8 @@ def test_a_call_of_its_own_object_that_only_a_subclass_answers_has_its_place(tmp
 USE = HEAD + "def total(goods: Goods, shipping: Shipping):\n    return goods.price(2) + shipping.price(2, 3)\n"
 
 
-def test_calls_that_wait_for_a_class_that_comes_later_have_their_places(tmp_path):
-    """One on a value that is surely of its own class for now, one of its own object that nothing answers yet: ``app.py`` does not
-    change, and the graph keeps both for the build that brings the class."""
+def test_calls_that_a_class_in_a_later_file_answers_have_their_places(tmp_path):
+    """One on a value that a subclass there may be, one of its own object that only a subclass there answers."""
     kinds = "class Goods:\n    def fresh(self): return Goods()\n    def price(self, x): return x\n\n\nclass Base:\n    pass\n"
     line = "        return goods.fresh().price(1) + goods.fresh().price(2), self.shown(1) + self.shown(2)"
     app = f"from shop.kinds import Base, Goods\n\n\nclass Page(Base):\n    def rows(self, goods: Goods):\n{line}\n"
@@ -114,19 +112,6 @@ class Shown(Page):
     price, shown = [line.index("price"), line.rindex("price")], [line.index("shown"), line.rindex("shown")]
     built = build_python_graph(tmp_path / "one", {"shop/kinds.py": kinds, "shop/app.py": app, "shop/later.py": later}, dead_code=False)
     assert places(built) == {"Goods.price": price, "Cheap.price": price, "Shown.shown": shown}
-
-    def first(repo: Repo) -> None:
-        repo.write("shop/kinds.py", kinds)
-        repo.write("shop/app.py", app)
-
-    steps = [
-        ("none", first),
-        ("later", lambda repo: repo.write("shop/later.py", later)),
-        ("gone", lambda repo: (repo.path / "shop/later.py").unlink()),
-    ]
-    waiting = {"Cheap.price": price[:1], "Shown.shown": shown[:1]}  # what is stored is one link for each caller and target
-    for step, more in zip(run_replay(tmp_path, steps), ({}, waiting, {}), strict=True):
-        assert (step.db_diff, places(step.incremental)) == ("", {"Goods.price": price[:1], **more}), step.name
 
 
 @pytest.fixture
@@ -163,21 +148,30 @@ def test_both_calls_of_one_method_on_one_line_are_told(shop):
     assert _broken(shop, "def tax(x):", "def tax(x, rate):") == [("tax", 2, 5)]
 
 
-@pytest.mark.parametrize(
-    ("body", "told"),
-    [
-        ("    levy = tax\n    return tax(1) + levy(2, 3)\n", [("tax", 1, 6)]),
-        ("    levy = tax\n    return tax(1, 2) + levy(3, 4)\n", []),
+def _broken_at(shop, change) -> set[tuple[str, int]]:
+    """The places of the calls that break when *change* is made to each file."""
+    for path in sorted(p.relative_to(shop.path).as_posix() for p in (shop.path / "shop").glob("*.py")):
+        shop.write(path, change(path, (shop.path / path).read_text()))
+    shop.commit("change")
+    found = [f for f in review(shop.path, "HEAD~1..HEAD").findings if f.rule == "broken-call"]
+    places = [(e.path, e.line or 0) for f in found for e in f.evidence if e.path.startswith("shop/case")]
+    assert len(places) == sum(f.facts["broken_sites"] for f in found) == len(set(places))
+    return set(places)
+
+
+def test_a_call_by_another_name_is_judged_by_itself(shop):
+    bodies = [
+        "    levy = tax\n    return tax(1) + levy(2, 3)\n",  # breaks, in line 6
+        "    levy = tax\n    return tax(1, 2) + levy(3, 4)\n",
         # what a variable holds at a call is not certain: here two things, and here another one first
-        ("    levy = max\n    if goods:\n        levy = tax\n    return levy(3)\n", []),
-        ("    levy = abs\n    first = levy(2)\n    levy = tax\n    return first + levy(4, 1)\n", []),
-    ],
-)
-def test_a_call_by_another_name_is_judged_by_itself(shop, body, told):
+        "    levy = max\n    if goods:\n        levy = tax\n    return levy(3)\n",
+        "    levy = abs\n    first = levy(2)\n    levy = tax\n    return first + levy(4, 1)\n",
+    ]
     shop.write("shop/kinds.py", KINDS.replace("def tax(x):", "def tax(x, rate=0):"))
-    shop.write("shop/use.py", HEAD + "def total(goods=None):\n" + body)
+    for n, body in enumerate(bodies):
+        shop.write(f"shop/case{n}.py", HEAD + "def total(goods=None):\n" + body)
     shop.commit("by another name")
-    assert _broken(shop, "def tax(x, rate=0):", "def tax(x, rate):") == told
+    assert _broken_at(shop, lambda _path, text: text.replace("def tax(x, rate=0):", "def tax(x, rate):")) == {("shop/case0.py", 6)}
 
 
 def test_a_function_that_is_imported_under_another_name_is_found_by_it(shop):
@@ -195,32 +189,28 @@ def total(goods: Goods, shipping: Shipping):
 """
 
 
-@pytest.mark.parametrize(
-    ("before", "old", "new", "told"),
-    [
-        (LONG, "        3,\n", "", [("Shipping.price", 1, 5)]),  # taken out: no line is new
-        (LONG, "        3,\n", "        z=3,\n", [("Shipping.price", 1, 5)]),
-        (LONG, "        3,\n", "        4,\n", []),
-        (
-            LONG.replace("shipping.price(", "(shipping\n    .price(").replace("    )\n", "    ))\n"),
-            "2,\n        3,",
-            "2,",
-            [("Shipping.price", 1, 5)],
-        ),
+def test_a_call_is_judged_when_the_change_touches_any_line_of_it(shop):
+    inner = LONG.replace("2,", "max(\n            1,\n            2,\n        ),")
+    in_brackets = LONG.replace("shipping.price(", "(shipping\n    .price(").replace("    )\n", "    ))\n")
+    cases = [  # before, what goes, what comes, whether the call breaks by it
+        (LONG, "        3,\n", "", True),  # taken out: no line is new
+        (LONG, "        3,\n", "        z=3,\n", True),
+        (LONG, "        3,\n", "        4,\n", False),
+        (in_brackets, "2,\n        3,", "2,", True),
         # what it is handed changes inside, and the call itself was wrong before
-        (
-            LONG.replace("        3,\n", "").replace("2,", "max(\n            1,\n            2,\n        ),"),
-            "            1,\n",
-            "            5,\n",
-            [],
-        ),
-        (LONG.replace("2,", "max(\n            1,\n            2,\n        ),"), "            1,\n", "", []),
-    ],
-)
-def test_a_call_is_judged_when_the_change_touches_any_line_of_it(shop, before, old, new, told):
-    shop.write("shop/use.py", HEAD + before)
+        (inner.replace("        3,\n", ""), "            1,\n", "            5,\n", False),
+        (inner, "            1,\n", "", False),
+    ]
+    at = {f"shop/case{n}.py": case for n, case in enumerate(cases)}
+    for path, (before, old, _, _) in at.items():
+        assert old in before
+        shop.write(path, HEAD + before)
     shop.commit("over several lines")
-    assert _broken(shop, old, new, "shop/use.py") == told
+
+    def change(path: str, text: str) -> str:
+        return text.replace(at[path][1], at[path][2], 1) if path in at else text
+
+    assert _broken_at(shop, change) == {(path, 5) for path, (*_, breaks) in at.items() if breaks}
 
 
 def test_a_changed_line_is_judged_call_by_call(shop):

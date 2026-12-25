@@ -259,16 +259,11 @@ def _tests(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     tests = r["tests"]
     if not tests:
         return ["#### Suggested tests", "", "No test has a direct path to the changed symbols.", ""]
-    shown = tests[:25]
-    return [
-        "#### Suggested tests",
-        "",
-        "```bash",
-        "python -m pytest " + " ".join(shown),
-        "```",
-        *_more(len(tests) - len(shown), "more test files"),
-        "",
-    ]
+    run, by_hand, left_out = (r["test_commands"][key] for key in ("run", "by_hand", "left_out"))
+    lines = ["#### Suggested tests", "", *(["```bash", *run, "```"] if run else [])]
+    if by_hand:  # no runner of this language is known
+        lines += [*([""] if run else []), f"Test files to run by hand: {', '.join(f'`{path}`' for path in by_hand)}"]
+    return [*lines, *_more(left_out, "more test files"), ""]
 
 
 # the comment's sections, in order (the details block is added after them when asked for and there is room)

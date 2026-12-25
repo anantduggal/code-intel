@@ -93,6 +93,7 @@ class OtherModules:
         self._versions: dict[str, tuple[str, str]] = {}  # module path -> the module to read for it, and its version
         self._vendored: dict[str, Path] = {}  # package -> its `vendor` folder, as modules.txt lists them
         self._files: dict[str, list[Path]] = {}
+        self._own = set(filter(None, map(module_path, mod_files.values())))
         for where in mod_files if root is not None else ():
             if root is not None and repo_files.is_file(root, (vendor := root / where / "vendor") / "modules.txt"):
                 listed = repo_files.read_text(root, vendor / "modules.txt", errors="replace").splitlines()
@@ -107,6 +108,14 @@ class OtherModules:
     @cached_property
     def _downloads(self) -> Path | None:
         return download_folder(os.environ)
+
+    def names(self, package: str) -> bool:
+        """Whether a go.mod or a `vendor` folder says that the package is of another module, on this machine or not."""
+        parts = package.split("/")
+        for module in ("/".join(parts[:n]) for n in range(len(parts), 0, -1)):  # the one with the longest path holds it
+            if module in self._own or module in self._versions:
+                return module not in self._own and self._versions[module][1] != ""  # without a version: replaced by a folder
+        return package in self._vendored
 
     def files(self, package: str) -> list[Path]:
         """The `.go` files of a package, without its tests; none where Go has it nowhere on this machine."""

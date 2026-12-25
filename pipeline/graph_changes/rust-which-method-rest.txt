@@ -1,0 +1,1 @@
+Rust: calls on a pointer with an impl of its own, on `*&x`, by a path beside an impl for a reference, and on a struct whose values say its type arguments lead to other methods.

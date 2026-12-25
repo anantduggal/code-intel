@@ -1,0 +1,3 @@
+A request has one APICall for each address that it can have: of an object that some file writes into the declared one and each written one, of a
+variable what it can hold where the request reads it. A File node notes the objects that its addresses are read from, and who writes into them
+(objects_read).

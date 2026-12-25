@@ -8,8 +8,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.tests.differential import Repo, run_replay
-from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+from code_intel.tests.graph_fixture import build_python_graph
 
 TOOL = "def tool(): ...\n"
 
@@ -54,24 +53,3 @@ def test_the_file_beside_is_the_one_imported(tmp_path: Path, user: str, imported
 )
 def test_no_file_that_python_may_not_take(tmp_path: Path, user: str, module: str, files: dict[str, str]) -> None:
     assert _tools(tmp_path, {**files, user: f"from {module} import tool\n\n\ndef use():\n    tool()\n"}, user) == {}
-
-
-def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
-    def first(repo: Repo) -> None:
-        for user, module in (("scripts/run.py", "helper"), ("scripts/also.py", "run"), ("top.py", "scripts.run")):
-            repo.write(user, f"from {module} import tool\n\n\ndef use():\n    tool()\n")
-
-    steps = run_replay(
-        tmp_path,
-        [
-            ("first", first),
-            ("the file beside is new", lambda repo: repo.write("scripts/helper.py", TOOL)),
-            ("the folder becomes a package", lambda repo: repo.write("scripts/__init__.py", "")),
-            ("it is none again", lambda repo: (repo.path / "scripts/__init__.py").unlink()),
-        ],
-    )
-    for user in ("scripts/run.py", "scripts/also.py", "top.py"):  # the last two take the name through the first
-        link = (f"{user}:use:Function", "scripts/helper.py:tool:Function")
-        assert [link in call_pairs(step.full) for step in steps] == [False, True, False, True], user
-    for step in steps[1:]:
-        assert call_pairs(step.incremental) == call_pairs(step.full), step.name

@@ -20,14 +20,14 @@ import functools
 import json
 import operator
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeType
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.freshness.seen import Seen
@@ -45,6 +45,7 @@ from code_intel.skills.source import (
     first_on_line,
     innermost,
     is_a_name,
+    is_bare,
     names_itself,
     receiver,
     runs_as_text,
@@ -55,6 +56,7 @@ from code_intel.skills.source import (
 from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
+from pipeline.languages.go_of_a_library import NOTED_IN, NOTES
 from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 
@@ -139,6 +141,7 @@ KINDS: dict[str, Kind] = {
     ),
     "calls-other": Kind("CALLS ANOTHER SYMBOL WITH THIS NAME"),
     "linked": Kind("NAMED WITHOUT A CALL (passed, assigned, attribute), and the graph knows whose name it is"),
+    "itself": Kind("INSIDE ITSELF: where a method or a field of it begins; no user, and a rename edits it"),
     "import": Kind("IMPORTS / RE-EXPORTS", evidence=True),
     "definition": Kind("DEFINITIONS of this name"),
     "alone": Kind("THE NAME ALONE: a method is only reached through what it belongs to; not the target", sample=True),
@@ -311,7 +314,7 @@ def find_sites_of_each(
         each.append(
             _Question(
                 Sites(target, names, notes=notes, mounts=mounts),
-                _Edges(target.id, target.kind == "Method"),
+                _Edges(target.id, target.kind == "Method", frozenset(one.id for one in (target, *more) if one.id)),
                 [*map(Reach, (target, *more))],
                 enough[node_id] if enough is not None else None,
             )
@@ -390,12 +393,14 @@ class _Files:
         places there were found before, and are judged once more."""
         paths = sorted(path for path, by_name in found.items() if not by_name.keys().isdisjoint(names))
         spans = _graph_spans(self._adapter, {self.indexed[path] for path in paths if path in self.indexed})
-        fields = _fields_of_a_name(self._adapter, {*names, *known})
+        fields, owners = (of(self._adapter, {*names, *known}) for of in (_fields_of_a_name, _owners_of_members))
+        theirs = _words_of_a_library(self._adapter, (self.indexed[path] for path in paths if path in self.indexed), {*names, *known})
         for path in paths:
             if not is_wanted(path, found[path]):
                 continue
             stored = self.indexed.get(path, "")
-            yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, fields.get(stored, {})), found[path]
+            there = theirs.get(stored, {}), fields.get(stored, {}), owners.get(stored, {})
+            yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, *there), found[path]
 
 
 @dataclass
@@ -505,6 +510,7 @@ class _Edges:
 
     target: str
     of_method: bool  # the target is a method
+    asked: frozenset[str] = frozenset()  # the target, and the symbols of its name that are asked for with it
     #: (file, call line) -> the symbols it reaches, each with its columns
     at_line: dict[tuple[str, int], dict[str, set[int | None]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     at_word: dict[tuple[str, int, int], set[str]] = field(default_factory=lambda: defaultdict(set))  # the same by the column of the name
@@ -609,6 +615,28 @@ class _Edges:
         ]
 
 
+class _OfALibrary(NamedTuple):
+    """A word of the code that a library's package or type gives its meaning."""
+
+    symbol: str  # in the form of a node's id
+    may_run: frozenset[str]  # the project's methods that a call of an interface's method can run
+
+
+def _words_of_a_library(adapter: GraphStore, paths: Iterable[str], names: Collection[str]) -> dict[str, dict[tuple[int, int], _OfALibrary]]:
+    """By file, line and column, the words among these names that the build has noted as a library's
+    (pipeline/languages/go_of_a_library.py). Only the files of the language that has such notes are asked for, each by its own node."""
+    ids = [f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}" for path in paths if path.endswith(NOTED_IN)]
+    out: dict[str, dict[tuple[int, int], _OfALibrary]] = {}
+    asked = f"SELECT file_path, json_extract(metadata, '$.{NOTES}') FROM CodeNode WHERE id {among('ids')}"
+    for path, noted in adapter.query(asked, {"ids": ids}) if ids else ():
+        words = out[path] = {}
+        notes = json.loads(noted) if noted is not None else {}
+        for whose, _how, places, *may_run in (each for name in names for each in notes.get(name, ())):
+            it = _OfALibrary(f"<library>:{whose}:{NodeKind.EXTERNAL_MODULE}", frozenset(*may_run))
+            words.update(((line, column), it) for line, column in places)
+    return out
+
+
 class _Use(NamedTuple):
     """How a code use is classified against the graph."""
 
@@ -637,17 +665,28 @@ class _File:
     is_test: bool
     view: SourceView
     graph_spans: list[Span]  # the graph's defs in this file
+    theirs: Mapping[tuple[int, int], _OfALibrary]  # by line and column, what a word means that belongs to a library
     fields: Mapping[int, Collection[str]]  # the names of the fields that begin on a line, of those that are looked for
+    owners: Mapping[int, Collection[str]]  # the types of these names of which a method or a field begins on a line
     ending: str = ""  # also of a program without one, by its first line
 
     @classmethod
-    def open(cls, root: Path, path: str, spans: list[Span], indexed: bool, fields: Mapping[int, Collection[str]]) -> _File:
-        """Read the file. ``spans`` and ``fields``: the graph's defs in it, where the graph parsed it (``indexed``)."""
+    def open(
+        cls,
+        root: Path,
+        path: str,
+        spans: list[Span],
+        indexed: bool,
+        theirs: Mapping[tuple[int, int], _OfALibrary],
+        fields: Mapping[int, Collection[str]],
+        owners: Mapping[int, Collection[str]],
+    ) -> _File:
+        """Read the file. From ``spans`` on: what the graph has of it, where it parsed it (``indexed``)."""
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
         view, ending = view_of(root, path, def_starts), suffix(as_file_says(root, path))
-        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, fields, ending)
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, theirs, fields, owners, ending)
 
     def classify(self, matches: list[Match], edges: _Edges, reach: Sequence[Reach]) -> tuple[list[Hit], dict[int, str]]:
         """One hit per (line, class), and by line the graph def around it (or ``file:<path>`` at module level): a code use there can stand for
@@ -683,7 +722,8 @@ class _File:
         if lexical == "definition":
             enclosing = _scope_around_definition(enclosing, m.name)
         nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
-        use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "")
+        theirs = self.theirs.get((m.line, m.col))
+        use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "", theirs)
         if use.cls in OPEN_CLASSES and edges.target and m.name in self.fields.get(m.line, ()) and first_on_line(m):
             use = _Use(
                 "definition"
@@ -696,6 +736,12 @@ class _File:
                 stands = Stands.ALONE  # what an import brings in is no method there
             if stands not in (Stands.CODE, Stands.ALONE) or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)
+        owners = [i for i in self.owners.get(m.line, ()) if short_name(i).rsplit(".", 1)[-1] == m.name]
+        if use.cls in _SHADOWABLE and edges.target and owners and theirs is None and is_bare(m):
+            # ``func (s *Shelf) Put()``, ``next *Node`` in Node: the graph knows whose method or field it is, and the type can name itself so.
+            # ``first: Twig`` in Bough is no such line, nor is the word ``Run`` in ``return far.Config{Run: nil}``, a field of a library.
+            its = any(one.target.id in owners for one in reach)
+            use = _Use("itself") if its else _Use("calls-other", min(owners), AT_LINE)
         if edges.target and use.cls in ("import", "name-string") and all(one.is_no_module for one in reach) and self.view.names_a_module(m):
             use = _Use("module")
         return Hit(m.path, m.line, code, use.cls, m.name, enclosing, self.is_test, *use[1:])
@@ -713,9 +759,12 @@ class _File:
         return "import" if self.view.imports(m) else ""
 
 
-def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Collection[Match]], outer: str) -> _Use:
+def _code_use(
+    m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Collection[Match]], outer: str, theirs: _OfALibrary | None
+) -> _Use:
     """A call, decoration or other reference, matched to the graph's edges; open for the reader when the graph has no
-    edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it."""
+    edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it. ``theirs``: what the word is
+    where it belongs to a library."""
     shape = use_shape(m)
     res = edges.resolve(m, graph_def, shape, by_line)
     if (
@@ -724,6 +773,8 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
         aside = {reached for reached in res.reached if is_aside(reached)}
         res = res._replace(reached=frozenset(aside), exact=True) if aside and edges.target not in res.reached else res
     to_target = edges.target in res.reached
+    if theirs is not None and not (res.exact and res.reached) and not edges.asked & theirs.may_run:
+        return _Use("calls-other" if edges.target else "linked", theirs.symbol, AT_LINE)
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
     cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
@@ -737,6 +788,7 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
 #: The open classes a local binding can settle: a bare name, never a string.
 _SHADOWABLE = frozenset({"reference", "unresolved-call"})
 _NAMES_IT = _SHADOWABLE | {"import"}
+_TYPES = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.ENUM, NodeKind.TYPE_ALIAS)  # what can have methods and fields
 
 
 def _scope_around_definition(enclosing: str, name: str) -> str:
@@ -785,6 +837,32 @@ def _fields_of_a_name(adapter: GraphStore, names: Collection[str]) -> dict[str, 
     found: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
     for path, line, name in adapter.query(asked, {"names": sorted(names), "fields": [kind.value for kind in ASIDE_KINDS]}):
         found[path][int(line)].add(name)
+    return found
+
+
+def _owners_of_members(adapter: GraphStore, names: Collection[str]) -> dict[str, dict[int, set[str]]]:
+    """By file and line, the types of these names of which a method or a field begins there.
+
+    In Go a method can be in another file than its type, and a type can be declared once for each system. The graph has the method at one of
+    these alone, so of a method in the file of none of them nobody knows whose it is."""
+    given = {"names": sorted(names), "types": [kind.value for kind in _TYPES]}
+    of_the_names = f"a.name {among('names')} AND a.kind {among('types')}"
+    declared = Counter(
+        (name, os.path.dirname(path)) for name, path in adapter.query(f"SELECT name, file_path FROM CodeNode a WHERE {of_the_names}", given)
+    )
+    linked = adapter.query(
+        f"SELECT b.file_path, b.start_line, a.id, a.file_path, a.name FROM {LINKS} WHERE {of_the_names} AND r.type = 'DEFINES'", given
+    )
+    methods = [(path, line, owner) for path, line, owner, its, name in linked if path == its or declared[name, os.path.dirname(its)] == 1]
+    fields = adapter.query(  # no link leads to a field, it says itself whose it is
+        "SELECT b.file_path, b.start_line, a.id FROM CodeNode a JOIN CodeNode b ON b.file_path = a.file_path "
+        f"WHERE {of_the_names} AND b.kind = 'Field' AND json_extract(b.metadata, '$.owner') = a.id",
+        given,
+    )
+    found: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for path, line, owner in (*methods, *fields):
+        if line is not None:
+            found[path][int(line)].add(owner)
     return found
 
 

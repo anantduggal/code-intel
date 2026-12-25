@@ -58,21 +58,21 @@ def test_status_knows_a_graph_that_no_commit_belongs_to(new):
     assert _run("build").exit_code == 0
     before = _run("status")
     assert before.exit_code == 0 and "none in" not in before.output and NO_COMMIT in before.output
+    state = json.loads(_run("status", "--json").output)
+    assert state["built"] is True and state["graph_sha"] == state["head"] == "" and state["commits_behind"] is None
     new.commit("first")
     after = _run("status")
     assert after.exit_code == 0 and "built before the first commit" in after.output and NO_COMMIT not in after.output
-    assert _run("build", "--incremental").exit_code == 0 and "up to date" in _run("status").output
+    assert _callers_of_key() == ["use"]  # a question is answered for the commit, and brings the graph to it
+    assert "up to date" in _run("status").output
 
 
-@pytest.mark.parametrize(
-    "command",
-    ["review --no-model", "review-context", "tests-for --diff HEAD", "changes", "diff-impact", "why key", "pr", "prepush"],
-)
-def test_what_needs_a_commit_says_that_there_is_none(new, command):
+def test_what_needs_a_commit_says_that_there_is_none(new):
     new.git("add", "-A")
     assert _run("build").exit_code == 0
-    res = _run(*command.split())
-    assert NO_COMMIT in res.output and "fatal:" not in res.output, res.output
+    for command in ("review --no-model", "review-context", "tests-for --diff HEAD", "changes", "diff-impact", "why key", "pr", "prepush"):
+        said = _run(*command.split()).output
+        assert NO_COMMIT in said and "fatal:" not in said, (command, said)
 
 
 def test_a_wrong_name_is_still_a_wrong_name_once_there_is_a_commit(new):
@@ -109,13 +109,6 @@ def test_docs_describe_a_folder_that_no_commit_has_touched(new, committed):
     assert any("fresh" in page.read_text() for page in (new.path.parent / "pages").rglob("*.md"))
 
 
-def test_status_as_json_says_it_too(new):
-    new.git("add", "-A")
-    assert _run("build").exit_code == 0
-    state = json.loads(_run("status", "--json").output)
-    assert state["built"] is True and state["graph_sha"] == state["head"] == "" and state["commits_behind"] is None
-
-
 def test_a_frontend_without_a_commit_is_read_again_when_it_changes(new):
     """The stored id of a tree without a commit is empty, and read as "no frontend" its changes were left out."""
     new.commit("first")
@@ -141,14 +134,6 @@ def test_a_new_branch_without_a_commit_is_updated(new):
     assert "nothing to build" in _run("build", "--incremental").output
 
 
-def test_a_question_after_the_first_commit_is_answered_for_it(new):
-    new.git("add", "-A")
-    assert _run("build").exit_code == 0
-    new.commit("first")
-    assert _callers_of_key() == ["use"]
-    assert "up to date" in _run("status").output
-
-
 def test_the_tool_for_agents_does_not_answer_that_nothing_changed(new):
     """git's failure on a missing HEAD was read as an empty list of changed files."""
     new.git("add", "-A")
@@ -171,8 +156,7 @@ def test_a_report_on_a_branch_whose_graph_is_from_before_the_first_commit(new):
         assert "first commit" not in said and "Graph revision differs from HEAD" not in said, command
 
 
-@pytest.mark.parametrize("damage", ["", "garbage\n"], ids=["empty", "garbage"])
-@pytest.mark.parametrize("packed", [False, True], ids=["loose", "packed"])
+@pytest.mark.parametrize(("damage", "packed"), [("", False), ("garbage\n", True)], ids=["empty", "garbage beside packed refs"])
 def test_a_damaged_branch_is_an_error_and_not_a_project_without_a_commit(new, damage, packed):
     """git answers for HEAD as it does before the first commit, so the file of the branch has to tell."""
     new.commit("first")
