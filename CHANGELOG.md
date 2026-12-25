@@ -506,6 +506,11 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact` and the pull request comment say who breaks also where a script, a test or a page uses, at the top of its file, a function,
+  class or type that you deleted.** `price(1)` outside of every function, `export const three = price(3)`, and an import of `price` that
+  nothing else in the file goes with are told under "will break" with their line, and `--fail-on will-break-outside` fails for them. Before,
+  `diff-impact` had such a file under "removed, but still referenced" alone, and that check passed. Python, Go, and TypeScript and JavaScript
+  with `import`.
 - **A project with its pages in a folder `frontend/` at its top gets the same routes for its requests as with any other name of the folder.**
   Where a class sends them, `new Api().get("/items/7")`, and its base address comes from a class that extends it or is set from outside
   (`api.base = "/v2"`), the request was linked to the wrong route, as if it were certain, or kept the old one after an edit. Through an
