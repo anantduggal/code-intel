@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A function that returns the words "do not edit", or a decorator named `@generated`, made a review treat the whole file as
+  generated. The words count only in a comment or in the module's docstring now.
 - **An edit that you hide from git while a server for other machines makes its answer is not told any more.** Where one change was hidden
   already, the server writes a second folder without it, and that takes a second or more: a file that you hid in that time was told once.
 - For contributors: the tests that compare Python itself with the graph on random projects build those projects once.
