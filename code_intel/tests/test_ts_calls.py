@@ -1953,6 +1953,7 @@ export function local() { class A { go() {} } const x: A = new A(); x.go() }
         "counted.many#1": a,
         "counted.many#3": b,
         "after": b,
+        "before": b,  # the last one, behind any number of the others
     }
 
 

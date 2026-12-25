@@ -68,7 +68,6 @@ from pipeline.ts_shown import returned_by, shows_its_body
 
 logger = logging.getLogger(__name__)
 
-_InCall = Callable[["Module", Any, Any, dict[str, Any]], Any]  # the type of an annotation of a signature, in one call of it, and what stands for
 # the type parameters around it
 _TAKES_IT = ("takes it",)  # what ``(x: Shop) => ...`` says of T where ``(x: T) => void`` is asked for
 
@@ -161,6 +160,7 @@ _LITERAL_TYPES = {"string": "string", "template_string": "string", "number": "nu
 _MAX_DEPTH = 400
 _MAX_CHAIN = 12
 _MAX_KEPT = 50_000  # answers about a place in the code that are kept while a graph is made
+_MAX_NESTED = 8  # lists in lists of what a call gives a type parameter: ``f<T>(x: T) { return f([x]) }`` has no end
 _MAX_AGAIN = 3  # how often a type that holds itself, ``type Tree = Leaf | Tree[]``, is opened
 _MAX_ROUNDS = 6  # how often the types of values that need one another are found again
 _MAX_OPEN = 60  # values that need one another, one inside the other
@@ -289,6 +289,42 @@ class Module:
     bound: dict[str, tuple | None] = field(default_factory=dict)  # what ``bind_module_name`` answered
 
 
+class _InCall:
+    """How one call reads what a function gives: with what the call, or one before it, makes of the type parameters. The type of each argument is
+    found once, for all the overloads."""
+
+    def __init__(self, walker: _Walker, call: Any) -> None:
+        self.walker, self.call = walker, call
+        self.types: dict[int, dict[int, Any]] = defaultdict(dict)  # call -> argument -> its type
+
+    def __call__(self, m: Module, function: Any, ann: Any, around: dict[str, Any]) -> Any:
+        """The type of an annotation of the function's signature; *around*: what stands for the type parameters of the class around it."""
+        asked = {name: p for name, (p, _) in _type_parameters_in(ann).items() if name not in around and p.parent.parent.type in _CALLED}
+        stands = {**around, **self.stand(m, function, asked)}
+        return self.walker.tr.ty_in_call(m, ann, stands) if stands else self.walker.tr.ty_from_annotation(m, ann)
+
+    def stand(self, m: Module, function: Any, asked: dict[str, Any]) -> dict[str, Any]:
+        """What stands for type parameters of the *function* that is called, and of those around it: ``make(shop)()`` calls what ``make`` gave
+        back, and says what the T of ``make`` is. One that no call says is what it extends, or more. Inside its own function it stands for itself, or
+        for what the call that asks for that function's result makes of it: ``g()`` in ``run<T>(g: () => T) { return g() }``."""
+        walker, found, left = self.walker, dict[str, Any](), dict(asked)
+        for name, parameter in asked.items():
+            owner = parameter.parent.parent
+            if owner == function:
+                found[name] = walker.stands_for(self.call, m, left.pop(name), self.types[self.call.id])
+            elif m is walker.m and owner.start_byte <= self.call.start_byte < owner.end_byte:
+                del left[name]
+                if (known := walker.stands.get(name)) is not None and known[0] == parameter:
+                    found[name] = known[1]
+        call = _unwrap(walker.callee(self.call)) if left and self.call.type == "call_expression" else None
+        while call is not None and call.type in ("call_expression", "new_expression") and left:
+            functions = [f for _, f in walker.callee_functions(call)]
+            for name in [name for name, parameter in left.items() if parameter.parent.parent in functions]:
+                found[name] = walker.stands_for(call, m, left.pop(name), self.types[call.id])
+            call = _unwrap(walker.callee(call)) if call.type == "call_expression" else None
+        return found | {name: walker.tr.at_least(m, parameter) for name, parameter in left.items()}
+
+
 class _Symbols(NamedTuple):
     """The symbols of one file, as its walkers look for them."""
 
@@ -322,6 +358,7 @@ class TsCallTracer:
         self._on_base: dict[tuple[ClassInfo, ClassInfo], ClassInfo] = {}
         self._bases_asked: dict[str, dict[str, set[int]]] = {}
         self.bases_given: dict[str, set[tuple[str, int, str]]] = defaultdict(set)  # file -> what BASES_GIVEN says of it
+        self._functions_by_symbol: dict[str, dict[str, Any]] = {}  # file -> each symbol of a function in it -> its code
         self._declared: dict[str, dict[str, Any]] = {}  # file -> the functions and variables that it declares at its top
         self._given: dict[str, Any] = {}  # path of a component -> the type of what it is given
         self.namesakes: dict[str, list[str]] = {}  # method -> all of its name in the same class, where it is not the only one
@@ -1131,7 +1168,7 @@ class TsCallTracer:
         if end is None or isinstance(end, _Known):
             return end.ty if end is not None else None
         if end.type in ("object_type", "intersection_type"):
-            return ("class", self.shape_in_place(m, end, given))
+            return self._with_the_object(self.shape_in_place(m, end, given))
         if end.type == "constructor_type":  # ``new (...args: any[]) => Shop`` is what makes one: the class itself, or one built on it
             made = self._ty_of([(m, end.child_by_field_name("type"), given)])
             return ("static", made[1]) if made is not None and made[0] == "class" and not made[1].shape else None
@@ -1176,6 +1213,12 @@ class TsCallTracer:
         while name is not None and name.type in ("member_expression", "instantiation_expression"):
             name = name.child_by_field_name("object" if name.type == "member_expression" else "function")
         return ref if name is not None and name.type == "identifier" and self.scope_of(m, name) is not None else None
+
+    def _with_the_object(self, shape: ClassInfo) -> Any:
+        """The type ``T & { more: 1 }``, where the call hands in an object that is written there: its own functions are what runs."""
+        handed = (self.ty_inside(shape, shape.module, part) for part in shape.parts) if shape.joined and shape.stands else ()
+        own = next((ty for ty in handed if ty is not None and ty[0] == "obj"), None)
+        return ("obj", *own[1:3], ("class", shape)) if own is not None else ("class", shape)
 
     def queried(self, m: Module, query: Any) -> tuple | None:
         """The module-level declaration that ``typeof x`` names."""
@@ -1316,15 +1359,51 @@ class TsCallTracer:
         if b is None or b[0] != "local" or depth > 8:
             return []
         _, m, name = b
+        ann, value = m.variables.get(name, (None, None))
+        ann = ann if ann is not None else _cast_type(value)  # ``const define = ((...all) => ...) as Define``
+        written = self.functions_of([(m, ann)]) if ann is not None else []
+        if any(f is not None for _, f in written):
+            return written
+        if ann is None and self.flow(m, name, m.tree.root_node) is not None:
+            return self.worked_out((m.path, name, "set to"), lambda: self.set_to(m, name)) or [(m, None)]  # names set to one another: nobody knows
         if name in m.functions:
             return _overloads(m, m.functions[name])
-        ann, value = m.variables.get(name, (None, None))
         if ann is not None:
-            return self.functions_of([(m, ann)])
+            return written
         value = _unwrap(value)
         if value is not None and value.type == "identifier":
             return self.functions_named(self.bind_module_name(m, _text(value)), depth + 1)
         return []
+
+    def functions_of_symbol(self, node_id: str) -> list[tuple[Module, Any]]:
+        """The code of a function that the graph has a symbol of, with its overloads."""
+        path, _, rest = node_id.partition(":")
+        m, name = self.module(path), rest.rsplit(":", 1)[0]
+        if m is None:
+            return []
+        if name in m.functions and m.decls.get(name) == node_id:
+            return _overloads(m, m.functions[name])
+        if path not in self._functions_by_symbol:
+            found = self._functions_by_symbol[path] = {}
+            walker, todo = _Walker(self, m), [m.tree.root_node]
+            while todo:
+                node = todo.pop()
+                if node.type in _FUNCTIONS and (symbol := walker.symbol_of(node)) is not None:
+                    found.setdefault(symbol, node)
+                todo += reversed(node.named_children)
+        function = self._functions_by_symbol[path].get(node_id)
+        return [(m, function)] if function is not None else []
+
+    def functions_given(self, b: tuple | None) -> list[tuple[Module, Any]]:
+        """The functions that a module-level variable can be by the call that gives its only value: ``const run = compose(all)``."""
+        if b is None or b[0] != "local":
+            return []
+        _, m, name = b
+        ann, value = m.variables.get(name, (None, None))
+        value = _unwrap(value)
+        if ann is not None or value is None or value.type != "call_expression" or name in m.assigned:
+            return []
+        return _Walker(self, m).functions_from(value)
 
     def held_by(self, b: tuple) -> tuple:
         """The function or class a second name stands for (``const add = insert``), through any number of names, or the
@@ -1442,7 +1521,7 @@ class TsCallTracer:
             if (is_out := self.leaves_out(c.module, part, name)) is True:
                 continue
             ways: list[list[ClassInfo]] | None = []
-            for ty in _options(self.ty_from_annotation(c.module, part)):  # several for the ends of a conditional type
+            for ty in _options(_said_to_be(self.ty_inside(c, c.module, part))):  # several for the ends of a conditional type
                 more = self._ways(ty[1], name, seen, known) if ty[0] == "class" else [] if known else None
                 if more is None:
                     return None
@@ -1504,27 +1583,37 @@ class TsCallTracer:
         order in which they are written, and the first that surely takes the arguments is the last to be looked at. *on*: for a method,
         the class that has it and the class it is called on. *read*: what a result is in this call, ``one<T>(x: T): T``."""
         types = []
-        for m, f in functions:
+        for m, f in self.chosen(functions, args):
             if f is None:
                 types.append(None)
-            elif _accepts(self, m, f, args):
-                ret = f.child_by_field_name("return_type")
-                if (plain := _plain_type(ret)) is not None and plain.type == "predefined_type" and _text(plain) in _NO_VALUE:
-                    continue  # nobody can use what it returns
-                written = ret is not None or f.child_by_field_name("body") is None
-                around = on[0].stands_in(ret) if on is not None else {}
-                asked = read(m, f, ret, around) if read is not None and ret is not None else self.ty_in_call(m, ret, around)
-                types.append(asked if written else self.inferred(m, f, on))
-                if self.surely_takes(m, f, args):
-                    break
+                continue
+            ret = f.child_by_field_name("return_type")
+            if (plain := _plain_type(ret)) is not None and plain.type == "predefined_type" and _text(plain) in _NO_VALUE:
+                continue  # nobody can use what it returns
+            written = ret is not None or f.child_by_field_name("body") is None
+            around = on[0].stands_in(ret) if on is not None else {}
+            asked = read(m, f, ret, around) if read is not None and ret is not None else self.ty_in_call(m, ret, around)
+            types.append(asked if written else self.inferred(m, f, on, read))
         return _agreed(types)
+
+    def chosen(self, functions: list[tuple[Module, Any]], args: list[Any]) -> Iterator[tuple[Module, Any]]:
+        """Those of some functions that a call with these arguments can run: of the overloads of one function, up to the first that surely
+        takes them, and each of several functions, ``yes ? open : close``. None stands for one that cannot be read."""
+        decided: set[tuple[str, int, str]] = set()
+        for m, f in functions:
+            if f is None:
+                yield m, None
+            elif (one := (m.path, *_declared_as(f))) not in decided and _accepts(self, m, f, args):
+                if self.surely_takes(m, f, args):
+                    decided.add(one)
+                yield m, f
 
     def surely_takes(self, m: Module, function: Any, args: list[Any]) -> bool:
         """Whether a signature takes these arguments, whatever they are: ``any``, ``unknown``, a type parameter that extends nothing
         and stands for one of them only, or the kind of a literal."""
         if any(a.type == "spread_element" for a in args) or not _takes_count(function, len(args)):
             return False
-        types = [_plain_type(_parameter_type(function, i)) for i in range(len(args))]
+        types = [_plain_type(_parameter_type(function, i, len(args))) for i in range(len(args))]
         names = [_text(t) for t in types]
         for ann, arg in zip(types, args, strict=True):
             parameter = _type_parameter(ann) if ann is not None and ann.type == "type_identifier" else None
@@ -1855,40 +1944,58 @@ class TsCallTracer:
         if b is None or b[0] != "local":
             return None
         _, m, name = b
-        if (flow := self.flow(m, name, m.tree.root_node)) is not None and m.variables.get(name, (None, None))[0] is None:
-            each = [self.set_to(m, name, held) for held in sorted(flow.at_last(), key=lambda h: h.node.start_byte if h.node is not None else -1)]
-            return _agreed([self.given_back(at, f) for held in each for at, f in held])
         functions = self.functions_named(b)
+        if self.flow(m, name, m.tree.root_node) is not None and m.variables.get(name, (None, None))[0] is None:
+            return _agreed([self.given_back(at, f) for at, f in functions])
         if any(f is None or f.child_by_field_name("return_type") is not None for _, f in functions):
             return self.returned(functions, args, read=read)
         decl = self._decl_node(m, name)
-        return self.inferred(m, decl) if decl is not None else None
+        return self.inferred(m, decl, read=read) if decl is not None else None
 
-    def set_to(self, m: Module, name: str, held: Held) -> list[tuple[Module, Any]]:
-        """The functions that a name of a file can stand for by one of its values: ``open = () => new Box()``, ``open = other``."""
-        if held.how == "nothing":
-            return []
-        if held.how == "own":
-            return [(m, self._decl_node(m, name))]
-        value = held.node if held.how == "set" else held.node.child_by_field_name("value") if held.how == "declared" and held.node is not None else None
-        value = _unwrap(value)
-        if value is not None and value.type == "identifier" and _text(value) != name:
-            return self.functions_named(self.bind_module_name(m, _text(value))) or [(m, None)]
-        return [(m, value if value is not None and value.type in _FUNCTIONS else None)]
+    def set_to(self, m: Module, name: str) -> list[tuple[Module, Any]]:
+        """The functions that a name of a file can stand for, by each of its values: ``open = () => new Box()``, ``open = other``."""
+        flow, found = self.flow(m, name, m.tree.root_node), []
+        for held in sorted(flow.at_last(), key=lambda h: h.node.start_byte if h.node is not None else -1) if flow is not None else ():
+            if held.how == "nothing":
+                continue
+            value = self._decl_node(m, name) if held.how == "own" else held.node if held.how == "set" else None
+            if held.how == "declared" and held.node is not None:
+                value = held.node.child_by_field_name("value")
+            value = _unwrap(value)
+            if value is not None and value.type == "identifier":
+                found += self.functions_named(self.bind_module_name(m, _text(value))) or [(m, None)]
+            else:
+                found.append((m, value if value is not None and value.type in _FUNCTIONS else None))
+        return _each_once(found)
 
-    def inferred(self, m: Module, function: Any, on: _On | None = None) -> Any:
+    def at_least(self, m: Module, parameter: Any) -> Any:
+        """What is known of a type parameter that nobody can read in a call: it is what it extends, or something that is more than that."""
+        constraint = parameter.child_by_field_name("constraint")
+        bound = self.ty_from_annotation(m, constraint.named_children[0]) if constraint is not None else None
+        return _agreed([bound, None]) if bound is not None else None
+
+    def inferred(self, m: Module, function: Any, on: _On | None = None, read: _InCall | None = None) -> Any:
         """The type of what a function without a return annotation returns: of an object literal (``return { save }``), so
-        that ``x = f(); x.save()`` links to the function ``save`` that the member holds, or of any other value."""
+        that ``x = f(); x.save()`` links to the function ``save`` that the member holds, or of any other value. *read*: the call that asks,
+        which says what the type parameters are, ``id(new Shop())`` of ``id<T extends Base>(x: T) { return x }``."""
         inherited = on if on is not None and on[0] is not on[1] else None
         key = (m.path, function.start_byte, function.end_byte, *(inherited[1:] if inherited is not None else ()))
-        return self.worked_out(key, lambda: self._inferred(m, function, inherited))
+        if parameters := _type_parameters_around(function):
+            found = read.stand(m, function, parameters) if read is not None else {}
+            types = {name: ty if (ty := found.get(name)) is not None and _nested(ty) < _MAX_NESTED else self.at_least(m, p) for name, p in parameters.items()}
+            stands = {name: (p, types[name]) for name, p in parameters.items()}
+            return self.worked_out((*key, _as_key(types)), lambda: self._inferred(m, function, inherited, stands))
+        return self.worked_out(key, lambda: self._inferred(m, function, inherited, {}))
 
-    def _inferred(self, m: Module, function: Any, on: _On | None) -> Any:
+    def _inferred(self, m: Module, function: Any, on: _On | None, stands: dict[str, tuple[Any, Any]]) -> Any:
         if "generator" in function.type or any(c.type in ("*", "get", "set") for c in function.children):
             return None  # a call of a generator gives its iterator
         if not shows_its_body(function):
             return None
-        ty = _agreed([_Walker(self, m, called_on=on).infer_there(v) for v in self.results(m, function)])
+        walkers = [(_Walker(self, m, called_on=on), value) for value in self.results(m, function)]
+        for walker, _ in walkers:
+            walker.stands = stands
+        ty = _agreed([walker.infer_there(value) for walker, value in walkers])
         is_async = any(c.type == "async" for c in function.children)
         return ("promise", ty) if ty and is_async and ty[0] != "promise" else ty
 
@@ -2365,6 +2472,8 @@ class _Ends:
             return [next((c for c in node.named_children if c.type != "comment"), None)]
         if node.type == "union_type":
             return [c for c in node.named_children if c.type != "comment"]
+        if node.type == "type_query" and (written := _queried_parameter(node)) is not None:
+            return [written]
         if node.type in ("literal_type", "predefined_type") and _text(node) in _NO_VALUE:
             return []
         if node.type == "generic_type":
@@ -2815,6 +2924,11 @@ def _agreed(types: list[Any]) -> Any:
     return options[0] if len(options) == 1 else ("one of", options)
 
 
+def _said_to_be(ty: Any) -> Any:
+    """Of an object that is written where a type is asked for, that type; any other as it is."""
+    return ty[3] if ty is not None and ty[0] == "obj" and len(ty) > 3 else ty
+
+
 def _awaited(ty: Any) -> list[Any]:
     """What ``Awaited`` makes of a type: also the result of a promise of a promise, and of each member of ``A | B``."""
     if ty and ty[0] == "one of":
@@ -2873,14 +2987,45 @@ def _rest_elements(parameter: Any) -> list[Any] | None:
     return [c for c in ann.named_children if c.type != "comment"] if ann is not None and ann.type == "tuple_type" else None
 
 
+def _declared_as(function: Any) -> tuple[int, str]:
+    """What the overloads of one function have in common: where they are declared, and the name. A function that stands alone is its own."""
+    around, name = function.parent, _text(function.child_by_field_name("name"))
+    if function.type == "function_type":  # of ``A & B`` both are overloads, of ``A | B`` each is another function
+        both = around
+        while both is not None and both.type in ("parenthesized_type", "intersection_type"):
+            around, both = both, both.parent
+        return (around.id if around.type == "intersection_type" else function.id), ""
+    if not name and function.type != "call_signature":
+        return function.id, ""
+    return (around.parent if around.type in ("export_statement", "ambient_declaration") else around).id, name
+
+
+def _each_once(functions: list[tuple[Module, Any]]) -> list[tuple[Module, Any]]:
+    """Each function once: ``yes ? (a) => next(a) : (a) => next(!a)`` gives those of ``next`` twice, and the one that calls it four times."""
+    return list({(m.path, f.id if f is not None else None): (m, f) for m, f in functions}.values())
+
+
+def _one_of(value: Any) -> list[Any]:
+    """The values that ``yes ? a : b``, ``a || b``, ``a ?? b`` and, if it can be called at all, ``a && b`` can be."""
+    value = _unwrap(value)
+    if value is None:
+        return []
+    if value.type == "ternary_expression":
+        return [each for part in ("consequence", "alternative") for each in _one_of(value.child_by_field_name(part))]
+    operator = _text(value.child_by_field_name("operator")) if value.type == "binary_expression" else ""
+    if operator in ("||", "??", "&&"):
+        return [each for part in ("left", "right")[operator == "&&" :] for each in _one_of(value.child_by_field_name(part))]
+    return [value]
+
+
 def _takes_count(function: Any, count: int) -> bool:
     """Whether a signature can be called with *count* arguments, if none of its types takes ``void``."""
     params = _parameters(function)
     least, most = sum(1 for p in params if _is_required(p)), float(len(params))
     if params and _is_rest(params[-1]):
         elements = _rest_elements(params[-1])
-        most = float("inf") if elements is None or any(e.type == "rest_type" for e in elements) else most - 1 + len(elements)
-        least += sum(1 for e in elements or () if e.type not in ("rest_type", "optional_type", "optional_parameter"))
+        most = float("inf") if elements is None or any(map(_is_open, elements)) else most - 1 + len(elements)
+        least += sum(1 for e in elements or () if not _is_open(e) and e.type not in ("optional_type", "optional_parameter"))
     return least <= count <= most
 
 
@@ -2911,6 +3056,25 @@ def _depth(ty: Any) -> int:
     return max(map(_depth, ty.values() if isinstance(ty, dict) else ty), default=0) if isinstance(ty, (tuple, list, dict)) else 0
 
 
+def _nested(ty: Any) -> int:
+    """How many lists, promises and objects stand in one another in a type."""
+    parts = ty.values() if isinstance(ty, dict) else ty if isinstance(ty, (tuple, list)) else ()
+    return max((_nested(part) for part in parts if isinstance(part, (tuple, list, dict))), default=0) + isinstance(ty, tuple)
+
+
+def _type_parameters_around(function: Any) -> dict[str, Any]:
+    """The type parameters of a function and of those that it is written in, by name, the innermost first."""
+    found: dict[str, Any] = {}
+    node = function
+    while node is not None:
+        parameters = node.child_by_field_name("type_parameters") if node.type in _CALLED else None
+        for parameter in parameters.named_children if parameters is not None else ():
+            if parameter.type == "type_parameter":
+                found.setdefault(_text(parameter.child_by_field_name("name")), parameter)
+        node = node.parent
+    return found
+
+
 def _as_key(ty: Any) -> Any:
     """A type as a key: two that are equal have the same one."""
     if isinstance(ty, dict):
@@ -2939,21 +3103,43 @@ def _asks_for_no_more(function: Any, asked: Any) -> bool | None:
     return False if any(p.child_by_field_name("type") is not None for p in needed) else None
 
 
+def _queried_parameter(query: Any) -> Any:
+    """What is written on the parameter that ``typeof x`` names in the signature which has that parameter, ``(x: T): typeof x``: whoever calls it
+    says what T is. None for any other name."""
+    name, inner, node = next(iter(query.named_children), None), query, query.parent
+    if name is None or name.type != "identifier":
+        return None
+    while node is not None and node.child_by_field_name("body") != inner:
+        for parameter in _parameters(node) if node.type in _CALLED else ():
+            if parameter.type in ("required_parameter", "optional_parameter") and _text(parameter.child_by_field_name("pattern")) == _text(name):
+                return parameter.child_by_field_name("type")
+        inner, node = node, node.parent
+    return None
+
+
 @lru_cache(maxsize=_MAX_KEPT)
 def _type_parameters_in(ann: Any) -> dict[str, tuple[Any, bool]]:
     """The type parameters that a type names, each with whether it stands inside an object or function type there."""
     found: dict[str, tuple[Any, bool]] = {}
-    todo = [(ann, False)] if ann is not None else []
+    todo, queried = [(ann, False)] if ann is not None else [], set[int]()
     while todo:
         node, inside = todo.pop()
         if node.type == "type_identifier" and (parameter := _type_parameter(node)) is not None:
             found[_text(node)] = parameter, inside or found.get(_text(node), (None, False))[1]
+        if node.type == "type_query" and (written := _queried_parameter(node)) is not None and written.id not in queried:
+            queried.add(written.id)  # ``(a: typeof b, b: typeof a)``
+            todo.append((written, inside))
         todo += [(c, inside or node.type in ("object_type", "function_type")) for c in node.named_children]
     return found
 
 
-def _parameter_type(function: Any, index: int) -> Any:
-    """The declared type of argument *index*: a parameter's, or an element of the rest parameter's array or tuple."""
+def _is_open(element: Any) -> bool:
+    """Whether an element of a tuple type stands for any number: ``...B[]``, ``...rest: B[]``."""
+    return element.type == "rest_type" or any(c.type == "rest_pattern" for c in element.named_children)
+
+
+def _parameter_type(function: Any, index: int, given: int) -> Any:
+    """The declared type of argument *index* of so many: a parameter's, or an element of the rest parameter's array or tuple."""
     params = _parameters(function)
     if index < len(params) and not _is_rest(params[index]):
         return params[index].child_by_field_name("type")
@@ -2964,10 +3150,13 @@ def _parameter_type(function: Any, index: int) -> Any:
         return array
     elements = _rest_elements(params[-1]) or []
     at = index - len(params) + 1
-    open_at = next((i for i, e in enumerate(elements) if e.type == "rest_type"), len(elements))
-    if at < open_at:
-        return elements[at].child_by_field_name("type") or elements[at]
-    return _array_element(elements[-1]) if open_at == len(elements) - 1 else None  # ``[A, ...B[]]``: a B from there on
+    open_at = next((i for i, e in enumerate(elements) if _is_open(e)), len(elements))
+    if open_at < len(elements) and given - index < len(elements) - open_at:  # ``[...A[], B]``: the last one is a B
+        at = len(elements) - given + index
+    elif at >= open_at:
+        element = elements[open_at] if open_at < len(elements) else None  # ``[A, ...B[]]``: a B from there on
+        return _array_element(element if element is None or element.type == "rest_type" else element.child_by_field_name("type"))
+    return elements[at].child_by_field_name("type") or elements[at]
 
 
 def _ends_of(ann: Node) -> list[Node]:
@@ -2985,9 +3174,12 @@ def _joined_types(ann: Node) -> list[Node]:
 
 
 def _array_element(ann: Any) -> Any:
-    """``T`` where a type annotation or a rest element holds ``T[]``."""
-    array = next((c for c in ann.named_children if c.type == "array_type"), None) if ann is not None else None
-    return array.named_children[0] if array is not None else None
+    """``T`` where a type annotation or a rest element holds ``T[]``, or a type parameter that extends it: ``...all: M`` with ``M extends T[]``."""
+    held = next((c for c in ann.named_children if c.type in ("array_type", "type_identifier")), None) if ann is not None else None
+    if held is not None and held.type == "type_identifier":
+        parameter = _type_parameter(held)
+        return _array_element(parameter.child_by_field_name("constraint")) if parameter is not None else None
+    return held.named_children[0] if held is not None else None
 
 
 def _accepts(tr: TsCallTracer, m: Module, function: Any, args: list[Any]) -> bool:
@@ -2998,9 +3190,9 @@ def _accepts(tr: TsCallTracer, m: Module, function: Any, args: list[Any]) -> boo
     params = _parameters(function)
     given = len(args)
     # An argument at the end can be left out where the type takes ``void``.
-    while not _takes_count(function, given) and given < len(params) and tr.takes_void(m, _parameter_type(function, given)) is not False:
+    while not _takes_count(function, given) and given < len(params) and tr.takes_void(m, _parameter_type(function, given, given + 1)) is not False:
         given += 1
-    return _takes_count(function, given) and all(tr.takes(m, _parameter_type(function, i), a) is not False for i, a in enumerate(args))
+    return _takes_count(function, given) and all(tr.takes(m, _parameter_type(function, i, given), a) is not False for i, a in enumerate(args))
 
 
 def _names_one(declaration: Any) -> bool:
@@ -3067,7 +3259,8 @@ class _Walker:
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
         self.receiver: tuple[Any, Any] | None = None  # see `type_of_receiver`
         self.fields = FieldUses(self)
-        self.places: dict[int, dict[int, int]] = {}  # the arguments of a call -> each of them, by its place, up to the first spread one
+        self.stands: dict[str, tuple[Any, Any]] = {}  # type parameter of the function around -> itself, and its type for who asks from outside
+        self.places: dict[int, tuple[dict[int, int], int]] = {}  # arguments -> the place of each up to the first spread one, and how many
         self.accepted: dict[tuple[int, str, int], bool] = {}  # (the arguments of a call, a function) -> whether it can take them
         self.holders: list[str] = []  # the symbols of the functions the walk is inside, innermost last
         self.building: set[str] = set()  # the module-level names whose value the walk is in
@@ -3286,7 +3479,7 @@ class _Walker:
         name, value, ann = (declarator.child_by_field_name(part) for part in ("name", "value", "type"))
         if name is None or name.type not in ("identifier", "object_pattern"):
             return {}
-        ty = self.tr.ty_from_annotation(self.m, ann) if ann is not None else None
+        ty = self.written(ann) if ann is not None else None
         declared = ty  # of ``A | B``, the value says which one it is
         if _may_be_several(ty) and value is not None:
             ty = self.infer(value)
@@ -3326,7 +3519,7 @@ class _Walker:
         """The type of a variable that holds one of these. A written type counts as it does everywhere; without one, TypeScript lets
         only what fits the first value take its place."""
         written = next((d.child_by_field_name("type") for d in flow.declarations if _names_one(d)), None)
-        declared = self.tr.ty_from_annotation(self.m, written) if written is not None else None
+        declared = self.written(written) if written is not None else None
         if not _may_be_several(declared):
             return declared
         types = []
@@ -3540,21 +3733,21 @@ class _Walker:
                 self.may_be_read(key, ty, name, (False,))
                 self.fields.taken(key, ty, name)
 
-    def of_pattern(self, pattern: Any) -> Any:
+    def of_pattern(self, pattern: Any, depth: int = 0) -> Any:
         """The type of what a pattern takes apart, also of one inside another: ``{ first: { size } }``, ``[{ size }]``."""
         around = pattern.parent
         if around.type == "assignment_pattern" and around.parent.type != "formal_parameters":  # ``{ first: { size } = none }``
             pattern, around = around, around.parent
         if around.type == "pair_pattern":
-            whole = self.of_pattern(around.parent)
+            whole = self.of_pattern(around.parent, depth)
             return self.member_ty(whole, _text(around.child_by_field_name("key"))) if whole is not None else None
         if around.type == "array_pattern":
-            whole = self.of_pattern(around)
+            whole = self.of_pattern(around, depth)
             return whole[1] if whole is not None and whole[0] == "elem" else None
         written, value = around.child_by_field_name("type"), around.child_by_field_name("right") or around.child_by_field_name("value")
-        ty = self.apart.get(pattern.id) or (self.tr.ty_from_annotation(self.m, written) if written is not None else None)
+        ty = self.apart.get(pattern.id) or (self.written(written) if written is not None else None)
         if ty is None and value is not None and around.type in _HANDS_OVER:
-            ty = self.infer(value)
+            ty = self.infer(value, depth)
             if around.type == "for_in_statement":
                 ty = ty[1] if ty is not None and ty[0] in ("elem", "map") else None
         return ty
@@ -3776,6 +3969,7 @@ class _Walker:
         scope: dict[str, Any] = {}
         expected: list[tuple[Module, Any]] | None = None
         hinted = self.pending.get((node.start_byte, node.end_byte), [])
+        count = len(_parameters(node))
         for i, p in enumerate(_parameters(node)):
             names: set[str] = set()
             ann = None
@@ -3787,13 +3981,13 @@ class _Walker:
             else:
                 _pattern_names(p, names)
                 simple = p.type == "identifier"
-            ty = self.tr.ty_from_annotation(self.m, ann) if ann is not None else None
+            ty = self.written(ann) if ann is not None else None
             if ty is None and i < len(hinted):
                 ty = hinted[i]
             if ty is None and ann is None and names:
                 if expected is None:
                     expected = self.tr.functions_of(self.expected(node))
-                ty = _agreed([self.in_call(node, m, f, _parameter_type(f, i)) if f is not None else None for m, f in expected])
+                ty = _agreed([self.in_call(node, m, f, _parameter_type(f, i, count)) if f is not None else None for m, f in expected])
             for n in names:
                 scope[n] = self.received(node, n, ty) if (ty and simple) else _UNKNOWN
             pattern = p.child_by_field_name("pattern") if p.type in ("required_parameter", "optional_parameter") else None
@@ -3821,17 +4015,19 @@ class _Walker:
                 stands[name], asked[name] = None, parameter
         at = node.parent
         while at is not None and asked:
-            if at.type == "arguments":
-                functions, around = [f for _, f in self.callee_functions(at.parent)], self.stands_around(at.parent)
+            call = at.parent if at.type == "arguments" else None
+            while call is not None and call.type in ("call_expression", "new_expression") and asked:  # also ``define(shop)`` of ``define(shop)((x) => ...)``
+                functions, around = [f for _, f in self.callee_functions(call)], self.stands_around(call)
                 types: dict[int, Any] = {}
                 for name, parameter in list(asked.items()):
                     if parameter.parent.parent in functions:
-                        stands[name] = self.stands_for(at.parent, m, parameter, types, node)
+                        stands[name] = self.stands_for(call, m, parameter, types, node)
                     elif name in around and around[name][0] == parameter:
                         stands[name] = around[name][1]
                     else:
                         continue
                     del asked[name]
+                call = _unwrap(self.callee(call)) if call.type == "call_expression" else None
             at = at.parent
         stands |= {name: self.at_least(m, parameter) for name, parameter in asked.items()}
         return self.tr.ty_in_call(m, ann, stands) if stands else self.tr.ty_from_annotation(m, ann)
@@ -3843,15 +4039,13 @@ class _Walker:
         return ot[1].stands if ot is not None and ot[0] == "class" else {}
 
     def reading(self, call: Any) -> _InCall:
-        """How a call reads what a signature says it returns. The type of each argument is found once, for all the overloads."""
-        types: dict[int, Any] = {}
+        return _InCall(self, call)
 
-        def read(m: Module, function: Any, ann: Any, around: dict[str, Any]) -> Any:
-            own = {name: p for name, (p, _) in _type_parameters_in(ann).items() if p.parent.parent == function}
-            stands = {**around, **{name: self.stands_for(call, m, p, types) for name, p in own.items()}}
-            return self.tr.ty_in_call(m, ann, stands) if stands else self.tr.ty_from_annotation(m, ann)
-
-        return read
+    def written(self, ann: Any) -> Any:
+        """The type that an annotation in this file names, with what stands for the type parameters of the function around it in the call that asks."""
+        named = _type_parameters_in(ann) if self.stands else {}
+        stands = {name: ty for name, (parameter, ty) in self.stands.items() if name in named and named[name][0] == parameter}
+        return self.tr.ty_in_call(self.m, ann, stands) if stands else self.tr.ty_from_annotation(self.m, ann)
 
     def stands_for(self, call: Any, m: Module, parameter: Any, types: dict[int, Any], asking: Any = None) -> Any:
         """The type that a type parameter has in a call: the one that is written there, ``each<Shop>(...)``, that of each argument that says
@@ -3861,10 +4055,10 @@ class _Walker:
         if written is not None:
             each = [p for p in parameter.parent.named_children if p.type != "comment"]
             given, index = [t for t in written.named_children if t.type != "comment"], [p.id for p in each].index(parameter.id)
-            return self.tr.ty_from_annotation(self.m, given[index]) if index < len(given) else self.at_least(m, parameter)
+            return self.written(given[index]) if index < len(given) else self.at_least(m, parameter)
         found: list[Any] = []
         for i, arg in enumerate(_arguments(call)):
-            ann = _parameter_type(function, i)
+            ann = _parameter_type(function, i, len(_arguments(call)))
             if _stands_in(parameter, ann):
                 found += self.said_by(parameter, m, ann, arg, asking, (types, i))
         otherwise = parameter.child_by_field_name("value") or parameter.child_by_field_name("constraint")
@@ -3872,13 +4066,14 @@ class _Walker:
             ty = _agreed([said for said in found if said is not _TAKES_IT])
         else:
             ty = self.tr.ty_from_annotation(m, otherwise.named_children[0]) if otherwise is not None else None
-        return ty if ty not in (None, _UNKNOWN) else self.at_least(m, parameter)
+        if ty in (None, _UNKNOWN):
+            return self.at_least(m, parameter)
+        constraint = parameter.child_by_field_name("constraint") if ty[0] == "obj" and len(ty) == 3 else None
+        bound = self.tr.ty_from_annotation(m, constraint.named_children[0]) if constraint is not None else None
+        return (*ty, bound) if bound is not None else ty  # ``register({ name: "copy" })`` of an Action: the name is that of the Action
 
     def at_least(self, m: Module, parameter: Any) -> Any:
-        """What is known of a type parameter that nobody can read in a call: it is what it extends, or something that is more than that."""
-        constraint = parameter.child_by_field_name("constraint")
-        bound = self.tr.ty_from_annotation(m, constraint.named_children[0]) if constraint is not None else None
-        return _agreed([bound, None]) if bound is not None else None
+        return self.tr.at_least(m, parameter)
 
     def said_by(self, parameter: Any, m: Module, ann: Any, arg: Any, asking: Any, known: tuple[dict[int, Any], int] | None = None) -> list[Any]:
         """The types that an argument, or a part of one, says a type parameter has; None for one that nobody can read. *ann*: what is asked for
@@ -3996,12 +4191,13 @@ class _Walker:
             ann = p.child_by_field_name("type")
             return [(self.m, ann)] if ann is not None else []
         if t == "arguments":
-            if (index := self.place_in_call(node)) is None:
+            index, given = self.place_in_call(node)
+            if index is None:
                 return []
             functions = [(m, f) for m, f in self.callee_functions(p.parent) if self.accepts(m, f, p)]
-            types = [(m, _parameter_type(f, index) if f is not None else None) for m, f in functions]
-            given = p.parent.child_by_field_name("type_arguments") is not None
-            return [(m, None if given and _names_own_parameter(ann) else ann) for m, ann in types]
+            types = [(m, _parameter_type(f, index, given) if f is not None else None) for m, f in functions]
+            says = p.parent.child_by_field_name("type_arguments") is not None
+            return [(m, None if says and _names_own_parameter(ann) else ann) for m, ann in types]
         if t == "return_statement" or (t == "arrow_function" and p.child_by_field_name("body") == node):
             while p is not None and p.type not in _FUNCTIONS:
                 p = p.parent
@@ -4017,16 +4213,15 @@ class _Walker:
             return self.written_for(p.child_by_field_name("left"))
         return []
 
-    def place_in_call(self, argument: Any) -> int | None:
-        """Which one of a call's arguments this is. None behind a spread one, which may stand for any number."""
+    def place_in_call(self, argument: Any) -> tuple[int | None, int]:
+        """Which one of a call's arguments this is, and how many there are. None behind a spread one, which may stand for any number."""
         around = argument.parent
         if around.id not in self.places:
-            places = self.places[around.id] = {}
-            for place, one in enumerate(_arguments(around.parent)):
-                places[one.id] = place
-                if one.type == "spread_element":
-                    break
-        return self.places[around.id].get(argument.id)
+            given = _arguments(around.parent)
+            known = next((place for place, one in enumerate(given, 1) if one.type == "spread_element"), len(given))
+            self.places[around.id] = {one.id: place for place, one in enumerate(given[:known])}, len(given)
+        places, count = self.places[around.id]
+        return places.get(argument.id), count
 
     def accepts(self, m: Module, function: Any, arguments: Any) -> bool:
         """Whether a function can take the arguments of a call. Each of them asks that."""
@@ -4102,8 +4297,11 @@ class _Walker:
         if fn.type == "identifier":
             local = self.here(fn)
             if local is not None:
-                return [(self.m, local[2])] if local[0] == "function" else []
-            return self.tr.functions_named(self.tr.bind_module_name(self.m, _text(fn)))
+                return [(self.m, local[2])] if local[0] == "function" else self.held_functions(fn) or self.functions_by_value(local)
+            b = self.tr.bind_module_name(self.m, _text(fn))
+            return self.tr.functions_named(b) or self.tr.functions_given(b) or self.functions_by_value(self.tr.value_ty(b))
+        if fn.type == "call_expression":
+            return self.functions_from(fn)
         if (taken := _taken(fn)) is None:
             return []
         ot, prop = self.infer(taken[0]), taken[1]
@@ -4117,6 +4315,74 @@ class _Walker:
             if prop in c.typed:
                 return self.tr.functions_of([(c.module, c.typed[prop])])
         return []
+
+    def functions_by_value(self, ty: Any) -> list[tuple[Module, Any]]:
+        """The functions of the project that a value of this type is, however a name came by it: ``const { make } = await import("./box")``."""
+        found: list[tuple[Module, Any]] = []
+        for option in _options(ty):
+            run = _run_by_a_call(option)
+            found += (self.tr.functions_of_symbol(run) if run is not None else []) or [(self.m, None)]
+        return found if any(f is not None for _, f in found) else []
+
+    def taken_out_of(self, name: Any, depth: int) -> tuple[Any, str] | None:
+        """The type of what a variable or parameter was taken out of, and its name there: ``const { make } = maker``, ``const make = maker.make``,
+        ``({ make }: Maker) => ...``. None where it is set again, or has a value of its own beside that one."""
+        scope = self.tr.scope_of(self.m, name)
+        flow = self.tr.variable(self.m, _text(name), scope) if scope is not None else None
+        if flow is None or len(flow.declarations) != 1:
+            return None
+        declaration = flow.declarations[0]
+        is_variable = declaration.type == "variable_declarator"
+        if flow.values != is_variable:
+            return None
+        whole = declaration.child_by_field_name("name" if is_variable else "pattern")
+        if whole is None:
+            return None
+        if is_variable and whole.type == "identifier":
+            taken = _taken(_unwrap(declaration.child_by_field_name("value")))
+            return (self.infer(taken[0], depth + 1), taken[1]) if taken is not None else None
+        todo = [whole]
+        while todo:
+            pattern = todo.pop()
+            for part in pattern.named_children if pattern.type in ("object_pattern", "array_pattern") else ():
+                key, held = part.child_by_field_name("key") or part, part.child_by_field_name("value") or part
+                if held.type not in ("identifier", "shorthand_property_identifier_pattern"):
+                    todo.append(held)
+                elif _text(held) == _text(name) and pattern.type == "object_pattern":
+                    return self.of_pattern(pattern, depth + 1), member_key(key)
+        return None
+
+    def held_functions(self, name: Any) -> list[tuple[Module, Any]]:
+        """The functions that a variable or parameter of a function can be: by the type that is written on it, or by the call that gives
+        its only value, ``const run = compose(all)``."""
+        scope = self.tr.scope_of(self.m, name)
+        flow = self.tr.variable(self.m, _text(name), scope) if scope is not None else None
+        if flow is None or len(flow.declarations) != 1 or not _names_one(flow.declarations[0]):
+            return []
+        declaration = flow.declarations[0]
+        if (ann := declaration.child_by_field_name("type")) is not None:
+            return self.tr.functions_of([(self.m, ann)])
+        value = _unwrap(declaration.child_by_field_name("value"))
+        return self.functions_from(value) if value is not None and value.type == "call_expression" and flow.values == 1 else []
+
+    def functions_from(self, call: Any) -> list[tuple[Module, Any]]:
+        """The functions that a call gives, each by its code or by the type that says what it takes and returns."""
+        key = (self.m.path, call.start_byte, call.end_byte, "functions")
+        return self.tr.worked_out(key, lambda: self.standing_at(call, lambda: self._functions_from(call))) or []
+
+    def _functions_from(self, call: Any) -> list[tuple[Module, Any]]:
+        found: list[tuple[Module, Any]] = []
+        for m, f in self.tr.chosen(self.callee_functions(call), _arguments(call)):
+            if f is None:
+                found.append((m, None))
+            elif (ret := f.child_by_field_name("return_type")) is not None:
+                found += self.tr.functions_of([(m, ret)])
+            elif f.child_by_field_name("body") is not None and not any(c.type in ("async", "*", "get", "set") for c in f.children):
+                there = _Walker(self.tr, m)
+                for value in (each for result in self.tr.results(m, f) for each in _one_of(result)):
+                    given = there.functions_from(value) if value.type == "call_expression" else there.given_functions(value)
+                    found += given or ([(m, None)] if not self.tr.is_nothing(m, value) else [])
+        return _each_once(found)
 
     # -- inference -------------------------------------------------------------------------------------------------
 
@@ -4205,7 +4471,7 @@ class _Walker:
         t = expr.type
         if t in ("as_expression", "type_assertion"):
             value, cast = _cast(expr)
-            return self.infer(value, depth + 1) if cast is None else self.tr.ty_from_annotation(self.m, cast)
+            return self.infer(value, depth + 1) if cast is None else self.written(cast)
         if t == "assignment_expression":  # is what it sets
             return self.infer(expr.child_by_field_name("right"), depth + 1)
         if t == "satisfies_expression":  # checks the value against a type and leaves its own
@@ -4239,7 +4505,7 @@ class _Walker:
                 targs = expr.child_by_field_name("type_arguments")
                 args = list(targs.named_children) if targs is not None else []
                 if args:
-                    inner = self.tr.ty_from_annotation(self.m, args[-1])
+                    inner = self.written(args[-1])
                     return (("map" if name in builtin.MAPS else "elem"), inner) if inner else None
                 return None
             c = self.class_value(ctor)
@@ -4360,7 +4626,7 @@ class _Walker:
         """The type of ``this``: the object literal whose method it stands in, or the class."""
         function, obj = _whose_this(this)
         if (written := _this_parameter(function)) is not None:  # ``function f(this: Shop)``
-            return self.tr.ty_from_annotation(self.m, written)
+            return self.written(written)
         if obj is None:
             if function.type in ("function_declaration", "function_expression", "generator_function", "generator_function_declaration"):
                 given = self.given_this(function)  # what calls it decides
@@ -4437,12 +4703,18 @@ class _Walker:
             if local is not None:
                 if local[0] == "package":
                     return _then(local, "()")
-                return self.tr.returned([(self.m, local[2])], args, read=self.reading(call)) if local[0] == "function" else None
-            return self.tr.return_ty(self.tr.bind_module_name(self.m, _text(fn)), args, self.reading(call))
+                if functions := self.functions_at_name(fn):
+                    return self.tr.returned(functions, args, read=self.reading(call))
+                taken_out = self.taken_out_of(fn, depth)
+                return self.returned_by_member(*taken_out, args, self.reading(call)) if taken_out is not None else None
+            b = self.tr.bind_module_name(self.m, _text(fn))
+            if (ty := self.tr.return_ty(b, args, self.reading(call))) is not None or self.tr.functions_named(b):
+                return ty
+            return self.tr.returned(self.functions_at_name(fn), args, read=self.reading(call))
         if (taken := _taken(fn)) is not None:
             prop = taken[1]
             return self.returned_by_member(self.infer(taken[0], depth + 1), prop, args, self.reading(call))
-        return None
+        return self.tr.returned(self.callee_functions(call), args, read=self.reading(call))  # ``compose(all)(context)``
 
     def returned_by_member(self, ot: Any, prop: str, args: list[Any], read: _InCall | None = None) -> Any:
         """What a call of a member of a value of this type returns."""
@@ -4660,6 +4932,8 @@ class _Walker:
         self.tr.loads.call(self, node, arguments)
         self.tr.given.outside(self, node, arguments)
         found: list[str | None] = []
+        if ot is not None and ot[0] == "obj" and ot[2].get(prop) is None:
+            ot = _said_to_be(ot)
         options = _options(self.infer(called)) if taken is None or called != fn else []
         if any(option[0] == "held" for option in options):
             found = [option[1] if option[0] == "held" else None for option in options]
@@ -4718,7 +4992,7 @@ class _Walker:
     def jsx(self, node: Any) -> None:
         name = node.child_by_field_name("name")
         if name is not None and (name.type != "identifier" or _text(name)[:1].isupper()):
-            types = (self.tr.ty_from_annotation(m, _parameter_type(f, 0)) for m, f in self.functions_behind(name) if f is not None)
+            types = (self.tr.ty_from_annotation(m, _parameter_type(f, 0, 1)) for m, f in self.functions_behind(name) if f is not None)
             self.fields.properties(node, list(types))
             self.shows(node, name)
 

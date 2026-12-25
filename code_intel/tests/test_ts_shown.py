@@ -683,6 +683,18 @@ FORMS = {
     "a field of the class itself": ("export class Till { static one; static make() { this.one = new Cart() } }", "Till.one.total()"),
     "the same by its name": ("export class Till { static one; make() { Till.one = new Cart() } }", "Till.one.total()"),
     "a text": ("export function Till() { const name = new Cart(); return `a ${name}` }", "Till()"),
+    "a function of another one": (
+        "function made() { return () => new Cart() }\nexport function Till() { return made() }",
+        "Till()().total()",
+    ),
+    "a function in a variable": (
+        "export function Till() { const give = () => new Cart(); return give }",
+        "const run = Till(); run().total()",
+    ),
+    "a maker that is set again": (
+        "export let Till = () => () => new Cart()\nexport function put(given) { Till = given }",
+        "Till()().total()",
+    ),
     "a namespace": ("export namespace Till { export function make() { return { c: new Cart() } } }", "Till.make().c.total()"),
 }
 BODIES = {"cart.ts": "export class Cart { total() { return 1 } }\n"} | {
