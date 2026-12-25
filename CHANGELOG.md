@@ -435,6 +435,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a type, a function or a method that one file has twice, for two systems, is answered with both.** With `#[cfg(unix)] fn pick()` beside
+  `#[cfg(windows)] fn pick()`, `impact crate::pick` named the users of the first alone and said that this was all. `callers`, `impact` and
+  `context` now show each version with its own file, line and users, and `pick#2` means the second alone.
 - **Rust: of several methods with one name, a call leads to the one that Rust runs.** It went to the first in the file: `Boxed::make()` to a trait's `make` beside
   the type's own, `b.mark()` to `mark(&mut self)` where a trait's `mark(&self)` runs, a `Cache<u16>` to the method of `impl Cache<u8>`, `bag.put(at, key)` to
   the first `impl Put<..>` whatever `key` is, and a call to a trait that is not in scope, as `waker.wake()` to a project's trait for `Waker`. Where the code does
