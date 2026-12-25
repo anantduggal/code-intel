@@ -136,6 +136,52 @@ def test_who_never_says_the_edited_name_has_the_links_of_a_fresh_build(tmp_path:
         assert number or moves or name in NOT_YET, "the edit moves nothing"
 
 
+#: Lists of names for a star import, before and after an edit of the list.
+LISTS = {
+    "one more": ("__all__ = ['cart']\n", "__all__ = ['cart', 'pay']\n"),
+    "one less": ("__all__ = ['cart', 'pay']\n", "__all__ = ['cart']\n"),
+    "none left": ("__all__ = ['cart', 'pay']\n", "__all__ = []\n"),
+    "an empty name comes": ("__all__ = ['cart']\n", "__all__ = ['cart', '']\n"),
+    "an empty name goes": ("__all__ = ['cart', '']\n", "__all__ = ['cart', 'pay']\n"),
+    "of two lists the last one counts": (
+        "__all__ = ['cart']\n__all__ = ['cart', 'pay']\n",
+        "__all__ = ['cart', 'pay']\n__all__ = ['cart']\n",
+    ),
+    "set anew to nothing": ("__all__ = ['cart', 'pay']\n", "__all__ = ['cart', 'pay']\n__all__ = []\n"),
+    "added to, then set": ("__all__ = ['cart']\n__all__ += ['pay']\n", "__all__ += ['pay']\n__all__ = ['cart']\n"),
+    "set twice, then added to": ("__all__ = ['cart']\n__all__ = ['pay']\n", "__all__ = ['cart']\n__all__ += ['pay']\n"),
+    "with a type": ("__all__: list[str] = ['cart']\n", "__all__: list[str] = ['cart', 'pay']\n"),
+    "computed": ("__all__ = ['cart']\n", "__all__ = ['cart'] + ['pay']\n"),
+    "a text in two pieces": ("__all__ = ['cart']\n", "__all__ = ['cart', 'p' 'ay']\n"),
+    "an escape": ("__all__ = ['cart']\n", "__all__ = ['cart', '\\x70ay']\n"),
+    "a tuple without brackets": ("__all__ = 'cart',\n", "__all__ = 'cart', 'pay'\n"),
+    "added to by a call": ("__all__ = ['cart']\n", "__all__ = ['cart']\n__all__.append('pay')\n"),
+    "added to in a branch": ("__all__ = ['cart']\n", "__all__ = ['cart']\nif True:\n    __all__ += ['pay']\n"),
+}
+
+
+@pytest.mark.parametrize("name", LISTS)
+def test_an_edit_of_the_names_for_a_star_import(tmp_path: Path, name: str) -> None:
+    """Who writes ``from shop import *`` never says the list, and what a name in it means is another thing for the whole file."""
+    before, after = LISTS[name]
+    shop = "def cart():\n    return 1\n\n\ndef pay():\n    return 2\n\n\n"
+    files = {
+        "shop/__init__.py": shop + before,
+        "app/use.py": "from shop import *\n\n\ndef use():\n    return cart() + pay()\n",
+        "app/other.py": "import shop\n\n\ndef other():\n    return shop.pay()\n",
+    }
+    repo, kept, fresh = Repo(tmp_path / "repo"), tmp_path / "kept" / "graph.db", tmp_path / "fresh" / "graph.db"
+    for file, text in {**files, **{f"pad/m{n}.py": f"PAD_{n} = 1\n" for n in range(9)}}.items():
+        repo.write(file, text)
+    repo.commit("before")
+    build(repo.path, kept, incremental=False)
+    for number, now in enumerate((after, f"{before}# back\n")):
+        repo.write("shop/__init__.py", shop + now)
+        assert "Incremental build complete" in build(repo.path, kept, incremental=True)
+        build(repo.path, fresh.with_name(f"{number}.db"), incremental=False)
+        assert stored_db_diff(kept, fresh.with_name(f"{number}.db")) == ""
+
+
 def test_a_reader_that_goes_with_the_same_edit(tmp_path: Path) -> None:
     """The graph has it as a reader still, and there is no text to look into."""
     repo, kept, fresh = Repo(tmp_path / "repo"), tmp_path / "kept" / "graph.db", tmp_path / "fresh" / "graph.db"
@@ -227,6 +273,11 @@ def test_who_is_not_led_to_a_statement_by_a_name_has_the_same_links_without_it(t
         ("def f():\n    a = 1; log(a)\n    return A()\n", "def f():\n    log(1); b = 2; warn()\n    return A()\n", set()),
         ("def f():\n    return A()\n", "def f():\n    log(1); return A()\n", set()),
         ("def f(): return 1\n", "__all__ = []\ndef f(): return 1\n", {"__all__", "f"}),
+        ("__all__ = ['f', 'g']\ndef f(): return 1\n", "__all__ = [\n    'f',  # one\n    'h', 'g']\ndef f(): return 1\n", {"h"}),
+        ("__all__ = ['f', 'g']\nf = A()\ng = A()\n", "__all__ = ['g', 'f']\nf = B()\ng = A()\n", {"f"}),
+        ("__all__ = ['f']\n__all__ += ('g',)\n", "__all__ = ['f']\n__all__ += ('g', 'h')\n", {"h"}),
+        ("__all__ = ['f'] + a.__all__\n", "__all__ = ['f', 'g'] + a.__all__\n", {"__all__", "f", "g", "a"}),
+        ("__all__ = ['f', 'g']\n", "__all__ = ['f', 'g']\n__all__ = ['f']\n", {"__all__", "f", "g"}),
         (
             "import a\nx = 1\n\n\ndef f(): return x\n\n\ny = 1\n",
             "import b\nx = 1\n\n\ndef f(): return x\n\n\ny = a\n",
