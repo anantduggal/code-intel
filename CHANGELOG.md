@@ -1,5 +1,62 @@
 # Changelog
 
+## The short version
+
+What you can do now, or much faster, by the day it reached `main`. These are days of changes, not releases. The full
+list is under [Unreleased](#unreleased).
+
+### 25 December 2026
+
+- **`code-intel diff-impact` only says "will break" where something really breaks**, with the line and the reason. Code
+  that just uses what you changed is listed separately.
+- **Calls at the top of a script or test file are found too.** Before, `diff-impact` could say "0 affected" there.
+- **Change a limit, a timeout or a table, and `diff-impact` names the lines that read it**, in Python and Go, and in
+  TypeScript and JavaScript if it is exported.
+- **`diff-impact` and `prepush` give you the command that runs the right tests**, now for Go, Rust, JavaScript and
+  TypeScript too.
+- **`code-intel impact NAME` gives the lines of each function it lists, not just its first ten.** What does not fit is
+  counted.
+- **Your first review with the graph starts sooner**, with Claude or with `--no-model`: it reuses the graph that
+  `code-intel build` already made.
+- **Rust: `code-intel callers` finds who uses a constant or a procedural macro, and who passes a function along.**
+- **Express, Fastify, Hono and NestJS: routes are found even when their path is built from constants**, including a
+  Fastify plugin's prefix and a NestJS route's version.
+
+### 24 December 2026
+
+- **Review a GitHub pull request by its number:** `code-intel review --pr 123`. Your branch and files stay as they are.
+  It needs the `gh` program.
+- **Get a review sooner:** `code-intel review --quick`, with Codex. On 36 changes it usually took about 60 % of the time
+  and cost about one and a half times as much. Whether it finds as much is not proven.
+- **Ask how something works:** `code-intel explain task boards`, or ask your agent. You get the code, from where it
+  begins, and what your docs say about it.
+- **See who reads a field, who sets it, and to what:** `code-intel callers Order.total`, in Python, TypeScript,
+  JavaScript, Go and Rust.
+- **Vue and Svelte components are in the graph**, so a function that only a component uses now shows that use.
+- **`code-intel explore` is one drawing now:** what the project is made of, what depends on what, and in red what can
+  break.
+- **Answers come sooner after an edit.** In two Python projects we measured, the wait was about half as long. Changing a
+  version or a dependency in `package.json` or `pyproject.toml` no longer rebuilds everything.
+- **Your agent asks once who uses a function** and gets the lines with their code. In a very long list, the rest come as
+  file and line.
+
+### 23 December 2026
+
+- **Answers match your code as it is now**, committed or not, in Python, TypeScript and JavaScript, and since the 24th
+  in Go. After an edit in another language, you are told which file has changed.
+- **`code-intel review` covers everything a pull request from your branch would hold**, including what you have not
+  committed yet.
+- **Reviews say how severe their issues are, worst first.**
+- **A plain `code-intel review` uses Codex if you are logged in there**, and Claude otherwise.
+- **Requests made with `fetch`, axios or another known client are linked to their route, however your TypeScript project
+  is laid out.** `code-intel callers HANDLER` names the function that sends the request.
+- **`code-intel callers NAME` gives the line of each call**, not only the function it is in; since the 24th, for all of
+  them.
+- **Your agent can get the code of one function, or of several at once**, with the `context` tool. For a very long one
+  it gets the beginning, and where the rest is.
+- **Go: `code-intel callers` on a type names who uses it**, and a call through an interface in your project leads to
+  every method it may run.
+
 ## Unreleased
 
 ### Security
