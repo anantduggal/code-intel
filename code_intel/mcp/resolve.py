@@ -162,8 +162,8 @@ def _path_and_dotted(q: str) -> tuple[str, str]:
 
 
 def _meant(ids: list[str], path: str, dotted: str, adapter: Any) -> list[str]:
-    """Those whose file ends in ``path``, where there is one, and whose qualified name ends in ``dotted``: without a number of a version, in each
-    version of its type."""
+    """Those whose file ends in ``path``, where there is one, and whose qualified name ends in ``dotted``: in Rust without a number of a version,
+    in each version of its type. Elsewhere two types of one name in a file are two things, each in a function of its own."""
 
     def ends(node_id: str) -> bool:
         name = node_id.rsplit(":", 2)[1]
@@ -171,7 +171,8 @@ def _meant(ids: list[str], path: str, dotted: str, adapter: Any) -> list[str]:
             return False
         qualified = f".{adapter.find_node(node_id)[QUALIFIED_NAME]}".replace("::", ".").replace(":", ".")
         names = (f".{name}", qualified)
-        return any(each.endswith(f".{dotted}") for each in (*names, *(_OF_A_VERSION.sub("", each) for each in names)))
+        plain = [_OF_A_VERSION.sub("", each) for each in names] if node_id.rsplit(":", 2)[0].endswith(".rs") else []
+        return any(each.endswith(f".{dotted}") for each in (*names, *plain))
 
     return [i for i in ids if ends(i)]
 
