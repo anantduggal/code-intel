@@ -14,6 +14,7 @@ form of a path and leads to a definition by chance keeps it, too: to call a func
 
 from __future__ import annotations
 
+import functools
 import posixpath
 import re
 from collections import defaultdict
@@ -59,7 +60,7 @@ _COMMENT_IN = {end: re.compile(rf"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|{s
 
 class _Settings(NamedTuple):
     path: str
-    text: str
+    file: repo_files.Settings
     mount: str
     projects: ProjectFolders
     modules: ModuleResolver
@@ -76,27 +77,40 @@ class SettingsPathsPlugin(BaseFrameworkPlugin):
         for mount, root in ctx.roots:
             projects = ProjectFolders(root)
             modules = ModuleResolver(root, (f.removeprefix(mount) for f in ctx.files("typescript") if f.startswith(mount)))
-            for file, text in repo_files.texts_ending_with(root, *_COMMENTS, most=_MOST_BYTES):
-                if is_test_path(file):  # what only a test loads is in use by tests alone
+            for name, file in repo_files.settings_ending_with(root, *_COMMENTS, most=_MOST_BYTES):
+                if is_test_path(name):  # what only a test loads is in use by tests alone
                     continue
-                settings = _Settings(mount + file, text, mount, projects, modules)
-                named = [
-                    (max(found.end(name) for _, name in _PARTS if name in found.groupdict()) - 1, node)
-                    for found in _paths(text)
-                    for node in definitions.at(settings, found.groupdict())
-                ]
-                comments = _comments(file, text) if named else []
-                for at, node in named:
-                    if not any(start <= at < end for start, end in comments):
-                        line = text.count("\n", 0, at) + 1
+                settings = _Settings(mount + name, file, mount, projects, modules)
+                for number, path in enumerate(file.ask(_paths)):
+                    nodes = list(definitions.at(settings, path))
+                    line = file.ask(_line_of, posixpath.basename(name), number) if nodes else 0
+                    for node in nodes if line else ():
                         roots.setdefault(node.id, f"alive_framework: settings: its path is in {settings.path}:{line}")
         return roots
 
 
-def _paths(text: str) -> Iterator[re.Match[str]]:
-    for form, in_it in ((_WITH_COLON, _COLON_IN_IT), (_WITH_DOT, _DOT_IN_IT)):
-        if in_it.search(text) is not None:
-            yield from form.finditer(text)
+@repo_files.asks
+def _paths(text: str) -> list[dict[str, str | None]]:
+    """What has the form of a path, in either way, also in a comment."""
+    return [found.groupdict() for found in _found(text)]
+
+
+def _found(text: str) -> list[re.Match[str]]:
+    forms = (form for form, in_it in ((_WITH_COLON, _COLON_IN_IT), (_WITH_DOT, _DOT_IN_IT)) if in_it.search(text) is not None)
+    return [found for form in forms for found in form.finditer(text)]
+
+
+@repo_files.asks
+def _line_of(text: str, file: str, number: int) -> int:
+    """The line of one of these paths in a settings file of that name; 0 where it stands in a comment."""
+    return _lines(text, file)[number]
+
+
+@functools.lru_cache(maxsize=1)
+def _lines(text: str, file: str) -> list[int]:
+    comments = _comments(file, text)
+    places = [max(found.end(name) for _, name in _PARTS if name in found.groupdict()) - 1 for found in _found(text)]
+    return [0 if any(start <= at < end for start, end in comments) else text.count("\n", 0, at) + 1 for at in places]
 
 
 def _comments(file: str, text: str) -> list[tuple[int, int]]:
@@ -150,7 +164,7 @@ class _Definitions:
             return []
         inner = dotted.replace(".", "/")
         folder = file.removesuffix(".py").removesuffix("/__init__").removesuffix(inner).rstrip("/")
-        if sure or folder == posixpath.dirname(settings.path) or _names(settings.text, folder):
+        if sure or folder == posixpath.dirname(settings.path) or _names(settings, folder):
             return [file]
         return [file] if settings.projects.installs(folder.removeprefix(settings.mount), dotted.partition(".")[0]) else []
 
@@ -165,7 +179,7 @@ class _Definitions:
             file
             for path in self._called.get(posixpath.basename(where), ())
             if path.endswith(f"/{inner}")
-            and any(path.startswith(start) and _names(settings.text, path[len(start) : -len(inner) - 1]) for start in starts)
+            and any(path.startswith(start) and _names(settings, path[len(start) : -len(inner) - 1]) for start in starts)
             for file in self._at[path]
         ]
 
@@ -176,7 +190,7 @@ class _Definitions:
         full, home = posixpath.normpath(posixpath.join(folder, where)), folder
         while True:
             inside = full.removeprefix(f"{home}/" if home else "")
-            named = [f"{out}/{posixpath.normpath(where)}" for out in settings.modules.output_folders(home) if _names(settings.text, out)]
+            named = [f"{out}/{posixpath.normpath(where)}" for out in settings.modules.output_folders(home) if _names(settings, out)]
             compiled = [path for path in (inside, *named) if "/" in path]  # a compiled file lies in a folder of the build
             found = [source for path in compiled if (source := settings.modules.source_of(home, path)) is not None]
             if found or not home:
@@ -185,5 +199,10 @@ class _Definitions:
             home = posixpath.dirname(home)
 
 
-def _names(text: str, folder: str) -> bool:
-    return bool(folder) and re.search(rf"(?<![\w-]){re.escape(folder)}(?![\w-])", text) is not None
+def _names(settings: _Settings, folder: str) -> bool:
+    return bool(folder) and settings.file.ask(_has_folder, folder)
+
+
+@repo_files.asks
+def _has_folder(text: str, folder: str) -> bool:
+    return re.search(rf"(?<![\w-]){re.escape(folder)}(?![\w-])", text) is not None

@@ -36,6 +36,15 @@ from pipeline import GRAPH_FORMAT, file_state
 from pipeline.file_state import CLOCK_TICK_NS, FOLDER, MISSING, UNREAD, FileState, as_read
 
 NOTE = "seen.json"
+#: Of an edit among those that a graph lacks: it is in a settings file, and gives the graph nothing new, so no answer speaks of it
+SAYS_THE_SAME = "="  # and the digest of that content
+
+
+def of_the_same(why: str) -> str:
+    """The content with which such a file was compared; "" for every other edit."""
+    return why.removeprefix(SAYS_THE_SAME) if why.startswith(SAYS_THE_SAME) else ""
+
+
 #: What git, or a build, reads of the environment. git's names for people and programs say nothing about files.
 _PLACES = ("HOME", "XDG_CONFIG_HOME", "CODE_INTEL_CHECKER")
 _OF_PEOPLE = (
