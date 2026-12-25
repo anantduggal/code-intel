@@ -35,14 +35,15 @@ def review(git_repo, monkeypatch):
     repo.commit("shop")
     repo.write("shop/cart.py", CART.replace("sum(items)", "sum(items) or None"))
 
-    def run(*answers, same=(), how=(), form="json", real=None):
+    def run(*answers, same=(), how=(), form="json", real=None, grade=None):
         left = [json.dumps({"verdict": "bug", "walk": [], "issues": list(issues)}) for issues in answers]
         pairs = [{a["what"], b["what"]} for a, b in same]
 
         def check(prompt: str, _model: str) -> str:
             claims = [(int(n), what) for n, what in re.findall(r"### candidate (\d+):.*\nclaim: (.*)", prompt)]
             rows = [
-                {"id": n, "real": (real or {}).get(what, "yes"), "severity": "major", "new": "yes", "reachable": "unknown", "proof": what}
+                {"id": n, "real": (real or {}).get(what, "yes"), "severity": (grade or {}).get(what, "major"), "new": "yes"}
+                | {"reachable": "unknown", "proof": what}
                 | {"same_as": next((m for m, other in claims if m < n and {what, other} in pairs), None)}
                 for n, what in claims
             ]
@@ -132,17 +133,30 @@ def test_the_fix_of_the_other_one_is_not_lost(review):
     assert (one["fix"], one["also"]) == ("Refuse an empty cart.", ["An empty cart gives None. (shop/cart.py:1, low; fix: Return 0.)"])
 
 
-@pytest.mark.parametrize("answers", [([SLIP], [LOSS]), ([LOSS], [SLIP])])
-def test_a_failure_that_is_confirmed_in_one_of_its_two_words_is_confirmed(review, answers):
-    data = review(*answers, same=[(SLIP, LOSS)], real={LOSS["what"]: "unsure"})
+@pytest.mark.parametrize("unsure", [SLIP, LOSS], ids=["the first", "the second"])
+def test_a_failure_that_is_confirmed_in_one_of_its_two_words_is_confirmed(review, unsure):
+    """The checker reads them by their place in the file, whoever said them first: so each is the unsure one once."""
+    data = review([SLIP], [LOSS], same=[(SLIP, LOSS)], real={unsure["what"]: "unsure"})
     assert data["unverified"] == 0 and "confirmed by checker" in data["issues"][0]["why"] and "UNVERIFIED" not in data["issues"][0]["why"]
-    neither = review(*answers, same=[(SLIP, LOSS)], real={LOSS["what"]: "unsure", SLIP["what"]: "unsure"})
-    assert neither["unverified"] == 1 and "UNVERIFIED" in neither["issues"][0]["why"]
+
+
+def test_a_failure_that_is_confirmed_in_neither_of_its_words_is_not(review):
+    data = review([SLIP], [LOSS], same=[(SLIP, LOSS)], real={LOSS["what"]: "unsure", SLIP["what"]: "unsure"})
+    assert data["unverified"] == 1 and "UNVERIFIED" in data["issues"][0]["why"]
+
+
+CALL = {"kind": "caller", "path": "shop/api.py", "line": 5, "symbol": "quote", "text": "return total(items) + 1"}
+
+
+@pytest.mark.parametrize("minor", [(SLIP,), (LOSS,), (SLIP, LOSS)], ids=["the first", "the second", "both"])
+def test_a_failure_is_as_severe_as_the_graver_of_its_two_verdicts(review, minor):
+    slip, loss = (issue | {"evidence": [CALL]} for issue in (SLIP, LOSS))
+    [one] = review([slip], [loss], same=[(SLIP, LOSS)], how=["--reach"], grade={issue["what"]: "minor" for issue in minor})["issues"]
+    assert (one["proof"], "minor, by checker" in one["why"]) == (("minor", True) if len(minor) == 2 else ("major", False))
 
 
 def test_the_better_proof_and_the_evidence_of_both_stay(review):
-    call = {"kind": "caller", "path": "shop/api.py", "line": 5, "symbol": "quote", "text": "return total(items) + 1"}
-    proven = SLIP | {"line": 2, "evidence": [call], "fix": "Return 0."}
+    proven = SLIP | {"line": 2, "evidence": [CALL], "fix": "Return 0."}
     [one] = review([proven], [LOSS], same=[(SLIP, LOSS)], how=["--reach"])["issues"]
     assert (one["what"], one["severity"], one["proof"], one["fix"]) == (LOSS["what"], "high", "major", "Return 0.")
     assert "shop/api.py" in str(one["evidence"])
@@ -191,6 +205,36 @@ NO_ROWS = SLIP | {"line": 2, "symbol": "_rate", "what": "No rows end in an Index
 NO_ITEMS = SLIP | {"line": 6, "symbol": "_total", "what": "An empty cart ends in an IndexError."}
 
 
+@pytest.fixture
+def private(git_repo, monkeypatch):
+    """The answer to a change of two private functions, each with its one caller, and a remark on each: how the checker judges the two."""
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", PRIVATE.format(row="sum(rows)", one=1))
+    repo.commit("shop")
+    repo.write("shop/cart.py", PRIVATE.format(row="rows[0]", one=2))
+
+    def run(grades, real, joined, reachable=("no", "no")) -> tuple[dict, dict[str, str]]:
+        left = [json.dumps({"issues": [issue | {"severity": grade}]}) for issue, grade in zip((NO_ROWS, NO_ITEMS), grades, strict=True)]
+        quotes = ("return _rate(items) + 2", "return _total([1, 2])")
+        said = dict(zip((NO_ROWS["what"], NO_ITEMS["what"]), zip(real, reachable, quotes, strict=True), strict=True))
+
+        def check(prompt: str, _model: str) -> str:
+            rows = [
+                {"id": int(n), "severity": "major", "new": "yes"} | dict(zip(("real", "reachable", "proof"), said[what], strict=True))
+                for n, what in re.findall(r"### candidate (\d+):.*\nclaim: (.*)", prompt)
+            ]
+            return json.dumps({"verdicts": [row | {"same_as": 1 if joined and row["id"] == 2 else None} for row in rows]})
+
+        monkeypatch.setattr(backend, "pick", lambda _name: ("claude", lambda _p, _m: left.pop(0)))
+        monkeypatch.setattr(backend, "checker", lambda _name: ("codex", check, "checker"))
+        ask = ["review", "--repo", str(repo.path), "--no-cache", "--backend", "claude", "--draws", "2", "--format", "json"]
+        data = json.loads(CliRunner().invoke(cli, ask, catch_exceptions=False).stdout)
+        return data, {i["what"]: i["why"] for i in data["issues"] if "IndexError" in i["what"]}
+
+    return run
+
+
 @pytest.mark.parametrize(
     ("grades", "real", "joined"),
     [
@@ -202,26 +246,14 @@ NO_ITEMS = SLIP | {"line": 6, "symbol": "_total", "what": "An empty cart ends in
         (("low", "high"), ("yes", "unsure"), True),
     ],
 )
-def test_what_no_caller_reaches_stays_so_when_it_is_put_together(git_repo, monkeypatch, grades, real, joined):
-    """Two private functions, each with its one caller: the verdict that stays is held against the call sites that it speaks of."""
-    repo = git_repo("shop")
-    repo.write("shop/__init__.py", "")
-    repo.write("shop/cart.py", PRIVATE.format(row="sum(rows)", one=1))
-    repo.commit("shop")
-    repo.write("shop/cart.py", PRIVATE.format(row="rows[0]", one=2))
-    left = [json.dumps({"issues": [issue | {"severity": grade}]}) for issue, grade in zip((NO_ROWS, NO_ITEMS), grades, strict=True)]
-    said = {NO_ROWS["what"]: (real[0], "return _rate(items) + 2"), NO_ITEMS["what"]: (real[1], "return _total([1, 2])")}
+def test_what_no_caller_reaches_stays_so_when_it_is_put_together(private, grades, real, joined):
+    """The verdict that stays is held against the call sites that it speaks of."""
+    data, why = private(grades, real, joined)
+    assert len(why) == data["unreachable"] == (1 if joined else 2) and all("UNREACHABLE INPUT" in w for w in why.values()), why
 
-    def check(prompt: str, _model: str) -> str:
-        rows = [
-            {"id": int(n), "real": said[what][0], "severity": "major", "new": "yes", "reachable": "no", "proof": said[what][1]}
-            for n, what in re.findall(r"### candidate (\d+):.*\nclaim: (.*)", prompt)
-        ]
-        return json.dumps({"verdicts": [row | {"same_as": 1 if joined and row["id"] == 2 else None} for row in rows]})
 
-    monkeypatch.setattr(backend, "pick", lambda _name: ("claude", lambda _p, _m: left.pop(0)))
-    monkeypatch.setattr(backend, "checker", lambda _name: ("codex", check, "checker"))
-    ask = ["review", "--repo", str(repo.path), "--no-cache", "--backend", "claude", "--draws", "2", "--format", "json"]
-    data = json.loads(CliRunner().invoke(cli, ask, catch_exceptions=False).stdout)
-    why = [i["why"] for i in data["issues"] if "IndexError" in i["what"]]
-    assert len(why) == data["unreachable"] == (1 if joined else 2) and all("UNREACHABLE INPUT" in w for w in why), why
+@pytest.mark.parametrize("reachable", [("yes", "no"), ("no", "yes")], ids=["the first", "the second"])
+def test_what_a_caller_reaches_does_not_go_into_what_none_reaches(private, reachable):
+    data, why = private(("high", "high"), ("yes", "yes"), joined=True, reachable=reachable)
+    assert data["repeats"] == 0 and data["unreachable"] == 1
+    assert ["UNREACHABLE INPUT" in why[issue["what"]] for issue in (NO_ROWS, NO_ITEMS)] == [said == "no" for said in reachable]
