@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An edit that you hide from git while a server for other machines makes its answer is not told any more.** Where one change was hidden
+  already, the server writes a second folder without it, and that takes a second or more: a file that you hid in that time was told once.
 - For contributors: the tests that compare Python itself with the graph on random projects build those projects once.
 - For contributors: the tables of Python call cases are built once for each table, with a file for each case, and no longer
   once for each case.
