@@ -2076,6 +2076,19 @@ def test_a_proven_rule_stays_in_place_under_flags_last_and_an_unproven_one_is_a_
     assert [i.what for i in answer.issues] == ["a proven break", "a model issue", "never called"]
 
 
+def test_a_new_test_that_fails_is_never_called_proven():
+    """It has no run at the base: the issue may not say that it passed there, nor block the merge as proof would."""
+    from code_intel.review.issues import _graph_issue, is_flag
+    from code_intel.review.model import Finding
+
+    f = Finding("test-regression", "warning", 0.9, "`t.py::test_new` fails at the head", "", "shop/api.py", 1, facts={"new_test": True})
+    issue = _graph_issue(f)
+    assert (issue.proof, is_flag(issue)) == ("major", True)
+    assert "passes at the base" not in issue.why and "the change adds it" in issue.why
+    f.facts["new_test"] = False
+    assert _graph_issue(f).proof == "blocker"
+
+
 def test_without_flags_last_the_ranking_is_unchanged(shop, model):
     model["issues"] = [CALLER]
     data = json.loads(run(shop, "--format", "json")[1])
