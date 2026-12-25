@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from sqlite3 import DatabaseError
 
 from code_intel.constants import EdgeType
 from code_intel.db import GraphStore, UnreadableDatabase
@@ -18,6 +19,7 @@ from pipeline.fingerprint import BuildManifest, changed_beside, changed_sources,
 from pipeline.languages import load_plugins
 from pipeline.repo_files import RepoReads
 from pipeline.scan import build_scan_context, disabled_languages
+from pipeline.ts_real_paths import ts_source
 
 Loaded = tuple[KnowledgeGraph, RepoReads]
 
@@ -31,7 +33,9 @@ def kept_builds(state_dir: Path, root: Path, files: list[str]) -> Iterator[tuple
 
     scan = build_scan_context(root)
     scan.scanner.holds(root, files)
-    off = sorted(disabled_languages(scan, {plugin.id for plugin in load_plugins()}))
+    plugins = load_plugins()
+    off = disabled_languages(scan, {plugin.id for plugin in plugins})
+    typescript = ts_source(root, None, plugins, off, scan)[0].real_paths
     for path in RevisionStore(state_dir).reuse_order():
         manifest = BuildManifest.load(path)
         if (
@@ -39,14 +43,16 @@ def kept_builds(state_dir: Path, root: Path, files: list[str]) -> Iterator[tuple
             or manifest.read_files is None
             or manifest.graph_format != GRAPH_FORMAT
             or manifest.path_filter != scan.fingerprint()
-            or manifest.languages_off != off
+            or manifest.languages_off != sorted(off)
+            or manifest.ts_at_real_paths != typescript  # it knows of no such file, or of none any more
+            or manifest.laid_over
             or manifest.commits
             or manifest.frontend_root
             or manifest.unanswered
             or sorted(manifest.checkers) != checker.asked()
         ):
             continue
-        now = source_states(scan, root, None, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
+        now = source_states(scan, root, None, typescript, manifest.looked_for, manifest.read_files)
         apart = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
         differ = {name for change in apart for name in (*change.added, *change.modified, *change.removed)} | {*manifest.as_before}
 
@@ -58,20 +64,20 @@ def kept_builds(state_dir: Path, root: Path, files: list[str]) -> Iterator[tuple
 
 
 def _read(database: Path) -> KnowledgeGraph | None:
-    """The stored graph as a review has it: without communities, processes and what changes together, its links in the order of a review."""
+    """The stored graph as a review has it: its links in the order of a review, without what changes together and without what a build
+    found out about the whole graph from joined links: communities, processes, and which code is not used."""
     store = GraphStore(database)
     if not database.is_file():
         return None
     try:
         store.init_db(read_only=True)
         graph = store.read()
-    except (OSError, UnreadableDatabase):  # a build that runs now can delete it
+    except (OSError, UnreadableDatabase, DatabaseError):  # a build that runs now can delete it, and a disk can damage it
         return None
     finally:
         store.close()
-    for kind in (EdgeType.COUPLED_WITH, EdgeType.MEMBER_OF, EdgeType.STEP_IN_PROCESS):
-        graph.remove_edges_of_type(kind)
-    graph.remove_orphan_layer2_nodes()
+    graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
+    graph.clear_layer2()
     as_reviewed(graph)
     return graph
 

@@ -91,6 +91,8 @@ class BuildManifest:
     # The graph holds the root repository's own TS/JS at its real paths (pipeline.ts_real_paths); an incremental
     # build that would not falls back to a full one, and one that would re-walks that TS/JS too.
     ts_at_real_paths: bool = False
+    # Something was laid over the links that our own rules make: the calls of an index (``--scip``).
+    laid_over: bool = False
     # The GRAPH_FORMAT the graph was built in: the current one for a new manifest, None for one saved before formats
     # were recorded. An incremental build re-does only the changed files, so a graph of another format is rebuilt.
     graph_format: int | None = field(default_factory=lambda: pipeline.GRAPH_FORMAT)
@@ -131,7 +133,7 @@ class BuildManifest:
             data["looked_for"] = RepoReads.from_json(data.get("looked_for", {}))
             # Filter to known fields for forward compatibility
             return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
-        except (json.JSONDecodeError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):  # gone, damaged, or JSON of another shape
             return None
 
     @staticmethod

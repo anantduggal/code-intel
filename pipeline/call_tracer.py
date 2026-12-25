@@ -300,7 +300,7 @@ def trace_calls(
             (unlinked if not links and said is None else linked).append(call)
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
-                made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
+                made.append([call.call_name, call.call_line, call.arg_count, call.call_at and [*call.call_at], *sorted((said or {}).keys() - {call.caller_node_id})])
         if fields is not None:
             fields.done(path)
         classes.imports.own = _NONE_OF_ITS_OWN
@@ -324,7 +324,8 @@ def trace_calls(
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
-    graph.remove_edges([edge for edge in graph.get_edges(edge_type=EdgeType.CALLS) if is_derived(edge)])
+    # A property that is used on a class is no call, and its overrides are derived, too.
+    graph.remove_edges([edge for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for edge in graph.get_edges(edge_type=kind) if is_derived(edge)])
     link_loads(graph, repo_path, changed_files, classes.fixture)
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
@@ -926,9 +927,10 @@ def _add_override_dispatch(
         kept = (node.metadata or {}) if node is not None else {}
         return (class_id, member) in class_method_index or any(member in (kept.get(key) or ()) for key in ("attr_types", "fields"))
 
-    for edge in direct:
-        if (origin := (edge.metadata or {}).get("dispatch_from")) is not None:
-            reach(edge.source_id, edge.target_id, origin, edge.metadata, edge.type)
+    # Where one call may mean several methods, the first says what an override stands for: by its name, for an update finds them in another order.
+    marked = [edge for edge in direct if edge.metadata.get("dispatch_from") is not None]
+    for edge in sorted(marked, key=lambda edge: (edge.source_id, edge.target_id)):
+        reach(edge.source_id, edge.target_id, edge.metadata["dispatch_from"], edge.metadata, edge.type)
     for file_node in graph.iter_nodes():
         for caller, target, origin, members, meta in (file_node.metadata or {}).get(_MADE_UNLESS, ()):
             if any(has_its_own(sub, member) for class_id, member in members for sub in below(class_id)):

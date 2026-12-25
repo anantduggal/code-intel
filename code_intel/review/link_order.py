@@ -196,15 +196,18 @@ def _symbol(node: Node) -> tuple[str, int, int, str]:
 
 
 def in_order(graph: KnowledgeGraph) -> None:
-    """Puts the symbols in the order of their files and of the text there, and the links where the table says."""
+    """Puts the symbols in the order of their files and of the text there, and the links where the table says. One that leads to no symbol
+    goes, as from the store: ``memo(Row)`` where no function of the file is called ``memo``."""
     graph._nodes = {node.id: node for node in sorted(graph.iter_nodes(), key=_symbol)}
     groups: dict[_Place, list[Edge]] = defaultdict(list)
     turns = _Turns()
     made: set[tuple[str, str]] = set()
     for edge in graph.iter_edges():
-        source = graph.get_node(edge.source_id)
-        language = cgo.language_of(edge, graph.get_node(edge.target_id))
-        of_its_own = turns.of(source.file_path, language) if source is not None and edge.type not in _LINKED_LATER else 0
+        source, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
+        if source is None or target is None:
+            continue
+        language = cgo.language_of(edge, target)
+        of_its_own = turns.of(source.file_path, language) if edge.type not in _LINKED_LATER else 0
         place = turns.place(edge, of_its_own) if of_its_own else _place(edge, source)
         if place[1] == _Pass.MADE_WITH:  # a constant is linked to what its value uses, and again as one that reads it
             if (ends := (edge.source_id, edge.target_id)) in made:

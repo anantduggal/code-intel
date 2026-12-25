@@ -26,7 +26,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
@@ -47,6 +47,7 @@ from pipeline.scan import hidden_among, leads_out
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
+    from pipeline.scan import ScanContext
     from pipeline.ts_real_paths import TsSource
 
 logger = logging.getLogger(__name__)
@@ -267,6 +268,17 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     return graph
 
 
+def _scan_of(root: Path, files: list[str] | None) -> ScanContext:
+    """What the stages read *root* with, and what they note goes by it."""
+    from pipeline.scan import build_scan_context
+
+    scan = build_scan_context(root)
+    if files is not None:
+        scan.scanner._cache[root.resolve()] = list(files)
+    noted().scanner, noted().root = scan.scanner, root
+    return scan
+
+
 def parsed_languages(snap: Snapshot) -> frozenset[str]:
     """The language plug-ins that parsed *snap*: installed, enabled, and run where its files are. Planned the way
     :func:`build_graph` plans, without parsing anything."""
@@ -283,13 +295,10 @@ def _plans(
     """Where the build reads TS/JS, and every language's plan: the one choice build_graph and parsed_languages share."""
     from pipeline.build import legacy_plans
     from pipeline.languages import load_plugins
-    from pipeline.scan import build_scan_context, disabled_languages
+    from pipeline.scan import disabled_languages
     from pipeline.ts_real_paths import ts_source
 
-    scan = build_scan_context(root)
-    if files is not None:
-        scan.scanner._cache[root.resolve()] = list(files)
-    noted().scanner, noted().root = scan.scanner, root
+    scan = _scan_of(root, files)
     plugins = load_plugins()
     disabled = disabled_languages(scan, {p.id for p in plugins})
     ts, scan = ts_source(root, None, plugins, disabled, scan)
@@ -301,7 +310,8 @@ def _plans(
 #: share one cached build of the same tree: a paired comparison of a review change costs no second build.
 _GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/repo_config.py",
                "code_intel/models.py", "code_intel/constants.py", "code_intel/review/snapshot.py",
-               "code_intel/review/link_order.py", "code_intel/review/refresh.py", "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
+               "code_intel/review/link_order.py", "code_intel/review/built.py", "code_intel/review/refresh.py", "code_intel/db.py",
+               "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
 
 
 def _code_version() -> str:
@@ -329,6 +339,13 @@ _OLD_WRITER = re.compile(r"tmp[a-z0-9_]{8}")  # the folder of a writer before it
 def review_cache(repo: Path) -> Path:
     """The folder in a project that its reviews keep graphs in. This one has a limit; one that a caller names is the caller's."""
     return repo / STATE_DIR / "review-cache"
+
+
+def _comes_with_the_code(repo: Path) -> bool:
+    """Whether git holds anything of the folder that the graphs are kept in, or the folder itself as a link or another repository. Then who
+    wrote the code under review can have written the graphs, and one without a link would hide what the change breaks. In any letters: a disk
+    can take ``.Code-Intel`` for the same folder."""
+    return bool(git(repo, "ls-files", "-z", "--", f":(icase){STATE_DIR}", check=False))
 
 
 def _has_a_limit(repo: Path, cache: Path) -> bool:
@@ -375,6 +392,7 @@ class _Seed:
     graph: KnowledgeGraph
     asked: RepoReads
     differ: Set[str]  # the files that are not as it read them
+    judged: bool = True  # what runs and what does not is found out, as in the graph of a review; that of a build found it on joined links
 
 
 class Side(NamedTuple):
@@ -393,8 +411,11 @@ class SnapshotBuilder:
 
     def __init__(self, repo: Path, cache_dir: Path | None = None, log: Callable[[str], None] = lambda _m: None):
         self.repo = repo.resolve()
-        self.cache_dir = cache_dir
         self.log = log
+        if cache_dir is not None and _has_a_limit(self.repo, cache_dir) and _comes_with_the_code(self.repo):
+            log(f"No graph kept in {OWN_DIR} is used: git holds files of that folder")
+            cache_dir = None
+        self.cache_dir = cache_dir
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
         self._used: set[str] = set()  # graphs in the cache
         self._version = _code_version()
@@ -413,8 +434,9 @@ class SnapshotBuilder:
             files = sorted(set(tracked_worktree(self.repo)))
             hidden = hidden_files(self.repo)
             root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
-            source = self._start(seed, WORKTREE)  # asked last: what somebody saves meanwhile differs, too
-            graph, asked = _derive(self.repo, WORKTREE, root, files, source, self.log)
+            # what differs is asked last: what somebody saves meanwhile differs, too
+            starts = _starts(self._start(seed, WORKTREE), self.repo, WORKTREE, self.cache_dir, self._version, root, files)
+            graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log)
             return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
@@ -525,8 +547,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         written = extract(repo, sha, root)
     files = [f for f in held if (root / f).is_file()]  # export-ignore'd files are absent
     if kept is None:
-        source = seed or (_nearest(repo, sha, path.parent, version, root, files) if path is not None else None)
-        graph, asked = _derive(repo, sha, root, files, source, log)
+        graph, asked = _derive(repo, sha, root, files, _starts(seed, repo, sha, cache_dir, version, root, files), log)
         as_held = files if all(written.get(f) == held[f] for f in files) else None
         kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
         if path is not None and not graph.unanswered:  # else the next review asks again
@@ -568,21 +589,29 @@ def _last_used(graph: Path) -> float:
     return 0.0
 
 
+def _starts(seed: _Seed | None, repo: Path, sha: str, cache: Path | None, version: str, root: Path, files: list[str]) -> Iterator[_Seed]:
+    """What the graph can start from: the other side of the review, and where no update leads from that, the nearest that is kept."""
+    if seed is not None:
+        yield seed
+    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files)) is not None:
+        yield near
+
+
 def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str]) -> _Seed | None:
     """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
     of: an update goes in any direction."""
     from code_intel.review.built import kept_builds
 
-    found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads] | None]]] = []
+    found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads] | None], bool]] = []
     for path in sorted(cache.glob(f"*-{version}.pickle"), key=_last_used, reverse=True):  # of two that are as near, the one used last
         tree = path.name.split("-", 1)[0]
         with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
-            found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo)))
+            found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo), True))
     if _has_a_limit(repo, cache):
-        found += kept_builds(cache.parent, root, files)
-    for name, differ, load in sorted(found, key=lambda each: len(each[1])):
+        found += ((*each, False) for each in kept_builds(cache.parent, root, files))
+    for name, differ, load, judged in sorted(found, key=lambda each: len(each[1])):
         if (start := load()) is not None:
-            return _Seed(name, *start, differ)
+            return _Seed(name, *start, differ, judged)
     return None
 
 
@@ -592,13 +621,18 @@ def _loaded(path: Path, repo: Path) -> tuple[KnowledgeGraph, RepoReads] | None:
 
 
 @noting_reads
-def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | None,
+def _derive(repo: Path, sha: str, root: Path, files: list[str], seeds: Iterable[_Seed],
             log: Callable[[str], None]) -> _Built:
     reason = "no kept graph to start from"
-    if seed is not None:
+    for seed in seeds:
         if not seed.differ and not seed.asked.changed_folders(root):
             log(f"Review graph taken from {seed.name}")
-            return seed.graph, seed.asked
+            if seed.judged:
+                return seed.graph, seed.asked
+            from pipeline.dead_code import detect_dead_code
+
+            _scan_of(root, files)
+            return detect_dead_code(seed.graph, root), seed.asked
         from code_intel.review.refresh import update
 
         result = update(seed.differ, seed.graph, seed.asked, root, files, log)

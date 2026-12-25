@@ -426,6 +426,10 @@ def _find_changes(
     noted().at_start = now
     if waits is not None:
         moves = settings_that_move(repo_path, manifest, now)
+        moved = changed_sources(manifest.read_files, now)
+        if cgo.binds(work.graph, repo_path, (*moved.added, *moved.modified, *moved.removed), c_or_settings=False):
+            # C is done again with Go: as it is now, or the next build would take it for done and it is not
+            waits |= frozenset().union(*(plugin.extensions for plugin in load_plugins() if plugin.id in cgo.LANGUAGES))
         now = without_what_is_left(manifest, now, waits, left, folders, moves)
         read_as_stored(work.store.path.parent, manifest, left, {"": repo_path})
     now = as_read_here(now)
@@ -1321,6 +1325,7 @@ def _write_search_and_manifest(
     keep_texts(output_dir, manifest, folders, changes.taken)
     manifest.texts_of = work.manifest.texts_of or work.manifest.be_commit_sha
     manifest.ts_at_real_paths = ts_real_paths
+    manifest.laid_over = work.manifest.laid_over  # the files that did not change have it still
     manifest.excluded = work.manifest.excluded
     manifest.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest.save(output_dir)

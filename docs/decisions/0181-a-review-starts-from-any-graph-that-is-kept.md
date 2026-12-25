@@ -22,7 +22,13 @@ single calls.
   that the wanted commit has otherwise go to the update that a review has had for its changed side.
 - **The kept graph with the fewest such files is taken**, of builds and of reviews, and of two that are as near the one used last. It need not be an
   ancestor: an update goes in any direction.
-- Another graph format, other languages, filters or checkers, and a graph of several repositories are not taken.
+- Another graph format, other languages, filters or checkers, a graph of several repositories and one with the calls of an index (`--scip`) are
+  not taken. Nor is one from before the project's first TypeScript: it does not know of these files.
+- **Where git holds anything of `.code-intel/`, no graph in it is used**, of builds or of reviews. The folder is then the branch's, and a graph
+  without one link would hide what the change breaks. That holds for a link or another repository in its place, and for the name in other letters.
+- **Which code is not used, a review finds out itself**, on a graph that it takes as it is, too. A build asks joined links, where one that names a
+  method and one that may run it are the same link, and can come to another answer; what a review says must not depend on the graph that was there.
+- **Where no update leads from the base to the changed side, the nearest kept graph is asked** before the changed side is built whole.
 
 ## Alternatives
 
@@ -50,6 +56,6 @@ The links of both sides were those of whole builds, one by one and in their orde
 ## Consequences
 
 - The database gets larger by what the joined links say: 3 to 6 % in cobra, pytest, kysely and cli, 18 % in ky, which is small and calls the same few
-  functions many times. The seconds of a build did not change beyond their spread (five projects, medians of 5 builds each, -0.4 to +1.8 %; single pairs of builds up to 17 % either way).
+  functions many times. The seconds of a build did not change beyond their spread (five projects, the median of five paired differences each, -0.4 to +1.8 %; single pairs up to 17 % either way).
 - What a function uses is listed in the order of its text, no longer pass by pass.
 - A pass that adds links has to give them a place, or a review shows them by the line of the symbol that has them.

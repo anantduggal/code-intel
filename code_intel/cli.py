@@ -537,7 +537,7 @@ def _build_into(
             click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
     # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──
-    from pipeline.build import legacy_plans
+    from pipeline.build import POST_CALLS, legacy_plans
 
     try:
         plans = legacy_plans(repo_path, ts.root, plugins, disabled=disabled, scan=scan, log=_log, said=said)
@@ -770,6 +770,7 @@ def _build_into(
     manifest_out.read_hidden = read_hidden(manifest_out.read_files, folders, BuildManifest.load(output_dir))
     keep_texts(output_dir, manifest_out, folders)
     manifest_out.ts_at_real_paths = ts.real_paths
+    manifest_out.laid_over = bool(POST_CALLS.get())
     manifest_out.excluded = scan.excluded()
     manifest_out.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest_out.save(output_dir)

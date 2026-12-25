@@ -111,7 +111,9 @@ def walk_repo(
     programs = {f: found for f in all_tracked if (found := language(f)) is not None}
     matched_files = [f for f in all_tracked if f in programs or is_walked(f, extensions, names)]
 
-    # 3. Build pruned folder set (only folders containing matched files)
+    # 3. Build pruned folder set (only folders containing matched files that are there: git lists a deleted one until that is committed)
+    counted = counted or {}
+    matched_files = [f for f in matched_files if f in counted or (repo_path / f).is_file()]
     folders: set[str] = set()
     for file_path in matched_files:
         folder = file_path.rpartition("/")[0]
@@ -132,14 +134,11 @@ def walk_repo(
         )
 
     # 5. Create File nodes with metadata
-    counted = counted or {}
     for file_path in matched_files:
         if (known := counted.get(file_path)) is not None:
             size_bytes, line_count = known
         else:
             abs_path = repo_path / file_path
-            if not abs_path.is_file():
-                continue  # Skip submodule directory entries
             size_bytes = abs_path.stat().st_size
             try:
                 line_count = count_lines(abs_path)
