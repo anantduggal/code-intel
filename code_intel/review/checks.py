@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
     from code_intel.review.names import Names
-    from code_intel.review.removed_uses import Verdict, _Head
+    from code_intel.review.removed_uses import Use, Verdict, _Head
     from pipeline.languages.go_surface import Surface
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
@@ -1001,11 +1001,15 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         said: dict[tuple[str, int], set[Verdict]] = defaultdict(set)
         for u in left.get(sid, []):
             said[u.path, u.line].add(u.verdict)
-        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and ctx.head.is_python(at[0])}
+        # who imports a default gives it any name, so no link of the graph and no word has to name it; one that is still there, in another file or
+        # by another name, is not what they miss: that is told below
+        default = _is_a_default(bn) and new_id is None
+        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and (default or ctx.head.is_python(at[0]))}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
         names_it = _Names(ctx, bn, said if sid in left else None)
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
+        sites += _handed_on(ctx, bn, left.get(sid, [])) if default else []
         seen_sites = {(s.path, s.line or 0) for s in sites}
         for e in [*ctx.bix.incoming.get(sid, []), *_calls_of_itself(ctx, bn)]:
             if sid in ctx.moved and (e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + ".")):
@@ -1084,13 +1088,27 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         )
         findings.append(f)
     told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.symbol for e in f.evidence}
-    lines = {(path, line) for _, path, line in told}  # who imports a default gives it any name
+    lines = {(path, line) for _, path, line in told}
+    stays = {*ctx.moved, *ctx.renamed}
+    files = {ctx.bix.symbols[f.symbol].file_path for f in findings if f.symbol and _is_a_default(ctx.bix.symbols[f.symbol]) and f.symbol not in stays}
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
     for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids) if is_python(n := ctx.bix.symbols[sid])]):
+        if _is_a_default(gone) and gone.file_path in files:
+            continue  # told with the definition that was it
         at = {(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}
-        if at := sorted(at - lines if _is_a_default(gone) else at):
-            findings.append(_passed_on_no_more(ctx, gone, [_broken_use(ctx, gone, path, line) for path, line in at]))
+        at = sorted(at - lines if _is_a_default(gone) else at)
+        sites = [_broken_use(ctx, gone, path, line) for path, line in at] + (_handed_on(ctx, gone, uses) if _is_a_default(gone) else [])
+        if sites:
+            findings.append(_passed_on_no_more(ctx, gone, sites))
     return findings
+
+
+def _handed_on(ctx: Context, gone: Node, uses: Iterable[Use]) -> list[Evidence]:
+    """The lines that give the whole module of the default *gone* to somebody else: ``lazy(() => import("./Card"))``. What gets it can only
+    read the default, but the file does not say that it does."""
+    lines = sorted({(u.path, u.line) for u in uses if u.verdict == "unclear" and u.line in ctx.names.ts.hands_on(u.path)})
+    note, fact = f"hands on the module of {gone.file_path}, whose default is gone", "text: an `import()` that somebody else gets, whole"
+    return [Evidence(path, ln, note, ctx.head.line(path, ln).strip()[:160], "RIGHT", fact, ctx.in_diff(path, ln)) for path, ln in lines]
 
 
 def _is_a_default(gone: Node) -> bool:
@@ -1099,17 +1117,21 @@ def _is_a_default(gone: Node) -> bool:
 
 def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Finding:
     outside, default = sum(not ctx.changed_file(s.path) for s in sites), _is_a_default(gone)
+    in_vain = default and ctx.names.ts.gives_a_default(ctx.names.moved.get(gone.file_path, gone.file_path))
+    now, still = ("gives nothing that can be called as its default", "call it") if in_vain else ("has no default export any more", "still use it")
+    sure = any(not s.fact.startswith("text") for s in sites)
+    still = still if sure else "can still take it"
     return Finding(
         rule="removed-still-referenced",
-        severity="error",
-        confidence=0.95,
-        title=f"{gone.file_path} has no default export any more but {len(sites)} reference(s) still use it"
+        severity="error" if sure else "warning",
+        confidence=0.95 if sure else 0.55,
+        title=f"{gone.file_path} {now} but {len(sites)} reference(s) {still}"
         if default
         else f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
         message=(
-            (f"{len(sites)} site(s) still import or use its default" if default else f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it")
+            (f"{len(sites)} site(s) {'can still take' if not sure else 'call' if in_vain else 'still import or use'} its default" if default else f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it")
             + (f", {outside} of them in files this change does not touch" if outside else "")
-            + ". They will fail at import or call time."
+            + (". They will fail at import or call time." if sure else ": they hand the whole module on, and what takes it finds no default there.")
         ),
         path=gone.file_path,
         line=gone.start_line,
@@ -1117,7 +1139,7 @@ def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Findi
         symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
         evidence=sites[:20],
         facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
-        suggestion=f"Import it by its name, or keep an `export default` in {gone.file_path}."
+        suggestion=f"{'Call it another way' if in_vain else 'Import it by its name'}, or keep the function as the `export default` of {gone.file_path}."
         if default
         else f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
     )
