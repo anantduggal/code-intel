@@ -19,8 +19,8 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import Repo
 from code_intel.tests.graph_fixture import build_graph
-from pipeline.dead_code import detect_dead_code, is_test_path
-from pipeline.test_paths import is_test_place
+from pipeline.dead_code import _is_test_site, detect_dead_code, is_test_path
+from pipeline.languages.of_file import LANGUAGE
 
 
 def _fn(file_path: str, name: str, line: int = 1) -> Node:
@@ -85,6 +85,8 @@ def test_not_test_paths(path: str) -> None:
         ("shop/test_data/rows.py", True),
         ("spec/run.py", False),
         ("django/test/client.py", False),
+        ("django/test/serve", False),
+        ("shop/tests/serve", True),
         ("spec/api.ts", True),
         ("src/test_data/rows.ts", True),
         ("src/test_data/rows.rs", False),
@@ -93,7 +95,9 @@ def test_not_test_paths(path: str) -> None:
     ],
 )
 def test_whose_uses_are_a_tests(path: str, is_one: bool) -> None:
-    assert is_test_place(path) is is_one
+    node = _fn(path, "use")
+    node.metadata = {} if Path(path).suffix else {LANGUAGE: "python"}  # `#!/usr/bin/env python3` in its first line
+    assert _is_test_site(node) is is_one
 
 
 def test_a_ts_function_called_only_from_its_spec_is_test_only(tmp_path: Path) -> None:

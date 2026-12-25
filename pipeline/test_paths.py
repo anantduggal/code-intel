@@ -25,9 +25,8 @@ def is_test_path(file_path: str) -> bool:
 
 
 def is_test_place(file_path: str) -> bool:
-    """Whether a use in the file is a test's: also a helper's in ``test_data/`` or in a folder of tests, where the language leaves it to custom.
-    A folder ``spec`` or ``test`` of Python says nothing, as ``django/test``: there the parser marks the tests."""
+    """Whether a use in the file is a test's although the file is none: a helper's in ``test_data/`` or in a folder of tests, where the
+    language leaves it to custom. A folder ``spec`` or ``test`` says nothing here, as ``django/test``."""
     if file_path.endswith(tuple(BY_LANGUAGE)):
         return is_test_path(file_path)
-    by_custom = any(part in file_path for part in ("/test_", "/tests/"))
-    return by_custom or (not file_path.endswith(".py") and is_test_path(file_path))
+    return any(part in file_path for part in ("/test_", "/tests/"))
