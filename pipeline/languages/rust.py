@@ -36,6 +36,7 @@ from typing import Any, Literal, TypeVar
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES, OTHERS_FIT
+from code_intel.graph import nth_base
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
@@ -831,11 +832,11 @@ class RustPlugin(BaseLanguagePlugin):
         macro, an impl for a type parameter or another crate can add one, and the declaration's own body can run."""
         seen: set[tuple[str, str, EdgeType]] = set()
 
-        def add(src: str | None, dst: str | None, etype: EdgeType) -> None:
+        def add(src: str | None, dst: str | None, etype: EdgeType, nth: int = 0) -> None:
             if src and dst and src != dst and (src, dst, etype) not in seen:
                 seen.add((src, dst, etype))
                 graph.add_edge(Edge(source_id=src, target_id=dst, type=etype, confidence=1.0,
-                                    metadata={"language": "rust", "is_direct": True}))
+                                    metadata={"language": "rust", "is_direct": True} | nth_base(nth)))
 
         traits: dict[tuple, Item | None] = {}
 
@@ -868,13 +869,13 @@ class RustPlugin(BaseLanguagePlugin):
         for item in st.items.values():
             if item.kind != "trait" or not item.supertraits:
                 continue
-            for bound in item.supertraits:
+            for nth, bound in enumerate(item.supertraits):
                 path = re.sub(r"<.*", "", bound).strip().lstrip("?")
                 if not re.fullmatch(r"(?:\w+::)*\w+", path) or path in ("Sized", "Send", "Sync", "Copy", "Clone"):
                     continue
                 sup = trait_of(_Block(item.module), tuple(path.split("::")))
                 if sup is not None:
-                    add(item.node_id, sup.node_id, EdgeType.EXTENDS)
+                    add(item.node_id, sup.node_id, EdgeType.EXTENDS, nth)
 
 
 def _normpath(p: str) -> str:

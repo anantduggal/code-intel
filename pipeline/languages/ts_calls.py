@@ -42,7 +42,7 @@ from code_intel.constants import (
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
+from code_intel.graph import KnowledgeGraph, Place, in_order, nth_base, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, place_requests, put_notes, put_requests
@@ -2076,10 +2076,10 @@ class TsCallTracer:
         update leaves as it is gets walked for its other names; its own links are in the graph already."""
         m = self.module(key[0]) if key[0] not in self.walked else None
         if m is not None:
-            reads, given = self.reads, self.given
-            self.reads, self.given = defaultdict(list), Given(self)
+            reads, given, used = self.reads, self.given, self.used
+            self.reads, self.given, self.used = defaultdict(list), Given(self), []
             self._walk(m)
-            self.reads, self.given = reads, given
+            self.reads, self.given, self.used = reads, given, used
         return self.built.get(key, [])
 
     def _link_module_values(self) -> int:
@@ -3215,7 +3215,7 @@ class _Walker:
             kind = _BASES.get(clause.type)
             if kind is None or node_id is None:
                 continue
-            for base in clause.named_children:
+            for nth, base in enumerate(clause.named_children):
                 if base.type in ("type_arguments", "comment"):
                     continue
                 name = base.child_by_field_name("name") if base.type == "generic_type" else base
@@ -3236,7 +3236,8 @@ class _Walker:
                     continue
                 metadata = {"is_direct": True, "language": "typescript"}
                 on = list(_stands_on(c))
-                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata={**metadata, **({"on": on} if on else {})}))
+                said = metadata | nth_base(nth) | ({"on": on} if on else {})
+                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=said))
                 for how, mine in sides:
                     theirs = c if how == "class" or c is None else c.itself
                     if mine is None or theirs is None:  # an interface asks nothing of the class itself

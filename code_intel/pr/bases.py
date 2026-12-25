@@ -189,7 +189,7 @@ class Bases:
     def _bases_of(self, type_: str) -> dict[str, int]:
         """The bases of a type that the graph has, in their order, each with its place in the declaration."""
         rows = self.adapter.query(f"SELECT b.id, r.metadata FROM {LINKS} WHERE a.id = :id AND r.type = 'EXTENDS'", {"id": type_})
-        return dict(sorted(((base, json.loads(more or "{}").get("place", 0)) for base, more in rows), key=lambda one: one[1]))
+        return dict(sorted(((base, json.loads(more or "{}").get("nth_base", 0)) for base, more in rows), key=lambda one: one[1]))
 
     def _said_by(self, type_: str) -> list[str]:
         """The bases that stand in the declaration of a type, in their order."""

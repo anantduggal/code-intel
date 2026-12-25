@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections import Counter
 
 from code_intel.constants import EdgeType
+from code_intel.graph import nth_base
 from code_intel.models import Edge, Node
 from pipeline.languages.cfamily_cpp_calls import Members
 from pipeline.languages.cfamily_emit import ParsedFile
@@ -27,8 +28,8 @@ def add_heritage(graph, files: list[ParsedFile]) -> dict[str, int]:
     members = Members(graph, files)
     stats: Counter = Counter()
     for cls, node in members.classes.items():
-        for base in members.layout(cls).bases:
-            graph.add_edge(_edge(node.id, members.classes[base].id, EdgeType.EXTENDS))
+        for nth, base in enumerate(members.layout(cls).bases):
+            graph.add_edge(_edge(node.id, members.classes[base].id, EdgeType.EXTENDS, nth))
             stats["extends"] += 1
         for method in members.methods_in.get(cls, []):
             overridden = _overridden(members, cls, method)
@@ -38,8 +39,8 @@ def add_heritage(graph, files: list[ParsedFile]) -> dict[str, int]:
     return dict(stats)
 
 
-def _edge(source: str, target: str, kind: EdgeType) -> Edge:
-    return Edge(source_id=source, target_id=target, type=kind, metadata={"language": "cpp"})
+def _edge(source: str, target: str, kind: EdgeType, nth: int = 0) -> Edge:
+    return Edge(source_id=source, target_id=target, type=kind, metadata={"language": "cpp"} | nth_base(nth))
 
 
 def _overridden(members: Members, cls: str, method: Node) -> Node | None:

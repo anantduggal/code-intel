@@ -1,0 +1,2 @@
+A link that stands for several of one kind between the same two keeps what each of them says (`calls`, in place of `own`, `dispatched` and
+`dispatch_places`), and one from a class to a base which base it is (`nth_base`).

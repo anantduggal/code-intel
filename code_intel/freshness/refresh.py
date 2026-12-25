@@ -28,14 +28,14 @@ from code_intel.db import GraphStore, UnreadableDatabase
 from code_intel.freshness.current import compare, is_waited, of_no_language, settings_that_move, waited_for, without_what_is_left
 from code_intel.freshness.delta import RowChanges, stale_records
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts, read_as_stored, read_hidden
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, is_derived
 from code_intel.models import Edge, Node
 from code_intel.profiling import no_op, stage
 from code_intel.skills.words import Directory, renew
 from pipeline import checker, py_shown, ts_shown
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
 from pipeline.build import RepoPlan, language_phases, legacy_plans
-from pipeline.call_tracer import is_derived_again, is_fuzzy, trace_calls
+from pipeline.call_tracer import is_fuzzy, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -405,6 +405,7 @@ def _load_stored_graph(db_path: Path, manifest: BuildManifest) -> _Work | Fallba
     except UnreadableDatabase:  # damage can lie anywhere in it
         store.close()
         return Fallback("The stored graph cannot be read")
+    graph.open_links()  # each stage sees the links that it sees in a full build
     return _Work(graph, SymbolTable.of(graph.iter_nodes()), manifest, store)
 
 
@@ -435,6 +436,10 @@ def _find_changes(
     noted().at_start = now
     if waits is not None:
         moves = settings_that_move(repo_path, manifest, now)
+        moved = changed_sources(manifest.read_files, now)
+        if cgo.binds(work.graph, repo_path, (*moved.added, *moved.modified, *moved.removed), c_or_settings=False):
+            # C is done again with Go: as it is now, or the next build would take it for done and it is not
+            waits |= frozenset().union(*(plugin.extensions for plugin in load_plugins() if plugin.id in cgo.LANGUAGES))
         now = without_what_is_left(manifest, now, waits, left, folders, moves)
         read_as_stored(work.store.path.parent, manifest, left, {"": repo_path})
     now = as_read_here(now)
@@ -876,7 +881,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
     for edge in graph.iter_edges():
         if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
-            if source and source.file_path not in files and not is_derived_again(edge):
+            if source and source.file_path not in files and not is_derived(edge):
                 files.add(source.file_path)
     return files
 
@@ -1348,6 +1353,7 @@ def _write_search_and_manifest(
     keep_texts(output_dir, manifest, folders, changes.taken)
     manifest.texts_of = work.manifest.texts_of or work.manifest.be_commit_sha
     manifest.ts_at_real_paths = ts_real_paths
+    manifest.laid_over = work.manifest.laid_over  # the files that did not change have it still
     manifest.excluded = work.manifest.excluded
     manifest.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest.save(output_dir)
