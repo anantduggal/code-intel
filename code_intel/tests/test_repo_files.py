@@ -227,9 +227,8 @@ def test_a_name_is_looked_for_as_a_mac_finds_it() -> None:
     assert build().reads("native/cafe\u0301.def")
 
 
-@pytest.mark.parametrize(
-    ("path", "text", "says"),
-    [
+def test_an_update_does_what_the_changed_file_needs(tmp_path: Path) -> None:
+    changes = [
         ("README.md", "# Shop\n", None),
         ("AGENTS.md", "# Shop\n\nSells other things.\n", "Recomputing graph-global stages"),
         ("tools/new.sh", "python tools/run.py\n", "Recomputing graph-global stages"),
@@ -237,21 +236,20 @@ def test_a_name_is_looked_for_as_a_mac_finds_it() -> None:
         ("plugins/new/pyproject.toml", '[project]\nname = "new"\n', "which decides links"),
         ("shop/missing.pyx", "", "which decides links"),
         ("shop/_speedups.pyx", "# edited\n", None),
-    ],
-)
-def test_an_update_does_what_the_changed_file_needs(tmp_path: Path, path: str, text: str, says: str | None) -> None:
+    ]
     repo, build = Repo(tmp_path / "repo"), ["build", "--repo", str(tmp_path / "repo"), "--db", str(tmp_path / "out/graph.db")]
     for name, body in FILES.items():
         if name.split("/")[0] in ("pyproject.toml", "AGENTS.md", "Dockerfile", "tools", "shop", "plugins"):
             repo.write(name, body)
     repo.commit("base")
     assert CliRunner().invoke(cli, build).exit_code == 0
-    repo.write(path, text)
-    repo.commit("change")
-    output = CliRunner().invoke(cli, [*build, "--incremental", "--verbose"]).output
-    said = [line for line in ("Recomputing graph-global stages", "which decides links") if line in output]
-    assert said == ([says] if says else []), output
-    assert ("falling back to full build" in output) == (says == "which decides links")
+    for path, text, says in changes:
+        repo.write(path, text)
+        repo.commit("change")
+        output = CliRunner().invoke(cli, [*build, "--incremental", "--verbose"]).output
+        said = [line for line in ("Recomputing graph-global stages", "which decides links") if line in output]
+        assert said == ([says] if says else []), (path, output)
+        assert ("falling back to full build" in output) == (says == "which decides links"), path
 
 
 #: the files of FILES that a stage looks for by name, and three that FILES has no need of
@@ -274,13 +272,16 @@ PROJECT_FILES = {
     "asv.conf.json": '{"benchmark_dir": "shop"}\n',
     ".code-intel.toml": '[dead_code]\nroots = ["pay"]\n',
 }
+#: those of them that are looked for only where another one stands, and so not where all go at once: a config that ``tsconfig.json`` names, and the
+#: workspaces of pnpm beside a ``package.json``
+ASKED_BESIDE = {"packages/web/base.json", "pnpm-workspace.yaml"}
 LEAVES = f"Not read, {LINKED}: "
 
 
 def _build_graph(repo: Repo, db: Path) -> tuple[list[str], KnowledgeGraph]:
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose"])
     assert result.exit_code == 0, result.output
-    named = [line.strip().removeprefix(LEAVES) for line in result.output.splitlines() if LEAVES in line]
+    named = [path for line in result.output.splitlines() if LEAVES in line for path in line.strip().removeprefix(LEAVES).split(", ")]
     return named, load_graph(graph_dir(db))
 
 
@@ -288,30 +289,34 @@ def _content(graph: KnowledgeGraph) -> tuple[list[str], list[str]]:
     return sorted(repr(n) for n in graph.iter_nodes()), sorted(repr(e) for e in graph.iter_edges())
 
 
-@pytest.mark.parametrize("held", [True, False], ids=["in git", "not in git"])
-@pytest.mark.parametrize("path", PROJECT_FILES)
-def test_a_project_file_behind_a_link_out_is_as_good_as_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, held: bool
-) -> None:
+@pytest.mark.parametrize(
+    "paths",
+    [sorted(PROJECT_FILES.keys() - ASKED_BESIDE), sorted(ASKED_BESIDE)],
+    ids=["each that is looked for by itself", "those that another file leads to"],
+)
+def test_a_project_file_behind_a_link_out_is_as_good_as_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str]) -> None:
     repo = Repo(tmp_path / "repo")
     for name, text in FILES.items():
-        if name != path:
+        if name not in paths:
             repo.write(name, text)
     repo.commit("base")
     named, absent = _build_graph(repo, tmp_path / "absent" / "graph.db")
     assert named == []
-    outside = tmp_path / "outside" / Path(path).name
-    outside.parent.mkdir()
-    outside.write_text(PROJECT_FILES[path])
-    (repo.path / path).symlink_to(outside)
-    if held:
-        repo.commit("a link")
+    outside = {path: tmp_path / "outside" / path for path in paths}
+    for path, target in outside.items():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(PROJECT_FILES[path])
+        (repo.path / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo.path / path).symlink_to(target)
     monkeypatch.setattr(sys.modules[__name__], "_noting_opened", True)
-    _opened.clear()
-    named, linked = _build_graph(repo, tmp_path / "linked" / "graph.db")
-    assert os.path.realpath(outside) not in _opened
-    assert named == [path]
-    assert _content(linked) == _content(absent)
+    for state in ("not in git", "in git"):
+        if state == "in git":
+            repo.commit("links")
+        _opened.clear()
+        named, linked = _build_graph(repo, tmp_path / state / "graph.db")
+        assert {os.path.realpath(target) for target in outside.values()}.isdisjoint(_opened), state
+        assert sorted(named) == paths, state  # each was looked for, and is named
+        assert _content(linked) == _content(absent), state
 
 
 @pytest.mark.parametrize("held", [True, False], ids=["in git", "not in git"])

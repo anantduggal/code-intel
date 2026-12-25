@@ -32,11 +32,20 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
-from code_intel.constants import ASKED_OF_SETTINGS, BASE_ASKED, BASES_GIVEN, GIVEN, LOADS, MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
+from code_intel.constants import (
+    ASKED_OF_SETTINGS,
+    BASE_ASKED,
+    BASES_GIVEN,
+    GIVEN,
+    LOADS,
+    MAY_RUN,
+    EdgeType,
+    NodeKind,
+)
+from code_intel.graph import KnowledgeGraph, Place, in_order, nth_base, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
-from pipeline.api_client_mapper import ASKED_ANEW, place_requests, put_notes
+from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, place_requests, put_notes, put_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_given_bases
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
@@ -348,6 +357,7 @@ class TsCallTracer:
         # (user, (file, name) of a module-level name) -> where the user reads it. Most lead to no link, so the places wait until one does
         self.reads: dict[tuple[str, tuple[str, str]], list[_Read]] = defaultdict(list)
         self.walked: set[str] = set()
+        self.asked_again: set[str] = set()  # files that an update leaves as they are, and whose requests it has read again
         self.called: dict[tuple[str, str], list[Place]] = defaultdict(list)  # (caller, what it calls, renders or uses as a hook) -> where
         self.used: list[tuple[_Place, str, str]] = []  # (where, user, symbol): a constant whose name a call uses, a function that is named
         for e in graph.iter_edges():
@@ -1988,6 +1998,7 @@ class TsCallTracer:
 
     def run(self, files: set[str] | None = None) -> int:
         self._add_typed_members(files)
+        self.requests.names.files = files
         added = 0
         for path in sorted(self.nodes_by_file):
             if files is not None and path not in files:
@@ -2010,14 +2021,20 @@ class TsCallTracer:
         link_given_bases(self.graph, self.bases_given, files)
         link_dispatch(self.graph)
         again = self.given.finish()
+        asking = self.asked_again = self.requests.asking_again(files)
+        for path in sorted(asking):
+            if (m := self.module(path)) is not None:
+                self._walk(m)
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
         bases = {path: sorted(map(list, given)) for path, given in self.bases_given.items()}
         notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked, BASES_GIVEN: bases}
         place_requests(self.graph, files, self.requests.found, notes)
-        for path in again:
+        if asking:
+            put_requests(self.graph, asking, self.requests.found)
+        for path, keys in [*((path, ASKED_ANEW) for path in again), *((path, OF_REQUESTS) for path in asking)]:
             for node in self.nodes_by_file[path]:
                 if node.kind == NodeKind.FILE:
-                    put_notes(node, {key: notes[key].get(path) for key in ASKED_ANEW})
+                    put_notes(node, {key: notes[key].get(path) for key in keys})
         self.sends.finish(files)  # its notes stand behind these, as in a build from nothing
         return added
 
@@ -2059,10 +2076,10 @@ class TsCallTracer:
         update leaves as it is gets walked for its other names; its own links are in the graph already."""
         m = self.module(key[0]) if key[0] not in self.walked else None
         if m is not None:
-            reads, given = self.reads, self.given
-            self.reads, self.given = defaultdict(list), Given(self)
+            reads, given, used = self.reads, self.given, self.used
+            self.reads, self.given, self.used = defaultdict(list), Given(self), []
             self._walk(m)
-            self.reads, self.given = reads, given
+            self.reads, self.given, self.used = reads, given, used
         return self.built.get(key, [])
 
     def _link_module_values(self) -> int:
@@ -3198,7 +3215,7 @@ class _Walker:
             kind = _BASES.get(clause.type)
             if kind is None or node_id is None:
                 continue
-            for base in clause.named_children:
+            for nth, base in enumerate(clause.named_children):
                 if base.type in ("type_arguments", "comment"):
                     continue
                 name = base.child_by_field_name("name") if base.type == "generic_type" else base
@@ -3219,7 +3236,8 @@ class _Walker:
                     continue
                 metadata = {"is_direct": True, "language": "typescript"}
                 on = list(_stands_on(c))
-                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata={**metadata, **({"on": on} if on else {})}))
+                said = metadata | nth_base(nth) | ({"on": on} if on else {})
+                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=said))
                 for how, mine in sides:
                     theirs = c if how == "class" or c is None else c.itself
                     if mine is None or theirs is None:  # an interface asks nothing of the class itself
@@ -4730,7 +4748,8 @@ class _Walker:
 
 
 def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None) -> dict:
-    """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``)."""
+    """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``). It says how many, and as
+    ``asked_again`` of which other files the requests are new ones."""
     if not frontend_root or not Path(frontend_root).exists():
         return {}
     from pipeline.languages.ts_public_api import mark_public_api  # it reads this module's tables
@@ -4749,4 +4768,4 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
 
         tsr.LOADED.clear()
     logger.info("TS call tracer: %d edges (%s)", added, dict(tracer.stats.most_common(12)))
-    return {"edges": added, **tracer.stats}
+    return {"edges": added, **tracer.stats, "asked_again": tracer.asked_again}

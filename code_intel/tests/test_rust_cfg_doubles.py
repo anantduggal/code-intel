@@ -459,6 +459,44 @@ fn neutral(p: &t::P) { t::imp::go(); p.sum() }
     }
 
 
+def test_an_impl_for_a_type_of_the_library_in_a_file_that_a_binary_has_too(tmp_path: Path) -> None:
+    """A trait that this file declares, or one with a type of this file among its arguments, may be implemented there for the library's type."""
+    files = {
+        "Cargo.toml": FILES["Cargo.toml"],
+        "src/lib.rs": "pub struct P;\npub struct Q;\n#[cfg(test)] mod test_util;\n",
+        "src/test_util.rs": """\
+use crate::{P, Q};
+pub trait Ext { fn ext(&self); fn made() -> Self; }
+impl Ext for P { fn ext(&self) {} fn made() -> P { P } }
+pub struct Mine;
+impl From<Mine> for P { fn from(_: Mine) -> P { P } }
+impl Q { pub fn own(&self) {} }
+""",
+        "src/main.rs": """\
+use t::P;
+struct Q;
+#[cfg(test)] mod test_util;
+fn main() {}
+#[cfg(test)]
+mod tests {
+    use crate::{P, test_util::{Ext, Mine}};
+    #[test] fn t() { let q = P::made(); q.ext(); P::from(Mine); }
+}
+""",
+        "tests/it.rs": """\
+use t::P;
+struct Q;
+#[path = "../src/test_util.rs"] mod test_util;
+use test_util::Ext;
+#[test] fn t() { let p: P = P; p.ext() }
+""",
+    }
+    assert _calls(build_graph(tmp_path, files)) == {
+        "main:tests.t": {"test_util:<P as Ext>.ext", "test_util:<P as Ext>.made", "test_util:<P as From<Mine>>.from"},
+        "it:t": {"test_util:<P as Ext>.ext"},
+    }
+
+
 def test_an_attribute_leads_to_each_macro_that_its_name_is(tmp_path: Path) -> None:
     """It is asked for by the item that it stands on, and not by the function that was read last."""
     files = {

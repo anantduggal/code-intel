@@ -53,8 +53,8 @@ class FieldLinks:
             meta["lines"] = sorted(set(meta["lines"]))
             meta["source_line"] = meta["lines"][0]
             if "values" in meta:
-                once = dict.fromkeys(map(tuple, meta["values"]))  # a function can be read several times, once for each meaning of a name
-                meta["values"] = sorted(map(list, once), key=lambda pair: pair[0])
+                once = dict.fromkeys((line, value) for line, value in meta["values"])  # a function can be read more than once
+                meta["values"] = [list(pair) for pair in sorted(once, key=lambda pair: pair[0])]
             self.graph.add_edge(link)
         return len(self.links)
 

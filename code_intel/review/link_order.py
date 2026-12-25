@@ -1,8 +1,10 @@
-"""The order of the links in the graph of a review. A review shows the first users of many, so a graph that is built whole and one
-that is updated from another commit have to hold the same links in the same order: both go through :func:`in_order`.
+"""The order of the symbols and links in the graph of a review. A review shows the first users of many, so a graph that is built whole,
+one that is updated from another commit and one that a build stored have to hold the same in the same order: each goes through
+:func:`in_order`, which asks only what a symbol or link says itself, never where it stood before.
 
-The table follows the passes of a build: each goes from file to file, and what it adds stands behind what the one before added. A
-link of a kind that the table does not know stands behind the others, by its file and its kind, in both graphs."""
+The table follows the passes of a build: each goes from file to file, and what it adds stands behind what the one before added. What one
+pass finds in one file stands in the order of its text. A link of a kind that the table does not know stands behind the others, by its file
+and its kind."""
 
 from __future__ import annotations
 
@@ -11,7 +13,7 @@ from enum import IntEnum
 from types import MappingProxyType
 
 from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, USED_ON_VALUE, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.models import Edge, Node
 from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, cgo, load_plugins
 from pipeline.ts_file_walker import is_ts
@@ -179,19 +181,40 @@ class _Turns:
 _LINKED_LATER = frozenset({EdgeType.ROUTES_TO, EdgeType.CALLS_ENDPOINT})  # by the passes over all languages
 
 
+def _in_text(edge: Edge, source: Node | None, target: Node | None) -> tuple[str, int, int, int, float, str, str, str]:
+    """Where a link stands among those of its pass: by the file and the first place that it has there, else by the symbol that has it, or
+    that it says is defined. Of several bases of one class the first goes first, of what one place may mean the surest."""
+    at = target if edge.type in (EdgeType.CONTAINS, EdgeType.DEFINES) else source
+    path, begins = (at.file_path, at.start_line or 0) if at is not None else ("", 0)
+    said = edge.metadata or {}
+    line, column, *_ = (*next(iter(places_of(said)), (begins,)), 0)
+    return path, line or 0, column or 0, said.get("nth_base", 0), -(edge.confidence or 0.0), edge.source_id, edge.target_id, edge.type
+
+
+def _symbol(node: Node) -> tuple[str, int, int, str]:
+    return node.file_path, node.start_line or 0, -(node.end_line or 0), node.id
+
+
 def in_order(graph: KnowledgeGraph) -> None:
-    """Puts the links where the table says. Those of one place keep the order that they have: one pass over one file added them."""
+    """Puts the symbols in the order of their files and of the text there, and the links where the table says. One that leads to no symbol
+    goes, as from the store: ``memo(Row)`` where no function of the file is called ``memo``."""
+    graph._nodes = {node.id: node for node in sorted(graph.iter_nodes(), key=_symbol)}
     groups: dict[_Place, list[Edge]] = defaultdict(list)
     turns = _Turns()
     made: set[tuple[str, str]] = set()
     for edge in graph.iter_edges():
-        source = graph.get_node(edge.source_id)
-        language = cgo.language_of(edge, graph.get_node(edge.target_id))
-        of_its_own = turns.of(source.file_path, language) if source is not None and edge.type not in _LINKED_LATER else 0
+        source, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
+        if source is None or target is None:
+            continue
+        language = cgo.language_of(edge, target)
+        of_its_own = turns.of(source.file_path, language) if edge.type not in _LINKED_LATER else 0
         place = turns.place(edge, of_its_own) if of_its_own else _place(edge, source)
         if place[1] == _Pass.MADE_WITH:  # a constant is linked to what its value uses, and again as one that reads it
             if (ends := (edge.source_id, edge.target_id)) in made:
                 place = (place[0], _Pass.READ, *place[2:])
             made.add(ends)
         groups[place].append(edge)
-    graph._edges = [edge for place in sorted(groups) for edge in groups[place]]
+    get = graph.get_node
+    graph._edges = [
+        edge for place in sorted(groups) for edge in sorted(groups[place], key=lambda e: _in_text(e, get(e.source_id), get(e.target_id)))
+    ]

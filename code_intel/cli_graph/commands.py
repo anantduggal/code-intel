@@ -156,7 +156,7 @@ def callers(symbol: str, limit: int, pick: int | None, db: str, repo: str, as_js
     (data, *versions), fields = ([callers_data(adapter, each) for each in some] for some in (ids, beside))
     users = [row for each in (data, *versions, *fields) for row in (*each["callers"], *each["references"])]
     shown = {(row["file_path"], line) for row in users for line, *_ in row["called_at"]}
-    data["lines_without_a_link"], told = beside_the_users(ids, shown, adapter, _files_of(db, repo))
+    data["lines_without_a_link"], data["inside_itself"], told = beside_the_users(ids, shown, adapter, _files_of(db, repo))
     if as_json:
         _emit_json(data | _beside(versions, fields))
         return

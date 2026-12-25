@@ -30,7 +30,7 @@ from importlib.machinery import BuiltinImporter, FrozenImporter
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, TypeAlias
 
-from code_intel.constants import NodeKind
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import LINKS
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
@@ -131,6 +131,11 @@ class _Side(Protocol):
         """The file that an import of a TypeScript or JavaScript file leads to, as the build resolved it."""
         ...
 
+    def importers(self, old: str, now: str) -> set[str]:
+        """The files that import a file of TypeScript or JavaScript in whatever way, as the build resolved it. *old* and *now*: its path on
+        each side; *now* need not be there any more."""
+        ...
+
 
 @dataclass
 class _Stored:
@@ -176,6 +181,23 @@ class _Stored:
     def leads(self, path: str, specifier: str) -> str | None:
         """Not asked here: such a use stays unclear, and is told as that."""
 
+    def importers(self, old: str, now: str) -> set[str]:
+        """Of a file that is gone this graph knows nothing: then those whose text can name it, by its name, by its folder's for an index, or
+        from below that folder, by dots alone."""
+        files = self.files()
+        if now in files:
+            rows = self.adapter.query(
+                f"SELECT DISTINCT a.file_path FROM {LINKS} WHERE r.type = 'IMPORTS' AND b.kind = 'File' AND b.file_path = $path",
+                {"path": now},
+            )
+            return {path for (path,) in rows}
+        file = PurePosixPath(old)
+        index = file.name.split(".")[0] == "index"
+        words = file.parts[:-1] if index else (file.name.split(".")[0],)
+        hits = lines_naming(self.repo, self.diff.head, sorted(set(words))) if words else {}
+        out = {path for by_path in hits.values() for path, lines in by_path.items() if any(map(_BRINGS.search, lines.values()))}
+        return out | {path for path in files if index and PurePosixPath(path).is_relative_to(file.parent)}
+
 
 @dataclass
 class _InMemory:
@@ -216,6 +238,10 @@ class _InMemory:
         links = self.head.outgoing.get(f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}", ())
         return next((self.head.file_of(e.target_id) for e in links if (e.metadata or {}).get("source_specifier") == specifier), None)
 
+    def importers(self, old: str, now: str) -> set[str]:
+        links = self.base.incoming.get(f"{old}:{PurePosixPath(old).name}:{NodeKind.FILE}", ())
+        return {self.base.file_of(e.source_id) for e in links if e.type == EdgeType.IMPORTS}
+
 
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
     """Those of :func:`uses_left`, on a graph in the database, that are or can be lost or go to another definition."""
@@ -238,10 +264,10 @@ def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     if not wanted:
         return left
     defaults = {n.id for n in wanted if head.was_the_default(n)}
-    hits = head.side.lines_with(sorted({n.name for n in wanted}.union(*(_imported_as(n.file_path) for n in wanted if n.id in defaults))))
+    hits = head.side.lines_with(sorted({n.name for n in wanted}))
     for n in wanted:
         if asked := head.lost_by(n):
-            there = hits.get(n.name, {}) | (_of_its_default(head, hits, n.file_path) if n.id in defaults else {})
+            there = (head.importers(n.file_path) if n.id in defaults else {}) | hits.get(n.name, {})
             uses = {use for one in asked for use in _uses_of(head, one, _related(there, one, head.text))}
             left[n.id] = sorted(uses, key=lambda u: (u.path, u.line))
     return left
@@ -281,13 +307,10 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     defaults = {n.file_path for n in removed if head.was_the_default(n)}  # told with that definition
     gone = [n for path in paths for n in head.passed_on(path) if (n.name, suffix(as_written(n))) not in told]
     gone = [n for n in gone if n.name != DEFAULT or n.file_path not in defaults]
-    words = (
-        _imported_as(n.file_path) if n.name == DEFAULT else _written_as(n.file_path)
-        for n in gone
-        if n.name == DEFAULT or n.file_path.endswith(".py")
+    hits = head.lines_with(
+        {n.name for n in gone if n.name != DEFAULT}.union(*(_written_as(n.file_path) for n in gone if n.file_path.endswith(".py")))
     )
-    hits = head.lines_with({n.name for n in gone}.union(*words))
-    there = {n.id: _of_its_default(head, hits, n.file_path) if n.name == DEFAULT else hits.get(n.name, {}) for n in gone}
+    there = {n.id: head.importers(n.file_path) if n.name == DEFAULT else hits.get(n.name, {}) for n in gone}
     found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(there[n.id], n, head.text)))) for n in gone]
     left = [(n, [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)]) for n, uses in found]
     return [(n, uses) for n, uses in left if uses]
@@ -319,24 +342,6 @@ def _who_can_take(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> d
         new = {p for p in beside.keys() & hits.keys() if p in everything or _can_take(gone.name, modules, hits[p].values())}
         out |= {p: hits[p] for p in sorted(new)}
         todo = everything | {p for p in new if (m := head.module(p)) is not None and gone.name in m.bound_in(m.tree)}
-    return out
-
-
-def _imported_as(path: str) -> set[str]:
-    """The words of which an import that leads to this file of TypeScript has one: who imports its default gives that a name of their own.
-    A file named index has the name of its folder, or of the package that it is the front of."""
-    file = PurePosixPath(path)
-    stem = file.name.split(".")[0]
-    return {stem} if stem != "index" else set(file.parts[:-1])
-
-
-def _of_its_default(head: _Head, hits: dict[str, dict[str, dict[int, str]]], path: str) -> dict[str, dict[int, str]]:
-    """The files that can import the default of the file which was at *path*, by the words of :func:`_imported_as`."""
-    out: defaultdict[str, dict[int, str]] = defaultdict(dict)
-    for word in _imported_as(path):
-        for user, lines in hits.get(word, {}).items():
-            if any(_BRINGS.search(text) for text in lines.values()):
-                out[user] |= lines
     return out
 
 
@@ -386,9 +391,10 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     home = head.moved.get(gone.file_path, gone.file_path)
     if suffix(with_ending(home, (gone.metadata or {}).get(LANGUAGE))) in head.ts.extensions:
         had_it = head.had_by_an_export.get(gone.name, frozenset()) if gone.id in head.gone else frozenset[str]()
-        as_default = head.was_the_default(gone)
+        given_as = head.takers(gone.file_path)[1] if gone.name == DEFAULT or head.was_the_default(gone) else frozenset[str]()
+        names = bool(given_as) and head.ts.gave_names(gone.file_path, head.side.before(gone.file_path) or "")
         return sorted(
-            (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it, as_default=as_default)),
+            (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it, given_as=given_as, with_names=names)),
             key=lambda u: (u.path, u.line),
         )
     if not is_python(gone):
@@ -557,6 +563,7 @@ class _Head:
     bound_again: dict[tuple[str, str, int], set[int]] = field(default_factory=dict)  # by file, name and depth, see _lines_bound_again
     _old: dict[str, Module | None] = field(default_factory=dict)
     _lines: dict[str, dict[str, dict[int, str]]] = field(default_factory=dict)
+    _takers: dict[str, tuple[frozenset[str], frozenset[str]]] = field(default_factory=dict)  # by the old path of a file, see takers
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
     _open: set[tuple[str, str] | tuple[str, str, int]] = field(default_factory=set)  # the names being worked out: a circle of them ends
 
@@ -724,6 +731,28 @@ class _Head:
                 for gone in self.passed_on(path):
                     out[gone.name] |= {self.moved.get(path, path)}
         return out
+
+    def importers(self, path: str) -> dict[str, dict[int, str]]:
+        """The files that can use the default of the file with this old path, in the form of what a search for words finds."""
+        return {p: {} for p in sorted(self.takers(path)[0])}
+
+    def takers(self, path: str) -> tuple[frozenset[str], frozenset[str]]:
+        """The files that can have an import of the default which the file with this old path has no more, from there or from a file that passes
+        it on, and the names they can take it by. Who imports a default gives it a name of their own, so no word tells them. What the change
+        itself writes is not in the graph of the old side."""
+        if path not in self._takers:
+            home, before = self.moved.get(path, path), {new: old for old, new in self.moved.items()}
+            files, names, gives, todo = set(self.diff.by_new()), frozenset({DEFAULT}), dict[str, frozenset[str]](), [path]
+            while todo:
+                files |= {self.moved.get(p, p) for at in todo for p in self.side.importers(at, self.moved.get(at, at))}
+                todo = []
+                for p in sorted(files & self.files - {home}):
+                    given = self.ts.passes_on(p, names, home) if self.ts.reads(p) else frozenset[str]()
+                    if not given <= gives.get(p, frozenset()):
+                        gives[p], names = given, names | given
+                        todo.append(before.get(p, p))
+            self._takers[path] = frozenset(files), names
+        return self._takers[path]
 
     def was_the_default(self, gone: Node) -> bool:
         """Whether its file of TypeScript gave the definition *gone* as its default."""

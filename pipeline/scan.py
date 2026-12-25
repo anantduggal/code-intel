@@ -411,6 +411,10 @@ class Scanner:
             self._cache[key] = [f for f in names if f not in led or not led[f][1]]
         return self._cache[key]
 
+    def holds(self, root: Path, files: list[str]) -> None:
+        """*root* is no checkout, where git would be asked, but the *files* of a commit."""
+        self._cache[root.resolve()], self._ignored[root.resolve()] = list(files), set()
+
     def led_out(self, root: Path) -> list[str]:
         """The files under *root* that a link takes out: not among :meth:`files`."""
         self.files(root)

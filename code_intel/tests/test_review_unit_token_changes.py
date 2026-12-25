@@ -7,22 +7,8 @@ like a comment. A rule that compares stripped lines as a multiset skipped every 
 
 from __future__ import annotations
 
-import pytest
-
-from code_intel.review.engine import review
-from code_intel.review.unit_review import TRIVIAL, Units, review_units
-
-
-def _cut(git_repo, base: str, head: str) -> Units:
-    """The units of one commit that rewrites pkg/m.py from *base* to *head*, without a graph."""
-    repo = git_repo("pkg")
-    repo.write("pkg/__init__.py", "")
-    repo.write("pkg/m.py", base)
-    repo.commit("base")
-    repo.write("pkg/m.py", head)
-    repo.commit("head")
-    return review_units(review(repo.path, "HEAD~1..HEAD", graphs=False), repo=repo.path)
-
+from code_intel.review.unit_review import TRIVIAL
+from code_intel.tests.test_review_unit_placement import _cut
 
 CODE_CHANGES = {
     "a return moved out of its if": (
@@ -48,12 +34,9 @@ CODE_CHANGES = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(CODE_CHANGES))
-def test_a_change_of_block_order_or_string_is_a_unit(git_repo, case):
-    base, head, name = CODE_CHANGES[case]
-    units = _cut(git_repo, base, head)
-    assert [(u.kind, u.symbol) for u in units] == [("function", name)]
-    assert not units.skipped
+def test_a_change_of_block_order_or_string_is_a_unit(git_repo):
+    for case, (units, skipped) in _cut(git_repo, CODE_CHANGES).items():
+        assert [(u.kind, u.symbol) for u in units] == [("function", CODE_CHANGES[case][2])] and not skipped, case
 
 
 NOT_CODE = {
@@ -72,9 +55,6 @@ NOT_CODE = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(NOT_CODE))
-def test_comments_blank_lines_and_indent_width_are_not_a_unit(git_repo, case):
-    base, head = NOT_CODE[case]
-    units = _cut(git_repo, base, head)
-    assert list(units) == []
-    assert {s["reason"] for s in units.skipped} == {TRIVIAL}
+def test_comments_blank_lines_and_indent_width_are_not_a_unit(git_repo):
+    for case, (units, skipped) in _cut(git_repo, NOT_CODE).items():
+        assert units == [] and skipped == {TRIVIAL}, case

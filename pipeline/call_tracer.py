@@ -46,7 +46,7 @@ from code_intel.constants import (
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, dispatched_calls, of_its_file, outranks
+from code_intel.graph import KnowledgeGraph, is_derived, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
@@ -299,7 +299,7 @@ def trace_calls(
             (unlinked if not links and said is None else linked).append(call)
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
-                made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
+                made.append([call.call_name, call.call_line, call.arg_count, call.call_at and [*call.call_at], *sorted((said or {}).keys() - {call.caller_node_id})])
         if fields is not None:
             fields.done(path)
         classes.imports.own = _NONE_OF_ITS_OWN
@@ -323,10 +323,8 @@ def trace_calls(
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
-    stored = [(edge, own) for edge in graph.get_edges(edge_type=EdgeType.CALLS) if (own := of_its_file(edge)) is not edge]
-    graph.remove_edges([edge for edge, _ in stored])
-    for own in (own for _, own in stored if own is not None):
-        graph.add_edge(own)
+    # A property that is used on a class is no call, and its overrides are derived, too.
+    graph.remove_edges([edge for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for edge in graph.get_edges(edge_type=kind) if is_derived(edge)])
     link_loads(graph, repo_path, changed_files, classes.fixture)
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
@@ -873,8 +871,8 @@ def _add_override_dispatch(
     So does a ``self.m()`` that nothing in C or its bases answers (``open_self_calls``): it runs a descendant's ``m``, or
     builds the class an attribute ``m`` holds.
 
-    For the whole graph, from which the old ones are gone: derived from the marked edges (:func:`~code_intel.graph.dispatched_calls`) and the
-    current class hierarchy, so an override added in a file the caller's file never references is picked up by an incremental build too. A
+    For the whole graph, from which the old ones are gone: derived from the marked edges (``dispatch_from``) and the current
+    class hierarchy, so an override added in a file the caller's file never references is picked up by an incremental build too. A
     resolved call of a dunder never dispatches.
     """
     children: dict[str, set[str]] = {}
@@ -917,9 +915,9 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges or _is_typing_only(graph, override):
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places", "dispatched")}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target, derived=True)
-            if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
+            if len(places := meta.get("places") or ()) > 1:
                 extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=kind, confidence=MAY_RUN, metadata=extra))
 
@@ -928,9 +926,10 @@ def _add_override_dispatch(
         kept = (node.metadata or {}) if node is not None else {}
         return (class_id, member) in class_method_index or any(member in (kept.get(key) or ()) for key in ("attr_types", "fields"))
 
-    for edge in direct:
-        for call in dispatched_calls(edge.metadata or {}):
-            reach(edge.source_id, edge.target_id, call["dispatch_from"], dict(call), edge.type)
+    # Where one call may mean several methods, the first says what an override stands for: by its name, for an update finds them in another order.
+    marked = [edge for edge in direct if edge.metadata.get("dispatch_from") is not None]
+    for edge in sorted(marked, key=lambda edge: (edge.source_id, edge.target_id)):
+        reach(edge.source_id, edge.target_id, edge.metadata["dispatch_from"], edge.metadata, edge.type)
     for file_node in graph.iter_nodes():
         for caller, target, origin, members, meta in (file_node.metadata or {}).get(_MADE_UNLESS, ()):
             if any(has_its_own(sub, member) for class_id, member in members for sub in below(class_id)):
@@ -949,13 +948,6 @@ def _add_override_dispatch(
     for edge in added:
         graph.add_edge(edge)
     return len(added)
-
-
-def is_derived_again(edge: Edge) -> bool:
-    """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`,
-    :func:`link_used_values`), and it stands for no
-    link of the file itself, so that the file it starts in need not be read for it."""
-    return of_its_file(edge) is None
 
 
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:
@@ -1009,6 +1001,8 @@ class _Ways:
         self._sizes: list[int] = []
         self._names: dict[tuple[str, ...], int] = {}  # a name keeps its choice for a whole run
         self._first: tuple[object, Any] | None = None  # what ``once`` was asked for in this run, and the answer
+        self._found: dict[tuple[int, ...], Any] = {}  # what ``again`` gave in the runs so far
+        self._asked = 0  # how often in this one
         self._running = False
 
     def answers(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
@@ -1019,12 +1013,13 @@ class _Ways:
     def each(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
         """The different values of ``work()``, and whether it may be something else, too: a name with several choices had a part in them, or
         nobody knows one of them. Without that it surely is one of these: ``x: Cart | Box``."""
-        outer = self.unsure, self._path, self._sizes, self._names, self._first, self._running
+        outer = self.unsure, self._path, self._sizes, self._names, self._first, self._found, self._asked, self._running
+        self._found = {}
         found: list[_T] = []
         unsure, path = False, []
         try:
             while True:
-                self.unsure, self._path, self._sizes, self._names, self._first, self._running = False, path, [], {}, None, True
+                self.unsure, self._path, self._sizes, self._names, self._first, self._asked, self._running = False, path, [], {}, None, 0, True
                 value = work()
                 if value not in found:
                     found.append(value)
@@ -1035,7 +1030,7 @@ class _Ways:
                     return found, unsure
                 path[-1] += 1
         finally:
-            self.unsure, self._path, self._sizes, self._names, self._first, self._running = outer
+            self.unsure, self._path, self._sizes, self._names, self._first, self._found, self._asked, self._running = outer
 
     def take(self, options: Sequence[_T], unsure: bool) -> _T:
         """One of the options, in the end each of them; the first outside ``answers``."""
@@ -1047,6 +1042,17 @@ class _Ways:
         if at == len(self._path):
             self._path.append(0)
         return options[self._path[at]]
+
+    def again(self, work: Callable[[], _T]) -> _T:
+        """What ``work()`` gives, which asks no question itself. A run for each of the options comes by here again, and up to the next question all
+        runs with the same choices are the same: it is worked out in the first of them."""
+        if not self._running:
+            return work()
+        self._asked += 1
+        at = (self._asked, *self._path[: len(self._sizes)])
+        if at not in self._found:
+            self._found[at] = work()
+        return self._found[at]
 
     def once(self, asked: object, work: Callable[[], _T]) -> _T:
         """What ``work()`` gives for *asked*, handed on to who asks the same right after it in this run: worked out again it would be a
@@ -4348,19 +4354,36 @@ class _ClassResolver:
         """The one class that all ``parts`` give, or that all they give are, too (``base or Default()``). When they differ, or a
         name with several choices has a part in it, each class that one of them gives is possible. A part that only leads back
         to the value asked for (``self.x = other.x``) gives nothing new."""
-        found = []
-        for part in parts:
-            (values, unsure), looped = self._looping(part)
-            found.append(([v for v in values if v is not None] if looped else values, unsure))
-        given = list(dict.fromkeys(value for values, _ in found for value in values))
-        classes = [cls for cls in given if cls is not None]
-        if None not in given and not any(unsure for _, unsure in found) and (above := self._above_all(classes)) is not None:
-            return above
-        if None in given:
-            self._undecided()
-        elif not any(unsure for _, unsure in found):
-            return self.ways.take(classes, unsure=False) if classes else None
-        return self.ways.take([*classes, None], unsure=True) if classes else None
+        found, unsure, read, beside = self.ways.again(lambda: self._all_of(parts))
+        if self.reads is not None:
+            self.reads |= read
+        self.beside |= beside
+        return self.ways.take(found, unsure)
+
+    def _all_of(self, parts: Iterable[Callable[[], str | None]]) -> _Kept:
+        """All that ``_the_one`` may be."""
+        outer, self.reads = self.reads, set()
+        outer_beside, self.beside = self.beside, set()
+        found: list[tuple[list[str | None], bool]] = []
+        try:
+            for part in parts:
+                (values, unsure), looped = self._looping(part)
+                found.append(([v for v in values if v is not None] if looped else values, unsure))
+            given = list(dict.fromkeys(value for values, _ in found for value in values))
+            classes = [cls for cls in given if cls is not None]
+            may_be_else = None in given or any(unsure for _, unsure in found)
+            if None in given:
+                self._undecided()
+            if not classes:
+                known, may_be_else = [None], False
+            elif may_be_else:
+                known = [*classes, None]
+            else:
+                above = self._above_all(classes)
+                known = [above] if above is not None else classes
+            return known, may_be_else, frozenset(self.reads), frozenset(self.beside)
+        finally:
+            self.reads, self.beside = outer, outer_beside
 
     def _undecided(self) -> None:
         self.beside.add(_NOBODY_KNOWS)

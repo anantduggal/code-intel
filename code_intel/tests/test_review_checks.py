@@ -21,6 +21,7 @@ from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
 from code_intel.review.py_names import own_nodes
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
+from code_intel.tests.review_fixture import assert_none_answers_for_another
 
 PYPROJECT = '[project]\nname = "shop"\nversion = "0.1"\n'
 
@@ -1218,17 +1219,6 @@ MOVES = {
         },
         {("shop/run.py", 7)},
     ),
-    "py: moved, and taken back for type checkers, in an annotation that Python 3.14 does not read": (
-        {
-            "shop/run.py": (
-                "class Till:\n    def add(self, x):\n        return x\n\n\ndef go(t: Till = None):\n    return t\n",
-                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go(t: Till = None):\n    return t\n",
-            ),
-            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
-            "pyproject.toml": ('[project]\nname = "shop"\nversion = "0.1"\nrequires-python = ">=3.14"\n',) * 2,
-        },
-        set(),
-    ),
     "py: moved, and its module puts another one in its place": (
         {
             "shop/run.py": ("def price(x):\n    return x * 2\n", "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nelse:\n    import sys\n\n    from shop.lazy import Lazy\n\n    sys.modules[__name__] = Lazy(__name__)\n"),
@@ -1708,18 +1698,50 @@ MOVES = {
 }
 
 
-@pytest.mark.parametrize("shape", MOVES)
-def test_a_removed_name_is_told_only_where_it_leads_to_nothing(git_repo, shape):
-    files, broken = MOVES[shape]
-    repo = git_repo("moves")
+#: The names that cases have in common: what stands at the top of a repository, and what goes. A case's number behind it makes a name its own.
+SHARED = re.compile(r"\b(shop|app|Base|Till|add|kinds|_?[pP]rice)\b")
+
+
+def _side_by_side(git_repo, cases: dict, rule: str) -> dict[str, set[tuple[str, int | None]]]:
+    """The places that *rule* names in each of *cases* (files before and after), reviewed as one change of one repository,
+    whose graph the review takes further from that of the base."""
+    repo, of, sides = git_repo("cases"), {}, {shape: ({}, {}) for shape in cases}
     repo.write("pyproject.toml", PYPROJECT)
+    for side in (0, 1):
+        for n, (shape, (files, _)) in enumerate(cases.items()):
+            python = any(path.endswith(".py") for path in files)  # its packages stand at the top; any other language gets a project of its own
+            for path, texts in (({"shop/__init__.py": ("", "")} if python else {}) | files).items():
+                own = SHARED.sub(rf"\g<1>{n}", path) if python else f"case{n}/{path}"
+                of[own] = shape, path
+                sides[shape][side][own] = SHARED.sub(rf"\g<1>{n}", texts[side])
+                repo.write(own, sides[shape][side][own])
+        repo.commit(f"side {side}")
+    assert_none_answers_for_another(sides)
+    found: dict[str, set[tuple[str, int | None]]] = {shape: set() for shape in cases}
+    log: list[str] = []
+    for f in _by_rule(review(repo.path, "HEAD~1..HEAD", log=log.append), rule):
+        for e in f.evidence:
+            shape, path = of[e.path]
+            found[shape].add((path, e.line))
+    assert any(line.startswith("Review graph refreshed") for line in log), log
+    return found
+
+
+def test_a_removed_name_is_told_only_where_it_leads_to_nothing(git_repo):
+    assert _side_by_side(git_repo, MOVES, "removed-still-referenced") == {shape: broken for shape, (_, broken) in MOVES.items()}
+
+
+def test_a_name_that_only_an_annotation_uses_is_no_break_where_python_does_not_read_annotations(git_repo):
+    """From 3.14 on an annotation runs only when something asks for it (PEP 649), and the project says that it needs 3.14."""
+    shape = "py: moved, and taken back for type checkers, in an annotation that Python reads"
+    repo = git_repo("lazy")
+    repo.write("pyproject.toml", PYPROJECT + 'requires-python = ">=3.14"\n')
     repo.write("shop/__init__.py", "")
     for side in (0, 1):
-        for path, texts in files.items():
+        for path, texts in MOVES[shape][0].items():
             repo.write(path, texts[side])
         repo.commit(f"side {side}")
-    report = review(repo.path, "HEAD~1..HEAD")
-    assert {(e.path, e.line) for f in _by_rule(report, "removed-still-referenced") for e in f.evidence} == broken
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
 
 
 def test_a_name_removed_in_a_folder_that_is_no_commit_is_told(git_repo):
@@ -2531,18 +2553,8 @@ HANDED_OVER = {
 }
 
 
-@pytest.mark.parametrize("shape", HANDED_OVER)
-def test_a_call_that_reaches_another_definition_now_is_held_against_it(git_repo, shape):
-    files, broken = HANDED_OVER[shape]
-    repo = git_repo("handed")
-    repo.write("pyproject.toml", PYPROJECT)
-    repo.write("shop/__init__.py", "")
-    for side in (0, 1):
-        for path, texts in files.items():
-            repo.write(path, texts[side])
-        repo.commit(f"side {side}")
-    report = review(repo.path, "HEAD~1..HEAD")
-    assert {(e.path, e.line) for f in _by_rule(report, "broken-call") for e in f.evidence} == broken
+def test_a_call_that_reaches_another_definition_now_is_held_against_it(git_repo):
+    assert _side_by_side(git_repo, HANDED_OVER, "broken-call") == {shape: broken for shape, (_, broken) in HANDED_OVER.items()}
 
 
 def test_a_decorator_that_leads_through_very_much_code_stays_unread(shop):
@@ -3181,27 +3193,120 @@ def test_who_imports_the_default_of_a_file_has_what_is_the_default_there_now(git
 @pytest.mark.parametrize(
     ("was", "now", "told"),
     [
-        ("export default function tile(n: number) {}\n", "export function tile(n: number) {}\n", True),
-        ("function tile(n: number) {}\nexport default tile\n", "function tile(n: number) {}\n", True),
-        ("function tile(n: number) {}\nexport { tile as default }\n", "export function tile(n: number) {}\n", True),
-        ("export default function tile(n: number) {}\n", "export const all = []\n", True),
-        ("export default function tile(n: number) {}\n", "function tile(n: number) {}\nexport { tile as default }\n", False),
-        ("export default function tile(n: number) {}\n", "function tile(n: number) {}\nexport = tile\n", False),
+        ("export default function tile(n: number) {}\n", "export function tile(n: number) {}\n", "imports, calls"),
+        ("function tile(n: number) {}\nexport default tile\n", "function tile(n: number) {}\n", "imports, calls"),
+        ("function tile(n: number) {}\nexport { tile as default }\n", "export function tile(n: number) {}\n", "imports, calls"),
+        ("export default function tile(n: number) {}\n", "export const all = []\n", "imports, calls"),
+        ("export default function tile(n: number) {}\n", "export default { a: 1 }\n", "calls"),
+        ("function tile(n: number) {}\nexport default tile\n", "function tile(n: number) {}\nexport default { tile }\n", "calls"),
+        ("export default function tile(n: number) {}\n", "function tile(n: number) {}\nexport { tile as default }\n", ""),
+        ("export default function tile(n: number) {}\n", "function tile(n: number) {}\nexport = tile\n", ""),
     ],
-    ids=["the word", "the line", "as default", "with its function", "another form", "the whole file is it"],
+    ids=[
+        "the word",
+        "the line",
+        "as default",
+        "with its function",
+        "an object is it",
+        "an object beside it",
+        "another form",
+        "the whole file is it",
+    ],
 )
 def test_who_imports_a_default_that_is_no_more_is_told_under_whatever_name(git_repo, was, now, told):
-    """Each reference once, also where the function that was the default is still there and nothing was removed."""
+    """Each reference once, also where the function that was the default is still there and nothing was removed. Who only imports what is an object
+    now is not told: that works."""
     repo = git_repo("shop")
     repo.write("tsconfig.json", "{}\n")
     repo.write("src/card/index.ts", was)
-    repo.write("src/use.ts", "import run from './card'\nimport * as all from './card'\nexport const one = run(1)\nexport const two = all.default(2)\n")
+    repo.write(
+        "src/use.ts",
+        "import run from './card'\nimport * as all from './card'\nexport const one = run(1)\nexport const two = all.default(2)\n",
+    )
     repo.write("src/front.ts", "export { default as Card } from './card'\n")
+    repo.write("src/card/own.ts", "import run from '.'\nexport const three = run(3)\n")
+    repo.write("src/later.ts", "export const four = () => import('./card').then((m) => m.default(4))\n")
+    repo.write("src/taken.ts", "export async function five() {\n  const { default: run } = await import('./card')\n  return run(5)\n}\n")
+    repo.write("src/else.ts", "const card = { default: (n: number) => n }\nexport const six = card.default(6)\n")
+    repo.write("src/old.js", "const run = require('./card').default\nexports.seven = () => run(7)\n")
+    repo.write("src/ui/index.ts", "export { default } from '../card'\nexport * from '../front'\n")
+    repo.write("src/page.tsx", "import Shown, { Card } from './ui'\nexport const eight = <Shown />\nexport const nine = Card(9)\n")
+    repo.write("src/lazy.ts", "export const ten = lazy(() => import('./card'))\n")
+    repo.write("src/read.ts", "export const eleven = retry(() => import('./card')).then((m) => m.all)\n")
     repo.commit("start")
     repo.write("src/card/index.ts", now)
     findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
-    wanted = [("src/front.ts", 1), ("src/use.ts", 1), ("src/use.ts", 3), ("src/use.ts", 4)]
-    assert sorted((e.path, e.line or 0) for f in findings for e in f.evidence) == (wanted if told else [])
+    imports = [("src/card/own.ts", 1), ("src/front.ts", 1), ("src/old.js", 1), ("src/page.tsx", 1), ("src/taken.ts", 2), ("src/ui/index.ts", 1)]
+    imports += [("src/use.ts", 1)]
+    calls = [("src/card/own.ts", 2), ("src/later.ts", 1), ("src/lazy.ts", 1), ("src/page.tsx", 2), ("src/page.tsx", 3)]
+    calls += [("src/use.ts", 3), ("src/use.ts", 4)]
+    wanted = sorted((imports if "imports" in told else []) + (calls if "calls" in told else []))
+    assert sorted((e.path, e.line or 0) for f in findings for e in f.evidence) == wanted
+    assert len(findings) == bool(wanted)
+
+
+_OPTIONS, _SETUP = "<script lang=\"ts\">\nexport default { name: 'Tile' }\n</script>\n", '<script setup lang="ts">\nconst size = 1\n</script>\n'
+_NAMED = '<script lang="ts">\nconst Tile = { size: 1 }\nexport default Tile\n</script>\n'
+_CLASS = '<script lang="ts">\nexport default class Tile {}\n</script>\n'
+_COMPONENTS = {  # what the file was and is now (None: it is gone), and whether its user breaks: who imports the default, or `rate` (`rate_...`)
+    "setup": ("card.vue", _OPTIONS, _SETUP, False),
+    "two_steps": ("card.vue", _NAMED, _SETUP, False),
+    "class": ("card.vue", _CLASS, _SETUP, False),
+    "back": ("card.vue", _SETUP, _OPTIONS, False),
+    "bare": ("card.vue", _OPTIONS, "<template><p>1</p></template>\n", False),
+    "svelte": ("card.svelte", "<script>\n  export default {}\n</script>\n", "<script>\n  let size = 1\n</script>\n", False),
+    "deleted": ("card.vue", _OPTIONS, None, True),
+    "setup_deleted": ("card.vue", _SETUP, None, True),
+    "svelte_deleted": ("card.svelte", "<script>\n  let size = 1\n</script>\n", None, True),
+    "module": ("card.ts", "export default { size: 1 }\n", "export * as default from './all'\n", False),
+    "other_module": ("card.ts", "export default { size: 1 }\n", "export * as card from './all'\n", True),
+    "rate_module": ("card.ts", "export { rate } from './all'\n", "export * as rate from './all'\n", False),
+}
+
+
+def test_a_component_is_the_default_of_its_file_whatever_its_script_says(git_repo):
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    for name, (file, was, _, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", was)
+        repo.write(f"{name}/all.ts", "export const rate = 1\n")
+        use = "import Shown from './card'\nexport const all = [Shown]\n".replace("./card", f"./{file.removesuffix('.ts')}")
+        repo.write(f"{name}/use.ts", use.replace("import Shown", "import { rate }").replace("[Shown]", "[rate]") if name.startswith("rate") else use)
+    repo.commit("start")
+    for name, (file, _, now, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", now) if now is not None else (repo.path / name / file).unlink()
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    wanted = [(f"{name}/use.ts", line) for name, (*_, breaks) in _COMPONENTS.items() if breaks for line in (1, 2)]
+    assert sorted((e.path, e.line) for f in findings for e in f.evidence) == sorted(wanted)
+
+
+@pytest.mark.parametrize("now", ["function Card", "function Tile"], ids=["moved", "moved, with another name"])
+def test_a_function_that_only_moved_is_not_what_the_users_of_a_lost_default_miss(git_repo, now):
+    """They import from the new place already: what they miss is the default."""
+    repo = git_repo("shop")
+    sizes = "".join(f"export const size{n} = {n}\n" for n in range(9))
+    repo.write("card.ts", sizes + CARD.replace("function", "export default function"))
+    repo.write("use.ts", "import Shown from './card'\nexport const one = Shown(1)\n")
+    repo.commit("start")
+    repo.move("card.ts", "lib/card.ts")
+    repo.write("lib/card.ts", sizes + CARD.replace("function Card", f"export {now}"))
+    repo.write("use.ts", "import Shown from './lib/card'\nexport const one = Shown(1)\n")
+    [finding] = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert "has no default export any more" in finding.title and [e.line for e in finding.evidence] == [1, 2]
+
+
+@pytest.mark.parametrize(("beside", "told"), [("", [1, 2]), ("export const loader = 1\n", [1])], ids=["the default alone", "names, too"])
+def test_a_module_that_is_only_handed_on_can_miss_its_default(git_repo, beside, told):
+    """The file does not say that somebody reads it: a warning, no error. A router can read other names of a page, where it has some."""
+    repo = git_repo("shop")
+    repo.write("card.tsx", beside + CARD.replace("function", "export default function"))
+    page = "export const shown = lazy(() => import('./card'))\nexport const page = { lazy: () => import('./card') }\n"
+    read = "export const load = () => import('./card')\nexport const both = Promise.all([import('./card')])\n"
+    repo.write("use.tsx", page + read + "export const link = <a onFocus={() => import('./card')} />\n")
+    repo.commit("start")
+    repo.write("card.tsx", beside + CARD.replace("function", "export function"))
+    [finding] = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert (finding.severity, [(e.path, e.line) for e in finding.evidence]) == ("warning", [("use.tsx", line) for line in told])
 
 
 def test_the_default_of_a_file_says_nothing_of_another_function_that_it_lost(git_repo):

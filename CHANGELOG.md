@@ -105,6 +105,10 @@
   build again.
 
 ### Added
+- **Rust: who uses a constant.** `callers` of a `const`, a `static` or an associated constant said "No callers" and listed lines of text, and `impact`
+  said "0 dependents". Now they name the functions, types, signatures and other constants that use it, each with its place: in an array's length, a
+  pattern, a const argument, a format string (`"{LEN}"`), a macro. Who sets a `static mut` is told as well, and a call on a static that the function
+  itself declares, `ONCE.get_or_init(f)`, has its link.
 - **Rust: a method that a type has only through `impl<T: Named> Tag for T` has its callers.** `orange.tag()` had no link, so `callers tag` said that
   nobody calls it. Now it leads to that impl where the trait is in scope and the type meets the bounds, by the project's own impls and derives;
   where nobody here can say that (a type of another crate as a `Future`), the call is a possible one.
@@ -438,6 +442,69 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A lost default export is told wherever it is imported.** Left out were files that take it through an index file which passes it on, under whatever
+  name, files that import an index file as `'.'` or `'./index'`, and `import('./Card').then((m) => m.default)`,
+  `const { default: Card } = await import('./Card')` and `require('./Card').default`. The files that import it are asked of the graph now. Where the
+  default is a list or an object now, those who call or draw it are told, and those who only import it are not. `lazy(() => import('./Card'))` gets a
+  warning: the file does not say that somebody reads the default.
+- **Rust: more calls lead to the method that runs.** `Boxed::go(&b)` and `<Boxed as Build>::make()` no longer lead to an impl that is for
+  `&Boxed`, wherever it stands. `Box::new(boxed).mark()` leads to an `impl Mark for Box<Boxed>`, where there is one, and not to the method of what is
+  in the box. `(*&mut out).go()` is the value's own method, not that of its `Deref` target. `(&v).go()` leads to the trait's own `go` where
+  `impl One for &Boxed {}` leaves it out and only `impl One for &mut Boxed` writes one. `Cache(1u16)` and `Slot { of: n }` say their type arguments,
+  so an impl for `Cache<u8>` alone is not meant; where nobody here can say them, each method that it can be is a possible call.
+- **Python: a build no longer slows down with the square of the ways in which a name is set.** `y = make1()` in one branch, `y = make2()` in the next, and so on, then `y.go()`: all of these were followed again
+  for each class that one of them gives, so twice as many ways took four times the work; now they take twice. SymPy builds in 96 seconds of the processor instead of 371, with the same links.
+- **Go: `callers` no longer asks you to read the lines where a library has the same name.** For a method `Context.Header` it listed every
+  `req.Header` and `w.Header()` as a line that no link explains. Now it says whose name it is: "Not it: 123 net/http.Request.Header".
+- **NestJS: a route has its version and the path of its module.** With `app.enableVersioning()` or `RouterModule.register([...])` a route stood at
+  `/orders/latest`, as certain, that Nest serves at `/api/v1/admin/orders/latest`, so no page's request reached it. Both parts are read where Nest
+  puts them; what cannot be read leaves the end that is known, marked `prefix_dynamic`. An optional part, `{/:lang}`,
+  serves two routes, with it and without. Existing graphs are rebuilt once.
+- **Fastify: each plugin has its own prefix, whatever its parameter is called.** Two plugins of one file, both with a parameter `app`, had each
+  other's routes, as certain; one whose parameter has the name of the app lost its prefix; one that is written in the call,
+  `app.register(async (api) => { ... }, { prefix: "/v1" })`, had none. Existing graphs are rebuilt once.
+- **A request asks each address that it can have.** With `API.orders = "/api/v2/orders"` in one file and `fetch(API.orders)` in another nobody was
+  found to ask for `/api/v2/orders`, and the address that `API` is declared with was told for certain; `let url = "/a"; if (beta) url = "/b"` before
+  `fetch(url)` gave no address at all. Each value that is written is an address now, whichever file writes it, and of several none is certain.
+  Existing graphs are rebuilt once.
+- **Express, Fastify, Hono, Nest: a route whose path is put together of constants is found.** `` app.use(`${API}/orders`, orders) `` stood in the
+  graph at `/latest`, as certain, and `app.get(API + "/orders", list)` not at all. Templates, `+`, constants of the file or of another, members of
+  a constant object and lists of paths are read now, by the same reader as the address of a request. What only the run knows, as
+  `process.env.BASE`, and a key that some file writes into, `SHOP.api = process.env.API`, leave the route with the end that is known, marked
+  `prefix_dynamic`. Constants, routers and handlers are found behind a file that hands them on, `export * from "./orders"`, too. Existing graphs
+  are rebuilt once.
+- **Rust: what a block in a function declares counts there, and there alone.** A `use` in a closure that is handed on,
+  `thread::spawn(|| { use crate::far::go; go() })`, was not read, so the call led to another `go` or to none. Of two functions, types or macros of one
+  name, in two blocks of a function or in a block and in the module, each call led to the last one, and `dead` named the other, which is in use.
+- **`build --scip` says which indexers run the project's own code.** The help and the precise mode page named
+  rust-analyzer and scip-java without a word that the first starts build scripts and macros, and the second the
+  project's Maven or Gradle build. `code-intel` itself never starts an indexer.
+- **The tests to run come with a command that can run them, in Go, Rust, JavaScript and TypeScript, too.** The comment on a pull request,
+  `diff-impact` and `prepush` said `python -m pytest pay/pay_test.go`, whatever the language. They say `go test ./pay -run '^(TestPrice)$'` now,
+  `cargo test --test pay -- prices`, or the project's own test script with the file, as `tests-for` does. Python is as before.
+  - Tests in a language that has no runner here are named as files, without a command.
+  - `--json` has the commands under `test_commands`, beside `tests`.
+  - In all of these and in `tests-for`: a Go module in a folder is entered first (`(cd server && go test ./pay)`), and a Rust file that several
+    tests share (`tests/common/mod.rs`) is no test target of its own.
+  - A test in the folder of a route (`app/[slug]/page.test.js`) is run, too. jest, playwright and `node --test` read a name as a pattern, so
+    `node --test` found nothing there and was green; where a script starts it, the command is the whole script now.
+  - A test that imports `@playwright/test` gets `npx playwright test`, where the project's test script starts jest, vitest or another test
+    program: it never ran there.
+  - A Go test that is a method of a suite (testify) is run with its package: `-run` finds functions only, and was green without it.
+  - A test file that the diff edits runs whole, and is listed in Go, JavaScript and TypeScript wherever it lies (`pay/pay_test.go`). What a test
+    only reads (`tests/data/orders.json`) is not in `tests` any more.
+  - In a terminal a command is one line, however narrow the window is.
+- **`callers`, `impact` and `sites` know the lines where a type names itself.** In Go each header of a method names its type, `func (s *Shelf) Put()`, and the answer
+  said of these lines that no link says what is meant there. They stand under "Inside itself" now, as a field of the type that it is in does, `next *Node`, in
+  every language: nobody has to read them to find a user, and a rename has to edit them.
+- **`impact` gives the same answer in every session.** Where TypeScript classes under a decorator of your project use the symbol, their names under
+  "hand one of these on as a value" stood in another order each time the server or the command was started, and in a long answer other names had
+  their lines shown. The order stays the same now for as long as the project does.
+- **A Vue or Svelte component that changes to `<script setup>` is no lost default.** `review` and `diff-impact` said of its file that it "has no default
+  export any more", an error with every file that imports it, though nothing breaks: a component is the default of its file, whatever its script says. The
+  same for a file that says `export * as default from "./all"` now. And a deleted component without an
+  `export default` that others still import is told now, too.
+- The steps in `docs/precise-mode.md` that use an empty repository work as written: that repository needs one commit.
 - **A new function that only has the name of a deleted one is not told as still using its methods.** A file with `createWSContext(ws)` was deleted and
   another package got a function of that name; its `socket.close()`, on a socket of the browser, was told as a call of the removed `close`.
 - **Python: `if lambda: ...:` at the top level of a file no longer ends the whole build.** A lambda without parentheses as the condition of an `if`, `elif` or `while`, or as what a `for`, a `match` or an
@@ -1675,6 +1742,41 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Rust: a project with a module that brings in hundreds of others is built much faster.** One file of teloxide has 204 lines like `pub use message::*;`,
+  and each name was looked for behind all of them, also after it was found. The search ends now where a name is found that every build has. A build of
+  teloxide takes less than 10 seconds of processor in place of more than 50. What only some builds have, by a `cfg`, is still looked for behind each line.
+- **The first review of a project starts from the graph that is already built.** After `code-intel build`, a review built the whole graph of the base commit once more.
+  Now it takes whichever kept graph the fewest files differ from, of a build, a question or an earlier review, on any branch and with uncommitted edits, and reads
+  only those files again. The result is the graph of a whole build, link for link. Existing graphs are rebuilt once.
+  Where a project commits its `.code-intel/` folder, no graph in it is used, not even that of an earlier review: a branch could bring one that hides what it breaks.
+- **One table says into which units a change is cut for the review.** 29 small changes lie side by side in one repository and are
+  reviewed once; five tests take the place of one or more for each change. Nothing changes in how code-intel behaves.
+- **The tests of what still uses a removed name share two reports.** 81 cases that each built a repository and its report lie side
+  by side in two, and one Python runs the code of all 41 that are held against Python. Nothing changes in how code-intel behaves.
+- **The tests that an update equals a full build share one history.** Seventeen cases that each built a small repository several
+  times lie side by side in one, and each step compares every stored column. Nothing changes in how code-intel behaves.
+- **The test of how a description's named tests are looked for reviews one repository once.** 31 cases that differed only in the
+  name are one table now. Nothing changes in how code-intel behaves.
+- **The tests of two review rules, for recent fixes and for tests that break, look at one change with all cases in it.** Before,
+  each case had a repository and a review of its own. Nothing changes in how code-intel behaves.
+- **The tests of removed names and of calls that reach another definition share two reviews.** 93 cases that each made a
+  repository and reviewed it lie side by side, each with names of its own. Nothing changes in how code-intel behaves.
+- **Five test files build their sample project once, not once for each case.** What they check is the same. Nothing changes in how
+  code-intel behaves.
+- **A pull request of the repository's owner is tested on Python 3.11, the oldest that code-intel runs on, in place of 3.13.** What is too new for 3.11 is seen there, and no later than when the release runs all three.
+- **The check of code-intel on its own repository does not end by chance any more.** It builds two graphs side by side, and one could start
+  git in the moment in which the other set git's variables. Nothing changes in how code-intel behaves.
+- **The tests of functions that move to another file share one review.** 38 cases are projects of one repository now, each
+  with names of its own. Nothing changes in how code-intel behaves.
+- The tests of async contracts and of swallowed exceptions judge their many small cases in one review, each in a package of
+  its own: 24 tests in place of 70, with the same faults caught.
+- Releases use the GitHub Tests workflow on the combined commit. The separate macOS suite runs nightly and on demand.
+- The tests of a review in units, and of what a caller can pass, build each change once and look at it many times: 29 tests in
+  place of 59, each case still judged.
+- The tests of required fields and of a write after a read judge their many small cases in a few reviews: 19 tests in place
+  of 40, each case still judged.
+- **The limits in the review docs are the ones in the code.** `docs/review.md` names 28 of them, such as how many callers of a function are
+  shown. A test compares each sentence with its constant, so the page cannot fall behind.
 - **Beside Rust or C, a new version number, a comment or a workflow step that starts no script makes no question wait.** An edit of a
   settings file has the graph updated, about 7 seconds in a project of our own size, only where it tells the graph something new.
   Existing graphs are rebuilt once.

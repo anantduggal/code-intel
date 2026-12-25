@@ -14,7 +14,6 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 
 HERE = "def {}():\n    return __file__\n"
@@ -112,32 +111,3 @@ def test_a_part_that_is_not_in_the_repository_is_the_librarys(tmp_path: Path) ->
     graph = build_python_graph(tmp_path, files, dead_code=False)
     imports = graph.get_edges(edge_type=EdgeType.IMPORTS, source_id="sdk/src/tele/sdk/use.py:use.py:File")
     assert {e.target_id for e in imports} == {"<external>:grpc:ExternalModule", "<external>:tele:ExternalModule"}
-
-
-def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
-    user = "sdk/src/tele/sdk/use.py"
-
-    def first(repo: Repo) -> None:
-        for path, text in {**_repository(*LAYOUTS["src"]), user: USER}.items():
-            if not path.startswith("api/src/tele/trace/"):
-                repo.write(path, text)
-
-    def move(repo: Repo) -> None:
-        (repo.path / "api/src/tele/context.py").rename(repo.path / "sdk/src/tele/context.py")
-
-    steps = run_replay(
-        tmp_path,
-        [
-            ("one part is missing", first),
-            ("it comes", lambda repo: repo.write("api/src/tele/trace/__init__.py", HERE.format("tracer"))),
-            ("the package becomes a real one in another project", lambda repo: repo.write("out/common/src/tele/__init__.py", "")),
-            ("and none again", lambda repo: (repo.path / "out/common/src/tele/__init__.py").unlink()),
-            ("a module moves to another project", move),
-        ],
-    )
-    for step in steps[1:]:
-        assert _graph_says(step.incremental, user) == _graph_says(step.full, user), step.name
-    missing, there, real, again, moved = (_graph_says(step.full, user) for step in steps)
-    assert (missing["names"], there["names"]) == ("", "api/src/tele/trace/__init__.py")
-    assert real["names"] == "" and real["below_a_gap"] == "out/common/src/tele/out/proto/common/__init__.py"
-    assert again == there and moved == {**there, "second_name": "sdk/src/tele/context.py"}

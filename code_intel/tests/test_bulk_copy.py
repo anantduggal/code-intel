@@ -31,6 +31,7 @@ def test_a_full_write_preserves_rows(tmp_path):
     )
     edges = adapter.query("SELECT target_id, confidence, metadata FROM CodeRelation WHERE type = 'CALLS'")
     assert len(edges) == 3
+    calls = [[0.1, {}, ["line"]], [0.9, {}], [0.9, {"line": 3}]]  # what each says other than the link, and what it does not say
     assert {target: (confidence, json.loads(metadata)) for target, confidence, metadata in edges} == {
-        "b": (0.9, {"line": 2, "places": [[2], [3]]}), "c": (0.1, {}), "size": (0.1, {}),
+        "b": (0.9, {"line": 2, "places": [[2], [3]], "calls": calls}), "c": (0.1, {}), "size": (0.1, {}),
     }
