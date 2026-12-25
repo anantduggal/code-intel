@@ -550,6 +550,44 @@ def test_a_use_from_another_package_is_one_of_its_name_there() -> None:
     assert _told({"price.go": "package shop\n"}, before) == ["`Price` was removed but 2 reference(s) still use `Price`"]
 
 
+def test_a_package_uses_another_one_of_the_same_name() -> None:
+    user = 'package shop\n\nimport core "example.com/shop"\n\nfunc page() int { return core.Price() }\n'
+    before = {"price.go": "package shop\n\nfunc Price() int { return 1 }\n", "web/shop/page.go": user}
+    assert _told({"price.go": "package shop\n"}, before) == ["`Price` was removed but 1 reference(s) still use `Price`"]
+
+
+def test_the_import_leads_to_another_package_now_and_the_call_stays() -> None:
+    price = "package shop\n\nfunc Price() int { return 1 }\n"
+    user = 'package till\n\nimport "example.com/shop"\n\nfunc page() int { return shop.Price() }\n'
+    before = {"price.go": price, "next/shop/price.go": price, "till/a.go": user}
+    after = {"price.go": "package shop\n", "till/a.go": user.replace('.com/shop"', '.com/shop/next/shop"')}
+    assert _told(after, before) == []
+
+
+def test_two_packages_lose_a_function_of_the_same_name() -> None:
+    imports = 'import (\n\t"example.com/shop/a"\n\t"example.com/shop/b"\n)\n'
+    user = f"package till\n\n{imports}\nfunc one() int {{ return a.Price() }}\n\nfunc two() int {{ return b.Price() }}\n"
+    before = {f"{p}/price.go": f"package {p}\n\nfunc Price() int {{ return 1 }}\n" for p in "ab"} | {"till/a.go": user}
+    found = _findings({f"{p}/price.go": f"package {p}\n" for p in "ab"}, before)
+    assert {f.path: [e.line for e in f.evidence] for f in found} == {"a/price.go": [8], "b/price.go": [10]}
+
+
+@pytest.mark.parametrize("before_too", [True, False])
+def test_what_has_no_one_place_that_it_went_to_did_not_move(before_too: bool) -> None:
+    price = "func Price(x int) int { return x }\n"
+    others = {f"{p}/price.go": f"package {p}\n\n{price}" for p in ("a" if before_too else "ab")}
+    before = {"price.go": f"package shop\n\n{price}", "bill.go": "package shop\n\nfunc bill() int { return Price(1) }\n"}
+    told = _told({"price.go": "package shop\n", **others}, before | (others if before_too else {}))
+    assert told == ["`Price` was removed but 1 reference(s) still use `Price`"]
+
+
+def test_what_a_function_declares_inside_does_not_hide_what_it_takes() -> None:
+    price = "package shop\n\nfunc Price(f func({}) int) int {{ return 1 }}\n"
+    bill = "package shop\n\nfunc bill() int { return Price(func(x int) int { type row int; return int(row(x)) }) }\n"
+    before = {"price.go": price.format("int"), "bill.go": bill}
+    assert len(_broken(before, {"price.go": price.format("string")})) == 1
+
+
 WHOLE = "package shop\n\nfunc Price(x int) int { return x }\n\nfunc Keep() {}\n"
 
 
