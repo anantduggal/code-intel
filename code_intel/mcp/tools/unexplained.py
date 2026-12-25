@@ -13,7 +13,7 @@ from code_intel.mcp.code import Source
 from code_intel.mcp.formatting import counted
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.asked_by_text import Asked
-from code_intel.mcp.tools.callers import open_lines
+from code_intel.mcp.tools.callers import INSIDE, open_lines
 from code_intel.mcp.tools.impact import _seed_members
 from code_intel.mcp.tools.own_uses import own_uses
 from code_intel.mcp.tools.users import users_of
@@ -41,7 +41,10 @@ class Unexplained(NamedTuple):
     one_of_several: dict[str, str]  # for a name that the graph has more than once: the id of one of them, by which a command asks for it
     lines_beside_the_code: dict[str, list[Place]]  # the lines of settings, scripts and pages that may use it
     handed_on: dict[str, list[Place]]  # the lines that hand one on as a value: who runs it from there need not name it
-    inside_itself: list[Place]  # where the symbol asked for uses itself, a class in its own methods: that is no user, and breaks with it
+    inside_itself: list[
+        Place
+    ]  # where the symbol asked for uses itself, a class in its own methods, and where a method or a field of one of
+    # those in the answer begins that names it: that is no user, and breaks with it
     not_looked_at: list[str]  # the names of the symbols that are too many
     not_in_the_graph: list[str]  # the files that the graph does not have, and that name one in no line that can use it: in a comment
     asked_by_text: dict[str, Asked]  # of each function without a name, that of a route or an event, the lines with its text
@@ -53,7 +56,7 @@ class Unexplained(NamedTuple):
         """The same words for the tool and the command."""
         told = list[str]()
         if self.inside_itself:
-            told.append(f"\nInside itself: {Room(by_line=_ROOM_OF_A_NAME).by_file(self.inside_itself, 'callers')}")
+            told.append(f"\n{INSIDE}{Room(by_line=_ROOM_OF_A_NAME).by_file(self.inside_itself, 'callers')}")
         if self.not_looked_at:
             names = _names(self.not_looked_at, "`code-intel impact --json` has them all")
             told.append(f"\nNot looked at for lines without a link: {names}. `callers` has them for each.")
@@ -200,7 +203,7 @@ def unexplained(
         found.one_of_several,
         found.beside,
         found.handed_on,
-        sorted(inside),
+        sorted(inside.union(found.inside)),
         left_out,
         found.outside,
         found.asked_by_text,

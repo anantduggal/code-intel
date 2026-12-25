@@ -59,10 +59,13 @@ def _refs(repo_path: Path) -> Iterator[tuple[str, str]]:
     """(launcher directory relative to the repository, script path) for every script a launcher starts."""
     for rel in _launchers(repo_path):
         where = rel.rsplit("/", 1)[0] if "/" in rel else ""
-        for command in _commands(repo_files.read_small(repo_path, repo_path / rel)):
-            script = _script(_TOKEN.findall(command))
-            if script:
-                yield where, script
+        if (launcher := repo_files.settings(repo_path, repo_path / rel)) is not None:
+            yield from ((where, script) for script in launcher.ask(_scripts))
+
+
+@repo_files.asks
+def _scripts(text: str) -> list[str]:
+    return [script for command in _commands(text) if (script := _script(_TOKEN.findall(command)))]
 
 
 def _commands(text: str) -> Iterator[str]:

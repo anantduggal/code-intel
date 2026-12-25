@@ -25,7 +25,8 @@ def add_scip_option(build: click.Command) -> None:
             type=click.Path(exists=True, dir_okay=False, path_type=Path),
             help="Precise mode: lay this SCIP index's call edges over the graph (repeatable). Index the repository root, "
             "or the --frontend repository or one of its packages, with scip-python, scip-java, scip-typescript or "
-            "rust-analyzer first; edges get tier 'scip'.",
+            "rust-analyzer first; edges get tier 'scip'. rust-analyzer and scip-java run the project's own code to make one: "
+            "use them only on a project you trust.",
         )
     )
     original = build.callback

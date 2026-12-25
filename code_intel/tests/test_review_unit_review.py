@@ -7,6 +7,7 @@ import pytest
 
 from code_intel.review.engine import review
 from code_intel.review.unit_review import FIELDS, GRAPH_FIELDS, review_units
+from code_intel.tests.conftest import GitRepo
 
 PRICING = 'TAX = 0.1\n\n\ndef price_of(item):\n    return item["price"]\n'
 CART = '''from shop.pricing import price_of, TAX
@@ -66,9 +67,9 @@ def _head_cart() -> str:
     return text.replace("\n\ndef legacy():\n    return 1\n", "")
 
 
-@pytest.fixture
-def shop(git_repo):
-    repo = git_repo("shop")
+@pytest.fixture(scope="module")
+def shop(tmp_path_factory):
+    repo = GitRepo(tmp_path_factory.mktemp("units") / "shop")
     files = {
         "shop/__init__.py": "",
         "shop/pricing.py": PRICING,
@@ -88,12 +89,18 @@ def shop(git_repo):
     return repo
 
 
+@pytest.fixture(scope="module")
+def report(shop):
+    """The review of that one change: the tests read it, none changes it."""
+    return review(shop.path, "HEAD~1..HEAD", checks=())
+
+
 def _by_symbol(units):
     return {u.symbol: u for u in units}
 
 
-def test_one_unit_per_changed_definition_and_the_rest_skipped(shop):
-    units = review_units(review(shop.path, "HEAD~1..HEAD", checks=()))
+def test_one_unit_per_changed_definition_and_the_rest_skipped(report):
+    units = review_units(report)
     got = {(u.kind, u.symbol, u.path) for u in units}
     assert got == {
         ("function", "total", "shop/cart.py"),
@@ -110,8 +117,8 @@ def test_one_unit_per_changed_definition_and_the_rest_skipped(shop):
     assert [u.symbol for u in units] == [u.symbol for u in sorted(units, key=lambda u: (u.path, u.start, u.id))]
 
 
-def test_a_unit_shows_its_own_lines_and_its_body(shop):
-    u = _by_symbol(review_units(review(shop.path, "HEAD~1..HEAD", checks=())))
+def test_a_unit_shows_its_own_lines_and_its_body(report):
+    u = _by_symbol(review_units(report))
     total = u["total"]
     assert "   b12 -          s += price_of(i)" in total.diff and "    13 +          s += price_of(i) * (1 + TAX)" in total.diff
     assert "self.size" not in total.diff  # Cart.add's line is Cart.add's
@@ -123,8 +130,8 @@ def test_a_unit_shows_its_own_lines_and_its_body(shop):
     assert "def price_of" not in u["<module>"].body and "TAX = 0.2" in u["<module>"].body
 
 
-def test_the_graph_attaches_items_in_the_prompts_format(shop):
-    u = _by_symbol(review_units(review(shop.path, "HEAD~1..HEAD", checks=())))
+def test_the_graph_attaches_items_in_the_prompts_format(report):
+    u = _by_symbol(review_units(report))
     f = u["total"].fields()
     assert f["unit"] == "total (shop/cart.py:9-14)"
     assert f["callers"].splitlines() == ["shop/checkout.py:5 in checkout:  amount = total(items)", "        return amount * 2"]
@@ -137,9 +144,9 @@ def test_the_graph_attaches_items_in_the_prompts_format(shop):
     assert {part for *_, part in u["legacy"].spans()} <= {"base-diff", "base-body", "base-caller", "base-callee", "linked", "base-linked"}
 
 
-def test_without_the_graph_the_units_are_the_same_minus_items(shop):
-    with_graph = review_units(review(shop.path, "HEAD~1..HEAD", checks=()))
-    without = review_units(review(shop.path, "HEAD~1..HEAD", checks=()), graph=False)
+def test_without_the_graph_the_units_are_the_same_minus_items(shop, report):
+    with_graph = review_units(report)
+    without = review_units(report, graph=False)
     no_graphs = review_units(review(shop.path, "HEAD~1..HEAD", graphs=False), repo=shop.path)
 
     def core(units):
@@ -153,17 +160,17 @@ def test_without_the_graph_the_units_are_the_same_minus_items(shop):
     assert review_units(review(shop.path, "HEAD~1..HEAD", graphs=False)) == []  # no context and no repo: nothing
 
 
-def test_the_budget_keeps_diff_and_body_and_names_the_cut(shop):
-    full = _by_symbol(review_units(review(shop.path, "HEAD~1..HEAD", checks=())))["total"]
+def test_the_budget_keeps_diff_and_body_and_names_the_cut(report):
+    full = _by_symbol(review_units(report))["total"]
     assert not full.cut
-    tight = _by_symbol(review_units(review(shop.path, "HEAD~1..HEAD", checks=()), max_tokens=40))["total"]
+    tight = _by_symbol(review_units(report, max_tokens=40))["total"]
     assert tight.diff == full.diff and tight.body == full.body
     assert tight.cut and all(c.split(":")[0] in FIELDS[3:] for c in tight.cut)
     assert any(line.endswith("more)") for v in tight.fields().values() if v for line in v.splitlines())
 
 
-def test_fields_are_exactly_the_prompts(shop):
-    for unit in review_units(review(shop.path, "HEAD~1..HEAD", checks=())):
+def test_fields_are_exactly_the_prompts(report):
+    for unit in review_units(report):
         assert tuple(unit.fields()) == FIELDS
         assert unit.tokens > 0
 

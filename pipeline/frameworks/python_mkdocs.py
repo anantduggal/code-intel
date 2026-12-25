@@ -61,8 +61,18 @@ def _hook_files(ctx: FrameworkCtx, endings: tuple[str, ...]) -> Iterator[tuple[s
 
 def _settings(root: Path, path: str, below: frozenset[str] = frozenset()) -> dict[str, Any]:
     """The settings of a file with those that it inherits; {} for a file that has no say about hooks."""
-    text = repo_files.read_small(root, root / path)
-    if not below and "hooks" not in text and "INHERIT" not in text:
+    file = repo_files.settings(root, root / path)
+    found = file.ask(_said_of_hooks, bool(below)) if file is not None else {}
+    parent = found.get("INHERIT")
+    if not isinstance(parent, str) or path in below:
+        return found
+    return {**_settings(root, _beside(path, parent), below | {path}), **found}
+
+
+@repo_files.asks
+def _said_of_hooks(text: str, inherited: bool) -> dict[str, Any]:
+    """What counts of the settings here, and of a file that they inherit; {} where nothing is said about hooks, or the file is broken."""
+    if not inherited and "hooks" not in text and "INHERIT" not in text:
         return {}
     try:
         found = yaml.load(text, _Loader)
@@ -70,10 +80,8 @@ def _settings(root: Path, path: str, below: frozenset[str] = frozenset()) -> dic
         return {}
     if not isinstance(found, dict):
         return {}
-    parent = found.get("INHERIT")
-    if not isinstance(parent, str) or path in below:
-        return found
-    return {**_settings(root, _beside(path, parent), below | {path}), **found}
+    said = {key: found[key] for key in ("hooks", "INHERIT") if key in found}
+    return said | ({"site_name": True} if "site_name" in found else {})
 
 
 def _beside(settings: str, path: str) -> str:

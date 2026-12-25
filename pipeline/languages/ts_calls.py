@@ -32,11 +32,21 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
-from code_intel.constants import ASKED_OF_SETTINGS, BASE_ASKED, BASES_GIVEN, BUILT, GIVEN, LOADS, MAY_RUN, EdgeType, NodeKind
+from code_intel.constants import (
+    ASKED_OF_SETTINGS,
+    BASE_ASKED,
+    BASES_GIVEN,
+    BUILT,
+    GIVEN,
+    LOADS,
+    MAY_RUN,
+    EdgeType,
+    NodeKind,
+)
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
-from pipeline.api_client_mapper import ASKED_ANEW, place_requests, put_notes
+from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, place_requests, put_notes, put_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_given_bases
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
@@ -348,6 +358,7 @@ class TsCallTracer:
         # (user, (file, name) of a module-level name) -> where the user reads it. Most lead to no link, so the places wait until one does
         self.reads: dict[tuple[str, tuple[str, str]], list[_Read]] = defaultdict(list)
         self.walked: set[str] = set()
+        self.asked_again: set[str] = set()  # files that an update leaves as they are, and whose requests it has read again
         self.called: dict[tuple[str, str], list[Place]] = defaultdict(list)  # (caller, what it calls, renders or uses as a hook) -> where
         self.own_built: dict[str, set[tuple[int, int]]] = {}  # class -> the places where a field of its own builds one
         self.used: list[tuple[_Place, str, str]] = []  # (where, user, symbol): a constant whose name a call uses, a function that is named
@@ -1989,6 +2000,7 @@ class TsCallTracer:
 
     def run(self, files: set[str] | None = None) -> int:
         self._add_typed_members(files)
+        self.requests.names.files = files
         added = 0
         for path in sorted(self.nodes_by_file):
             if files is not None and path not in files:
@@ -2014,14 +2026,20 @@ class TsCallTracer:
                 node.metadata = {**(node.metadata or {}), BUILT: [line for line, _ in sorted(places)]}
         link_dispatch(self.graph)
         again = self.given.finish()
+        asking = self.asked_again = self.requests.asking_again(files)
+        for path in sorted(asking):
+            if (m := self.module(path)) is not None:
+                self._walk(m)
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
         bases = {path: sorted(map(list, given)) for path, given in self.bases_given.items()}
         notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked, BASES_GIVEN: bases}
         place_requests(self.graph, files, self.requests.found, notes)
-        for path in again:
+        if asking:
+            put_requests(self.graph, asking, self.requests.found)
+        for path, keys in [*((path, ASKED_ANEW) for path in again), *((path, OF_REQUESTS) for path in asking)]:
             for node in self.nodes_by_file[path]:
                 if node.kind == NodeKind.FILE:
-                    put_notes(node, {key: notes[key].get(path) for key in ASKED_ANEW})
+                    put_notes(node, {key: notes[key].get(path) for key in keys})
         self.sends.finish(files)  # its notes stand behind these, as in a build from nothing
         return added
 
@@ -4752,7 +4770,8 @@ class _Walker:
 
 
 def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None) -> dict:
-    """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``)."""
+    """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``). It says how many, and as
+    ``asked_again`` of which other files the requests are new ones."""
     if not frontend_root or not Path(frontend_root).exists():
         return {}
     from pipeline.languages.ts_public_api import mark_public_api  # it reads this module's tables
@@ -4771,4 +4790,4 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
 
         tsr.LOADED.clear()
     logger.info("TS call tracer: %d edges (%s)", added, dict(tracer.stats.most_common(12)))
-    return {"edges": added, **tracer.stats}
+    return {"edges": added, **tracer.stats, "asked_again": tracer.asked_again}

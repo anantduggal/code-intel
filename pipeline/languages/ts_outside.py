@@ -167,17 +167,43 @@ def named_in_pages(symbols: Iterable[Node], roots: Iterable[tuple[str, Path]]) -
     for node in symbols:
         wanted[node.kind == NodeKind.METHOD, node.name.rpartition(".")[2]].append(node.id)
     found: dict[str, str] = {}
-    repo_files.look_for(endings=_PAGES)  # also where no name is wanted: an update looks at what a build noted
-    pages = ((mount + page, text) for mount, root in roots for page, text in repo_files.texts_ending_with(root, *_PAGES, most=_MOST))
-    for page, text in pages if wanted else ():
-        parts = (
-            [(m.start(1 if m[1] is not None else 2), m[1] or m[2] or "") for m in _CODE_OF_HTML.finditer(text)]
-            if page.endswith(".html")
-            else [(0, text)]
-        )
-        for start, part in parts:
-            for name in _NAME.finditer(part):
-                for is_method in (False, True) if name[1] else (False,):
-                    for symbol in wanted.pop((is_method, name[2]), ()):
-                        found[symbol] = f"its name stands in {page}:{text.count(chr(10), 0, start + name.start(2)) + 1}, which may use it"
+    if not wanted:
+        for _, root in roots:
+            repo_files.asks_nothing(root, *_PAGES)
+        return found
+    pages = ((mount + page, file) for mount, root in roots for page, file in repo_files.settings_ending_with(root, *_PAGES, most=_MOST))
+    for page, file in pages:
+        names = file.ask(_names_in_page, is_html := page.endswith(".html"))
+        if not (those := [number for number, name in enumerate(names) if name in wanted]):
+            continue  # so a page may move what nobody looks for
+        for number, line in zip(those, file.ask(_lines_in_page, is_html, those), strict=True):
+            for symbol in wanted.pop(names[number]):
+                found[symbol] = f"its name stands in {page}:{line}, which may use it"
     return found
+
+
+@repo_files.asks
+def _names_in_page(text: str, is_html: bool) -> list[tuple[bool, str]]:
+    """Each name of a page; once more, with True, where something is asked for it, ``cart.pay``."""
+    return sorted(_first_lines(text, is_html))
+
+
+@repo_files.asks
+def _lines_in_page(text: str, is_html: bool, those: list[int]) -> list[int]:
+    """The line where each of *those* names stands first, by their numbers in :func:`_names_in_page`."""
+    lines = _first_lines(text, is_html)
+    names = sorted(lines)
+    return [lines[names[number]] for number in those]
+
+
+def _first_lines(text: str, is_html: bool) -> dict[tuple[bool, str], int]:
+    parts = [(m.start(1 if m[1] is not None else 2), m[1] or m[2] or "") for m in _CODE_OF_HTML.finditer(text)] if is_html else [(0, text)]
+    lines: dict[tuple[bool, str], int] = {}
+    line, counted = 1, 0
+    for start, part in parts:
+        for name in _NAME.finditer(part):
+            at = start + name.start(2)
+            line, counted = line + text.count("\n", counted, at), at
+            for is_method in (False, True) if name[1] else (False,):
+                lines.setdefault((is_method, name[2]), line)
+    return lines

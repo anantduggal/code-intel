@@ -433,6 +433,11 @@ def receiver(m: Match) -> str:
     return m.text[_line(m.text).last(r"[^\w.()\[\]]", dot) + 1 : dot] if dot >= 0 and m.text[dot] == "." else ""
 
 
+def is_bare(m: Match) -> bool:
+    """Whether the name is looked up on nothing: neither ``gone.Load`` nor Rust's ``gone::Load``."""
+    return m.text[m.col - 1 : m.col] != "." and m.text[max(m.col - 2, 0) : m.col] != "::"
+
+
 @functools.lru_cache(maxsize=64)  # one literal can hold thousands of matches
 def names_itself(literal: str, name: str, *, in_go: bool = False) -> bool:
     """A string literal that IS the name (``"total"``, ``"pkg.mod.total"``, ``"mod:total"``), as getattr, registries
