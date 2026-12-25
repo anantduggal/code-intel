@@ -56,7 +56,7 @@ from code_intel.mcp.descriptions import (
 from code_intel.mcp.envelope import Status, ref_error, text_of, tool_error
 from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState, LastLook
-from code_intel.mcp.resolve import Resolution, resolve_symbol
+from code_intel.mcp.resolve import Resolution, are_versions, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
 from code_intel.mcp.surface import (
@@ -88,6 +88,7 @@ from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from code_intel.mcp.tools.sql import DEFAULT_ROWS, answer_sql
+from code_intel.models import is_aside
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
@@ -416,9 +417,12 @@ def register_tools(
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
         whole, names = _resolve(symbol), [name for name in map(str.strip, symbol.split(",")) if name]
-        if whole.node_id is not None or whole.candidates or len(names) < 2:
+        if are_versions([i for i in whole.candidates if not is_aside(i)] or whole.candidates):  # with the field of the name, if it has one
+            found = {i: Resolution(i) for i in whole.candidates}
+        elif whole.node_id is not None or whole.candidates or len(names) < 2:
             return _about(whole, include)
-        found = {name: _resolve(name) for name in names}
+        else:
+            found = {name: _resolve(name) for name in names}
         if all(r.node_id is None for r in found.values()):
             return tool_error(Status.NOT_FOUND, "\n\n".join(r.message for r in found.values()))
         most, room, weigh = (SHORT_ANSWER, CODE_SHORT, in_json) if short() else (LONG_ANSWERS["context"] - 3_000, CODE_ALONE, len)
@@ -572,7 +576,7 @@ def register_tools(
         Args:
             path: File or folder prefix (e.g. "app/api/"). Default: the whole graph.
             language: Only this language: python, typescript, javascript, go, rust, java, c, cpp.
-            kind: Only this kind: function, method, class, constant.
+            kind: Only this kind: function, method, class, constant, component, hook, import.
             limit: Most symbols listed (default 30); the rest are counted.
             include_tests: Also list dead symbols in test files (default false).
             include: ["possibly_dead"] adds the possibly-dead tier (test-only callers, one low-confidence

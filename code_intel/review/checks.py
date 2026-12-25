@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from code_intel.constants import BUILTIN_BLOCKLIST, RUNS, USED_ON_VALUE, EdgeType, NodeKind
+from code_intel.graph import places_of
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -40,7 +41,7 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
-from code_intel.review.written import ONLY_BEHIND, Does, does, language_of
+from code_intel.review.written import ONLY_BEHIND, Does, declared, does, language_of
 from pipeline.languages.of_file import as_text_says, as_written, is_python
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from code_intel.review.describe import Ancestry
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
+    from code_intel.review.names import Names
     from code_intel.review.removed_uses import Verdict, _Head
     from pipeline.languages.go_surface import Surface
 
@@ -57,7 +59,15 @@ SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, No
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
 #: The other edges by which code uses code: it renders a component, uses a hook, hands a function on, asks an address, routes to a handler.
 #: They stand apart from :data:`REF_EDGES`, which the checks walk; :meth:`Index.used_by` gives both.
-OTHER_USES = (EdgeType.RENDERS, EdgeType.USES_HOOK, EdgeType.REFERENCES, EdgeType.CALLS_ENDPOINT, EdgeType.ROUTES_TO)
+OTHER_USES = (
+    EdgeType.RENDERS,
+    EdgeType.USES_HOOK,
+    EdgeType.REFERENCES,
+    EdgeType.CALLS_ENDPOINT,
+    EdgeType.ROUTES_TO,
+    EdgeType.READS,
+    EdgeType.WRITES,
+)
 #: What a change reaches: along these a break can travel.
 REACHES = (*REF_EDGES, EdgeType.RENDERS, EdgeType.USES_HOOK)
 # A hub is a function whose change reaches more call sites than most in ITS OWN repository (hub_threshold): its
@@ -179,6 +189,13 @@ class Index:
                 if e.type == EdgeType.ROUTES_TO:
                     ix.routes[e.target_id].append(ix.nodes[e.source_id])
         return ix
+
+    @cached_property
+    def names(self) -> Names:
+        """What finds a definition by the name that somebody writes."""
+        from code_intel.review.names import Names  # the server's modules, which no check needs
+
+        return Names(self)
 
     def used_by(self, sid: str) -> list[Edge]:
         """Every edge to *sid*, a component that is rendered and a function that is handed on, too."""
@@ -728,6 +745,37 @@ def _file_binds(ctx: Context, path: str, name: str) -> bool:
     return any(rx.search(ln) for ln in ctx.head.lines(path))
 
 
+#: Words that say who may call a member and through what, and those that say nothing to who calls it.
+_REACHED_BY = frozenset({"private", "protected", "static"})
+_NOTHING_TO_A_CALLER = _REACHED_BY | {"public", "override", "function"}
+
+
+def _declared(snap: Snapshot, n: Node) -> tuple[frozenset[str], str] | None:
+    """:func:`code_intel.review.written.declared` of a node; the graph itself knows it of Python."""
+    if not is_python(n):
+        return declared(n.file_path, "\n".join(snap.lines(n.file_path)), n.start_line or 1, n.name)
+    gives = (n.metadata or {}).get("return_type") or ""
+    return frozenset([*(n.decorators or ()), *(["async"] if n.is_async else [])]), "".join(f"{n.parameters or ''}{gives}".split())
+
+
+def _gives_by_a_field(ctx: Context, class_id: str, gone: Node, of: str) -> bool:
+    """Whether a class of TypeScript or Python has a field with the name of the method *gone* that is called like it: it is another method of the
+    class *of*, ``create = this.define``, or a function of the file, that is declared as the method was, and whoever could reach the method
+    can reach the field. (A field whose type is a function's is a method of the graph.)"""
+    ix = ctx.hix
+    field = ix.nodes.get(f"{class_id.rsplit(':', 1)[0]}.{gone.name}:{NodeKind.FIELD}")
+    if field is None:
+        return False
+    before, this, given = str((field.metadata or {}).get("default", "")).rpartition("this.")
+    methods = {name: one for sid in reversed((of, *ix.ancestors(of))) for name, one in ix.methods_of(sid).items()}
+    functions = {n.name: n for n in ix.by_file.get(ix.file_of(class_id), ()) if n.kind == NodeKind.FUNCTION}
+    now = None if before else methods.get(given) if this or (is_python(field) and given in methods) else functions.get(given)
+    if now is None or (was := _declared(ctx.base, gone)) is None or (by := _declared(ctx.head, field)) is None or (does_it := _declared(ctx.head, now)) is None:
+        return False
+    narrower = (by[0] - was[0]) | (was[0] - by[0]) & {"static"}  # who had it only below the class can have it anywhere now
+    return was[1] == does_it[1] and (was[0] ^ does_it[0]) <= _NOTHING_TO_A_CALLER and not narrower & _REACHED_BY
+
+
 def _inherited_in_head(ctx: Context, bn: Node) -> bool:
     if bn.kind != NodeKind.METHOD:
         return False
@@ -735,7 +783,7 @@ def _inherited_in_head(ctx: Context, bn: Node) -> bool:
     if cid is None or cid not in ctx.hix.symbols:
         return False
     for anc in [cid, *ctx.hix.ancestors(cid)]:
-        if anc != cid and bn.name in ctx.hix.methods_of(anc):
+        if (anc != cid and bn.name in ctx.hix.methods_of(anc)) or _gives_by_a_field(ctx, anc, bn, cid):
             return True
         if any(_external_may_define(b, bn.name) for b in ctx.hix.external_bases(anc)):
             return True  # a base outside the graph (stdlib, a dependency) may define it
@@ -1019,22 +1067,30 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         )
         findings.append(f)
     told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.symbol for e in f.evidence}
+    lines = {(path, line) for _, path, line in told}  # who imports a default gives it any name
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
     for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids) if is_python(n := ctx.bix.symbols[sid])]):
-        if at := sorted({(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}):
+        at = {(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}
+        if at := sorted(at - lines if _is_a_default(gone) else at):
             findings.append(_passed_on_no_more(ctx, gone, [_broken_use(ctx, gone, path, line) for path, line in at]))
     return findings
 
 
+def _is_a_default(gone: Node) -> bool:
+    return bool((gone.metadata or {}).get("default_export"))
+
+
 def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Finding:
-    outside = sum(not ctx.changed_file(s.path) for s in sites)
+    outside, default = sum(not ctx.changed_file(s.path) for s in sites), _is_a_default(gone)
     return Finding(
         rule="removed-still-referenced",
         severity="error",
         confidence=0.95,
-        title=f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
+        title=f"{gone.file_path} has no default export any more but {len(sites)} reference(s) still use it"
+        if default
+        else f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
         message=(
-            f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it"
+            (f"{len(sites)} site(s) still import or use its default" if default else f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it")
             + (f", {outside} of them in files this change does not touch" if outside else "")
             + ". They will fail at import or call time."
         ),
@@ -1044,7 +1100,9 @@ def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Findi
         symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
         evidence=sites[:20],
         facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
-        suggestion=f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
+        suggestion=f"Import it by its name, or keep an `export default` in {gone.file_path}."
+        if default
+        else f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
     )
 
 
@@ -1052,6 +1110,8 @@ def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:
     text = ctx.head.line(path, line).strip()
     imported = _FROM_IMPORT.match(text)
     note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
+    if _is_a_default(bn):
+        note = f"still uses the default of {bn.file_path}"
     return Evidence(path, line, note, text[:160], "RIGHT", f"`{bn.name}` leads to no definition there", ctx.in_diff(path, line))
 
 
@@ -1084,10 +1144,12 @@ class _Names:
         language, lines = self._does[path]
         if lines is None or line not in lines:
             return True
-        a_variable = {Does.BOUND, Does.NOTED}
-        if self._gone.kind == NodeKind.METHOD and language in ONLY_BEHIND:
-            a_variable.add(Does.READ)
-        return not lines[line] <= a_variable
+        another = {Does.BOUND, Does.NOTED, Does.FIELD}
+        if self._gone.kind != NodeKind.METHOD:
+            another.add(Does.CALLED)
+        elif language in ONLY_BEHIND:
+            another.add(Does.READ)
+        return not lines[line] <= another
 
 
 def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:
@@ -1113,8 +1175,9 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if path in ctx.diff.by_old():  # in a file that nobody touched each line means what it meant
             left = set(_uses_now(ctx, bn, hpath, "", "\n".join(ctx.base.lines(path))))
             there = [i for i in there if i in left]
+        known = {ctx.diff.map_line(path, line)[1] for line in _of_another_definition(ctx, bn, path)}
         for i in there:
-            if (hpath, i) in seen:
+            if (hpath, i) in seen or i in known:
                 continue
             out.append(Evidence(hpath, i, f"still uses `{name}`", lines[i - 1].strip()[:160], "RIGHT",
                                 "text: identifier in a file that imported its module (the graph did not resolve it)",
@@ -1123,6 +1186,15 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
             if len(out) >= 10:
                 return out
     return out
+
+
+def _of_another_definition(ctx: Context, bn: Node, path: str) -> set[int]:
+    """The lines of a file of the base that have the name of *bn* once, for another definition of that name: a link leads there."""
+    others = (other.id for other in ctx.bix.by_name.get(bn.name, ()) if other.id != bn.id)
+    links = [e for sid in others for e in ctx.bix.used_by(sid) if ctx.bix.file_of(e.source_id) == path and not by_name_alone(e)]
+    at = {place[0] for e in links for place in places_of(e.metadata)}
+    at |= {_base_ref_line(ctx, e, bn.name) for e in links if e.type == EdgeType.IMPORTS and not places_of(e.metadata)}  # the import line
+    return {line for line in at if line is not None and len(_word(bn.name).findall(ctx.base.line(path, line))) == 1}
 
 
 def _left_inside(ctx: Context, bn: Node, around: str, seen: set[tuple[str, int]]) -> list[Evidence]:

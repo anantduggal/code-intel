@@ -102,6 +102,125 @@ def class_values(file: PyFile) -> dict[str, dict[str, Said]]:
     return out
 
 
+def parameters(file: PyFile) -> dict[str, list[list[Any]]]:
+    """Of each name that is a parameter: [the function, which argument of a call it is, how it is annotated] for every function that has it."""
+    out: dict[str, list[list[Any]]] = {}
+    for d in pyast.iter_definitions(file.root, functions=True) if file.root is not None else ():
+        for n, (name, annotated, _default) in enumerate(_parameters(d)) if d.kind == "function" else ():
+            out.setdefault(name, []).append([d.local, n, annotated])
+    return out
+
+
+def _parameters(d: pyast.Definition) -> list[tuple[str, str | None, Any]]:
+    """(name, annotation, default) of each argument that a call gives, so without ``self``."""
+    listed, out = d.node.child_by_field_name("parameters"), []
+    for p in listed.named_children if listed is not None else ():
+        name = (
+            p
+            if p.type == "identifier"
+            else p.child_by_field_name("name") or next((c for c in p.named_children if c.type == "identifier"), None)
+        )
+        if name is None or p.type not in ("identifier", "typed_parameter", "default_parameter", "typed_default_parameter"):
+            continue
+        out.append((pyast.txt(name), _annotated(p.child_by_field_name("type")), p.child_by_field_name("value")))
+    return out[1:] if d.parent_class is not None and out and out[0][0] in ("self", "cls") else out
+
+
+def _annotated(node: Any) -> str | None:
+    """The one type that an annotation names, also in quotes and where it may be None: ``Flask``, ``Optional[FastAPI]``, ``"FastAPI | None"``."""
+    text = re.sub(r"[\s\"']", "", pyast.txt(node)) if node is not None else ""
+    if held := re.fullmatch(r"(?:\w+\.)*(?:Optional|Union)\[(.+)\]", text):
+        text = held[1].replace(",", "|")
+    named = [one for one in text.split("|") if one != "None"]
+    return named[0] if len(named) == 1 and re.fullmatch(r"[A-Za-z_][\w.]*", named[0]) else None
+
+
+def same_as(file: PyFile) -> dict[str, str]:
+    """``self.app = app``: the names that are given what another name has."""
+    out: dict[str, str] = {}
+    for name, value in _assignments(file) if file.root is not None else ():
+        other = pyast.dotted(value) if value.type in ("identifier", "attribute") else None
+        if other is not None and other != name:
+            out.setdefault(name, other)
+    return out
+
+
+def returns(file: PyFile) -> dict[str, dict[str, Any]]:
+    """What each function gives back, a fixture by ``yield``, too: ``says`` its annotation, ``gives`` ``["name", "app"]``, ``["call", "Flask"]`` or
+    None for any other expression."""
+    out: dict[str, dict[str, Any]] = {}
+    for d in pyast.iter_definitions(file.root) if file.root is not None else ():
+        if d.kind != "function" or d.local in out:
+            continue
+        gives: list[list[str] | None] = []
+        inner = [n for n in pyast.walk(d.node, {"function_definition", "lambda"}) if n.id != d.node.id]
+        for n in pyast.walk(d.node, {"return_statement", "yield"}):
+            if n.named_children and not any(i.start_byte <= n.start_byte < i.end_byte for i in inner):
+                value, call = n.named_children[0], pyast.as_call(n.named_children[0])
+                name = call.func if call is not None else pyast.dotted(value)
+                gives.append(["call" if call is not None else "name", name] if name else None)
+        says = _annotated(d.node.child_by_field_name("return_type"))
+        if gives or says:
+            out[d.local] = {"says": says, "gives": gives}
+    return out
+
+
+def handed(file: PyFile) -> dict[str, list[list[Any]]]:
+    """By the last name of what is called: [the line, the names that stand as its arguments, those by keyword]; None for what is no name."""
+    out: dict[str, list[list[Any]]] = {}
+    for node, call in file.calls() if file.root is not None else ():
+        by_place, by_name = [pyast.dotted(a) for a in call.args], {k: pyast.dotted(v) for k, v in call.kwargs.items()}
+        if any(by_place) or any(by_name.values()):
+            out.setdefault((call.func or "").rpartition(".")[2], []).append([_line(node), by_place, by_name])
+    return out
+
+
+_PREFIXES = ("prefix", "url_prefix")
+_GIVES_ANEW = {"assignment": "left", "augmented_assignment": "left", "named_expression": "name", "for_statement": "left"}
+
+
+def _given_anew(d: pyast.Definition) -> set[str]:
+    """The names and the attributes that a function gives a value."""
+    left = [n.child_by_field_name(_GIVES_ANEW[n.type]) for n in pyast.walk(d.node, set(_GIVES_ANEW))]
+    return {pyast.txt(one).rpartition(".")[2] for node in left if node is not None for one in pyast.walk(node, {"identifier", "attribute"})}
+
+
+def _gives_rest(d: pyast.Definition, listed: Any, arguments: Any) -> bool | None:
+    """Whether ``**more`` goes on as it came. None where something else goes on, or where it is used on the way, ``more.setdefault(..)``."""
+    given = [c.named_children[0] for c in arguments.named_children if c.type == "dictionary_splat"] if arguments is not None else []
+    if not given:
+        return False
+    taken = next((c for c in listed.named_children if c.type == "dictionary_splat_pattern"), None) if listed is not None else None
+    name = pyast.txt(taken.named_children[0]) if taken is not None else None
+    uses = sum(pyast.txt(n) == name for n in pyast.walk(d.node.child_by_field_name("body"), {"identifier"}))
+    return True if [pyast.txt(one) for one in given] == [name] and uses == 1 else None
+
+
+def inits(file: PyFile) -> dict[str, dict[str, Any]]:
+    """How the ``__init__`` of each class hands a prefix on to the class above: ``takes`` its parameters with their defaults, ``rest`` whether it
+    takes any other, ``gives`` what it hands on as a prefix, ``gives_rest`` whether the others, just as they came (None: they, or a part of them, are
+    not what came), ``calls`` whether it calls the one above, once, and ``sets`` the prefixes that it sets itself, on the object or by the name."""
+    out: dict[str, dict[str, Any]] = {}
+    for d in pyast.iter_definitions(file.root) if file.root is not None else ():
+        if d.kind != "function" or d.name != "__init__" or d.parent_class is None or d.parent_class in out:
+            continue
+        listed = d.node.child_by_field_name("parameters")
+        above = [n for n in pyast.walk(d.node, {"call"}) if pyast.txt(n.child_by_field_name("function")).endswith(".__init__")]
+        call = pyast.as_call(above[0]) if len(above) == 1 else None
+        arguments = above[0].child_by_field_name("arguments") if call is not None else None
+        out[d.parent_class] = {
+            "takes": [
+                [name, None if default is None or default.type == "none" else [said(default)]] for name, _, default in _parameters(d)
+            ],
+            "rest": any(c.type == "dictionary_splat_pattern" for c in listed.named_children) if listed is not None else False,
+            "gives": {k: said(v) for k, v in call.kwargs.items() if k in _PREFIXES} if call is not None else {},
+            "gives_rest": _gives_rest(d, listed, arguments),
+            "calls": call is not None,
+            "sets": sorted(set(_PREFIXES).intersection(_given_anew(d))),
+        }
+    return out
+
+
 # -- asked of every file -----------------------------------------------------------------------------------------
 
 
@@ -147,15 +266,21 @@ def _fastapi(file: PyFile) -> dict[str, list[Any]]:
         shape = call.kwargs.get("response_model")
         return {"response_model": pyast.txt(shape).strip("\"'")} if shape is not None else {}
 
-    return _without_empty(
+    return _with_made(
+        file,
+        FASTAPI_OBJECTS,
+        "prefix",
         objects=_routers(file, FASTAPI_OBJECTS, "prefix"),
         mounts=_mounts(file, "include_router", "router", "prefix"),
-        routes=_decorated_routes(file, (b"fastapi", b"APIRouter", b"FastAPI", b"@router.", b"@app."), _fastapi_route, model),
+        routes=_decorated_routes(file, (*_FASTAPI, b"@router.", b"@app."), _fastapi_route, model),
     )
 
 
 def _flask(file: PyFile) -> dict[str, list[Any]]:
-    return _without_empty(
+    return _with_made(
+        file,
+        FLASK_OBJECTS,
+        "url_prefix",
         objects=_routers(file, FLASK_OBJECTS, "url_prefix"),
         mounts=_mounts(file, "register_blueprint", "blueprint", "url_prefix"),
         routes=_decorated_routes(file, _FLASK, _flask_route, lambda _call: {}),
@@ -163,9 +288,45 @@ def _flask(file: PyFile) -> dict[str, list[Any]]:
     )
 
 
+_FASTAPI = (b"fastapi", b"APIRouter", b"FastAPI")
 _FLASK = (b"flask", b"Flask", b"Blueprint", b"quart")
 FASTAPI_OBJECTS = {"FastAPI": "app", "APIRouter": "router"}  # constructor -> what it makes
 FLASK_OBJECTS = {"Flask": "app", "Blueprint": "router", "Quart": "app"}
+
+
+#: ``@admin.get("/orders")``: a route may stand on a router of the project's own class, in a file without a word of the framework
+_ROUTE = re.compile(rb"""@[\w.]+\.\w+\(\s*(?:(?:path|rule)\s*=\s*)?["'](?:/|["'])""")
+
+
+def _with_made(file: PyFile, constructors: dict[str, str], prefix_kw: str, **found: list[Any]) -> dict[str, list[Any]]:
+    """What was found, and as ``made`` the objects that no constructor of the framework makes: [name, what makes it, its prefix, whether it is
+    given one, how many arguments stand before the named ones]. Whether that is a class of the project under a router, another file may say."""
+    known = {name for name, *_ in found["objects"]}
+    used = {n for row in found["mounts"] for n in row[:2]} | {row[0] for key in ("routes", "rules") for row in found.get(key, ())}
+    made: dict[str, list[Any]] = {}
+    if used or prefix_kw.encode() + b"=" in file.source:
+        for name, value in _assignments(file) if file.root is not None else ():
+            call = pyast.as_call(value)
+            if call is None or call.func is None or name in known or name in made or call.func.rsplit(".", 1)[-1] in constructors:
+                continue
+            if name in used or prefix_kw in call.kwargs:
+                prefix = call.kwargs.get(prefix_kw)
+                made[name] = [name, call.func, said(prefix), prefix is not None, len(call.args)]
+    return _without_empty(**found, made=list(made.values()))
+
+
+_BLOCKS = frozenset({"if_statement", "with_statement", "try_statement", "for_statement", "while_statement"})
+
+
+def _assignments(file: PyFile) -> Iterator[tuple[str, Any]]:
+    """At module level first, there also under ``if``, ``with`` and ``try``, then in functions."""
+    yield from ((name, value) for name, value, _ in pyast.module_assignments(file.root))
+    for block in file.root.children if file.root is not None else ():
+        for node in pyast.walk(block, {"assignment"}) if block.type in _BLOCKS else ():
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            if left is not None and left.type == "identifier" and right is not None:
+                yield pyast.txt(left), right
+    yield from _nested_assignments(file.root)
 
 
 def _routers(file: PyFile, constructors: dict[str, str], prefix_kw: str) -> list[Any]:
@@ -174,7 +335,7 @@ def _routers(file: PyFile, constructors: dict[str, str], prefix_kw: str) -> list
     if not file.has(*map(str.encode, constructors)):
         return []
     out: dict[str, list[Any]] = {}
-    for name, value in [*((n, v) for n, v, _ in pyast.module_assignments(file.root)), *_nested_assignments(file.root)]:
+    for name, value in _assignments(file):
         call = pyast.as_call(value)
         made_by = call.func.rsplit(".", 1)[-1] if call is not None and call.func is not None else ""
         if call is not None and made_by in constructors and name not in out:
@@ -184,25 +345,62 @@ def _routers(file: PyFile, constructors: dict[str, str], prefix_kw: str) -> list
 
 
 def _nested_assignments(root: Any) -> Iterator[tuple[str, Any]]:
-    """``name = value`` inside function bodies (any depth), in source order."""
+    """``name = value`` and ``self.name = value`` inside function bodies (any depth), in source order."""
     for fn in pyast.walk(root, {"function_definition"}):
         body = fn.child_by_field_name("body")
         for node in pyast.walk(body, {"assignment"}) if body is not None else ():
             left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
-            if left is not None and left.type == "identifier" and right is not None:
-                yield pyast.txt(left), right
+            name = pyast.dotted(left) if left is not None and left.type in ("identifier", "attribute") else None
+            if name is not None and right is not None and ("." not in name or re.fullmatch(r"self\.\w+", name)):
+                yield name, right
 
 
 def _mounts(file: PyFile, mount: str, child_kw: str, prefix_kw: str) -> list[Any]:
-    """[what it is mounted on, what is mounted, the prefix, whether there is one] of each ``app.include_router(orders.router, prefix="/orders")``."""
-    out = []
-    for _node, call in file.calls() if file.has(mount.encode()) else ():
+    """[what it is mounted on, what is mounted, the prefix, whether there is one, the function around it] of each
+    ``app.include_router(orders.router, prefix="/orders")``, and in a loop over names of each that it goes through."""
+    out, functions = [], None
+    for node, call in file.calls() if file.has(mount.encode()) else ():
         on, dot, name = (call.func or "").rpartition(".")
-        child = pyast.dotted(call.arg(0, child_kw))
-        if dot and name == mount and child is not None:
-            prefix = call.kwargs.get(prefix_kw)
-            out.append([on, child, said(prefix), prefix is not None])
+        child, prefix = call.arg(0, child_kw), call.kwargs.get(prefix_kw)
+        if not dot or name != mount or pyast.dotted(child) is None:
+            continue
+        if functions is None:
+            functions = [d for d in pyast.iter_definitions(file.root, functions=True) if d.kind == "function"]
+        around = pyast.innermost(functions, node)
+        for each in _each_time(file, node):
+            held, _, rest = (pyast.dotted(child) or "").partition(".")
+            mounted = pyast.dotted(each.get(held)) if held in each else held
+            given = each.get(pyast.txt(prefix), prefix) if prefix is not None else None
+            if mounted is not None:
+                out.append([on, f"{mounted}.{rest}" if rest else mounted, said(given), prefix is not None, around.local if around else ""])
     return out
+
+
+def _each_time(file: PyFile, node: Any) -> list[dict[str, Any]]:
+    """What the names of the loops around a node are each time: of ``for one in (orders, bills)`` and of ``for one, at in ((orders, "/o"), ..)``, also
+    over a list that the module gives a name. Once, with no name, where there is no such loop."""
+    while (node := node.parent) is not None:
+        if node.type not in ("for_statement", "list_comprehension", "generator_expression"):
+            continue
+        loop = node if node.type == "for_statement" else next((c for c in node.named_children if c.type == "for_in_clause"), node)
+        left, right = loop.child_by_field_name("left"), loop.child_by_field_name("right")
+        if right is not None and right.type == "identifier":
+            right = next((value for name, value, _ in pyast.module_assignments(file.root) if name == pyast.txt(right)), None)
+        if left is None or right is None or right.type not in ("list", "tuple", "set"):
+            continue
+        names = [pyast.txt(c) for c in left.named_children] if left.type in ("pattern_list", "tuple_pattern") else [pyast.txt(left)]
+        rows = [one for one in right.named_children if one.type != "comment"]
+        if len(names) == 1:
+            return [{names[0]: one} for one in rows]
+        if all(one.type in ("tuple", "list") and len(one.named_children) == len(names) for one in rows):
+            return [dict(zip(names, one.named_children, strict=True)) for one in rows]
+    return [{}]
+
+
+def _has_routes(file: PyFile, markers: tuple[bytes, ...]) -> bool:
+    """Whether to look for routes of a framework with these words: also in a file with none of any framework's, if something looks like one."""
+    other = any(word in file.source for word in (*_FASTAPI, *_FLASK))
+    return file.has(*markers) or (not other and _ROUTE.search(file.source) is not None and file.root is not None)
 
 
 def _decorated_routes(
@@ -213,7 +411,7 @@ def _decorated_routes(
 ) -> list[Any]:
     """[receiver, [[METHOD, path]], the function's local name, line, what else its endpoint holds] of each ``@router.get("/x")``."""
     out = []
-    for d in pyast.iter_definitions(file.root, functions=True) if file.has(*markers) else ():
+    for d in pyast.iter_definitions(file.root, functions=True) if _has_routes(file, markers) else ():
         for dec in d.decorators if d.kind == "function" else ():
             name, call = pyast.decorator_call(dec)
             receiver, dot, verb = (name or "").rpartition(".")

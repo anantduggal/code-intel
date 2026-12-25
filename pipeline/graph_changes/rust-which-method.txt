@@ -1,0 +1,1 @@
+Of several Rust methods with one name a call leads to the one that Rust runs: by how the value is borrowed, the type's own before a trait's, traits in scope alone, impls whose arguments fit. Where the code does not say which, each is a possible call (0.6).

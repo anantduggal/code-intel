@@ -67,6 +67,11 @@ def test_a_question_without_an_end_is_answered_with_may_be() -> None:
     assert can_hold_together(("p", (f"cfg({both})",)), ("p", (f"cfg(not({both}))",)), {})
 
 
+def test_a_cfg_of_very_many_options_is_answered() -> None:
+    many = ", ".join(f"o{n}" for n in range(1000))
+    assert can_hold_together(("p", (f"cfg(all({many}))",)), ("p", ("cfg(o1)",)), {})
+
+
 def test_a_feature_belongs_to_its_package_and_the_target_to_all() -> None:
     assert can_hold_together(("p", ('cfg(feature = "ai")',)), ("q", ('cfg(not(feature = "ai"))',)), FEATURES)
     assert not can_hold_together(("p", ("cfg(unix)",)), ("q", ("cfg(not(unix))",)), FEATURES)

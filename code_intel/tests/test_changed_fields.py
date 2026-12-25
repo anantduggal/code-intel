@@ -225,11 +225,11 @@ def test_a_changed_field_breaks_no_caller_of_a_method(tmp_path: Path, language: 
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_a_changed_method_breaks_its_own_callers(tmp_path: Path, language: str) -> None:
+def test_a_changed_method_is_used_directly_by_its_own_callers(tmp_path: Path, language: str) -> None:
     files, path, field, method, _ = LANGUAGES[language]
     _, report = _changed(tmp_path, files, path, field, method)
-    assert _tier(report, "pays") == "will_break"
-    assert _tier(report, "ships") != "will_break"
+    assert _tier(report, "pays") == "uses_it"
+    assert _tier(report, "ships") != "uses_it"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -237,7 +237,7 @@ def test_a_changed_header_counts_for_the_whole_class(tmp_path: Path, language: s
     files, path, field, _, header = LANGUAGES[language]
     for name, edits in {"alone": [header], "with a field": [header, field]}.items():
         _, report = _changed(tmp_path / name, files, path, *edits)
-        assert (_tier(report, "ships"), _tier(report, "pays")) == ("will_break", "will_break"), name
+        assert (_tier(report, "ships"), _tier(report, "pays")) == ("may_not_fit", "may_not_fit"), name
         assert [f["name"] for f in report["fields"]] == (["total"] if field in edits else [])
 
 
@@ -449,7 +449,7 @@ def test_python_judges_every_call_of_a_changed_class_and_of_one_below(tmp_path: 
     assert {name for name, broken in breaks.items() if broken != (name in said)} == set()
 
 
-def test_a_function_that_a_type_declares_breaks_its_own_callers(tmp_path: Path) -> None:
+def test_a_function_that_a_type_declares_may_not_fit_its_own_callers(tmp_path: Path) -> None:
     """The graph has a symbol for it, whichever way it is written; a plain field beside it is one all the same."""
     form = (
         'import type { Props } from "./props";\n\nexport function Form({ onSave }: Props) {\n  onSave(1);\n}\n\n'

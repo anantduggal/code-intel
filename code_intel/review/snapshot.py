@@ -13,6 +13,7 @@ has no folder: its lines are read from git, unless git writes a file otherwise t
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -26,16 +27,17 @@ import tarfile
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 from code_intel.freshness.revisions import STATE_DIR, LinkedState, make_state_dir
 from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
-from code_intel.review.scratch import STALE_AFTER_S, ScratchDir, stop_waits
+from code_intel.review.scratch import PREFIX, STALE_AFTER_S, ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, one_line_end, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
@@ -63,6 +65,8 @@ PLAIN_GIT = {
     "blame": ("--no-textconv",),
     "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name", "--no-recurse-submodules"),
 }
+#: A clone that lacks files fetches them when git needs one, and a fetch can end with tidying up the user's repository.
+_NO_TIDYING = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 #: The same for a setting that has no option: with this one, git writes a blank line of the context without its sign.
 PLAIN_SETTINGS = {"diff": ("-c", "diff.suppressBlankEmpty=false")}
 
@@ -172,48 +176,122 @@ def _held(repo: Path, sha: str) -> dict[str, str]:
     return {path: said.split()[2] for said, _, path in rows}
 
 
+def _rows(repo: Path, *args: str, check: bool = True) -> list[str]:
+    """What git lists with ``-z``, in whatever encoding a name is."""
+    said = git(repo, *args, binary=True, check=check)
+    assert isinstance(said, bytes)
+    return [os.fsdecode(row) for row in said.split(b"\0") if row]
+
+
+def _files_of(repo: Path, tree: str) -> set[str]:
+    """The files of a commit as git lists them, which opens none. No submodule is one."""
+    rows = (row.partition("\t") for row in _rows(repo, "ls-tree", "-r", "-z", tree))
+    return {path for said, _, path in rows if said.split()[1] == "blob"}
+
+
+def _settings(repo: Path) -> Iterator[tuple[str, str]]:
+    """Git's settings as it reads them in *repo*, those of its own environment too, with what they include in its place. No archive needs
+    those of the branches, and there can be more than an environment holds."""
+    rows = (row.partition("\n") for row in _rows(repo, "config", "--list", "-z"))
+    return ((key, value if end else "true") for key, end, value in rows if key.partition(".")[0] not in ("include", "includeif", "branch"))
+
+
+@contextlib.contextmanager
+def _nothing_left_out(repo: Path, beside: Path) -> Iterator[Mapping[str, str]]:
+    """The environment in which ``git archive`` also writes what a project keeps from its releases. The file ``info/attributes`` of git's
+    folder has the last word on that (gitattributes(5)), and that folder is the user's. So git gets one of its own under *beside*: links to
+    all that is in the user's, and this one file with one line more. The settings would not all be those of the user's folder there, for
+    some are given for a place: git gets them as it reads them in that one. They can hold a password, so they are written nowhere."""
+    theirs = (repo / str(git(repo, "rev-parse", "--git-common-dir")).removesuffix("\n")).resolve()
+    # what git reads before all other settings, and of this one file alone: the form of the repository
+    form = ("--file", str(theirs / "config"), "--no-includes", "-z", "--get-regexp", r"^(core\.repositoryformatversion|extensions\..*)$")
+    keys = [row.partition("\n") for row in _rows(repo, "config", *form, check=False)]
+    with tempfile.TemporaryDirectory(prefix=PREFIX, dir=beside) as folder:
+        own = Path(folder)
+        (own / "info").mkdir()
+        for there in (*theirs.iterdir(), *(theirs / "info").glob("*")):
+            if (name := there.relative_to(theirs)).as_posix() not in ("HEAD", "config", "config.worktree", "info", "info/attributes"):
+                (own / name).symlink_to(there)
+        head = str(git(repo, "rev-parse", "--verify", "--quiet", "HEAD", check=False)).strip()
+        (own / "HEAD").write_text(f"{head or 'ref: refs/heads/none'}\n")
+        parts = ((*key.split(".", 1), json.dumps(value if end else "true", ensure_ascii=False)) for key, end, value in keys)
+        of_its_form = "".join(f"[{section}]\n\t{name} = {value}\n" for section, name, value in parts if name != "worktreeconfig")
+        (own / "config").write_text(of_its_form)
+        attributes = theirs / "info/attributes"
+        (own / "info/attributes").write_bytes((attributes.read_bytes() if attributes.is_file() else b"") + b"\n* -export-ignore\n")
+        env = {"GIT_DIR": str(own), "GIT_COMMON_DIR": str(own), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+        if top := str(git(repo, "rev-parse", "--show-toplevel", check=False)).removesuffix("\n"):  # none of a bare repository
+            env["GIT_WORK_TREE"] = top
+        settings = list(_settings(repo))
+        for number, (key, value) in enumerate(settings):
+            env |= {f"GIT_CONFIG_KEY_{number}": key, f"GIT_CONFIG_VALUE_{number}": value}
+        yield env | {"GIT_CONFIG_COUNT": str(len(settings))}
+
+
 def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> dict[str, str]:
-    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
+    """Write every file of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
     *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
     own reason. Gives the name that git would have for what was written, by path: another one than git holds it under where
-    a filter, a line end or an encoding made another text of it."""
+    a filter, a line end or an encoding made another text of it. Git makes archives for releases, and leaves out what a project keeps from
+    them (``export-ignore``: often its tests and scripts): that is written by a second one. A disk can refuse a name, as a Mac's does one
+    that is no UTF-8: that file alone is left out, as by git's own checkout, and has "" for its content."""
+    names, seen = _extract(repo, sha, dest, links)
+    if left_out := _files_of(repo, sha) - seen:
+        with _nothing_left_out(repo, dest.parent) as env:
+            names |= _extract(repo, sha, dest, links, left_out, env)[0]
+    return names
+
+
+def _extract(
+    repo: Path, sha: str, dest: Path, links: bool, only: Set[str] | None = None, env: Mapping[str, str] = MappingProxyType({})
+) -> tuple[dict[str, str], set[str]]:
+    """What one archive writes, of all files or *only* of these, and all names in it."""
     names: dict[str, str] = {}
+    seen: set[str] = set()
     kind = "sha256" if len(sha) == 64 else "sha1"
     # the commit's tree: of the commit itself git also writes the id, and that alone, with no file behind it, is an archive that Python
     # calls broken; and it rewrites the files marked ``export-subst``
     tree = f"{sha}^{{tree}}"
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
-    proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
-                            stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
+    proc = subprocess.Popen(["git", *LFS_AS_STORED, *_NO_TIDYING, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
+                            stderr=errors, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", **env})
     assert proc.stdout is not None
     root = os.path.realpath(dest)
     inside: dict[str, bool] = {}  # by folder: whether it stands under the root, wherever links on the way lead
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             for m in tar:
-                if links and m.issym():
-                    tar.extract(m, root, filter=_inside)
-                if not m.isfile():
+                seen.add(m.name)
+                if only is not None and m.name not in only:
                     continue
-                target = os.path.normpath(os.path.join(root, m.name))
-                folder = os.path.dirname(target)
-                if folder not in inside:
-                    inside[folder] = Path(os.path.realpath(folder)).is_relative_to(root)
-                    if inside[folder]:
-                        os.makedirs(folder, exist_ok=True)
-                if not inside[folder] or os.path.islink(target):
-                    continue
-                src = tar.extractfile(m)
-                if src is None:
-                    continue
-                name = hashlib.new(kind, b"blob %d\0" % m.size, usedforsecurity=False)
-                with open(target, "wb") as out:
-                    while chunk := src.read(1 << 20):
-                        name.update(chunk)
-                        out.write(chunk)
-                names[m.name] = name.hexdigest()
-                if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
-                    os.chmod(target, 0o755)
+                try:
+                    if links and m.issym():
+                        tar.extract(m, root, filter=_inside)
+                    if not m.isfile():
+                        continue
+                    target = os.path.normpath(os.path.join(root, m.name))
+                    folder = os.path.dirname(target)
+                    if folder not in inside:
+                        if stands_inside := Path(os.path.realpath(folder)).is_relative_to(root):
+                            os.makedirs(folder, exist_ok=True)  # refused for its name: the same for each file in it
+                        inside[folder] = stands_inside
+                    if not inside[folder] or os.path.islink(target):
+                        continue
+                    src = tar.extractfile(m)
+                    if src is None:
+                        continue
+                    name = hashlib.new(kind, b"blob %d\0" % m.size, usedforsecurity=False)
+                    with open(target, "wb") as out:
+                        while chunk := src.read(1 << 20):
+                            name.update(chunk)
+                            out.write(chunk)
+                    names[m.name] = name.hexdigest()
+                    if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
+                        os.chmod(target, 0o755)
+                except OSError as refusal:
+                    if refusal.errno != errno.EILSEQ:
+                        raise
+                    names[m.name] = ""
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
     except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
@@ -230,7 +308,7 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> dict[str, 
         raise RuntimeError(f"git archive {sha[:12]} failed: {why or 'no reason given'}") from read_error
     if read_error is not None:
         raise read_error
-    return names
+    return names, seen
 
 
 def laid_out(snap: Snapshot) -> Path:
@@ -383,6 +461,7 @@ class Side(NamedTuple):
     asked: dict[str, dict[str, list[str]]]
     languages: list[str] | None = None
     kept_as: str = ""  # the name of its file in the cache
+    refused: Sequence[str] = ()  # files that it lacks, for this disk cannot hold their names
 
 
 class SnapshotBuilder:
@@ -427,7 +506,7 @@ class SnapshotBuilder:
     def _snapshot(self, ref: str, sha: str, side: Side) -> Snapshot:
         languages = frozenset(side.languages) if side.languages is not None else None
         return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=RepoReads.from_json(side.asked),
-                        languages=languages)
+                        languages=languages, refused=tuple(side.refused))
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -514,15 +593,18 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
     if not root.exists():
         root.mkdir(parents=True)
         written = extract(repo, sha, root)
-    files = [f for f in held if (root / f).is_file()]  # export-ignore'd files are absent
+    files = [f for f in held if (root / f).is_file()]  # no link, and no commit of another repository
     if kept is None:
         source = seed or (_nearest(repo, sha, path.parent, version) if path is not None else None)
         graph, asked = _derive(repo, sha, root, files, source, log)
         as_held = files if all(written.get(f) == held[f] for f in files) else None
         kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
-        if path is not None and not graph.unanswered:  # else the next review asks again
+        if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
             _keep(kept, path)
-    return Side(kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
+    refused = [path for path, content in written.items() if not content]
+    return Side(
+        kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "", refused
+    )
 
 
 def _load(path: Path, repo: Path) -> _Kept | None:

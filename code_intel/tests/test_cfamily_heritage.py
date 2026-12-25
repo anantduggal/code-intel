@@ -14,6 +14,7 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType
 from code_intel.scip.decode import Document, ScipIndex, SymbolInfo
 from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 from eval.oracle.cfamily_scip import heritage
 
 SHAPES = """
@@ -57,7 +58,7 @@ def edges(tmp_path_factory) -> dict[str, set[tuple[str, str]]]:
     }
     repo = write_repo(root / "repo", files)
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
-    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS})
     db = root / "out" / "graph.db"
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
     assert result.exit_code == 0, result.output

@@ -1,0 +1,2 @@
+A link to a field of a Python class, a Go struct or a TypeScript class says on which of its lines the field's name does not stand ("unnamed"): a value gets into
+it by its position there, so no word of the line is a use of the field.

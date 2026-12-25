@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.cli_graph.queries import merge_tiers
+from code_intel.mcp.tools.impact import _TIER_ORDER
 from code_intel.review import touched
 from code_intel.review.checks import qual_of
 from code_intel.review.touched import range_diff, touched_symbols
@@ -369,7 +370,7 @@ def test_every_kind_of_typescript_definition_is_named(tmp_path, old, new, touche
 def _reached(depth: int, confidence: float) -> dict[str, list[dict]]:
     """One seed's traversal, which reaches ``caller`` once."""
     row = {"id": "caller", "depth": depth, "path_confidence": confidence, "via": "CALLS" if depth == 1 else "USES_TYPE"}
-    return {"WILL BREAK": [row], "LIKELY AFFECTED": [], "MAY NEED TESTING": []}
+    return {tier: [row] if tier == "USE IT DIRECTLY" else [] for tier in _TIER_ORDER}
 
 
 @pytest.mark.parametrize("deeper", [0.8, 0.95], ids=["equal confidence", "the longer path is more confident"])

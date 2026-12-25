@@ -85,8 +85,15 @@ from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import is_ts, walk_ts_repo
 from pipeline.ts_files import frontend_files
-from pipeline.ts_import_resolver import imports_that_move, resolve_ts_imports, takes_a_whole_module
-from pipeline.ts_parser import parse_ts_repo, read_symbols
+from pipeline.ts_import_resolver import (
+    imports_that_move,
+    passes_everything_on,
+    resolve_ts_imports,
+    taken_from,
+    takes_every_export_of,
+    unknown_packages,
+)
+from pipeline.ts_parser import parse_file, parse_ts_repo, read_symbols
 from pipeline.ts_real_paths import put_ts_back, ts_alone
 from pipeline.type_analyzer import analyze_types
 from pipeline.workspace_graph import FRONTEND
@@ -241,7 +248,10 @@ def refresh(
     if manifest.inputs_digest != digest:
         for_a_question = False  # it waits for a graph of other settings, which is to have every edit
     left: dict[str, str] | None = {} if for_a_question else None
-    seen = compare(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left)
+    head = history.head if history else None
+    seen = compare(
+        repo_path, db_path, frontend_root, manifest, digest, scan, head, own_typescript=lambda: ts is not None and ts.real_paths, left=left
+    )
     if seen.current:
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
@@ -647,11 +657,37 @@ def _ts_importers(graph: KnowledgeGraph, changes: _Changes, moved: set[str], own
         source, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
         if source is not None and target is not None and is_ts(source):
             importers.setdefault(target.file_path, set()).add(source.file_path)
-    quiet = _quiet_files(graph, set(changes.fe.modified) - moved, importers, own) if own is not None else {}
-    again = {path for _symbols, asked in quiet.values() for path in asked}
-    loud = (changes.fe_paths | moved) - quiet.keys()
-    reached = _reached(loud | again, importers)
-    return _TypeScript(reached - changes.fe_paths - moved, {path: symbols for path, (symbols, _asked) in quiet.items()})
+    edits = _ts_edits(graph, set(changes.fe.modified) - moved, own) if own is not None else {}
+    loud = _reached((changes.fe_paths | moved) - edits.keys(), importers)
+    if own is None or not edits:
+        return _TypeScript(loud - changes.fe_paths - moved, {})
+    files = {node.file_path: node for node in graph.iter_nodes() if node.kind == NodeKind.FILE}
+    text = functools.cache(lambda path: read_source(own / path))
+
+    def shown(path: str) -> list[ts_shown.Statement]:
+        parsed = parse_file(path, text(path))
+        return ts_shown.statements(parsed.tree, parsed.source, component=parsed.code is not None)
+
+    again = ts_shown.readers(
+        {path: edit.offers for path, edit in edits.items()},
+        {path: {other for other in those if other in files} - loud for path, those in importers.items()},
+        lambda path, of: taken_from(files[path], of),
+        lambda path: ts_shown.words(text(path).decode("utf-8", "replace")),
+        shown,
+        lambda path: unknown_packages(files[path]),
+    )
+    others = _reached({path for path, edit in edits.items() if edit.moved}, importers) - loud
+    for path in (path for path, edit in edits.items() if edit.moved):
+        passing = {path}
+        while more := {o for o in others - passing if o in files and passes_everything_on(files[o], passing)}:
+            passing |= more
+        again |= {o for o in others if o in files and takes_every_export_of(files[o], passing)}
+    gone = {i: path for path, edit in edits.items() for i in edit.gone}
+    for edge in graph.iter_edges() if gone else ():
+        user = graph.get_node(edge.source_id) if edge.target_id in gone else None
+        if user is not None and user.file_path != gone[edge.target_id] and is_ts(user):
+            again.add(user.file_path)
+    return _TypeScript((loud | again) - changes.fe_paths - moved, {path: edit.symbols for path, edit in edits.items()})
 
 
 def _reached(begin: set[str], importers: Mapping[str, set[str]]) -> set[str]:
@@ -665,54 +701,46 @@ def _reached(begin: set[str], importers: Mapping[str, set[str]]) -> set[str]:
     return reached
 
 
-def _quiet_files(
-    graph: KnowledgeGraph, edited: set[str], importers: Mapping[str, set[str]], root: Path
-) -> dict[str, tuple[list[Node], set[str]]]:
-    """The edited files that show others what they did before, and new names at most: each with its symbols as they are now, and
-    with the files that have to be read again all the same, as they say one of the new names or link to a symbol whose id is
-    another one now (that of a function inside another can hold its line)."""
-    ids: dict[str, set[str]] = {path: set() for path in edited}
-    shown: dict[str, str] = {}
-    files, with_default = dict[str, Node](), set[str]()
+@dataclass(frozen=True)
+class _TsEdit:
+    """What an edit does to a TypeScript file."""
+
+    symbols: list[Node]  # as they are now
+    offers: AbstractSet[str]  # the names by which others know what changed
+    gone: AbstractSet[str]  # the ids of symbols that are no more: that of a function inside another can hold its line
+    moved: bool  # another symbol than before is exported
+
+
+def _ts_edits(graph: KnowledgeGraph, edited: set[str], root: Path) -> dict[str, _TsEdit]:
+    """The edited files that say by name what others can see of the edit."""
+    symbols: dict[str, dict[str, bool]] = {path: {} for path in edited}  # id -> whether it is exported
+    before: dict[str, list[str]] = {}
+    unknown: dict[str, frozenset[str]] = {}
     for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE:
-            files[node.file_path] = node
-        if node.file_path in ids:
-            ids[node.file_path].add(node.id)
-            if (node.metadata or {}).get("default_export"):
-                with_default.add(node.file_path)
+        if node.file_path in symbols:
+            symbols[node.file_path][node.id] = _is_exported(node)
             if node.kind == NodeKind.FILE:
-                shown[node.file_path] = (node.metadata or {}).get("shown", "")
-    quiet: dict[str, tuple[list[Node], set[str]]] = {}
-    gone: dict[str, str] = {}  # the id of a symbol that is no more -> its file
+                before[node.file_path] = (node.metadata or {}).get("shown") or []
+                unknown[node.file_path] = unknown_packages(node)
+    found = {}
     for path in sorted(edited):
         try:
-            source = read_source(root / path)
+            parsed, now = read_symbols(path, read_source(root / path))
         except OSError:
             continue
-        parsed, symbols = read_symbols(path, source)
-        added = ts_shown.new_names(shown.get(path, ""), parsed.tree, parsed.source)
-        if added is None:
-            continue
-        others = _reached({path}, importers) - {path} if added else set()
-        first_default = path not in with_default and any((symbol.metadata or {}).get("default_export") for symbol in symbols)
-        quiet[path] = symbols, _saying(added, others, root) | {o for o in others if takes_a_whole_module(files[o], default=first_default)}
-        gone |= dict.fromkeys((i for i in ids[path] - {n.id for n in symbols} if not i.endswith(":File")), path)
-    for edge in graph.iter_edges() if gone else ():
-        user = graph.get_node(edge.source_id) if edge.target_id in gone else None
-        if user is not None and user.file_path != gone[edge.target_id] and is_ts(user):
-            quiet[gone[edge.target_id]][1].add(user.file_path)
-    return quiet
-
-
-def _saying(names: AbstractSet[str], files: set[str], root: Path) -> set[str]:
-    """Those of the files whose text has one of these names."""
-    found = set()
-    for path in files:
-        with suppress(OSError):
-            if any(ts_shown.says(read_source(root / path), name) for name in names):
-                found.add(path)
+        component = parsed.code is not None
+        offers = ts_shown.changed(
+            before.get(path, []), parsed.tree, parsed.source, component=component, unknown=unknown.get(path, frozenset())
+        )
+        if ts_shown.EVERYBODY not in offers:
+            gone = {i for i in symbols[path].keys() - {node.id for node in now} if not i.endswith(":File")}
+            exported = {i for i, offered in symbols[path].items() if offered}
+            found[path] = _TsEdit(now, offers, gone, exported != {node.id for node in now if _is_exported(node)})
     return found
+
+
+def _is_exported(node: Node) -> bool:
+    return bool((node.metadata or {}).get("exported"))
 
 
 def _invalidate(work: SourceState, changes: _Changes, typescript: _TypeScript, repo_path: Path, log: Log) -> _Cascade:

@@ -29,7 +29,7 @@ from code_intel.mcp.tools.impact import (
     through_text,
     who_reaches,
 )
-from code_intel.mcp.tools.unexplained import unexplained, whole
+from code_intel.mcp.tools.unexplained import OF_SETTINGS, unexplained, whole
 from code_intel.models import is_aside
 from pipeline.languages.of_file import suffix
 from search.symbols import looks_like_test_path
@@ -45,7 +45,7 @@ UNSEEN = "Risk unknown, not zero: calls through dynamic dispatch, callbacks, ref
 _WAYS_SHOWN = 4
 
 
-_TIER_WORDS = {"WILL BREAK": "will break", "LIKELY AFFECTED": "likely affected", "MAY NEED TESTING": "may need testing"}
+_TIER_WORDS = {"LIKELY AFFECTED": "likely affected", "MAY NEED TESTING": "may need testing"}
 
 
 def _is_test(sym: dict[str, Any], symbols: Any) -> bool:
@@ -92,14 +92,16 @@ def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> li
         lines = [path] if path != under else []
         under = path
         if cases is None or s["kind"] != "File":
-            direct = "direct caller" if s["via"] == "CALLS" else "uses it directly"
+            is_sure = s["tier"] not in _TIER_WORDS
+            direct = ("calls it directly" if is_sure else "direct caller") if s["via"] == "CALLS" else "uses it directly"
             how = direct if s["depth"] == 1 else f"{s['depth']} hops{_via(s)}"
             how += f" at {places}" if (places := format_places(s.get("called_at", []))) else ""
             how += f", {through_text(s['through'])}" if "through" in s else ""
             line = f":{s['start_line']}" if s["start_line"] is not None else ""
             how += ", possible" if s.get("possible") else ""
             helper = ", no test itself" if cases is not None and s["id"] not in cases else ""
-            lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {_TIER_WORDS[s['tier']]} ({how}{helper})")
+            said = f"{how}{helper}" if is_sure else f"{_TIER_WORDS[s['tier']]} ({how}{helper})"
+            lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {said}")
         if lines:
             blocks.append(("\n".join(lines), [(path, s["start_line"] or 1)]))
     return blocks
@@ -161,7 +163,7 @@ def format_impact_answer(
         users = "nobody found that sets or reads it" if is_aside(node_id) else "no callers found"
         parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
         parts += beside.told()
-        checked = "No line of code, settings or scripts in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
+        checked = f"No line of code{'' if beside.only_have_its_name else OF_SETTINGS} in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
         rest = (beside.lines_without_a_link, beside.lines_beside_the_code, beside.handed_on, beside.not_looked_at, beside.not_in_the_graph)
         is_told = any(rest) or beside.asked_by_text
         parts.append(f"{UNSEEN}{'' if is_told else f' {checked}'}")
@@ -180,7 +182,8 @@ def format_impact_answer(
     last = [*_only_its_shape(shape), *beside.told(), *_beyond(node_id, adapter, max_depth, affected)]
     if everything and affected:
         far = "to the end" if max_depth is None else f"up to {counted(max_depth, 'step')}"
-        head = whole(f" {far}, tests among it", affected, beside.asked_by_text) if beside.whole else f"All that the graph has {far}, tests among it"
+        only_the_word = bool(beside.only_have_its_name or beside.only_have_a_users_name)
+        head = whole(f" {far}, tests among it", affected, beside.asked_by_text, only_the_word) if beside.whole else f"All that the graph has {far}, tests among it"
         parts.append(f"{head}. Each row beyond the first step names whom it uses on the way (via).\n")
     if not everything:  # as much as an answer holds, the surest and nearest first, and the rest by file and line
         return "\n".join([*parts, *_in_room(_by_file(prod), of_tests, test_files), *last])

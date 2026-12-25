@@ -17,12 +17,13 @@ symbol's code carries its line numbers, so a finding about it can name ``path:li
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import Budget, estimate_tokens
-from code_intel.review.checks import REACHES, Context, Index, qual_of, span
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.review.checks import REACHES, SYMBOL_KINDS, Context, Index, qual_of, span
 
 if TYPE_CHECKING:
     from code_intel.review.context_sections import Section
@@ -50,8 +51,15 @@ def changed_symbols(ctx: Context) -> set[str]:
     return {i for i in ids if i in ctx.hix.symbols and not ctx.hix.is_test(ctx.hix.symbols[i])}
 
 
-def walk(ix: Index, start: set[str], caller_hops: int = CALLER_HOPS, callee_hops: int = CALLEE_HOPS) -> list[Reached]:
-    """Each non-test symbol within *caller_hops* against the reference edges or *callee_hops* along them, nearest
+def walk(
+    ix: Index,
+    start: set[str],
+    caller_hops: int = CALLER_HOPS,
+    callee_hops: int = CALLEE_HOPS,
+    edges: Collection[EdgeType] = REACHES,
+    kinds: Collection[NodeKind] = SYMBOL_KINDS,
+) -> list[Reached]:
+    """Each non-test symbol of these *kinds* within *caller_hops* against the reference *edges* or *callee_hops* along them, nearest
     first. A symbol is reported once, at its nearest hop; callees are walked from callees only, callers from callers."""
     limits = {"callee": callee_hops, "caller": caller_hops}
     frontiers = {d: sorted(start) for d in _WALK}
@@ -61,7 +69,7 @@ def walk(ix: Index, start: set[str], caller_hops: int = CALLER_HOPS, callee_hops
         for direction in _WALK:
             nxt: list[str] = []
             for src in frontiers[direction] if hop <= limits[direction] else []:
-                for nid in _neighbours(ix, src, direction):
+                for nid in _neighbours(ix, src, direction, edges, kinds):
                     if nid not in seen:
                         seen.add(nid)
                         found.append(Reached(nid, hop, direction, src))
@@ -70,10 +78,10 @@ def walk(ix: Index, start: set[str], caller_hops: int = CALLER_HOPS, callee_hops
     return found
 
 
-def _neighbours(ix: Index, sid: str, direction: str) -> list[str]:
+def _neighbours(ix: Index, sid: str, direction: str, edges: Collection[EdgeType], kinds: Collection[NodeKind]) -> list[str]:
     links, end = _WALK[direction]
-    ends = {getattr(e, end) for e in links(ix, sid) if e.type in REACHES}
-    return sorted(n for n in ends if n in ix.symbols and not ix.is_test(ix.symbols[n]))
+    ends = {getattr(e, end) for e in links(ix, sid) if e.type in edges}
+    return sorted(n for n in ends if (node := ix.nodes.get(n)) is not None and node.kind in kinds and not ix.is_test(node))
 
 
 def reach_context(

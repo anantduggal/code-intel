@@ -10,10 +10,26 @@
 | L1 symbols | One File node per `.rs` file. Functions, methods (inherent `Type.m`, trait impls `<Type as Trait>.m`), trait members, structs, unions, enums, traits, type aliases, consts, statics, `macro_rules!` (`name!`), extern fns, and the functions that test-generating macros expand to (`rgtest!(name, ..)` → `fn name`, and one per row of a table macro `cases! { name: input, .. }`). Each has line spans, docs, attributes, `cfg` gates and `is_test`. DEFINES edges run from a type to its methods, even when the `impl` sits in another module. |
 | L2 imports | IMPORTS from a file to the file that defines each item it `use`s, with `pub use` re-exports followed to the definition. One ExternalModule node per external crate (`std`, `serde`, ...). |
 | L3 calls | CALLS from each function, method, trait default method and const/static initializer to the workspace function, method or macro it calls. Path calls (`f()`, `Type::new()`, `Self::f()`, `<T as Trait>::f()`) are tier `same_file` or `import_resolved`. Method calls (`recv.m()`) are tier `receiver_method` (confidence 0.8), resolved from the receiver's inferred type. Calls inside macro arguments (`assert_eq!(..)`, `format!(..)`) count for the enclosing function. |
+| L3 values | REFERENCES from whatever names a function or method without calling it (`app.add((first, second))`, `.map(Shape::area)`) to that function, see below. |
 | L4 heritage | IMPLEMENTS from a type to each workspace trait it implements, and from each impl method to the trait's declaration of it (`<StandardSink as Sink>.matched` → `Sink.matched`). EXTENDS from a trait to its workspace supertraits. Impls of std or dependency traits (`Display`, `From`) make no edge, because those traits have no node. |
 | L4 dead code | Functions and methods get a `dead_status`, from the roots rustc itself starts from: `main`, trait impl items, a library's public API, `#[no_mangle]`/`extern`, functions an attribute names. Types, consts and macros are not judged yet. |
 
 Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `<Frame as fmt::Display>::fmt`.
+
+**Procedural macros.** The function under `#[proc_macro]`, `#[proc_macro_attribute]` or `#[proc_macro_derive(Show)]` is the macro, by the
+name that the attribute gives it. `seven!()`, `#[traced]`, `cfg_attr(.., traced)` and `#[derive(Show)]` have a CALLS link to it with
+`metadata.macro`, from the function, the type or the constant they stand in or on; on an `impl` from its type. The name is looked up in the
+macros' own namespaces, so a function `seven` or a trait `Show` beside it keeps its own links. What the macro writes is not in the graph.
+
+**Functions handed over.** A function that is named and not called (an argument, a tuple, an array, a field, what a function gives back, a `static`
+table, a macro's argument) has a `REFERENCES` link from who names it. `metadata.call_at` is the line and column of its name, and `metadata.places`
+holds all of them, in the order of the source, when there are several: `(first, second)` and `(second, first)` differ there. What the order means is
+the library's rule. A trait's method (`.map(Shape::area)`) leads to the trait's declaration, and from there to its implementations as a call does; a
+function with versions under several `cfg`s to each that can be built with the place. With several `impl From<X> for Error`, `.map_err(Error::from)`
+leads to the one for the type that it is given. Where nobody here can say that type it has a possible link (0.6) to each, and `PathBuf::from` one to a
+project's own impl for `PathBuf`, since it may be one of std's. What stands in a macro call has a possible link, too (`routes![index]`, `route!(GET
+"/" => index)`): the macro alone knows what it makes of the name. In one that takes expressions (`vec![first]`, `$f:expr` in a macro of the project)
+it is certain. A name in the body of a `macro_rules!` has no link, nor has the name that a test macro gives its function (`rgtest!(name, ..)`).
 
 **Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
 a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
@@ -29,6 +45,10 @@ given to a macro which may take it for a pattern (`case![Open { since }]`) is a 
 gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `impact` of `Order.paid` answer with who sets and who reads it, and
 where the type has a method of that name, with the callers of the method as well. Of a type that stands twice under two `cfg`s each version is
 asked that can be built with the place, and `Handle.raw` finds the field in each version that has it. Search and dead code leave fields out.
+
+A file can define one path twice, mostly under two `cfg`s. `callers`, `impact` and `context` of `crate::pick`, `Handle::new` or `src/lib.rs:pick` then
+answer with each version under a heading of its own, in JSON under `versions`; `pick#2` or an id asks for one alone. The methods of both versions of
+a type are listed at the first one.
 
 ## How the crate and module structure is found
 
@@ -59,7 +79,7 @@ that alone has a method of that name with as many arguments, is implemented for 
 while no type of the project has such a method of its own.
 
 `impact` on a trait method lists both its callers and the impls a signature change breaks, through the IMPLEMENTS
-edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will break: the 9 impls and
+edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use it directly: the 9 impls and
 `Core.sink_matched`.
 
 - **Types come from the code around the call:** `self`, parameter and `let` types, struct literals, return types
@@ -95,6 +115,17 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   trait and from traits that extend those implementations. The receiver must resolve to a function
   and the argument count must match. A unique visible candidate stays possible (0.5) because
   other bounds and the return type may still rule it out.
+- **Of several methods with one name** a call leads to the one that Rust runs (Rust Reference, method-call expressions): the value's type, then a reference to
+  it, then a mutable one, then the same behind each `*`; at each of these the type's own method before a trait's. Of traits those in scope count, also by a glob
+  or `as _`; of impls those whose arguments fit: `impl Cache<u8>` is not for a `Cache<u16>`; of one trait in several impls, `impl Put<u8>` and `impl Put<u16>`,
+  the one that takes what is given, or gives what a `let` asks for. Where the code does not say how a value is borrowed, or for which argument, each method
+  that it can be is a possible call (0.6), with their number in `metadata.one_of`.
+- **A type that a macro writes** (`seek!(pub enum Seek { .. })`) has no node. Its methods belong to the `Seek` of the module where its own `impl Seek` stands,
+  so a value of that type leads to them, also where several files have a `Seek` each.
+- **An impl for a type parameter** (`impl<T: Named> Tag for T`, for `&T` too) gives its methods to each type that meets the bounds, after the type's
+  own methods and those of the traits written for it. The trait must be in scope. A bound of the workspace is met by an impl of the project, one
+  such impl may lead to the next (four steps); one of std or of another crate by the project's own impl or derive. Of a type of another crate
+  nobody here can say it: then the call is possible (0.6), and has no link where it is a type of std, which may have a method of that name.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on
@@ -137,7 +168,7 @@ A Rust function is alive when an alive function calls it, or when it is a root
 Some uses are not calls: a function named wherever an expression may stand (`.map(Error::regex)`, `0 => stop`,
 `done as *const ()`) or in the tokens of a macro call, and a call written in a `macro_rules!` body. These keep a
 function alive only while the function using it is alive. They are in `metadata.dead_code_refs` of the user, and are not
-CALLS edges.
+CALLS edges; the first two are REFERENCES edges as well.
 
 **Macro calls outside of any function.** `fuzz_target!(|data: &[u8]| { parse(data); });`, `criterion_group!(benches, sort)` or `proptest! { .. }` is
 read as one in a function is, with its file as the user. What only such calls in test code use (`mod tests { proptest! { .. } }`) is reachable

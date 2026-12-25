@@ -21,6 +21,8 @@ for the verdict:
 - L60 `STDIN_FILENO` (Constant): 0 callers; 0 name reads outside its definition; not exported, not an entry point; no registry / framework decorator
 ```
 
+The kinds are functions, methods, classes, constants, React components and hooks, and imports (`--kind component`).
+
 A symbol is confirmed dead only when every gate came back empty:
 - no call from live code;
 - no string in live code that is its path (`"shop.cart.total"`), Python;
@@ -32,9 +34,9 @@ A symbol is confirmed dead only when every gate came back empty:
   - with the whole module, when code does more with it than name one export after the other:
     `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(await import("./x"))`;
   - by a path with a computed part, ``import(`./plugins/${name}.ts`)``, by `import.meta.glob` or `require.context`:
-    each file that fits is used. Where the path says too little, as in `import(file)` or ``import(`./${name}`)``, or
-    where an import leads to no file (`~/plugins/one`, an alias that only the bundler knows), a default export that
-    nothing else uses is "possibly dead", and the reason names the load;
+    each file that fits is used. Where an import leads to no file (`~/plugins/one`, an alias that only the bundler
+    knows), what it takes of the file that it may mean is "possibly dead", and the reason names the import. A path that
+    says too little, as in `import(file)` or ``import(`./${name}`)``, says nothing of a file;
   - by a package that gets its path: `new Umzug({ migrations: { glob: "migrations/*.ts" } })`,
     `new Worker(name, path.join(__dirname, "send.js"))`, also through a function of the project or in the settings that a
     file exports. What the package takes only the package knows, so all exports of one file are used, and all of a
@@ -44,6 +46,7 @@ A symbol is confirmed dead only when every gate came back empty:
     the file's name (`**/*.entity.ts`), by an import of that package in the file, or by a name that the files have in
     common and the project itself takes from fewer than half of them (`default` in a folder of routes). All sources, which
     a tool only reads, as Tailwind does, change no verdict, and neither does an alias (`"@": "./src"`);
+  To give a function, a component or a hook a member of its own (`Card.displayName = "Card"`) is no use;
   - by a configuration that names its path: a value of a JSON or YAML file (`"globalSetup": "./config/setup.ts"`,
     `<rootDir>` too) or a word of a command: a script in `package.json` (`kysely migrate --folder src/migrations`), `run:`
     of a workflow, `command:` of a container. A text of several words is a command where it has an option, `&&`, `||` or
@@ -96,14 +99,30 @@ A function's own unused import is listed even when the module imports the same n
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
 have a single low-confidence caller, that are deprecated, that only a load by an unknown path or a
-package may mean (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, that a Rust call on a value of unknown type
-may mean (`unplaced_call`), or that may have a
+package may mean (`perhaps_loaded`), that a file exports whose code no import names
+(`file_not_imported`), or of which no import takes the default (`offered`), whose name stands in a page
+of Vue, Svelte, Astro, MDX or HTML (`named_in_page`), that a Rust macro gets of which code-intel does not know what it does with them,
+that a Rust call on a value of unknown type may mean (`unplaced_call`), or that may have a
 use which the repository does not show
 ([ADR 0166](decisions/0166-dead-is-said-only-where-no-use-can-be-hidden.md)). The reason says which: "not seen in use, but handed to
 @nox.session, whose code is not in this repository", "handed to @task (shop/jobs.py:12), which may do more than
 wrap it". `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle
 ([ADR 0007](decisions/0007-dead-code-bars-and-the-deletion-oracle.md)).
+
+**A file whose code no import in another TypeScript, JavaScript, Vue or Svelte file names** is loaded by something else, or by
+nothing: a framework loads a route by its place (`load` of SvelteKit, `GET` of Astro, `loader` of React Router), a tool finds
+a file by its name or its settings, a user has a package by its entry. Which of these it is, the code does not say, and no
+list of frameworks is kept for it. So these are possibly dead:
+- what such a file exports, a class with its methods but the private ones, and what it passes on with `export * from`;
+- all exports of a file whose default export no such import takes, though one takes a name of it (`Layout` in
+  `app/root.tsx`). An `import("./cart")` counts as one that takes it.
+
+An `import type` and a test count for nothing here. The answer has one row for each such file with exports of which no use is
+seen, and names them; `--possibly` lists them one by one. No other imports count: a file that a page of Astro or MDX alone
+imports stands there too, one behind an alias that only a bundler knows (`$lib/session`), and one that
+a computed path loads. An unused export of a file that such an import names is confirmed, if the file has no default export
+or one takes that too. So is what a file does not export.
 
 **A name the call graph could not resolve keeps the symbol alive.** If `foo` is read outside its own definition (as
 a value, an attribute, a `getattr` string or an `__all__` entry), code-intel cannot prove that `foo` is dead, so it

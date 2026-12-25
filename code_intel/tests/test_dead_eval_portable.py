@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 from eval.dead import fixtures, tools
 
 pytestmark = pytest.mark.measuring
@@ -47,7 +48,7 @@ def test_a_build_and_the_extractor_agree_on_where_the_graph_is(tmp_path: Path, m
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.py").write_text("def used():\n    return 1\n\n\ndef unused():\n    return 2\n\n\nused()\n")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1"}
     for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s"]):
         subprocess.run(["git", *args], cwd=repo, check=True, env=env)
     monkeypatch.setenv("DEAD_EVAL_PYTHON", sys.executable)

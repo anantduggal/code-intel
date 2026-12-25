@@ -27,7 +27,13 @@ from code_intel.mcp.tools.users import users_of
 if TYPE_CHECKING:
     from code_intel.mcp.code import Source
 
-TIER_KEYS = {"WILL BREAK": "will_break", "LIKELY AFFECTED": "likely_affected", "MAY NEED TESTING": "may_need_testing"}
+TIER_KEYS = {
+    "WILL BREAK": "will_break",
+    "MAY NOT FIT": "may_not_fit",
+    "USE IT DIRECTLY": "uses_it",
+    "LIKELY AFFECTED": "likely_affected",
+    "MAY NEED TESTING": "may_need_testing",
+}
 
 
 def node_info(adapter: Any, node_id: str) -> dict[str, Any]:
@@ -209,11 +215,13 @@ def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False
     return {"path": data["path"], "confirmed": [{k: s.get(k) for k in keep} for s in data["confirmed"]],
             "unreachable": [{k: s.get(k) for k in keep} for s in data["unreachable"]],
             "possibly": [{**{k: s.get(k) for k in keep}, "status": s["status"]} for s in data["possibly"]],
+            "files_not_imported": data["files_not_imported"],
             "counts": {k: data["counts"][k] for k in ("confirmed", "unreachable", "possibly")}}
 
 
 def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, Any]]:
-    """Merge per-seed BFS tiers: each affected symbol once, with the seeds that reach it and all it ``uses`` directly. Its
+    """Merge per-seed BFS tiers: each affected symbol once, with the seeds that reach it, all it ``uses`` directly, and ``why`` it is in a
+    tier, by tier and seed. Its
     tier and confidence are the best of all its paths; its depth and edge are the shortest path's, which can be another one."""
     severity = {t: i for i, t in enumerate(reversed(_TIER_ORDER))}
     merged: dict[str, dict[str, Any]] = {}
@@ -221,9 +229,14 @@ def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[st
         for tier in _TIER_ORDER:
             for s in tiers[tier]:
                 cur = merged.get(s["id"])
+                why = {tier: dict(s["because"])} if "because" in s else {}
                 if cur is None:
-                    merged[s["id"]] = {"sym": s, "tier": tier, "roots": {root}, "uses": dict(s.get("uses", {}))}
+                    merged[s["id"]] = {"sym": s, "tier": tier, "roots": {root}, "uses": dict(s.get("uses", {})), "why": why}
+                    merged[s["id"]]["unread"] = s.get("unread", False)
                     continue
+                cur["unread"] = cur["unread"] or s.get("unread", False)
+                for of_tier, said in why.items():
+                    cur["why"].setdefault(of_tier, {}).update(said)
                 cur["roots"].add(root)
                 add_uses(cur["uses"], s.get("uses", {}))
                 near = min(cur["sym"], s, key=lambda r: r["depth"])

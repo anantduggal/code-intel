@@ -38,7 +38,7 @@ from code_intel.commands import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.for_others import for_others
-from code_intel.freshness.ask import leaving_a_note, up_to_date
+from code_intel.freshness.ask import OVERTAKEN, leaving_a_note, up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
@@ -69,7 +69,7 @@ from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
 from pipeline.repo_files import noted, noting_reads, refused
-from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, printable, tracked_files
+from pipeline.scan import ScanContext, Scanner, build_scan_context, disabled_languages, left_out, printable, tracked_files
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats
 from search import embeddings
@@ -236,6 +236,7 @@ def _ts_source(
 @click.option("--wait", is_flag=True, default=False, help="Wait while another build runs here, instead of ending with exit code 3")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print a JSON summary (progress goes to stderr)")
 @click.option("--for-a-question", is_flag=True, default=False, hidden=True, help="Only what a question waits for")
+@click.option("--in-place-of", default=None, hidden=True, help="The revision that the question looked at, if any: no other one is replaced")
 @profile_build  # times the whole publication: lock, stage, build, publish
 def build(
     repo: str,
@@ -252,6 +253,7 @@ def build(
     wait: bool = False,
     as_json: bool = False,
     for_a_question: bool = False,
+    in_place_of: str | None = None,
 ) -> None:
     """Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.
 
@@ -285,10 +287,13 @@ def build(
         if not for_a_question and os.environ.get("CI", "").lower() in ("", "0", "false") and click.get_current_context().parent is not None:
             _renew_what_setup_wrote(repo_path, exclude, exclude_file, config)
         options = BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir)
+        handed = click.get_current_context().obj
+        files = handed if isinstance(handed, Scanner) else None
         # a question takes a look of its own
         with contextlib.nullcontext() if for_a_question else leaving_a_note(Path(db), repo_path, options):
             mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
-                                            frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question, options)
+                                            frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question, options,
+                                            in_place_of, files)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
 
@@ -331,17 +336,23 @@ def _publish_build(
     repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
     config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None, wait: bool, for_a_question: bool,
-    options: BuildOptions,
+    options: BuildOptions, in_place_of: str | None, files: Scanner | None,
 ) -> tuple[str, Revision | None]:
     """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
-    (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
-    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial, for_a_question)
+    (full, incremental, current, or reuse: a kept revision published again) and the revision now published.
+    ``in_place_of``: ends with :data:`OVERTAKEN` where another one was published since. ``files``: as a question that
+    starts this build has just seen them. One that changes from here on is noted as changed during the build, as ever."""
+    looked_at = store.input_dir()
+    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial, for_a_question,
+                                   in_place_of, files)
               if incremental else None)
     if served is not None:
         return served
     try:
         with store.lock(wait):
             before = store.input_dir()  # None: nothing was queryable before this build
+            if _is_another(before, in_place_of):
+                sys.exit(OVERTAKEN)
             queryable = BuildManifest.load(before) if before else None
             # An incremental build patches a private copy of the current database (GraphStore.update).
             staging = store.stage(seed_from=before, seed_db=incremental)
@@ -350,6 +361,7 @@ def _publish_build(
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language, for_a_question,
+                    files if before == looked_at else None,  # else another build was waited for
                 )
                 sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
                 options.save(staging)
@@ -371,6 +383,10 @@ def _publish_build(
     return ("incremental" if went_incremental else "full"), revision
 
 
+def _is_another(graph: Path | None, in_place_of: str | None) -> bool:
+    return in_place_of is not None and in_place_of != (graph.name if graph is not None else "")
+
+
 def _written_at(file: Path) -> int | None:
     return file.stat().st_mtime_ns if file.exists() else None
 
@@ -390,6 +406,7 @@ def _send_texts(repo_path: Path, staging: Path, verbose: bool) -> None:
 def _stored_graph_serves(
     store: RevisionStore, repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
     config: Path | None, no_language: tuple[str, ...], verbose: bool, initial: WorktreeStatus | None, for_a_question: bool,
+    in_place_of: str | None, files: Scanner | None,
 ) -> tuple[str, Revision | None] | None:
     """When a stored graph already is this build's result: the mode and revision ``_publish_build`` reports; else None.
 
@@ -399,7 +416,8 @@ def _stored_graph_serves(
     """
     started = time.perf_counter()
     left: dict[str, str] | None = {} if for_a_question else None
-    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial, left=left)
+    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial, left=left,
+                              scanner=files)
     if match is None:
         return None
     if match == store.input_dir():
@@ -414,7 +432,7 @@ def _stored_graph_serves(
     try:
         with store.lock():
             # A concurrent build may have removed it, or the checkout may have moved before the lock.
-            if not match.is_dir() or worktree_status(repo_path) != initial:
+            if not match.is_dir() or worktree_status(repo_path) != initial or _is_another(store.input_dir(), in_place_of):
                 return None
             revision = store.republish(match, manifest.be_commit_sha if manifest else "")
     except (BuildLocked, LinkedState):
@@ -448,6 +466,7 @@ def _build_into(
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
     for_a_question: bool = False,
+    files: Scanner | None = None,
 ) -> tuple[bool, BuildHistory | None]:
     """Build in staging. Return whether the build was incremental and the history it observed."""
     repo_path = Path(repo).resolve()
@@ -455,7 +474,7 @@ def _build_into(
     from pipeline.languages import load_plugins
 
     try:
-        scan = build_scan_context(repo_path, exclude, exclude_file, config)
+        scan = build_scan_context(repo_path, exclude, exclude_file, config, files)
     except ConfigError as exc:
         _fail(str(exc))
     noted().scanner = scan.scanner

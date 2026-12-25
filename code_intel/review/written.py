@@ -2,7 +2,8 @@
 
 A word in a line says none of that. ``const untracked = ignored.concat(more)`` has the name of a method that went, and uses nothing of it. The
 syntax tree of the line tells two things for certain: that a plain name is bound there (a declaration, a parameter, an assignment), and that it
-stands there bare, which is no method in a language that reaches one only through something, if the file binds the name. All else is :attr:`Does.OTHER`: behind a dot, a
+stands there bare, which is no method in a language that reaches one only through something, if the file binds the name. In Rust a third: ``x.name``
+is a field and ``x.name()`` a method, never the other one, nor a function. All else is :attr:`Does.OTHER`: behind a dot elsewhere, a
 key, a pattern that takes a property, a text, and any form that is not known here. (Python: :mod:`code_intel.review.py_names`.)
 """
 
@@ -18,13 +19,15 @@ from typing import Any
 from tree_sitter import Language, Parser
 
 from pipeline.languages import load_plugins
-from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE, parse_file
 
 
 class Does(StrEnum):
     BOUND = "bound"
     READ = "read"  # bare
     NOTED = "noted"  # in a comment
+    FIELD = "field"  # in Rust, behind a dot and not called: only a field stands there
+    CALLED = "called"  # in Rust, behind a dot and called: only a method does
     OTHER = "other"
 
 
@@ -63,6 +66,7 @@ def does(path: str, source: str, name: str) -> dict[int, set[Does]] | None:
     language = _grammar(path)
     if language is None:
         return None
+    in_rust = language_of(path) == "rust"
     word = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
     out: dict[int, set[Does]] = {}
     stack = [Parser(language).parse(source.encode()).root_node]
@@ -72,7 +76,7 @@ def does(path: str, source: str, name: str) -> dict[int, set[Does]] | None:
         if node.child_count:
             continue
         text = (node.text or b"").decode("utf-8", errors="replace")
-        what = {Does.NOTED} if "comment" in node.type else _what(node) if text == name else {Does.OTHER}
+        what = {Does.NOTED} if "comment" in node.type else _what(node, in_rust) if text == name else {Does.OTHER}
         for n, part in enumerate(text.split("\n")):
             if word.search(part):
                 out.setdefault(node.start_point[0] + 1 + n, set()).update(what)
@@ -81,6 +85,33 @@ def does(path: str, source: str, name: str) -> dict[int, set[Does]] | None:
     if not binds or any({Does.BOUND, Does.OTHER} <= what for what in out.values()):
         return {line: {Does.OTHER if one is Does.READ else one for one in what} for line, what in out.items()}
     return out
+
+
+def declared(path: str, source: str, line: int, name: str) -> tuple[frozenset[str], str] | None:
+    """How the first member or function *name* from *line* on of a TypeScript file is declared, apart from its name and its body: the words that stand with it
+    (``private``, ``static``, ``async``, ``get``), and its type parameters, its parameters and what it gives back. A variable has those of the
+    function that it holds."""
+    found: Any = None
+    stack = [parse_file(path, source.encode()).tree.root_node]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children)
+        named = node.child_by_field_name("name")
+        if (
+            named is not None
+            and named.text == name.encode()
+            and named.start_point[0] + 1 >= line
+            and (found is None or node.start_byte < found.start_byte)
+        ):
+            found = node
+    if found is None:
+        return None
+    held = found.child_by_field_name("value")
+    made = held if held is not None and held.child_by_field_name("parameters") is not None else found
+    words = {(c.text or b"").decode() for one in (found, made) for c in one.children if not c.is_named or c.type.endswith("_modifier")}
+    called = [made.child_by_field_name(part) for part in ("type_parameters", "parameters", "return_type")]
+    text = b" ".join(part.text or b"" for part in called if part is not None).decode("utf-8", errors="replace")
+    return frozenset(w for w in words if w.isalpha() or w == "*"), "".join(text.split())
 
 
 def language_of(path: str) -> str:
@@ -102,11 +133,15 @@ def _language(module: str) -> Language:
     return Language(importlib.import_module(module).language())
 
 
-def _what(node: Any) -> set[Does]:
+def _what(node: Any, in_rust: bool) -> set[Does]:
     above = node
     while (above := above.parent) is not None:
         if above.type == "ERROR":
             return {Does.OTHER}
+    if in_rust and node.type == "field_identifier" and node.parent.type == "field_expression":
+        around = node.parent.parent
+        called = around.type == "generic_function" or (around.type == "call_expression" and _field(around, node.parent) == "function")
+        return {Does.CALLED if called else Does.FIELD}
     before = node.prev_sibling
     while before is not None and "comment" in before.type:
         before = before.prev_sibling

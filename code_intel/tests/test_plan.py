@@ -9,7 +9,6 @@ import pytest
 from click.testing import CliRunner
 from mcp.server.fastmcp import FastMCP
 
-from code_intel.advanced.gitutil import git_env
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import SelectedTest
@@ -26,8 +25,8 @@ from search.text_repr import generate_text_representations
 
 def _commit(root: Path, subject: str) -> str:
     git = ["git", "-c", "user.email=dev@example.com", "-c", "user.name=Dev"]
-    subprocess.run([*git, "commit", "-qam", subject], cwd=root, env=git_env(), check=True)
-    return subprocess.check_output([*git, "rev-parse", "HEAD"], cwd=root, env=git_env(), text=True).strip()
+    subprocess.run([*git, "commit", "-qam", subject], cwd=root, check=True)
+    return subprocess.check_output([*git, "rev-parse", "HEAD"], cwd=root, text=True).strip()
 
 
 @pytest.fixture(scope="module")

@@ -252,7 +252,7 @@ def test_a_caller_edited_only_in_a_comment_is_not_outside_the_diff(tmp_path):
     base = {**PRICING, "shop/cart.py": user}
     report = _report(tmp_path, base, {**base, **PRICE_CHANGED, "shop/cart.py": user.rstrip() + "  # rounded\n"})
     assert "total" not in {r["name"] for r in report["outside_callers"]} and len(report["outside_callers"]) == 8
-    assert {r["name"]: r["in_diff"] for r in report["tiers"]["will_break"]}["total"]
+    assert {r["name"]: r["in_diff"] for r in report["tiers"]["uses_it"]}["total"]
 
 
 def test_the_diff_of_one_commit_can_be_named_as_git_names_it(tmp_path):
@@ -280,8 +280,8 @@ def test_a_hub_whose_only_test_is_four_calls_away_is_tested(tmp_path):
             "shop/listing.py": "from shop.catalog import shelf_0\n\n\ndef section(item):\n    return shelf_0(item)\n\n\n"
                                "def page(item):\n    return section(item)\n",
             "tests/test_listing.py": "from shop.listing import page\n\n\ndef test_page():\n    assert page({\"price\": 2}) == 2\n",
-            "tests/test_misc.py": "LIMIT = 1\n\n\ndef test_limit():\n    assert LIMIT\n"}
-    head = {**base, **PRICE_CHANGED, "tests/test_misc.py": base["tests/test_misc.py"].replace("LIMIT = 1", "LIMIT = 2")}
+            "tests/test_misc.py": "import sys\n\nsys.setrecursionlimit(1000)\n\n\ndef test_limit():\n    assert sys\n"}
+    head = {**base, **PRICE_CHANGED, "tests/test_misc.py": base["tests/test_misc.py"].replace("(1000)", "(2000)")}
     report = _report(tmp_path, base, head)
     (hub,) = report["hubs"]
     assert (hub["name"], hub["untested"], hub["tests"]) == ("price_of", False, ["tests/test_listing.py"])
