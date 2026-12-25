@@ -1009,6 +1009,8 @@ class _Ways:
         self._sizes: list[int] = []
         self._names: dict[tuple[str, ...], int] = {}  # a name keeps its choice for a whole run
         self._first: tuple[object, Any] | None = None  # what ``once`` was asked for in this run, and the answer
+        self._found: dict[tuple[int, ...], Any] = {}  # what ``again`` gave in the runs so far
+        self._asked = 0  # how often in this one
         self._running = False
 
     def answers(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
@@ -1019,12 +1021,13 @@ class _Ways:
     def each(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
         """The different values of ``work()``, and whether it may be something else, too: a name with several choices had a part in them, or
         nobody knows one of them. Without that it surely is one of these: ``x: Cart | Box``."""
-        outer = self.unsure, self._path, self._sizes, self._names, self._first, self._running
+        outer = self.unsure, self._path, self._sizes, self._names, self._first, self._found, self._asked, self._running
+        self._found = {}
         found: list[_T] = []
         unsure, path = False, []
         try:
             while True:
-                self.unsure, self._path, self._sizes, self._names, self._first, self._running = False, path, [], {}, None, True
+                self.unsure, self._path, self._sizes, self._names, self._first, self._asked, self._running = False, path, [], {}, None, 0, True
                 value = work()
                 if value not in found:
                     found.append(value)
@@ -1035,7 +1038,7 @@ class _Ways:
                     return found, unsure
                 path[-1] += 1
         finally:
-            self.unsure, self._path, self._sizes, self._names, self._first, self._running = outer
+            self.unsure, self._path, self._sizes, self._names, self._first, self._found, self._asked, self._running = outer
 
     def take(self, options: Sequence[_T], unsure: bool) -> _T:
         """One of the options, in the end each of them; the first outside ``answers``."""
@@ -1047,6 +1050,17 @@ class _Ways:
         if at == len(self._path):
             self._path.append(0)
         return options[self._path[at]]
+
+    def again(self, work: Callable[[], _T]) -> _T:
+        """What ``work()`` gives, which asks no question itself. A run for each of the options comes by here again, and up to the next question all
+        runs with the same choices are the same: it is worked out in the first of them."""
+        if not self._running:
+            return work()
+        self._asked += 1
+        at = (self._asked, *self._path[: len(self._sizes)])
+        if at not in self._found:
+            self._found[at] = work()
+        return self._found[at]
 
     def once(self, asked: object, work: Callable[[], _T]) -> _T:
         """What ``work()`` gives for *asked*, handed on to who asks the same right after it in this run: worked out again it would be a
@@ -4348,19 +4362,36 @@ class _ClassResolver:
         """The one class that all ``parts`` give, or that all they give are, too (``base or Default()``). When they differ, or a
         name with several choices has a part in it, each class that one of them gives is possible. A part that only leads back
         to the value asked for (``self.x = other.x``) gives nothing new."""
-        found = []
-        for part in parts:
-            (values, unsure), looped = self._looping(part)
-            found.append(([v for v in values if v is not None] if looped else values, unsure))
-        given = list(dict.fromkeys(value for values, _ in found for value in values))
-        classes = [cls for cls in given if cls is not None]
-        if None not in given and not any(unsure for _, unsure in found) and (above := self._above_all(classes)) is not None:
-            return above
-        if None in given:
-            self._undecided()
-        elif not any(unsure for _, unsure in found):
-            return self.ways.take(classes, unsure=False) if classes else None
-        return self.ways.take([*classes, None], unsure=True) if classes else None
+        found, unsure, read, beside = self.ways.again(lambda: self._all_of(parts))
+        if self.reads is not None:
+            self.reads |= read
+        self.beside |= beside
+        return self.ways.take(found, unsure)
+
+    def _all_of(self, parts: Iterable[Callable[[], str | None]]) -> _Kept:
+        """All that ``_the_one`` may be."""
+        outer, self.reads = self.reads, set()
+        outer_beside, self.beside = self.beside, set()
+        found: list[tuple[list[str | None], bool]] = []
+        try:
+            for part in parts:
+                (values, unsure), looped = self._looping(part)
+                found.append(([v for v in values if v is not None] if looped else values, unsure))
+            given = list(dict.fromkeys(value for values, _ in found for value in values))
+            classes = [cls for cls in given if cls is not None]
+            may_be_else = None in given or any(unsure for _, unsure in found)
+            if None in given:
+                self._undecided()
+            if not classes:
+                known, may_be_else = [None], False
+            elif may_be_else:
+                known = [*classes, None]
+            else:
+                above = self._above_all(classes)
+                known = [above] if above is not None else classes
+            return known, may_be_else, frozenset(self.reads), frozenset(self.beside)
+        finally:
+            self.reads, self.beside = outer, outer_beside
 
     def _undecided(self) -> None:
         self.beside.add(_NOBODY_KNOWS)

@@ -9,6 +9,7 @@ import pytest
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+from pipeline.call_tracer import _ClassResolver
 
 THINGS = """class A:
     def go(self): ...
@@ -553,3 +554,41 @@ def test_what_a_name_was_declared_to_be_does_not_count_after_it_is_set_anew(tmp_
         if user == "use" and edge.target_id.endswith((".strip:Method", ".keys:Method")):
             found[[*ANEW_USES][int(path.removeprefix("app").removesuffix(".py"))]][edge.target_id.split(":")[1]] = edge.confidence
     assert found == {name: links for name, (_, links) in ANEW_USES.items()}
+
+
+def _one_of(n: int) -> str:
+    """A name that ``n`` ways through a function each give an object of another class."""
+    classes = "".join(f"class C{i}:\n    def go(self): ...\n\n\ndef make{i}() -> C{i}: ...\n\n\n" for i in range(n))
+    ways = "".join(f"    {'if' if i == 0 else 'elif'} x == {i}:\n        y = make{i}()\n" for i in range(n))
+    return f"{classes}def user(x):\n{ways}    y.go()\n"
+
+
+def test_each_way_to_set_a_name_is_followed_once(tmp_path, monkeypatch):
+    """Not once again for each class that the others give."""
+    followed: list[int] = []
+    looping = _ClassResolver._looping
+    monkeypatch.setattr(_ClassResolver, "_looping", lambda self, work: followed.append(1) or looping(self, work))
+    counts = []
+    for n in (20, 40):
+        followed.clear()
+        graph = build_python_graph(tmp_path / str(n), {"app.py": _one_of(n)})
+        assert len([e for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id.split(":")[1].endswith(".go")]) == n
+        counts.append(len(followed))
+    assert counts[1] < 2.5 * counts[0], counts
+
+
+@pytest.mark.parametrize("use", ["y = make()\n    y.go()", "make().go()"])
+def test_a_name_with_two_imports_is_one_of_them_in_all_that_is_said_of_it(tmp_path, use):
+    """The one gives a Cart and none below it, the other is written to give a Box, or one below that."""
+    pair = "class {0}:\n    def go(self): ...\n\n\nclass {1}({0}):\n    def go(self): ...\n\n\n"
+    files = {
+        "a.py": pair.format("Cart", "Big") + "def make():\n    return Cart()\n",
+        "b.py": pair.format("Box", "Small") + "def make() -> Box: ...\n",
+        "app.py": f"try:\n    from a import make\nexcept ImportError:\n    from b import make\n\n\ndef use():\n    {use}\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert {e.target_id.split(":")[1] for e in graph.get_edges(edge_type=EdgeType.CALLS) if ".go:" in e.target_id} == {
+        "Cart.go",
+        "Box.go",
+        "Small.go",
+    }
