@@ -87,7 +87,8 @@ def test_a_removal_alone_names_who_breaks_in_all_three_answers(tmp_path):
     assert f"**{len(breaks) + report['counts']['importing_files']} symbols affected**" in reply
 
 
-def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
+def test_what_is_removed_and_still_used_is_in_the_short_reply_too(tmp_path):
+    """At the top of a file it breaks that file. What nobody can settle is in no tier."""
     base = {
         **TWIN,
         "app/bill.py": UNSETTLED["an object of unknown class"][1],
@@ -99,9 +100,12 @@ def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
     reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
     assert "## Removed, but still used (1)\n\n- fetch_rate (was lib/core.py:5): app/rate.py:1, app/rate.py:3\n" in reply
     assert "## Unclear uses of removed names (1)\n\n- apply_rule (was lib/core.py:10): app/bill.py:3\n" in reply
-    assert "safe to ship" not in reply and "WILL BREAK symbols" not in reply
+    assert "safe to ship" not in reply and "WILL BREAK symbols" in reply
     overlay = changes_payload(adapter, str(tmp_path / "repo"), SPEC)
-    assert (overlay["changed_total"], overlay["counts"]["WILL BREAK"]) == (0, 0)
+    assert (overlay["changed_total"], [(a["id"].split(":")[0], a["tier"]) for a in overlay["affected"]]) == (
+        0,
+        [("app/rate.py", "WILL BREAK")],
+    )
     assert {x["name"]: (x["referenced_by"], x["unclear"]) for x in overlay["removed"]} == {
         "fetch_rate": ([{"file_path": "app/rate.py", "lines": [1, 3]}], []),
         "apply_rule": ([], [{"file_path": "app/bill.py", "lines": [3]}]),
