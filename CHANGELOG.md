@@ -105,6 +105,12 @@
   build again.
 
 ### Added
+- **A class that is written as a value is a symbol, in TypeScript and JavaScript, and mixins are followed.** `const Shop = class {}`, `{ Shop: class {} }`,
+  `export default class extends Base {}`, `static Inner = class {}` and a class that a function gives back had none, so nobody could ask for it, `callers`
+  knew no call of its methods, and whoever changed `Base.open` was not told that it is overridden there. With `const walks = (Base) => class extends Base
+  { walk() {} }` and `class Dog extends walks(Animal) {}` a Dog has the methods of both, through several mixins, too, and `impact` of a method of Animal
+  names those that take its place. What a call gives the function is its base: one that several calls give is a possible one of each. Existing graphs are
+  rebuilt once.
 - **Calls between Go and C have links.** Where a Go file has `import "C"`, `C.price(n)` now leads to the C function, also one in the comment
   above the import, in a header or in a C++ file, and C code leads to the Go function that it calls by `//export`. Before, `callers` of
   such a function named nobody, and `code-intel dead` listed it. C code of other modules in `vendor/` is left out now, as Go code there is.
