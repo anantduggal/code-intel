@@ -71,6 +71,13 @@ class Out:
         else:
             print(text)
 
+    def command(self, text: str) -> None:
+        """A command to copy: one line, however narrow the window is."""
+        if self.rich:
+            self.console.print(f"  {text}", style="dim", markup=False, emoji=False, soft_wrap=True)
+        else:
+            print(f"  {text}")
+
     def styled(self, *parts: str | tuple[str, str]) -> None:
         """One line of texts, some with a style. A text is printed as it is: brackets in a path (``app/[slug]``) are no markup."""
         if self.rich:
@@ -340,7 +347,12 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                    for x in r["hubs"][:limit]],
                   styles=["bold red" if x["untested"] else None for x in r["hubs"][:limit]])
     if r["tests"]:
-        out.styled(("Tests to run:", "bold"), " " + " ".join(r["tests"][:20]))
-        out.line(f"  python -m pytest {' '.join(r['tests'][:20])}", style="dim")
+        run, by_hand, left_out = (r["test_commands"][key] for key in ("run", "by_hand", "left_out"))
+        shown = r["tests"][:len(r["tests"]) - left_out]
+        out.styled(("Tests to run:", "bold"), " " + " ".join(shown) + (f" (+{left_out} more)" if left_out else ""))
+        for command in run:
+            out.command(command)
+        if by_hand:
+            out.line(f"  by hand: {' '.join(by_hand)}", style="dim")
     else:
         out.line("Tests to run: none reach the changed symbols in the graph.", style="yellow")

@@ -239,7 +239,7 @@ It reports:
 | `code-intel diff-impact` | the working tree against `HEAD` |
 | `code-intel diff-impact main` | the working tree against `main` |
 | `code-intel diff-impact main...HEAD` | this branch since it left `main`, as a pull request shows it |
-| `code-intel diff-impact --json` | the working tree against `HEAD`, as JSON (the `tests` key lists the tests to run) |
+| `code-intel diff-impact --json` | the working tree against `HEAD`, as JSON (the `tests` key lists the tests to run, `test_commands` how to run them) |
 
 Check the diff's new side out: the graph follows the files that you have.
 

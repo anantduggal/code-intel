@@ -77,6 +77,18 @@ def test_the_projects_script_comes_first_whatever_the_file_imports(tmp_path: Pat
     assert commands([*NODE_AND_BUN], source) == [f"CI=true npm test -- {' '.join(NODE_AND_BUN)}"]
 
 
+def test_a_test_of_playwright_runs_with_it_where_the_script_starts_another_program(tmp_path: Path) -> None:
+    files = {"e2e/login.spec.ts": "import { test } from '@playwright/test'\n", "src/pay.test.ts": "import { price } from './pay'\n"}
+    alone, every = "npx playwright test e2e/login.spec.ts", f"CI=true npm test -- {' '.join(files)}"
+    scripts = {
+        "jest": [alone, "CI=true npm test -- src/pay.test.ts"],
+        "playwright test": [every],
+        "start-server-and-test start http://localhost:3000 e2e": [WHOLE],
+    }
+    for script, wanted in scripts.items():
+        assert commands([*files], _project(tmp_path, {"package.json": _scripts(test=script), **files})) == wanted
+
+
 SCRIPTS = {"unit": "jest", "plain": "node test.js", "loop": "npm run test"}
 TAKES = """vitest|vitest run --coverage|tsc --noEmit && vitest run|NODE_ENV=test jest --runInBand|jest --watch|mocha -r ts-node/register 'test/*.ts'
 ava|tap|jasmine|tape|qunit|node -r ./prepare.cjs --test|tsx --test test/*.ts|bun test|playwright test|npx jest|yarn jest|cross-env CI=1 vitest run
@@ -102,7 +114,7 @@ def test_each_package_of_a_workspace_has_its_own(tmp_path: Path) -> None:
     asked = ["packages/a b/x.test.js", "packages/c/z.test.js", "packages/a b/y (1).test.js"]
     source = _project(tmp_path, {**files, **dict.fromkeys(asked, "")})
     assert commands(asked, source) == [
-        "(cd 'packages/a b' && CI=true npm test -- x.test.js 'y (1).test.js')",
+        r"(cd 'packages/a b' && CI=true npm test -- x.test.js 'y \(1\).test.js')",  # jest reads an expression
         "CI=true npm test -- packages/c/z.test.js",
     ]
 
@@ -163,6 +175,33 @@ def test_a_chosen_file_that_is_wrong_makes_the_command_fail(tmp_path: Path, shap
         passed, said = run()
         assert not passed, said
         path.write_text(right)
+
+
+ROUTE = "app/[slug]/(shop)/page.test.js"  # folders of a route, as several web frameworks name them
+
+
+@pytest.mark.parametrize(
+    ("script", "given"),
+    [
+        ("jest", r"'app/\[slug\]/\(shop\)/page.test.js'"),
+        ("npx playwright test", r"'app/\[slug\]/\(shop\)/page.test.js'"),
+        ("vitest run", f"'{ROUTE}'"),
+    ],
+)
+def test_a_name_that_the_program_would_read_as_a_pattern_stands_for_itself(tmp_path: Path, script: str, given: str) -> None:
+    source = _project(tmp_path, {ROUTE: "", "package.json": _scripts(test=script)})
+    assert commands([ROUTE], source) == [f"CI=true npm test -- {given}"]
+
+
+@pytest.mark.skipif(not (shutil.which("node") and shutil.which("npm")), reason="node or npm is not installed")
+@pytest.mark.parametrize("route", [ROUTE, "app/[slug]/page.test.js", "app/[[...slug]]/page.test.js"])
+@pytest.mark.parametrize("scripts", [{"test": "node --test"}, {}], ids=["the script", "by itself"])
+def test_a_test_in_the_folder_of_a_route_runs_and_is_red_where_it_is_wrong(tmp_path: Path, scripts: dict[str, str], route: str) -> None:
+    for body, status in (("", 0), ("; throw new Error('it is wrong')", 1)):
+        text = f"require('node:test')('it', () => {{ console.log('it ran'){body} }})\n"
+        (command,) = commands([route], _project(tmp_path, {route: text, "package.json": _scripts(**scripts)}))
+        done = subprocess.run(command, shell=True, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        assert (done.returncode, "it ran" in done.stdout) == (status, True), f"{command}\n{done.stdout}{done.stderr}"
 
 
 #: Scripts whose last command is a program of which nobody knows what it does with the names behind it.

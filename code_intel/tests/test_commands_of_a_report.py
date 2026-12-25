@@ -1,0 +1,160 @@
+"""What a report says how to run its tests can be run: each language by its own runner, as the project has it. Each row is a repository with two
+commits and a graph built at its head; the comment on a pull request and the terminal have to say the same."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from code_intel.cli_graph.render import Out, render_report
+from code_intel.pr.markdown import render_markdown
+from code_intel.tests.test_changed_fields import _changed
+
+GO = {
+    "pay/pay.go": "package pay\n\nfunc Price(x int) int { return x * 2 }\n",
+    "pay/pay_test.go": 'package pay\n\nimport "testing"\n\nconst want = 2\n\nfunc TestPrice(t *testing.T) {\n\tif Price(1) != want {\n\t\tt.Fatal("no")\n\t}\n}\n',
+}
+RUST = {
+    "src/lib.rs": "pub fn price(x: i32) -> i32 {\n    x * 2\n}\n",
+    "tests/pay.rs": "mod common;\n\nuse shop::price;\n\n#[test]\nfn prices() {\n    assert_eq!(price(1), 2);\n}\n",
+    "tests/common/mod.rs": "pub const WANT: i32 = 2;\n",
+}
+CARGO = '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n'
+TS = {
+    "pay.ts": "export function price(x: number) {\n  return x * 2;\n}\n",
+    "pay.test.ts": 'import { price } from "./pay";\n\nit("doubles", () => {\n  if (price(1) !== 2) throw new Error("no");\n});\n',
+}
+PYTHON = {
+    "pay.py": "def price(x):\n    return x * 2\n",
+    "tests/test_pay.py": "from pay import price\n\n\ndef test_price():\n    assert price(1) == 2\n",
+}
+
+
+SUITE = """package pay
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/suite"
+)
+
+type PaySuite struct{ suite.Suite }
+
+func (s *PaySuite) TestPrice() { s.Equal(2, Price(1)) }
+
+func TestPaySuite(t *testing.T) { suite.Run(t, new(PaySuite)) }
+"""
+TWO_TESTS = """use shop::price;
+
+fn want() -> i32 {
+    2
+}
+
+const CASES: [i32; 1] = [1];
+
+#[test]
+fn prices() {
+    assert_eq!(price(1), want());
+}
+
+#[test]
+fn table() {
+    assert_eq!(CASES.len(), 1);
+}
+"""
+
+
+def _under(folder: str, files: dict[str, str]) -> dict[str, str]:
+    return {f"{folder}/{path}": text for path, text in files.items()}
+
+
+#: The files, the one that changes, the edit, and the command.
+RUNNERS = {
+    "go": ({"go.mod": "module shop\n\ngo 1.22\n", **GO}, "pay/pay.go", ("x * 2", "x * 3"), "go test ./pay -run '^(TestPrice)$'"),
+    "go, a module in a folder": (
+        _under("server", {"go.mod": "module shop\n\ngo 1.22\n", **GO}),
+        "server/pay/pay.go",
+        ("x * 2", "x * 3"),
+        "(cd server && go test ./pay -run '^(TestPrice)$')",
+    ),
+    "go, a method is a test of a suite": (
+        {"go.mod": "module shop\n\ngo 1.22\n", **GO, "pay/pay_test.go": SUITE},
+        "pay/pay.go",
+        ("x * 2", "x * 3"),
+        "go test ./pay",
+    ),
+    "go, only the test is edited": (
+        {"go.mod": "module shop\n\ngo 1.22\n", **GO},
+        "pay/pay_test.go",
+        ("want = 2", "want = 3"),
+        "go test ./pay",
+    ),
+    "rust, two tests are edited and one is reached": (
+        {"Cargo.toml": CARGO, **RUST, "tests/pay.rs": TWO_TESTS},
+        "tests/pay.rs",
+        ("    2\n}\n\nconst CASES: [i32; 1] = [1]", "    3\n}\n\nconst CASES: [i32; 1] = [2]"),
+        "cargo test --test pay",
+    ),
+    "rust": ({"Cargo.toml": CARGO, **RUST}, "src/lib.rs", ("x * 2", "x * 3"), "cargo test --test pay -- prices"),
+    "rust, a crate in a folder": (
+        {"Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n', **_under("crates/shop", {"Cargo.toml": CARGO, **RUST})},
+        "crates/shop/src/lib.rs",
+        ("x * 2", "x * 3"),
+        "cargo test --manifest-path crates/shop/Cargo.toml --test pay -- prices",
+    ),
+    "rust, what the tests share": (
+        {"Cargo.toml": CARGO, **RUST},
+        "tests/common/mod.rs",
+        ("WANT: i32 = 2;\n", "WANT: i32 = 2;\n\npub fn more() {}\n"),
+        "cargo test",
+    ),
+    "typescript, a package of a workspace that has mocha": (
+        {
+            "package.json": '{"workspaces": ["packages/*"], "scripts": {"test": "npm test --workspaces"}}\n',
+            "package-lock.json": "{}\n",
+            **_under("packages/shop", {"package.json": '{"name": "shop", "scripts": {"test": "mocha -r tsx"}}\n', **TS}),
+        },
+        "packages/shop/pay.ts",
+        ("x * 2", "x * 3"),
+        "(cd packages/shop && CI=true npm test -- pay.test.ts)",
+    ),
+    "python": (PYTHON, "pay.py", ("x * 2", "x * 3"), "python -m pytest tests/test_pay.py"),
+}
+
+
+def _said(report: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> tuple[list[str], list[str]]:
+    """The commands in the comment and in the terminal."""
+    page = render_markdown(report).partition("#### Suggested tests")[2]
+    render_report(Out(), report, 15)
+    shown = capsys.readouterr().out.partition("Tests to run:")[2]
+    return page.partition("```bash\n")[2].partition("\n```")[0].splitlines(), [line.strip() for line in shown.splitlines()[1:]]
+
+
+@pytest.mark.parametrize("name", RUNNERS)
+def test_the_command_is_the_one_of_the_projects_own_runner(tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str) -> None:
+    files, path, edit, command = RUNNERS[name]
+    _, report = _changed(tmp_path, files, path, edit)
+    assert _said(report, capsys) == ([command], [command])
+
+
+def test_a_test_in_a_language_without_a_runner_is_named_and_has_no_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, report = _changed(tmp_path, {"tests/pay.c": "int main(void) { return 0; }\n"}, "tests/pay.c", ("return 0", "return 1"))
+    assert _said(report, capsys) == ([], ["by hand: tests/pay.c"]) and "to run by hand: `tests/pay.c`" in render_markdown(report)
+
+
+def test_what_a_test_reads_is_no_test(tmp_path: Path) -> None:
+    _, report = _changed(tmp_path, {**PYTHON, "tests/data/orders.json": "[1]\n"}, "tests/data/orders.json", ("1", "2"))
+    assert report["tests"] == []
+
+
+def test_a_long_command_stays_one_line_and_says_how_many_files_it_leaves_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COLUMNS", "80")
+    tests = {f"tests/test_pay_{n:02}.py": PYTHON["tests/test_pay.py"] for n in range(27)}
+    _, report = _changed(tmp_path, {"pay.py": PYTHON["pay.py"], **tests}, "pay.py", ("x * 2", "x * 3"))
+    page, shown = _said(report, capsys)
+    assert page == [f"python -m pytest {' '.join(report['tests'][:25])}"] == shown[-1:] and len(report["tests"]) == 27
+    assert "…and 2 more test files" in render_markdown(report)

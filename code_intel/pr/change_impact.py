@@ -30,6 +30,7 @@ from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.pr.verdict import USES_IT, Judge, Verdict
 from code_intel.review.made_constructor import Constructors, changed_constructors
 from code_intel.review.removed_uses import is_dunder, unnoticed
+from code_intel.review.sources import WORKTREE
 from code_intel.review.touched import not_followed, range_diff, touched_symbols
 from pipeline.languages.of_file import is_python, suffix
 from pipeline.ts_file_walker import _TS_EXTENSIONS
@@ -50,6 +51,7 @@ class Change:
     constructors: Constructors | None = None  # those that Python makes from a changed field
     judge: Judge | None = None  # who of the direct users breaks
     from_base: dict[str, str] = field(default_factory=dict)  # a member that a class lost with a base, and the name of that one
+    head: str = WORKTREE  # where the diff ends: a commit, or the working tree
 
 
 @dataclass
@@ -89,7 +91,7 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     of_file = [f for f in fields if not f["class"]]
     unread = [f["file_path"] for f in of_file if suffix(f["file_path"]) in _TS_EXTENSIONS or not (f["set_at"] or f["read_at"])]
     notes = [*touched.notes, *not_followed(list(dict.fromkeys([*touched.loose, *unread])))]
-    return Change(changed, code, removed, len(diff.files), notes, fields, alone, made, judge, lost.base_of)
+    return Change(changed, code, removed, len(diff.files), notes, fields, alone, made, judge, lost.base_of, diff.head)
 
 
 def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
