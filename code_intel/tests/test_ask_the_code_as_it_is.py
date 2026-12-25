@@ -338,11 +338,11 @@ def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, mo
     if change == "a commit alone":
         repo.write("notes.txt", "of no language\n")
     if change == "a workflow":
-        _workflow(repo)
+        repo.write(".github/workflows/ci.yml", "on: push\njobs:\n  one:\n    steps:\n      - run: python shop/order.py\n")
     if change == "a setup.py":
         repo.write("setup.py", "from setuptools import setup\n\nsetup(name='shop', package_dir={'': 'shop'})\n")
     if change == "a setting of Python":
-        repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "2"\n')
+        repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "1"\nscripts = { rate = "shop.tax:rate" }\n')
     repo.commit("change")
     if change in ("a workflow", "a setting of Python"):  # what the stages over the whole graph read, and no more
         assert _callers("shop/cart.py:total") == {"order"}

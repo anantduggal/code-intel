@@ -214,6 +214,8 @@ def says_what_it_said(changed: ChangedFileSet, manifest: BuildManifest, now: Map
         states = [as_read(states[path]) for states in (stored, now)]
         if any(state in (MISSING, FOLDER, UNREAD, MIXED) or suffix(with_ending(path, state.language)) in sources for state in states):
             return False
+        if (root / path).is_symlink():  # a stage leaves some links out, whatever the text behind them says
+            return False
         try:
             data = (root / path).read_bytes()
         except OSError:

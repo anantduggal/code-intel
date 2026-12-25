@@ -212,7 +212,7 @@ def _ts_source(
     if frontend:
         click.echo("Warning: --frontend is deprecated: build --repo builds a repository's TS/JS at its own paths; for "
                    "a frontend in another repository, list both under [[repos]] (docs/configuration.md)", err=True)
-    return ts_source(repo_path, Path(frontend) if frontend else None, plugins, disabled, scan)
+    return ts_source(repo_path, Path(frontend).resolve() if frontend else None, plugins, disabled, scan)
 
 
 @click.command()

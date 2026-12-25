@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.commands import cli
+from code_intel.db import GraphStore
 from code_intel.freshness import ask, current
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph_diff import diff_graphs
@@ -39,6 +42,8 @@ PROJECT_FILES = (
     | SLOW["c"]
     | SETTINGS
     | {"Procfile": "#!/usr/bin/env python3\ndef started():\n    return 1\n", "tests/data.json": '{"a": 1}\n'}
+    | {"docs/site.yml": SETTINGS["mkdocs.yml"] + "# the same\n", "frontend/migrations/one.ts": "export function up() {\n  return 1\n}\n"}
+    | {"frontend/.mocharc.json": '{"x": 1}\n'}
     | {"shop/hooks.py": "def on_config(config):\n    return config\n", "app/setup.ts": "export function setup() {\n  return 1\n}\n"}
 )
 SAME = [
@@ -57,6 +62,7 @@ ANOTHER = {
     "the line of a file that is handed over": (".mocharc.json", '{\n  "require": "./app/setup.ts"\n}\n'),
     "a program that is none any more": ("Procfile", "#!/bin/sh\necho 1\n"),
     "a hook": ("mkdocs.yml", "site_name: shop\n"),
+    "a link to one that says the same": ("mkdocs.yml", Path("docs/site.yml")),
     "what a folder is for": ("shop/AGENTS.md", "# Its code\n\nDeprecated: ask the till.\n"),
 }
 
@@ -82,11 +88,27 @@ def test_settings_that_say_something_else_are_taken_in(tmp_path: Path, monkeypat
     path, text = ANOTHER[edit]
     asked = _Asked(tmp_path, monkeypatch, PROJECT_FILES)
     before = load(resolve_graph(asked.db))
-    asked.write(path, text)
+    if isinstance(text, Path):
+        asked.write(path, None)
+        (asked.repo.path / path).symlink_to(text)
+    else:
+        asked.write(path, text)
     asked.ask()
     assert asked.differs_from_a_build() == ""
     there = diff_graphs(before, load(resolve_graph(asked.db)), attrs=True)
     assert there.nodes_changed or there.nodes_only_a, "the edit changes nothing, so this proves nothing"
+
+
+def test_settings_of_a_frontend_are_found_however_its_path_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _Asked(tmp_path, monkeypatch, PROJECT_FILES)
+    (tmp_path / "way").symlink_to(asked.repo.path)
+    by_hand = ["build", "--repo", str(asked.repo.path), "--db", str(asked.db), "--frontend", str(tmp_path / "way" / "frontend")]
+    assert CliRunner().invoke(cli, by_hand, catch_exceptions=False).exit_code == 0
+    asked.write("frontend/.mocharc.json", '{"folder": "./migrations"}\n')
+    asked.ask()
+    with GraphStore(resolve_graph(asked.db)) as store:
+        store.init_db(read_only=True)
+        assert "frontend/.mocharc.json:1" in str(store.query("SELECT * FROM CodeNode WHERE name = 'up'"))
 
 
 def test_an_edit_that_comes_while_a_question_is_answered_is_not_taken_for_one_that_was_compared(
