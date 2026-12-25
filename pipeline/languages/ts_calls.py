@@ -36,7 +36,7 @@ from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, LOADS, MAY_RUN, EdgeT
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
-from pipeline.api_client_mapper import place_requests
+from pipeline.api_client_mapper import ASKED_ANEW, place_requests, put_notes
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
@@ -1939,10 +1939,14 @@ class TsCallTracer:
         added += self._link_module_values()
         self._link_constructors()
         link_dispatch(self.graph)
-        self.given.finish()
+        again = self.given.finish()
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
         notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked}
         place_requests(self.graph, files, self.requests.found, notes)
+        for path in again:
+            for node in self.nodes_by_file[path]:
+                if node.kind == NodeKind.FILE:
+                    put_notes(node, {key: notes[key].get(path) for key in ASKED_ANEW})
         return added
 
     @overload
@@ -1959,18 +1963,27 @@ class TsCallTracer:
 
     def _walk(self, m: Module) -> _Walker:
         self.walked.add(m.path)
+        self.given.walked.add(m.path)
         walker = _Walker(self, m)
         walker.run()
         return walker
+
+    def walk_again(self, path: str) -> None:
+        """A file that this update leaves as it is, for what it gives to functions (:mod:`pipeline.languages.ts_given`). Its links are in
+        the graph already."""
+        m = self.module(path)
+        if m is not None:
+            self.given.exported(self._walk(m))
 
     def _built(self, key: tuple[str, str]) -> list[_Use]:
         """What the value of a module-level name is made with. The graph keeps that for symbols only, so a file that an
         update leaves as it is gets walked for its other names; its own links are in the graph already."""
         m = self.module(key[0]) if key[0] not in self.walked else None
         if m is not None:
-            reads, self.reads = self.reads, defaultdict(list)
+            reads, given = self.reads, self.given
+            self.reads, self.given = defaultdict(list), Given(self)
             self._walk(m)
-            self.reads = reads
+            self.reads, self.given = reads, given
         return self.built.get(key, [])
 
     def _link_module_values(self) -> int:

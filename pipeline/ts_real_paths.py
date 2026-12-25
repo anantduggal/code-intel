@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
+from pipeline.api_client_mapper import ASKED_ANEW, put_notes
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
 from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.symbol_table import SymbolTable
@@ -154,6 +155,10 @@ def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph,
     for edge in moved.graph.iter_edges():
         graph.add_edge(edge)
     take_over_marks(graph, moved.graph)
+    for node in moved.graph.iter_nodes():
+        own = graph.get_node(node.id) if node.kind == NodeKind.FILE and node.file_path not in files else None
+        if own is not None and any((own.metadata or {}).get(key) != (node.metadata or {}).get(key) for key in ASKED_ANEW):
+            put_notes(own, {key: (node.metadata or {}).get(key) for key in ASKED_ANEW})
     symbols.merge(moved.symtab)
 
 
