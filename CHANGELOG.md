@@ -442,6 +442,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A page that sets an address only sometimes is no longer certain to ask for that one alone.** With `let base; if (beta) base = "/v2"; send("/orders", { base })`,
+  where `send` has `base = "/api"` as its default, the link went to `/v2/orders` as certain, and nobody was found to ask for `/api/orders`. Every route
+  that ends so is named as possible again. The same for a variable of another file, for one that is `null`, `undefined` or empty, and for a key that an
+  object does not begin with. What has a value on every way is read as before. Existing graphs are rebuilt once.
 - **`impact` finds who sends an event also for the second function that is given for it.** After `bus.on('order:done', { before, after: () => load() })`
   it said "none found" for `after`, though a page sends 'order:done'.
 - **`callers` and `impact` name a call through a field again.** After `self.price = price` the line `self.price(2)` runs the function `price`, and it
