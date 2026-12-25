@@ -168,8 +168,7 @@ def _link_imports(
     modules: ModuleResolver,
     exports: _Exports,
 ) -> None:
-    # One file-level edge per destination. Named specifiers in subsequent
-    # imports of the same module can still contribute new symbol edges.
+    # One link per file. Those to what the file takes by name are made where exports are followed (`ts_imported.link_imported`).
     seen: dict[str, Edge] = {}
     used: set[str] = set()
     source = f"{node.file_path}:{Path(node.file_path).name}:File"
@@ -181,15 +180,9 @@ def _link_imports(
         parsed.pop("named", None)
         looked_up.append({**parsed, **_look_up(parsed, node.file_path.removeprefix("frontend/"), modules)})
     for item in looked_up:
-        if "leads_to" not in item:
+        if (said := said_of(item)) is None:
             continue
-        path, how, *guess = item["leads_to"]
-        target = f"frontend/{path}"
-        confidence = GUESSED if guess else 0.95
-        marks = {mark: True for mark in ("reexport", "deferred") if item.get(mark)}
-        if guess:
-            marks["guess"] = True
-        metadata = {"resolution_method": how, "source_specifier": item["source"], **marks}
+        target, confidence, metadata = said
         destination = f"{target}:{Path(target).name}:File"
         edge = Edge(source, destination, EdgeType.IMPORTS, confidence, metadata | ({"call_at": item["at"]} if "at" in item else {}))
         if target not in seen:
@@ -199,23 +192,25 @@ def _link_imports(
             add_places(seen[target], edge)
             seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
             # What another import of the same file uses can still have come by a guess.
-            seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
+            seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in metadata})
         if target in exports.default and _takes_the_default(item):
             used.add(exports.default[target])
         if item.get("whole"):
             used |= exports.every(target)
-        for spec in item.get("specifiers", []):
-            symbol = _find_symbol_in_file(spec["name"], target, graph)
-            if symbol is None:
-                continue
-            is_type = spec.get("type_only", False) or item.get("type_only", False)
-            kind = EdgeType.USES_TYPE if is_type else EdgeType.IMPORTS
-            place = {"call_at": spec["at"]} if "at" in spec else {}
-            graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata, **place}))
-            if not is_type:
-                used.add(symbol)
     kept = {**{key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}, "imports": looked_up}
     node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
+
+
+NAMED = "named"  # ``import_style`` of a link to what a file takes by name (`ts_imported.link_imported`)
+
+
+def said_of(item: _Import) -> tuple[str, float, dict[str, Any]] | None:
+    """Of an import that leads to a file: that file, how sure it is, and what a link of it says."""
+    if "leads_to" not in item:
+        return None
+    path, how, *guess = item["leads_to"]
+    marks = {mark: True for mark, is_so in (("reexport", item.get("reexport")), ("deferred", item.get("deferred")), ("guess", guess)) if is_so}
+    return f"frontend/{path}", GUESSED if guess else 0.95, {"resolution_method": how, "source_specifier": item["source"], **marks}
 
 
 def _takes_the_default(item: _Import) -> bool:
@@ -253,8 +248,11 @@ def unknown_packages(node: Node) -> frozenset[str]:
 
 
 def _taken(spec: _Specifier) -> str:
-    if spec["name"].startswith("* as "):
-        return EVERYBODY
+    return EVERYBODY if spec["name"].startswith("* as ") else name_asked_for(spec)
+
+
+def name_asked_for(spec: _Specifier) -> str:
+    """The name that the other module gives it under. A default has the name that this file gives it."""
     return DEFAULT if spec.get("default") else spec["name"]
 
 
@@ -284,32 +282,3 @@ def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root:
     modules = module_resolver(now, frontend_root)
     moved = {node.file_path for node in frontend_files(graph, None) if _reads_otherwise(node, modules)}
     return moved, {node.file_path for node in frontend_files(graph, None) if _asks_otherwise(node, modules, _FOLDERS)} - moved
-
-
-# Node kinds to probe when looking up a symbol in a file
-_SYMBOL_KINDS = [
-    NodeKind.FUNCTION,
-    NodeKind.COMPONENT,
-    NodeKind.HOOK,
-    NodeKind.CLASS,
-    NodeKind.INTERFACE,
-    NodeKind.TYPE_ALIAS,
-    NodeKind.CONSTANT,
-    NodeKind.ENUM,
-]
-
-
-def _find_symbol_in_file(symbol_name: str, target_file: str, graph: KnowledgeGraph) -> str | None:
-    """Find a symbol node ID in the target file by probing all possible NodeKinds.
-
-    Constructs candidate IDs like ``{target_file}:{symbol_name}:{kind}`` and
-    checks each against the graph until a match is found.
-
-    Returns:
-        The node ID string if found, or None.
-    """
-    for kind in _SYMBOL_KINDS:
-        candidate_id = f"{target_file}:{symbol_name}:{kind.value}"
-        if graph.get_node(candidate_id):
-            return candidate_id
-    return None

@@ -1,0 +1,1 @@
+TypeScript and JavaScript: an import of a name that an index file passes on, and of a default under any name, has a link to the class, function, type or constant itself. Of a default that calls make, `connect(state)(memo(Nav))`, it leads to what they wrap.

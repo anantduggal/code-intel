@@ -271,10 +271,13 @@ class Module:
     imports: dict[str, tuple[str, str]] = field(default_factory=dict)  # local -> (specifier, name | default | *)
     exports: dict[str, tuple] = field(default_factory=dict)  # name -> (local, n) | (from, spec, n) | (ns, spec)
     stars: list[str] = field(default_factory=list)
+    made: Any = None  # a default that is no name and no class, ``memo(Card)`` and ``new Shop()``, or all that the module is: ``export = Shop``
+    is_whole: bool = False  # it is ``export = ...``
     has_esm: bool = False
     required: set[str] = field(default_factory=set)  # the names in ``imports`` that a ``require`` gives
     own_require: bool = False  # its ``require`` is a declaration of the file, not the module loader
     decls: dict[str, str] = field(default_factory=dict)  # top-level name -> graph node id
+    symbols: dict[str, list[str]] = field(default_factory=dict)  # the same with all of a name: ``type Order`` beside ``const Order``
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     class_infos: dict[int, ClassInfo | None] = field(default_factory=dict)  # byte where a class begins -> what ``class_info`` made of it
     variables: dict[str, tuple[Any, Any]] = field(default_factory=dict)  # top-level name -> (annotation, value)
@@ -422,6 +425,7 @@ class TsCallTracer:
                 m.component = n.id
             elif n.kind in _DECL_RANK:
                 r = _DECL_RANK[n.kind]
+                m.symbols.setdefault(n.name, []).append(n.id)
                 if n.name not in ranked or r < ranked[n.name][0]:
                     ranked[n.name] = (r, n.id)
         for _number, cls, shared, member in sorted(numbered):  # a stored graph can have ``size#2`` before ``size``
@@ -503,7 +507,7 @@ class TsCallTracer:
             return
         decl = stmt.child_by_field_name("declaration")
         if decl is not None:
-            for name in self._index_declaration(m, decl):
+            for name in self._index_declaration(m, decl) or _names_declared(decl):
                 m.exports[name] = ("local", name)
                 if default:
                     m.exports["default"] = ("local", name)
@@ -515,11 +519,14 @@ class TsCallTracer:
                     name, alias = s.child_by_field_name("name"), s.child_by_field_name("alias")
                     m.exports[_text(alias or name)] = ("local", _text(name))
             return
+        if any(c.type == "=" for c in stmt.children):
+            m.made, m.is_whole = _unwrap(next((c for c in stmt.named_children if c.type != "comment"), None)), True
         if default:
             value = stmt.child_by_field_name("value")
             if value is None:
                 value = next((c for c in stmt.named_children if c.type not in ("comment", "decorator")), None)
             value = _unwrap(value)
+            m.made = value if value is not None and value.type not in ("class", "identifier") else None
             is_made = value is not None and value.type == "call_expression"
             if value is not None and is_made:  # export default memo(Comp)
                 args = value.child_by_field_name("arguments")
@@ -827,29 +834,43 @@ class TsCallTracer:
         export each other double the routes at every step."""
         key = (m.path, name)
         if key not in self._exported:
-            found: dict[tuple, tuple] = {}
-            unseen: set[tuple | None] = set()  # what an ``export *`` that leads out of the repository may give
-            asked: set[tuple[str, str]] = set()
-            todo = [(m, name)]
-            while todo:
-                at, wanted = todo.pop()
-                if (at.path, wanted) in asked:
-                    continue
-                asked.add((at.path, wanted))
-                step = self._exported_by(at, wanted)
-                if step is None and wanted != "default" and wanted not in at.exports:
-                    for spec in at.stars:
-                        if (t := self.target(at, spec)) is not None:
-                            todo.append((t, wanted))
-                        else:
-                            unseen.add(self.of_package(at, spec, wanted))
-                elif step is not None and step[0] == "from":
-                    todo.append(step[1:])
-                elif step is not None:
-                    found[_ident(step)] = step
-            answers = list(found.values()) or list(unseen)  # a name that no module here has comes from the one that is not here
-            self._exported[key] = answers[0] if len(answers) == 1 else None
+            self.follow_export(m, name)
         return self._exported[key]
+
+    def follow_export(self, m: Module, name: str, says: Callable[[Module, str], tuple | None] | None = None) -> tuple | None:
+        """The way there. *says*: asked first in each module, by who wants to know more than what a call runs (`ts_imported`): a step as
+        `_exported_by` gives it, () where the module gives nothing, None where that one is to be asked. Where it is None in each, a call is led the
+        same way, and that is remembered for it."""
+        found: dict[tuple, tuple] = {}
+        unseen: set[tuple | None] = set()  # what an ``export *`` that leads out of the repository may give
+        asked: set[tuple[str, str]] = set()
+        is_as_for_a_call = True
+        todo = [(m, name)]
+        while todo:
+            at, wanted = todo.pop()
+            if (at.path, wanted) in asked:
+                continue
+            asked.add((at.path, wanted))
+            step = says(at, wanted) if says is not None else None
+            is_as_for_a_call &= step is None
+            if step == ():
+                continue
+            step = step or self._exported_by(at, wanted)
+            if step is None and wanted != "default" and wanted not in at.exports:
+                for spec in at.stars:
+                    if (t := self.target(at, spec)) is not None:
+                        todo.append((t, wanted))
+                    else:
+                        unseen.add(self.of_package(at, spec, wanted))
+            elif step is not None and step[0] == "from":
+                todo.append(step[1:])
+            elif step is not None:
+                found[_ident(step)] = step
+        answers = list(found.values()) or list(unseen)  # a name that no module here has comes from the one that is not here
+        given = answers[0] if len(answers) == 1 else None
+        if is_as_for_a_call:
+            self._exported[m.path, name] = given
+        return given
 
     def _exported_by(self, m: Module, name: str) -> tuple | None:
         """What a module says itself of a name it exports: the binding, or ("from", module, name) where to ask next."""
@@ -857,7 +878,7 @@ class TsCallTracer:
         if e is None:  # CommonJS has no list of exports
             return ("local", m, name) if not m.has_esm and name != "default" and name in m.decls else None
         if e[0] == "local":
-            return self._bound_by(m, e[1])
+            return self.bound_by(m, e[1])
         t, name = self.target(m, e[1]), "*" if e[0] == "ns" else e[2]
         return self.of_package(m, e[1], name) if t is None else ("ns", t) if name == "*" else ("from", t, name)
 
@@ -866,7 +887,7 @@ class TsCallTracer:
         when the specifier means no package, as an alias to a file that another program generates."""
         return ("package", specifier, name) if self.resolver.is_package(specifier, m.path.removeprefix("frontend/")) else None
 
-    def _bound_by(self, m: Module, name: str) -> tuple | None:
+    def bound_by(self, m: Module, name: str) -> tuple | None:
         """As ``_exported_by``, for a module-level name: its own declaration, or what it imports under that name."""
         if name in m.decls or name in m.classes or name in m.variables:
             if name not in m.imports:
@@ -880,7 +901,7 @@ class TsCallTracer:
     def bind_module_name(self, m: Module, name: str) -> tuple | None:
         """A module-level name of ``m``: its own declaration, or what it imports under that name. Asked at every use of a name."""
         if name not in m.bound:
-            step = self._bound_by(m, name)
+            step = self.bound_by(m, name)
             m.bound[name] = self.resolve_export(step[1], step[2]) if step is not None and step[0] == "from" else step
         return m.bound[name]
 
@@ -917,8 +938,21 @@ class TsCallTracer:
         else:
             return None
         at = self.target(m, spec, "require" if required else None)
-        if at is None or at.has_esm or at.path in seen:
+        return self.given_whole(at, seen) if at is not None else None
+
+    def given_whole(self, at: Module, seen: frozenset[str] = frozenset()) -> tuple | None:
+        """The same, asked of the module."""
+        if at.has_esm or at.path in seen:
             return None
+        given = self.value_given_whole(at)
+        if given is not None and given.type == "class":  # ``module.exports = class Shop {}``
+            self._name_class(at, "module.exports", given)
+            return "local", at, "module.exports"
+        return (self.bind_reference(at, given) or self.whole_module(at, given, seen | {at.path})) if given is not None else None
+
+    @staticmethod
+    def value_given_whole(at: Module) -> Any:
+        """What a CommonJS module says that it is: ``Model`` of ``module.exports = Model``."""
         given = None
         for child in at.tree.root_node.named_children:
             expr = child.named_child(0) if child.type == "expression_statement" else None
@@ -927,10 +961,7 @@ class TsCallTracer:
                 is_whole |= _text(expr.child_by_field_name("left")) == "module.exports"
                 expr = expr.child_by_field_name("right")
             given = expr if is_whole else given
-        if given is not None and given.type == "class":  # ``module.exports = class Shop {}``
-            self._name_class(at, "module.exports", given)
-            return "local", at, "module.exports"
-        return (self.bind_reference(at, given) or self.whole_module(at, given, seen | {at.path})) if given is not None else None
+        return given
 
     def outside_name(self, m: Module, ref: Any, is_local: bool) -> dict[str, str]:
         """What a type or value that is none of the project's is called: its ``name``, with the ``package`` that exports it under this name,
@@ -1999,7 +2030,10 @@ class TsCallTracer:
                     info.methods[name] = node.id
 
     def run(self, files: set[str] | None = None) -> int:
+        from pipeline.languages.ts_imported import link_imported  # its imports lead to this module
+
         self._add_typed_members(files)
+        link_imported(self, files)
         self.requests.names.files = files
         added = 0
         for path in sorted(self.nodes_by_file):
@@ -2610,6 +2644,22 @@ def _put_in(name: Any, around: Any) -> list[Any]:
         return [around.parent.child_by_field_name("right")] if around.parent.child_by_field_name("left") == around else []
     given = builtin.ARRAY_ADDS.get(_text(around.child_by_field_name("property"))) if around.type == "member_expression" else None
     return _arguments(around.parent)[given] if given is not None and _is_called(around) else []
+
+
+def _names_declared(declaration: Any) -> list[str]:
+    """The names of what a file exports and does not have the code of, or not here: ``export declare class Till {}``, ``export namespace Shop {}``,
+    ``export import Size = Shop.Size``, and a function that is written above its overloads."""
+    names: list[str] = []
+    todo = [declaration]
+    while todo:
+        node = todo.pop()
+        if node.type in ("ambient_declaration", "lexical_declaration", "variable_declaration"):
+            todo += node.named_children
+        elif node.type == "import_alias":
+            names += [_text(node.named_children[0])]
+        elif (name := node.child_by_field_name("name")) is not None and name.type != "string":
+            names.append(_text(name).split(".")[0])
+    return names
 
 
 def _is_require(value: Any) -> bool:

@@ -27,6 +27,16 @@ from pipeline.symbol_table import SymbolTable
 # ---------------------------------------------------------------------------
 
 
+def _imports_linked(graph: KnowledgeGraph, symbols: SymbolTable, root: Path) -> KnowledgeGraph:
+    """The two steps of a build that link imports: to the files, then, where exports are followed, to what is taken by name."""
+    from pipeline.languages.ts_calls import trace_ts_calls
+    from pipeline.ts_import_resolver import resolve_ts_imports
+
+    graph = resolve_ts_imports(graph, symbols, root)
+    trace_ts_calls(graph, root)
+    return graph
+
+
 def _make_frontend_fixture(tmp_path: Path) -> Path:
     """Create a minimal Frontend monorepo layout for testing.
 
@@ -64,6 +74,11 @@ def _make_frontend_fixture(tmp_path: Path) -> Path:
     hooks = app_src / "hooks"
     hooks.mkdir()
     (hooks / "useAuth.ts").write_text("export function useAuth() {}")
+    (components / "Baz.tsx").write_text("export type BarType = 1;\nexport function Baz() { return <div/>; }")
+    (app_src / "types.ts").write_text("export type FooType = 1;")
+    services = app_src / "services"
+    services.mkdir()
+    (services / "ServiceB.ts").write_text("export function doStuff() {}")
 
     # --- core package (lib/ layout -- IS source) ---
     core_lib = frontend / "packages" / "core" / "lib"
@@ -547,11 +562,9 @@ class TestEdgeCreation:
 
     def test_value_import_is_an_import_not_a_call(self, tmp_path: Path) -> None:
         """import { Foo } from '../components/Foo' links the file to Foo as an import; only a call site makes a call."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
-        graph = resolve_ts_imports(graph, st, frontend)
+        graph = _imports_linked(graph, st, frontend)
 
         foo = [e for e in graph.get_edges(edge_type=EdgeType.IMPORTS) if e.target_id.endswith(":Foo:Component")]
         assert foo and foo[0].confidence == 0.95
@@ -561,11 +574,9 @@ class TestEdgeCreation:
 
     def test_type_import_creates_uses_type_edge(self, tmp_path: Path) -> None:
         """import type { FooType } from '../types' creates USES_TYPE edge (not CALLS)."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
-        graph = resolve_ts_imports(graph, st, frontend)
+        graph = _imports_linked(graph, st, frontend)
 
         uses_type = graph.get_edges(edge_type=EdgeType.USES_TYPE)
         # Should have USES_TYPE edge targeting FooType
@@ -579,11 +590,9 @@ class TestEdgeCreation:
 
     def test_per_specifier_type_creates_mixed_edges(self, tmp_path: Path) -> None:
         """import { type BarType, Baz } from '../components/Baz' creates USES_TYPE for BarType and IMPORTS for Baz."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
-        graph = resolve_ts_imports(graph, st, frontend)
+        graph = _imports_linked(graph, st, frontend)
 
         uses_type = graph.get_edges(edge_type=EdgeType.USES_TYPE)
         bartype_ut = [e for e in uses_type if "BarType" in e.target_id]
@@ -593,11 +602,9 @@ class TestEdgeCreation:
 
     def test_imports_edge_file_to_file(self, tmp_path: Path) -> None:
         """Each resolved import creates an IMPORTS edge from source File to target File."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
-        graph = resolve_ts_imports(graph, st, frontend)
+        graph = _imports_linked(graph, st, frontend)
 
         imports = graph.get_edges(edge_type=EdgeType.IMPORTS)
         home_imports = [e for e in imports if "Home.tsx:File" in e.source_id]
@@ -606,11 +613,9 @@ class TestEdgeCreation:
 
     def test_edge_metadata_includes_resolution_method(self, tmp_path: Path) -> None:
         """Edge metadata includes import_style, resolution_method, and source_specifier."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
-        graph = resolve_ts_imports(graph, st, frontend)
+        graph = _imports_linked(graph, st, frontend)
 
         foo = [e for e in graph.get_edges(edge_type=EdgeType.IMPORTS) if e.target_id.endswith(":Foo:Component")]
         assert len(foo) >= 1
@@ -621,8 +626,6 @@ class TestEdgeCreation:
 
     def test_multi_file_chain_produces_connected_path(self, tmp_path: Path) -> None:
         """Import chain A -> B -> C produces connected CALLS path."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph = KnowledgeGraph()
         st = SymbolTable()
@@ -673,7 +676,7 @@ class TestEdgeCreation:
         graph.add_node(helper_sym)
         st.add(helper_sym)
 
-        graph = resolve_ts_imports(graph, st, frontend)
+        graph = _imports_linked(graph, st, frontend)
 
         imports = graph.get_edges(edge_type=EdgeType.IMPORTS)
         # A -> B (doStuff)
@@ -686,8 +689,6 @@ class TestEdgeCreation:
 
     def test_unresolvable_third_party_no_edge(self, tmp_path: Path) -> None:
         """Import from react/lodash produces NO edges at all."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph = KnowledgeGraph()
         st = SymbolTable()
@@ -702,7 +703,7 @@ class TestEdgeCreation:
             ]},
         ))
 
-        graph = resolve_ts_imports(graph, st, frontend)
+        graph = _imports_linked(graph, st, frontend)
 
         # No edges should be created for third-party imports
         all_edges = graph.edges()
@@ -719,8 +720,6 @@ class TestCLIIntegration:
 
     def test_resolve_ts_imports_end_to_end(self, tmp_path: Path) -> None:
         """End-to-end: construct mini-graph, run resolve_ts_imports, verify edges exist."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
         frontend = _make_frontend_fixture(tmp_path)
         graph = KnowledgeGraph()
         st = SymbolTable()
@@ -749,7 +748,7 @@ class TestCLIIntegration:
         st.add(foo_sym)
 
         # Run the full resolver
-        result = resolve_ts_imports(graph, st, frontend)
+        result = _imports_linked(graph, st, frontend)
 
         # Verify it returns the same graph (enriched)
         assert result is graph
@@ -766,8 +765,6 @@ class TestCLIIntegration:
 
 
 def test_a_file_forgets_what_its_import_no_longer_leads_to(tmp_path: Path) -> None:
-    from pipeline.ts_import_resolver import resolve_ts_imports
-
     graph = KnowledgeGraph()
     shop = Node("frontend/shop.ts:shop.ts:File", "shop.ts", NodeKind.FILE, "frontend/shop.ts")
     shop.metadata = {"repo": "fe", "imports": [{"source": "./pay", "specifiers": [{"name": "pay"}]}]}
@@ -777,9 +774,10 @@ def test_a_file_forgets_what_its_import_no_longer_leads_to(tmp_path: Path) -> No
         Node("frontend/pay.ts:pay:Function", "pay", NodeKind.FUNCTION, "frontend/pay.ts"),
     ):
         graph.add_node(node)
-    resolve_ts_imports(graph, SymbolTable(), tmp_path)
+    (tmp_path / "pay.ts").write_text("export function pay() {}")
+    _imports_linked(graph, SymbolTable(), tmp_path)
     assert shop.metadata["dead_code_refs"] == ["frontend/pay.ts:pay:Function"]
     shop.metadata["imports"][0]["source"] = "./other"
-    resolve_ts_imports(graph, SymbolTable(), tmp_path)
+    _imports_linked(graph, SymbolTable(), tmp_path)
     assert "dead_code_refs" not in shop.metadata and shop.metadata["repo"] == "fe"
     assert "leads_to" not in shop.metadata["imports"][0]

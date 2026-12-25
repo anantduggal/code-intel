@@ -21,6 +21,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline import repo_files
+from pipeline.ts_import_resolver import NAMED
 from pipeline.ts_parser import GIVES_DEFAULT, NAMED_TOO
 
 _PAGES = (".vue", ".svelte", ".astro", ".mdx", ".html")
@@ -52,6 +53,8 @@ def offered_to_others(graph: KnowledgeGraph, mounts: Iterable[str] = ()) -> tupl
         record = records[source].get(target.removeprefix(next((mount for mount in around if source.startswith(mount)), "")))
         if record is not None and record.is_type_only:
             continue
+        if record is None and (edge.metadata or {}).get("import_style") == NAMED:
+            continue  # another file passes it on, and what that says of this one counts: ``export type { Env }`` loads nothing
         imported.add(target)
         if record is None:
             continue  # the link says that the file is loaded, and not what is taken from it
