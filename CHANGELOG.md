@@ -1732,6 +1732,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Five test files build their sample project once, not once for each case.** What they check is the same. Nothing changes in how
+  code-intel behaves.
 - **A pull request of the repository's owner is tested on Python 3.11, the oldest that code-intel runs on, in place of 3.13.** What is too new for 3.11 is seen there, and no later than when the release runs all three.
 - **The check of code-intel on its own repository does not end by chance any more.** It builds two graphs side by side, and one could start
   git in the moment in which the other set git's variables. Nothing changes in how code-intel behaves.
