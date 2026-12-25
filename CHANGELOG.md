@@ -442,6 +442,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An annotation that a Python function gets is no change for who calls it.** `def price(n)` that becomes `def price(n: int) -> int` runs every
+  old call as before, and `diff-impact` and `pr` listed each caller under "may not fit": a file that got its types in one go named all who use
+  it. The same type in other words is none either: `Optional[int]` and `int | None`, `List[str]` and `list[str]`, `dict` that becomes
+  `Dict[str, Any]`. What is still told: a type that is another one now, a result that can be `None` now, and every annotation of a function under
+  a decorator that is not Python's own, since `@app.get("/")` reads it to know what it gives.
 - **`review` no longer ends in a traceback when a changed file loads a module inside a function.** With `global rate` and then `from app import rate`
   in a function, and a function `rate` that the same change takes out of `app/rate.py`, it stopped with `StopIteration` and said nothing at all.
 - **The first answer after an edit can come sooner in a TypeScript project that hands paths to packages.** A package can load code by a path: a folder of
