@@ -438,6 +438,10 @@ def is_bare(m: Match) -> bool:
     return m.text[m.col - 1 : m.col] != "." and m.text[max(m.col - 2, 0) : m.col] != "::"
 
 
+#: A text that stands first behind a bracket, or begins its line: the first argument of a call.
+STANDS_FIRST = re.compile(r"""(?:^|\()\s*["'`]""")
+
+
 @functools.lru_cache(maxsize=64)  # one literal can hold thousands of matches
 def names_itself(literal: str, name: str, *, in_go: bool = False) -> bool:
     """A string literal that IS the name (``"total"``, ``"pkg.mod.total"``, ``"mod:total"``), as getattr, registries

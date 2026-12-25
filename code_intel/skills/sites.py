@@ -24,7 +24,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
 from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeType, NodeKind
@@ -38,6 +38,7 @@ from code_intel.models import is_aside, is_variable
 from code_intel.skills.grammar import THROUGH_ITS_OWNER, Stands
 from code_intel.skills.reach import Reach
 from code_intel.skills.source import (
+    STANDS_FIRST,
     Match,
     Shape,
     SourceView,
@@ -59,6 +60,10 @@ from pipeline.languages import all_extensions
 from pipeline.languages.go_of_a_library import NOTED_IN, NOTES
 from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
+from pipeline.ts_file_walker import _TS_EXTENSIONS
+
+if TYPE_CHECKING:
+    from code_intel.skills.titles import Titles
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
 DEPENDENT_EDGES = tuple(DEPENDENT_EDGE_WEIGHTS)
@@ -374,6 +379,13 @@ class _Files:
     def __init__(self, adapter: GraphStore, root: Path, mounts: Mounts) -> None:
         self._adapter, self._root = adapter, root
         self.indexed = adapter.once(("files of the graph", mounts), lambda: _graph_files(adapter, mounts))
+        self._mounts = mounts
+
+    @functools.cached_property
+    def titles(self) -> Titles:
+        from code_intel.skills.titles import Titles  # here: the grammars take 0.1 s to load, and most questions meet no such text
+
+        return Titles(self._root, functools.partial(_leads_to, self._adapter, self._mounts, self.indexed))
 
     def search(self, names: Collection[str], where: Collection[str]) -> _Found:
         """The places of the names in the text of these files."""
@@ -400,7 +412,7 @@ class _Files:
                 continue
             stored = self.indexed.get(path, "")
             there = theirs.get(stored, {}), fields.get(stored, {}), owners.get(stored, {})
-            yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, *there), found[path]
+            yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, *there, lambda: self.titles), found[path]
 
 
 @dataclass
@@ -668,6 +680,7 @@ class _File:
     theirs: Mapping[tuple[int, int], _OfALibrary]  # by line and column, what a word means that belongs to a library
     fields: Mapping[int, Collection[str]]  # the names of the fields that begin on a line, of those that are looked for
     owners: Mapping[int, Collection[str]]  # the types of these names of which a method or a field begins on a line
+    titles: Callable[[], Titles]  # asked for a text at the place of a title
     ending: str = ""  # also of a program without one, by its first line
 
     @classmethod
@@ -680,13 +693,14 @@ class _File:
         theirs: Mapping[tuple[int, int], _OfALibrary],
         fields: Mapping[int, Collection[str]],
         owners: Mapping[int, Collection[str]],
+        titles: Callable[[], Titles],
     ) -> _File:
         """Read the file. From ``spans`` on: what the graph has of it, where it parsed it (``indexed``)."""
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
         view, ending = view_of(root, path, def_starts), suffix(as_file_says(root, path))
-        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, theirs, fields, owners, ending)
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, theirs, fields, owners, titles, ending)
 
     def classify(self, matches: list[Match], edges: _Edges, reach: Sequence[Reach]) -> tuple[list[Hit], dict[int, str]]:
         """One hit per (line, class), and by line the graph def around it (or ``file:<path>`` at module level): a code use there can stand for
@@ -752,11 +766,22 @@ class _File:
             return "unindexed"
         literal = self.view.text_at(m)
         if literal is not None:
-            is_the_name = names_itself(literal, m.name, in_go=self.path.endswith(".go"))
-            return "name-string" if is_the_name or (runs_as_text(m) and not self.view.in_docs(m)) else "text"
+            may_mean_it = names_itself(literal, m.name, in_go=self.path.endswith(".go")) or (runs_as_text(m) and not self.view.in_docs(m))
+            return "name-string" if may_mean_it and not self._is_title(m) else "text"
         if self.view.defines(m):
             return "definition"
         return "import" if self.view.imports(m) else ""
+
+    def _is_title(self, m: Match) -> bool:
+        """``describe("total", ...)`` in a test of TypeScript or JavaScript. The files behind that word are read only where it can be one."""
+        return self.is_test and self.ending in _TS_EXTENSIONS and _first_text(m.text) <= m.col and self.titles().is_title(self.path, m)
+
+
+@functools.lru_cache(maxsize=1)  # the matches come line by line
+def _first_text(line: str) -> int:
+    """Where the first text begins that stands first behind a bracket, or begins its line."""
+    text = STANDS_FIRST.search(line)
+    return text.end() if text is not None else len(line) + 1
 
 
 def _code_use(
@@ -817,6 +842,16 @@ def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
     beside = f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND file_path {among('programs')}"
     named = {path: json.loads(more or "{}").get(LANGUAGE) for path, more in adapter.query(beside, {"programs": programs})}
     return {mounts.to_text(path): path for path in paths if _is_code(with_ending(path, named[path]) if path in named else path)}
+
+
+def _leads_to(adapter: GraphStore, mounts: Mounts, indexed: Mapping[str, str], path: str) -> dict[tuple[str, str], str]:
+    """By what the file writes in an import, and the name of what it gets there, the file of the project that has it; ``""`` for all of it."""
+    stored = indexed.get(path, "")
+    rows = adapter.query(
+        f"SELECT r.metadata, CASE b.kind WHEN 'File' THEN '' ELSE b.name END, b.file_path FROM {LINKS} WHERE a.id = :id AND r.type = 'IMPORTS'",
+        {"id": f"{stored}:{stored.rpartition('/')[2]}:File"},
+    )
+    return {(json.loads(metadata).get("source_specifier", ""), name): mounts.to_text(target) for metadata, name, target in rows}
 
 
 def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[Span]]:

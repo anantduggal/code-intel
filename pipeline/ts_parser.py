@@ -42,6 +42,11 @@ TSX_LANGUAGE = Language(language_tsx())
 TS_LANGUAGE = Language(language_typescript())
 
 
+def language_of(ending: str) -> Language:
+    """The grammar that reads a file with this ending: that of TypeScript with JSX for all but those in which ``<T>x`` is a type."""
+    return TS_LANGUAGE if ending in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
+
+
 class Parsed(NamedTuple):
     source: bytes  # what the tree is of: the file, or the code of a component file
     tree: Tree
