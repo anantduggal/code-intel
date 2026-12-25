@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 from mcp.types import CallToolResult
 
 from code_intel.commands import cli
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness import current, seen
 from code_intel.freshness.ask import up_to_date
-from code_intel.freshness.revisions import graph_dir
+from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.skills import sites
 from code_intel.tests.differential import Repo, build
 from pipeline import file_state
@@ -407,3 +414,125 @@ def test_a_new_text_is_seen_where_a_folder_keeps_its_stamp(told: Repo, monkeypat
     assert again == _say_it(told)
     told.write("docs/new.md", "`rate`\n")
     assert ask() == _say_it(told)
+
+
+class _Work:
+    """What a question does: the rows it reads of files, and the places whose stamp it takes."""
+
+    def __init__(self, patch: pytest.MonkeyPatch, repo: Repo) -> None:
+        self.rows, self.stamps = list[str](), list[str]()
+        query, of_note, of_file = GraphStore.query, seen._stamp, file_state.stamp
+
+        def asked(store: GraphStore, sql: str, parameters: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
+            self.rows += [sql] if "FileWords" in sql or "kind = 'File'" in sql else []
+            return query(store, sql, parameters)
+
+        patch.setattr(GraphStore, "query", asked)
+        patch.setattr(seen, "_stamp", lambda path: self.stamps.append(os.path.relpath(path, repo.path)) or of_note(path))
+        patch.setattr(file_state, "stamp", lambda path: self.stamps.append(os.path.relpath(path, repo.path)) or of_file(path))
+
+    def twice(self) -> list[str]:
+        """The files whose stamp was taken more than once."""
+        return sorted(path for path, n in Counter(self.stamps).items() if n > 1 and not path.startswith((".git", "..", ".code-intel")))
+
+
+def _settle(repo: Repo) -> None:
+    """Every file as if it had been written a while ago: the stamp of a young one proves nothing."""
+    for file in repo.path.rglob("*"):
+        if file.is_file() and not {".git", ".code-intel"} & {*file.parts}:
+            os.utime(file, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+
+
+@pytest.fixture(params=["absolute", "relative"])
+def served(told: Repo, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> tuple[Repo, Callable[..., str]]:
+    """A server that has answered once, over files whose stamps count. It knows its graph by either kind of path."""
+    monkeypatch.setattr(file_state, "CLOCK_TICK_NS", 0)
+    monkeypatch.setattr(seen, "CLOCK_TICK_NS", 0)
+    told.write(
+        "shop/more.py", "class Row:\n    def total(self):\n        return 2\n\n\nclass Col:\n    def total(self):\n        return 3\n"
+    )
+    _settle(told)
+    db = told.path / ".code-intel/graph.db"
+    build(told.path, db, incremental=False)
+    monkeypatch.chdir(told.path)
+    server = create_mcp_server(Path(".code-intel/graph.db") if request.param == "relative" else db, repo_path=told.path)
+
+    def ask(tool: str, symbol: str) -> str:
+        answer = asyncio.run(server.call_tool(tool, {"symbol": symbol}))
+        blocks = answer.content if isinstance(answer, CallToolResult) else answer[0] if isinstance(answer, tuple) else answer
+        return "".join(getattr(block, "text", "") for block in blocks)
+
+    ask("callers", "rate")  # the first after a build compares, and writes the note
+    ask("callers", "rate")
+    return told, ask
+
+
+def test_the_next_question_does_no_work_again(served: tuple[Repo, Callable[..., str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, ask = served
+    with monkeypatch.context() as patch:
+        work = _Work(patch, repo)
+        said = ask("callers", "shop/cart.py:total:Function")  # another name
+        assert "def total" not in said and (work.rows, work.twice()) == ([], [])
+        ask("impact", "shop/cart.py:total:Function")
+        assert work.rows == []
+    with monkeypatch.context() as patch:
+        work = _Work(patch, repo)
+        ask("callers", "shop/cart.py:total:Function")
+        ask("impact", "rate")
+        assert work.rows == []
+
+
+def test_a_name_of_several_symbols_takes_each_stamp_once(served: tuple[Repo, Callable[..., str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, ask = served
+    with monkeypatch.context() as patch:
+        work = _Work(patch, repo)
+        assert "names 3 symbols, each under a heading of its own" in ask("impact", "total")
+        assert "shop/cart.py" in work.stamps and "docs/ask.md" in work.stamps and work.twice() == []
+
+
+def test_a_file_that_a_link_explains_whole_is_not_opened(served: tuple[Repo, Callable[..., str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, ask = served
+    repo.write("shop/uses.py", "import shop.tax\n\n\ndef one():\n    return shop.tax.rate()\n\n\ndef two():\n    return shop.tax.rate()\n")
+    _settle(repo)
+    opened, view_of = list[str](), sites.view_of
+    monkeypatch.setattr(sites, "view_of", lambda root, path, starts: opened.append(path) or view_of(root, path, starts))
+    said = ask("impact", "rate")
+    assert "- `one`:4 -- will break" in said and "shop/uses.py" not in opened and "shop/cart.py" in opened, opened
+
+
+def test_two_questions_at_a_time_share_what_is_kept(served: tuple[Repo, Callable[..., str]]) -> None:
+    repo, _ = served
+    with GraphStore(resolve_graph(repo.path / ".code-intel/graph.db")) as store:
+        store.init_db(read_only=True)
+        made, begin = list[int](), threading.Barrier(2)
+
+        def make() -> object:
+            made.append(1)
+            time.sleep(0.05)
+            return object()
+
+        def ask() -> object:
+            begin.wait()
+            return store.once("one", make)
+
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.submit(ask), pool.submit(ask)
+        assert first.result() is second.result() and made == [1]
+
+
+def test_a_graph_without_revisions_that_is_written_over(told: Repo, tmp_path: Path) -> None:
+    """What was kept of the graph before must not answer for the one that lies there now."""
+    build(told.path, told.path / ".code-intel/graph.db", incremental=False)
+    lone = tmp_path / "lone.db"
+    shutil.copy(resolve_graph(told.path / ".code-intel/graph.db"), lone)
+    server = create_mcp_server(lone, repo_path=told.path)
+
+    def ask() -> str:
+        answer = asyncio.run(server.call_tool("callers", {"symbol": "rate"}))
+        return "".join(getattr(block, "text", "") for block in (answer.content if isinstance(answer, CallToolResult) else answer))
+
+    assert "shop/pay.py" not in ask()
+    told.write("shop/pay.py", "from shop.tax import rate\n\nrate()\n")
+    build(told.path, told.path / ".code-intel/graph.db", incremental=True)
+    lone.write_bytes(resolve_graph(told.path / ".code-intel/graph.db").read_bytes())
+    assert "shop/pay.py" in ask()

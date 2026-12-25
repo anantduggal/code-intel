@@ -19,10 +19,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
+import threading
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
 
@@ -59,6 +60,8 @@ _COLUMNS = {
 }
 #: Every column of a symbol, in the order :meth:`GraphStore.find_node` gives them.
 SYMBOL_COLUMNS = ", ".join(_COLUMNS)
+
+T = TypeVar("T")
 
 _TABLES = (
     f"CREATE TABLE CodeNode (num INTEGER PRIMARY KEY, {', '.join(f'{name} {kind}' for name, kind in _COLUMNS.items())})",
@@ -256,6 +259,8 @@ class GraphStore:
         # dir, and the legacy layout, resolve to themselves.
         self._path = resolve_graph(db_path)
         self.read_only = False
+        self._kept: dict[Hashable, Any] = {}  # see `once`
+        self._making = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._held: _Held | None = None  # for :meth:`update`
 
@@ -310,6 +315,7 @@ class GraphStore:
         if self._conn is not None:
             self._conn.close()
         self._conn = None
+        self._kept.clear()
 
     def __enter__(self) -> GraphStore:
         return self
@@ -333,6 +339,16 @@ class GraphStore:
             raise
 
     # -- asking ---------------------------------------------------------------------------------------------------
+
+    def once(self, what: Hashable, make: Callable[[], T]) -> T:
+        """What is worked out from the rows of a graph is kept while it is open: ``make`` runs once for ``what``, however many ask at a time.
+        Only of one that is open for reading alone, which nobody changes; of another it is made each time."""
+        if not self.read_only:
+            return make()
+        with self._making:
+            if what not in self._kept:
+                self._kept[what] = make()
+            return self._kept[what]
 
     def query(self, sql: str, parameters: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
         """The rows of one question. A parameter that is a list is read with :func:`among`."""
