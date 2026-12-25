@@ -11,9 +11,11 @@ import pytest
 from code_intel.cli_graph.queries import impact_data
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.impact_answer import format_impact_answer
+from code_intel.pr import bases
 from code_intel.pr.commands import failures
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.report import build_report
+from code_intel.review.made_constructor import brings_nothing
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
 from code_intel.tests.test_changed_fields import SPEC, _changed
@@ -2654,6 +2656,17 @@ def test_who_implements_a_method_with_other_parameters_breaks_where_the_compiler
     _, report = _changed(tmp_path, files, "src/price.rs", ("n: i32)", "n: i32, m: i32)"))
     users = _users(report)
     assert users["fill"][0] == "will_break" and users["through"] == ("will_break", "`fill`: it takes 2 arguments now, and this gives 1")
+
+
+def test_what_a_lost_base_brought_is_read_once_and_not_for_each_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It hangs on the class alone, and to read it for each caller was nearly all the time of a report (dateutil c196c1a03)."""
+    asked = []
+    monkeypatch.setattr(bases, "brings_nothing", lambda *of: asked.append(of) or brings_nothing(*of))
+    use = "from shop import Cart\n\n\ndef one(c: Cart):\n    return c, Cart()\n\n\ndef two():\n    return Cart(), Cart()\n"
+    shop = "class Base:\n    n = 1\n\n\nclass Cart(Base):\n    pass\n"
+    _, report = _changed(tmp_path, {"shop.py": shop, "use.py": use}, "shop.py", ("Cart(Base)", "Cart"))
+    assert {row["name"] for row in report["tiers"]["may_not_fit"]} == {"one", "two"}
+    assert len(asked) == 1
 
 
 def test_without_a_change_nobody_is_said_to_break(tmp_path: Path) -> None:
