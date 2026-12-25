@@ -410,6 +410,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a build no longer ends at a `cfg` with about 500 options or more.** Whether two `cfg`s hold together was worked out one option inside the
+  other, as deep as there are options, and Python stops that at a limit.
 - **A server for other machines goes on leaving out what its graph leaves out.** With a change that you hide from git, a server that was
   started on a graph built with `--exclude` told the excluded files, too, once that graph had been updated three times beside it. Where
   a graph that was built with options is deleted meanwhile, with such a change or without one, the server says so and gives no answer until
