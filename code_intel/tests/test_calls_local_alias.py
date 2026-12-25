@@ -250,7 +250,7 @@ HOLDS = {
     "all arguments": ("def f(c, *g):\n    if c:\n        g = net\n    g(1)", {1: "net?"}),
     "two targets": ("g = net\ng, n = tax, 2\ng(1)", {1: "tax"}),
     "two targets from one value": ("g = net\ng, n = xs\ng(1)", {}),
-    "two targets change places": ("g = net\nn = tax\ng, n = n, g\ng(1)\nn(2)", {}),  # what another variable holds is not followed
+    "two targets change places": ("g = net\nn = tax\ng, n = n, g\ng(1)\nn(2)", {1: "net tax"}),
     "one of two": ("g = net if c else tax\ng(1)", {1: "net tax"}),
     "it or another": ("g = net\ng = tax if c else g\ng(1)", {1: "net tax"}),
     "it keeps what it was": ("g = net\ng = g if c else pick\ng(1)", {1: "net pick"}),
