@@ -162,6 +162,8 @@ list is under [Unreleased](#unreleased).
   build again.
 
 ### Added
+- **This page begins with a short version.** What you can do now with the changes of a day, in a few lines and with the command.
+  The full list stays below.
 - **Python: a function that a function gives back is followed.** `make()()`, `make = outer()` and then `make()`, a fixture that gives a function back, `self.make = outer()` and
   then `self.make()`: the call leads to the function that runs, and what it returns has its type. However many functions stand in a row, each giving back what the
   next one gives, the last one is found, and no length of such a row ends a build.
