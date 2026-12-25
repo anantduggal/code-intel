@@ -70,6 +70,23 @@ def test_the_three_answers_name_the_same_symbols(tmp_path):
     assert reply.startswith(f"# Diff Impact ({len(report['changed'])} changed symbols)\n\n*1 changed only in a docstring")
 
 
+def test_a_docstring_alone_is_said_and_nothing_is_looked_for_behind_it(tmp_path):
+    base, head, _ = CASES["a docstring"]
+    report, reply, overlay = _surfaces(tmp_path, base, head)
+    assert reply.startswith("# Diff Impact (1 changed symbols)\n\n*1 changed only in a docstring")
+    assert overlay["affected"] == [] and not any(report["tiers"].values())
+
+
+def test_a_removal_alone_names_who_breaks_in_all_three_answers(tmp_path):
+    """No symbol has changed then: one is gone."""
+    base, head, breaks = CASES["a removed function still used"]
+    report, reply, overlay = _surfaces(tmp_path, base, head)
+    assert report["changed"] == overlay["changed"] == []
+    assert {r["name"] for r in report["tiers"]["will_break"]} == breaks
+    assert {a["name"] for a in overlay["affected"] if TIER_KEYS[a["tier"]] == "will_break" and a["kind"] != "File"} == breaks
+    assert f"**{len(breaks) + report['counts']['importing_files']} symbols affected**" in reply
+
+
 def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
     base = {
         **TWIN,
