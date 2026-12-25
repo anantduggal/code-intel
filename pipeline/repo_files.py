@@ -17,7 +17,9 @@ import contextlib
 import errno
 import functools
 import hashlib
+import importlib
 import io
+import json
 import os
 import stat
 import subprocess
@@ -27,7 +29,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal, ParamSpec, TypeVar
+from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
 from pipeline.scan import Scanner, files_named, leads_out, tracked_files
@@ -110,6 +112,9 @@ class RepoReads:
     )  # by graph path, those read as an earlier build read them, if any did
     python_tests: dict[str, frozenset[str]] = field(default_factory=dict)
     routes: LookedFor = field(default_factory=LookedFor)
+    # by the path of a file, and by the kind of stage: what it took from the text, each by its question with a digest (:class:`Settings`)
+    answers: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
+    names: dict[Path, frozenset[str]] = field(default_factory=dict)  # see `names_of`, by repository
 
     def includes(self, path: str, in_git: bool = True) -> bool:
         return any(notes.asks_whether_exists(path, in_git) for notes in self._all())
@@ -148,6 +153,7 @@ class RepoReads:
             {kind: notes.to_json() for kind, notes in self._by_kind().items()}
             | languages
             | {"python_tests": tests}
+            | {_ANSWERS: {file: _written(answers) for file, answers in sorted(self.answers.items())}}
             | {f"{_LOOKED_IN}{language}": states for language, states in folders.items()}
             | answers
         )
@@ -171,7 +177,20 @@ class RepoReads:
         }
         tests = {project: frozenset(told) for project, told in stored.get("python_tests", {}).items()}
         routes = LookedFor.from_json(stored.get("routes", {}))
-        return cls(links, whole_graph, ts_imports, python, names, projects, languages, folders=folders, python_tests=tests, routes=routes)
+        answers = {file: _answers_in(written) for file, written in stored.get(_ANSWERS, {}).items()}
+        return cls(
+            links,
+            whole_graph,
+            ts_imports,
+            python,
+            names,
+            projects,
+            languages,
+            folders=folders,
+            python_tests=tests,
+            routes=routes,
+            answers=answers,
+        )
 
     def notes(self) -> RepoReads:
         """What was looked for, without what the running build knows of the files: to keep beside a graph in memory."""
@@ -208,14 +227,17 @@ class RepoReads:
             # a language whose phases ran has looked again into every folder that it needs
             folders={each: state for each, state in other.folders.items() if each[0] not in self.languages} | self.folders,
             python_tests={**other.python_tests, **self.python_tests},
+            # a stage that ran has asked again all that it needs
+            answers={file: other.answers.get(file, {}) | self.answers.get(file, {}) for file in other.answers.keys() | self.answers.keys()},
         )
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
-_NAMES, _FOLDERS, _LANGUAGES, _LOOKED_IN = "python_names", "python_folders/", "languages/", "looked_in/"
+_NAMES, _FOLDERS, _LANGUAGES, _LOOKED_IN, _ANSWERS = "python_names", "python_folders/", "languages/", "looked_in/", "answers"
 Kind = Literal["links", "whole_graph", "routes", "ts_imports", "python"]
 _kind: ContextVar[Kind] = ContextVar("kind_of_stage", default="links")
 _language: ContextVar[str | None] = ContextVar("language_done_whole", default=None)
+_answered: ContextVar[bool] = ContextVar("answer_is_noted_itself", default=False)  # inside `python_settings`
 
 
 def noting_reads(build: Callable[P, R]) -> Callable[P, R]:
@@ -257,8 +279,22 @@ whole_graph_stage = _noting_in("whole_graph")
 route_stage = _noting_in("routes")
 #: For a question about TypeScript imports, which an update asks again when a file read for it changes.
 ts_import_lookup = _noting_in("ts_imports")
-#: For a question about how a Python project is installed, of which the notes keep the answer too.
-python_settings = _noting_in("python")
+_in_python = _noting_in("python")
+
+
+def python_settings(function: Callable[P, R]) -> Callable[P, R]:
+    """For a question about how a Python project is installed, of which the notes keep the answer too, whichever stage asks."""
+    noting = _in_python(function)
+
+    @functools.wraps(function)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        token = _answered.set(True)
+        try:
+            return noting(*args, **kwargs)
+        finally:
+            _answered.reset(token)
+
+    return wrapper
 
 
 @contextlib.contextmanager
@@ -315,20 +351,202 @@ def ending_with(root: Path, *endings: str) -> list[Path]:
     return [root / path for path in listed if path.endswith(endings)]
 
 
-def texts_ending_with(root: Path, *endings: str, most: int) -> Iterator[tuple[str, str]]:
-    """(path under *root*, text) of each of those files that has at most *most* bytes. The list holds no file that a link
+class Settings:
+    """A file of the repository that is no source, for a stage that an update runs over the whole graph. It hands out no text: the stage
+    asks it by functions of the text alone, and the build notes a digest of each answer. So a question can ask the same of an edited file,
+    and where all answers are as they were, and nothing else is another, the graph is still right (:func:`says_the_same`). A stage that
+    reads a file in any other way has taken all of it (:func:`read_as_noted`)."""
+
+    def __init__(self, root: Path, path: Path, data: bytes, most: int | None) -> None:
+        self._root, self._path, self._text, self._most = root, path, _decoded(data), most
+
+    def ask(self, question: Callable[Concatenate[str, P], R], *args: P.args, **named: P.kwargs) -> R:
+        """What the *question*, one of :func:`asks`, finds in the text. The arguments are kept beside the graph: numbers, and names of
+        the project's own files and folders, never another piece of the text."""
+        assert _id(question) in _QUESTIONS and not named
+        return self._noted(question, args, lambda: question(self._text, *args, **named))
+
+    def ask_with_names(self, question: Callable[Concatenate[str, frozenset[str], P], R], *args: P.args, **named: P.kwargs) -> R:
+        """The same for one of :func:`asks_with_names`."""
+        assert _id(question) in _QUESTIONS_WITH_NAMES and not named
+        return self._noted(question, (_named(self._root), *args), lambda: question(self._text, names_of(self._root), *args, **named))
+
+    def _noted(self, question: Callable[..., Any], args: tuple[object, ...], answer: Callable[[], R]) -> R:
+        asked = json.dumps([self._most, _id(question), *args])
+        try:
+            found = answer()
+        except Exception as error:
+            _note_answer(self._path, asked, _failed(error))
+            raise
+        _note_answer(self._path, asked, found)
+        return found
+
+
+_QUESTIONS: dict[str, Callable[..., Any]] = {}
+_QUESTIONS_WITH_NAMES: dict[str, Callable[..., Any]] = {}
+#: A stage took all of the text; it left the file out, for it is a link; or, with the most bytes that it takes, for its size
+_ALL_OF_IT, _IS_A_LINK, _TOO_LARGE = "text", "link", "too large"
+
+
+def _id(question: Callable[..., Any]) -> str:
+    return f"{question.__module__}:{question.__qualname__}"
+
+
+def asks(question: Callable[P, R]) -> Callable[P, R]:
+    """Decorator for a function of a module that a file is asked by: it goes by the text and its arguments alone."""
+    _QUESTIONS[_id(question)] = question
+    return question
+
+
+def asks_with_names(question: Callable[P, R]) -> Callable[P, R]:
+    """The same for one that gets the names of the project's files and folders (:func:`names_of`) behind the text. It says nothing of what
+    means none of them. Source files come and go only with an update; with another file more or less an answer can be another one, and is
+    then taken for one."""
+    _QUESTIONS_WITH_NAMES[_id(question)] = question
+    return question
+
+
+def _decoded(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def names_of(root: Path) -> frozenset[str]:
+    """The names of the files and folders of a repository, each up to its first dot."""
+    reads = noted()
+    if root not in reads.names:
+        try:
+            listed = all_files(root)
+        except (subprocess.CalledProcessError, OSError):
+            listed = []
+        reads.names[root] = names_in(listed)
+    return reads.names[root]
+
+
+def names_in(files: Iterable[str]) -> frozenset[str]:
+    return frozenset(map(up_to_a_dot, {part for file in files for part in file.split("/")}))
+
+
+def up_to_a_dot(name: str) -> str:
+    return name.lstrip(".").partition(".")[0]
+
+
+def _named(path: Path) -> str:
+    """By its text: pathlib takes many times as long, and an update asks thousands of times."""
+    root, name = noted().root, os.fspath(path)
+    if root is None or not f"{name}{os.sep}".startswith(top := os.path.join(root, "")):
+        return name
+    return name[len(top) :].replace(os.sep, "/") or "."
+
+
+def _digest(answer: Any) -> str:
+    return hashlib.sha256(answer if isinstance(answer, bytes) else repr(answer).encode(errors="surrogatepass")).hexdigest()[:16]
+
+
+def _failed(error: Exception) -> tuple[str, str]:
+    """What a question that fails has for an answer."""
+    return "failed", type(error).__qualname__
+
+
+def _note_answer(path: Path, question: str, answer: Any) -> None:
+    if (asked := _asked_of(path)) is not None:
+        asked[question] = _digest(answer)
+
+
+def _asked_of(path: Path) -> dict[str, str] | None:
+    """The answers of a file to the running stage; from now on the file is one that the stage opened, though it may ask nothing. None for a
+    stage whose own answers the notes keep, and for one whose file needs a build of the whole graph."""
+    kind = f"{_LANGUAGES}{language}" if (language := _language.get()) is not None else _kind.get()
+    if _build.get() is None or _answered.get() or kind == "links":
+        return None
+    return noted().answers.setdefault(_named(path), {}).setdefault(kind, {})
+
+
+def asks_nothing(root: Path, *endings: str) -> None:
+    """By a stage that would ask the files with one of these endings, and has no question now: no edit of one tells it anything. Where
+    another edit gives it a question, it runs again and asks them all."""
+    for path in ending_with(root, *endings):
+        _asked_of(path)
+
+
+def _written(answers: Mapping[str, Mapping[str, str]]) -> list[str]:
+    return [f"{digest} {kind} {question}" for kind, asked in answers.items() for question, digest in asked.items()]
+
+
+def _answers_in(written: Iterable[str]) -> dict[str, dict[str, str]]:
+    answers: dict[str, dict[str, str]] = {}
+    for digest, kind, question in (row.split(" ", 2) for row in written):
+        answers.setdefault(kind, {})[question] = digest
+    return answers
+
+
+def says_the_same(reads: RepoReads, name: str, data: bytes, names: Callable[[str], frozenset[str]]) -> bool:
+    """Whether a file that stages over the whole graph opened, ``name`` from the top of the repository, answers with this content all that
+    they asked it, as it did. ``names``: those (:func:`names_in`) of the repository in this folder."""
+    stages = reads.answers.get(name)
+    return stages is not None and all(
+        _is_answered(each, digest, data, names) for asked in stages.values() for each, digest in asked.items()
+    )
+
+
+def _is_answered(question: str, digest: str, data: bytes, names: Callable[[str], frozenset[str]]) -> bool:
+    if question in (_ALL_OF_IT, _IS_A_LINK):
+        return question == _ALL_OF_IT and _digest(data) == digest
+    most, name, *args = json.loads(question)
+    if (name == _TOO_LARGE) != (most is not None and len(data) > most):
+        return False
+    if name == _TOO_LARGE:
+        return True
+    module = name.partition(":")[0]
+    if name not in _QUESTIONS and name not in _QUESTIONS_WITH_NAMES and module.startswith("pipeline."):
+        importlib.import_module(module)
+    try:
+        if name in _QUESTIONS:
+            answer = _QUESTIONS[name](_decoded(data), *args)
+        elif name in _QUESTIONS_WITH_NAMES:
+            answer = _QUESTIONS_WITH_NAMES[name](_decoded(data), names(args[0]), *args[1:])
+        else:
+            return False
+    except (OSError, subprocess.CalledProcessError):  # of the repository, which has no list of its files now
+        return False
+    except Exception as error:  # noqa: BLE001 -- the stage hides it, too
+        answer = _failed(error)
+    return _digest(answer) == digest
+
+
+def settings(root: Path, path: Path, most: int | None = 256 * 1024) -> Settings | None:
+    """A file of the repository, to be asked; None where there is none, and for a link and one of more than ``most`` bytes. With no ``most``
+    a link inside the repository is followed."""
+    if not is_file(root, path):  # noted, also when it is missing
+        return None
+    try:
+        if most is not None and path.is_symlink():
+            _note_answer(path, _IS_A_LINK, None)
+            return None
+        return _asked(root, path, most)
+    except OSError:
+        return None
+
+
+def _asked(root: Path, path: Path, most: int | None) -> Settings | None:
+    if most is not None and (len(read_source(path)) if is_left(path) else path.stat().st_size) > most:
+        _note_answer(path, json.dumps([most, _TOO_LARGE]), None)
+        return None
+    if not is_left(path):
+        _take_state(path)
+    _asked_of(path)
+    return Settings(root, path, _read_as_noted(path), most)
+
+
+def settings_ending_with(root: Path, *endings: str, most: int) -> Iterator[tuple[str, Settings]]:
+    """(path under *root*, the file to be asked) of each of those files that has at most *most* bytes. The list holds no file that a link
     takes out of the repository, but one may have become such a link since."""
     for path in ending_with(root, *endings):
         name = path.relative_to(root).as_posix()
         try:
-            if is_left(path):
-                if len(was := read_source(path)) <= most:
-                    yield name, was.decode("utf-8", errors="replace")
-            elif _leads_out(root, name):
+            if not is_left(path) and _leads_out(root, name):
                 is_file(root, path)  # notes it as refused
-            elif path.stat().st_size <= most:
-                _take_state(path)
-                yield name, read_as_noted(path).decode("utf-8", errors="replace")
+            elif (found := _asked(root, path, most)) is not None:
+                yield name, found
         except OSError:  # gone since, not to be read, or a folder: another repository that git holds by its name
             is_file(root, path)
 
@@ -467,8 +685,14 @@ def read_small(root: Path, path: Path, most: int = 256 * 1024) -> str:
 
 
 def read_as_noted(path: Path) -> bytes:
-    """The bytes of a file that :func:`is_file` has just found. Another text than at the first question, or a file that
-    was not there then, is noted as ``MIXED``."""
+    """The bytes of a file that :func:`is_file` has just found, for a stage that takes all of it."""
+    data = _read_as_noted(path)
+    _note_answer(path, _ALL_OF_IT, data)
+    return data
+
+
+def _read_as_noted(path: Path) -> bytes:
+    """Another text than at the first question, or a file that was not there then, is noted as ``MIXED``."""
     if is_left(path):
         return read_source(path)
     states = noted().states

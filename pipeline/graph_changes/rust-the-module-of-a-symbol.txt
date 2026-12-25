@@ -1,0 +1,2 @@
+A symbol of Rust in a module that is written inside a file (`mod tests { .. }`) names that one as its `module`, and one of a program, a test or an
+example the file with which its crate begins (`root`).

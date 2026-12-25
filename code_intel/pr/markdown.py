@@ -11,13 +11,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from code_intel.mcp.formatting import format_places
+from code_intel.mcp.formatting import format_places, users_of_values, with_values
 from code_intel.mcp.tools.impact import tier_limits
 
 MARKER = "<!-- code-intel:pr-report -->"
 GITHUB_LIMIT = 65_000
-TIER_LABEL = {"will_break": "will break", "likely_affected": "likely affected", "may_need_testing": "may need testing"}
-TIER_ICON = {"will_break": "🔴", "likely_affected": "🟡", "may_need_testing": "🔵"}
+TIER_LABEL = {
+    "will_break": "will break",
+    "may_not_fit": "may not fit",
+    "uses_it": "use it directly",
+    "likely_affected": "likely affected",
+    "may_need_testing": "may need testing",
+}
+TIER_ICON = {"will_break": "🔴", "may_not_fit": "🟠", "uses_it": "⚪", "likely_affected": "🟡", "may_need_testing": "🔵"}
 
 
 def _cell(text: Any) -> str:
@@ -87,7 +93,7 @@ def _render(r: dict[str, Any], links: _Links, top: list[str], footer: str, limit
     lines = list(top)
     if r.get("notes"):
         lines += [*(f"> {note}" for note in r["notes"]), ""]
-    if r["changed"] or r.get("removed"):
+    if r["changed"] or r.get("removed") or r.get("fields"):
         for section in _SECTIONS:
             lines += section(r, links, limit)
         if details and r["counts"]["affected"]:
@@ -118,9 +124,11 @@ _FLAGS = (
 def _headline(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     c = r["counts"]
     tiers = " · ".join(f"{TIER_ICON[k]} {c[k]} {TIER_LABEL[k]}" for k in TIER_LABEL)
+    changed = with_values(_n(c["changed"], "changed symbol"), r.get("fields") or [])
+    used = users_of_values(r.get("fields") or [])
     lines = [
-        f"**{_n(c['changed'], 'changed symbol')}** in {_n(c['files'], 'file')} → **{_n(c['affected'], 'dependent')}** "
-        f"({tiers}) · **{_n(c['outside_callers'], 'caller')} outside the diff**"
+        f"**{changed}** in {_n(c['files'], 'file')} → **{_n(c['affected'], 'dependent')}** "
+        f"({tiers}) · **{_n(c['outside_callers'], 'caller')} outside the diff**{f' · **{used}**' if used else ''}"
     ]
     flags = [text.format(c[key]) for key, text in _FLAGS if c.get(key)]
     if flags:
@@ -178,23 +186,25 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     oc = r["outside_callers"]
     if not oc:
         return []
+    why = any(x["why"] for x in oc[:limit])
     rows = [
         [
             f"`{_label(x)}`",
             links.loc(x["file_path"], x["start_line"]),
             format_places(x.get("called_at", [])),
-            f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']]}",
+            f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']] if x['tier'] != 'uses_it' else 'may behave differently'}",
+            *([x["why"]] if why else []),
             ", ".join(f"`{n}`" for n in x["reaches"][:3]),
             x.get("via", ""),
         ]
         for x in oc[:limit]
     ]
     intro = ["#### Callers outside the diff", "", "Code that depends on what changed but that this pull request does not touch:", ""]
-    return _list(intro, ["caller", "where", "at", "tier", "depends on", "via"], rows, len(oc) - limit)
+    return _list(intro, ["caller", "where", "at", "tier", *(["why"] if why else []), "depends on", "via"], rows, len(oc) - limit)
 
 
 def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
-    fields = r.get("fields") or []
+    fields = [x for x in r.get("fields") or [] if x["class"]]  # who reads a constant is no problem by itself: ``diff-impact`` has them
     if not fields:
         return []
     kinds = ("set_at", "read_at", "named_at")
@@ -211,6 +221,8 @@ def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 
 
 def _changed_symbols(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    if not r["changed"]:
+        return []
     changed = sorted(r["changed"], key=lambda s: (-(s.get("callers") or 0), s["file_path"], s["start_line"] or 0))
     rows = [
         [f"`{_label(s)}`", s["kind"], links.loc(s["file_path"], s["start_line"]), s["change"], s.get("callers", 0)] for s in changed[:limit]
@@ -247,16 +259,11 @@ def _tests(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     tests = r["tests"]
     if not tests:
         return ["#### Suggested tests", "", "No test has a direct path to the changed symbols.", ""]
-    shown = tests[:25]
-    return [
-        "#### Suggested tests",
-        "",
-        "```bash",
-        "python -m pytest " + " ".join(shown),
-        "```",
-        *_more(len(tests) - len(shown), "more test files"),
-        "",
-    ]
+    run, by_hand, left_out = (r["test_commands"][key] for key in ("run", "by_hand", "left_out"))
+    lines = ["#### Suggested tests", "", *(["```bash", *run, "```"] if run else [])]
+    if by_hand:  # no runner of this language is known
+        lines += [*([""] if run else []), f"Test files to run by hand: {', '.join(f'`{path}`' for path in by_hand)}"]
+    return [*lines, *_more(left_out, "more test files"), ""]
 
 
 # the comment's sections, in order (the details block is added after them when asked for and there is room)
@@ -278,7 +285,7 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
 def _every_dependent(r: dict[str, Any], links: _Links) -> list[str]:
     """Every dependent by tier, 50 a tier or more (``tier_limits``): the details block, the first thing dropped when the comment is too long."""
     lines = ["<details><summary>Every dependent, by tier</summary>", ""]
-    limits = tier_limits(50, len(r["tiers"]["will_break"]))
+    limits = tier_limits(50, sum(len(r["tiers"][tier]) for tier in ("will_break", "may_not_fit", "uses_it")))
     for (key, tier_label), most in zip(TIER_LABEL.items(), limits, strict=True):
         tier = r["tiers"][key]
         if tier:

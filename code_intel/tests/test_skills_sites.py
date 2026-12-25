@@ -120,7 +120,8 @@ def test_the_links_into_a_name_are_found_by_the_symbols_that_have_it(
     monkeypatch.setattr(GraphStore, "query", noted)
     find_sites(adapter, CART_TOTAL, shop[0])
     of_links = [query(adapter, f"EXPLAIN QUERY PLAN {sql}", given) for sql, given in asked if " Link " in sql]
-    assert of_links and all(any("links_into (target=?" in step for *_, step in plan) for plan in of_links)
+    by_index = ("SEARCH r USING INDEX links_into (target=?", "SEARCH r USING PRIMARY KEY (source=?")  # into some symbols, or out of them
+    assert of_links and all(any(step.startswith(by_index) for *_, step in plan) for plan in of_links)
 
 
 def class_at(sites: Sites, path: str, line: int) -> str:
@@ -627,11 +628,12 @@ def test_a_submodule_is_searched_with_the_repository(tmp_path: Path) -> None:
     assert [m.path for m in search(tmp_path, ["total"])] == ["vendor/sums/a.py"]
 
 
-def test_a_file_too_big_to_hold_gives_each_line_with_the_text_around(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_file_too_big_to_hold_gives_each_place_with_the_text_around(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(source, "MAX_FILE_BYTES", 100)
     (tmp_path / "data.js").write_text("é = 1\n" + "x" * 5_000 + " total(1) total(2)" + "y" * 5_000 + "\n\nsubtotal\ntotal")
-    first, last = search(tmp_path, ["total"])
-    assert (first.line, first.text[first.col :][:8], last.line, last.text) == (2, "total(1)", 5, "total") and len(first.text) < 2_000
+    *both, last = search(tmp_path, ["total"])  # all of the file can be one line
+    assert [(m.line, m.text[m.col :][:8]) for m in both] == [(2, "total(1)"), (2, "total(2)")] and (last.line, last.text) == (5, "total")
+    assert len(both[0].text) < 2_000
 
 
 def test_a_piece_of_a_word_is_found_in_any_case_and_in_a_file_too_big_to_hold_as_in_a_small_one(

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import heapq
 import itertools
 import mmap
 import os
@@ -62,7 +63,10 @@ MAX_FILE_BYTES = 2_000_000
 _STAGED = re.compile(r"\d{6} [0-9a-f]+ [0-3]\t")  # what ``git ls-files --stage`` puts before a path that git holds
 _SUBMODULE = "160000"  # its mode for a submodule
 _AROUND = 200  # bytes of a big file's line shown on each side of a match
+_ABOVE = 4_000  # characters above a line that a match begins: whether the line goes on from there
+_IN_A_WORD = re.compile(rb"\w")
 _PART = 1_000_000  # bytes of a big file that are held at one time
+_AS = re.compile(r"\s+as\s+(\w+)")
 _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|export\s+\*|use\s|#include\b|require\()")
 #: What the line of an import has that names a module: ``"a/set"`` alone or behind a name of its own, ``from "a/set"``.
 _IMPORTS_FROM = {
@@ -72,6 +76,7 @@ _IMPORTS_FROM = {
 # Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows; a
 # ``/*`` only when it is not closed again on the line (``/* a */ total()`` is code).
 _COMMENT_LINE = re.compile(r"^\s*(//|/\*(?!.*\*/)|<!--|(#|--|\*)(\s|$)|\*/)")
+_DIRECTIVE = re.compile(r"\s*#\s*(?:define|undef|include|if|ifdef|ifndef|elif|else|endif)\b")
 _DEFINING_KEYWORDS = frozenset({"def", "class", "func", "fn", "fun", "function", "interface", "type", "struct", "enum", "trait"})
 _GO_RECEIVER = re.compile(r"\bfunc\s*\(")
 _CALL_AFTER = re.compile(r"\s*(?:(?:!\s*)?\(|(<))")  # name( / name!( (a Rust macro) / name<T>(, whose end `use_shape` looks up
@@ -99,6 +104,7 @@ class Match:
     col: int
     text: str  # the whole line
     name: str  # which searched name matched
+    above: str = field(default="", compare=False, repr=False)  # the last text before the line, where nothing stands before the match on it
 
 
 class Span(NamedTuple):
@@ -120,12 +126,11 @@ class Shape(Enum):
 def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None) -> list[Match]:
     """Every whole-word match of any of ``names`` in the text files under ``root``, or in these ``files`` of it alone, in line order."""
     spelled = [n.encode() for n in names]
-    pattern = re.compile(rb"(?<!\w)(" + b"|".join(re.escape(n) for n in spelled) + rb")(?!\w)")
     out: list[Match] = []
     for rel in source_files(root) if files is None else files:
         source = _read(f"{root}/{rel}")
         if source is None:
-            out.extend(_in_big_file(root, rel, functools.partial(_first_on_each_line, spelled, pattern)))
+            out.extend(_in_big_file(root, rel, functools.partial(_each_whole, spelled)))
         elif any(name in source for name in spelled):  # most files hold none: they are not decoded
             text = source.decode("utf-8", errors="replace")
             also = also_in_a_name(as_text_says(rel, text))
@@ -180,7 +185,8 @@ def _in_text(rel: str, text: str, places: Iterable[tuple[int, str]]) -> Iterator
                 number, start = number + text.count("\n", start, begins), begins
             end = found if (found := text.find("\n", at)) != -1 else len(text)
             line = text[start:end]
-        yield Match(rel, number, at - start, line, name)
+        begins = at - start <= _AROUND and not line[: at - start].strip()
+        yield Match(rel, number, at - start, line, name, text[max(start - _ABOVE, 0) : start] if begins else "")
 
 
 def is_a_comment_line(line: str) -> bool:
@@ -220,12 +226,17 @@ def _words(text: str, name: str, also: str = "") -> Iterator[int]:
         at = text.find(name, end)
 
 
-def _first_on_each_line(names: Sequence[bytes], pattern: re.Pattern[bytes], data: mmap.mmap) -> Iterator[tuple[int, int]]:
-    """Where a big file has one of these names, once a line."""
-    at = 0 if any(data.find(name) != -1 for name in names) else -1
-    while at != -1 and (m := pattern.search(data, at)) is not None:
-        yield m.start(), m.end()
-        at = data.find(b"\n", m.end())
+def _each_whole(names: Sequence[bytes], data: mmap.mmap) -> Iterator[tuple[int, int]]:
+    """Where a big file has these names as whole words, in the order of the file. All of it can be one line: the first of a line is not enough."""
+
+    def of(name: bytes) -> Iterator[tuple[int, int]]:
+        end = 0
+        while (at := data.find(name, end)) != -1:
+            end = at + len(name)
+            if _IN_A_WORD.search(data[max(at - 1, 0) : at] + data[end : end + 1]) is None:
+                yield at, end
+
+    return heapq.merge(*map(of, names))
 
 
 def _part_by_part(words: Sequence[bytes], data: mmap.mmap) -> Iterator[tuple[int, int]]:
@@ -244,15 +255,15 @@ def _in_big_file(root: Path, rel: str, places: Callable[[mmap.mmap], Iterator[tu
         if path.stat().st_size <= MAX_FILE_BYTES:
             return  # it cannot be read now
         with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            number, counted = 1, 0
+            number, begins, seen = 1, 0, 0  # of the line that was last looked at, and how far: a line can be as long as the file
             for first, last in places(data) if b"\0" not in data[:8192] else ():
-                while (end := data.find(b"\n", counted, first)) != -1:
-                    number, counted = number + 1, end + 1
-                stop = data.find(b"\n", last)
-                stop = len(data) if stop == -1 else stop
-                before = data[max(counted, first - _AROUND) : first].decode("utf-8", errors="replace")
-                after = data[first : min(stop, last + _AROUND)].decode("utf-8", errors="replace")
-                yield Match(rel, number, len(before), before + after, data[first:last].decode())
+                while (end := data.find(b"\n", seen, first)) != -1:
+                    number, begins, seen = number + 1, end + 1, end + 1
+                seen, stop = first, data.find(b"\n", last, last + _AROUND)
+                before = data[max(begins, first - _AROUND) : first].decode("utf-8", errors="replace")
+                above = "" if before.strip() else data[max(begins - _ABOVE, 0) : begins].decode("utf-8", errors="replace")
+                after = data[first : stop if stop != -1 else last + _AROUND].decode("utf-8", errors="replace")
+                yield Match(rel, number, len(before), before + after, data[first:last].decode(), above)
     except OSError:
         return
 
@@ -422,12 +433,30 @@ def receiver(m: Match) -> str:
     return m.text[_line(m.text).last(r"[^\w.()\[\]]", dot) + 1 : dot] if dot >= 0 and m.text[dot] == "." else ""
 
 
+def is_bare(m: Match) -> bool:
+    """Whether the name is looked up on nothing: neither ``gone.Load`` nor Rust's ``gone::Load``."""
+    return m.text[m.col - 1 : m.col] != "." and m.text[max(m.col - 2, 0) : m.col] != "::"
+
+
 @functools.lru_cache(maxsize=64)  # one literal can hold thousands of matches
-def names_itself(literal: str, name: str) -> bool:
+def names_itself(literal: str, name: str, *, in_go: bool = False) -> bool:
     """A string literal that IS the name (``"total"``, ``"pkg.mod.total"``, ``"mod:total"``), as getattr, registries
-    and config keys spell it."""
+    and config keys spell it. ``in_go``: there an address asks for what is exported, as gRPC does with ``"/shop.Till/Pay"``. With a small
+    letter it is that of a package, ``"example.com/kit/sort"``; what Go tells of such a function, in a stack, has a dot before the name."""
     v = literal.strip()
-    return v == name or v.endswith(("." + name, ":" + name, "/" + name))
+    return v == name or v.endswith(("." + name, ":" + name)) or (v.endswith("/" + name) and not (in_go and not name[0].isupper()))
+
+
+def is_commented(m: Match) -> bool:
+    """Whether the match is in a comment of an assembler file, where ``//`` and ``/*`` begin one anywhere on a line, and ``#`` at its start, but
+    for a line of C's preprocessor: ``# define TRAP call on_trap``."""
+    line = _line(m.text)
+    return (line.is_comment and not _DIRECTIVE.match(m.text)) or line.in_comment(m.col, _QUOTES[""])
+
+
+def is_in_a_text(line: str, col: int) -> bool:
+    """Whether a text in double quotes is open at this place of the line."""
+    return _line(line).in_quotes('"', col)
 
 
 def runs_as_text(m: Match) -> bool:
@@ -579,7 +608,7 @@ class LineView:
     def import_alias(self, m: Match) -> str | None:
         """On an import line, ``y`` when ``<name> as y`` stands at the match; otherwise None. ``default`` is none: JavaScript
         reserves the word (ECMA-262, 12.7.2), so what is exported as that has another name where it is used."""
-        alias = re.compile(re.escape(m.name) + r"\s+as\s+(\w+)").match(m.text, m.col)
+        alias = _AS.match(m.text, m.col + len(m.name))
         if alias is None or alias.group(1) == "default" or not (self.imports(m) or self.stands(m) is Stands.IMPORT):
             return None
         return alias.group(1)

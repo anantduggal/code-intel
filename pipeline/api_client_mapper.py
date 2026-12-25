@@ -23,6 +23,7 @@ from code_intel.constants import (
     INSIDE,
     LOADED_BY_TESTS,
     LOADS,
+    OBJECTS_READ,
     SENDS,
     SET_BASES,
     UNLISTED_CLIENTS,
@@ -42,7 +43,8 @@ logger = logging.getLogger(__name__)
 TIER = "request"  # of the CALLS links drawn here
 THROUGH = "through"  # the function of the project that sends a request for the call that is noted
 
-_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, BASES_GIVEN, UNREAD_REQUESTS)
+_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, BASES_GIVEN, UNREAD_REQUESTS, OBJECTS_READ)
+OF_REQUESTS = (OBJECTS_READ, UNREAD_REQUESTS)  # those that go with the requests of a file, which such an edit can change as well
 ASKED_ANEW = (GIVEN, ASKED_OF_SETTINGS)  # those that an edit in another file can change (`ts_given.Given.finish`)
 _FRONTEND = "frontend/"  # where the TS stages put a frontend beside the repository
 _COMPUTED = ":param"  # a computed part of an address, as url_path shows it
@@ -118,13 +120,18 @@ def place_requests(
 ) -> None:
     """Make the APICall nodes of *files* (None: of all) exactly *requests*. *notes* is what each File node has to say of its
     file, by the keys in ``_NOTES``: file -> value."""
+    put_requests(graph, files, requests)
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE and (files is None or node.file_path in files):
+            _put_notes(node, {key: notes[key][node.file_path] for key in _NOTES if node.file_path in notes.get(key, ())})
+
+
+def put_requests(graph: KnowledgeGraph, files: Collection[str] | None, requests: Iterable[Request]) -> None:
+    """The nodes alone: what else the files have to say stays."""
     graph.remove_nodes({n.id for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and (files is None or n.file_path in files)})
     for request in requests:
         if files is None or request.file in files:
             graph.add_node(_node(request))
-    for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and (files is None or node.file_path in files):
-            _put_notes(node, {key: notes[key][node.file_path] for key in _NOTES if node.file_path in notes.get(key, ())})
 
 
 def put_notes(node: Node, notes: Mapping[str, object]) -> None:

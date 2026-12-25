@@ -12,7 +12,7 @@ from itertools import chain
 from typing import TYPE_CHECKING
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import joined_places
+from code_intel.graph import joined_places, without_the_name
 from code_intel.models import Edge, Node
 from pipeline.languages.engine import text
 from pipeline.languages.go_build import meant
@@ -123,6 +123,7 @@ class Uses:
                 "source_line": lines[0],
                 "lines": lines,
                 "places": joined_places(((*at, sure) for at, sure in places.items()), below=surest),
+                **(without_the_name(places) if kind == EdgeType.WRITES else {}),
             }
             metadata = {**where, "language": "go", "resolution_tier": MEMBER_TIER, **says}
             self.w.graph.add_edge(Edge(source_id=user, target_id=target, type=kind, confidence=surest, metadata=metadata))
@@ -220,6 +221,8 @@ class Uses:
             value = _inner(part(element, "value") if key is not None else element)
             if isinstance(shape, StructOf):
                 name = text(key, self.w.src) if key is not None else shape.fields[i][0] if i < len(shape.fields) else ""
+                if key is not None:
+                    self.w.of_a_library.key(t, _inner(key))
                 if (member := self._field(t, name)) is not None:  # of an embedded type, too, since Go 1.27
                     self._say(user, member, EdgeType.WRITES, value, _inner(key) if key is not None else None, value=value)
                 inner = self.p.member_type(t, name, self.w.gf) if isinstance(t, TypeRef) else dict(shape.fields).get(name)

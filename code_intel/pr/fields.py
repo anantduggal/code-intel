@@ -1,23 +1,30 @@
-"""Which fields of a class, a struct, an interface or an enum a diff changed, who sets and reads them, and the code that names them.
+"""Which fields of a class, a struct, an interface or an enum a diff changed, and which constants and variables of a file have another value
+now; who sets and reads them, and the code that names them.
 
 Where the graph has the field, its links say who sets it and who reads it. The search answers beside them, and alone for a field that the
 graph has not (one that the diff removed, one of a language whose fields are no symbols): every other place where code has the field's
 name. A name proves nothing, another class may have a field of that name. None of all these places is in a tier.
+
+``TIMEOUT = BASE * 2`` has another value, too, when ``BASE`` has: who reads a constant that is made from a changed one is named through it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import CONFIDENT
+from code_intel.graph import CONFIDENT, Place
+from code_intel.mcp.tools.impact import places_between
 from code_intel.mcp.tools.users import users_of
 from code_intel.models import Node
 from code_intel.pr.diff import symbols_in_files
+from code_intel.review.checks import qual_of
+from code_intel.review.file_values import VALUE_KINDS, Value, file_values
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import _related
 from code_intel.review.scratch import ScratchDir
@@ -32,16 +39,43 @@ from pipeline.scan import read_file
 #: The classes of a hit that can be the field: not a definition, an import, prose, or a call that the graph links to another
 #: symbol of the name.
 _USES = frozenset({"reference", "unresolved-call", "name-string"})
+ValuesIn = Callable[
+    [str], list[tuple[dict[str, Any], Value]]
+]  # by file its constants and variables, each as the graph has it and what it is set to
 
 
-def changed_fields(adapter: Any, repo: Path, diff: Diff, touched: list[TouchedSymbol], in_graph: set[str]) -> list[dict[str, Any]]:
+def changed_fields(
+    adapter: Any,
+    repo: Path,
+    diff: Diff,
+    touched: list[TouchedSymbol],
+    in_graph: set[str],
+    values: list[Node],
+    new_values: list[Node],
+) -> list[dict[str, Any]]:
     """The report's ``fields`` section: for each changed field its class, what became of it (``added``, ``removed``,
     ``changed``, ``moved``), ``set_at`` and ``read_at``, the places by file that the graph has links for (None where it does not have the
-    field), and ``named_at``, the other places of its name."""
+    field), and ``named_at``, the other places of its name. Behind them the *values*, the constants and variables of a file that have
+    another one now. These have no ``class``; a place in ``read_at`` can read a constant that is made from one of them, and names it
+    (``through``); ``used_by`` has the ids of who reads or sets any of these. Their names are not searched for: the graph has a link from
+    who reads one, and another thing of its name says nothing. One of the *new_values* is there only where a line that the diff did not
+    bring reads it: that one had another value before, by an import, or from another file of its package."""
     owners = [t for t in touched if t.fields and t.node.id in in_graph]
+    source_of = cache(lambda path: read_file(repo, path) if diff.head == WORKTREE else read_blob(repo, diff.head, path))
+
+    @cache
+    def values_in(path: str) -> list[tuple[dict[str, Any], Value]]:
+        source, rows = source_of(path), symbols_in_files(adapter, [path], VALUE_KINDS)
+        own = {qual_of(row["id"]): (row["name"], row["start_line"] or 0) for row in rows}
+        found = file_values(path, source, own) if source is not None else {}
+        return [(row, found[name]) for row in rows if (name := qual_of(row["id"])) in found]
+
+    of_files = [_changed_value(adapter, n, "changed", values_in) for n in values]
+    of_files += [_changed_value(adapter, n, "added", values_in) for n in _read_before(adapter, new_values, diff)]
     names = sorted({_word(f.name) for t in owners for f in t.fields})
     if not names:
-        return []
+        return of_files
+    out = []
     hits: dict[str, dict[str, dict[int, str]]] = {}
     with _new_side(repo, diff, names) as root:
         found = find_sites(
@@ -51,14 +85,11 @@ def changed_fields(adapter: Any, repo: Path, diff: Diff, touched: list[TouchedSy
             if hit.cls in _USES:
                 hits.setdefault(hit.name, {}).setdefault(hit.path, {})[hit.line] = hit.code
         texts = {hit.path: (read_file(root, hit.path) or b"").decode("utf-8", "replace") for hit in found.hits if not suffix(hit.path)}
-    out = []
     for t in owners:
         for f in t.fields:
             at = _related(hits.get(_word(f.name), {}), t.node, texts.__getitem__)
             own = {(t.node.file_path, line) for line in t.field_lines.get(f.name, ())}
             set_at, read_at = _linked(adapter, t.node, f.name)
-            own |= {(ref["file_path"], line) for ref in (*(set_at or ()), *(read_at or ())) for line in ref["lines"]}
-            places = [{"file_path": p, "lines": sorted(ln for ln in lines if (p, ln) not in own)} for p, lines in sorted(at.items())]
             out.append(
                 {
                     "name": f.name,
@@ -69,10 +100,74 @@ def changed_fields(adapter: Any, repo: Path, diff: Diff, touched: list[TouchedSy
                     "start_line": t.node.start_line,
                     "set_at": set_at,
                     "read_at": read_at,
-                    "named_at": [p for p in places if p["lines"]],
+                    "named_at": _others(at, own, set_at, read_at),
                 }
             )
-    return out
+    return out + of_files
+
+
+def _others(at: dict[str, Any], own: set[tuple[str, int]], *linked: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Of the places that name it those that are neither its declaration nor *linked* to it."""
+    known = own | {(ref["file_path"], line) for refs in linked for ref in refs or () for line in ref["lines"]}
+    places = [{"file_path": p, "lines": sorted(ln for ln in lines if (p, ln) not in known)} for p, lines in sorted(at.items())]
+    return [p for p in places if p["lines"]]
+
+
+def _read_before(adapter: Any, new_values: list[Node], diff: Diff) -> Iterator[Node]:
+    """Of the constants that are new in their file those that a line reads or sets which the diff did not bring."""
+    brought = {f.new_path: f.added_lines for f in diff.files if f.new_path}
+    at: dict[str, set[tuple[str, int]]] = {n.id: set() for n in new_values}
+    for (user, target, via), places in places_between(adapter, at).items():
+        at[target] |= {(user.partition(":")[0], line) for line, *_ in places if via != EdgeType.IMPORTS}
+    for n in new_values:
+        if any(line not in brought.get(path, ()) for path, line in at[n.id]):
+            yield n
+
+
+def _changed_value(adapter: Any, node: Node, change: str, values_in: ValuesIn) -> dict[str, Any]:
+    set_at: list[dict[str, Any]] | None = None  # a graph from before does not have it
+    read_at: list[dict[str, Any]] | None = None
+    used_by: set[str] = set()
+    level = {node.id: node.name} if adapter.find_node(node.id) is not None else {}
+    seen = set(level)
+    while level:
+        made: dict[str, str] = {}
+        for one, name in level.items():
+            rows = [row for part in users_of(adapter, one, []) for row in part if row["via"] != EdgeType.IMPORTS]
+            reading = [row for row in rows if row["via"] != EdgeType.WRITES]
+            used_by |= {row["id"] for row in rows if row["kind"] != NodeKind.FILE}
+            made |= {row["id"]: row["name"] for row in _made_there(reading, name, values_in) if row["id"] not in seen}
+            if one == node.id:
+                set_at, read_at = _places([row for row in rows if row["via"] == EdgeType.WRITES]), []
+            read_at = [*(read_at or ()), *(ref if one == node.id else {**ref, "through": name} for ref in _places(reading))]
+        seen |= made.keys()
+        level = dict(sorted(made.items()))
+    return {
+        "name": ".".join([*qual_of(node.id).split(".")[:-1], node.name]),  # ``Order.MAX`` of a constant that belongs to a type
+        "change": change,
+        "class": "",
+        "class_id": None,
+        "file_path": node.file_path,
+        "start_line": node.start_line,
+        "set_at": set_at,
+        "read_at": read_at,
+        "named_at": [],
+        "used_by": sorted(used_by),
+    }
+
+
+def _made_there(reading: list[dict[str, Any]], name: str, values_in: ValuesIn) -> Iterator[dict[str, Any]]:
+    """The constants and variables of a file whose value has one of these uses of *name* in it. The link comes from them or from their
+    file, and its place has a column where the language gives one."""
+    at: dict[str, list[Place]] = {}
+    for row in reading:
+        if row["kind"] == NodeKind.FILE or row["kind"] in VALUE_KINDS:
+            at.setdefault(row["file_path"], []).extend(row["places"])
+    for path, places in sorted(at.items()):
+        exact, by_line = {(p[0], p[1]) for p in places if len(p) > 1}, {p[0] for p in places if len(p) == 1}
+        for row, value in values_in(path):
+            if any((line, column) in exact or (line in by_line and text == name) for line, column, text in value.made_from):
+                yield row
 
 
 def _linked(adapter: Any, owner: Node, name: str) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
@@ -82,17 +177,15 @@ def _linked(adapter: Any, owner: Node, name: str) -> tuple[list[dict[str, Any]] 
     if adapter.find_node(field) is None:
         return None, None
     users, _ = users_of(adapter, field, [])
+    set_at, read_at = (_places([user for user in users if user["via"] == via]) for via in (EdgeType.WRITES, EdgeType.READS))
+    return set_at, read_at
 
-    def places(via: str) -> list[dict[str, Any]]:
-        at: dict[tuple[bool, str], set[int]] = {}
-        for user in users:
-            if user["via"] == via:
-                at.setdefault((user["confidence"] < CONFIDENT, user["file_path"]), set()).update(line for line, *_ in user["places"])
-        return [
-            {"file_path": path, "lines": sorted(lines), "possible": possible} for (possible, path), lines in sorted(at.items()) if lines
-        ]
 
-    return places(EdgeType.WRITES), places(EdgeType.READS)
+def _places(users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    at: dict[tuple[bool, str], set[int]] = {}
+    for user in users:
+        at.setdefault((user["confidence"] < CONFIDENT, user["file_path"]), set()).update(line for line, *_ in user["places"])
+    return [{"file_path": path, "lines": sorted(lines), "possible": possible} for (possible, path), lines in sorted(at.items()) if lines]
 
 
 def members_apart(adapter: Any, touched: list[TouchedSymbol]) -> list[TouchedSymbol]:
@@ -110,7 +203,9 @@ def members_apart(adapter: Any, touched: list[TouchedSymbol]) -> list[TouchedSym
         for f, method in own.items():
             if method is not None:
                 change = {"added": "added", "moved": "text"}.get(f.change, "modified")
-                out.append(TouchedSymbol(method, change, len(t.field_lines.get(f.name, ()))))
+                differs = t.fields_differ.get(f.name)
+                before = replace(t.before, id=method.id, name=method.name, kind=NodeKind.METHOD) if t.before is not None else None
+                out.append(TouchedSymbol(method, change, len(t.field_lines.get(f.name, ())), differs=differs, before=before))
     return out
 
 

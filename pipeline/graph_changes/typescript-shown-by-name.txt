@@ -1,0 +1,1 @@
+Of what a TypeScript or JavaScript file shows to others its File node keeps a digest and the names by statement (`shown`), as a Python file does.

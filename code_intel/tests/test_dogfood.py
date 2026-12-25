@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -52,3 +53,32 @@ def test_a_failed_build_is_reported_where_the_base_is_missing_too(git_repo, tmp_
     report = tmp_path / "report.md"
     assert dogfood.main(["--repo", str(repo.path), "--base", "no-such-branch", "--summary", str(report)]) == 1
     assert "**Full build failed** (exit 3)" in report.read_text() and "no room" in report.read_text()
+
+
+def test_the_base_is_built_while_the_other_build_sets_gits_variables(git_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = git_repo("shop")
+    repo.write("cart.py", "")
+    repo.commit("initial shop")
+    dogfood = _dogfood()
+    half_set, over = threading.Event(), threading.Event()
+    base_build, ended = dogfood._build_base, []
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+
+    def full(*_, **__):
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")  # and not yet its GIT_CONFIG_KEY_0
+        half_set.set()
+        over.wait(60)
+        monkeypatch.delenv("GIT_CONFIG_COUNT")
+        return 3, "", 0.0
+
+    def base(*args):
+        half_set.wait(60)
+        try:
+            ended.append(base_build(*args)[0])
+        finally:
+            over.set()
+
+    monkeypatch.setattr(dogfood, "_build", full)
+    monkeypatch.setattr(dogfood, "_build_base", base)
+    dogfood.main(["--repo", str(repo.path), "--base", "HEAD", "--summary", str(tmp_path / "report.md")])
+    assert ended == [0]

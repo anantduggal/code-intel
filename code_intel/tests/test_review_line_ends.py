@@ -31,7 +31,6 @@ CUTS = {
     "peers.py": (1, "the first line of a docstring"),
     "render.py": (1, "a text of the review itself"),
     "sandbox.py": (1, GIT),
-    "snapshot.py": (1, GIT),
 }
 #: File -> how many texts with three backticks it has: these read a fence, none writes one. A docstring counts, too.
 FENCES = {"describe.py": (1, "takes code out of the text of a pull request"), "llm.py": (1, "reads the answer of a model")}

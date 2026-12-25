@@ -164,7 +164,7 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
     steps = run_replay(
         tmp_path,
         [
-            ("a loose folder", first),
+            ("a loose folder", lambda repo: repo.write("notes.txt", "nothing of the graph's\n")),
             ("it becomes a package", lambda repo: repo.write("x/till/__init__.py", "")),
             ("the settings name it", lambda repo: repo.write("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = ["x"]\n')),
             ("a project has its own", lambda repo: put(repo, "b/src/")),
@@ -172,6 +172,8 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
             ("no more", gone),
             ("the top has an empty one", lambda repo: repo.write("till/__init__.py", "")),
         ],
+        initial_files={},
+        start=[first],
     )
 
     def linked(graph: KnowledgeGraph, user: str) -> dict[str, float]:

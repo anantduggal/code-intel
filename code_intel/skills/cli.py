@@ -33,6 +33,9 @@ from code_intel.freshness.ask import from_the_code_as_it_is
     default=False,
     help="SYMBOL is a plain word, not a graph symbol (a flag key, a config key, a name in another language)",
 )
+@click.option(
+    "--beside", is_flag=True, default=False, help="Only the lines in settings, scripts and pages, every one, whatever they mean by the word"
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
 @from_the_code_as_it_is
 def sites(
@@ -44,6 +47,7 @@ def sites(
     db: str,
     repo: str,
     name_only: bool,
+    beside: bool,
     as_json: bool,
 ) -> None:
     """Every use of SYMBOL: the graph's call edges joined with a word search of the source, every hit classified.
@@ -56,11 +60,21 @@ def sites(
     from code_intel.cli_graph.commands import _emit_json, _resolve_or_exit, open_graph
     from code_intel.skills.report import render
     from code_intel.skills.sites import Mounts, find_sites
+    from pipeline.doc_paths import is_docs
 
     adapter = open_graph(db)
     node_id = f"name:{symbol}" if name_only else _resolve_or_exit(adapter, symbol, pick, as_json)
     root = Path(repo).resolve()
     result = find_sites(adapter, node_id, root, aliases=list(aliases), mounts=Mounts.of(Path(db), root))
+    if beside:
+        lines = sorted({(m.path, m.line, m.text.strip()[:200]) for m in result.beside if not is_docs(m.path)})
+        if as_json:
+            _emit_json([dict(zip(("path", "line", "text"), one, strict=True)) for one in lines])
+        else:
+            click.echo(
+                "\n".join(f"{path}:{line} | {text}" for path, line, text in lines) or f"No line there has the word {result.target.name!r}."
+            )
+        return
     if as_json:
         _emit_json(result.as_dict())
         return

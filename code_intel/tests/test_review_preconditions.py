@@ -4,83 +4,95 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-import pytest
-
 from code_intel.review.crosscheck import _sites, crosscheck, recheck, unchecked
 from code_intel.review.engine import review
 from code_intel.review.issues import Issue
 from code_intel.review.llm import issues_prompt
 
 
-def _input(git_repo, body, *, name="_decode", condition="none", param="value", extra="", decoration=""):
+def _inputs(git_repo, cases):
+    """One change of a function for each of the *cases* (the body of its caller, and what is claimed of its input), each in a
+    package of its own: the issue of each and what is known of its callers, and the review."""
     repo = git_repo("reader")
-    repo.write("reader/__init__.py", "")
-    prefix = f"{decoration}def {name}(value):\n"
-    repo.write("reader/conversion.py", prefix + "    return value\n" + extra)
-    repo.write("reader/api.py", f"from reader.conversion import {name}\n\ndef parse(raw):\n" + body.replace("_decode", name))
-    repo.commit("base")
-    repo.write("reader/conversion.py", prefix + "    return value.strip()\n" + extra)
-    repo.commit("strip inputs")
+    cases = [
+        (f"reader_{n}", body, {"name": "_decode", "condition": "none", "param": "value", "extra": "", "decoration": ""} | how)
+        for n, (body, how) in enumerate(cases)
+    ]
+    for does in ("value", "value.strip()"):
+        for folder, body, how in cases:
+            repo.write(f"{folder}/__init__.py", "")
+            repo.write(f"{folder}/conversion.py", f"{how['decoration']}def {how['name']}(value):\n    return {does}\n{how['extra']}")
+            uses = f"from {folder}.conversion import {how['name']}\n\ndef parse(raw):\n" + body.replace("_decode", how["name"])
+            repo.write(f"{folder}/api.py", uses)
+        repo.commit("strip inputs")
     report = review(repo.path, "HEAD~1..HEAD")
-    claim = {"parameter": param, "condition": condition}
-    issue = Issue("major", "reader/conversion.py", prefix.count("\n") + 1, "Input fails", symbol=name, input_claim=claim)
-    view = _sites(report, issue)
-    assert view is not None
-    result = unchecked(report, [issue], "disabled")
-    assert result.kept == [issue] and result.unreachable == int(bool(view.reason))
-    assert ("UNREACHABLE INPUT" in issue.why) == bool(view.reason)
-    return issue, view, report, repo.path
+    found = []
+    for folder, _, how in cases:
+        claim = {"parameter": how["param"], "condition": how["condition"]}
+        line = how["decoration"].count("\n") + 2
+        issue = Issue("major", f"{folder}/conversion.py", line, "Input fails", symbol=how["name"], input_claim=claim)
+        view = _sites(report, issue)
+        assert view is not None
+        result = unchecked(report, [issue], "disabled")
+        assert result.kept == [issue] and result.unreachable == int(bool(view.reason))
+        assert ("UNREACHABLE INPUT" in issue.why) == bool(view.reason)
+        found.append((issue, view))
+    return found, report, repo.path
+
+
+def _input(git_repo, body, **how):
+    [(issue, view)], report, path = _inputs(git_repo, [(body, how)])
+    return issue, view, report, path
 
 
 def test_input_proof_keeps_the_finding_with_builder_and_caller(git_repo):
     issue, view, _, _ = _input(git_repo, '    value = "ready"\n    return _decode(value=value)\n')
     assert issue.proof == "minor" and view.closed
-    assert [(e.path, e.line) for e in issue.evidence] == [("reader/api.py", 4), ("reader/api.py", 5)]
+    assert [(e.path, e.line) for e in issue.evidence] == [("reader_0/api.py", 4), ("reader_0/api.py", 5)]
     assert issue.evidence[0].text == 'value = "ready"'
     assert issue.to_dict()["input_claim"] == {"parameter": "value", "condition": "none"}
 
 
-@pytest.mark.parametrize(
-    ("condition", "test"), [("none", "raw is None"), ("empty", "not raw"), ("negative", "raw < 0"), ("zero", "raw == 0")]
-)
-def test_terminating_guard_is_evidence(git_repo, condition, test):
-    issue, _, _, _ = _input(git_repo, f"    if {test}:\n        return\n    return _decode(raw)\n", condition=condition)
-    assert issue.proof == "minor" and test in issue.evidence[0].text
-    assert issue.evidence[1].text == "return"
+GUARDS = {"none": "raw is None", "empty": "not raw", "negative": "raw < 0", "zero": "raw == 0"}
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        "    return _decode(None)\n",
-        "    if raw is None:\n        print(raw)\n    return _decode(raw)\n",
-        "    return _decode(*raw)\n",
-        "    value = raw.get('field')\n    return _decode(value)\n",
-        "    if raw:\n        return _decode('ok')\n    return _decode(None)\n",
-        "    return raw\n",
-        "    value: str = raw\n    return _decode(value)\n",
-        "    value = 'ok'\n    return _decode(value := raw)\n",
-    ],
-)
-def test_possible_or_uncertain_inputs_keep_the_proof(git_repo, body):
-    assert _input(git_repo, body)[0].proof == "major"
+def test_terminating_guard_is_evidence(git_repo):
+    cases = [(f"    if {test}:\n        return\n    return _decode(raw)\n", {"condition": condition}) for condition, test in GUARDS.items()]
+    for (issue, _), test in zip(_inputs(git_repo, cases)[0], GUARDS.values(), strict=True):
+        assert issue.proof == "minor" and test in issue.evidence[0].text
+        assert issue.evidence[1].text == "return"
 
 
-@pytest.mark.parametrize("kwargs", [{"name": "decode"}, {"decoration": "@register\n"}])
-def test_public_or_decorated_entry_preserves_external_input(git_repo, kwargs):
-    issue, view, _, _ = _input(git_repo, "    return _decode('ready')\n", **kwargs)
-    assert issue.proof == "major" and view.public
+READY = "    return _decode('ready')\n"
+#: What a caller passes, and what is claimed: the input may come, or nobody can say that it does not.
+KEPT = [
+    ("    return _decode(None)\n", {}),
+    ("    if raw is None:\n        print(raw)\n    return _decode(raw)\n", {}),
+    ("    return _decode(*raw)\n", {}),
+    ("    value = raw.get('field')\n    return _decode(value)\n", {}),
+    ("    if raw:\n        return _decode('ok')\n    return _decode(None)\n", {}),
+    ("    return raw\n", {}),
+    ("    value: str = raw\n    return _decode(value)\n", {}),
+    ("    value = 'ok'\n    return _decode(value := raw)\n", {}),
+    (READY, {"param": "wrong"}),
+    (READY, {"condition": ["none"]}),
+    (READY, {"condition": "malformed"}),
+]
+
+
+def test_possible_or_uncertain_inputs_and_unproved_claims_keep_the_proof(git_repo):
+    found = _inputs(git_repo, [*KEPT, (READY, {})])[0]
+    assert [issue.proof for issue, _ in found] == ["major"] * len(KEPT) + ["minor"]
+
+
+def test_public_or_decorated_entry_preserves_external_input(git_repo):
+    for issue, view in _inputs(git_repo, [(READY, {"name": "decode"}), (READY, {"decoration": "@register\n"})])[0]:
+        assert issue.proof == "major" and view.public
 
 
 def test_bare_function_reference_prevents_demotion(git_repo):
     issue, view, _, _ = _input(git_repo, "    return _decode('ready')\n", extra="\ncallback = _decode\n")
     assert issue.proof == "major" and not view.closed
-
-
-@pytest.mark.parametrize(("param", "condition"), [("wrong", "none"), ("value", ["none"]), ("value", "malformed")])
-def test_unknown_argument_or_unproved_condition_is_never_demotion(git_repo, param, condition):
-    issue, _, _, _ = _input(git_repo, "    return _decode('ready')\n", condition=condition, param=param)
-    assert issue.proof == "major"
 
 
 def test_show_multiline_builder_without_inferring_its_value(git_repo):

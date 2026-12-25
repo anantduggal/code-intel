@@ -40,6 +40,9 @@ LONG = {
         "]\nexport function f() { for (const b of a) b.go() }",
     ),
     "a call with many arguments": ("function f(...x) {}\nf(", "  {{ id: {i} }},", ")"),
+    "a call with texts and functions": ("function f(x) {}\nf({", "  t{i}: 'text {i}', f{i}: (x) => f(x),", "})"),
+    "a call with one text and functions": ("function f(x) {}\nf({ name: 'x',", "  f{i}: (x) => f(x),", "})"),
+    "a call with objects, each with a function": ("function f(...x) {}\nf(", "  {{ name: 'x{i}', run: (x) => f(x) }},", ")"),
     "calls in a file": ("function f(x) { return x }", "f({i})\nexport const a{i} = f({i})", ""),
     "statements in a function": ("function f(x) { return x }\nexport function g() {", "  const a{i} = f({i})", "}"),
     "a variable that is set again": (
@@ -51,6 +54,7 @@ LONG = {
     "cases of a switch": ("function f(x) {}\nexport function g(a) { switch (a) {", "  case {i}: f({i}); break", "} }"),
     "children of a tag": ("function B() { return 1 }\nexport function C() { return <div>", "  <B a={{{i}}} />", "</div> }"),
     "names that a file exports": ("const b = 1", "const a{i} = {i}\nexport {{ a{i} as b{i} }}", ""),
+    "functions that name another one": ("const all = []", "function a{i}() {{ return {i} }}\nfunction f{i}() {{ return a{i} }}", ""),
     "a list that a body fills": (ROW + "export function f() { const a = []", "  a.push(new A())", "  return a }"),
     "a list that callbacks fill": (ROW + "export function f(x) { const a = []", "  x.forEach(() => {{ a.push(new A()) }})", "  return a }"),
     "names of its own in a body": (

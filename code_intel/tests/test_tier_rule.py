@@ -1,4 +1,4 @@
-"""The one rule for "will break": only a direct use of what changed, and only a sure one. Callers further away are
+"""The one rule for "use it directly": only a direct use of what changed, and only a sure one. Callers further away are
 likely affected; every row stays."""
 
 from __future__ import annotations
@@ -161,18 +161,18 @@ def _names(tiers, tier: str) -> set[str]:
 
 
 @pytest.mark.parametrize(("files", "grammar", "changed", "direct", "further"), LANGUAGES.values(), ids=LANGUAGES)
-def test_only_a_direct_use_will_break(tmp_path, files, grammar, changed, direct, further):
+def test_only_a_sure_direct_use_is_in_the_first_tier(tmp_path, files, grammar, changed, direct, further):
     if grammar:
         pytest.importorskip(grammar)
     tiers = _batch_bfs(_built(tmp_path, files), changed, 3)
-    assert _names(tiers, "WILL BREAK") == direct
+    assert _names(tiers, "USE IT DIRECTLY") == direct
     assert _names(tiers, "LIKELY AFFECTED") == further
 
 
 def test_code_that_builds_the_object_uses_its_init_directly(tmp_path):
     tiers = _batch_bfs(_built(tmp_path, {"shop.py": PYTHON}), "shop.py:Cart.__init__:Method", 3)
-    assert _names(tiers, "WILL BREAK") == {"Cart", "Basket", "__init__", "new_cart", "new_basket"}
-    assert {s["depth"] for s in tiers["WILL BREAK"]} == {1}
+    assert _names(tiers, "USE IT DIRECTLY") == {"Cart", "Basket", "__init__", "new_cart", "new_basket"}
+    assert {s["depth"] for s in tiers["USE IT DIRECTLY"]} == {1}
     assert {"new_crate", "open_shop"} <= _names(tiers, "LIKELY AFFECTED")
 
 
@@ -196,7 +196,7 @@ def test_a_constructor_is_known_by_its_edge_whatever_its_name(tmp_path, tier):
     answers = [_batch_bfs(reader, ids["Box.constructor"], 3) for reader in (adapter, ServingGraph(adapter))]
     answers.append(load_hubs(tmp_path)[0][ids["Box.constructor"]])
     direct = {"Box", "fill", "make"} if tier == "constructor_init" else {"Box", "fill"}
-    assert [_names(tiers, "WILL BREAK") for tiers in answers] == [direct] * 3
+    assert [_names(tiers, "USE IT DIRECTLY") for tiers in answers] == [direct] * 3
 
 
 def test_the_answer_still_says_that_the_search_stopped(tmp_path):
@@ -220,7 +220,7 @@ def test_a_method_of_the_changed_class_is_no_caller_further_away(tmp_path, hops)
 def test_a_sure_path_through_others_does_not_make_an_unsure_direct_call_break(tmp_path):
     db, _ = _graph(tmp_path, [("guess", "seed", 0.5), ("sure", "seed", 1.0), ("guess", "sure", 1.0)])
     tiers = _batch_bfs(db, "a.py:seed:Function", 3)
-    assert _names(tiers, "WILL BREAK") == {"sure"}
+    assert _names(tiers, "USE IT DIRECTLY") == {"sure"}
     (guess,) = tiers["LIKELY AFFECTED"]
     assert (guess["name"], guess["depth"], guess["path_confidence"]) == ("guess", 1, 1.0)
 
@@ -248,23 +248,25 @@ def many(tmp_path) -> GraphStore:
     )[0]
 
 
-def test_a_shorter_will_break_list_hides_no_more_rows(many):
+def test_a_shorter_first_list_hides_no_more_rows(many):
     reply = format_impact("a.py:seed:Function", many, 3, "", include=["all"])
-    assert "## WILL BREAK (2)" in reply and "## LIKELY AFFECTED (35)" in reply
-    assert reply.count("- far") == 30  # 18 of them had room in WILL BREAK
+    assert "## USE IT DIRECTLY (2)" in reply and "## LIKELY AFFECTED (35)" in reply
+    assert reply.count("- far") == 30  # 18 of them had room in the first tier
     assert "...and" not in reply
 
 
 def test_the_short_answer_lists_the_sure_ones_first(many):
     rows = [line for line in format_impact_answer("a.py:seed:Function", many, include=["all"]).splitlines() if line.startswith("- `")]
     assert [r.split("`")[1][:4] for r in rows] == ["near"] * 2 + ["far0"] * 10 + ["far1"] * 10 + ["far2"] * 10 + ["gues"] * 5
-    assert "will break (direct caller)" in rows[0] and "likely affected (2 hops via `near1` [a.py:1])" in rows[2]
+    assert rows[0].endswith("-- calls it directly") and "likely affected (2 hops via `near1` [a.py:1])" in rows[2]
 
 
 def test_the_terminal_and_the_tool_agree(many):
     tiers = _batch_bfs(many, "a.py:seed:Function", 3)
     assert impact_data(many, "a.py:seed:Function")["counts"] == {
-        "will_break": len(tiers["WILL BREAK"]),
+        "will_break": 0,
+        "may_not_fit": 0,
+        "uses_it": len(tiers["USE IT DIRECTLY"]),
         "likely_affected": len(tiers["LIKELY AFFECTED"]),
         "may_need_testing": 0,
     }
@@ -273,6 +275,6 @@ def test_the_terminal_and_the_tool_agree(many):
 def test_the_report_and_the_comment_use_the_rule(tmp_path):
     head = PYTHON.replace("self.items.append(item)", "self.items.insert(0, item)")
     report = _report(tmp_path, {"shop.py": PYTHON}, {"shop.py": head})
-    assert {r["name"] for r in report["tiers"]["will_break"]} == {"fill", "put"}
+    assert {r["name"] for r in report["tiers"]["uses_it"]} == {"fill", "put"}
     assert {r["name"] for r in report["tiers"]["likely_affected"]} == {"shop"}
-    assert "🔴 2 will break · 🟡 1 likely affected" in render_markdown(report)
+    assert "🔴 0 will break · 🟠 0 may not fit · ⚪ 2 use it directly · 🟡 1 likely affected" in render_markdown(report)

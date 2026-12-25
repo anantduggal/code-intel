@@ -69,8 +69,12 @@ def test_missing_base_then_head_are_two_edits_and_repeat_is_two_hits(git_repo, t
         assert [e.split()[-1] for e in events] == [base[:12], head[:12]]
 
 
-def test_nearest_reachable_tree_wins_and_corrupt_hit_is_skipped(git_repo, tmp_path):
+def test_the_graph_with_the_fewest_other_files_wins_and_a_corrupt_one_is_skipped(git_repo, tmp_path):
     repo, first, second, target = _history(git_repo)
+
+    def refreshed(before: str) -> str:
+        return f"Review graph refreshed from tree {tree_id(repo.path, before)[:12]} to {target[:12]}"
+
     repo.git("checkout", "-qb", "sibling", first)
     repo.write("sibling.py", "sibling = True\n")
     sibling = repo.commit("unrelated")
@@ -81,12 +85,18 @@ def test_nearest_reachable_tree_wins_and_corrupt_hit_is_skipped(git_repo, tmp_pa
             builder.at(ref)
         events.clear()
         builder.at(target)
-        assert f"Review graph refreshed from {second[:12]} to {target[:12]}" in events
+        assert refreshed(second) in events
         for ref in (target, second):
             (cache / f"{tree_id(repo.path, ref)}-{builder._version}.pickle").write_bytes(b"corrupt")
         events.clear()
         result = builder.at(target)
-        assert f"Review graph refreshed from {first[:12]} to {target[:12]}" in events
+        assert refreshed(first) in events
+        assert _shape(result.graph) == _clean(repo, target)
+        for ref in (target, first):  # what is left is no ancestor
+            (cache / f"{tree_id(repo.path, ref)}-{builder._version}.pickle").write_bytes(b"corrupt")
+        events.clear()
+        result = builder.at(target)
+        assert refreshed(sibling) in events
         assert _shape(result.graph) == _clean(repo, target)
 
 

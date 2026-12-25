@@ -23,6 +23,7 @@ from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph
 from code_intel.for_others import for_others
 from code_intel.freshness.ask import from_the_code_as_it_is
 from code_intel.gitref import NO_COMMIT, target_branch
+from code_intel.mcp.formatting import with_values
 from pipeline.git_head import no_commit_yet
 
 if TYPE_CHECKING:
@@ -63,14 +64,20 @@ def _graph_sha(db: str) -> str | None:
         return None
 
 
+def _outside(callers: list[dict[str, Any]]) -> tuple[int, str]:
+    """Who breaks, and of whom nobody can tell whether they still fit: how many, and the words behind that number."""
+    red, unread = sum(x["tier"] == "will_break" for x in callers), sum(x["unread"] for x in callers)
+    other = sum(x["tier"] == "may_not_fit" and not x["unread"] for x in callers)
+    open_ones = "that nobody can tell to fit"
+    said = f"that will break, and {unread} {open_ones}" if red and unread else "that will break" if red else open_ones
+    return red or unread, f"callers outside the diff {said}" + (f" ({other} more may not fit)" if other else "")
+
+
 def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
     c = report["counts"]
     checks = {
         "removed-referenced": (c.get("removed_referenced", 0), "removed symbols still referenced"),
-        "will-break-outside": (
-            sum(1 for x in report["outside_callers"] if x["tier"] == "will_break"),
-            "callers outside the diff that will break",
-        ),
+        "will-break-outside": _outside(report["outside_callers"]),
         "new-dead": (c.get("new_dead", 0), "new dead symbols"),
         "untested-hub": (c.get("untested_hubs", 0), "hubs changed with no test reaching them"),
     }
@@ -286,8 +293,9 @@ def _comment(
 
 
 def _footer(report: dict[str, Any], report_ms: int, built: str | None, note: str) -> str:
+    changed = with_values(f"{report['counts']['changed']} changed symbols", report.get("fields") or [])
     parts = (
-        f"code-intel · {report['counts']['changed']} changed symbols · {report_ms} ms",
+        f"code-intel · {changed} · {report_ms} ms",
         f"graph at `{built[:8]}`" if built else "graph from before the first commit" if built == "" else "",
         note,
         "updated in place on every push",

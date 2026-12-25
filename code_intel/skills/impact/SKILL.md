@@ -18,6 +18,9 @@ as the command: use one of the two.
    name lists candidates: rerun with `--pick N`. "...and N more" under a table: rerun with a larger `--limit`.
 2. **It says "Whole":** no user is missing. Go to step 4. "Whole, but for who asks for a route or an event by its text": only the lines
    with that text are left, see step 3.
+   With "Whole" or without it, it can add "Before you rename or delete `x`: N more lines in settings and scripts have the word as a command
+   of its own, a key, in a comment, or as a part of a path, an option or a longer word", and the command that shows them. Run it then, once, and read these lines: one that means X changes with it. For any
+   other question or change leave them: by its form such a line does not run X; only its name can break there.
 3. **Else decide what it says is left, and only that.** Read 3-5 lines around each line that it names.
    - "no link says what is meant there": the receiver's type, the object passed or the string decides.
    - "in settings, scripts or pages": a use if it means X (`"module:X"`). There is no def to list: name the file and line.
@@ -33,7 +36,7 @@ as the command: use one of the two.
      `code-intel impact` for it, for the steps that are left.
 4. **Users marked `possible`** are in the list, also under "Whole". Read the def at `where`: keep it if its receiver can be X's type,
    else leave it out.
-5. **"Inside itself"** names the lines in which X uses itself, a class in its own methods. They are no users, and change with X.
+5. **"Inside itself"** names the lines in which X uses itself, a class in its own methods, and the headers of its own methods. They are no users, and change with X.
 6. **Tests to run:** the line "Tests that reach it", and the tests among the lines you decided. Run the narrowest first.
 7. **Answer:** level 1 first, then level 2, each item as `path:Qualified.name` (the def that contains the call; a method defined more than once in its
    file, a Java overload or several Rust trait impls, adds its parameter types: `Counter.add(String)`).
@@ -50,5 +53,6 @@ as the command: use one of the two.
 
 ## Before you answer (gate)
 - [ ] Every line that it left open was read and decided, and every possible user; "Whole" without a "but" leaves no line open.
+- [ ] Before a rename or a delete: where it counts lines that only have the word, you have read them.
 - [ ] Each line that proved to be a use has its def in the list, with that def's own users as far as the question goes.
 - [ ] Each item is the innermost def containing a call, ranked by level.

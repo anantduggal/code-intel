@@ -1,0 +1,2 @@
+A route on a router of a class of the project has the prefix that the class hands on, one on a parameter that of the app it is given. What stands on
+something unknown, or on a router that nothing mounts where it can be seen, has prefix_dynamic.

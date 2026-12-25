@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.graph import dispatched_calls, of_its_file, one_for_each_pair, places_of
+from code_intel.graph import each_call, is_derived, one_for_each_pair, places_of
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge
 from code_intel.tests.differential import Repo, build, run_replay
@@ -458,7 +458,7 @@ def test_a_stored_link_that_is_joined_once_more_keeps_its_marks() -> None:
     once, *_ = one_for_each_pair([sure, may], {"a", "b"})
     again, *_ = one_for_each_pair([*once.values(), Edge("a", "b", EdgeType.CALLS, 0.6, {"call_at": [3, 0]})], {"a", "b"})
     [link] = again.values()
-    assert dispatched_calls(link.metadata) == [may.metadata]
+    assert [call for call in each_call(link) if "dispatch_from" in call.metadata] == [may]
     assert link.metadata["places"] == [[1, 0], [2, 0, 0.6], [3, 0, 0.6]]
 
 
@@ -468,5 +468,6 @@ def test_a_link_of_three_gives_back_what_its_file_says(sure: float) -> None:
     derived = Edge("a", "b", EdgeType.CALLS, 0.6, {"call_at": [3, 0], "derived": True})
     [alone] = one_for_each_pair(ours, {"a", "b"})[0].values()
     [link] = one_for_each_pair([*ours, derived], {"a", "b"})[0].values()
-    assert len(places_of(link.metadata)) == 3 and of_its_file(link) == alone
-    assert of_its_file(alone) is alone and of_its_file(derived) is None
+    assert len(places_of(link.metadata)) == 3 and each_call(link) == [*ours, derived]
+    own = [call for call in each_call(link) if not is_derived(call)]
+    assert [*one_for_each_pair(own, {"a", "b"})[0].values()] == [alone]

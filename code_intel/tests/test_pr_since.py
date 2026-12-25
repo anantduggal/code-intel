@@ -126,6 +126,8 @@ def test_the_comment_carries_the_state_under_the_marker_and_the_line_under_the_t
             "files": 1,
             "affected": 0,
             "will_break": 0,
+            "may_not_fit": 0,
+            "uses_it": 0,
             "likely_affected": 0,
             "may_need_testing": 0,
             "outside_callers": 0,

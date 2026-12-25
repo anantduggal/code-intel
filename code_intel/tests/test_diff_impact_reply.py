@@ -61,13 +61,13 @@ def test_all_names_each_affected_symbol_once_and_counts_them_for_each_change(two
     # main is reached from both changes: merged, it keeps its most severe tier (from load).
     assert reply(two_changes, monkeypatch, ["a.py", "b.py"], include=["all"]) == (
         "# Diff Impact (2 changed symbols)\n\n"
-        "**2 symbols affected** -- 2 WILL BREAK -- 1 processes impacted\n\n"
-        "## WILL BREAK (2)\n\n"
+        "**2 symbols affected** -- 2 USE IT DIRECTLY -- 1 processes impacted\n\n"
+        "## USE IT DIRECTLY (2), may behave differently\n\n"
         "- main [app.py:10] (depth: 1, path_confidence: 0.90)\n"
         "- render [frontend/ui.ts:5] (depth: 1, path_confidence: 0.90)\n\n"
-        "**Affected processes (WILL BREAK):** startup\n\n"
+        "**Affected processes (USE IT DIRECTLY):** startup\n\n"
         "## Per-Symbol Breakdown\n\n"
-        "### load [a.py:1]: 2 affected (2 WILL BREAK)\n\n"
+        "### load [a.py:1]: 2 affected (2 USE IT DIRECTLY)\n\n"
         "### save [b.py:1]: 1 affected (1 LIKELY AFFECTED)\n\n"
         "What one of them reaches: `impact(symbol=NAME)`.\n"
     )
@@ -77,9 +77,9 @@ def test_a_scope_filters_the_merged_summary_but_not_each_changes_own_counts(two_
     # render is in the frontend: "be" drops it from the summary, while load's own line still counts it.
     assert reply(two_changes, monkeypatch, ["a.py", "b.py"], include=["per_symbol"], scope="be") == (
         "# Diff Impact (2 changed symbols)\n\n"
-        "**1 symbols affected** -- 1 WILL BREAK -- 1 processes impacted\n\n"
+        "**1 symbols affected** -- 1 USE IT DIRECTLY -- 1 processes impacted\n\n"
         "## Per-Symbol Breakdown\n\n"
-        "### load [a.py:1]: 2 affected (2 WILL BREAK)\n\n"
+        "### load [a.py:1]: 2 affected (2 USE IT DIRECTLY)\n\n"
         "### save [b.py:1]: 1 affected (1 LIKELY AFFECTED)\n\n"
         "What one of them reaches: `impact(symbol=NAME)`.\n"
     )
@@ -93,7 +93,7 @@ def test_every_change_is_followed_however_many_there_are(tmp_path, monkeypatch):
             _function(graph, f"user{n}.py", f"use_{i:03d}", i + 1)
             graph.add_edge(Edge(f"user{n}.py:use_{i:03d}:Function", f"many.py:f{i:03d}:Function", EdgeType.CALLS, 1.0))
     text = reply(_load(graph, tmp_path), monkeypatch, ["many.py"], include=["summary"])
-    assert text.startswith("# Diff Impact (200 changed symbols)\n\n**399 symbols affected** -- 399 WILL BREAK")
+    assert text.startswith("# Diff Impact (200 changed symbols)\n\n**399 symbols affected** -- 399 USE IT DIRECTLY")
     assert "use_199 [user0.py:200]" in text
 
 

@@ -210,45 +210,45 @@ def test_a_default_taken_away_is_a_new_requirement(shop):
     assert _at(shop, "shop/uses.py", 'O("a2", 4)') in _sites(f) and len(_sites(f)) == 5
 
 
-@pytest.mark.parametrize(
-    ("old", "new", "kind", "call"),
-    [
-        ("    owner: str\n", "    owner: str\n    region: str\n", "attrs `Cart`", 'Cart("ann")'),
-        ("    code = attr.ib()\n", "    code = attr.ib()\n    discount = attr.ib()\n", "attrs `Coupon`", 'Coupon(code="X")'),
-        ("    email: str\n", "    email: str\n    region: str\n", "pydantic model `Customer`", "Customer(email="),
-        ("    email: str\n", "    email: str\n    region: str = Field(...)\n", "pydantic model `Customer`", "Customer(email="),
-        ("    carrier: str\n", "    carrier: str\n    service: str\n", "NamedTuple `Parcel`", "Parcel(1200"),
-    ],
-)
-def test_each_kind_built_from_its_fields_is_checked(shop, old, new, kind, call):
-    _edit(shop, "shop/models.py", (old, new))
-    [f] = _required(shop)
-    assert f.title.startswith(f"{kind} now requires") and _sites(f) == [_at(shop, "shop/uses.py", call)]
+#: The field that is new, whose it is, and the call that lacks it.
+KINDS = [
+    ("    owner: str\n", "    region: str\n", "attrs `Cart`", 'Cart("ann")'),
+    ("    code = attr.ib()\n", "    discount = attr.ib()\n", "attrs `Coupon`", 'Coupon(code="X")'),
+    ("    email: str\n", "    region: str\n", "pydantic model `Customer`", "Customer(email="),
+    ("    carrier: str\n", "    service: str\n", "NamedTuple `Parcel`", "Parcel(1200"),
+]
+WITHOUT_A_DEFAULT = [("    email: str\n", "    region: str = Field(...)\n", "pydantic model `Customer`", "Customer(email=")]
 
 
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        # a default, however it is given
-        ("    subtotal: int\n", '    subtotal: int\n    channel: str = ""\n'),
-        ("    subtotal: int\n", "    subtotal: int\n    tags: list = field(default_factory=list)\n"),
-        ("    code = attr.ib()\n", "    code = attr.ib()\n    discount = attr.ib(default=0)\n"),
-        ("    email: str\n", "    email: str\n    nickname: str = Field(default=None)\n"),
-        # not a parameter of __init__
-        ("    subtotal: int\n", "    subtotal: int\n    audit: str = field(init=False)\n"),
-        # pydantic 1 defaults an Optional field to None
-        ("    email: str\n", "    email: str\n    nickname: Optional[str]\n"),
-        # a class that writes its own __init__
-        ("    number: str\n", "    number: str\n    total: int\n"),
-        # nothing is constructed from these fields
-        ("    sku: str\n", "    sku: str\n    quantity: int\n"),
-        ('    OPEN = "open"\n', '    OPEN = "open"\n    SHIPPED = "shipped"\n'),
-        # a rename: `field-contract` reports the calls that still pass the old name
-        ("    subtotal: int\n", "    net_total: int\n"),
-    ],
-)
-def test_changes_that_leave_every_call_working_stay_silent(shop, old, new):
-    _edit(shop, "shop/models.py", (old, new))
+@pytest.mark.parametrize("kinds", [KINDS, WITHOUT_A_DEFAULT], ids=["each kind", "Field(...)"])
+def test_each_kind_built_from_its_fields_is_checked(shop, kinds):
+    _edit(shop, "shop/models.py", *((after, after + new) for after, new, _, _ in kinds))
+    found = {f.title.partition(" now requires")[0]: _sites(f) for f in _required(shop)}
+    assert found == {kind: [_at(shop, "shop/uses.py", call)] for _, _, kind, call in kinds}
+
+
+#: Changes that leave every call working, all at once; and the one that needs a line of them for itself.
+HARMLESS = [
+    # a default, however it is given; and no parameter of __init__
+    (
+        "    subtotal: int\n",
+        '    subtotal: int\n    channel: str = ""\n    tags: list = field(default_factory=list)\n    audit: str = field(init=False)\n',
+    ),
+    ("    code = attr.ib()\n", "    code = attr.ib()\n    discount = attr.ib(default=0)\n"),
+    # pydantic 1 defaults an Optional field to None
+    ("    email: str\n", "    email: str\n    nickname: str = Field(default=None)\n    title: Optional[str]\n"),
+    # a class that writes its own __init__
+    ("    number: str\n", "    number: str\n    total: int\n"),
+    # nothing is constructed from these fields
+    ("    sku: str\n", "    sku: str\n    quantity: int\n"),
+    ('    OPEN = "open"\n', '    OPEN = "open"\n    SHIPPED = "shipped"\n'),
+]
+RENAMED = [("    subtotal: int\n", "    net_total: int\n")]  # `field-contract` reports the calls that still pass the old name
+
+
+@pytest.mark.parametrize("edits", [HARMLESS, RENAMED], ids=["harmless", "renamed"])
+def test_changes_that_leave_every_call_working_stay_silent(shop, edits):
+    _edit(shop, "shop/models.py", *edits)
     assert _required(shop) == []
 
 
@@ -278,16 +278,13 @@ def test_a_django_column_without_a_default_and_without_a_migration_is_a_migratio
     assert (f.path, f.line) == _at(shop, "orders/models.py", "carrier =")
 
 
-@pytest.mark.parametrize(
-    "column",
-    [
+def test_django_columns_old_rows_can_do_without_stay_silent(shop):
+    columns = (
         "carrier = models.CharField(max_length=10, null=True)",
-        'carrier = models.CharField(max_length=10, default="ups")',
+        'service = models.CharField(max_length=10, default="ups")',
         "tags = models.ManyToManyField('Tag')",  # no column on the table
-    ],
-)
-def test_a_django_column_old_rows_can_do_without_stays_silent(shop, column):
-    _edit(shop, "orders/models.py", ("max_length=20)\n", f"max_length=20)\n    {column}\n"))
+    )
+    _edit(shop, "orders/models.py", ("max_length=20)\n", "max_length=20)\n" + "".join(f"    {column}\n" for column in columns)))
     assert _required(shop) == []
 
 

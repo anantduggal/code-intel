@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, nth_base
 from code_intel.models import Edge
 from pipeline.symbol_table import SymbolTable
 from pipeline.type_names import TypeNames
@@ -62,7 +62,7 @@ def analyze_heritage(
         if changed_files is not None and node.file_path not in changed_files:
             continue
         base_classes: list[str] = (node.metadata or {}).get("base_classes", [])
-        for base_name in base_classes:
+        for nth, base_name in enumerate(base_classes):
             # Skip keyword arguments (e.g., "metaclass=ABCMeta")
             if "=" in base_name:
                 continue
@@ -82,7 +82,7 @@ def analyze_heritage(
                         target_id=target_id,
                         type=edge_type,
                         confidence=confidence,
-                        metadata={"is_direct": True},
+                        metadata={"is_direct": True} | nth_base(nth),
                     )
                 )
 

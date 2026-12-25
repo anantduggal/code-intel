@@ -136,7 +136,7 @@ jobs:
           ${{ fromJSON(github.event_name == 'pull_request' &&
               github.event.pull_request.user.login == github.repository_owner &&
               github.event.pull_request.head.repo.full_name == github.repository &&
-              '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
+              '["3.11"]' || '["3.11", "3.12", "3.13"]') }}
         part: ["1", "2", "3", "4", "5"]
     env:
       TEST_FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
@@ -187,7 +187,7 @@ jobs:
           ${{ fromJSON(github.event_name == 'pull_request' &&
               github.event.pull_request.user.login == github.repository_owner &&
               github.event.pull_request.head.repo.full_name == github.repository &&
-              '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
+              '["3.11"]' || '["3.11", "3.12", "3.13"]') }}
     permissions:
       actions: read  # the reports of the parts, those of an earlier attempt too
       contents: read

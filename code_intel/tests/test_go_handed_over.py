@@ -41,7 +41,7 @@ def _handed(tmp_path: Path, code: str) -> list[str]:
     """What the code of f.go depends on by handing it over, sorted."""
     graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"package app\n{code}\n"})
     edges = [e for e in _given(graph) if e.source_id.startswith("f.go:")]
-    assert all(e.confidence == (1.0 if e.type == EdgeType.USES_TYPE else 0.8) for e in edges)
+    assert all(e.confidence == (1.0 if e.type == EdgeType.USES_TYPE else 0.8) and "lacks" not in e.metadata for e in edges)
     return sorted({e.target_id.split(":")[1] for e in edges})
 
 
@@ -117,6 +117,56 @@ def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
     links, _dangling, _double = one_for_each_pair(handed, graph.node_ids())
     places = {target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items()}
     assert places == {method: [[3], [4], [5], [6]] for method in DISK}
+
+
+@pytest.mark.parametrize(
+    "code, lacks",
+    [
+        ("type Old struct{}\nfunc (Old) Load() int { return 0 }\nfunc f() Store { return Old{} }", {"Store.Save": "Old"}),
+        ("type Old struct{}\nfunc (Old) Load() int { return 0 }\nfunc (Old) Save(n int) {}\nfunc f() Store { return Old{} }", {"Store.Save": "Old"}),
+        (
+            "type Old struct{}\nfunc (Old) Load() int { return 0 }\ntype Bare struct{}\nfunc f() []Store { return []Store{New(), Bare{}, Old{}} }",
+            {"Store.Load": "Bare", "Store.Save": "Bare, Old"},
+        ),
+        ("type Old struct{}\nfunc (Old) Load() int { return 0 }\nvar _ Store = Old{}", {"Store.Save": "Old"}),
+        ("type part struct{ Store }\nfunc f() Store { return part{} }", {}),
+        ("type part struct{ *Disk }\nfunc f() Store { return part{} }", {}),
+        ("type made struct{ other.Kept }\nfunc f() Store { return made{} }", {}),
+        ("func f(k other.Kept) Store { return k }", {}),
+        ("func f(k Generated) Store { return k }", {}),
+        ("type DB interface{ Exec(q string, args ...interface{}) (sql.Result, error) }\nfunc f(db *sql.DB) DB { return db }", {}),
+        ("type DB interface{ Exec(q string) error }\nfunc f(db *sql.DB) DB { return db }", {"DB.Exec": "DB"}),
+        ("type DB interface{ Drop() }\nfunc f(db *sql.DB) DB { return db }", {"DB.Drop": "DB"}),
+        ("type Conn interface{ Read(b []byte) (int, error); Close() error }\nfunc f(c *net.TCPConn) Conn { return c }", {}),
+        ("type Box[T any] interface{ Get() T }\ntype held struct{}\nfunc (held) Get() string { return \"\" }\nfunc f() Box[string] { return held{} }", {}),
+        ("func f[T Store](t T) Store { return t }", {}),
+        ("type mine struct{}\nfunc (mine) node() {}\nfunc f() box.Node { return mine{} }", {"Node.node": "mine"}),
+    ],
+    ids=[
+        "none of that name", "another signature", "several on one line", "at the top of a file", "the interface is in it", "by a type in it",
+        "a type of another module is in it", "a type of another module", "a type that no file declares", "the standard library has it",
+        "it has it with another signature", "it does not have it", "by a type without export", "with a type argument", "a type parameter",
+        "a method without export of another package",
+    ],
+)  # fmt: skip
+def test_a_type_that_surely_lacks_a_method_is_named(tmp_path: Path, code: str, lacks: dict[str, str]) -> None:
+    head = 'package app\nimport ("database/sql"; "net"; "example.com/other"; "shop/box")\nvar _ box.Node\nvar _ sql.DB\nvar _ net.Conn\nvar _ other.Kept\n'
+    box = "package box\ntype Node interface{ node() }\n"
+    graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"{head}{code}\n", "box/box.go": box})
+    links, _dangling, _double = one_for_each_pair(_given(graph), graph.node_ids())
+    assert {target.split(":")[1]: said for (_u, target, _k), e in links.items() if (said := e.metadata.get("lacks"))} == lacks
+
+
+def test_a_type_of_a_package_that_is_not_there_can_be_any(tmp_path: Path) -> None:
+    """Two files import three such packages each. Nobody can tell which of them is ``cel``, and it stands under other paths in each file."""
+    lib = 'package app\nimport ("x.dev/cel"; "x.dev/ext"; "x.dev/one")\ntype Gives interface{ Give(cel.Arg) (ext.Lib, error) }\nvar _ one.Kept\n'
+    for made, lacks in (("(a cel.Arg) (ext.Lib, error)", None), ("(a cel.Arg) error", "Made"), ("(n int) (ext.Lib, error)", None)):
+        code = f'package app\nimport ("x.dev/cel"; "x.dev/ext"; "x.dev/two")\ntype Made struct{{ two.Kept; a cel.Arg; b ext.Lib }}\nfunc (Made) Give{made} {{ panic(1) }}\n'
+        root = tmp_path / str(len(made))
+        root.mkdir()
+        graph = link_module(root, {"lib.go": lib, "f.go": f"{code}var _ Gives = Made{{}}\n"})
+        asked = [e for e in _given(graph) if e.type == EdgeType.USES_TYPE]
+        assert [e.metadata.get("lacks") for e in asked] == [lacks], made
 
 
 def test_a_place_that_is_surer_than_the_first_makes_the_link(tmp_path: Path) -> None:

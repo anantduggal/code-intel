@@ -3,7 +3,8 @@
 The files stand behind the script then, and so behind its last command. That is right only where this command is a test program that
 takes files, by its own documentation (`_TAKES_FILES`). Of any other nobody knows what it does with them: it could leave them out and
 be green. There a file that imports ``node:test`` or ``bun:test`` runs by itself, as every such file can, and for others it is the whole
-script, which the command says. What a script means is not read: only which command is its last one, through ``npm run unit``, too.
+script, which the command says. One that imports ``@playwright/test`` runs by itself where the script starts another test program. What a
+script means is not read: only which command is its last one, through ``npm run unit``, too.
 """
 
 from __future__ import annotations
@@ -37,6 +38,10 @@ _TAKES_FILES = {
     ("bun", "test"): "https://bun.sh/docs/cli/test",
     ("playwright", "test"): "https://playwright.dev/docs/test-cli",
 }
+# What reads a file's name as a pattern. Folders as ``app/[slug]`` and ``app/(shop)`` are routes in several web frameworks, and no match can be
+# green. Of the others the documentation says that they take plain text, or does not say it.
+_BY_EXPRESSION = frozenset({"jest", "playwright"})  # "treated as a regular expression", the pages above say
+_BY_GLOB = frozenset({"node", "tsx"})  # "Glob patterns follow the behavior of glob(7)": of its signs ``[`` alone does not match itself
 # Programs that start the one that is named behind them, with what stands behind that.
 _LAUNCHERS = frozenset({"npx", "bunx", "yarn", "pnpm", "env", "cross-env", "dotenv", "c8", "nyc", "xargs"})
 _MANAGERS = frozenset({"npm", "yarn", "pnpm", "bun"})
@@ -57,7 +62,8 @@ _WITH_VALUE = frozenset(
     }
 )
 _CODE = frozenset({"-e", "--eval", "-p", "--print", "-pe"})
-_BUILT_IN = {"node:test": "node --test", "bun:test": "bun test"}
+#: The module that a test file imports -> what runs it by itself.
+_BY_IMPORT = {"node:test": "node --test", "bun:test": "bun test", "@playwright/test": "npx playwright test"}
 _LOCKS = (("pnpm-lock.yaml", "pnpm test"), ("yarn.lock", "yarn test"), ("bun.lock", "bun run test"), ("package-lock.json", "npm test --"))
 _NONE = 'echo "Error: no test specified" && exit 1'  # what ``npm init`` writes
 
@@ -78,6 +84,7 @@ class Way(NamedTuple):
     note: str = ""
     named: bool = True  # False: the command runs without the name of the file
     together: bool = True  # False: one command for each file
+    program: str = ""  # the one that reads the name, where it is known
 
 
 def commands(paths: Iterable[str], files: Files) -> list[str]:
@@ -85,14 +92,14 @@ def commands(paths: Iterable[str], files: Files) -> list[str]:
     groups: dict[tuple[Way, str], list[str]] = {}
     for path in paths:
         way = _way(path, files)
-        name = shlex.quote(path[len(way.folder) + 1 :] if way.folder else path)
+        name = path[len(way.folder) + 1 :] if way.folder else path
         groups.setdefault((way, "" if way.together else name), []).append(name)
     out = []
     for (way, _), names in groups.items():
-        given = " ".join(names)
+        given = _given(names, way.program)
         # where no script says it, one of the two that most projects have
         whole = (
-            f"npx vitest run {given}   # or: npx jest {given}"
+            f"npx vitest run {given}   # or: npx jest {_given(names, 'jest')}"
             if not way.command
             else f"{way.command} {given}"
             if way.named
@@ -102,9 +109,20 @@ def commands(paths: Iterable[str], files: Files) -> list[str]:
     return out
 
 
+def _given(names: list[str], program: str) -> str:
+    """The names of files as this program and a shell take them, each for itself alone."""
+    if program in _BY_EXPRESSION:
+        names = [re.sub(r"[][(){}*+?^$|\\]", r"\\\g<0>", name) for name in names]
+    elif program in _BY_GLOB:
+        names = [name.replace("[", "[[]") for name in names]
+    return " ".join(map(shlex.quote, names))
+
+
 def _way(path: str, files: Files) -> Way:
     folders = [folder for folder in _folders(path) if files.has(_in(folder, "package.json"))]
-    built_in = next((name for name in _BUILT_IN if name in _imported(path, "\n".join(files.lines(path)))), "")
+    imported = _imported(path, "\n".join(files.lines(path)))
+    own = next((command for name, command in _BY_IMPORT.items() if name in imported), "")
+    by_itself = Way((folders or [""])[0], own, program=_takes_files(own.split())) if own else Way("", "")
     for folder in folders:
         scripts = _scripts(_in(folder, "package.json"), files)
         if (script := scripts.get("test", "")) in ("", _NONE):
@@ -117,19 +135,25 @@ def _way(path: str, files: Files) -> Way:
         # with CI set vitest does not stay open and watch (https://vitest.dev/config/watch)
         whole = Way(folder, f"CI=true {manager}")
         last = _last_command(scripts)
-        if _takes_files(last):
-            return whole
+        taken = _takes_files(last)
+        if by_itself.program == "playwright" and taken not in ("", "playwright"):
+            break  # the script starts the project's other tests
+        # the shell that starts a script reads such a name as a pattern, too, so that nothing stands for itself in both
+        by_glob = taken in _BY_GLOB and "[" in path[len(folder) :]
+        if taken and not by_glob:
+            return whole._replace(program=taken)
         whole = whole._replace(command=whole.command.removesuffix(" --"), named=False)
         before, program = _node(last)
         if program and _in(folder, posixpath.normpath(program)) == path:
             return whole
-        if built_in:
+        if by_itself.program in ("node", "bun") and not by_glob:
             note = f"   # by itself: without the rest of the test script, {' '.join(script.split())!r}"
-            return Way(folder, before if before and built_in == "node:test" else _BUILT_IN[built_in], note, together=False)
-        return whole._replace(
-            note="   # the whole test script: it takes no names of files, so it says nothing of a file that it does not run"
-        )
-    return Way((folders or [""])[0], _BUILT_IN[built_in]) if built_in else Way("", "")
+            if before and by_itself.program == "node":
+                return Way(folder, before, note, together=False)
+            return by_itself._replace(folder=folder, note=note, together=False)
+        why = "a name with [ in it is a pattern to it" if by_glob else "it takes no names of files"
+        return whole._replace(note=f"   # the whole test script: {why}, so it says nothing of a file that it does not run")
+    return by_itself
 
 
 def _last_command(scripts: dict[str, str], name: str = "test", through: tuple[str, ...] = ()) -> list[str]:
@@ -159,20 +183,21 @@ def _without_settings(words: list[str]) -> list[str]:
     return words[next((at for at, word in enumerate(words) if not re.match(r"\w+=", word)), len(words)) :]
 
 
-def _takes_files(command: list[str]) -> bool:
+def _takes_files(command: list[str]) -> str:
+    """The program of :data:`_TAKES_FILES` that gets the names, "" where it is none of them."""
     words = _without_settings(command)
     if not words:
-        return False
+        return ""
     if PurePosixPath(words[0]).name in _LAUNCHERS:
         found = (at for at, word in enumerate(words) if at and any(PurePosixPath(word).name == name for name, _ in _TAKES_FILES))
         words = words[next(found, len(words)) :]
     if not words:
-        return False
+        return ""
     _, program = _node(words)
     if "node_modules" in PurePosixPath(program).parts:  # ``node node_modules/jest/bin/jest.js``
-        return (PurePosixPath(program).stem, "") in _TAKES_FILES
+        return name if (name := PurePosixPath(program).stem, "") in _TAKES_FILES else ""
     given = words[1 : words.index(program)] if program in words[1:] else words[1:]
-    return any(PurePosixPath(words[0]).name == name and (not needs or needs in given) for name, needs in _TAKES_FILES)
+    return next((name for name, needs in _TAKES_FILES if PurePosixPath(words[0]).name == name and (not needs or needs in given)), "")
 
 
 def _node(command: list[str]) -> tuple[str, str]:

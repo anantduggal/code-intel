@@ -17,6 +17,7 @@ from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.mcp.resolve import resolve_symbol
 from code_intel.mcp.serving import ServingGraph
+from code_intel.skills.sites import find_sites
 from code_intel.tests.differential import Repo, build
 
 #: In Go a function has the name of a field. In both languages a type has the field of another one, and one field has no user.
@@ -287,3 +288,101 @@ def test_where_a_field_begins_only_its_own_word_is_settled(tmp_path: Path) -> No
     assert 'till.py:6 in Till.__init__ | self.price = getattr(shop, "price")' in left["price"]
     assert "till.go:7" in left["cost"]
     assert (left["fee"], left["rate"], left["tax"]) == ("", "", "")  # `fee` on the right is the parameter
+
+
+#: Of each line with a word ``a`` or ``Host``: whether that is the field of ``Row``. ``x`` is of another type.
+BY_POSITION = {
+    "lib.py": (
+        "from dataclasses import dataclass\nfrom typing import NamedTuple\n\n\n@dataclass\nclass Row:\n    a: int = 0\n    b: int = 0\n\n\n"
+        "class Pair(NamedTuple):\n    a: int\n"
+    ),
+    "app.py": """\
+from lib import Pair, Row
+
+
+def given(x): return Row(x.a)
+def beside(x): return Row(b=x.a)
+def by_name(x): return Row(a=x.a)  # the first word
+def reads(row: Row): return row.a  # it
+def both(row: Row): return Row(row.a)  # it
+def called(x): return Row(x.a())
+def later(x):
+    row = Row(x.a())
+    return row, x.a()
+def alone(x):
+    return Row(
+        x.a,
+    )
+def pair(x): return Pair(x.a)
+def number(): return Row(1)
+def by_an_alias(row: Row):
+    take = row.a  # it
+    return take(1)
+""",
+    "go.mod": "module shop\n\ngo 1.21\n",
+    "row.go": """\
+package shop
+
+import "net/url"
+
+type Row struct{ Host, Port string }
+
+func given(x url.URL) Row { return Row{x.Host, "2"} }
+
+func reads(row Row) string { return row.Host } // it
+
+func both(row Row) Row { return Row{row.Host, "2"} } // it
+""",
+    "row.ts": """\
+export class Row { constructor(public a: number) {} }
+interface Other { a: number }
+export function given(x: Other) { return new Row(x.a) }
+export function reads(row: Row) { return row.a } // it
+export function both(row: Row) { return new Row(row.a) } // it
+""",
+}
+
+
+@pytest.mark.parametrize("checker", ["0", "1"], ids=["own rules", "a type checker"])
+def test_a_value_that_gets_into_a_field_by_its_position_is_no_use_of_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checker: str
+) -> None:
+    """Who renames the field by the list would edit another object's."""
+    monkeypatch.setenv("CODE_INTEL_CHECKER", checker)
+    repo = Repo(tmp_path / "repo")
+    for path, text in BY_POSITION.items():
+        repo.write(path, text)
+    repo.commit("rows")
+    db = repo.path / ".code-intel" / "graph.db"
+    for incremental in (False, True):
+        build(repo.path, db, incremental=incremental)
+        with GraphStore(resolve_graph(db)) as store:
+            store.init_db(read_only=True)
+            found = {
+                name: find_sites(store, f"{name}:Field", repo.path)
+                for name in ("lib.py:Row.a", "lib.py:Pair.a", "row.go:Row.Host", "row.ts:Row.a")
+            }
+        sure = {name: [hit.code.split("(")[0] for hit in sites.hits if hit.cls == "calls-target"] for name, sites in found.items()}
+        assert sure == {
+            "lib.py:Row.a": ["def by_name", "def reads", "def both", "take = row.a  # it"],
+            "lib.py:Pair.a": [],
+            "row.go:Row.Host": ["func reads", "func both"],
+            "row.ts:Row.a": ["export function reads", "export function both"],
+        }
+        # who sets it so is told once all the same: by a line to decide, or where that has no such word, by the link alone
+        lines = {
+            name: {hit.line for hit in sites.hits if hit.path == name.partition(":")[0].replace("lib", "app")}
+            for name, sites in found.items()
+        }
+        only = {name: [(link.caller.split(":")[1], link.line) for link in sites.graph_only] for name, sites in found.items()}
+        assert lines["lib.py:Row.a"] >= {4, 9, 11, 15} and 17 in lines["lib.py:Pair.a"] and 7 in lines["row.go:Row.Host"]
+        by_the_link = {
+            "lib.py:Row.a": [("number", 18)],
+            "lib.py:Pair.a": [],
+            "row.go:Row.Host": [("given", 7)],
+            "row.ts:Row.a": [("given", 3)],
+        }
+        assert only == by_the_link  # of `x.Host` in Go it is known that it is the one of `url.URL`
+        repo.write("app.py", BY_POSITION["app.py"] + "\n\nLATER = 1\n")
+        repo.write("row.go", BY_POSITION["row.go"] + "\nvar later = 1\n")
+        repo.write("row.ts", BY_POSITION["row.ts"] + "export const later = 1\n")

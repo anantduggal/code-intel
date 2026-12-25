@@ -29,7 +29,7 @@ import logging
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Container, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cache, partial, reduce
 from itertools import count
@@ -64,6 +64,7 @@ from pipeline.languages.go_fields import MEMBER_TIER, Members, Uses, fields_of, 
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_kept import Item, as_text, digest_of, key_of, of_text
 from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
+from pipeline.languages.go_of_a_library import NOTES, Notes, OfALibrary, can_hold_a_function, with_what_can_run
 from pipeline.languages.go_outside import Outline, Outside
 from pipeline.languages.go_parse import (
     Asking,
@@ -78,7 +79,7 @@ from pipeline.languages.go_parse import (
 )
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
-from pipeline.languages.go_tables import VERSION, Ask, Compared, Tables, compared, spelled, to_follow
+from pipeline.languages.go_tables import VERSION, Ask, Compared, Tables, compared, has_a_word_of, spelled, to_follow
 from pipeline.languages.go_types import (
     ERROR,
     ERROR_METHODS,
@@ -95,6 +96,7 @@ from pipeline.languages.go_types import (
     StructOf,
     TypeRef,
     agreed,
+    declares_plain,
     filled,
     in_place_id,
     instances,
@@ -128,7 +130,7 @@ SPEC = LanguageSpec(
     default_excludes=("vendor/",),
 )
 _BUILTIN_TYPE = re.compile(  # what may be the declaration of a type with a builtin one's name; no file begins with one
-    rb"\n[ \t]*(?:type[ \t]+)?(?:" + b"|".join(sorted(name.encode() for name in GO_BASIC_TYPES)) + rb")[ \t]+[\w=*\[(]")
+    rb"[\n;][ \t]*(?:type[ \t]+)?(?:" + b"|".join(sorted(name.encode() for name in GO_BASIC_TYPES)) + rb")[ \t]+[\w=*\[(]")
 _MAIN = re.compile(rb"^func[ \t]+main[ \t]*\(", re.M)
 _EVERY_BUILD = 2  # see build_rank
 _LONGEST = 1 << 16  # characters of a type without its aliases; of a longer one is not known what it is, so it may fit
@@ -160,6 +162,7 @@ class TypeInfo:
     underlying: GoType | None = None  # what the type is declared as; None for an interface
     embedded: tuple[GoType, ...] = ()
     bounds: tuple[GoType | None, ...] = ()  # of a generic type: what each type parameter must satisfy
+    plain: bool = False  # `type Level int`, by each declaration of it
 
 
 @dataclass
@@ -193,6 +196,7 @@ class Selected:
     is_field: bool = False
     key: Signature | None = None  # of a method
     likely: bool = True  # whether the plain build is one of them, or the machine decides
+    plain: bool = False  # a field of a type of Go itself (`int`), which ``type`` does not say
 
     @property
     def found(self) -> bool:
@@ -426,6 +430,19 @@ def _links_by_file(before: KnowledgeGraph, files: Container[str]) -> dict[str, l
     return links
 
 
+def _names_in(graph: KnowledgeGraph, files: Container[str] | None) -> frozenset[str]:
+    """The names of all symbols in Go files (None: in any, which end in `.go`)."""
+    kinds = (NodeKind.FILE, NodeKind.FOLDER, NodeKind.EXTERNAL_MODULE)
+    return frozenset(
+        node.name for node in graph.iter_nodes()
+        if node.kind not in kinds and (node.file_path in files if files is not None else node.file_path.endswith(".go"))
+    )
+
+
+def _file_id(path: str) -> str:
+    return f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}"
+
+
 def _keep_alive(graph, files: Container[str]) -> None:
     """Dead code: what a symbol keeps alive while it is alive itself (`dead_code_refs`): each type it names, each function it hands on, and
     those of its calls that are certain in one build only. A certain call is a use by itself, and a field, a constant or a variable
@@ -523,6 +540,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._brought: dict[Ask, list[str]] = {}  # the methods of the module that may run for one of these
         self._outside: dict[str, list[str]] = {}  # the same by the node of the method, for what was asked
         self._always: set[str] = set()  # see Tables.always
+        self.own_names: frozenset[str] = frozenset()  # of the symbols of the project
         self.followed: list[str] = []  # the files whose calls were followed, not taken over from the last build
         # types declared in functions: (path, byte of the name) -> node id, and what the name means
         self.local_types: dict[tuple[str, int], tuple[str, GoType | None]] = {}
@@ -546,6 +564,8 @@ class GoPlugin(BaseLanguagePlugin):
         self._made_of: dict[tuple[str, str, str | None, int], GoType | None] = {}  # see underlying
         self._from_outside: dict[str, GoPackage | None] = {}  # see package
         self._declared: dict[str, list[tuple[TypeRef, str]]] = {}  # the same, test files included
+        self._called: dict[str, list[str]] = {}  # name -> the methods of the project with it, those of interfaces and of tests included
+        self._said_outside: dict[str, bool] = {}  # see is_of_a_library
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -829,12 +849,13 @@ class GoPlugin(BaseLanguagePlugin):
                 for (method, method_type, _key), method_id in zip(members if not in_function else [], method_ids, strict=False):
                     pkg.declared.setdefault(f"{name}.{method.name}", []).append((method_id, gf.condition))
                     pkg.given.setdefault(f"{name}.{method.name}", []).append(Given(gf, written=method_type))
-                old, shape = pkg.types.get(name), read_type(spec, source, seen_from)
+                old, shape, plain = pkg.types.get(name), read_type(spec, source, seen_from), declares_plain(spec, source, seen_from)
                 if not in_function:
                     pkg.shapes.setdefault(name, []).append((gf, shape, False))
                 if in_function:
                     name, old = _local_key(name, node_id), None
                 elif not pkg.takes(name, rank, node_id, gf.condition) and old is not None and old.node_id:
+                    old.plain &= plain
                     tied = old if pkg.ties(name, rank) else None
                     if tied is None or tied.kind != NodeKind.TYPE_ALIAS:
                         if tied is not None and kind != NodeKind.INTERFACE:
@@ -844,6 +865,7 @@ class GoPlugin(BaseLanguagePlugin):
                     # beside an alias of the same name in another build, the type is the one whose members are known
                 methods = old.methods if old is not None and old.kind != NodeKind.INTERFACE else {}  # declared before the type
                 info = pkg.types[name] = TypeInfo(node_id, kind, methods=methods, bounds=type_bounds(spec, source, seen_from))
+                info.plain = plain and (old is None or not old.node_id or old.plain)
                 if tnode is not None and tnode.type == "interface_type":
                     for (method, method_type, _key), method_id in zip(members, method_ids, strict=True):
                         info.methods[method.name] = method_id
@@ -863,7 +885,7 @@ class GoPlugin(BaseLanguagePlugin):
                 if item.own and not in_function:
                     for field in fields_of(spec, source, gf, node_id):
                         part.add_member(field, node_id, name)
-                old, stands_for = pkg.types.get(name), read_type(spec, source, seen_from)
+                old, stands_for, plain = pkg.types.get(name), read_type(spec, source, seen_from), declares_plain(spec, source, seen_from)
                 if in_function:
                     part.local_types[caps["name"][0].start_byte] = node_id, stands_for
                     part.local_keys[caps["name"][0].start_byte] = type_key(
@@ -877,10 +899,13 @@ class GoPlugin(BaseLanguagePlugin):
                     part.alias_keys.append((f"{ipath}.{name}", type_key(tnode, source, seen_from, of)))
                 if pkg.takes(name, rank, node_id, gf.condition) or old is None or not old.node_id:  # or only beside a function
                     methods = old.methods if old is not None and (not old.node_id or old.kind == NodeKind.TYPE_ALIAS) else {}
+                    plain = plain and (old is None or not old.node_id or old.plain)
                     pkg.types[name] = TypeInfo(node_id, NodeKind.TYPE_ALIAS, underlying=stands_for, methods=methods,
-                                               bounds=type_bounds(spec, source, seen_from))
-                elif pkg.ties(name, rank) and old is not None and old.kind == NodeKind.TYPE_ALIAS:
-                    old.underlying = agreed(old.underlying, stands_for)
+                                               bounds=type_bounds(spec, source, seen_from), plain=plain)
+                else:
+                    old.plain &= plain
+                    if pkg.ties(name, rank) and old.kind == NodeKind.TYPE_ALIAS:
+                        old.underlying = agreed(old.underlying, stands_for)
         # methods after types of this file are known; their DEFINES parent is set in _link_methods
         for child in root.children:
             if child.type == "method_declaration":
@@ -1093,6 +1118,7 @@ class GoPlugin(BaseLanguagePlugin):
         # Forward declarations and methods can live in different files. Index the final bindings in
         # package/type order here so dispatch preserves the order of edges from a full scan.
         self._dispatch_by_name.clear()
+        self._called.clear()
         self._unalias_signatures()
         self._unalias_receivers()
         self._selected.clear()  # from here on the types of the packages stay as they are
@@ -1329,11 +1355,16 @@ class GoPlugin(BaseLanguagePlugin):
         kept = self._kept(ctx)
         follow = self._to_follow(ctx, kept) if kept is not None else self._files.keys()
         links = _links_by_file(ctx.before, self._files) if kept is not None else {}
+        self.own_names, noted = _names_in(graph, self._files), dict[str, Notes]()  # by file
+        if kept is not None and (turned := self.own_names ^ _names_in(ctx.before, None)):
+            follow |= {path for path, gf in self._files.items() if path not in follow and has_a_word_of(read_source(gf.abs_path), turned)}
         for path, gf in self._files.items():
             if kept is not None and path not in follow:
                 for link in links.get(path, ()):
                     graph.add_edge(Edge(link.source_id, link.target_id, link.type, link.confidence, dict(link.metadata)))
                 self._asks[path] = dict.fromkeys(kept.asks.get(path, ()))
+                before = ctx.before.get_node(_file_id(path))
+                noted[path] = ((before.metadata or {}) if before is not None else {}).get(NOTES, {})
                 continue
             try:
                 source = read_source(gf.abs_path)
@@ -1341,7 +1372,12 @@ class GoPlugin(BaseLanguagePlugin):
                 continue
             self.followed.append(path)
             tree = parse_go(self._grammar, source)
-            _CallWalker(self, gf, source, graph, stats).run(tree.root_node)
+            walker = _CallWalker(self, gf, source, graph, stats)
+            walker.run(tree.root_node)
+            noted[path] = walker.of_a_library.notes()
+        for path, notes in zip(noted, with_what_can_run(noted.values(), self.may_run, partial(self._that_can_be_one, graph)), strict=True):
+            if notes and (node := graph.get_node(_file_id(path))) is not None:
+                node.metadata = {**(node.metadata or {}), NOTES: notes}
         _keep_alive(graph, self._files)
         self._link_outside(graph)
         self._link_in_place(graph)
@@ -1388,7 +1424,9 @@ class GoPlugin(BaseLanguagePlugin):
         tables.asks = {path: tuple(asks) for path, asks in self._asks.items() if asks}
         tables.brought = frozenset(ask for asks in tables.asks.values() for ask in asks if self._brought_by(ask))
         tables.always = frozenset(self._always)
-        asked = {*self._names_outside, *(self._read_from._asked if self._read_from is not None else ()), *(kept.others if kept is not None else ())}
+        read_from = self._read_from._asked if self._read_from is not None else ()
+        said = self._said_outside.keys() - self._packages.keys() - std_declarations().keys()
+        asked = {*self._names_outside, *read_from, *said, *(kept.others if kept is not None else ())}
         tables.others = {path: self._found(path) for path in sorted(asked)}
         read = {path: unread.as_data() for path, unread in self._read_from._unread.items()} if self._read_from is not None else {}
         packages, outside, compared = (
@@ -1397,9 +1435,9 @@ class GoPlugin(BaseLanguagePlugin):
         graph.kept[self.id] = {**tables.as_data(), "texts": self._texts.as_data(), "packages": packages, "outside": outside, "compared": compared}
 
     def _found(self, package: str) -> str:
-        """What there is on this machine of a package of another module, as a digest."""
+        """What there is on this machine of a package of another module, as a digest, and whether a go.mod says that it is of one."""
         if package not in self._on_disk:
-            found = hashlib.blake2b(digest_size=8)
+            found = hashlib.blake2b(str(self._others is not None and self._others.names(package)).encode(), digest_size=8)
             for part in self._others.said_of(package) if self._others is not None else ():
                 found.update(part)
             self._on_disk[package] = found.hexdigest()
@@ -1717,6 +1755,15 @@ class GoPlugin(BaseLanguagePlugin):
             t = self._declared_as(t, info)
         return t
 
+    def declared_as(self, t: TypeRef) -> tuple[GoType | None, ...]:
+        """What each declaration makes a type with a name, in whatever build; None for what is not known, and for an interface without a
+        method. Nothing where each is a type like `int`."""
+        info = self._info(t)
+        if info is None or t.pkg == TYPE_PARAMETER:
+            return (None,)
+        shapes = [shape for _gf, shape, _alias in self._shapes(t)] or [info.underlying]
+        return () if info.plain else tuple(substitute(shape, t.args, t.keys) if info.bounds else shape for shape in shapes)
+
     def _shapes(self, t: GoType | None) -> list[tuple[GoFile, GoType | None, bool]]:
         pkg = self.package(t.pkg, t.name) if isinstance(t, TypeRef) else None
         return pkg.shapes.get(t.name, []) if pkg is not None and isinstance(t, TypeRef) else []
@@ -1726,7 +1773,7 @@ class GoPlugin(BaseLanguagePlugin):
     ) -> list[tuple[Way, Selected]]:
         """The methods of a name that a type declares, in one build or another. ``conditions``: of its own declarations."""
         if t == ERROR and name in ERROR_METHODS:
-            return [(at.way, Selected(at.of, None, FuncOf((None,)), key=ERROR_METHODS[name]))]
+            return [(at.way, Selected(at.of, None, FuncOf((None,), plain=True), key=ERROR_METHODS[name]))]
         pkg = self.package(t.pkg, t.name) if isinstance(t, TypeRef) and info is not None else None
         if pkg is None or info is None or not isinstance(t, TypeRef):
             return []
@@ -1780,6 +1827,72 @@ class GoPlugin(BaseLanguagePlugin):
                 having = self._implementing(receiver, recv, self._there(recv), name)
             out.update(dict.fromkeys(having.get(name, ()) if having is not None else ()))
         return list(out)
+
+    def may_run(self, interface: TypeRef, name: str) -> list[str]:
+        """The methods of the project that a call of a library's interface can run: each with this name whose signature fits. Whether its type
+        has the other methods as well does not count, since the value can be a struct that embeds it beside something that has them: one
+        written in place, or one that the library makes (`io.NopCloser(mine).Read` is `mine.Read`). Too many to link (see
+        ``dispatch_targets``)."""
+        if not self._called:
+            for node_id in self._sigs:
+                self._called.setdefault(node_id.rpartition(":")[0].rpartition(".")[2], []).append(node_id)
+        asked = self.method_set(interface).get(name) if not self._differs_by_build(interface) else None
+        called = self._called.get(name, ())
+        if any(self._hands_on(self._receiver_of(n)) for n in called):
+            asked = None  # `type hook func(string)` with this method, or a list of such, can hand the call on to one of any signature
+        return [n for n in called if asked is None or self._may_be_one(asked, self._sigs[n])]  # None: any will do
+
+    def _hands_on(self, t: TypeRef) -> bool:
+        """Whether a value of the type is a function, or a list or a map of some, that its own method can call without another name. A struct
+        has one in a field: that is a name."""
+        return not isinstance(self.underlying(t), StructOf) and can_hold_a_function(self, t)
+
+    def _receiver_of(self, method: str) -> TypeRef:
+        """The type on which a method of the project is declared, by its node."""
+        path, name, _kind = method.split(":")
+        return TypeRef(self._files[path].package.import_path, name.rpartition(".")[0])
+
+    def _differs_by_build(self, interface: TypeRef) -> bool:
+        """Whether an interface, or one that it embeds, is declared more than once: its methods can have another signature in each build."""
+        todo, seen = [interface], set[GoType]()
+        while todo:
+            t = todo.pop()
+            if len(self._shapes(t)) > 1:
+                return True
+            if t not in seen and (info := self._info(t)) is not None:
+                todo += [each for each in (*info.embedded, info.underlying) if isinstance(each, TypeRef)]
+            seen.add(t)
+        return False
+
+    def _that_can_be_one(self, graph: KnowledgeGraph, names: Collection[str]) -> dict[str, list[str]]:
+        """By name, the symbols of the project that a library's value can be or can have in it: a function, a method, a type (a value of it),
+        and a field, a constant or a variable that can hold a function itself."""
+        out: dict[str, list[str]] = {name: [] for name in names}
+        if not out:
+            return out
+        held = {NodeKind.FIELD, NodeKind.CONSTANT}
+        for node in graph.iter_nodes():
+            if node.name in out and node.file_path in self._files and node.kind not in held | {NodeKind.FILE, NodeKind.FOLDER}:
+                out[node.name].append(node.id)
+        errors = any(  # `type failure func() string` with a method `Error`: only then can an `error` be a function
+            "Error" in info.methods and can_hold_a_function(self, TypeRef(path, name), errors=False)
+            for path, package in self._packages.items() for name, info in package.types.items()
+        )
+        for (package, of, name), declared in self.members.declared.items():
+            if name not in out:
+                continue
+            types = [(s.type, s.plain) for s in self.select(TypeRef(package, of), name)] if of else [(self.var_type(package, name), False)]
+            if any(can_hold_a_function(self, t, plain, errors=errors) for t, plain in types):
+                out[name] += [node_id for node_id, _condition in declared]
+        return {name: sorted(found) for name, found in out.items()}
+
+    def is_of_a_library(self, package: str) -> bool:
+        """Whether an import path is known to lead out of the project: to the standard library, or to a module that a go.mod names. Any other
+        that is not found can be the project's own: a folder of a GOPATH without a go.mod, or code that is still to be generated."""
+        if package not in self._said_outside:
+            named = self._others is not None and self._others.names(package)
+            self._said_outside[package] = package not in self._packages and (named or package in std_declarations())
+        return self._said_outside[package]
 
     def _there(self, t: TypeRef | InterfaceOf, which: int = -1) -> Way:
         """The builds that have a type, or that declaration of it; nothing where every build has it, or none can."""
@@ -1922,6 +2035,28 @@ class GoPlugin(BaseLanguagePlugin):
         belongs to a package of its own module."""
         return name[:1].isupper() and isinstance(t, (TypeRef, InterfaceOf)) and any(not self._is_known(e) for e in (t, *self._embedded_in(t)))
 
+    def lacks(self, t: TypeRef, name: str, asked: Signature, seen_from: GoFile) -> bool:
+        """Whether a type surely has no method of that name and signature in the builds of a file. Where something that it is made of is not
+        declared in what was read, nobody can tell."""
+        found = [s for s in self.select(t, name, seen_from) if s.found]
+        if not found:
+            return all(e == ERROR or self._info(e) is not None for e in (t, *self._embedded_in(t)))
+        return all(s.is_field or (s.key is not None and not self._may_be_one(asked, self._unalias(s.key))) for s in found)
+
+    def _may_be_one(self, a: Signature, b: Signature) -> bool:
+        """Whether two signatures can be the same. A type that is declared in nothing that was read can be any: it may be an alias, and two
+        files may have its package under other paths (``_learn_names``)."""
+
+        def opened(said: str) -> str:
+            return _WORD.sub(lambda m: m[0] if self._is_read(m[2]) else f"{m[1] or ''}{UNKNOWN}", said)
+
+        return instances([a], [b]) or instances([(opened(a[0]), opened(a[1]))], [(opened(b[0]), opened(b[1]))])
+
+    def _is_read(self, word: str) -> bool:
+        """Whether a word of a signature is one of the language, a name that is none of a type, or a type whose declaration was read."""
+        path, _dot, name = word.rpartition(".")
+        return not path or word[0] == "=" or self._info(TypeRef(path, name)) is not None
+
     def _is_known(self, t: TypeRef | InterfaceOf) -> bool:
         """Whether what a type has is known: it is one of a package that is known, or the ``error``."""
         return isinstance(t, InterfaceOf) or self._info(t) is not None or t == ERROR or self.package(t.pkg) is not None
@@ -1990,7 +2125,9 @@ def _look(
     beside, below = [], []
     for shape, alias, of, way in versions:
         if isinstance(shape, StructOf):
-            hits += ((way, Selected(of, None, fld_type, is_field=True)) for fld, fld_type in shape.fields if fld == name)
+            hits += (
+                (way, Selected(of, None, fld_type, is_field=True, plain=name in shape.plain)) for fld, fld_type in shape.fields if fld == name
+            )
             below += (_At(e, of, 0, way, at.twice) for e in shape.embedded)
         elif isinstance(shape, InterfaceOf):
             for i, (method, method_type, key) in enumerate(shape.methods):
@@ -2092,7 +2229,7 @@ class _CallWalker:
         self.used: dict[tuple[str, str], tuple[list[Edge], set[tuple[int, int]]]] = {}  # (user, type) -> the links made, and the places
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
         self._of_package: dict[tuple[int, int], tuple[object, tuple[str, str]]] = {}  # the same for `pkg.Name`, see _qualified
-        self.handover, self.uses = Handover(self), Uses(self)
+        self.handover, self.uses, self.of_a_library = Handover(self), Uses(self), OfALibrary(self)
 
     def run(self, root) -> None:
         for child in root.children:
@@ -2190,6 +2327,7 @@ class _CallWalker:
 
     def _use_type(self, n, user: str, context: str = "body") -> None:
         """USES_TYPE to the type of the module a name means here, if it means one."""
+        self.of_a_library.visit(n)
         if n.type in ("qualified_type", "selector_expression"):
             alias = n.child_by_field_name("package" if n.type == "qualified_type" else "operand")
             name = n.child_by_field_name("name" if n.type == "qualified_type" else "field")
