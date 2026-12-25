@@ -1,0 +1,2 @@
+The function that React's useCallback gets is a symbol of the name that holds the call, ``Page.save``, ``useApi.get``, with the calls in it as
+its own; who calls or hands on that name has a link to it.
