@@ -1,0 +1,3 @@
+In TypeScript and JavaScript a class that is written as a value is a symbol with its methods and fields, `Shop` for `const Shop = class {}`, `mix.class` for
+`const mix = (Base) => class extends Base {}`. A class that extends what a call gives has an EXTENDS link to that class (`on`: what it stands on there), and a class
+that extends a parameter one to each class that the calls of its function give (`given`).

@@ -99,6 +99,7 @@ _JSX_TYPES = frozenset({"jsx_element", "jsx_self_closing_element"})
 # Function boundary types -- do NOT recurse into these when scanning for JSX returns
 _FUNCTION_VALUES = frozenset({"arrow_function", "function_expression", "generator_function"})
 _CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration"})
+_FIELDS = frozenset({"public_field_definition", "field_definition"})
 _VALUE_HOLDERS = frozenset({"variable_declarator", "public_field_definition", "pair"})  # may hold a function
 _NAMED_HOLDERS = _CLASS_TYPES | _VALUE_HOLDERS | {"function_declaration", "generator_function_declaration", "method_definition"}
 _FUNCTION_NODES = _FUNCTION_VALUES | {"function_declaration", "generator_function_declaration", "method_definition"}
@@ -443,6 +444,7 @@ _NESTED = """[
   (variable_declarator name: (identifier) value: (_)) @definition
   (object (pair) @definition) (object (method_definition) @definition)
   (call_expression arguments: (arguments [(arrow_function) (function_expression) (generator_function)] @definition))
+  (class) @definition
 ]"""
 
 
@@ -467,6 +469,9 @@ def _add_nested_symbols(
         if function is None or (function.type not in _FUNCTION_VALUES and function is not node):
             continue
         assert node.parent is not None  # a definition is never the root of the tree
+        if node.type == "class":
+            _add_class_value(node, source, file_path, file_id, around, constants, (taken, turns), nodes, edges, at)
+            continue
         if node.parent.type == "arguments":
             if not is_test:  # a symbol for each ``it("adds", () => ...)`` makes a graph two or three times as large
                 given.append(node)
@@ -522,6 +527,87 @@ def _add_nested_symbols(
             meta["dead_code_root"] = "alive_handed: a call that runs when the file is loaded gets it"
         nodes.append(_handed_function(node, call, called, source, file_path, holder, taken, turns, meta))
         edges.append(Edge(source_id=holder_id, target_id=nodes[-1].id, type=EdgeType.DEFINES))
+
+
+def _add_class_value(
+    node: SyntaxNode,
+    source: bytes,
+    file_path: str,
+    file_id: str,
+    around: _Surroundings,
+    constants: dict[str, Node],
+    names_taken: tuple[set[str], Counter[str]],
+    nodes: list[Node],
+    edges: list[Edge],
+    at: dict[tuple[int | None, str], Node],
+) -> None:
+    """A class that is written as a value is a symbol with its methods, by the name of what holds it: ``const Shop = class {}``, ``{ Shop: class {} }``,
+    ``exports.Shop = class {}``. One that nothing holds has its own name, or ``class``, in the function that gives it back or hands it on:
+    ``mix.class`` for ``const mix = (Base) => class extends Base {}``. Where it stands is noted, ``written_at``: a line can have two."""
+    names, holder = _class_place(node)
+    place = [node.start_point[0] + 1, node.start_point[1]]
+    inside, owner = around.of(node)[:2]
+    is_export = holder is not None and holder.type in ("export_statement", "assignment_expression")
+    if holder is not None and holder.type == "variable_declarator" and not inside and len(names) == 1:
+        known = at.get((holder.parent.start_point[0] + 1, names[0])) if holder.parent is not None else None
+        if known is not None and known.kind == NodeKind.CLASS:  # ``const Shop = class {}`` of the file
+            known.metadata = {**(known.metadata or {}), "written_at": place}
+            return
+    names = names or [_own_name(node) or (_name_of_file(file_path) if is_export else "class")]
+    if owner is None and not inside:
+        owner = constants.get(names[0])  # ``const all = { Shop: class {} }``
+    path, (taken, turns) = ".".join(names), names_taken
+    qual = f"{owner.id.rsplit(':', 2)[1]}.{path}" if owner is not None and owner.kind != NodeKind.CONSTANT else by_turn(path, taken, turns, 1) if inside else path
+    if qual in taken:
+        qual = by_turn(qual, taken, turns, 2)
+    taken.add(qual)
+    holder_id = owner.id if owner is not None else file_id
+    is_default = holder is not None and holder.type == "export_statement"
+    meta = {"exported": is_default, "default_export": is_default, "repo": "fe"}
+    symbol, methods, method_edges = _build_class_node(node, source, file_path, meta, qual, names[-1])
+    assert symbol is not None  # it has a name
+    symbol.metadata = {**(symbol.metadata or {}), "written_at": place, **({"nested_in": holder_id} if holder_id != file_id or inside else {})}
+    nodes.extend((symbol, *methods))
+    edges.extend((Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES), *method_edges))
+    for n in (symbol, *methods):
+        at.setdefault((n.start_line, n.name), n)
+
+
+def _class_place(value: Any) -> tuple[list[str], Any]:
+    """The names that lead to a class that is written as a value, and the variable, field, assignment or export that holds it, if one does."""
+    names: list[str] = []
+    while True:
+        while value.parent.type in _TRANSPARENT_EXPRESSIONS:
+            value = value.parent
+        holder = value.parent
+        if holder.type == "pair" and (key := _member_name(holder)) is not None:
+            names.insert(0, key)
+            value = holder.parent
+            continue
+        name = holder.child_by_field_name("name")
+        if (holder.type == "variable_declarator" and name.type == "identifier") or (holder.type in _FIELDS and name is not None):
+            return [member_key(name), *names], holder
+        if holder.type == "assignment_expression" and holder.child_by_field_name("right") == value:
+            written = _node_text(holder.child_by_field_name("left"))
+            if re.fullmatch(r"[\w$]+(\.[\w$]+)*", written) is not None:
+                parts = written.removeprefix("module.").split(".")
+                return [*parts[parts[0] in ("exports", "this") :], *names], holder
+        return names, holder if holder.type == "export_statement" else None
+
+
+def _own_name(value: Any) -> str:
+    """The name that a class has where it is written as a value: ``module.exports = class Shop {}``."""
+    name = value.child_by_field_name("name")
+    return _node_text(name) if name is not None else ""
+
+
+def _name_of_file(file_path: str) -> str:
+    """What a function is called that a file exports without a name: as TypeScript names the import of one, after the file, or
+    after its folder for an ``index`` (``moduleSpecifierToValidIdentifier`` in its services/utilities)."""
+    path = Path(file_path)
+    stem = path.name.split(".")[0]
+    words = re.split(r"[^\w$]+", path.parent.name if stem == "index" and path.parent.name else stem)
+    return "".join([words[0], *(w[:1].upper() + w[1:] for w in words[1:])]) or "default"
 
 
 class _Place(NamedTuple):
@@ -801,16 +887,20 @@ def _build_class_node(
     file_path: str,
     meta_base: dict[str, Any],
     qual: str | None = None,
+    name: str = "",
+    holder: Any = None,
 ) -> tuple[Node | None, list[Node], list[Edge]]:
-    """Build a Class node plus its Method nodes. ``qual`` is the qualified name of a class inside a function."""
+    """Build a Class node plus its Method nodes. ``qual`` is the qualified name of a class inside a function; ``name`` and *holder*: what a class
+    that is written as a value is called, and the statement that holds it."""
     name_node = cls_node.child_by_field_name("name")
-    if not name_node:
+    if not name_node and not name:
         return None, [], []
-    bare_name = name_node.text.decode("utf-8", errors="replace")
+    bare_name = name or name_node.text.decode("utf-8", errors="replace")
     cls_name = qual or bare_name
-    start_line = cls_node.start_point[0] + 1
-    end_line = cls_node.end_point[0] + 1
-    src = _capture_source(cls_node, source)
+    whole = holder or cls_node
+    start_line = whole.start_point[0] + 1
+    end_line = whole.end_point[0] + 1
+    src = _capture_source(whole, source)
     qname = f"{file_path}:{cls_name}"
 
     metadata = dict(meta_base)
@@ -1041,7 +1131,13 @@ def _handle_lexical_declaration(
         name = name_node.text.decode("utf-8", errors="replace")
         value_node = unwrap_expression(value_node)
 
-        if value_node and value_node.type in _FUNCTION_VALUES:
+        if value_node and value_node.type == "class" and name_node.type == "identifier":
+            cls_node, methods, method_edges = _build_class_node(value_node, source, file_path, meta_base, None, name, lexical_node)
+            assert cls_node is not None  # it has a name
+            nodes += [cls_node, *methods]
+            edges += [Edge(source_id=file_node_id, target_id=cls_node.id, type=EdgeType.DEFINES), *method_edges]
+
+        elif value_node and value_node.type in _FUNCTION_VALUES:
             # Arrow function -> Function/Component/Hook node
             start_line = lexical_node.start_point[0] + 1
             end_line = lexical_node.end_point[0] + 1

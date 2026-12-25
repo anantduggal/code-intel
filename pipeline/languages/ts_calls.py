@@ -32,13 +32,13 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
-from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, LOADS, MAY_RUN, EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, BASE_ASKED, BASES_GIVEN, GIVEN, LOADS, MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import ASKED_ANEW, place_requests, put_notes
 from pipeline.languages import ts_builtins as builtin
-from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
+from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_given_bases
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
@@ -74,6 +74,7 @@ _TAKES_IT = ("takes it",)  # what ``(x: Shop) => ...`` says of T where ``(x: T) 
 _REACT = frozenset({NodeKind.COMPONENT, NodeKind.HOOK})  # what may call a hook, by React's rules
 _BASES = {"extends_clause": EdgeType.EXTENDS, "extends_type_clause": EdgeType.EXTENDS, "implements_clause": EdgeType.IMPLEMENTS}
 _NAMES = frozenset({"identifier", "type_identifier", "member_expression", "nested_type_identifier"})
+_GIVES_A_CLASS = frozenset({"call_expression", "identifier", "member_expression", "parenthesized_expression", "class"})  # behind ``extends``
 _CAN_BE_BASE = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _TAKEN_NAMES = frozenset({"property_identifier", "shorthand_property_identifier_pattern"})
 _NAMES_OF_CALLS = _TAKEN_NAMES | {"identifier", "shorthand_property_identifier", "super", "type_identifier"}
@@ -201,6 +202,7 @@ class ClassInfo:
     typed: dict[str, Any] = field(default_factory=dict)  # field with a type and no function -> its declaration
     signatures: dict[str, tuple[Module, list[Any]] | None] = field(default_factory=dict)  # what such a field returns
     heritage: Any = None  # the `extends` value expression
+    above: ClassInfo | None = None  # what it extends where a function was given that: ``(Base) => class extends Base {}``
     shape: bool = False  # an interface / object type: fields only
     parts: list[Node] = field(default_factory=list)  # the types an interface with several bases or an ``A & B`` is made of
     entries: Any = None  # the type of each member without a name of its own: ``[key: string]: T``, ``[K in Names]: T``
@@ -270,6 +272,7 @@ class Module:
     nested: dict[tuple[int | None, str], str] = field(default_factory=dict)  # (line, name) inside a function -> node id
     members: dict[tuple[int | None, str], str | None] = field(default_factory=dict)  # the same for a returned object's functions
     handed: dict[tuple[int | None, int], str] = field(default_factory=dict)  # (line, column) of a function that a call gets -> node id
+    class_values: dict[tuple[int, int], str] = field(default_factory=dict)  # (line, column) of a class that is written as a value -> node id
     component: str = ""  # the symbol of a component file
     methods: dict[str, dict[str, str]] = field(default_factory=dict)  # qualified class name -> its methods' node ids
     functions: dict[str, list[Any]] = field(default_factory=dict)  # top-level function -> its definitions and overloads
@@ -315,6 +318,9 @@ class TsCallTracer:
         self._open: dict[tuple, int] = {}  # found, but part of a circle with one that is still being worked out
         self._low = _MAX_ASKED  # the outermost of those that something asked for since
         self._tables: dict[str, _Symbols] = {}  # file -> what its walkers ask about its symbols
+        self._on_base: dict[tuple[ClassInfo, ClassInfo], ClassInfo] = {}
+        self._bases_asked: dict[str, dict[str, set[int]]] = {}
+        self.bases_given: dict[str, set[tuple[str, int, str]]] = defaultdict(set)  # file -> what BASES_GIVEN says of it
         self._declared: dict[str, dict[str, Any]] = {}  # file -> the functions and variables that it declares at its top
         self._given: dict[str, Any] = {}  # path of a component -> the type of what it is given
         self.namesakes: dict[str, list[str]] = {}  # method -> all of its name in the same class, where it is not the only one
@@ -380,6 +386,10 @@ class TsCallTracer:
         methods: dict[str, dict[str, str]] = defaultdict(dict)
         numbered: list[tuple[int, str, str, str]] = []
         for n in self.nodes_by_file.get(m.path, ()):
+            if (written_at := (n.metadata or {}).get("written_at")) is not None:
+                m.class_values[written_at[0], written_at[1]] = n.id
+                if "nested_in" in (n.metadata or {}):
+                    continue
             if n.kind == NodeKind.METHOD:
                 qual = n.id[len(m.path) + 1 :].rsplit(":", 1)[0]
                 cls, _, meth = qual.rpartition(".")
@@ -503,9 +513,20 @@ class TsCallTracer:
                 value = _unwrap(first)
             if value is not None and value.type == "identifier":
                 m.exports["default"] = ("local", _text(value))
+            elif value is not None and value.type == "class" and not is_made:  # ``export default class extends Shop {}``
+                self._name_class(m, "default", value)
+                m.exports["default"] = ("local", "default")
             elif value is not None and value.type == "object" and not is_made:  # as after ``const lib = { ... }``
                 m.variables["default"] = (None, value)
                 m.exports["default"] = ("local", "default")
+
+    def _name_class(self, m: Module, name: str, value: Any) -> None:
+        """A class that is written as a value is known in its file by the name of what holds it."""
+        info = self.class_info(m, value)
+        if info is not None:
+            m.classes[name] = info
+            if info.node_id is not None:
+                m.decls[name] = info.node_id
 
     def _index_declaration(self, m: Module, decl: Any) -> list[str]:
         """Record a top-level declaration; returns the names it binds."""
@@ -541,6 +562,8 @@ class TsCallTracer:
                     names.append(n)
                     m.variables[n] = (d.child_by_field_name("type"), value)
                     fn = _unwrap(value)
+                    if fn is not None and fn.type == "class":
+                        self._name_class(m, n, fn)
                     if fn is not None and fn.type in _FUNCTIONS:
                         m.functions.setdefault(n, []).append(fn)
                     if fn is not None and fn.type in _FUNCTIONS and fn.child_by_field_name("return_type") is not None:
@@ -641,10 +664,9 @@ class TsCallTracer:
         return m.class_infos[decl.start_byte]
 
     def _class_info(self, m: Module, decl: Any) -> ClassInfo | None:
-        name_node = decl.child_by_field_name("name")
-        if name_node is None:
+        name = _text(decl.child_by_field_name("name")) or ("class" if decl.type == "class" else "")
+        if not name:
             return None
-        name = _text(name_node)
         node_id, methods = self._symbols_of(m, decl, name)
         info = ClassInfo(module=m, name=name, node_id=node_id, declaration=decl)
         for h in decl.named_children:
@@ -692,6 +714,9 @@ class TsCallTracer:
 
     def _symbols_of(self, m: Module, decl: Any, name: str) -> tuple[str | None, dict[str, str]]:
         """The symbol that the graph has of a class, and those of its methods."""
+        if decl.type == "class":
+            node_id = _nested_id(m, decl)
+            return node_id, m.methods.get(node_id[len(m.path) + 1 :].rsplit(":", 1)[0], {}) if node_id is not None else {}
         around = decl.parent
         if around.type == "export_statement":
             around = around.parent
@@ -888,6 +913,9 @@ class TsCallTracer:
                 is_whole |= _text(expr.child_by_field_name("left")) == "module.exports"
                 expr = expr.child_by_field_name("right")
             given = expr if is_whole else given
+        if given is not None and given.type == "class":  # ``module.exports = class Shop {}``
+            self._name_class(at, "module.exports", given)
+            return "local", at, "module.exports"
         return (self.bind_reference(at, given) or self.whole_module(at, given, seen | {at.path})) if given is not None else None
 
     def outside_name(self, m: Module, ref: Any, is_local: bool) -> dict[str, str]:
@@ -1102,6 +1130,9 @@ class TsCallTracer:
             return end.ty if end is not None else None
         if end.type in ("object_type", "intersection_type"):
             return ("class", self.shape_in_place(m, end, given))
+        if end.type == "constructor_type":  # ``new (...args: any[]) => Shop`` is what makes one: the class itself, or one built on it
+            made = self._ty_of([(m, end.child_by_field_name("type"), given)])
+            return ("static", made[1]) if made is not None and made[0] == "class" and not made[1].shape else None
         if end.type == "type_query":
             if (ref := self.queried_here(m, end)) is not None:
                 return _like(self.worked_out((m.path, end.start_byte, "typeof"), lambda: _Walker(self, m).infer_there(ref)))
@@ -1323,8 +1354,47 @@ class TsCallTracer:
         return ann is not None or is_made or (value is not None and _cast_type(value) is not None)
 
     def base_of(self, c: ClassInfo) -> ClassInfo | None:
-        base = self.class_named(c.module, c.heritage) if c.heritage is not None else None
+        base = c.above
+        if base is None and c.heritage is not None:
+            base = self.class_named(c.module, c.heritage) or self._made_base(c)
         return base.itself if base is not None and c.whose is not None else base
+
+    def _made_base(self, c: ClassInfo) -> ClassInfo | None:
+        """The class of any other expression behind ``extends``: ``extends walks(Animal)``, or a name for what that gave."""
+        if c.shape or c.heritage.type not in _GIVES_A_CLASS:
+            return None
+        ty = self.worked_out((c.module.path, c.heritage.start_byte, "base"), lambda: _Walker(self, c.module).infer_there(c.heritage))
+        return ty[1] if ty is not None and ty[0] == "static" else None
+
+    @staticmethod
+    def base_parameter(c: ClassInfo) -> int | None:
+        """Which parameter of the function around it a class extends: 0 for ``(Base) => class extends Base {}``."""
+        if c.above is not None or c.heritage is None or c.heritage.type != "identifier" or c.declaration is None:
+            return None
+        if _function_around(c.declaration).type not in _FUNCTIONS:
+            return None
+        given = [_text(p.child_by_field_name("pattern") or p) for p in _parameters(_function_around(c.declaration))]
+        return given.index(_text(c.heritage)) if _text(c.heritage) in given else None
+
+    def bases_asked(self, m: Module) -> dict[str, set[int]]:
+        """The functions of a file that give back or hold a class which extends one of their parameters, and which one."""
+        if m.path not in self._bases_asked:
+            found = self._bases_asked[m.path] = defaultdict(set)
+            if m.class_values or any(node_id.endswith(f":{NodeKind.CLASS}") for node_id in m.nested.values()):
+                walker = _Walker(self, m)
+                for decl in self.nodes_of_classes(m).values():
+                    info = decl if isinstance(decl, ClassInfo) else self.class_info(m, decl)
+                    index = self.base_parameter(info) if info is not None else None
+                    if info is not None and index is not None and (function := walker.symbol_of(_function_around(info.declaration))) is not None:
+                        found[function].add(index)
+        return self._bases_asked[m.path]
+
+    def on_base(self, c: ClassInfo, base: ClassInfo) -> ClassInfo:
+        """The class that a function gives back where it is given *base* to extend."""
+        if (c, base) not in self._on_base:
+            made = self._on_base[c, base] = replace(c, above=base, ways={})
+            made.itself = replace(c.itself, above=base, ways={}, whose=made) if c.itself is not None else None
+        return self._on_base[c, base]
 
     def _chain(self, c: ClassInfo, name: str) -> Iterator[ClassInfo]:
         """The types in which a member of *c* called *name* is looked for, in order: its own and its bases'. None of the
@@ -1938,10 +2008,12 @@ class TsCallTracer:
             added += len(w.edges)
         added += self._link_module_values()
         self._link_constructors()
+        link_given_bases(self.graph, self.bases_given, files)
         link_dispatch(self.graph)
         again = self.given.finish()
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
-        notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked}
+        bases = {path: sorted(map(list, given)) for path, given in self.bases_given.items()}
+        notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked, BASES_GIVEN: bases}
         place_requests(self.graph, files, self.requests.found, notes)
         for path in again:
             for node in self.nodes_by_file[path]:
@@ -2132,7 +2204,9 @@ class TsCallTracer:
 
 
 def _nested_id(m: Module, value: Any) -> str | None:
-    """The symbol of a class of that name on that line, for one inside a function."""
+    """The symbol of a class of that name on that line, for one inside a function. One that is written as a value is known by its place."""
+    if value.type == "class":
+        return m.class_values.get((value.start_point[0] + 1, value.start_point[1]))
     named = _declaration(value)
     found = m.nested.get((named.start_point[0] + 1, _text(named.child_by_field_name("name"))))
     return found if found is not None and found.endswith(f":{NodeKind.CLASS}") else None
@@ -2571,6 +2645,21 @@ def _overloads(m: Module, functions: list[Any]) -> list[tuple[Module, Any]]:
 def _arguments(call: Any) -> list[Any]:
     args = call.child_by_field_name("arguments")
     return [a for a in args.named_children if a.type != "comment"] if args is not None else []
+
+
+def _stands_on(c: ClassInfo | None) -> Iterator[str]:
+    """The symbols that a class which a function gave back stands on in this place: ``Fish`` and ``Animal`` for ``walks(swims(Animal))``."""
+    while c is not None and (c := c.above) is not None:
+        if c.node_id is not None:
+            yield c.node_id
+
+
+def _holds_no_name(value: Any) -> bool:
+    """Whether a class is written where no variable, field or export takes it, so that nobody can name it: ``return class {}``, ``define(class {})``."""
+    holder = value.parent
+    while holder.type in _UNNAMED:
+        holder = holder.parent
+    return holder.type not in ("variable_declarator", "public_field_definition", "field_definition", "export_statement", "assignment_expression")
 
 
 def _position(element: Any, most: int) -> int | None:
@@ -3105,13 +3194,16 @@ class _Walker:
                     held = self.tr.held_by(b) if b is not None else None
                     c = held[1].classes.get(held[2]) if held is not None else None
                     target = held[1].decls.get(held[2]) if held is not None else None
+                    if c is None and target is None and kind == EdgeType.EXTENDS and (c := self.class_value(name)) is not None:
+                        target = c.node_id  # ``extends walks(Animal)``
                 used = self.tr.graph.get_node(target) if target not in (None, node_id) else None
                 if used is None or used.kind not in _CAN_BE_BASE:
                     if c is None and target != node_id:
                         outside.append(self.tr.outside_name(self.m, name, is_local=local is not None))
                     continue
                 metadata = {"is_direct": True, "language": "typescript"}
-                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata))
+                on = list(_stands_on(c))
+                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata={**metadata, **({"on": on} if on else {})}))
                 for how, mine in sides:
                     theirs = c if how == "class" or c is None else c.itself
                     if mine is None or theirs is None:  # an interface asks nothing of the class itself
@@ -3126,7 +3218,10 @@ class _Walker:
                             found = {**self.place(name, name), "language": "typescript", "asked_for": used.id}
                             self.edges.append(Edge(source_id=node_id, target_id=own, type=EdgeType.REFERENCES, metadata=found))
         if node_id is not None and (node := self.tr.graph.get_node(node_id)) is not None:
-            kept = {key: held for key, held in (node.metadata or {}).items() if key != OUTSIDE_BASES}
+            kept = {key: held for key, held in (node.metadata or {}).items() if key not in (OUTSIDE_BASES, BASE_ASKED)}
+            index = self.tr.base_parameter(info) if info is not None else None
+            if index is not None and (function := self.symbol_of(_function_around(declaration))) is not None:
+                kept[BASE_ASKED] = [function, index]
             node.metadata = {**kept, OUTSIDE_BASES: outside} if outside else kept
 
     def is_asked_for(self, base: ClassInfo, method: str) -> bool:
@@ -3540,6 +3635,8 @@ class _Walker:
                 info = local[1]
             if info is None:
                 info = self.tr.class_info(self.m, node)
+            if t == "class" and info is not None and info.node_id is not None and _holds_no_name(node):
+                self.hand_on(node, info.node_id)
             if info is not None:
                 self.link_bases(node, info)
             self.classes.append(info)
@@ -4145,6 +4242,9 @@ class _Walker:
             return ("obj", (self.m.path, expr.start_byte), self.tr.object_members(self.m, expr, lambda v: self.tr.seen_by_all(self.m, self.infer(v, depth + 1))))
         if t == "array":
             return self.items(expr, depth)
+        if t == "class":
+            info = self.tr.class_info(self.m, expr)
+            return ("static", info) if info is not None else None
         if t == "subscript_expression":
             return self.tr.entry_ty(self.infer(expr.child_by_field_name("object"), depth + 1))
         if t == "call_expression":
@@ -4292,6 +4392,15 @@ class _Walker:
             self.scopes.pop()
 
     def call_result(self, call: Any, depth: int) -> Any:
+        """What a call gives. A class that extends what the function was given stands on that."""
+        ty = self._call_result(call, depth)
+        if ty is None or ty[0] != "static" or (index := self.tr.base_parameter(ty[1])) is None:
+            return ty
+        args = _arguments(call)
+        base = self.infer(args[index], depth + 1) if index < len(args) else None
+        return ("static", self.tr.on_base(ty[1], base[1])) if base is not None and base[0] == "static" else ty
+
+    def _call_result(self, call: Any, depth: int) -> Any:
         fn = self.callee(call)
         if fn is None:
             return None
@@ -4391,6 +4500,8 @@ class _Walker:
             c = self.tr.class_named(self.m, ref)
             if c is not None and c.node_id is not None:
                 self.node_of(self.tr.bind_module_name(self.m, _text(ref)))  # notes a second name
+            if c is None and (ty := self.infer(ref)) is not None and ty[0] == "static":  # ``const Cat = walks(Animal)``
+                return ty[1]
             return c
         if ref.type == "member_expression":
             ot = self.infer(ref.child_by_field_name("object"))
@@ -4398,6 +4509,8 @@ class _Walker:
                 b = self.tr.resolve_export(ot[1], _text(ref.child_by_field_name("property")))
                 if b and b[0] == "local":
                     return b[1].classes.get(b[2])
+        if ref.type in _GIVES_A_CLASS and (ty := self.infer(ref)) is not None and ty[0] == "static":  # ``new (swims(Animal))()``
+            return ty[1]
         return None
 
     # -- sites -----------------------------------------------------------------------------------------------------
@@ -4510,6 +4623,7 @@ class _Walker:
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
             self.edge(node, fn, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
             self.tr.given.inside(self, node, target)
+            self.give_bases(node, target)
             if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
                 self.tr.requests.call(self, node, _arguments(node))
             return
@@ -4530,6 +4644,15 @@ class _Walker:
         elif ot and ot[0] == "class":
             found += self.tr.choices(ot[1], prop)
         self.may_run(node, fn, found)
+
+    def give_bases(self, call: Any, target: str) -> None:
+        """Notes the classes that a call gives to a function which extends them, ``walks(Animal)``: a class of another file is built on them."""
+        m = self.tr.modules.get(target.partition(":")[0])
+        for index in self.tr.bases_asked(m).get(target, ()) if m is not None else ():
+            args = _arguments(call)
+            for how, *given in _options(self.infer(args[index])) if index < len(args) else ():
+                if how == "static" and given[0].node_id is not None:
+                    self.tr.bases_given[self.m.path].add((target, index, given[0].node_id))
 
     def may_run(self, site: Any, named: Any, found: list[str | None]) -> None:
         """Notes what a call may run: one of several, or something that is not known. *named*: what is called, as it is written."""

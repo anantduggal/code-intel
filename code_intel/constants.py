@@ -89,6 +89,10 @@ UNREAD_REQUESTS = "unread_requests"
 #: On an Endpoint, and on its link to a handler: the files that serve it, where tests alone load them. A test itself, or a server that only
 #: tests are seen to load (pipeline/of_tests.py).
 LOADED_BY_TESTS = "loaded_by_tests"
+#: The classes that the file gives to functions which extend them, ``[function, which argument, class]``, and on a class that extends a parameter:
+#: ``[function, which parameter]``. An update joins the two (pipeline/languages/ts_dispatch.py).
+BASES_GIVEN = "bases_given"
+BASE_ASKED = "base_asked"
 
 
 class EdgeType(_Stored):
