@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **A JavaScript or TypeScript program without a file ending is in the graph.** A command such as `bin/www` that begins with `#!/usr/bin/env node` was left out: nobody
+  called what it calls, and a review that saw a function removed did not say that the command still uses it. Its first line now says how it is read, with `node`, `deno`,
+  `bun`, `tsx`, `ts-node` or `zx`, also behind `npx`, `npm exec`, `pnpm exec`, `yarn` or `bunx`. Existing graphs are rebuilt once.
 - **Python: who reads and who sets `router = APIRouter()`.** Only a name in capitals at the top of a file was known, so `callers router` found
   nothing, though each route of the file is made with it. Every name that a statement at the top of a file sets is there now, with who reads
   it and who sets it, to what, also through an import under another name. As a field, it is found by its name, `router` or
