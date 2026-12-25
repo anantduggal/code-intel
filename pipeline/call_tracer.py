@@ -244,7 +244,7 @@ def trace_calls(
                     target = classes.behind(edge.target_id)
                     sure = edge.confidence if target is None or not target.endswith(f":{NodeKind.METHOD}") else min(edge.confidence, 0.8)
                     edge = replace(edge, target_id=target, confidence=sure) if target not in (None, edge.target_id, edge.source_id) else None
-                if not call.as_value and (edge is None or _is_fuzzy(edge)):
+                if not call.as_value and (edge is None or is_fuzzy(edge)):
                     edge = _call_of_a_value(call, classes) or edge
                 if edge is not None and call.one_of:
                     edge = replace(edge, confidence=min(edge.confidence, MAY_RUN))
@@ -724,7 +724,7 @@ def _is_typing_only(graph: KnowledgeGraph, method: str) -> bool:
     return node is not None and TYPING_ONLY in (node.metadata or {})
 
 
-def _is_fuzzy(edge: Edge) -> bool:
+def is_fuzzy(edge: Edge) -> bool:
     return (edge.metadata or {}).get("resolution_tier") == _FUZZY_TIER
 
 
@@ -754,7 +754,7 @@ def _as_reference(
     other. *only_sets*: what a module holds (``lib.LIMIT = 9``), or the property that such a write runs, its setter or deleter, or the error that it has none. *as_base*, no class: ``EXTENDS`` says that. Never by a fuzzy match on the name alone (``global_fuzzy``), and never to the scope
     itself."""
     meta = edge.metadata or {}
-    if _is_fuzzy(edge) or edge.source_id == edge.target_id:
+    if is_fuzzy(edge) or edge.source_id == edge.target_id:
         return None
     if meta.get("call_type") in ("path", "named"):
         return edge
