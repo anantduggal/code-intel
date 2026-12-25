@@ -398,6 +398,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Hono: an app that is mounted in a chain has its path.** `app.route("/orders", orders).route("/bills", bills)` gave the routes of `bills` at `/`,
+  as certain, and `app.basePath("/api")` and `app.use(guard).get(...)` gave none. What gives the app back stands for it now, in Express, too. An app
+  that is mounted on something that cannot be read, `createApp().route("/bills", bills)`, is no longer shown at `/`: its routes are `/bills`, marked
+  as open in front. Existing graphs are rebuilt once.
 - **Go: what each exported function, field and variable of the standard library gives is known.** Of `httptest.NewRecorder()` or the fields
   of an `http.Response` the build knew only that they exist, so a call further on, as in `w.Result().Body.Close()`, had no link.
 - **Rust: two `cfg`s that no build has together are told apart however many options they name.** With more than ten options in the two, as in
