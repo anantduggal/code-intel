@@ -1,2 +1,2 @@
 A Go file's File symbol holds the words in it that are a library's though the project declares a symbol of that name too ("of_a_library"):
-whose each is, how, and where it stands; for a method of a library's interface with the project's methods that a call of it can run.
+whose each is, how, and where it stands; where a function of the project can be behind it, with the project's symbols that can.

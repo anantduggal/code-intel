@@ -48,6 +48,17 @@ def open_lines(said: str) -> list[str]:
     return [line.partition(" | ")[2] for line in after.partition("\n\n")[0].splitlines() if line.startswith("- ")] if found else []
 
 
+def notes(root: Path, use: str, files: dict[str, str] | None = None, **code: str) -> dict:
+    """The words of `use.go` that are noted, in a project with this code and these files of others."""
+    for path, text in (files or {}).items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(textwrap.dedent(text).lstrip())
+    needs = "go 1.24\nrequire example.net/far v1.0.0" if files else ""
+    graph = link_module(root, {"use.go": use, **{f"{name}.go": text for name, text in code.items()}}, needs=needs)
+    node = graph.get_node("use.go:use.go:File")
+    return (node.metadata or {}).get(NOTES, {}) if node is not None else {}
+
+
 def not_it(said: str) -> str:
     return next((line.removeprefix(NOT_IT) for line in said.splitlines() if line.startswith(NOT_IT)), "")
 
@@ -122,6 +133,9 @@ FAR = {
         type Header map[string][]string
         type Tree []Tree
         type Box[T any] struct{ Held T }
+        type List[T any] []T
+        type Mixed any
+        type Same = any
         type Config struct {
             Run func()
             ByName map[string]func()
@@ -131,12 +145,33 @@ FAR = {
             Head Header
             At Level
             Any any
+            Bag map[string]any
+            Port interface{ Close() error }
+            Mix Mixed
+            Alike Same
+            Rows List[List[func()]]
             Wood Tree
+            Weight Mass
+            Fail error
+            Embeds struct{ Hook }
+            Keeps struct{ Run func() }
         }
+        func (Config) Helps() func() { return nil }
+        func (Config) Gives() any { return nil }
+        func (Config) Serves() interface{ Close() error } { return nil }
+        func (Config) Each() func(yield func() bool) { return nil }
+        func (Config) Many() []func() { return nil }
+        func (Config) Later() func() { return nil }
+        func (Config) Counts() (int, string) { return 0, "" }
+        func (Config) Fails() error { return nil }
+        func Pick[T any](x T) T { return x }
+        type Loader interface{ Load(n int, s string) }
         var OnExit Hook
         var Version = "1"
         var Known = []string{"a"}
         """,
+    "vendor/example.net/far/far_linux.go": "package far\ntype Mass int\nfunc Start() {}\ntype Port interface{ Turn(h int) }\n",
+    "vendor/example.net/far/far_windows.go": "package far\ntype Mass func()\nvar Start func()\ntype Port interface{ Turn(h uintptr) }\n",
 }
 
 
@@ -144,24 +179,136 @@ FAR = {
     ("line", "name"),
     [
         ("c.Run()", "Run"),
-        ('c.ByName["x"]()', "ByName"),
-        ("c.Hooks[0]()", "Hooks"),
         ("far.OnExit()", "OnExit"),
-        ("b.Held()", "Held"),
         ("_ = far.Config{Run: nil}", "Run"),
+        ("c.Any.(func())()", "Any"),
+        ("c.Helps()()", "Helps"),
     ],
 )
 def test_a_line_where_a_librarys_value_can_be_a_function_stays_open(tmp_path: Path, line: str, name: str) -> None:
     """The project's own can be in there, and by more ways than anybody can list: through an interface, an `any`, a list."""
-    use = f'package shop\nimport "example.net/far"\nfunc {name}() {{}}\nfunc Use(c far.Config, b far.Box[func()]) {{\n\t{line}\n}}\n'
+    use = f'package shop\nimport "example.net/far"\nfunc {name}() {{}}\nfunc Use(c far.Config) {{\n\t{line}\n}}\n'
     assert line in open_lines(answer(tmp_path, name, files=FAR, use=use))
 
 
-@pytest.mark.parametrize("name", ["Code", "Size", "Names", "Head", "At", "Any", "Wood"])
-def test_but_not_where_its_type_holds_none(tmp_path: Path, name: str) -> None:
-    use = f'package shop\nimport "example.net/far"\nfunc {name}() {{}}\nfunc Use(c far.Config) {{\n\t_ = c.{name}\n}}\n'
-    said = answer(tmp_path, name, files=FAR, use=use)
-    assert f"_ = c.{name}" not in open_lines(said) and f"example.net/far.Config.{name} 1" in not_it(said)
+def test_what_a_call_gives_back_can_be_a_function(tmp_path: Path) -> None:
+    can = {"Helps": "run(c.Helps())", "Gives": "c.Gives().(func())()", "Serves": "c.Serves().Close()", "Pick": "far.Pick[Hook](run)()"} | {
+        "Each": "for range c.Each() { show() }",
+        "Many": "all(c.Many()...)",
+    }
+    cannot = {"Later": "f := c.Later()", "Counts": "show(c.Counts())", "Fails": "show(c.Fails().Error())"}
+    names = can | cannot
+    use = f"""
+        package shop
+        import "example.net/far"
+        type Hook func()
+        {"; ".join(f"func {name}() {{}}" for name in names)}
+        func Use(c far.Config) {{ {"; ".join(names.values())} }}
+        """
+    assert {name: how for name, ((_whose, how, *_places),) in notes(tmp_path, use, FAR).items()} == dict.fromkeys(
+        can, "value"
+    ) | dict.fromkeys(cannot, "fixed")
+
+
+def test_a_librarys_name_that_is_another_thing_in_another_build(tmp_path: Path) -> None:
+    """A function here and a variable on Windows; an interface whose method takes another type there."""
+    use = """
+        package shop
+        import "example.net/far"
+        type Lamp struct{}
+        func (Lamp) Turn(h uintptr) {}
+        func Start() {}
+        func Use(p far.Port) { far.Start(); p.Turn(1) }
+        """
+    assert notes(tmp_path, use, FAR) == {
+        "Start": [["example.net/far.Start", "value", [[6, 27]], ["use.go:Start:Function"]]],
+        "Turn": [["example.net/far.Port.Turn", "interface", [[6, 38]], ["use.go:Lamp.Turn:Method"]]],
+    }
+
+
+def test_an_own_function_type_hands_a_call_on_to_a_method_of_any_signature(tmp_path: Path) -> None:
+    use = """
+        package shop
+        import "example.net/far"
+        type hook func(s string)
+        func (h hook) Load(n int, s string) { h(s) }
+        type Shelf struct{}
+        func (Shelf) Load(s string) {}
+        func Use(l far.Loader) { l.Load(1, "") }
+        """
+    ((_whose, how, _places, ids),) = notes(tmp_path, use, FAR)["Load"]
+    assert (how, ids) == ("interface", ["use.go:Shelf.Load:Method", "use.go:hook.Load:Method"])
+
+
+def test_a_handler_made_of_a_function_runs_where_it_is_served(tmp_path: Path) -> None:
+    use = """
+        package shop
+        import "net/http"
+        func Handler(w http.ResponseWriter, r *http.Request) {}
+        func Use(w http.ResponseWriter, r *http.Request) {
+            srv := &http.Server{Handler: http.HandlerFunc(Handler)}
+            srv.Handler.ServeHTTP(w, r)
+        }
+        """
+    assert "srv.Handler.ServeHTTP(w, r)" in open_lines(answer(tmp_path, "Handler", use=use))
+
+
+def test_a_function_runs_at_the_method_of_what_it_is_made_into(tmp_path: Path) -> None:
+    """`http.HandlerFunc.ServeHTTP` calls the function that it is: here the project's own of the same name."""
+    use = """
+        package shop
+        import "net/http"
+        func ServeHTTP(w http.ResponseWriter, r *http.Request) {}
+        func Use(f http.HandlerFunc, h http.Handler, w http.ResponseWriter, r *http.Request) {
+            f.ServeHTTP(w, r)
+            h.ServeHTTP(w, r)
+        }
+        func Run() { Use(ServeHTTP, http.HandlerFunc(ServeHTTP), nil, nil) }
+        """
+    assert open_lines(answer(tmp_path, "ServeHTTP", use=use)) == ["f.ServeHTTP(w, r)", "h.ServeHTTP(w, r)"]
+
+
+def test_a_field_that_can_hold_no_function_is_not_behind_a_librarys_value(tmp_path: Path) -> None:
+    use = """
+        package shop
+        import "net/http"
+        type Page struct{ Body string }
+        func Use(p Page, resp *http.Response) {
+            _ = p.Body
+            resp.Body.Close()
+        }
+        """
+    said = answer(tmp_path, "Page.Body", use=use)
+    assert open_lines(said) == [] and "net/http.Response.Body 1" in not_it(said)
+
+
+def test_which_types_can_be_a_function_or_have_one_in_them(tmp_path: Path) -> None:
+    """Of the library's values: the kind of each note. Of the project's fields: which of them stand with it."""
+    can = "Run ByName Hooks Any Bag Port Mix Alike Rows Weight Fail Embeds OnExit Held".split()
+    cannot = "Code Size Names Head At Wood Keeps Known".split()
+    on = {"OnExit": "far", "Known": "far", "Held": "b"}
+    said = "; ".join(f"_ = {on.get(name, 'c')}.{name}" for name in can + cannot)
+    own = {"Text": "string", "List": "[]byte", "Inner": "struct{ Run func() }", "Near": "Level"} | {
+        "Call": "func()",
+        "Calls": "[]Hook",
+        "Open": "any",
+        "Reads": "io.Reader",
+        "Lost": "gone",
+        "Gone": "far.Missing",
+    }
+    use = f"""
+        package shop
+        import ("example.net/far"; "io"; "net/http")
+        type Hook func()
+        type Level int
+        {"; ".join(f"func {name}() {{}}" for name in can + cannot)}
+        {"; ".join(f"type {name} struct{{ Body {written} }}" for name, written in own.items())}
+        func Use(c far.Config, b far.Box[func()], resp *http.Response) {{ {said}; resp.Body.Close() }}
+        """
+    found = {name: note[1:] for name, (note,) in notes(tmp_path, use, FAR).items()}
+    assert {name: how for name, (how, *_places) in found.items()} == dict.fromkeys([*can, "Body"], "value") | dict.fromkeys(cannot, "fixed")
+    assert found["Run"][2] == ["use.go:Run:Function"]
+    assert found["Body"][2] == sorted(f"use.go:{name}.Body:Field" for name in ("Call", "Calls", "Open", "Reads", "Lost", "Gone"))
 
 
 CLOSER = """
@@ -318,7 +465,7 @@ def test_a_type_of_the_project_has_it_from_a_library(tmp_path: Path) -> None:
         type Ask struct{ *http.Request; Host int }
         func Use(w Writer, a Ask) { w.Header(); _ = a.Header; _ = a.Host }
         """
-    assert notes(tmp_path, use) == {
+    assert notes(tmp_path, use, cart=CART) == {
         "Header": [["net/http.Request.Header", "fixed", [[5, 46]]], ["net/http.ResponseWriter.Header", "interface", [[5, 30]]]],
         "Request": [["net/http.Request", "fixed", [[4, 23]]]],
     }
@@ -363,7 +510,7 @@ def test_a_librarys_own_error_and_that_of_the_project(tmp_path: Path) -> None:
 
 
 def test_what_cgo_finds_is_not_called_a_librarys(tmp_path: Path) -> None:
-    assert notes(tmp_path, 'package shop\n// int Header();\nimport "C"\nfunc Use() { C.Header() }\n') == {}
+    assert notes(tmp_path, 'package shop\n// int Header();\nimport "C"\nfunc Use() { C.Header() }\n', cart=CART) == {}
 
 
 def test_the_field_that_an_embedded_type_gives_its_name_to(tmp_path: Path) -> None:
@@ -388,21 +535,15 @@ def test_a_name_of_a_librarys_package_and_a_key_of_its_struct(tmp_path: Path) ->
     assert "net/http.Header 1" in not_it(said) and "net/http.Response.Header 1" in not_it(said)
 
 
-def notes(root: Path, use: str) -> dict:
-    graph = link_module(root, {"cart.go": textwrap.dedent(CART), "use.go": textwrap.dedent(use)})
-    node = graph.get_node("use.go:use.go:File")
-    return (node.metadata or {}).get(NOTES, {}) if node is not None else {}
-
-
 def test_only_names_of_the_project_are_noted(tmp_path: Path) -> None:
     use = 'package shop\nimport "net/http"\nfunc Use(r *http.Request) { r.Header.Set("a", r.Host) }\n'
-    assert notes(tmp_path, use) == {"Header": [["net/http.Request.Header", "fixed", [[3, 30]]]]}
+    assert notes(tmp_path, use, cart=CART) == {"Header": [["net/http.Request.Header", "fixed", [[3, 30]]]]}
 
 
 @pytest.mark.parametrize("value", ["t T", "c Cart", "e struct{ Header int }"])
 def test_what_is_no_librarys_is_not_noted(tmp_path: Path, value: str) -> None:
     name = value.partition(" ")[0]
-    assert notes(tmp_path, f"package shop\nfunc Use[T interface{{ Header() string }}]({value}) {{ _ = {name}.Header }}\n") == {}
+    assert notes(tmp_path, f"package shop\nfunc Use[T interface{{ Header() string }}]({value}) {{ _ = {name}.Header }}\n", cart=CART) == {}
 
 
 SHOP = {
@@ -415,6 +556,14 @@ SHOP = {
         )
         func Use(w http.ResponseWriter, r *http.Request) { w.Header(); _ = r.Host; far.Header() }
         """,
+    "page.go": """
+        package shop
+        import "net/http"
+        type Page struct{ Body Text }
+        var ErrAbortHandler = http.ErrAbortHandler
+        func Done(r *http.Request) { r.Body.Close(); panic(http.ErrAbortHandler) }
+        """,
+    "body.go": "package shop\ntype Text string\n",
 }
 FITS = """
     func (c Cart) Write(b []byte) (int, error) { return 0, nil }
@@ -438,6 +587,8 @@ FITS = """
         {"use.go": "package shop\nfunc Use() {}\n"},
         {"go.mod": "module shop\n\ngo 1.24\n\nrequire example.net/far v1.0.0\n"},
         {"make.go": 'package shop\nimport "net/http"\nfunc Make() http.Header { return nil }\n'},
+        {"body.go": "package shop\ntype Text func()\n"},
+        {"body.go": "package shop\ntype Text string\ntype Failure func() string\nfunc (f Failure) Error() string { return f() }\n"},
     ],
     ids=[
         "comes to fit",
@@ -448,6 +599,8 @@ FITS = """
         "the user goes",
         "go.mod names a library",
         "another type of a value",
+        "a field can hold a function",
+        "a function can be an error",
     ],
 )
 def test_an_update_notes_what_a_build_does(tmp_path: Path, edit: dict[str, str | None]) -> None:

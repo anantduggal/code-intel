@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -26,6 +26,7 @@ GO_BASIC_TYPES = frozenset(
     "bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 "
     "uint16 uint32 uint64 uintptr any comparable".split()
 )
+_PLAIN = GO_BASIC_TYPES - {"error", "any", "comparable"}  # the interfaces among them can hold a value of another type
 
 
 TYPE_PARAMETER = "type parameter"  # stands where the import path of a TypeRef does
@@ -69,6 +70,7 @@ class FuncOf:
     variadic: bool = False
     # of a generic function or method, one per type parameter of its own: what its constraint says it is made of (`~[]E`), if anything
     type_params: tuple[GoType | None, ...] = ()
+    plain: bool = field(default=False, compare=False)  # each result without a type here is of a type of Go itself, see ListOf
 
 
 @dataclass(frozen=True)
@@ -143,7 +145,9 @@ def substitute(t: GoType | None, args: Sequence[GoType | None], keys: Sequence[s
     if isinstance(t, ListOf):
         return ListOf(substitute(t.elem, args, keys), substitute(t.key, args, keys), t.plain)
     if isinstance(t, FuncOf):
-        return replace(t, results=each(t.results), params=each(t.params), type_params=each(t.type_params))
+        results = each(t.results)
+        plain = t.plain and all(now is not None or was is None for was, now in zip(t.results, results, strict=True))
+        return replace(t, results=results, params=each(t.params), type_params=each(t.type_params), plain=plain)
     if isinstance(t, EitherOf):
         return EitherOf(tuple(x for x in each(t.types) if x is not None))
     if isinstance(t, StructOf):
@@ -165,7 +169,8 @@ def agreed(a: GoType | None, b: GoType | None) -> GoType | None:
         return StructOf(tuple(fields.items()), tuple(dict.fromkeys((*a.embedded, *b.embedded))), plain)
     if isinstance(a, FuncOf) and isinstance(b, FuncOf) and len(a.results) == len(b.results) and a.type_params == b.type_params:
         params = tuple(map(agreed, a.params, b.params)) if len(a.params) == len(b.params) else ()
-        return replace(a, results=tuple(map(agreed, a.results, b.results)), params=params, variadic=a.variadic and b.variadic)
+        results, plain = tuple(map(agreed, a.results, b.results)), a.plain and b.plain and a.results == b.results
+        return replace(a, results=results, params=params, variadic=a.variadic and b.variadic, plain=plain)
     if a == b and (not isinstance(a, InterfaceOf) or not isinstance(b, InterfaceOf) or a.node_ids == b.node_ids):
         return a
     named = (TypeRef, InterfaceOf, EitherOf)
@@ -455,6 +460,23 @@ _DECLARATIONS = ("function_declaration", "method_declaration", "type_spec", "typ
 _WRAPPERS = ("pointer_type", "parenthesized_type", "type_constraint", "type_elem", "negated_type")
 
 
+def is_plain(n, source: bytes, gf: GoFile, local: LocalType | None = None, parameters: Container[str] = ()) -> bool:
+    """Whether a type expression is a boolean, numeric or string type of Go itself, or a pointer to one: what `read_type` does not follow,
+    but knows. ``parameters``: the type parameters there."""
+    while n is not None and n.type in _WRAPPERS and len(n.named_children) == 1:
+        n = n.named_children[0]
+    if n is None or n.type != "type_identifier" or (name := text(n, source)) in parameters:
+        return False
+    return name in _PLAIN - gf.package.hides and (local(name) if local is not None else gf.own.get(name)) is None
+
+
+def declares_plain(spec, source: bytes, gf: GoFile) -> bool:
+    """The same of what a declaration gives its name: `type Level int`."""
+    return is_plain(
+        spec.child_by_field_name("type"), source, gf, None, {text(name, source) for name, _constraint in type_param_nodes(spec, source)}
+    )
+
+
 def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, within: Node | None = None) -> GoType | None:
     """The type a type expression of ``gf`` denotes, or that a declaration gives its name. The type parameters are those
     of the declaration ``within``, or of ``node`` when it is one."""
@@ -493,13 +515,13 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
             return TypeRef(path, text(n.child_by_field_name("name"), source)) if path else None
         if n.type in ("slice_type", "array_type", "implicit_length_array_type"):
             element = n.child_by_field_name("element")
-            return ListOf(read(element), plain=is_plain(element))
+            return ListOf(read(element), plain=is_plain(element, source, gf, local, positions))
         if n.type == "map_type":
             value = n.child_by_field_name("value")
-            return ListOf(read(value), read(n.child_by_field_name("key")), is_plain(value))
+            return ListOf(read(value), read(n.child_by_field_name("key")), is_plain(value, source, gf, local, positions))
         if n.type == "channel_type":
             value = n.child_by_field_name("value")
-            return ListOf(carried := read(value), carried, is_plain(value))
+            return ListOf(carried := read(value), carried, is_plain(value, source, gf, local, positions))
         if n.type in ("function_type", "func_literal", "function_declaration", "method_declaration", "method_elem"):
             params = n.child_by_field_name("parameters")
             variadic = params is not None and any(c.type == "variadic_parameter_declaration" for c in params.named_children)
@@ -510,7 +532,9 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
                 if n.type == "method_declaration"
                 else []
             )
-            return FuncOf(listed(n.child_by_field_name("result")), listed(params), variadic, tuple(read(c) for _name, c in own))
+            result = n.child_by_field_name("result")
+            results = listed(result)
+            return FuncOf(results, listed(params), variadic, tuple(read(c) for _name, c in own), None not in results or basic(result))
         if n.type == "struct_type":
             return struct(n)
         if n.type == "interface_type":
@@ -525,13 +549,10 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
             return InterfaceOf(named, embedded, ids) if named or embedded else None
         return None
 
-    def is_plain(n) -> bool:
-        """Whether it is a type of Go itself that has a name, or a pointer to one."""
-        while n is not None and n.type in _WRAPPERS and len(n.named_children) == 1:
-            n = n.named_children[0]
-        if n is None or n.type != "type_identifier" or (name := text(n, source)) in positions:
-            return False
-        return name in GO_BASIC_TYPES - gf.package.hides and (local(name) if local is not None else gf.own.get(name)) is None
+    def basic(n) -> bool:
+        """Whether each type of a result list that `read` leaves out is one of Go itself."""
+        types = [d.child_by_field_name("type") for d in n.named_children if d.type != "comment"] if n.type == "parameter_list" else [n]
+        return all(is_plain(t, source, gf, local, positions) or read(t) is not None for t in types)
 
     def listed(n) -> tuple[GoType | None, ...]:
         """The types of a parameter or result list, one per value."""
@@ -558,7 +579,7 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
                     continue
                 t, names = read(decl.child_by_field_name("type")), decl.children_by_field_name("name")
                 fields += [(text(name, source), t) for name in names]
-                plain |= {text(name, source) for name in names if is_plain(decl.child_by_field_name("type"))}
+                plain |= {text(name, source) for name in names if is_plain(decl.child_by_field_name("type"), source, gf, local, positions)}
                 if not names:
                     fields.append((embedded_name(decl.child_by_field_name("type"), source), t))
                     if isinstance(t, TypeRef):
