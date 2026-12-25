@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import functools
 import itertools
-import json
-import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +19,7 @@ from code_intel.review.cited import sides
 from code_intel.review.issues import SAME_PLACE, Answer, Issue, as_one
 from code_intel.review.latency import meanwhile
 from code_intel.review.linemap import parse_unified
+from code_intel.review.replies import object_of
 from code_intel.review.severity import UNGRADED
 from code_intel.review.whole import about, fence_for, room
 
@@ -183,12 +182,7 @@ def _shown(issues: Iterable[Issue], repo: Path, report: Report) -> str:
 
 
 def _object(answer: str) -> dict[str, object]:
-    found = re.search(r"\{.*\}", answer, re.DOTALL)
-    try:
-        data = json.loads(found[0]) if found else None
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
+    if (data := object_of(answer)) is None:
         raise UnreadAnswer("the answer is not the JSON object that was asked for")
     return data
 
