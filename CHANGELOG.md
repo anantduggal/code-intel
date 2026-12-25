@@ -377,6 +377,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The docs say what a review shows.** `docs/review.md` promised the changed symbols by callers and the tests that reach the change below the
+  findings of `code-intel review`. No command printed them. It says now that the issues stand there, worst first.
 - **An update knows the first override of a TypeScript method when it comes, or goes, in another file.** The method that is overridden is marked for it,
   and its file was not touched, so the mark kept a path that nothing has, or stayed when the override was gone, until the next whole build.
 - **Python: a function that a package gives under another name has its callers.** With `from ._impl import _load as load` in a package,
