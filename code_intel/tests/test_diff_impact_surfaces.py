@@ -5,7 +5,7 @@ Each case is a two-commit repository with a real graph at its head; the three an
 
 from __future__ import annotations
 
-import pytest
+import re
 
 from code_intel.cli_graph.queries import TIER_KEYS
 from code_intel.db import GraphStore
@@ -41,21 +41,33 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize(("base", "head", "breaks"), CASES.values(), ids=CASES)
-def test_the_three_answers_name_the_same_symbols(tmp_path, base, head, breaks):
+def _own(files: dict[str, str | None], n: int) -> dict[str, str | None]:
+    """*files* with packages of their own, ``lib1`` and ``app1`` for case 1."""
+
+    def own(text: str) -> str:
+        return re.sub(r"\b(lib|app)\b(?=[./])", rf"\g<1>{n}", text)
+
+    return {own(path): text and own(text) for path, text in files.items()}
+
+
+def test_the_three_answers_name_the_same_symbols(tmp_path):
+    """Every case in one commit, each in packages of its own."""
+    base, head, breaks = {}, {}, set()
+    for n, (more, changed, broken) in enumerate(CASES.values()):
+        base |= _own({**FILES, **more}, n)
+        head |= _own(changed, n)
+        tier = "uses_it" if broken == {"uses_keep"} else "will_break"  # there only the body of ``keep`` changed
+        breaks |= {(tier, f"app{n}", name) for name in broken}
     report, reply, overlay = _surfaces(tmp_path, base, head)
-    tier = "uses_it" if breaks == {"uses_keep"} else "will_break"  # only the body of ``keep`` changed
-    assert {r["name"] for r in report["tiers"][tier]} == breaks
+    shown = ("will_break", "uses_it")
+    assert {(tier, r["id"].split("/")[0], r["name"]) for tier in shown for r in report["tiers"][tier]} == breaks
     # The tool and the overlay count the importing files as well; the report lists those apart.
-    assert {a["name"] for a in overlay["affected"] if TIER_KEYS[a["tier"]] == tier and a["kind"] != "File"} == breaks
+    in_overlay = {(TIER_KEYS[a["tier"]], a["id"].split("/")[0], a["name"]) for a in overlay["affected"] if a["kind"] != "File"}
+    assert {one for one in in_overlay if one[0] in shown} == breaks
     assert f"**{len(breaks) + report['counts']['importing_files']} symbols affected**" in reply
     assert {c["id"] for c in overlay["changed"]} == {c["id"] for c in report["changed"]}
-
-
-def test_a_change_in_text_alone_is_said_and_not_traversed(tmp_path):
-    base, head, _ = CASES["a docstring"]
-    reply = _surfaces(tmp_path, base, head)[1]
-    assert reply.startswith("# Diff Impact (1 changed symbols)\n\n*1 changed only in a docstring")
+    # a change in a text alone is said, and nothing is looked for behind it
+    assert reply.startswith(f"# Diff Impact ({len(report['changed'])} changed symbols)\n\n*1 changed only in a docstring")
 
 
 def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
