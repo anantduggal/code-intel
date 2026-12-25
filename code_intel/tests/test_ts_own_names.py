@@ -27,11 +27,17 @@ SPACE = """namespace N {
         ("[1].map(function f(n) { return n ? f(n - 1) : 0 })", {}),
         ("const use = function (n) { return f(n) }", {"use": {"f"}}),  # it has no name of its own
         ("const use = function f(n) { const g = f; return g(n) }", {}),
-        ("const K = class Shop { again() { const Made = Shop; new Made().open() } }", {}),
+        (
+            "const K = class Shop { again() { const Made = Shop; new Made().open() } }",
+            {"K.again": {"K"}},
+        ),  # Shop in it is K, which has no ``open``
         ("const use = function f(f) { return f(1) }", {}),  # its parameter
         ("function use(n) { const h = function f(m) { return m }; return f(n) }", {"use": {"f"}}),  # known in it alone
-        ("const K = class Shop { open() {} use() { new Shop().open() } }", {}),
-        ("function use() { const K = class Shop { again() { new Shop() } }; new Shop().open() }", {"use": {"Shop", "Shop.open"}}),
+        ("const K = class Shop { open() {} use() { new Shop().open() } }", {"K.use": {"K", "K.open"}}),
+        (
+            "function use() { const K = class Shop { again() { new Shop() } }; new Shop().open() }",
+            {"use": {"Shop", "Shop.open"}, "use.K.again": {"use.K"}},
+        ),
         (SPACE + "  export function use() { new Shop().open(); return f(1) + g(1) }\n}", {}),
         (SPACE + "}\nexport function use() { new Shop().open(); return f(1) }", {"use": {"Shop", "Shop.open", "f"}}),
     ],

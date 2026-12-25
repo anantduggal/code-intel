@@ -16,6 +16,7 @@ import yaml
 
 from code_intel.agent.setup import rules_block
 from code_intel.review.price import load_prices
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 pytestmark = pytest.mark.measuring
 
@@ -230,7 +231,7 @@ def test_end_to_end_batch_with_fake_claude(tmp_path):
     (repo / "src" / "shop" / "cart.py").write_text("class Cart:\n    def total(self):\n        return 0\n")
     env = {
         **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -468,7 +469,7 @@ def test_arm_s_runs_code_intel_setup_in_the_work_dir(tmp_path):
     env = {
         **os.environ,
         "PYTHONPATH": str(ROOT),
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -650,7 +651,7 @@ def test_arm_g_runs_the_grep_hook_from_setup(tmp_path):
     )
     env = {
         **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -1322,7 +1323,7 @@ def _tiny_repo(tmp_path: Path) -> tuple[Path, dict]:
     )
     env = {
         **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -1487,7 +1488,7 @@ def test_rust_overloads_match_the_gold_spelling(pred):
 def test_ts_subjects_are_built_mounted_and_answers_unmounted(tmp_path, monkeypatch):
     """Until `build --repo X` parses TS/JS, a TS/JS subject is built on an empty stub with X at frontend/; answers
     lose that mount (every arm alike) unless the repo has a frontend/ of its own."""
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", GIT_SETTINGS)
     argv = run._build_argv("py", tmp_path, Path("/src/x"), tmp_path / "graph.db", frontend=True)
     assert argv[argv.index("--frontend") + 1] == "/src/x" and argv[argv.index("--repo") + 1] == str(tmp_path / "stub")
     assert (tmp_path / "stub" / ".git").is_dir()
@@ -1822,7 +1823,7 @@ def _r7_upstream(tmp_path: Path) -> list[str]:
 def test_r7_dp_checkout_holds_the_base_with_every_ancestor_and_nothing_newer(tmp_path, monkeypatch):
     import resolve  # pyright: ignore[reportMissingImports]  # on sys.path at run time (eval/agent_ab, see the top)
 
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", GIT_SETTINGS)
     shas = _r7_upstream(tmp_path)
     fx, cache = {"sha": shas[2], "url": (tmp_path / "up").as_uri()}, tmp_path / "c"
     shallow = run.ensure_source(cache, "subj", fx, {})  # as R6 fetches a remote subject: that commit alone
@@ -1841,7 +1842,7 @@ def test_r7_dp_plan_has_no_staleness_note_and_lists_the_fixes_before_the_base(tm
     read no history. In the pristine checkout it has neither, and lists the base's own fix, never the one to come."""
     import resolve  # pyright: ignore[reportMissingImports]  # on sys.path at run time (eval/agent_ab, see the top)
 
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", GIT_SETTINGS)
     shas = _r7_upstream(tmp_path)
     src = run.ensure_source(tmp_path / "c", "subj", {"sha": shas[2], "url": (tmp_path / "up").as_uri()}, {}, ancestry=True)
     side, work, fake = tmp_path / "side", tmp_path / "w", tmp_path / "py"
@@ -1933,7 +1934,7 @@ def test_r7_batch_to_predictions_to_report(tmp_path):
     (repo / "src" / "cart.py").write_text("def total():\n    return 0\n")
     env = {
         **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@example.com",

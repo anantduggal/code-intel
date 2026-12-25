@@ -12,9 +12,10 @@ import subprocess
 from pathlib import Path
 
 from code_intel.tests.graph_fixture import build_python_graph, write_repo
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 GIT_ENV = {
-    **os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    **os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
     "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com",
 }

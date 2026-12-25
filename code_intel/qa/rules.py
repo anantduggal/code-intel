@@ -75,8 +75,7 @@ class Requirement:
 def rule_files(snap: Snapshot) -> list[RuleFile]:
     """The rule files of one side of a review, in path order, each with the sha256 of its text.
 
-    For a commit they are read from git, not from the snapshot's extracted files: ``export-ignore`` keeps paths
-    such as ``.github/`` out of a source archive, not out of the repository's rules."""
+    For a commit they are read from git: a side that comes from the cache has no files on the disk."""
     repo = snap.repo  # None for uncommitted work and for a folder: then the snapshot's own files are all there is
     paths = tracked_at(repo, snap.sha) if repo is not None else snap.files
     out = []

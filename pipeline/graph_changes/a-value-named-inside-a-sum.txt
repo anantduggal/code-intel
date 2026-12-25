@@ -1,0 +1,1 @@
+What a Python file shows to others (`shown`) has a sum in full if a part of it gets a name with `:=`.

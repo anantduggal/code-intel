@@ -9,16 +9,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import cache, cached_property
+from functools import cached_property
 from itertools import count
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from pipeline.languages.engine import Grammar, text
+from pipeline.languages.engine import text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_modules import OtherModules, module_path, oldest_go, read_mod_file
-from pipeline.languages.go_parse import FUNCTIONS, in_scope, names_declared, parse_go, part, type_param_nodes
-from pipeline.languages.go_std import std_declarations, std_fields, std_name
+from pipeline.languages.go_parse import FUNCTIONS, go_grammar, in_scope, names_declared, parse_go, part, type_param_nodes
+from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, UNKNOWN, array_length, unquoted
 
 if TYPE_CHECKING:
@@ -215,13 +215,6 @@ class _Step:
 _STEPS = count(1)
 
 
-@cache
-def _grammar() -> Grammar:
-    from pipeline.languages.go import SPEC  # not at the top: the plug-in imports much that a question about names does without
-
-    return Grammar(SPEC)
-
-
 def read_package(at: str, files: Iterable[tuple[str, bytes]], called: str = "", *, tests: bool = False) -> Package:
     """The files of a folder as one package, as others import it: without its tests and the programs beside it. Or all of the
     package that is ``called`` so, a program too, as its own files see it; its ``tests`` see what they declare as well."""
@@ -248,7 +241,7 @@ class _File:
     def __init__(self, path: str, source: bytes, package: Package, condition: str) -> None:
         self.path, self.source, self.package, self.condition = path, source, package, condition
         self.own: dict[str, str] = {}  # the type parameters of the type that is being read, each by its place
-        self.root = parse_go(_grammar(), source).root_node
+        self.root = parse_go(go_grammar(), source).root_node
         specs = [s for d in self.root.named_children if d.type == "import_declaration" for s in _specs(d, "import_spec")]
         self.imports = tuple(
             (text(alias, source) if (alias := s.child_by_field_name("name")) is not None else "", text(part(s, "path"), source).strip('"`'))
@@ -752,10 +745,7 @@ class Surface:
                 return self.package(below) if below in self._files else None
         if (std := std_declarations().get(path)) is not None:
             name = std_name(path)
-            found = read_package(path, ((f"{name}.go", f"package {name}\n{source}\n".encode()) for source in std.values()))
-            for name, fields in std_fields().get(path, {}).items():
-                found.members.setdefault(name, {}).update({field: Member(Place(path, 0, 0), (path, name)) for field in fields.split()})
-            return found
+            return read_package(path, ((f"{name}.go", f"package {name}\n{source}\n".encode()) for source in std.values()))
         for folder in (each.rpartition("/")[0] for each in self._mod_files):  # beside a go.work as well
             if (vendored := "/".join(filter(None, (folder, "vendor", path)))) in self._files:
                 return self.package(vendored)

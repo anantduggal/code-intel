@@ -16,6 +16,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 from eval import dogfood
 from eval.retrieval.queries import load_graph
 
@@ -30,7 +31,7 @@ def published(tmp_path: Path) -> tuple[Path, Path]:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.py").write_text("def used():\n    return 1\n\n\ndef unused():\n    return 2\n\n\nused()\n")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1"}
     for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s"]):
         subprocess.run(["git", *args], cwd=repo, check=True, env=env)
     db = tmp_path / "state" / "graph.db"

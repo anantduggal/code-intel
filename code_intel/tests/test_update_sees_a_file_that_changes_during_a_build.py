@@ -82,7 +82,7 @@ WHILE_IT_RUNS = {
     "a guide goes": (GUIDE, LISTS_AGAIN, _deleted("pad/AGENTS.md")),
     "a guide goes before it is listed": (GUIDE, "pipeline.community.folder_purposes", _deleted("pad/AGENTS.md")),
     "a guide comes with its folder": ({}, LISTS_GUIDES, _swaps_pad),
-    "a launch script goes": (LIBRARY, "pipeline.launchers._read", _deleted("train.sh")),
+    "a launch script goes": (LIBRARY, "pipeline.launchers._launchers", _deleted("train.sh")),
     "a tsconfig changes": ({**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, WALKS, _aliases("new")),
     "a tsconfig changes after the walk": ({**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, RESOLVES, _aliases("new")),
     "a tsconfig comes": (TS, WALKS, _aliases("new")),

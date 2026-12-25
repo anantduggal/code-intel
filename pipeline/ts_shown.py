@@ -12,6 +12,7 @@ call tracer to it: with every other file :func:`masked` it has to find the same 
 
 from __future__ import annotations
 
+import bisect
 import functools
 import hashlib
 import re
@@ -155,14 +156,17 @@ def _hidden(tree: Tree) -> list[tuple[int, int]]:
     own = _own_names(root)
     handed = parts.get("handed", ())
     written = [*parts.get("written", ()), *(node for node in handed if _is_written_to(node)), *filter(None, map(_list_filled_by, handed))]
-    writes = sorted(node.start_byte for node in written if not own.isdisjoint(_identifiers(node)) or _gives_a_field(node))
+    writes = [node.start_byte for node in written if not own.isdisjoint(_identifiers(node)) or _gives_a_field(node)]
+    # ``walks(Animal)`` can give the class back that a body builds on it: that counts as what the body gives
+    gives = sorted([*writes, *(node.start_byte for node in parts.get("built", ()))])
     hidden: list[tuple[int, int]] = []
     for function in functions:
         body = function.child_by_field_name("body")
         if body is None or body.type != "statement_block" or (hidden and body.start_byte < hidden[-1][1]):
             continue
         start, end = body.start_byte, body.end_byte
-        if any(a <= start and end <= b for a, b in whole) or any(start < at < end for at in writes):
+        around = bisect.bisect(whole, (start, end)) - 1  # of the values, in their order and none in another
+        if (around >= 0 and end <= whole[around][1]) or bisect.bisect(gives, start) < bisect.bisect_left(gives, end):
             continue
         name = function.child_by_field_name("name")
         if (name is not None and name.text == b"constructor") or shows_its_body(function):  # a constructor gives the fields
@@ -296,6 +300,6 @@ def _query(language: Language) -> Query:
         f"""{functions}
         (assignment_expression left: (_) @written) (augmented_assignment_expression left: (_) @written)
         (update_expression argument: (_) @written) (unary_expression operator: "delete" argument: (_) @written)
-        (for_in_statement !kind left: (_) @written)
+        (for_in_statement !kind left: (_) @written) (class_heritage) @built
         (call_expression function: (member_expression) arguments: (arguments . (_) @handed))""",
     )

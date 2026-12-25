@@ -23,6 +23,7 @@ from code_intel.advanced.why import (
 from code_intel.cli import cli
 from code_intel.db import GraphStore
 from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 V1 = '''class Cart:
     def __init__(self, items):
@@ -70,7 +71,7 @@ ADR = "# 0001 Rounding\n\n`Cart.total` rounds once, at the end; see the cart tes
 
 
 def _git(repo: Path, *args: str, date: str = "2024-01-01T12:00:00+00:00") -> str:
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_AUTHOR_NAME": "Dana Shop", "GIT_AUTHOR_EMAIL": "dana@example.com",
            "GIT_COMMITTER_NAME": "Dana Shop", "GIT_COMMITTER_EMAIL": "dana@example.com",
            "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}

@@ -29,6 +29,7 @@ from code_intel.mcp.formatting import format_places, format_symbol_ref, qualifie
 from code_intel.mcp.hints import impact_hints
 from code_intel.mcp.scope import ScopeType, filter_results_by_scope
 from code_intel.mcp.serving import ServingGraph
+from pipeline.test_paths import is_python_test as _is_test_path
 
 logger = logging.getLogger(__name__)
 
@@ -644,15 +645,6 @@ def rank_impact_files(
             if k is not None and len(files) >= k:
                 break
     return files
-
-
-def _is_test_path(file_path: str) -> bool:
-    """Same path convention the parser uses for ``is_test``."""
-    parts = file_path.split("/")
-    name = parts[-1] if parts else ""
-    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py" or any(
-        p in ("tests", "test") for p in parts[:-1]
-    )
 
 
 def _test_files(tiers: dict[str, list[dict[str, Any]]]) -> list[str]:

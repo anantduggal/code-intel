@@ -449,7 +449,7 @@ def _build_argv(py: str, gdir: Path, src: Path, db: Path, frontend: bool) -> lis
         "GIT_CONFIG_GLOBAL": "/dev/null",
     }
     for cmd in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "empty backend"]):
-        subprocess.run(["git", "-C", str(stub), *cmd], check=True, env={**os.environ, **ident})
+        subprocess.run(["git", "-C", str(stub), "-c", "maintenance.auto=false", *cmd], check=True, env={**os.environ, **ident})
     return [py, "-m", "code_intel.cli", "build", "--repo", str(stub), "--frontend", str(src), "--db", str(db)]
 
 

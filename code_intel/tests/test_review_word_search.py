@@ -16,6 +16,7 @@ from code_intel.review import data_sites, docs, snapshot, word_search
 from code_intel.review.sources import WORKTREE
 from code_intel.review.word_search import lines_naming, lines_with
 from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.hermetic_git import own_settings
 from code_intel.tests.review_fixture import git
 
 LINES = [
@@ -87,7 +88,7 @@ def test_git_s_setting_to_search_submodules_does_not_change_a_search(project, tm
         git(project, "config", "submodule.recurse", "true")
     else:
         settings = tmp_path_factory.mktemp("home") / "gitconfig"
-        settings.write_text("[submodule]\n\trecurse = true\n")
+        settings.write_text(own_settings("[submodule]\n\trecurse = true\n"))
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
     assert str(snapshot.git(project, "config", "submodule.recurse")).strip() == "true"  # as the search starts git
     assert lines_with(project, head, NAMES, "*.py") == before != []

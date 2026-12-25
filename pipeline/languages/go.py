@@ -40,6 +40,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.languages import cgo
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.go_build import (
@@ -582,6 +583,8 @@ class GoPlugin(BaseLanguagePlugin):
                 continue
             ipath = _import_path(rel_dir, mods) or f"./{rel_dir}"
             condition = build_condition(rel, head, cgo)
+            if cgo:  # the C plug-in reads the C code in it (cgo.py)
+                fnode.metadata = {**(fnode.metadata or {}), "imports_c": True}
             rank = build_rank(condition, mods.release(rel_dir))
             if package and not rel.endswith("_test.go") and rank > surest.get(ipath, -1):
                 self._names[ipath], surest[ipath] = package, rank
@@ -1292,6 +1295,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     # -- imports -----------------------------------------------------------------------------------------------
     def resolve_imports(self, graph, symtab, ctx):
+        cgo.mark_exports(graph, ((gf.path, gf.abs_path) for gf in self._files.values()))
         externals: set[str] = set()
         count = 0
         for gf in self._files.values():

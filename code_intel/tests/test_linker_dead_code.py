@@ -13,6 +13,7 @@ import pytest
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 from eval.linker_dead_code import load_truth, plant, score
 
 pytestmark = pytest.mark.measuring
@@ -112,7 +113,7 @@ def test_plants_go_into_compiled_files_and_make_a_patch_the_build_applies(tmp_pa
     assert {p["shape"] for p in planted} == {"static", "chain", "cycle", "global", "value_in_dead", "table_in_dead", "macro_only"}
     text = (tmp_path / "copy" / "src" / "a.c").read_text()
     assert all(p["name"] in (tmp_path / "copy" / p["file"]).read_text() for p in planted) and text.startswith("int main")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS}
     check = subprocess.run(
         ["git", "apply", "--check", str(tmp_path / "copy.plants.patch")], cwd=repo, capture_output=True, text=True, env=env
     )
