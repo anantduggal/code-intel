@@ -19,6 +19,8 @@ function alive without a call by name is the language, and rustc seeds its own r
   derive expands into its call;
 - the functions of the module that `#[serde(with = "module")]` names: rust_serde.py.
 
+A function that stands in a macro call, `quickcheck! { fn prop() { .. } }`, is suspected at most as well: rust_unfold.py.
+
 Uses that are not calls but have a user, such as a function passed as a value or a call in a `macro_rules!` body, are
 not roots: L3 records them on the user (`dead_code_refs`), so a dead user does not keep them alive.
 
@@ -45,6 +47,7 @@ from pipeline.languages.rust_serde import SerdeCalls, serde_calls
 from pipeline.source import read_source
 
 if TYPE_CHECKING:
+    from code_intel.models import Node
     from pipeline.languages.rust import Item, _RepoState
 
 _ENTRY = {"bin": "binary", "example": "example", "build": "build script", "test": "test", "bench": "bench"}
@@ -338,6 +341,11 @@ _ROOT_RULES = (
 )
 
 
+def _given_to_a_macro(node: Node) -> str | None:
+    macro = (node.metadata or {}).get("in_macro_call")
+    return f"the macro `{macro}!` gets this function, and may make a test of it or hand it out" if macro else None
+
+
 def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
     """Write ``dead_code_root`` on the Rust functions and methods that are roots, and let functions and methods into
     dead code. Returns counts by reason category."""
@@ -359,7 +367,7 @@ def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
         reason = roots.reason(node_id, item, node) if not node.metadata.get("orphan") else None
         if reason is None and not node.metadata.get("orphan"):
             reason, unsure = roots.macros.of(node_id, item, node.decorators or ())
-            unsure = unsure or roots.serde.unsure.get(node_id)
+            unsure = unsure or roots.serde.unsure.get(node_id) or _given_to_a_macro(node)
             if unsure is not None:
                 node.metadata["dead_code_unsure"] = unsure
             elif node_id in st.unsure_methods:

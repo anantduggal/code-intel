@@ -75,9 +75,9 @@ trait Slice { fn on_a_slice(&self) -> u8; }
 impl Slice for [A] { fn on_a_slice(&self) -> u8 { 1 } }  // runs
 trait Every { fn on_every(&self) -> u8; }
 impl<T: ToString> Every for T { fn on_every(&self) -> u8 { 1 } }  // runs
-macro_rules! feature { (#![$meta:meta] $($item:item)*) => { $(#[cfg($meta)] $item)* }; }
+macro_rules! feature { ($meta:meta => $($item:item)*) => { $(#[cfg($meta)] $item)* }; }
 feature! {
-    #![unix]
+    unix =>
     /// `a.in_a_comment_only()` says "a.in_a_comment_only()"
     pub fn unread(a: &A) -> u8 { a.in_a_text_that_is_not_read() + a.with_a_type::<Vec<u8>>() }
 }
