@@ -2600,7 +2600,7 @@ class CallTracer:
         """What Rust looks at next where a value of this type has no such field, or no such ``method``, itself: the T of a smart pointer of std. A type
         of another crate, `web::Data<T>`, nobody here reads: it likely derefs to its T, for a type parameter is used in the type (rustc, E0392).
         Of several arguments that is the first, where the others are functions: `Lazy<T, fn() -> T>`. What this module knows by its name, a
-        `Mutex` of tokio, has its own methods."""
+        `Mutex` of tokio, has its own methods. None: nothing, or nobody can say what (``_points_on``)."""
         if ty is None or ty.kind != "ext" or not ty.args or ty.args[0] is None:
             return None
         if ty.last in _DEREF:
@@ -2608,6 +2608,12 @@ class CallTracer:
         if _std_type(ty) or ty.last in _STD_RET or any(other is not None for other in ty.args[1:]):
             return None
         return ty.args[0].as_likely()
+
+    @staticmethod
+    def _points_on(ty: Ty, method: str) -> bool:
+        """Whether a ``method`` of this type is looked for behind a smart pointer of std. It is where nobody can say what stands there, too: then the
+        call is not known, and what an impl for the pointer itself has, `impl Write for Pin<P>`, is not what runs."""
+        return ty.last in _DEREF and bool(ty.args) and method not in _WRAPPER_OWN
 
     def field_owners(self, ty: Ty | None, name: str, depth: int = 0) -> list[Ty]:
         """The type that has field ``name`` in `x.name`, ``ty`` being the type of x: its own, else what its ``Deref`` or a smart pointer
@@ -2900,11 +2906,9 @@ class CallTracer:
 
     def _ext_method(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
         """The method of a type outside of the project that the plug-in follows: what stands behind it has it, or a workspace trait's impl for it."""
-        if self.behind(ty, name) is None:
-            return self._ext_impl_method(ty, name, frame)
-        if ty.last not in _DEREF:
-            return self._ext_impl_method(ty, name, frame) or self._pointee_method(ty, name, depth, frame)
-        return self._on_the_pointer(ty, name, frame) or self._for_the_pointer(ty, name, depth, frame)
+        if self._points_on(ty, name):
+            return self._on_the_pointer(ty, name, frame) or self._for_the_pointer(ty, name, depth, frame)
+        return self._ext_impl_method(ty, name, frame) or self._pointee_method(ty, name, depth, frame)
 
     def _on_the_pointer(self, ty: Ty, name: str, frame: Frame | None) -> _Found | None:
         """A method that takes the pointer itself, `self: Box<Self>`: Rust comes to it before it looks behind the pointer."""
@@ -3114,8 +3118,10 @@ class CallTracer:
         last = recv.last
         if last in ("MutexGuard", "RwLockReadGuard", "RwLockWriteGuard") and name in _UNWRAP:
             return recv  # LockResult<Guard>.unwrap(): the guard
-        if (behind := self.behind(recv, name)) is not None and (last in _DEREF or name not in _SAME):
-            if last not in _DEREF and self.find_method(behind, name) is not None:
+        if self._points_on(recv, name):
+            return self._through_pointer(recv.args[0], name, depth)
+        if name not in _SAME and (behind := self.behind(recv, name)) is not None:
+            if self.find_method(behind, name) is not None:
                 return None  # the call is not of this one, or it would have its link
             return self._through_pointer(behind, name, depth)
         if name in ("as_ref", "as_mut") and last in ("NonNull", *_GUARDS):
@@ -3231,7 +3237,7 @@ class CallTracer:
             self.on_an_either = True  # `-x` and `!x` give the `Output` of an impl, which can be another type
         if inner is not None and inner.borrowed and node.children[0].type == "*":
             return inner.as_borrowed(inner.borrowed[1:])
-        if (behind := self.behind(inner)) is not None:
+        if (behind := self.behind(inner)) is not None or (inner is not None and inner.kind == "ext" and inner.last in _DEREF):
             return behind
         if inner is not None and inner.kind == "item" and inner.item is not None and inner.item.deref is not None:
             return self.deref_target(inner)

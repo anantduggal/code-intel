@@ -14,7 +14,7 @@ from code_intel.tests.test_rust_plugin import _calls
 
 # Each function's calls behind it.
 CODE = """\
-use std::sync::{Arc, Mutex};
+use std::{pin::Pin, sync::{Arc, Mutex}};
 pub struct App { pub db: Db }
 impl App {
     pub fn pool(&self) -> &Db { &self.db }
@@ -62,6 +62,13 @@ pub fn takes_the_arc(s: web::State<Arc<App>>) -> u8 { s.0.clone().shared() }  //
 pub fn copies_the_value(s: web::State<Key>) -> u8 { s.id() }  // Key.id?
 pub fn of_std(s: &Mutex<App>) -> bool { s.lock().is_ok() }  //
 pub fn two_of_them(s: &web::Two<App, Db>) -> u8 { s.add(1) }  //
+macro_rules! part { ($of:expr) => { $of }; }
+pub trait Out { fn push(self: Pin<&mut Self>) -> u8; fn left(&self) -> u8; }
+impl Out for Db { fn push(self: Pin<&mut Self>) -> u8 { 7 } fn left(&self) -> u8 { 8 } }
+impl<P: std::ops::DerefMut<Target: Out>> Out for Pin<P> { fn push(self: Pin<&mut Self>) -> u8 { 9 } fn left(&self) -> u8 { 10 } }
+impl Out for Arc<Db> { fn push(self: Pin<&mut Self>) -> u8 { 11 } fn left(&self) -> u8 { 12 } }
+pub fn a_pointer_to_what_nobody_says(db: &mut Db) -> u8 { let db = part!(db); Pin::new(&mut *db).push() }  // part!
+pub fn a_star_before_one(db: Db) -> u8 { let db = Arc::new(part!(db)); (*db).left() }  // part! Out.left?
 """
 WEB = """
 pub mod web {
