@@ -90,6 +90,7 @@ MADE = {
     "@untyped\n    @command()": set(),
     "@option('--a')": set(),
     "@own_type(Group)": set(),
+    "@marked": set(),
     "@untyped": set(),
     "@typer.command()": set(),
     "@celery.task": set(),

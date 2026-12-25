@@ -2648,7 +2648,7 @@ def _decorated_def(node: Any) -> tuple[Any | None, tuple[str, str] | None]:
         return None, None
     layers = (_decorator_result_hint(_unparenthesized(c.named_children[0])) for c in node.children if c.type == "decorator" and c.named_children)
     known = list(_until_unknown(layers))
-    return fn.child_by_field_name("name"), ("decorated", _LAYER.join(map(_pack, known))) if len(known) > 1 else next(iter(known), None)
+    return fn.child_by_field_name("name"), ("decorated", _LAYER.join(map(_pack, known))) if known else None
 
 
 def _until_unknown(hints: Iterable[tuple[str, str] | None]) -> Iterator[tuple[str, str]]:
@@ -4415,6 +4415,8 @@ class _ClassResolver:
         cls = self._named_class(members[0], file_path)
         if cls is not None:
             return frozenset({cls})
+        if (bounds := [(text, at) for text, at, by_bound in self._bounds(members[0], file_path) if by_bound]):  # ``T``: what it is bound to
+            return frozenset().union(*(self._type_classes(text, at, depth + 1) for text, at in bounds))
         alias = self._type_alias(members[0], file_path)
         if alias is None:
             return frozenset()
@@ -5260,7 +5262,7 @@ class _ClassResolver:
         names = {name: value for name, _, value in (each.partition("=") for each in given)}
         for place, (name, written, default) in self._parameters(fn) if fn is not None else ():
             taken = self._type_argument(written, fn.file_path) if fn is not None else None
-            if fn is None or taken is None or taken not in _union_members(made) or self.class_ref(taken, fn.file_path) is not None:
+            if fn is None or taken is None or taken not in _union_members(made) or self._named_class(taken, fn.file_path) is not None:
                 continue
             value = names.get(name, names.get(str(place)))
             if value is not None or "*" in names:
@@ -5268,7 +5270,10 @@ class _ClassResolver:
                 known = local[1] if local is not None and local[0] == "local_class" else self.class_ref(value, file_path) if value else None
                 return True, known
             return default not in ("", "None"), self.class_ref(default, fn.file_path) if default else None
-        return False, None
+        if fn is None or not made.isidentifier():
+            return False, None
+        by_an_argument = any(re.search(rf"\b{made}\b", written) for _, (_, written, _) in self._parameters(fn))
+        return by_an_argument and self._is_type_variable(made, fn), None
 
     def _parameters(self, fn: Node) -> list[tuple[int | None, tuple[str, str, str]]]:
         """The place, None for one that is given by its name alone, and (name, written type, default) of each parameter that a call of
@@ -5296,9 +5301,8 @@ class _ClassResolver:
         """Several decorators: the outermost says what the name holds, or the next one, where it gives back what it gets
         (``def option(...) -> Callable[[F], F]``, ``def marked(f: F) -> F``)."""
         for layer in map(_unpack, hint[1].split(_LAYER)):
-            found = self.from_hint(layer, file_path, ctx_class, scope, depth + 1)
-            if found is not None or not self._gives_back(layer, file_path, ctx_class, scope, depth):
-                return found
+            if not self._gives_back(layer, file_path, ctx_class, scope, depth):
+                return self.from_hint(layer, file_path, ctx_class, scope, depth + 1)
         return None
 
     def _gives_back(
@@ -6020,9 +6024,22 @@ class _ClassResolver:
         """``fn``'s return annotation, its classes named as the scope of the ``def`` sees them."""
         self._doubt_what_wraps(fn)
         if fn.id not in self._return_types:
-            ret = (fn.metadata or {}).get("return_type")
+            ret: str = (fn.metadata or {}).get("return_type") or ""
+            for name in self._said_by_an_argument(fn, ret):
+                ret = re.sub(rf"(?<![\w.]){name}\b", "typing.Any", ret)
             self._return_types[fn.id] = self.own_imports.placed(names_in_full(self.graph, ret, fn), fn, inside=False) if ret else None
         return self._return_types[fn.id]
+
+    def _said_by_an_argument(self, fn: Node, ret: str) -> list[str]:
+        """The type variables of a result that the call decides: ``T`` of ``def find(self, kind: type[T]) -> Iterator[T]``. Who calls it knows
+        more than what ``T`` is bound to. Not those of a ``Callable[[F], F]``, which is asked with what it is given (``_handed_over``), nor one
+        beside another class, ``T | Order``: there it is possible all the same."""
+        written = [text for _, (_, text, _) in self._parameters(fn) if text] if ret else []
+        members = _union_members(ret)
+        if not written or any(self._callable_parts(member, fn.file_path) is not None for member in members):
+            return []
+        names = sorted({name for name in re.findall(r"[^\W\d]\w*", ret) if any(re.search(rf"\b{name}\b", text) for text in written)})
+        return [name for name in names if (name not in members or len(members) == 1) and self._is_type_variable(name, fn)]
 
     def _doubt_what_wraps(self, fn: Node) -> None:
         """What ``fn`` says of its result is no more than possible under a decorator of the project that may give something else."""
@@ -6175,7 +6192,7 @@ class _ClassResolver:
         "Annotating instance and class methods")."""
         if fn.kind != NodeKind.METHOD or "@staticmethod" in (fn.decorators or ()):
             return False
-        if not ret.strip("'\"").isidentifier() or self.class_ref(ret, fn.file_path) is not None:
+        if not ret.strip("'\"").isidentifier() or self._named_class(ret.strip("'\""), fn.file_path) is not None:
             return False
         func = self._defs(fn.file_path).get(fn.start_line) if fn.start_line is not None else None
         params = func.child_by_field_name("parameters") if func is not None else None

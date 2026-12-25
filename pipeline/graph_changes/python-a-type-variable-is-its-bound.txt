@@ -1,0 +1,1 @@
+In Python, a parameter, a result or an attribute that is written as a type variable has the class that this is bound to (`T = TypeVar("T", bound=Cart)`), or one of those that it lists. The same source has more call links.
