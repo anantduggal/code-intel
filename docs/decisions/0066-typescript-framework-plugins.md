@@ -31,8 +31,9 @@ TS/JS differs from Python in four ways that shape the design:
    path that resolves into a package of that name, as a package's own examples do.
 3. **Optional path parts give one route per shape:** Express 5 `{...}` groups and `:param?`, with and without the
    part, at most four shapes.
-4. **NestJS paths compose as global prefix + controller + method.** Each part is read from a literal, a constant
-   or a string enum member, here or imported. A part that is present but unreadable is never taken as empty: an
+4. **NestJS paths compose as global prefix + controller + method.** Each part is put together of literals, constants
+   and string enum members, here or imported, by the reader that the address of a request has, too
+   (`pipeline/ts_texts.py`). A part that is present but unreadable is never taken as empty: an
    unreadable controller path marks the route `prefix_dynamic`, and an unreadable method path gives no route.
    `setGlobalPrefix` applies to the controllers under the same nearest `package.json`, minus its `exclude` list.
 5. **Next.js routes come from file paths, inside a confirmed app.** A `pages/` or `app/` directory counts only
@@ -109,4 +110,4 @@ built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --
   remove it.
 - Route quality depends on the build's TS import resolution: a path constant behind an unresolved import gives
   `prefix_dynamic`, not a guess.
-- NestJS `RouterModule` trees, versioning and a Next.js `basePath` are not read yet.
+- A Next.js `basePath` is not read yet.

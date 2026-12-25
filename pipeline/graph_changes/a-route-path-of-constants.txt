@@ -1,0 +1,3 @@
+The path of a route, of a mount and of a controller is put together of constants, and a list of paths is each of them; behind a part that is
+computed when the code runs, or that some file writes into, an Endpoint has the end of the path that is known, with prefix_dynamic. What a file
+hands on, export * from "./orders", is found behind it.

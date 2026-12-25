@@ -105,6 +105,13 @@
   build again.
 
 ### Added
+- **Rust: who uses a constant.** `callers` of a `const`, a `static` or an associated constant said "No callers" and listed lines of text, and `impact`
+  said "0 dependents". Now they name the functions, types, signatures and other constants that use it, each with its place: in an array's length, a
+  pattern, a const argument, a format string (`"{LEN}"`), a macro. Who sets a `static mut` is told as well, and a call on a static that the function
+  itself declares, `ONCE.get_or_init(f)`, has its link.
+- **Rust: a method that a type has only through `impl<T: Named> Tag for T` has its callers.** `orange.tag()` had no link, so `callers tag` said that
+  nobody calls it. Now it leads to that impl where the trait is in scope and the type meets the bounds, by the project's own impls and derives;
+  where nobody here can say that (a type of another crate as a `Future`), the call is a possible one.
 - **A handler that stands in an object is a function of its own.** `app.route({ method: "GET", url: "/orders", handler: async (req) => load(req.id) })`
   is how Fastify's documentation declares a route, and `callers load` named the file. It names the handler now, and the route leads to it: also for
   `handler(req) { ... }`, `{ handler }`, `app.get("/orders", { handler })` and `const route = { ... }; app.route(route)`. So does
@@ -435,6 +442,99 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a build no longer slows down with the square of the ways in which a name is set.** `y = make1()` in one branch, `y = make2()` in the next, and so on, then `y.go()`: all of these were followed again
+  for each class that one of them gives, so twice as many ways took four times the work; now they take twice. SymPy builds in 96 seconds of the processor instead of 371, with the same links.
+- **Go: `callers` no longer asks you to read the lines where a library has the same name.** For a method `Context.Header` it listed every
+  `req.Header` and `w.Header()` as a line that no link explains. Now it says whose name it is: "Not it: 123 net/http.Request.Header".
+- **NestJS: a route has its version and the path of its module.** With `app.enableVersioning()` or `RouterModule.register([...])` a route stood at
+  `/orders/latest`, as certain, that Nest serves at `/api/v1/admin/orders/latest`, so no page's request reached it. Both parts are read where Nest
+  puts them; what cannot be read leaves the end that is known, marked `prefix_dynamic`. An optional part, `{/:lang}`,
+  serves two routes, with it and without. Existing graphs are rebuilt once.
+- **Fastify: each plugin has its own prefix, whatever its parameter is called.** Two plugins of one file, both with a parameter `app`, had each
+  other's routes, as certain; one whose parameter has the name of the app lost its prefix; one that is written in the call,
+  `app.register(async (api) => { ... }, { prefix: "/v1" })`, had none. Existing graphs are rebuilt once.
+- **A request asks each address that it can have.** With `API.orders = "/api/v2/orders"` in one file and `fetch(API.orders)` in another nobody was
+  found to ask for `/api/v2/orders`, and the address that `API` is declared with was told for certain; `let url = "/a"; if (beta) url = "/b"` before
+  `fetch(url)` gave no address at all. Each value that is written is an address now, whichever file writes it, and of several none is certain.
+  Existing graphs are rebuilt once.
+- **Express, Fastify, Hono, Nest: a route whose path is put together of constants is found.** `` app.use(`${API}/orders`, orders) `` stood in the
+  graph at `/latest`, as certain, and `app.get(API + "/orders", list)` not at all. Templates, `+`, constants of the file or of another, members of
+  a constant object and lists of paths are read now, by the same reader as the address of a request. What only the run knows, as
+  `process.env.BASE`, and a key that some file writes into, `SHOP.api = process.env.API`, leave the route with the end that is known, marked
+  `prefix_dynamic`. Constants, routers and handlers are found behind a file that hands them on, `export * from "./orders"`, too. Existing graphs
+  are rebuilt once.
+- **Rust: what a block in a function declares counts there, and there alone.** A `use` in a closure that is handed on,
+  `thread::spawn(|| { use crate::far::go; go() })`, was not read, so the call led to another `go` or to none. Of two functions, types or macros of one
+  name, in two blocks of a function or in a block and in the module, each call led to the last one, and `dead` named the other, which is in use.
+- **`build --scip` says which indexers run the project's own code.** The help and the precise mode page named
+  rust-analyzer and scip-java without a word that the first starts build scripts and macros, and the second the
+  project's Maven or Gradle build. `code-intel` itself never starts an indexer.
+- **The tests to run come with a command that can run them, in Go, Rust, JavaScript and TypeScript, too.** The comment on a pull request,
+  `diff-impact` and `prepush` said `python -m pytest pay/pay_test.go`, whatever the language. They say `go test ./pay -run '^(TestPrice)$'` now,
+  `cargo test --test pay -- prices`, or the project's own test script with the file, as `tests-for` does. Python is as before.
+  - Tests in a language that has no runner here are named as files, without a command.
+  - `--json` has the commands under `test_commands`, beside `tests`.
+  - In all of these and in `tests-for`: a Go module in a folder is entered first (`(cd server && go test ./pay)`), and a Rust file that several
+    tests share (`tests/common/mod.rs`) is no test target of its own.
+  - A test in the folder of a route (`app/[slug]/page.test.js`) is run, too. jest, playwright and `node --test` read a name as a pattern, so
+    `node --test` found nothing there and was green; where a script starts it, the command is the whole script now.
+  - A test that imports `@playwright/test` gets `npx playwright test`, where the project's test script starts jest, vitest or another test
+    program: it never ran there.
+  - A Go test that is a method of a suite (testify) is run with its package: `-run` finds functions only, and was green without it.
+  - A test file that the diff edits runs whole, and is listed in Go, JavaScript and TypeScript wherever it lies (`pay/pay_test.go`). What a test
+    only reads (`tests/data/orders.json`) is not in `tests` any more.
+  - In a terminal a command is one line, however narrow the window is.
+- **`callers`, `impact` and `sites` know the lines where a type names itself.** In Go each header of a method names its type, `func (s *Shelf) Put()`, and the answer
+  said of these lines that no link says what is meant there. They stand under "Inside itself" now, as a field of the type that it is in does, `next *Node`, in
+  every language: nobody has to read them to find a user, and a rename has to edit them.
+- **`impact` gives the same answer in every session.** Where TypeScript classes under a decorator of your project use the symbol, their names under
+  "hand one of these on as a value" stood in another order each time the server or the command was started, and in a long answer other names had
+  their lines shown. The order stays the same now for as long as the project does.
+- **A Vue or Svelte component that changes to `<script setup>` is no lost default.** `review` and `diff-impact` said of its file that it "has no default
+  export any more", an error with every file that imports it, though nothing breaks: a component is the default of its file, whatever its script says. The
+  same for a file that says `export * as default from "./all"` now. And a deleted component without an
+  `export default` that others still import is told now, too.
+- The steps in `docs/precise-mode.md` that use an empty repository work as written: that repository needs one commit.
+- **A new function that only has the name of a deleted one is not told as still using its methods.** A file with `createWSContext(ws)` was deleted and
+  another package got a function of that name; its `socket.close()`, on a socket of the browser, was told as a call of the removed `close`.
+- **Python: `if lambda: ...:` at the top level of a file no longer ends the whole build.** A lambda without parentheses as the condition of an `if`, `elif` or `while`, or as what a `for`, a `match` or an
+  `except` takes, was read as a statement of the module and asked for its name, and the project got no graph at all.
+- **A function that you rename to `_key`, with a new `key` in front of it, is not told as broken.** A review said that the helper inside it was
+  removed and still called: it looked for the call in the new function that has the old name. Each line is asked by the function it stands in now.
+- **Rust: a call inside a macro at the top of a file no longer ends the whole build.** `once!(SUM, Price(1).total())`, where two traits
+  have a method `total`, stands in no function. Since the change that finds the method which Rust runs, its search asked for that
+  function's own trait, and the project got no graph at all. The call has its link now, as one in a function has.
+- **A review by the `claude` program says when its answer was cut.** An answer that reached the model's limit just behind an issue was read as a whole
+  one, with the issues that came by then and no word of the rest. It ends with "the review reached its output token limit" now, as with an API key.
+- **The first TypeScript of a project is in the graph before you commit it.** In a project without any, a new `price.ts`, `price.js`, `Price.vue` or program of
+  Node.js was left out of every answer, and `build --incremental` said that nothing had changed, until the file was committed or something else was edited.
+- **`impact` in Go no longer names the address of a package, or a comment of an assembler file, as a line that may use your function.** For a method `sort`
+  the text `"example.com/kit/sort"` counted, and so did each comment in a `.s` file that has the word, so an answer that had every user was not whole.
+- **A model's answer that lacks only its last bracket is read.** A review ended with "the model's answer cannot be read" and lost all that it said. The same
+  reader takes the answers about a fix, about what the author accepts and of the model that checks: a backslash that JSON does not know cost the first
+  two their whole answer.
+- **A review no longer names a line that uses another definition of the same name.** A class lost its method `createMiddleware`, and each call of the
+  function `createMiddleware` beside it was told as a use that will fail. A line that the graph of the old side already leads to another definition
+  is no lost use.
+- **Rust: a type, a function or a method that one file has twice, for two systems, is answered with both.** With `#[cfg(unix)] fn pick()` beside
+  `#[cfg(windows)] fn pick()`, `impact crate::pick` named the users of the first alone and said that this was all. `callers`, `impact` and
+  `context` now show each version with its own file, line and users, and `pick#2` means the second alone.
+- **Rust: of several methods with one name, a call leads to the one that Rust runs.** It went to the first in the file: `Boxed::make()` to a trait's `make` beside
+  the type's own, `b.mark()` to `mark(&mut self)` where a trait's `mark(&self)` runs, a `Cache<u16>` to the method of `impl Cache<u8>`, `bag.put(at, key)` to
+  the first `impl Put<..>` whatever `key` is, and a call to a trait that is not in scope, as `waker.wake()` to a project's trait for `Waker`. Where the code does
+  not say which one it is, each is a possible call.
+- A FastAPI or Flask route on a router class of your own (`class AdminRouter(APIRouter)`) has its whole address now, with the prefix that the
+  class hands on; so has one on an app that a function is given. Where the beginning cannot be known, the route says so. Before, such a route
+  stood in the graph at an address that no client asks for, and the pages that call it had no link to it.
+- **A default export that a change takes away is told, with every file that imports it.** `export default function Card` became `export function Card`: each
+  `import Card from './Card'` failed, and `review` and `diff-impact` said nothing, for the function was still there. Whatever name a file gives to the default
+  that it imports, its lines are named now, and `export { default as Card } from './Card'` too.
+- **A React component that you wrap is not told as gone.** After `const Card = observer(...)` with the same `export default Card`, a review
+  said that each file with `import Card from "./card"` will fail. A default import is followed to what is the default of that file now, also where
+  that has another name, none, or comes from another file. Where nothing is the default any more, each use is told as before.
+- **A method that a class still gives by a field is not told as gone.** After `createMiddleware = this.defineMiddleware`, the old name kept for its callers,
+  a review said that each call of `factory.createMiddleware()` will fail. The same in Python for `create = define`. The other
+  method has to be declared as the old one was, and the field may not be more private.
 - **A review no longer ends at a file whose name is no UTF-8.** An old test file can have such a name. On a Mac, whose disk cannot hold it,
   the review stopped with "Illegal byte sequence"; where the change itself touched the file, it stopped on every system. On a Mac that file
   alone is left out now, as by git's own checkout, and is named; what the change says of it is reviewed.
@@ -1632,6 +1732,43 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of two review rules, for recent fixes and for tests that break, look at one change with all cases in it.** Before,
+  each case had a repository and a review of its own. Nothing changes in how code-intel behaves.
+- **The tests of removed names and of calls that reach another definition share two reviews.** 93 cases that each made a
+  repository and reviewed it lie side by side, each with names of its own. Nothing changes in how code-intel behaves.
+- **Five test files build their sample project once, not once for each case.** What they check is the same. Nothing changes in how
+  code-intel behaves.
+- **A pull request of the repository's owner is tested on Python 3.11, the oldest that code-intel runs on, in place of 3.13.** What is too new for 3.11 is seen there, and no later than when the release runs all three.
+- **The check of code-intel on its own repository does not end by chance any more.** It builds two graphs side by side, and one could start
+  git in the moment in which the other set git's variables. Nothing changes in how code-intel behaves.
+- **The tests of functions that move to another file share one review.** 38 cases are projects of one repository now, each
+  with names of its own. Nothing changes in how code-intel behaves.
+- The tests of async contracts and of swallowed exceptions judge their many small cases in one review, each in a package of
+  its own: 24 tests in place of 70, with the same faults caught.
+- Releases use the GitHub Tests workflow on the combined commit. The separate macOS suite runs nightly and on demand.
+- The tests of a review in units, and of what a caller can pass, build each change once and look at it many times: 29 tests in
+  place of 59, each case still judged.
+- The tests of required fields and of a write after a read judge their many small cases in a few reviews: 19 tests in place
+  of 40, each case still judged.
+- **The limits in the review docs are the ones in the code.** `docs/review.md` names 28 of them, such as how many callers of a function are
+  shown. A test compares each sentence with its constant, so the page cannot fall behind.
+- **Beside Rust or C, a new version number, a comment or a workflow step that starts no script makes no question wait.** An edit of a
+  settings file has the graph updated, about 7 seconds in a project of our own size, only where it tells the graph something new.
+  Existing graphs are rebuilt once.
+- For contributors: the test of what an update does to links begins with an update that reads only the calling files, and has two stories in which
+  the calling file itself is edited: its own branches, and a call that it gets.
+- **A file with thousands of functions no longer slows down the search for unused code.** For each line that reads a name, all functions of the file
+  were gone through to find the one around it. Now its lines and functions are gone through once, together.
+- **The README and the docs name every language in their first lines.** They left Rust out, and C, C++ and Kotlin stood there as "and more".
+- **`impact` names every line of a direct user.** It named the first ten and then said "... (23 places)", but whoever changes the function has to edit each of them. A
+  file of tests that uses the symbol outside of a named test, as in TypeScript, stood there by its name alone: it has its lines now, too. In a long answer the rows come
+  first, then the lines of the program, then those of the tests, and what has no room is told with the command that has it.
+- **The first answer after an edit comes a little sooner.** Such a question asked git three times for the list of all files, and looked at each
+  file as often: to compare the graph with them, to look for an older graph that fits, and to update. Now it hands on what it has seen.
+- Tests only: the forms that a Rust macro can have in front of an arrow (`hashmap! { helper(1) => 2 }`) are tested at the
+  top of a file alone, no longer in a function as well, and the ten that were right before the cure they came with are gone.
+- **`impact` answers sooner for a name that is a common word in a large data file.** For `url` and `search`, which stand 97,000 and 48,000 times in one file,
+  a fifth and two fifths of the time of the processor went into three questions asked of each place at more than they cost.
 - **`impact` names a line of settings, a script or a page only where it may use the symbol, and counts the others.** For a function `set` it named each
   `set -e` of the shell, and for `test` each job `test:` of a workflow, so the answer was never whole. Now a line is counted, not named, where its form
   shows another meaning: a command of its own, a key, a comment, a part of a path, of an option or of a longer word. The answer says how many there are and

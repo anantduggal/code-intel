@@ -26,6 +26,11 @@ SHOP = {
         "from fastapi import FastAPI\n\nfrom shop import orders\nfrom shop.settings import BASE\n\napp = FastAPI()\n"
         "app.include_router(orders.router, prefix=BASE)\n"
     ),
+    "shop/admin.py": (
+        "from fastapi import APIRouter, FastAPI\n\n\nclass Admin(APIRouter):\n    def __init__(self, prefix: str = \"/admin\", **more):\n"
+        '        super().__init__(prefix=prefix, **more)\n        self.owner = more\n\n\nadmin = Admin(prefix="/staff")\n\n\n'
+        "def add(app: FastAPI, first=admin):\n    app.include_router(router=first)\n\n\nshown = admin\n"
+    ),
     "shop/pages.py": (
         "import functools\n\nfrom flask import Blueprint, Flask\nfrom flask.views import MethodView\n\n"
         'pages = Blueprint("pages", __name__, url_prefix="/pages")\n\n\ndef signed(view):\n    @functools.wraps(view)\n'
@@ -61,7 +66,10 @@ SHOP = {
         'def test_home():\n    raw_home()\n\n\ndef test_home_again():\n    plain(home)()\n\n\ndef test_bill(client):\n    client.get(reverse("site:bill"))\n'
     ),
 }  # fmt: skip
-READERS = (pynotes.web, pynotes.values, pynotes.class_values, pynotes.view_actions, pynotes.decorated)
+READERS = (
+    pynotes.web, pynotes.values, pynotes.class_values, pynotes.view_actions, pynotes.decorated,
+    pynotes.inits, pynotes.parameters, pynotes.same_as, pynotes.handed, pynotes.returns,
+)  # fmt: skip
 
 
 def _context(root: Path, files: dict[str, str]) -> FrameworkCtx:
@@ -89,7 +97,7 @@ def test_every_finder_reads_something_of_the_project(tmp_path: Path) -> None:
     assert {
         finder: set().union(*(note.get(finder, {}) if finder != "requests" else set() for note in found)) for finder in pynotes._FINDERS
     } == {
-        "fastapi": {"objects", "mounts", "routes"},
+        "fastapi": {"objects", "mounts", "routes", "made"},
         "flask": {"objects", "mounts", "routes", "rules"},
         "starlette": {"routes", "mounts"},
         "django": {"urls", "app_name", "roots", "named", "routers", "registered"},

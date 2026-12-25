@@ -66,6 +66,7 @@ _AROUND = 200  # bytes of a big file's line shown on each side of a match
 _ABOVE = 4_000  # characters above a line that a match begins: whether the line goes on from there
 _IN_A_WORD = re.compile(rb"\w")
 _PART = 1_000_000  # bytes of a big file that are held at one time
+_AS = re.compile(r"\s+as\s+(\w+)")
 _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|export\s+\*|use\s|#include\b|require\()")
 #: What the line of an import has that names a module: ``"a/set"`` alone or behind a name of its own, ``from "a/set"``.
 _IMPORTS_FROM = {
@@ -75,6 +76,7 @@ _IMPORTS_FROM = {
 # Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows; a
 # ``/*`` only when it is not closed again on the line (``/* a */ total()`` is code).
 _COMMENT_LINE = re.compile(r"^\s*(//|/\*(?!.*\*/)|<!--|(#|--|\*)(\s|$)|\*/)")
+_DIRECTIVE = re.compile(r"\s*#\s*(?:define|undef|include|if|ifdef|ifndef|elif|else|endif)\b")
 _DEFINING_KEYWORDS = frozenset({"def", "class", "func", "fn", "fun", "function", "interface", "type", "struct", "enum", "trait"})
 _GO_RECEIVER = re.compile(r"\bfunc\s*\(")
 _CALL_AFTER = re.compile(r"\s*(?:(?:!\s*)?\(|(<))")  # name( / name!( (a Rust macro) / name<T>(, whose end `use_shape` looks up
@@ -431,12 +433,25 @@ def receiver(m: Match) -> str:
     return m.text[_line(m.text).last(r"[^\w.()\[\]]", dot) + 1 : dot] if dot >= 0 and m.text[dot] == "." else ""
 
 
+def is_bare(m: Match) -> bool:
+    """Whether the name is looked up on nothing: neither ``gone.Load`` nor Rust's ``gone::Load``."""
+    return m.text[m.col - 1 : m.col] != "." and m.text[max(m.col - 2, 0) : m.col] != "::"
+
+
 @functools.lru_cache(maxsize=64)  # one literal can hold thousands of matches
-def names_itself(literal: str, name: str) -> bool:
+def names_itself(literal: str, name: str, *, in_go: bool = False) -> bool:
     """A string literal that IS the name (``"total"``, ``"pkg.mod.total"``, ``"mod:total"``), as getattr, registries
-    and config keys spell it."""
+    and config keys spell it. ``in_go``: there an address asks for what is exported, as gRPC does with ``"/shop.Till/Pay"``. With a small
+    letter it is that of a package, ``"example.com/kit/sort"``; what Go tells of such a function, in a stack, has a dot before the name."""
     v = literal.strip()
-    return v == name or v.endswith(("." + name, ":" + name, "/" + name))
+    return v == name or v.endswith(("." + name, ":" + name)) or (v.endswith("/" + name) and not (in_go and not name[0].isupper()))
+
+
+def is_commented(m: Match) -> bool:
+    """Whether the match is in a comment of an assembler file, where ``//`` and ``/*`` begin one anywhere on a line, and ``#`` at its start, but
+    for a line of C's preprocessor: ``# define TRAP call on_trap``."""
+    line = _line(m.text)
+    return (line.is_comment and not _DIRECTIVE.match(m.text)) or line.in_comment(m.col, _QUOTES[""])
 
 
 def is_in_a_text(line: str, col: int) -> bool:
@@ -593,7 +608,7 @@ class LineView:
     def import_alias(self, m: Match) -> str | None:
         """On an import line, ``y`` when ``<name> as y`` stands at the match; otherwise None. ``default`` is none: JavaScript
         reserves the word (ECMA-262, 12.7.2), so what is exported as that has another name where it is used."""
-        alias = re.compile(re.escape(m.name) + r"\s+as\s+(\w+)").match(m.text, m.col)
+        alias = _AS.match(m.text, m.col + len(m.name))
         if alias is None or alias.group(1) == "default" or not (self.imports(m) or self.stands(m) is Stands.IMPORT):
             return None
         return alias.group(1)

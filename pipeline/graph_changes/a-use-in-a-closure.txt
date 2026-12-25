@@ -1,0 +1,2 @@
+In Rust, a use, a function, a type or a macro_rules! that a function declares holds in the block that it stands in, whatever holds the block: a
+closure that is handed on, an argument, a field, a guard. A macro_rules! of a function is not seen outside of it.

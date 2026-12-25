@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
-from collections.abc import Set
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -348,9 +348,9 @@ def test_a_build_looks_for_express_routes_in_a_file_once(tmp_path: Path, monkeyp
     looked: list[str] = []
     scan = ExpressPlugin._scan
 
-    def noted(self: ExpressPlugin, ctx: FrameworkCtx, fp: str, extra_objects: Set[str] = frozenset()) -> object:
+    def noted(self: ExpressPlugin, ctx: FrameworkCtx, fp: str, *args: Any, **more: Any) -> object:
         looked.append(fp)
-        return scan(self, ctx, fp, extra_objects)
+        return scan(self, ctx, fp, *args, **more)
 
     monkeypatch.setattr(ExpressPlugin, "_scan", noted)
     app = """

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shlex
 import shutil
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -828,7 +831,9 @@ def decorated(tmp_path_factory: pytest.TempPathFactory) -> Path:
     repo = Repo(tmp_path_factory.mktemp("decorated") / "repo")
     keep = "const kept: unknown[] = [];\nexport function keep(of: unknown) {\n  kept.push(of);\n}\n"
     keep += "export function keepAs(how: object) {\n  return keep;\n}\nexport function seal(of: unknown) {}\nexport class Base {}\n"
-    repo.write("keep.ts", keep)
+    repo.write("keep.ts", keep + "export function price(n: number) {\n  return n;\n}\n")
+    for n in range(8):
+        repo.write(f"till{n}.ts", f"import {{ keep, price }} from './keep';\n\n@keep\nexport class Till{n} {{\n  cost = price({n});\n}}\n")
     for n, form in enumerate(DECORATED.values()):
         text = "import { Base, keep, keepAs, seal } from './keep';\n\n" + form.format(name=f"Row{n}")
         repo.write(f"row{n}.ts", f"{text}\nclass Plain{n} {{}}\n")
@@ -846,6 +851,23 @@ def test_a_class_that_a_decorator_gets_is_not_whole_exported_or_not(decorated: P
     assert not data["whole"] and handed_to
     assert handed_to == {at for at, text in enumerate(lines, 1) if re.search(r"@\w+", text)}
     assert json.loads(_printed(decorated, "impact", f"row{n}.ts:Plain{n}:Class", "--json"))["whole"]
+
+
+def test_what_decorators_get_is_told_in_one_order_in_every_process(decorated: Path) -> None:
+    """Python orders a set of texts anew in each process, by a seed that is fixed when it starts."""
+    asked = ["impact", "keep.ts:price:Function", "--db", str(decorated / ".code-intel" / "graph.db"), "--repo", str(decorated)]
+    one, other = (
+        subprocess.run(
+            [sys.executable, "-P", "-m", "code_intel.cli", *asked],
+            env={**os.environ, "PYTHONHASHSEED": seed, "PYTHONPATH": os.pathsep.join(sys.path)},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2")
+    )
+    assert re.findall(r"^- `(Till\d)`: till\d\.ts: 3$", one, re.M) == [f"Till{n}" for n in range(8)]
+    assert one == other
 
 
 def test_what_a_decorator_gets_begins_where_the_graph_has_it() -> None:

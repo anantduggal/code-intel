@@ -171,3 +171,19 @@ def test_a_name_that_a_rust_module_gives_out_leads_to_what_it_is(git_repo):
     ix = review(repo.path, "HEAD~1..HEAD").context.hix
     assert ix.names.find("shop::Price::rate")[0] == ix.names.find("shop::inner::Price::rate")[0] == ["src/inner.rs:Price.rate:Method"]
     assert ix.names.find("Kind::Cash")[0] == ["src/inner.rs:Kind:Enum"]
+
+
+def test_each_version_that_a_rust_file_has_of_a_name_is_found(git_repo):
+    """``pick`` stands twice, under a ``cfg`` and under its opposite: a path, a file and the bare name find both, and a number finds one."""
+    repo = git_repo("shop")
+    repo.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n')
+    lib = "#[cfg(unix)]\npub fn pick() -> u8 { 1 }\n#[cfg(windows)]\npub fn pick() -> u8 { 2 }\npub fn once() -> u8 { pick() }\n"
+    repo.write("src/lib.rs", lib)
+    repo.commit("a shop")
+    repo.write("src/lib.rs", lib.replace("{ 2 }", "{ 3 }"))
+    repo.commit("another pick")
+    names = review(repo.path, "HEAD~1..HEAD").context.hix.names
+    both = ["src/lib.rs:pick#2:Function", "src/lib.rs:pick:Function"]
+    for asked in ("crate::pick", "shop::pick", "src/lib.rs:pick", "pick"):
+        assert sorted(names.find(asked)[0]) == both, asked
+    assert names.find("src/lib.rs:pick#2")[0] == both[:1] and names.find("crate::once")[0] == ["src/lib.rs:once:Function"]

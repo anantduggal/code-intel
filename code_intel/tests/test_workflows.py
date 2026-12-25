@@ -69,7 +69,7 @@ def test_test_workflow_matrix_within_requires_python() -> None:
     matrix = wf["jobs"]["pytest"]["strategy"]["matrix"]
     assert wf["jobs"]["tests"]["strategy"]["matrix"]["python"] == matrix["python"]  # who gathers waits for those that ran
     owner, full = _linux_python_versions(matrix["python"])
-    assert owner == ["3.13"]
+    assert owner == [f"3.{lower}"]  # what is too new for it falls there, and no later than in the pull request
     versions = set(full)
     minors = {int(v.split(".")[1]) for v in versions}
     assert minors, "matrix has no Python versions"

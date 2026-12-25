@@ -26,13 +26,14 @@ from pipeline.frameworks.route_match import ANY
 from pipeline.own_clients import Extending, Given, Said, SendNotes, SentCall, SentRequest, extending, reached, replaced_by
 from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_scopes import FUNCTIONS, parameters, pattern_names
+from pipeline.ts_texts import is_number, is_text, member
 
 if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
 
     from code_intel.graph import KnowledgeGraph
     from code_intel.models import Node
-    from pipeline.languages.ts_calls import Module, TsCallTracer, _Walker
+    from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
     from pipeline.languages.ts_requests import Reader
 
 _PART = re.compile("\2(\\d+)\2")  # stands in a text for one of its parts that is no written text
@@ -42,6 +43,8 @@ _MOST_KEYS = 30  # of an object that a call gives
 _MOST_RETURNS = 6
 _MOST_PARTS = 300  # of the texts that one call or request leads through
 _LONGEST = 500  # characters of a text, else it is no address
+_GIVES = {"assignment_expression": "left", "augmented_assignment_expression": "left", "update_expression": "argument"}
+_GIVES_RIGHT = ("=", "+=", "??=", "||=", "&&=")
 _SAME_TEXT = frozenset({"toString", "valueOf"})  # of a string and of a URL
 _FRONTEND = "frontend/"
 _T = TypeVar("_T")
@@ -203,9 +206,27 @@ class Sends:
         texts = [
             reader.said(self.tr.requests.text(c.module, one, beyond=reader.beyond)) if one is not None else ANY for one in (value, *others)
         ]
+        if field_name in self._counted(c):
+            return ANY
         if others:
             return ANY if value is None or ANY in texts else ["either", *texts]
         return texts[0] if value is not None else []
+
+    @staticmethod
+    def _counted(c: ClassInfo) -> set[str]:
+        """The fields that a class changes by what they are: ``this.page++``, ``this.url += "/x"``."""
+        found, todo = set[str](), [c.body]
+        while todo:
+            for node in todo.pop().named_children:
+                if node.type == "update_expression" or (
+                    node.type == "augmented_assignment_expression" and _text(node.child_by_field_name("operator")) not in _GIVES_RIGHT[2:]
+                ):
+                    target = unwrap_expression(node.child_by_field_name(_GIVES[node.type]))
+                    if target is not None and target.type == "member_expression" and _text(target.child_by_field_name("object")) == "this":
+                        found.add(_text(target.child_by_field_name("property")))
+                if node.named_child_count:
+                    todo.append(node)
+        return found
 
     def _given_back(self, name: str) -> list[Said]:
         """The texts that a function returns, ANY for one that cannot be read."""
@@ -242,7 +263,7 @@ class _Block:
         default_factory=dict
     )  # ``url = BASE + path`` of ``let url = BASE + path``, by each of its names
     #: What ``url`` and ``options.url`` are given later, also deeper inside: whether it is added to what was there, and the value, None for one
-    #: that is not written. ``options.*`` is any key.
+    #: that is not written, ``i++``. ``options.*`` is any key.
     set_again: dict[str, list[tuple[bool, SyntaxNode | None]]] = field(default_factory=lambda: defaultdict(list))
 
     @classmethod
@@ -269,13 +290,15 @@ def _names(pattern: SyntaxNode | None) -> set[str]:
 
 def _set_by(node: SyntaxNode, *, with_var: bool) -> Iterator[tuple[str, bool, SyntaxNode | None]]:
     """What one piece of code gives a variable or a member of one: see `_Block.set_again`."""
-    if node.type in ("assignment_expression", "augmented_assignment_expression"):
-        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+    if node.type in _GIVES:
+        left = unwrap_expression(node.child_by_field_name(_GIVES[node.type]))
+        operator = _text(node.child_by_field_name("operator")) if node.type != "assignment_expression" else "="
+        right = node.child_by_field_name("right") if operator in _GIVES_RIGHT else None  # ``i++`` and ``i *= 2`` say no value
         of = left.child_by_field_name("object") if left is not None else None
         if left is not None and left.type == "identifier":
-            yield _text(left), node.type == "augmented_assignment_expression", right
+            yield _text(left), operator == "+=", right
         elif left is not None and left.type == "member_expression" and of is not None and of.type == "identifier":
-            yield f"{_text(of)}.{_text(left.child_by_field_name('property'))}", node.type == "augmented_assignment_expression", right
+            yield f"{_text(of)}.{_text(left.child_by_field_name('property'))}", operator == "+=", right
         elif left is not None and left.type == "subscript_expression" and of is not None and of.type == "identifier":
             yield f"{_text(of)}.*", False, None
         else:
@@ -306,6 +329,13 @@ class _Place(NamedTuple):
     at: str
     default: SyntaxNode | None  # of the key, where the object is given without it
     whole: SyntaxNode | None  # what it is where nothing is given there
+
+
+class _Value(NamedTuple):
+    """What a variable or a key is given."""
+
+    text: str
+    counts: bool = False  # a number, ``2`` and not ``"2"``
 
 
 class _Reader:
@@ -395,9 +425,27 @@ class _Reader:
         )
         if not later:
             return text
-        read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=self.beyond)
-        values = [(text if is_added else "") + (read(value) if value is not None else ANY) for is_added, value in later[:_MOST_RETURNS]]
-        return self._part("either", *map(self.said, [text, *values]))
+        held = self.tr.requests.object_of(m, name)
+        own = member(held[1], key) if held is not None else None
+        first = _Value(text, held is not None and own is not None and is_number(held[0], own, self.tr.requests.declared))
+        return self._either([first, *(self._set_to(m, first, each, steps) for each in later[:_MOST_RETURNS])])
+
+    def _set_to(self, m: Module, before: _Value, given: tuple[bool, SyntaxNode | None], steps: int) -> _Value:
+        """What a variable or a key is after ``url = right`` or ``url += right``, which of two numbers is their sum."""
+        is_added, right = given
+        if right is None:
+            return _Value(ANY)
+        text, declared = self.tr.requests.text(m, right, steps=steps + 1, beyond=self.beyond), self.tr.requests.declared
+        counts = is_number(m, right, declared)
+        if not is_added:
+            return _Value(text, counts)
+        is_known = before.text == "" or _PART.sub("", before.text).strip(ANY) != ""  # else ``before`` may be a number as well
+        adds = not is_text(m, right, declared) if before.counts else counts and not is_known
+        return _Value(ANY if adds else before.text + text)
+
+    def _either(self, values: list[_Value]) -> str:
+        """One of these. A number that is given anew is counted on, and which one it is nobody can say; ``"1"`` is a text."""
+        return self._part("either", *(self.said(ANY if value.counts else value.text) for value in values))
 
     def beyond(self, m: Module, node: SyntaxNode, steps: int) -> str:
         """What the reader of texts cannot read."""
@@ -441,18 +489,16 @@ class _Reader:
         again = self.sends.block(m, scope).set_again
         later = [*again.get(text, ()), *(((False, None),) if key and (f"{_text(name)}.*" in again or _text(name) in again) else ())]
         if not later:
-            return first if first is not None else ANY
-        before = self._before[at] = first if first is not None else ANY  # that of ``url`` in ``url = BASE + url``
+            return first.text if first is not None else ANY
+        before = first if first is not None else _Value(ANY)
+        self._before[at] = before.text  # that of ``url`` in ``url = BASE + url``
         try:
-            read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=self.beyond)
-            texts = [
-                (before if is_added else "") + (read(right) if right is not None else ANY) for is_added, right in later[:_MOST_RETURNS]
-            ]
+            values = [self._set_to(m, before, each, steps) for each in later[:_MOST_RETURNS]]
         finally:
             del self._before[at]
-        return self._part("either", *map(self.said, [first, *texts] if first is not None else texts))
+        return self._either([first, *values] if first is not None else values)
 
-    def _first(self, m: Module, name: SyntaxNode, steps: int, key: str) -> str | None:
+    def _first(self, m: Module, name: SyntaxNode, steps: int, key: str) -> _Value | None:
         """What a parameter or a variable is at the beginning; None for one that gets no value there, ``let url``."""
         found = self._place(m, name)
         read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=self.beyond)
@@ -461,17 +507,17 @@ class _Reader:
             block = self.sends.block(m, scope) if scope is not None else _Block()
             declared = block.declared.get(_text(name))
             if declared is None:
-                return None if _text(name) in block.set_again else ANY  # a ``var``
+                return None if _text(name) in block.set_again else _Value(ANY)  # a ``var``
             if (whole := declared.child_by_field_name("name")) is not None and whole.type != "identifier":
-                return ANY  # ``const { url } = made()``
+                return _Value(ANY)  # ``const { url } = made()``
             value = declared.child_by_field_name("value")
-            return read(value) if value is not None else None
+            return _Value(read(value), is_number(m, value, self.tr.requests.declared)) if value is not None else None
         if key and "." in found.at:  # an object in an object
-            return ANY
+            return _Value(ANY)
         self.has_holes = True
         place = _Place(f"{found.at}.{key}", None, _key_in(found.whole, key)) if key else found
         defaults: list[Said] = [self.said(read(node)) if node is not None else [] for node in (place.default, place.whole)]
-        return self._part("hole", place.at, *(defaults if place.default is not None or place.whole is not None else ()))
+        return _Value(self._part("hole", place.at, *(defaults if place.default is not None or place.whole is not None else ())))
 
     def of_key(self, m: Module, node: SyntaxNode, name: str) -> str:
         return self._hole(m, node, 0, name) if node.type in _NAMES else ANY
