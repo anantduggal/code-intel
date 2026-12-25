@@ -8,11 +8,12 @@ import re
 import shutil
 import subprocess
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.sync.connection import Connection
 
@@ -33,7 +34,7 @@ class Browser:
 
     def __init__(self, profile: Path) -> None:
         assert PROGRAM, "no Chrome or Chromium here"
-        flags = ["--headless=new", "--no-first-run", "--disable-extensions", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+        flags = ["--headless=new", "--no-first-run", "--disable-extensions"]
         # Without them Chrome on a Mac asks for the keychain of whoever runs the tests, and with another HOME there is none: a window
         # stands on the screen, and the browser waits for it.
         flags += ["--use-mock-keychain", "--password-store=basic"]
@@ -51,11 +52,19 @@ class Browser:
                 assert self._process.poll() is None and time.monotonic() < until, f"the browser did not start: {self._said()[-2000:]}"
                 time.sleep(0.05)
             self._socket: Connection = stack.enter_context(connect(at[0], max_size=None))
+            stack.callback(self._close)
             self._open = stack.pop_all()
         return self
 
     def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> None:
         self._open.close()
+
+    def _close(self) -> None:
+        """Ask it to close itself, while the connection is open: on a Mac each start makes a copy of the whole app, and a browser that is ended from
+        outside leaves it there."""
+        with suppress(ConnectionClosed, TimeoutError, subprocess.TimeoutExpired):  # one that is gone or hangs is ended by ``_end``
+            self.send("Browser.close")
+            self._process.wait(WAIT_S)
 
     def _end(self) -> None:
         self._process.terminate()
