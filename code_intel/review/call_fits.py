@@ -279,8 +279,8 @@ def _call(leaf: Any) -> Given | None:
 def _is_value(node: Any) -> bool:
     if node.type == "binary_expression" and _text(node.child_by_field_name("operator")) in ("??", "||"):
         return _is_value(node.child_by_field_name("right"))
-    if node.type in ("unary_expression", "binary_expression"):
-        return _text(node.child_by_field_name("operator")) not in _GIVES_ONE_SIDE
+    if node.type in ("unary_expression", "binary_expression"):  # Rust's grammar gives a sign in front no name: it is the first word
+        return _text(node.child_by_field_name("operator") or node.children[0]) not in _GIVES_ONE_SIDE
     return node.type in _VALUES | _FUNCTIONS
 
 
