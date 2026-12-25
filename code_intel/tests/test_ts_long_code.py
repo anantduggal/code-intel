@@ -57,6 +57,11 @@ LONG = {
         "class C{i} extends mix(A) {{ go() {{}} }}\nnew C{i}().go()",
         "",
     ),
+    "functions that are taken out": (
+        ROW + "class M {{ make() {{ return new A() }} }}".replace("{{", "{").replace("}}", "}"),
+        "export function f{i}(m: M) {{ const {{ make }} = m; make().go() }}",
+        "",
+    ),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
     "addresses in a function": ("export function send(url) {", "  let u{i} = url\n  u{i} += '/a{i}'\n  fetch(u{i})", "}"),
     "callbacks": (

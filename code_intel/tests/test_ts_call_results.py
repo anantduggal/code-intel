@@ -291,3 +291,61 @@ def test_an_object_that_a_call_gets_is_what_its_type_parameter_extends(
     code = f"{ACTION}{register}\nexport function use(a: Action) {{ const copy = register({handed}); copy.perform(1); copy.keyTest(1); return copy.name }}\n"
     links = [e for e in build_graph(tmp_path, {"a.ts": code}).iter_edges() if e.source_id == "a.ts:use:Function"]
     assert {e.target_id.split(":")[1]: e.confidence for e in links if "." in e.target_id.split(":")[1]} == used
+
+
+MAKERS = """export class Box { open() { return 1 } }
+export const make = (n: number): Box => new Box()
+export function made() { return new Box() }
+export default make
+export interface Maker { make(n: number): Box }
+export class Makes { make = (n: number): Box => new Box() }
+"""
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "export async function f() { const { make } = await import('./box'); make(1).open() }",
+        "export async function f() { const { made: m } = await import('./box'); m().open() }",  # its result is written nowhere
+        "export async function f() { const { default: m } = await import('./box'); m(1).open() }",
+        "const load = () => import('./box')\nexport async function f() { const { make } = await load(); const g = () => make(1).open(); g() }",
+        "const load = () => import('./all')\nexport async function f() { const { make } = await load(); make(1).open() }",
+        "export function f() { return import('./box').then(({ make }) => make(1).open()) }",
+        "export async function f() { const m = await import('./box'); const make = m.make; make(1).open() }",
+        "import * as m from './box'\nexport function f() { const { make } = m; make(1).open() }",
+        "import * as m from './box'\nconst make = m.make\nexport function f() { make(1).open() }",
+        "import { make } from './box'\nconst o = { make }\nexport function f() { const { make: k } = o; k(1).open() }",
+        "import type { Makes } from './box'\nexport function f(m: Makes) { const { make } = m; make(1).open() }",
+        "import type { Maker } from './box'\nexport function f(m: Maker) { const { make } = m; make(1).open() }",  # only a type says what it gives
+        "import type { Maker } from './box'\nexport function f(m: Maker) { const make = m.make; make(1).open() }",
+        "import type { Maker } from './box'\nexport function f({ make }: Maker) { make(1).open() }",
+        "import type { Maker } from './box'\nexport const f = ({ make: m }: Maker) => m(1).open()",
+        "import * as m from './box'\nconst all = { inner: m }\nexport function f() { const { inner: { make } } = all; make(1).open() }",
+    ],
+)
+def test_what_a_function_gives_that_was_taken_out_of_a_value(tmp_path: Path, code: str) -> None:
+    files = {"box.ts": MAKERS, "all.ts": "export { make } from './box'\n", "use.ts": f"{code}\n"}
+    links = [e for e in build_graph(tmp_path, files).iter_edges() if e.type == EdgeType.CALLS and e.source_id.startswith("use.ts")]
+    assert [e.confidence for e in links if e.target_id == "box.ts:Box.open:Method"] == [0.8]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "export async function f() { const { make } = await import('./box'); return (make: any) => make(1).open() }",
+        "export async function f(own: any) { let { make } = await import('./box'); make = own; make(1).open() }",
+        "export function f({ make }: any) { make(1).open() }",
+        "import type { Maker } from './box'\nexport function f({ make }: Maker, own: any) { make = own; make(1).open() }",
+        "export function f() { const { make } = make(1).open(); make(1).open() }",  # it needs itself
+        "export function f() { const { a } = b(1); const { b } = a(1); a(1).open(); b(1).open() }",
+    ],
+)
+def test_a_name_that_is_not_that_function_gives_nothing_known(tmp_path: Path, code: str) -> None:
+    links = build_graph(tmp_path, {"box.ts": MAKERS, "use.ts": f"{code}\n"}).iter_edges()
+    assert not [e for e in links if e.target_id == "box.ts:Box.open:Method" and e.source_id.startswith("use.ts")]
+
+
+def test_a_name_with_another_value_beside_it_may_be_that_function(tmp_path: Path) -> None:
+    code = "import * as m from './box'\nexport function f(own: any) { const { make = own } = m as any; make(1).open() }\n"
+    links = [e for e in build_graph(tmp_path, {"box.ts": MAKERS, "use.ts": code}).iter_edges() if e.target_id == "box.ts:Box.open:Method"]
+    assert [e.confidence for e in links if e.source_id.startswith("use.ts")] == [0.6]

@@ -358,6 +358,7 @@ class TsCallTracer:
         self._on_base: dict[tuple[ClassInfo, ClassInfo], ClassInfo] = {}
         self._bases_asked: dict[str, dict[str, set[int]]] = {}
         self.bases_given: dict[str, set[tuple[str, int, str]]] = defaultdict(set)  # file -> what BASES_GIVEN says of it
+        self._functions_by_symbol: dict[str, dict[str, Any]] = {}  # file -> each symbol of a function in it -> its code
         self._declared: dict[str, dict[str, Any]] = {}  # file -> the functions and variables that it declares at its top
         self._given: dict[str, Any] = {}  # path of a component -> the type of what it is given
         self.namesakes: dict[str, list[str]] = {}  # method -> all of its name in the same class, where it is not the only one
@@ -1373,6 +1374,25 @@ class TsCallTracer:
         if value is not None and value.type == "identifier":
             return self.functions_named(self.bind_module_name(m, _text(value)), depth + 1)
         return []
+
+    def functions_of_symbol(self, node_id: str) -> list[tuple[Module, Any]]:
+        """The code of a function that the graph has a symbol of, with its overloads."""
+        path, _, rest = node_id.partition(":")
+        m, name = self.module(path), rest.rsplit(":", 1)[0]
+        if m is None:
+            return []
+        if name in m.functions and m.decls.get(name) == node_id:
+            return _overloads(m, m.functions[name])
+        if path not in self._functions_by_symbol:
+            found = self._functions_by_symbol[path] = {}
+            walker, todo = _Walker(self, m), [m.tree.root_node]
+            while todo:
+                node = todo.pop()
+                if node.type in _FUNCTIONS and (symbol := walker.symbol_of(node)) is not None:
+                    found.setdefault(symbol, node)
+                todo += reversed(node.named_children)
+        function = self._functions_by_symbol[path].get(node_id)
+        return [(m, function)] if function is not None else []
 
     def functions_given(self, b: tuple | None) -> list[tuple[Module, Any]]:
         """The functions that a module-level variable can be by the call that gives its only value: ``const run = compose(all)``."""
@@ -3712,21 +3732,21 @@ class _Walker:
                 self.may_be_read(key, ty, name, (False,))
                 self.fields.taken(key, ty, name)
 
-    def of_pattern(self, pattern: Any) -> Any:
+    def of_pattern(self, pattern: Any, depth: int = 0) -> Any:
         """The type of what a pattern takes apart, also of one inside another: ``{ first: { size } }``, ``[{ size }]``."""
         around = pattern.parent
         if around.type == "assignment_pattern" and around.parent.type != "formal_parameters":  # ``{ first: { size } = none }``
             pattern, around = around, around.parent
         if around.type == "pair_pattern":
-            whole = self.of_pattern(around.parent)
+            whole = self.of_pattern(around.parent, depth)
             return self.member_ty(whole, _text(around.child_by_field_name("key"))) if whole is not None else None
         if around.type == "array_pattern":
-            whole = self.of_pattern(around)
+            whole = self.of_pattern(around, depth)
             return whole[1] if whole is not None and whole[0] == "elem" else None
         written, value = around.child_by_field_name("type"), around.child_by_field_name("right") or around.child_by_field_name("value")
         ty = self.apart.get(pattern.id) or (self.written(written) if written is not None else None)
         if ty is None and value is not None and around.type in _HANDS_OVER:
-            ty = self.infer(value)
+            ty = self.infer(value, depth)
             if around.type == "for_in_statement":
                 ty = ty[1] if ty is not None and ty[0] in ("elem", "map") else None
         return ty
@@ -4276,9 +4296,9 @@ class _Walker:
         if fn.type == "identifier":
             local = self.here(fn)
             if local is not None:
-                return [(self.m, local[2])] if local[0] == "function" else self.held_functions(fn)
+                return [(self.m, local[2])] if local[0] == "function" else self.held_functions(fn) or self.functions_by_value(local)
             b = self.tr.bind_module_name(self.m, _text(fn))
-            return self.tr.functions_named(b) or self.tr.functions_given(b)
+            return self.tr.functions_named(b) or self.tr.functions_given(b) or self.functions_by_value(self.tr.value_ty(b))
         if fn.type == "call_expression":
             return self.functions_from(fn)
         if (taken := _taken(fn)) is None:
@@ -4294,6 +4314,42 @@ class _Walker:
             if prop in c.typed:
                 return self.tr.functions_of([(c.module, c.typed[prop])])
         return []
+
+    def functions_by_value(self, ty: Any) -> list[tuple[Module, Any]]:
+        """The functions of the project that a value of this type is, however a name came by it: ``const { make } = await import("./box")``."""
+        found: list[tuple[Module, Any]] = []
+        for option in _options(ty):
+            run = _run_by_a_call(option)
+            found += (self.tr.functions_of_symbol(run) if run is not None else []) or [(self.m, None)]
+        return found if any(f is not None for _, f in found) else []
+
+    def taken_out_of(self, name: Any, depth: int) -> tuple[Any, str] | None:
+        """The type of what a variable or parameter was taken out of, and its name there: ``const { make } = maker``, ``const make = maker.make``,
+        ``({ make }: Maker) => ...``. None where it is set again, or has a value of its own beside that one."""
+        scope = self.tr.scope_of(self.m, name)
+        flow = self.tr.variable(self.m, _text(name), scope) if scope is not None else None
+        if flow is None or len(flow.declarations) != 1:
+            return None
+        declaration = flow.declarations[0]
+        is_variable = declaration.type == "variable_declarator"
+        if flow.values != is_variable:
+            return None
+        whole = declaration.child_by_field_name("name" if is_variable else "pattern")
+        if whole is None:
+            return None
+        if is_variable and whole.type == "identifier":
+            taken = _taken(_unwrap(declaration.child_by_field_name("value")))
+            return (self.infer(taken[0], depth + 1), taken[1]) if taken is not None else None
+        todo = [whole]
+        while todo:
+            pattern = todo.pop()
+            for part in pattern.named_children if pattern.type in ("object_pattern", "array_pattern") else ():
+                key, held = part.child_by_field_name("key") or part, part.child_by_field_name("value") or part
+                if held.type not in ("identifier", "shorthand_property_identifier_pattern"):
+                    todo.append(held)
+                elif _text(held) == _text(name) and pattern.type == "object_pattern":
+                    return self.of_pattern(pattern, depth + 1), member_key(key)
+        return None
 
     def held_functions(self, name: Any) -> list[tuple[Module, Any]]:
         """The functions that a variable or parameter of a function can be: by the type that is written on it, or by the call that gives
@@ -4646,10 +4702,14 @@ class _Walker:
             if local is not None:
                 if local[0] == "package":
                     return _then(local, "()")
-                functions = [(self.m, local[2])] if local[0] == "function" else self.held_functions(fn)
-                return self.tr.returned(functions, args, read=self.reading(call))
+                if functions := self.functions_at_name(fn):
+                    return self.tr.returned(functions, args, read=self.reading(call))
+                taken_out = self.taken_out_of(fn, depth)
+                return self.returned_by_member(*taken_out, args, self.reading(call)) if taken_out is not None else None
             b = self.tr.bind_module_name(self.m, _text(fn))
-            return self.tr.return_ty(b, args, self.reading(call)) or self.tr.returned(self.tr.functions_given(b), args, read=self.reading(call))
+            if (ty := self.tr.return_ty(b, args, self.reading(call))) is not None or self.tr.functions_named(b):
+                return ty
+            return self.tr.returned(self.functions_at_name(fn), args, read=self.reading(call))
         if (taken := _taken(fn)) is not None:
             prop = taken[1]
             return self.returned_by_member(self.infer(taken[0], depth + 1), prop, args, self.reading(call))
