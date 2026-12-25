@@ -442,6 +442,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A request asks each address that it can have.** With `API.orders = "/api/v2/orders"` in one file and `fetch(API.orders)` in another nobody was
+  found to ask for `/api/v2/orders`, and the address that `API` is declared with was told for certain; `let url = "/a"; if (beta) url = "/b"` before
+  `fetch(url)` gave no address at all. Each value that is written is an address now, whichever file writes it, and of several none is certain.
+  Existing graphs are rebuilt once.
 - **Express, Fastify, Hono, Nest: a route whose path is put together of constants is found.** `` app.use(`${API}/orders`, orders) `` stood in the
   graph at `/latest`, as certain, and `app.get(API + "/orders", list)` not at all. Templates, `+`, constants of the file or of another, members of
   a constant object and lists of paths are read now, by the same reader as the address of a request. What only the run knows, as
