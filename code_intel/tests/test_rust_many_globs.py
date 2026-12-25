@@ -3,6 +3,8 @@ that a glob brings in none of the globs behind it, and one that comes from the l
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -206,6 +208,115 @@ def test_a_name_is_found_behind_a_glob_after_many_that_are_not(tmp_path: Path, s
     assert any(globs.of_name for by in steps.by for globs in by._globs.values())
 
 
+# `deep::go` gives a u8 and `near::go` a u16, so rustc takes only what the type behind `f` says. What a glob brings in is seen by whom both the
+# glob and what stands behind it let see it.
+SEEN = {
+    "a private glob, by a module inside it, from elsewhere": (
+        "mod t { use crate::deep::*; pub mod r { pub fn f() -> u16 { crate::m::go() } } }\nmod m { pub use crate::t::*; pub use crate::near::*; }",
+        "near.go",
+    ),
+    "a private glob, by a module inside it, from there": (
+        "mod t { use crate::deep::*; pub mod r { pub fn f() -> u8 { super::go() } } }",
+        "deep.go",
+    ),
+    "a glob for one module, from elsewhere": (
+        "mod a { mod b { pub(in crate::a) use crate::deep::*; }\npub use self::b::*; }\nmod m { pub use crate::a::*; pub use crate::near::*; }\n"
+        "fn f() -> u16 { m::go() }",
+        "near.go",
+    ),
+    "a glob for one module, from there": (
+        "mod a { mod b { pub(in crate::a) use crate::deep::*; }\npub use self::b::*;\nmod r { fn f() -> u8 { crate::a::go() } } }",
+        "deep.go",
+    ),
+    "a private function behind the first of two globs": (
+        "mod a { fn go() -> u8 { 3 } }\nmod m { pub use crate::a::*; pub use crate::near::*; }\nfn f() -> u16 { m::go() }",
+        "near.go",
+    ),
+    "globs in a ring with a private function": (  # m1 has the `go` that m0 brings in, whoever asked m0 before
+        "pub mod m0 { pub use super::m1::*; pub use crate::near::*; }\npub mod m1 { pub use super::m0::*; pub use super::m5::*; }\n"
+        "pub mod m4 { fn go() -> u8 { 3 } }\npub mod m5 { pub use super::m4::*; }\n"
+        "mod t { pub fn first() -> u16 { crate::m0::go() } pub fn f() -> u16 { crate::m1::go() } }",
+        "near.go",
+    ),
+    "a private module behind the first of two globs": (
+        "mod a { mod by { pub fn go() -> u8 { 3 } } }\nmod b { pub mod by { pub use crate::near::go; } }\n"
+        "mod m { pub use crate::a::*; pub use crate::b::*; }\nfn f() -> u16 { m::by::go() }",
+        "near.go",
+    ),
+    "a function for the crate": (
+        "mod a { pub(crate) fn go() -> u8 { 3 } }\nmod m { pub use crate::a::*; }\nfn f() -> u8 { m::go() }",
+        "a.go",
+    ),
+    "a private function, by its own module": ("mod a { fn go() -> u8 { 3 }\nmod r { use super::*; fn f() -> u8 { go() } } }", "a.go"),
+    "a public one that a macro writes": (
+        "macro_rules! made { ($n:ident) => { pub fn $n() -> u8 { 3 } } }\nmod a { made!(go); }\nmod m { pub use crate::a::*; }\nfn f() -> u8 { m::go() }",
+        "a.go",
+    ),
+    "a private one that a macro writes": (
+        "macro_rules! made { ($n:ident) => { fn $n() -> u8 { 3 } } }\nmod a { made!(go); }\nmod m { pub use crate::a::*; pub use crate::near::*; }\n"
+        "fn f() -> u16 { m::go() }",
+        "near.go",
+    ),
+    "a public one that a macro makes of another": (
+        "macro_rules! open { (fn $n:ident() -> u8 $b:block) => { pub fn $n() -> u8 $b } }\nmod a { open! { fn go() -> u8 { 3 } } }\n"
+        "mod m { pub use crate::a::*; }\nfn f() -> u8 { m::go() }",
+        "a.go",
+    ),
+    "a private one beside a public one of another build": (
+        "mod a { #[cfg(windows)] fn go() -> u8 { 3 }\n#[cfg(not(windows))] pub fn go() -> u8 { 4 } }\nmod m { pub use crate::a::*; }\nfn f() -> u8 { m::go() }",
+        "a.go a.go#2",  # the call has a link to each of the two, whichever the build has
+    ),
+    "a private glob, by two modules inside it": (
+        "mod t { use crate::deep::*; pub mod m { pub use super::*; }\npub mod r { fn f() -> u8 { crate::t::m::go() } } }",
+        "deep.go",
+    ),
+}
+
+
+@pytest.mark.parametrize("asked", [0, 60], ids=["alone", "after many others"])
+@pytest.mark.parametrize("shape", SEEN)
+def test_a_glob_brings_in_what_is_seen_from_there_whatever_was_asked_before(tmp_path: Path, shape: str, asked: int) -> None:
+    program, called = SEEN[shape]
+    source = f"#![allow(warnings)]\nmod deep {{ pub fn go() -> u8 {{ 1 }} }}\nmod near {{ pub fn go() -> u16 {{ 2 }} }}\n{program}\nfn main() {{}}\n"
+    if shutil.which("rustc") is not None:
+        (tmp_path / "one.rs").write_text(source)
+        command = ["rustc", "--edition", "2021", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "one.rs")]
+        done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
+        assert done.returncode == 0, done.stderr
+    vain = "".join(f"crate::{module}::nothing{i}(); " for module in ("m", "a", "t", "t::m") for i in range(asked))
+    links = _calls(tmp_path / "graph", source.replace("fn main", f"mod before {{ fn first() {{ {vain} }} }}\nfn main"))
+    assert {target for caller, target in links if caller.rsplit(".", 1)[-1] == "f"} == set(called.split())
+
+
+# Two crates bring in one file, each with its own `mod` line; `call` is made in both.
+SHARED = {
+    "two tests and their helper": ("tests/a.rs", "tests/b.rs", {"tests/common/mod.rs": "pub(crate) fn go() {}\n"}, "go()"),
+    "for the module around": ("tests/a.rs", "tests/b.rs", {"tests/common/mod.rs": "pub(super) fn go() {}\n"}, "go()"),
+    "a library and a program": ("src/lib.rs", "src/main.rs", {"src/common.rs": "pub(crate) fn go() {}\n"}, "go()"),
+    "one glob deeper": (
+        "tests/a.rs",
+        "tests/b.rs",
+        {"tests/common/mod.rs": "mod deep;\npub use deep::*;\n", "tests/common/deep.rs": "pub(crate) fn go() {}\n"},
+        "go()",
+    ),
+    "a module for the crate": ("tests/a.rs", "tests/b.rs", {"tests/common/mod.rs": "pub(crate) mod by { pub fn go() {} }\n"}, "by::go()"),
+}
+
+
+@pytest.mark.parametrize("shape", SHARED)
+def test_each_crate_that_brings_in_a_file_has_its_calls(tmp_path: Path, shape: str) -> None:
+    first, second, files, call = SHARED[shape]
+    user = f"mod common;\nuse common::*;\n#[test] fn uses() {{ {call}; }}\n"
+    library = {"src/lib.rs": "\n"} if first.startswith("tests") else {}
+    graph = build_graph(
+        tmp_path, {"Cargo.toml": MANIFEST, **library, **files, first: user, second: user + ("fn main() {}\n" if "main" in second else "")}
+    )
+    assert {e.source_id.split(":")[0] for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith("go:Function")} == {
+        first,
+        second,
+    }
+
+
 def test_a_module_of_the_name_of_a_crate_is_the_module_for_its_glob(tmp_path: Path) -> None:
     """The first question that `main` is asked is for `shapes`, the name that the way of its own glob begins with."""
     manifest = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2021"\n{}'
@@ -247,3 +358,20 @@ def test_an_update_finds_a_name_behind_the_glob_that_has_it_now(tmp_path: Path) 
     steps = run_replay(tmp_path, [("moves", moves), ("joins", joins), ("goes", goes)], initial_files=first)
     for step in steps:
         assert (step.incremental_path_taken, step.strict, step.db_diff) == (True, [], ""), step.name
+
+
+def test_an_update_gives_a_call_no_other_answer_when_other_files_ask_less(tmp_path: Path) -> None:
+    shape, _called = SEEN["a private glob, by a module inside it, from elsewhere"]
+    vain = "fn first() { " + "".join(f"crate::m::nothing{i}(); " for i in range(60)) + "}\n"
+    source = f"mod before;\nmod deep {{ pub fn go() -> u8 {{ 1 }} }}\nmod near {{ pub fn go() -> u16 {{ 2 }} }}\n{shape}\nfn main() {{}}\n"
+    first = {"Cargo.toml": MANIFEST, "src/main.rs": source, "src/before.rs": vain}
+
+    def less(repo: Repo) -> None:
+        repo.write("src/before.rs", "fn first() {}\n")
+
+    def more(repo: Repo) -> None:
+        repo.write("src/before.rs", vain)
+
+    for step in run_replay(tmp_path, [("less", less), ("more", more)], initial_files=first):
+        assert (step.strict, step.db_diff) == ([], ""), step.name
+        assert {e.target_id.split(":")[1] for e in step.full.get_edges(edge_type=EdgeType.CALLS)} == {"near.go"}, step.name

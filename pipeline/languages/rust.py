@@ -118,6 +118,7 @@ class Module:
     own_uses: list[Use] = field(default_factory=list)  # and the `use`s beside them
     gates: tuple[str, ...] = ()  # the `cfg`s of its declaration and of its file
     doubles: dict[str, list[Module]] = field(default_factory=dict)  # name -> the modules declared under it beside the one in `children`
+    is_shared: bool = False  # its file has a further `mod` line, often in another crate; ``crate`` and ``path`` are of the first
 
     def named(self, name: str) -> list[Module]:
         """The modules declared in this one under a name: more than one where a `cfg` picks the file."""
@@ -203,6 +204,7 @@ class Item:
     for_outside: bool = False  # traits: one of its impls is for a type of another crate or for a type parameter
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     scope: tuple[str, ...] | None = None  # not `pub`: the module that sees it, with all below, relative to the crate root
+    maybe_pub: bool = False  # a macro writes it, or gets its words, and nobody says whether it has a `pub` then
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     is_macro: bool = False  # functions of a crate of macros: `#[proc_macro]`, `#[proc_macro_attribute]`, `#[proc_macro_derive(..)]`
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
@@ -576,6 +578,7 @@ class RustPlugin(BaseLanguagePlugin):
                     if child.module is not None:
                         # A test can include a library source again with #[path]. Bind it without parsing it twice.
                         parent.children.setdefault(name, child.module)
+                        child.module.is_shared = True
                         continue
                     mod = Module(crate, (*parent.path, name), child.path, parent, cfg=(*parent.cfg, *cfgs),
                                  macro_use=macro_use, gates=cfgs)
@@ -1169,6 +1172,28 @@ def _gates_of(target: tuple) -> tuple[str, ...]:
     return target[1].gates if target[0] != "external" else ()
 
 
+def _around_both(asker: Module, module: Module) -> Module:
+    """Who asks behind a glob of ``module``. A glob brings in what can be seen from where it stands, and its asker has to see it, too (Rust
+    Reference, use declarations): what both see is what the nearest module around both sees. In another crate that is what is public."""
+    around = asker.real
+    if around.crate is module.crate:
+        while around.parent is not None and around.path != module.path[: len(around.path)]:
+            around = around.parent
+    return around
+
+
+def _in_a_shared_file(module: Module | None) -> bool:
+    """Whether several `mod` lines bring in the file of a module, `tests/common/mod.rs`, or one around it. Who sees what is not `pub` there is
+    known for the first line alone, so nothing is left out for it."""
+    while module is not None and not module.is_shared:
+        module = module.parent
+    return module is not None
+
+
+def _home(found: tuple) -> Module | None:
+    return found[1].module if found[0] == "item" else found[1].parent if found[0] == "module" else None
+
+
 class _UsesOf(NamedTuple):
     named: dict[str, list[Use]]
     globs: list[Use]
@@ -1488,7 +1513,10 @@ class Resolver:
         found: list[tuple[tuple, Item | Module | Use]] = []
         if self.only_built and not self.fits(self.asked_by[1], (module.crate.package, (*module.cfg, *module.gates))):
             return None
-        pick = next(iter(module.items.get(name + macro) or ()), None) if macro else self._pick(self._built(module.items.get(name) or [], module.crate), ns)
+        items = self._built(module.items.get(name) or [], module.crate) if not macro else []
+        if len(items) > 1:  # a private one beside a `pub` one, each under a `cfg`
+            items = [item for item in items if self._sees(item, requester)] or items
+        pick = next(iter(module.items.get(name + macro) or ()), None) if macro else self._pick(items, ns)
         if pick is not None:
             found.append((("item", pick), pick))
             if pick.kind in ("const", "static"):  # `static LOG: File` beside `static LOG: Pipe`, each under a `cfg`
@@ -1514,8 +1542,9 @@ class Resolver:
             before = len(found)
             t = yield from self._path(use.module, use.path, ns="type")
             if t is not None and t[0] == "module":
-                member = yield t[1], name, requester, macro, ns
-                if member is not None:
+                around = requester if _in_a_shared_file(module) else _around_both(requester, module)
+                member = yield t[1], name, around, macro, ns
+                if member is not None and (_in_a_shared_file(_home(member)) or self._may_see(t[1], member, name, around)):
                     found.append((member, use))
             elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                 found.append((("variant", t[1], name), use))
@@ -1544,9 +1573,8 @@ class Resolver:
         A module of N globs and N files that each name something from another one took N steps a name. To read it all at once can cost more than it
         saves: a thousand files that bring in one prelude would each keep its names. So no more is read than was asked in vain, and where that is
         not enough, it is tried again after twice as many. It is asked apart from the question that is open, which has no answer yet: for that one
-        `mod shapes` beside a crate `shapes` would be the crate. A glob brings in what can be seen from where it stands (Rust Reference, use
-        declarations)."""
-        met, cfgs, left = self.met, self.cfgs, globs.in_vain
+        `mod shapes` beside a crate `shapes` would be the crate. What this module cannot see is not asked behind them (`_around_both`)."""
+        met, cfgs, left, is_shared = self.met, self.cfgs, globs.in_vain, _in_a_shared_file(module)
         of_name: dict[str, list[int]] = defaultdict(list)
         always: list[int] = []
         self.met, self._is_looking = {}, True
@@ -1564,7 +1592,7 @@ class Resolver:
                         seen.add(id(target[1]))
                         brought_in = self._uses_of(target[1])
                         names = {name.rstrip("!#") for name in target[1].items} | target[1].children.keys() | brought_in.named.keys()
-                        todo += [further for further in brought_in.globs if further.visible_from(module)]
+                        todo += [further for further in brought_in.globs if is_shared or further.visible_from(module)]
                     elif target[0] == "item" and target[1].kind == "enum":
                         names = {*target[1].variants}
                     left -= 1 + len(names)
@@ -1637,9 +1665,13 @@ class Resolver:
         return self._of_globs(name, requester.crate, every)
 
     @staticmethod
-    def _may_see(within: Module, found: tuple, name: str, requester: Module) -> bool:
+    def _sees(item: Item, requester: Module) -> bool:
+        """Whether an item can be seen from a module. A `macro_rules!` has no `pub`: where a path to it holds, its `use` says."""
+        return item.scope is None or item.maybe_pub or item.kind == "macro" or item.module.lets_see(item.scope, requester)
+
+    def _may_see(self, within: Module, found: tuple, name: str, requester: Module) -> bool:
         if found[0] == "item":
-            return found[1].scope is None or found[1].module.lets_see(found[1].scope, requester)
+            return self._sees(found[1], requester)
         if found[0] == "module" and any(child is found[1] for child in within.named(name)):
             return name in within.public_children or within.lets_see(within.child_scopes.get(name, ()), requester)
         return True
@@ -1733,6 +1765,7 @@ class _Emitter:
         node_id, qual = self.ids.add(symbol, kind, qual)
         if item is not None:
             item.scope = self._scope(decl, item.module)
+            item.maybe_pub = "macro_generated" in meta or self.rf.macro_at(decl.start_byte) is not None
         attrs, doc = self._leading(decl)
         if item is not None:
             item.gates = _gates(attrs)
@@ -2024,8 +2057,9 @@ class _Emitter:
         node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
                          qual=self._q(module, prefix, f"{name}"), decl=decl, parent_id=parent_id,
                          is_test=is_test or test, meta=meta, item=item, params=params, is_async=is_async)
-        if generated:
+        if generated:  # what the macro writes is read: its `pub` is known
             reader._signature(signature, item, {})
+            item.scope, item.maybe_pub = reader._scope(signature, module), False
         module.items[name].append(item)
         self._body(node.id, inv)
 
