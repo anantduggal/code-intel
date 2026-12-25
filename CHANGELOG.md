@@ -1365,6 +1365,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **You edit Go, and the next answer has it.** A question on the command line, in the explorer or from an agent now waits for the update after a Go edit, as it
+  does for Python, TypeScript and JavaScript. Before, it answered from the last build and named the file that had changed. The update takes
+  about as long as in these languages: under a second for gin, two for caddy, three to five for GitHub's CLI (18,700 symbols).
 - **A line more in `go.mod` no longer builds all of Go anew.** After `go get`, an update of GitHub's CLI took 14 seconds, whatever the line said. Now Go
   asks its settings again and takes over all that has the same answers: for a module that no file imports, no Go file is read. Another name of the module,
   another version of one that is imported, another Go release or a `vendor` folder still bring what they change.
