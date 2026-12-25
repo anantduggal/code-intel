@@ -50,6 +50,7 @@ class Instance(NamedTuple):
     of: Any  # the class
     made_in: str = ""
     made_by: Any | None = None  # the ``new``, in the file *made_in*; None for ``this``
+    is_known: bool = True  # not so where a function gives it back: it may be another one each time
 
 
 class TsIndex:
@@ -226,13 +227,31 @@ class TsIndex:
             return self._defined_by(module, name, hops + 1)
         return self._method(file_path, holder, name, hops=hops + 1)
 
+    def run_for(self, file_path: str, node: Any) -> tuple[str, Any, Any | None] | None:
+        """(file, function, what it is asked of) of the function of the project that a call runs, or that runs where a member is read like a field."""
+        call = node.child_by_field_name("function") if node.type == "call_expression" else None
+        callee = unwrap_expression(call) if call is not None else node
+        holder = unwrap_expression(callee.child_by_field_name("object")) if callee.type == "member_expression" else None
+        if call is not None:
+            found = self.definition(file_path, callee)
+        elif holder is not None and self.place_of(file_path, node) is None and self._whole_module(file_path, holder) is None:
+            found = self._method(file_path, holder, tsast.txt(node.child_by_field_name("property")), "get")
+        else:
+            return None
+        return (*found, holder) if found is not None and found[1].type in FUNCTIONS else None
+
     def may_be_ours(self, file_path: str, callee: Any) -> bool:
-        """Whether a function or a class of the project may be called so, by the name alone. A quick no for most calls: ``expect(app)``."""
+        """Whether a function or a class of the project may be called so, by its name alone, or by a module that it is taken of, for one may have no
+        name there: ``exports.attach = (app) => ..``. A quick no for most calls: ``expect(app)``."""
         name = tsast.txt(callee.child_by_field_name("property") if callee.type == "member_expression" else callee)
         if callee.type not in (*NAMES, "member_expression") or name in self._called_so or name in self._declared_in(file_path):
             return True
-        binding = self.module(file_path).bindings.get(name)
-        return binding is not None and self.ctx.ts_module_file(binding.module, file_path) is not None
+        root = callee
+        while root is not None and root.type == "member_expression":
+            root = unwrap_expression(root.child_by_field_name("object"))
+        binding = self.module(file_path).bindings.get(tsast.txt(root)) if root is not None and root.type in NAMES else None
+        required = tsast._require_of(root) if binding is None else binding.module
+        return required is not None and self.ctx.ts_module_file(required, file_path) is not None
 
     @functools.cached_property
     def _called_so(self) -> frozenset[str]:
@@ -381,18 +400,19 @@ class TsIndex:
             return self._instances[place]
         was_cut, self._cut = self._cut, False
         self._asking.add(node.id)
-        ways, seen, found = [(file_path, node)], set[int](), None
+        ways, seen, found = [(file_path, node, True)], set[int](), None
         while ways:
-            at, value = ways.pop()
+            at, value, is_known = ways.pop()
             value = unwrap_expression(value)
             if value is None or value.id in seen or len(seen) > _MAX_HOPS:
                 continue
             seen.add(value.id)
             if value.type == "new_expression":
                 made = self.definition(at, value.child_by_field_name("constructor"))
-                found = Instance(*made, at, value) if made is not None and made[1].type in CLASSES else None
+                found = Instance(*made, at, value, is_known) if made is not None and made[1].type in CLASSES else None
                 break
-            ways += self.made_of(at, value)
+            is_known = is_known and self.run_for(at, value) is None
+            ways += [(*way, is_known) for way in self.made_of(at, value)]
         self._asking.discard(node.id)
         if place is not None and not self._cut:  # else it hangs on what was asked first
             self._instances[place] = found
@@ -718,6 +738,12 @@ def class_around(node: Any) -> Any | None:
             return None
         around = around.parent
     return around
+
+
+def is_of_an_object(node: Any) -> bool:
+    """Whether an expression is a member of ``this`` where that is an object, and not the class itself."""
+    holder = node.child_by_field_name("object") if node.type == "member_expression" else None
+    return holder is not None and holder.type == "this" and not _is_of_the_class(holder)
 
 
 def _is_of_the_class(this: Any) -> bool:

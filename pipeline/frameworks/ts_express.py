@@ -28,8 +28,8 @@ from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.route_match import ANY
-from pipeline.frameworks.tsindex import LANG, class_around, ts_index
-from pipeline.ts_scopes import binder, parameters
+from pipeline.frameworks.tsindex import LANG, Instance, class_around, is_of_an_object, ts_index
+from pipeline.ts_scopes import FUNCTIONS, binder, in_one_case_only, parameters
 from pipeline.ts_texts import NAMES, may_have, member
 
 _PACKAGES = ("express", "hono", "koa-router", "@koa/router", "fastify")
@@ -72,7 +72,7 @@ _GIVE_THE_APP_BACK = frozenset(
 #: What Fastify runs around a handler, one function or a list of them: https://fastify.dev/docs/latest/Reference/Routes/#options
 _HOOKS = ("onRequest", "preParsing", "preValidation", "preHandler", "preSerialization", "onSend", "onResponse", "onError")
 _MOUNT = frozenset({"route", "use"})  # the methods that put one app on another, behind a path
-_READS = frozenset({*_VERBS, *_MOUNT, "register"})  # those that are read
+_READS = frozenset({*_VERBS, *_MOUNT, "register", "listen"})  # those that are read
 _MAY_BE_ONE = frozenset(
     {*NAMES, "member_expression", "call_expression", "new_expression", "await_expression", "ternary_expression", "binary_expression"}
 )
@@ -121,6 +121,7 @@ class _FileScan:
     asked: set[str] = field(default_factory=set)  # those of them that are being asked for now
     behind: dict[int, Any] = field(default_factory=dict)  # a call -> what it gives back: a chain of routes is gone along once
     makers: dict[str, Any] = field(default_factory=dict)  # an object -> the expression that makes it
+    astray: set[str] = field(default_factory=set)  # those that stand for the app of an object that nobody knows: their front is open
     copies: dict[tuple[str, int], tuple[_App, Obj]] = field(default_factory=dict)  # a call of a function that makes an app at each call, or
     # (field, a class or a ``new``) of a class that does -> the one that it gives, and the one that stands in the code: ``const app = createApp()``
     routes: dict[Obj, list[_Route]] = field(default_factory=lambda: defaultdict(list))
@@ -128,6 +129,7 @@ class _FileScan:
     installs: list[tuple[Any, int]] = field(default_factory=list)  # (callee expr, arg index)
     middleware: list[Any] = field(default_factory=list)  # handler expressions passed to use()
     apps: set[str] = field(default_factory=set)  # objects made by express() / Fastify() / new Hono(): served at /
+    started: set[Obj] = field(default_factory=set)  # those that code of the file starts: ``app.listen(80)``
     bases: set[int] = field(default_factory=set)  # the lines of the calls that set a base path
     path_texts: set[tuple[int, str, int]] = field(default_factory=set)  # the paths and prefixes with their line, and that of the call
 
@@ -324,7 +326,9 @@ class ExpressPlugin(BaseFrameworkPlugin):
         """One step of ``_object_of``: asks what another (file, expression) stands for, is sent the answer, and returns its own."""
         app = yield from self._at_its_place(ctx, scans, fp, expr)
         one = _given_back(scans[fp], expr)
-        return self._as_its_own(ctx, scans, fp, one, app) if app is not None and one.type == "member_expression" else app
+        if app is None or one.type != "member_expression":
+            return app
+        return self._of_the_object(ctx, scans, fp, one, app, ts_index(ctx).instance_of(fp, tsast.unwrap(one.child_by_field_name("object"))))
 
     def _at_its_place(self, ctx: FrameworkCtx, scans: dict[str, _FileScan], fp: str, expr: Any) -> _Question:
         if fp not in scans:
@@ -370,15 +374,18 @@ class ExpressPlugin(BaseFrameworkPlugin):
             line = one.start_point[0] + 1
             scan.bases.add(line)
             return _App(before.of, before.under(self._paths(ctx, fp, scan, line, call.args[0])[0]))
-        found, is_unread = dict[_App, None](), False
+        found, is_unread = dict[_App, tuple[str, Any]](), False
         for at, value in ts_index(ctx).made_of(fp, one):
             app = yield self._argument(ctx, scans, fp, one, at, value)
             if app is not None and app != itself:
-                found[app] = None
-            is_unread |= app is None and value.type in _MAY_BE_ONE and tsast.txt(value) != "undefined"
+                found[app] = at, value
+            is_unread |= app is None and value.type in (*_MAY_BE_ONE, "subscript_expression") and tsast.txt(value) != "undefined"
         if all(app.of == itself.of for app in found):
             return None
-        return self._made_by_a_call(ctx, scans, fp, one, next(iter(found))) if len(found) == 1 and not is_unread else _App(_NOBODY)
+        if len(found) > 1 or is_unread:
+            return _App(_NOBODY)
+        app, way = next(iter(found.items()))
+        return self._given_by(ctx, scans, fp, one, *way, app)
 
     @staticmethod
     def _argument(ctx: FrameworkCtx, scans: dict[str, _FileScan], fp: str, one: Any, at: str, value: Any) -> tuple[str, Any]:
@@ -398,26 +405,41 @@ class ExpressPlugin(BaseFrameworkPlugin):
         nth = names.index(tsast.txt(given)) if tsast.txt(given) in names else len(call.args)
         return (fp, call.args[nth]) if nth < len(call.args) else (at, value)
 
-    def _made_by_a_call(self, ctx: FrameworkCtx, scans: dict[str, _FileScan], fp: str, one: Any, app: _App) -> _App:
-        """What a call gives: an app of its own where the function makes one at each call, else the one that stands elsewhere."""
-        call = tsast.as_call(one)
-        made_by = ts_index(ctx).definition(fp, call.callee) if call is not None and call.node.type == "call_expression" else None
-        maker = scans[app.of[0]].makers.get(app.of[1]) if made_by is not None and made_by[0] == app.of[0] else None
-        if call is None or made_by is None or maker is None or not made_by[1].start_byte <= maker.start_byte < made_by[1].end_byte:
+    def _given_by(self, ctx: FrameworkCtx, scans: dict[str, _FileScan], fp: str, one: Any, at: str, value: Any, app: _App) -> _App:
+        """What a call or a getter gives, where its function gives *app* back as *value*. What the function makes is new each time; but what it makes in
+        some cases only, ``if (!this.app) this.app = express()``, is the one that stands there: in a variable, or in a field of the object that it
+        is asked of."""
+        idx = ts_index(ctx)
+        run = idx.run_for(fp, one)
+        if run is None or app.of == _NOBODY:
             return app
-        if _is_kept(maker, made_by[1], ts_index(ctx).binds(made_by[0])):  # ``if (!app) app = express()``: the same at each call
-            return app
-        return self._copy(scans, fp, ("", call.node.id), app, call.node)
+        file, function, holder = run
+        maker = scans[app.of[0]].makers.get(app.of[1])
+        is_made_here = maker is not None and app.of[0] == file and function.start_byte <= maker.start_byte < function.end_byte
+        put = _put_outside(maker, function, idx.binds(file)) if is_made_here else None
+        into = tsast.unwrap(put.child_by_field_name("left")) if put is not None else None
+        if is_made_here and (put is None or not (maker is None or in_one_case_only(maker) or _may_be_left(function, put))):
+            return self._copy(scans, fp, ("", one.id), app, one)
+        for field_of_this in (_given_back(scans[at], value) if at in scans else tsast.unwrap(value), into):
+            if field_of_this is not None and is_of_an_object(field_of_this):
+                held = idx.instance_of(fp, holder) if holder is not None else None
+                return self._of_the_object(ctx, scans, file, field_of_this, app, held)
+        return app
 
-    def _as_its_own(self, ctx: FrameworkCtx, scans: dict[str, _FileScan], fp: str, one: Any, app: _App) -> _App:
-        """An app that a class makes for each of its objects, as it is there: one for each class that inherits it, and for each instance. ``class
-        Orders extends Routes`` and ``class Bills extends Routes`` both set theirs on a ``this.router`` that ``Routes`` makes."""
-        idx, name = ts_index(ctx), tsast.txt(one.child_by_field_name("property"))
-        place, held = idx.place_of(fp, one), idx.instance_of(fp, tsast.unwrap(one.child_by_field_name("object")))
+    def _of_the_object(
+        self, ctx: FrameworkCtx, scans: dict[str, _FileScan], fp: str, member_of_it: Any, app: _App, held: Instance | None
+    ) -> _App:
+        """The app that an object has in a field, where its class makes one for each: ``class Orders extends Routes`` and ``class Bills extends
+        Routes`` both set theirs on a ``this.router`` that ``Routes`` makes, and so may two instances of one. Of an object that nobody knows,
+        ``makePart().router``, it is one that nobody can tell from the others."""
+        place, name = ts_index(ctx).place_of(fp, member_of_it), tsast.txt(member_of_it.child_by_field_name("property"))
         maker = scans[app.of[0]].makers.get(app.of[1]) if app.of != _NOBODY else None
         made_in = class_around(maker) if maker is not None else None
-        if place is None or held is None or made_in is None or made_in.id != place[2]:  # it was handed one
+        if place is None or made_in is None or made_in.id != place[2]:  # it was handed one
             return app
+        if held is None or not held.is_known:
+            scans[app.of[0]].astray.add(app.of[1])
+            return _App(_NOBODY)
         if held.of.id != made_in.id:
             app = self._copy(scans, held.file, (name, held.of.id), app, maker)
         return self._copy(scans, held.made_in, (name, held.made_by.id), app, held.made_by) if held.made_by is not None else app
@@ -477,6 +499,9 @@ class ExpressPlugin(BaseFrameworkPlugin):
             return
         if method in _MOUNT and call.args and (app is not None or len(call.args) >= 2):
             self._read_mount(ctx, scans, fp, app, call, line)
+            return
+        if app is not None and method == "listen":
+            scan.started.add(app.of)
             return
         if app is not None and method == "register" and call.args:  # Fastify: register(plugin, { prefix })
             prefix = self._prefix_of(ctx, fp, scan, line, call.args[1]) if len(call.args) > 1 else ""
@@ -577,23 +602,47 @@ class ExpressPlugin(BaseFrameworkPlugin):
         scans = self._scans(ctx)
         children: dict[Obj, list[tuple[str, Obj, str]]] = defaultdict(list)
         mounted: dict[Obj, bool] = {}  # -> whether only tests mount it
+        put, handed = (
+            defaultdict[Obj, list[tuple[Obj, str]]](list),
+            defaultdict[Obj, list[tuple[Obj, str]]](list),
+        )  # by a mount, to a parameter
         for fp, scan in [*scans.items()]:  # who asks for a child may come to a file that none was asked for
             for parent, prefix, expr, _line in scan.mounts:
                 child = self._child_obj(ctx, fp, scans, expr)
                 if child is not None and child != parent:
                     children[parent].append((prefix, child, ctx.loaded_by_tests(fp)))
                     mounted[child] = mounted.get(child, True) and bool(ctx.loaded_by_tests(fp))
+                    (handed if isinstance(expr, tuple) else put)[child].append((parent, ctx.loaded_by_tests(fp)))
+        # who hands an app to a function that puts what it is given on another one, ``add(server, "/orders", orders)``, has it put there
+        todo = [child for child in put if child in handed]
+        while todo:
+            for given, test in handed.pop(todo.pop(), ()):
+                children[_NOBODY].append(("", given, test))
+                mounted[given] = mounted.get(given, True) and bool(test)
+                todo += [given] if given in handed else []
+        for fp, scan in scans.items():
+            for name in scan.astray:
+                children[_NOBODY].append(("", (fp, name), ctx.loaded_by_tests(fp)))
+                mounted.setdefault((fp, name), bool(ctx.loaded_by_tests(fp)))
         copies: dict[Obj, list[Obj]] = defaultdict(list)
         for scan in scans.values():
             for copy, inner in scan.copies.values():
                 copies[inner].append(copy.of)
+        started = {of for scan in scans.values() for of in scan.started}
+        todo = [*started]
+        while todo:  # what the code of a class starts is each of its objects
+            started |= {*(more := [copy for copy in copies.get(todo.pop(), ()) if copy not in started])}
+            todo += more
+        # one of several that the same code makes, for an object or a call, is no server because nobody is seen to mount it
+        may_be_any = {copy for its_own in copies.values() for copy in its_own} - started
+        may_be_any |= {(fp, o) for fp, scan in scans.items() for o, made_by in scan.makers.items() if _is_a_field(made_by)} - started
         grew = True
         while (
             grew
         ):  # where one of them is mounted, what is set in the function or the class is served wherever they are; that may be a copy, too
             grew = False
             for inner, its_own in [*copies.items()]:
-                if any(copy in mounted for copy in its_own):
+                if any(copy in mounted or copy in started for copy in its_own):
                     mounted[inner] = mounted.get(inner, True) and all(mounted.get(copy, False) for copy in its_own)
                     for copy in its_own:
                         children[copy].append(("", inner, ""))
@@ -609,7 +658,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
             if o not in mounted or (is_app and mounted[o] and not ctx.test(o[0])):
                 # an app, or anything with routes or mounts that nothing mounts: served at "/" (a bare Router() is likely mounted
                 # somewhere this pass cannot see, and so is an app that only tests are seen to mount: its paths are marked)
-                (of_tests if test else queue).append((o, "", not is_app or o in mounted, test))
+                (of_tests if test else queue).append((o, "", not is_app or o in mounted or o in may_be_any, test))
         queue.append((_NOBODY, "", True, ""))  # a test that sets or mounts something on it says so itself
         while queue or of_tests:
             o, pre, unknown, test = (queue or of_tests).popleft()
@@ -721,16 +770,43 @@ def _given_back(scan: _FileScan, expr: Any) -> Any:
     return one
 
 
-def _is_kept(maker: Any, function: Any, binds: Callable[[Any], Set[str]]) -> bool:
-    """Whether a function puts what it makes where it outlives the call: in a variable around it, or in a field."""
+def _put_outside(maker: Any, function: Any, binds: Callable[[Any], Set[str]]) -> Any | None:
+    """The assignment by which a function puts what it makes where it outlives the call: into a field, or a variable around the function."""
     at = maker
     while at.parent is not None and at != function:
         if at.parent.type == "assignment_expression" and at.parent.child_by_field_name("right") == at:
             into = tsast.unwrap(at.parent.child_by_field_name("left"))
             around = binder(into, tsast.txt(into), binds) if into is not None and into.type in NAMES else None
             if around is None or not function.start_byte <= around.start_byte < function.end_byte:
-                return True
+                return at.parent
         at = at.parent
+    return None
+
+
+def _is_a_field(maker: Any) -> bool:
+    """Whether what an expression makes goes into a field of each object of a class: ``app = express()`` in the class, ``this.app = express()``."""
+    at = maker
+    while at.parent is not None and at.parent.type not in FUNCTIONS and not at.parent.type.endswith(("_statement", "_block", "_body")):
+        if at.parent.type == "assignment_expression" and at.parent.child_by_field_name("right") == at:
+            into = tsast.unwrap(at.parent.child_by_field_name("left"))
+            if into is not None and is_of_an_object(into):
+                return True
+        if at.parent.type == "public_field_definition":
+            return all(c.type != "static" for c in at.parent.children)
+        at = at.parent
+    return False
+
+
+def _may_be_left(function: Any, node: Any) -> bool:
+    """Whether a function may give back before it comes to a place in it."""
+    todo = [function.child_by_field_name("body")]
+    while todo:
+        one = todo.pop()
+        if one is None or one.start_byte >= node.start_byte or one.type in FUNCTIONS:
+            continue
+        if one.type == "return_statement" and one.end_byte <= node.start_byte:
+            return True
+        todo += one.named_children
     return False
 
 
