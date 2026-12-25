@@ -430,14 +430,18 @@ def test_what_was_read_while_it_was_hidden_is_not_told_later(shop, monkeypatch, 
     assert all("Begins." in each and "MINE" not in each for each in said)
 
 
+#: Of a project in Rust, whose update no question waits for.
+CARGO = '[package]\nname = "till"\nversion = "0.1.0"\nedition = "2021"\n'
+
+
 @pytest.mark.parametrize("flag", FLAGS)
 def test_a_hidden_edit_of_the_settings_that_an_update_took_in_is_not_told_later(shop, monkeypatch, flag):
-    """Git sees the file again, and a question waits for no build here: the project has Go, too."""
+    """Git sees the file again, and a question waits for no build here: the project has Rust, too."""
     settings = '[project]\nname = "shop"\nversion = "1"\n\n[project.scripts]\nshop = "shop.app:begin"\n'
     shop.write("pyproject.toml", settings)
-    shop.write("go.mod", "module shop\n\ngo 1.22\n")
-    shop.write("till.go", "package shop\n\nfunc Open() int { return 1 }\n")
-    shop.commit("settings, and a till in Go")
+    shop.write("Cargo.toml", CARGO)
+    shop.write("src/lib.rs", "pub fn open() -> u32 {\n    1\n}\n")
+    shop.commit("settings, and a till in Rust")
     _run("build")
     shop.git("update-index", flag, "pyproject.toml")
     shop.write("pyproject.toml", settings + 'MINE = "shop.login:start"\n')
@@ -451,15 +455,15 @@ def test_a_hidden_edit_of_the_settings_that_an_update_took_in_is_not_told_later(
 
 
 def test_a_hidden_edit_that_waits_for_the_next_build_is_not_told_either(shop, monkeypatch):
-    """A question does not wait for the update of a Go file, so the graph has it as it was."""
-    shop.write("go.mod", "module shop\n\ngo 1.22\n")
-    shop.write("till.go", "package shop\n\n// Opens it.\nfunc Open() int { return 1 }\n")
+    """A question does not wait for the update of a Rust file, so the graph has it as it was."""
+    shop.write("Cargo.toml", CARGO)
+    shop.write("src/lib.rs", "/// Opens it.\npub fn open() -> u32 {\n    1\n}\n")
     shop.commit("a till")
-    shop.git("update-index", FLAGS[0], "till.go")
-    shop.write("till.go", "package shop\n\n// Opens it.\nfunc Open() int { return 1 }\n\nfunc MINEonly() int { return 2 }\n")
+    shop.git("update-index", FLAGS[0], "src/lib.rs")
+    shop.write("src/lib.rs", "/// Opens it.\npub fn open() -> u32 {\n    1\n}\n\npub fn mine_MINE() -> u32 {\n    2\n}\n")
     _run("build")
-    shop.git("update-index", "--no-skip-worktree", "till.go")
-    shop.write("till.go", "package shop\n\n// Opens it.\nfunc Open() int { return 3 }\n")
+    shop.git("update-index", "--no-skip-worktree", "src/lib.rs")
+    shop.write("src/lib.rs", "/// Opens it.\npub fn open() -> u32 {\n    3\n}\n")
     (said,) = _answers(monkeypatch, lambda: None)
     assert '"Open' in said.replace("\\", "") and "MINE" not in said
 

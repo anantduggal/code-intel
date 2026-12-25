@@ -9,7 +9,7 @@ Security
   use, the others with a key or such an option. Now they work from git's version of the file, on a second graph that is made for that run. A
   build with `--enrich` also takes back the comments of such an edit that it uploaded before, and `docs` drops an old summary of a page that
   covers such a file.
-  One way is still open: beside a language whose update takes long (Go, for example) a question can take a hidden change of a settings file such
+  One way is still open: beside a language whose update takes long (Rust, for example) a question can take a hidden change of a settings file such
   as `pyproject.toml` into the graph without a note of it, and then the name of a script in it, say, is still handed on.
   If a password stood in such an edit: change it, run `code-intel docs` again, and look through the pages, reports and summaries that you have
   already committed or posted. Nothing can take those back for you.
