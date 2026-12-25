@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`review` no longer takes the import of a module for a use of a function of the same name.** `from app import rate` loads `app/rate.py`. When the
+  function `rate` in it went and a file used something else of the module, `rate.OLD`, the review warned that the file still uses `rate`.
 - **A TypeScript type that only has another name is no change for who calls the function.** `wrap(id: string)` that becomes `wrap(id: Id)` with
   `type Id = string` told every caller "the type of `id` changed", and an alias in the result "its return type changed". The two are read as
   types now, through aliases, what is given to their parameters and, for a parameter, interfaces, also from another file. What changed in the
