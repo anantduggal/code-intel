@@ -18,7 +18,7 @@ from code_intel.db import GraphStore
 from code_intel.skills import source
 from code_intel.skills.report import render
 from code_intel.skills.sites import OPEN_CLASSES, Hit, Sites, find_sites
-from code_intel.skills.source import LineView, Match, PythonView, Shape, receiver, search, use_shape, view_of
+from code_intel.skills.source import LineView, Match, PythonView, Shape, pieces, receiver, search, use_shape, view_of
 from code_intel.tests.graph_fixture import build_graph, build_python_graph
 
 FILES = {
@@ -632,6 +632,20 @@ def test_a_file_too_big_to_hold_gives_each_line_with_the_text_around(tmp_path: P
     (tmp_path / "data.js").write_text("é = 1\n" + "x" * 5_000 + " total(1) total(2)" + "y" * 5_000 + "\n\nsubtotal\ntotal")
     first, last = search(tmp_path, ["total"])
     assert (first.line, first.text[first.col :][:8], last.line, last.text) == (2, "total(1)", 5, "total") and len(first.text) < 2_000
+
+
+def test_a_piece_of_a_word_is_found_in_any_case_and_in_a_file_too_big_to_hold_as_in_a_small_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "data.js").write_text("İé = Orders\n\n/ORDERS/5 reorders, order\n" + "lastOrder" * 9)
+    found = pieces(tmp_path, ["order", "orders"])
+    assert [(m.line, m.text[m.col : m.col + len(m.name)]) for m in found[:3]] == [(1, "Order"), (1, "Orders"), (3, "ORDER")] and len(
+        found
+    ) == 16
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 10)
+    for bytes_at_one_time in (1, 7, 1_000):
+        monkeypatch.setattr(source, "_PART", bytes_at_one_time)
+        assert pieces(tmp_path, ["order", "orders"]) == found
 
 
 def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> None:
