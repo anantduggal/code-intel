@@ -87,6 +87,7 @@ from pipeline.py_imports import (
 )
 from pipeline.py_reaching import Reach, reaching
 from pipeline.py_variables import variable_id
+from pipeline.py_wrappers import hands_on
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
 from pipeline.used_values import OPEN_VALUES, link_used_values, open_values
@@ -2906,6 +2907,14 @@ def _name_in_scope(definition: SyntaxNode) -> tuple[int, str]:
     return around.start_byte if around is not None else 0, name_text(definition.child_by_field_name("name"))
 
 
+def _scope_around(definition: SyntaxNode) -> int:
+    """The class, function or module that a def belongs to, whatever branch it stands in."""
+    around = definition.parent
+    while around is not None and around.parent is not None and around.type not in ("function_definition", "class_definition"):
+        around = around.parent
+    return around.id if around is not None else 0
+
+
 def _returned_hint(value: Any, scope: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
     """The hint of one returned value: a name's in the def's scope (``self``: the class it is called on), else the
     value's own (``T(...)``, ``a.f(...)``, ``a.b``)."""
@@ -4068,6 +4077,8 @@ def _awaited_type(ann: str, full_name: Callable[[str], str | None]) -> str | Non
 
 #: What makes a generator function one whose calls a ``with`` statement can enter (the documentation of ``contextlib``).
 _MAKE_MANAGERS = frozenset({"contextlib.contextmanager", "contextlib.asynccontextmanager"})
+#: https://docs.python.org/3/library/contextlib.html#contextlib.ContextDecorator
+_OVER_A_DEF = frozenset({"contextlib.ContextDecorator", "contextlib.AsyncContextDecorator"})
 #: Types of a value that gives its first argument when it is entered (the documentation of ``contextlib`` and ``typing``).
 _MANAGERS = frozenset({
     "contextlib.AbstractContextManager", "contextlib.AbstractAsyncContextManager", "typing.ContextManager", "typing.AsyncContextManager",
@@ -4227,6 +4238,7 @@ class _ClassResolver:
         self._assigned_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._returned_cache: dict[tuple[str, str | None], _Kept] = {}
         self._yielded_cache: dict[tuple[str, str | None], _Kept] = {}
+        self._handed_on_cache: dict[str, _Kept] = {}
         self._exact_cache: dict[tuple[str, str | None, _Exact], _Kept] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
         self._import_names: dict[str, frozenset[str]] = {}
@@ -5937,10 +5949,109 @@ class _ClassResolver:
 
     def _return_type(self, fn: Node) -> str | None:
         """``fn``'s return annotation, its classes named as the scope of the ``def`` sees them."""
+        self._doubt_what_wraps(fn)
         if fn.id not in self._return_types:
             ret = (fn.metadata or {}).get("return_type")
             self._return_types[fn.id] = self.own_imports.placed(names_in_full(self.graph, ret, fn), fn, inside=False) if ret else None
         return self._return_types[fn.id]
+
+    def _doubt_what_wraps(self, fn: Node) -> None:
+        """What ``fn`` says of its result is no more than possible under a decorator of the project that may give something else."""
+        if fn.decorators and not self._memo(self._handed_on_cache, fn.id, True, self._is_handed_on, fn):
+            self.ways.unsure = True
+
+    def _is_handed_on(self, fn: Node) -> bool:
+        """Whether each decorator of the project hands on what ``fn`` gives (``py_wrappers``). One from outside is taken to."""
+        self._note(fn.file_path)
+        written = self._defs(fn.file_path).get(fn.start_line or 0)
+        around = written.parent if written is not None else None
+        for each in around.children if around is not None and around.type == "decorated_definition" else ():
+            expr = _unparenthesized(each.named_children[0]) if each.type == "decorator" and each.named_children else None
+            called = expr is not None and expr.type == "call"
+            name = name_text(expr.child_by_field_name("function") if called else expr) if expr is not None else ""
+            if expr is None or name.rpartition(".")[2] in _PROPERTY_DECORATORS or not all(part.isidentifier() for part in name.split(".")):
+                continue
+            if self.fixtures.makes_fixtures(fn.file_path, name):  # a test gets what the def gives, and calls nothing
+                continue
+            layer = _decorator_result_hint(expr)
+            if layer is not None and self._gives_back(layer, fn.file_path, None, None, 0):
+                continue
+            if not self._decorator_hands_on(name, int(called), fn.file_path):
+                return False
+        return True
+
+    def _decorator_hands_on(self, name: str, calls: int, path: str, depth: int = 0) -> bool:
+        """Whether what ``name`` is in a file, called so many times (``@d``, ``@d(1)``), hands on what the def that it is given gives. A value
+        is read by what it was set to: ``d = Swap()``, ``d = factory(1)``. One from outside is taken to hand it on."""
+        cls, made, _ = self._callee("call_attr" if "." in name else "constructor", name, path, None, None, 0)
+        if cls is None and made is None:
+            starred = self.graph.get_node(self.star_member(path, name) or "") if "." not in name else None
+            if starred is not None and starred.kind in (NodeKind.CLASS, NodeKind.FUNCTION):
+                cls, made = (starred.id, None) if starred.kind == NodeKind.CLASS else (None, starred)
+        if cls is None and made is None and (held := self._held_in_a_module(path, name)) is not None:
+            hint, module = held
+            if hint[0] in ("constructor", "call_attr"):
+                return depth < 4 and self._decorator_hands_on(hint[1], calls + 1, module, depth + 1)
+            if hint[0] == "classref":
+                return depth < 4 and self._decorator_hands_on(hint[1], calls, module, depth + 1)
+        if cls is None and made is None and "." in name:  # ``registry.add``: a method of an object of the project
+            made = self._method_of_what_is_held(path, *name.rsplit(".", 1))
+        if cls is None and made is None:
+            return True
+        if cls is not None:  # ``Timer()``: the object that it makes is called with the def
+            if calls == 0:
+                return False
+            made, calls = self._method(cls, "__call__"), calls - 1
+        if self._runs_it_as_it_is(made, cls, calls):
+            return True
+        if made is None or calls > 1 or (made.decorators and not self._memo(self._handed_on_cache, made.id, True, self._is_handed_on, made)):
+            return False
+        self._note(made.file_path)
+        said = functools.partial(self.outside_name, made.file_path)
+        bound = made.kind == NodeKind.METHOD and "@staticmethod" not in (made.decorators or ())
+        written = self._each_def_of(made)
+        return bool(written) and all(hands_on(func, said, called=calls == 1, bound=bound) for func in written)
+
+    def _held_in_a_module(self, path: str, name: str) -> tuple[tuple[str, str], str] | None:
+        """The hint of the value that a name of a file, or ``module.name``, has, and the module that sets it, through any number of imports."""
+        origin: tuple[str, str] | None = (path, name) if "." not in name else self._value_origin(path, name)
+        seen = set[tuple[str, str]]()
+        while origin is not None and origin not in seen:
+            last = origin
+            seen.add(origin)
+            for module, there in self._origins(origin):
+                if (hint := self.module_hints(module).get(there)) is not None:
+                    return hint, module
+                last = module, there
+            starred = self._star_source(*last)
+            origin = (starred, last[1]) if starred is not None else None
+        return None
+
+    def _method_of_what_is_held(self, path: str, holder: str, name: str) -> Node | None:
+        held = self._held_in_a_module(path, holder)
+        cls = self.from_hint(held[0], held[1], scope=self.module_hints(held[1])) if held is not None else None
+        return self._method(cls, name) if cls is not None else None
+
+    def _each_def_of(self, made: Node) -> list[SyntaxNode]:
+        """The ``def`` statements that can be this one, in the branches of an ``if`` or a ``try``; no overload, which nobody calls."""
+        defs = self._defs(made.file_path)
+        own = defs.get(made.start_line or 0)
+        if own is None or own.type != "function_definition":
+            return []
+        name, around = name_text(own.child_by_field_name("name")), _scope_around(own)
+        return [
+            each for each in defs.values()
+            if each.type == "function_definition" and name_text(each.child_by_field_name("name")) == name and _scope_around(each) == around
+            and not self._is_an_overload(each, made.file_path)
+        ]
+
+    def _runs_it_as_it_is(self, made: Node | None, cls: str | None, calls: int) -> bool:
+        """Whether a decorator is a context manager that ``contextlib`` lets stand over a def: what ``@contextmanager`` makes, when it is
+        called, and an object of a class below ``ContextDecorator`` that has no ``__call__`` of its own. It enters, runs the def and leaves."""
+        if made is not None or calls:
+            return made is not None and calls == 1 and self._makes_a_manager(made)
+        above = [self.graph.get_node(each) for each in self._lineage(cls)] if cls is not None else []
+        return any(self.outside_name(n.file_path, b) in _OVER_A_DEF for n in above if n is not None for b in (n.metadata or {}).get("base_classes") or ())
 
     def _return_text(self, fn: Node | None, file_path: str) -> tuple[str | None, str]:
         """(``fn``'s return annotation text, the file to read it in), or (None, ``file_path``)."""
@@ -6043,6 +6154,7 @@ class _ClassResolver:
     def _returned_hints(self, fn: Node, *, yields: bool = False) -> tuple[list[tuple[str, str] | None], dict[str, tuple[str, str]]]:
         """What each ``return`` of an unannotated def gives, *yields*: each ``yield``, too, and the scope to read it in; none where
         that can't be read."""
+        self._doubt_what_wraps(fn)
         func = self._defs(fn.file_path).get(fn.start_line) if fn.start_line is not None else None
         # without a decorator it is no fixture, and that is known without the list of all of them in the project
         yields = yields or (bool(fn.decorators) and self.fixtures.is_one(fn))

@@ -187,20 +187,20 @@ class Fixtures:
         """The name of a fixture, which its decorator can say: ``@pytest.fixture(name="cart")``; None for any other function."""
         for decorator in node.decorators or ():
             match = _DECORATOR.match(decorator)
-            if match is not None and self._makes_fixtures(node.file_path, match[1]):
+            if match is not None and self.makes_fixtures(node.file_path, match[1]):
                 call = _call(decorator) if match[2] else None
                 given = next((k.value for k in call.keywords if k.arg == "name"), None) if call is not None else None
                 return given.value if isinstance(given, ast.Constant) and isinstance(given.value, str) else node.name
         return None
 
-    def _makes_fixtures(self, path: str, dotted: str) -> bool:
+    def makes_fixtures(self, path: str, dotted: str) -> bool:
         """Whether a decorator is ``fixture`` of pytest or of a package beside it, by the imports of the file, or a variable that the file
         sets to it: ``module_fixture = pytest.fixture(scope="module")``."""
         origin = self._origin(path, dotted)
         if "." in origin:
             return origin.rsplit(".", 1)[1] in ("fixture", "yield_fixture")
         made = self._variables(path).get(origin) if self._may_set(path, origin) else None
-        return made is not None and made != dotted and "." in self._origin(path, made) and self._makes_fixtures(path, made)
+        return made is not None and made != dotted and "." in self._origin(path, made) and self.makes_fixtures(path, made)
 
     def _may_set(self, path: str, name: str) -> bool:
         """Whether a file can set the name: in its text it stands in front of a ``=``. A decorator that nobody imports is mostly the language's
