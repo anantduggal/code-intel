@@ -23,6 +23,7 @@ from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph
 from code_intel.for_others import for_others
 from code_intel.freshness.ask import from_the_code_as_it_is
 from code_intel.gitref import NO_COMMIT, target_branch
+from code_intel.mcp.formatting import with_values
 from pipeline.git_head import no_commit_yet
 
 if TYPE_CHECKING:
@@ -292,8 +293,9 @@ def _comment(
 
 
 def _footer(report: dict[str, Any], report_ms: int, built: str | None, note: str) -> str:
+    changed = with_values(f"{report['counts']['changed']} changed symbols", report.get("fields") or [])
     parts = (
-        f"code-intel · {report['counts']['changed']} changed symbols · {report_ms} ms",
+        f"code-intel · {changed} · {report_ms} ms",
         f"graph at `{built[:8]}`" if built else "graph from before the first commit" if built == "" else "",
         note,
         "updated in place on every push",

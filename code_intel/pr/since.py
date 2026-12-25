@@ -22,6 +22,7 @@ import re
 from collections.abc import Callable
 from typing import Any, TypedDict, cast
 
+from code_intel.mcp.formatting import field_label
 from code_intel.pr.markdown import _label, _n
 from code_intel.pr.review_post import checks_complete
 
@@ -37,6 +38,7 @@ class State(TypedDict):
     v: int
     head: str
     changed: list[str] | None  # short hashes of the changed symbols' ids
+    values: list[str] | None  # the same of the changed constants and variables; an older code-intel did not keep them
     callers: list[str] | None  # short hashes of the callers outside the diff
     findings: list[str] | None  # ids of the findings the comment shows
     affected: int | None
@@ -67,6 +69,7 @@ def state_of(report: dict[str, Any], head_sha: str | None) -> State:
         "v": VERSION,
         "head": (head_sha or "")[:12],
         "changed": _hashed_ids(report.get("changed")),
+        "values": _kept([_short_hash(field_label(entry)) for entry in _values(report)]),
         "callers": _hashed_ids(report.get("outside_callers")),
         "findings": _shown_finding_ids(report),
         "affected": (report.get("counts") or {}).get("affected"),
@@ -94,6 +97,7 @@ def read_state(body: str | None) -> State | None:
 _SHAPE: dict[str, tuple[type, ...]] = {
     "head": (str,),
     "changed": (list, type(None)),
+    "values": (list, type(None)),
     "callers": (list, type(None)),
     "findings": (list, type(None)),
     "affected": (int, type(None)),
@@ -140,6 +144,22 @@ def _added_phrase(added: list[dict[str, Any]]) -> list[str]:
     return [f"{_n(len(added), 'more changed symbol')} ({names})"]
 
 
+def _values(report: dict[str, Any]) -> list[dict[str, Any]]:
+    return [entry for entry in report.get("fields") or [] if not entry["class"]]
+
+
+def _changed_values(prev: State, cur: State, report: dict[str, Any]) -> Said:
+    before, now = prev.get("values"), cur["values"]
+    if before is None or now is None or not (before or now):
+        return False, []
+    names = [f"`{entry['name']}`" for entry in _values(report) if _short_hash(field_label(entry)) not in before]
+    listed = ", ".join(names[:3]) + (", …" if len(names) > 3 else "")
+    gone = len(set(before) - set(now))
+    return True, ([f"{_n(len(names), 'more changed value')} ({listed})"] if names else []) + (
+        [f"{_n(gone, 'value')} no longer changed"] if gone else []
+    )
+
+
 def _callers(prev: State, cur: State, _report: dict[str, Any]) -> Said:
     before, now = prev.get("callers"), cur["callers"]
     if before is None or now is None:
@@ -160,6 +180,7 @@ def _dependents(prev: State, cur: State, _report: dict[str, Any]) -> Said:
 _COMPARISONS: tuple[tuple[str, Callable[[State, State, dict[str, Any]], Said]], ...] = (
     ("findings", _findings),
     ("changed symbols", _changed),
+    ("changed values", _changed_values),
     ("callers", _callers),
     ("dependents", _dependents),
 )

@@ -16,6 +16,7 @@ Sections:
 - ``removed``: definitions the diff deletes that the graph no longer has or that code still uses: where that code breaks
   (``referenced_by``), where another definition of the name answers now (``rebound``; the symbols around both are in the
   tiers too, ``via`` REMOVED), and where the code does not settle it (``unclear``)
+- ``fields``: the fields of a class, and the constants and variables of a file, that changed: who sets and who reads them
 - ``notes``: what of the diff the sections above do not cover: a file that could not be read, code at module level
 """
 
@@ -28,7 +29,7 @@ from typing import Any
 
 from code_intel.advanced.graphview import MemoryView
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.advanced.tests_for import SelectedTest, Selector
+from code_intel.advanced.tests_for import SelectedTest, Selector, is_test_file
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
@@ -113,11 +114,15 @@ def build_report(
     change = read_change(adapter, repo, spec)
     changed, removed = change.changed, change.removed
     tiers, outside, importers = _affected(adapter, change, diffs, depth)
-    infos = node_infos(adapter, [c["id"] for c in changed])
+    read_by = sorted({user for f in change.fields for user in f.get("used_by", ())} - {c["id"] for c in changed})
+    infos = node_infos(adapter, [*(c["id"] for c in changed), *read_by])
     # One selection for the tests to run and every hub: each source file and test fact is read once, not per hub.
     selector = Selector(_selection_graph(adapter), roots={"": Path(repo)})  # graph paths are relative to the repo
     # Tests, though, may read a docstring: click prints it as help.
-    tests = tests_to_run(selector, [infos[c["id"]] for c in changed], diffs)
+    tests = tests_to_run(selector, [infos[c["id"]] for c in changed] + [infos[user] for user in read_by], diffs)
+    # A test without a name of its own (``test("base", () => ...)``) is its file to the graph.
+    reading = [ref["file_path"] for f in change.fields if not f["class"] for ref in (*(f["read_at"] or ()), *(f["set_at"] or ()))]
+    tests = list(dict.fromkeys([*tests, *(path for path in reading if is_test_file(path))]))
     dead, hubs = _dead_and_hubs(adapter, changed, infos, selector)
     files = _files(diffs)
     return {
