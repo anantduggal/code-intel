@@ -54,7 +54,14 @@ LONG = {
     "cases of a switch": ("function f(x) {}\nexport function g(a) { switch (a) {", "  case {i}: f({i}); break", "} }"),
     "children of a tag": ("function B() { return 1 }\nexport function C() { return <div>", "  <B a={{{i}}} />", "</div> }"),
     "names that a file exports": ("const b = 1", "const a{i} = {i}\nexport {{ a{i} as b{i} }}", ""),
+    "classes that are values": (ROW, "export const C{i} = class extends A {{ go() {{ return super.go() }} }}\nnew C{i}().go()", ""),
+    "classes that a function makes": (
+        ROW + "function mix(X) { return class extends X { go() {} } }",
+        "class C{i} extends mix(A) {{ go() {{}} }}\nnew C{i}().go()",
+        "",
+    ),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
+    "addresses in a function": ("export function send(url) {", "  let u{i} = url\n  u{i} += '/a{i}'\n  fetch(u{i})", "}"),
     "callbacks": (
         "import { useCallback } from 'react'",
         "export function C{i}() {{ const save = useCallback(() => {i}, []); return save }}",

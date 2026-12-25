@@ -10,7 +10,6 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
-from itertools import product
 
 _TOKEN = re.compile(r'\s*(r?#*"[^"]*"#*|[A-Za-z_]\w*|[(),=])')
 _ONE_VALUE = frozenset(
@@ -24,10 +23,10 @@ UNIX = frozenset(
     openbsd qnx qurt redox rtems solaris tvos visionos vita vxworks watchos
     """.split()
 )
-_MOST = 10  # options in one question; with more of them the answer is "may be"
+_MOST = 4_000  # steps for one question, after which the answer is "may be": ten options take 2,047 at most
 
 Option = tuple[str, str, str]  # whose it is ("" for the target's), its name, its value ("" for none)
-_Holds = Callable[[Mapping[Option, bool]], bool]
+_Holds = Callable[[Mapping[Option, bool]], bool | None]  # None: what the build is known to be does not say
 Gates = tuple[str, tuple[str, ...]]  # a package, and the `cfg(..)`s of something in it, all of which hold
 
 
@@ -35,15 +34,29 @@ def can_hold_together(one: Gates, other: Gates, features: Mapping[str, Mapping[s
     """Whether some build has both. ``features``: package -> feature -> those that it turns on."""
     if not one[1] or not other[1]:
         return True
-    read = [_read(package, gate) for package, gates in (one, other) for gate in gates]
-    options = sorted(set().union(*(options for _holds, options in read)))
-    if len(options) > _MOST:
-        return True
-    for values in product((True, False), repeat=len(options)):
-        build = dict(zip(options, values, strict=True))
-        if all(holds(build) for holds, _options in read) and _is_a_build(build, features):
+    steps = 0
+    read = sorted((_read(package, gate) for package, gates in (one, other) for gate in gates), key=lambda each: len(each[1]))
+
+    def some_build(known: dict[Option, bool]) -> bool:
+        """Whether a build that is all of this has both: one option more is settled at a time, and none after a `cfg` that is false already."""
+        nonlocal steps
+        steps += 1
+        if steps > _MOST:
             return True
-    return False
+        open_ones: frozenset[Option] = frozenset()
+        for holds, options in read:
+            if (answer := holds(known)) is False:
+                return False
+            if answer is None and not open_ones:
+                open_ones = options - known.keys()
+        if not _is_a_build(known, features):
+            return False
+        if not open_ones:
+            return True
+        option = min(open_ones)
+        return any(some_build({**known, option: value}) for value in (True, False))
+
+    return some_build({})
 
 
 def _is_a_build(build: Mapping[Option, bool], features: Mapping[str, Mapping[str, frozenset[str]]]) -> bool:
@@ -87,10 +100,10 @@ def _read(package: str, gate: str) -> tuple[_Holds, frozenset[Option]]:
                 parts.append(predicate())
             at += 1
             if name == "any":
-                return lambda build: any(part(build) for part in parts)
+                return lambda build: _one_of([part(build) for part in parts], True)
             if name == "not":
-                return lambda build: not all(part(build) for part in parts)
-            return lambda build: all(part(build) for part in parts)  # `all`, and the `cfg` itself
+                return lambda build: None if (all_of := _one_of([part(build) for part in parts], False)) is None else not all_of
+            return lambda build: _one_of([part(build) for part in parts], False)  # `all`, and the `cfg` itself
         value = ""
         if tokens[at : at + 1] == ["="]:
             value = _QUOTES.sub("", tokens[at + 1]) if at + 1 < len(tokens) else ""
@@ -101,9 +114,14 @@ def _read(package: str, gate: str) -> tuple[_Holds, frozenset[Option]]:
             return lambda _build: name == "true"
         option = ("" if name.startswith("target_") or name == "panic" else package, name, value)
         options.add(option)
-        return lambda build: build[option]
+        return lambda build: build.get(option)
 
     return predicate(), frozenset(options)
+
+
+def _one_of(answers: list[bool | None], settles: bool) -> bool | None:
+    """What `any` (one that is true settles it) or `all` (one that is false) is, as far as its parts are known."""
+    return settles if settles in answers else None if None in answers else not settles
 
 
 def features_of(table: object) -> dict[str, frozenset[str]]:

@@ -104,6 +104,21 @@ def _by_rule(report, rule: str):
     return [f for f in report.findings if f.rule == rule]
 
 
+@pytest.mark.parametrize("line", [*(f"# one {c} two" for c in "\f\v\x1c\x1d\x1e\x85\u2028\u2029"), "\f"])
+def test_a_line_ends_where_git_and_the_parser_end_it(git_repo, line):
+    """``str.splitlines`` breaks at each of these too: in a comment they are plain text, a form feed may also stand alone."""
+
+    def found(name, first):
+        repo = git_repo(name)
+        for signature in ("a, b", "a, b, c"):
+            repo.write("m.py", f"{first}\n\n\ndef one({signature}):\n    return a\n\n\ndef two():\n    return one(1, 2)\n")
+            repo.commit(signature)
+        return [(f.rule, f.path, f.line, f.evidence) for f in review(repo.path, "HEAD~1..HEAD").findings]
+
+    plain = found("plain", "#")
+    assert plain and plain[0][0] == "broken-call" and found("odd", line) == plain
+
+
 def test_a_file_added_or_deleted_whole_is_changed_on_each_of_its_lines(shop):
     shop.write("shop/vendored.py", "def a():\n    return 1\n\n\ndef b():\n    return a()\n")
     shop.remove("shop/orders.py")

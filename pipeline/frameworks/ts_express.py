@@ -8,22 +8,26 @@ parameter of an exported function that another file calls with a router (``requi
 ``child.routes()``), ``obj.route(prefix, child)`` (Hono) and ``obj.register(plugin, { prefix })`` (Fastify),
 across files through imports, ``require`` and exports. Prefixes compose from the objects nothing mounts, at most
 ``_MAX_PREFIXES`` per object; a ``Router()`` nothing visibly mounts keeps its own paths, marked
-``prefix_dynamic``.
+``prefix_dynamic``, and so does what is mounted on something that cannot be read: ``createApp().route("/bills", bills)``.
+A call that gives its app back stands for it, ``app.use(guard).get(...)``, and Hono's ``app.basePath("/api")`` for the app with
+that path before each route.
 
 Alive roots: route handlers (through their Endpoints) and the middleware handed to ``use`` and to routes.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
-from collections.abc import Iterable, Set
+import functools
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Mapping, Set
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.tsindex import LANG, ts_index
+from pipeline.ts_scopes import binder, names_bound_by
 
 _PACKAGES = ("express", "hono", "koa-router", "@koa/router", "fastify")
 _VERBS = {
@@ -49,11 +53,13 @@ _PLUGIN_TYPES = {
         "FastifyPluginCallbackJsonSchemaToTs",
     ),
 }
-#: The methods of a Fastify app that give the same app back, by its published types: FastifyInstance in
-#: https://github.com/fastify/fastify/blob/main/types/instance.d.ts, with register.d.ts and route.d.ts. ``route`` does so where it gets an
-#: object: Express' ``app.route("/orders")`` is a route.
+#: The methods of an app that give the same app back. Fastify's by its published types: FastifyInstance in
+#: https://github.com/fastify/fastify/blob/main/types/instance.d.ts, with register.d.ts and route.d.ts. Hono's by
+#: https://github.com/honojs/hono/blob/main/src/hono-base.ts, and ``mount``, which Hono 4 has; ``use`` and ``on`` are those of Express and Koa, too.
+#: ``route`` does so where it gets an object or an app: Express' ``app.route("/orders")`` is a route.
 _GIVE_THE_APP_BACK = frozenset(
     {
+        *("use", "on", "onError", "notFound", "mount"),
         *("withTypeProvider", "register", "after", "ready", "route", "addSchema", "addHook", "addHttpMethod"),
         *("decorate", "decorateRequest", "decorateReply"),
         *("setNotFoundHandler", "setErrorHandler", "setGenReqId", "setChildLoggerFactory", "setReplySerializer", "setSchemaErrorFormatter"),
@@ -62,10 +68,31 @@ _GIVE_THE_APP_BACK = frozenset(
 )
 #: What Fastify runs around a handler, one function or a list of them: https://fastify.dev/docs/latest/Reference/Routes/#options
 _HOOKS = ("onRequest", "preParsing", "preValidation", "preHandler", "preSerialization", "onSend", "onResponse", "onError")
+_MOUNT = frozenset({"route", "use"})  # the methods that put one app on another, behind a path
 _MAX_PREFIXES = 8  # as for Django include(): bounded, so a mount cycle cannot multiply routes
+
+_NOBODY = ""  # the object that stands for all that cannot be read: what is on it has an open front
 
 Obj = tuple[str, str]  # (file, local name)
 _FUNCTIONS = {"function_declaration", "function_expression", "function", "arrow_function", "generator_function_declaration"}
+
+
+class _App(NamedTuple):
+    """What an expression stands for: an object, and the path that Hono's ``basePath("/api")`` sets before each of its routes; None for one
+    that cannot be read."""
+
+    name: str
+    base: str | None = ""
+
+    @property
+    def holder(self) -> str:
+        """The object that a route or a mount is noted on."""
+        return self.name if self.base is not None else _NOBODY
+
+    def under(self, path: str) -> str:
+        if not self.base or path in ("/", ""):
+            return self.base or path
+        return routes.join(self.base, path)
 
 
 @dataclass
@@ -83,16 +110,21 @@ class _Route:
 @dataclass
 class _FileScan:
     objects: set[str] = field(default_factory=set)
-    same: dict[str, str] = field(default_factory=dict)  # another name of an object: ``const server = app.withTypeProvider<Zod>()``
-    made: dict[int, str] = field(
+    same: dict[str, _App] = field(default_factory=dict)  # a name -> what it stands for: ``const server = app.withTypeProvider<Zod>()``
+    twice: set[str] = field(default_factory=set)  # names that the file gives to more than one thing
+    scoped: dict[tuple[str, int], _App] = field(
         default_factory=dict
-    )  # the expression that makes an object -> its name: ``Fastify().get("/orders", list)``
+    )  # such a name, and what binds it there, a block or 0 for the file -> the same
+    turns: Counter[str] = field(default_factory=Counter)  # of such a name -> how many objects have it
+    binds: Callable[[Any], Set[str]] = field(default_factory=lambda: functools.cache(names_bound_by))
+    made: dict[int, _App] = field(default_factory=dict)  # the expression that makes an object, or sets its base path -> what it stands for
     behind: dict[int, Any] = field(default_factory=dict)  # a call -> what it gives back: a chain of routes is gone along once
     routes: dict[str, list[_Route]] = field(default_factory=lambda: defaultdict(list))
     mounts: list[tuple[str, str, Any, int]] = field(default_factory=list)  # (parent obj, prefix, child expr, line)
     installs: list[tuple[str, Any, int]] = field(default_factory=list)  # (obj passed, callee expr, arg index)
     middleware: list[Any] = field(default_factory=list)  # handler expressions passed to use()
     apps: set[str] = field(default_factory=set)  # objects made by express() / Fastify() / new Hono(): served at /
+    bases: set[int] = field(default_factory=set)  # the lines of the calls that set a base path
     path_texts: set[tuple[int, str, int]] = field(default_factory=set)  # the paths and prefixes with their line, and that of the call
 
 
@@ -136,52 +168,62 @@ class ExpressPlugin(BaseFrameworkPlugin):
                         grew = True
             if not grew:
                 break
+        out.update(self._that_mount(ctx, out))
         ctx.file_cache.scans[self.id] = out
         return out
 
-    def _scan(self, ctx: FrameworkCtx, fp: str, extra_objects: Set[str] = frozenset()) -> _FileScan:
+    def _that_mount(self, ctx: FrameworkCtx, found: Mapping[str, _FileScan]) -> dict[str, _FileScan]:
+        """The files without an object of their own that mount one: ``createApp().route("/bills", bills)``, where another file makes both."""
+        out: dict[str, _FileScan] = {}
+        for fp in ctx.files(LANG):
+            noted = ctx.noted(fp) if fp not in found else {}
+            if _MOUNT.isdisjoint(noted.get("name_reads", ())):
+                continue
+            taken = (item["source"] for item in noted.get("imports", ()) if not item.get("type_only"))
+            if any(ctx.ts_module_file(source, fp) in found for source in taken):
+                scan = self._scan(ctx, fp, may_mount=True)
+                if scan.mounts:
+                    out[fp] = scan
+        return out
+
+    def _scan(self, ctx: FrameworkCtx, fp: str, extra_objects: Set[str] = frozenset(), may_mount: bool = False) -> _FileScan:
         idx = ts_index(ctx)
         mod = idx.module(fp)
         scan = _FileScan()
         scan.objects |= set(extra_objects)
-        for decl in idx.find(fp, {"variable_declarator"}):
-            name, value = decl.child_by_field_name("name"), decl.child_by_field_name("value")
-            if name is None or name.type != "identifier":
-                continue
-            while value is not None and value.type == "assignment_expression":  # var app = module.exports = express()
-                value = value.child_by_field_name("right")
-            made = _given_back(scan, value)
-            kind = self._factory(ctx, fp, mod, made)
-            if kind is not None:
-                scan.objects.add(tsast.txt(name))
-                scan.made[made.id] = tsast.txt(name)
-                if kind == "app":
-                    scan.apps.add(tsast.txt(name))
+        declared = [
+            (tsast.txt(name), name, value, _type_name(decl.child_by_field_name("type")))
+            for decl in idx.find(fp, {"variable_declarator"})
+            if (name := decl.child_by_field_name("name")) is not None and name.type == "identifier"
+            if (value := decl.child_by_field_name("value")) is not None
+        ]
+        held: list[tuple[str, Any, Any]] = []  # a name, where it is declared, and its value there; None for a parameter that is an app
+        given = Counter(extra_objects)  # parameters that are an app by who calls the function
         for param in idx.find(fp, {"required_parameter", "optional_parameter"}):
             ann = param.child_by_field_name("type")
             ident = param.child_by_field_name("pattern")
             if ann is not None and ident is not None and ident.type == "identifier" and _type_name(ann) in _TYPES:
                 scan.objects.add(tsast.txt(ident))
-        again: dict[str, str] = {}  # a name -> that of what its value gives back
-        others: set[str] = set()  # names of something else: ``const server = new Map()`` in another function
-        for decl in idx.find(fp, {"variable_declarator"}):
-            name, value = decl.child_by_field_name("name"), tsast.unwrap(decl.child_by_field_name("value"))
-            if name is None or name.type != "identifier" or value is None:
-                continue
-            if value.type in _FUNCTIONS and _type_name(decl.child_by_field_name("type")) in _PLUGIN_TYPES:
-                scan.objects.update(_parameter_names(value)[:1])
-            elif value.type == "call_expression" and (one := _given_back(scan, value)) is not None and one.type == "identifier":
-                again[tsast.txt(name)] = tsast.txt(one)
-            else:
-                others.add(tsast.txt(name))
-        for name in again.keys() - others:
-            one, seen = name, set[str]()
-            while one in again and one not in seen:
-                seen.add(one)
-                one = again[one]
-            if one in scan.objects and name not in scan.objects:
-                scan.same[name] = one
-        if not scan.objects:
+                held.append((tsast.txt(ident), ident, None))
+        for _, _, value, kind in declared:
+            plugin = tsast.unwrap(value) if kind in _PLUGIN_TYPES else None
+            if plugin is not None and plugin.type in _FUNCTIONS:
+                scan.objects.update(_parameter_names(plugin)[:1])
+                given.update(_parameter_names(plugin)[:1])
+        times = given + Counter(name for name, *_ in held) + Counter(name for name, *_ in declared)
+        scan.twice = {name for name, n in times.items() if n > 1}
+        for name, at, written, _ in declared:
+            value = written
+            while value is not None and value.type == "assignment_expression":  # var app = module.exports = express()
+                value = value.child_by_field_name("right")
+            self._make(ctx, fp, scan, mod, value, name, at)
+            held.append((name, at, value))
+        for statement in idx.find(fp, {"expression_statement"}):
+            for value in statement.named_children[:1]:  # one that no variable holds: ``express().get("/orders", list).listen(80)``
+                self._make(ctx, fp, scan, mod, value)
+        if scan.objects:
+            self._name_all(ctx, fp, scan, held, times)
+        if not scan.objects and not may_mount:
             return scan
         for node in idx.find(fp, {"call_expression"}):
             call = tsast.as_call(node)
@@ -189,6 +231,61 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 continue
             self._read_call(ctx, fp, scan, call)
         return scan
+
+    def _make(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, mod: tsast.ModuleInfo, value: Any, name: str = "", at: Any = None) -> None:
+        """Note the object that a value begins with the making of, by the name that is declared *at* a place; one without a name by the call. Of
+        several with one name, as the ``app`` of each test in a file, those in a function or a block have their turn, too: ``app#2``."""
+        one, kind = tsast.unwrap(value), None
+        while one is not None and (kind := self._factory(ctx, fp, mod, one)) is None:
+            call = tsast.as_call(one)
+            if call is None or (name and (one.type == "await_expression" or not (_gives_it_back(call) or _sets_a_base(one)))):
+                return  # ``const done = await Fastify().register(cors)`` is no app
+            one = tsast.unwrap(call.receiver)
+        if one is None:
+            return
+        name = name or f"{tsast.txt(cast(tsast.Call, tsast.as_call(one)).callee)}()"  # no variable can have it
+        its_own = name
+        if name in scan.twice and binder(at, name, scan.binds) is not None:
+            scan.turns[name] += 1
+            its_own = f"{name}#{scan.turns[name]}"
+        scan.made[one.id] = _App(its_own)
+        for each in (name, its_own):  # the plain one is for who reads the name where none of the declarations is seen
+            scan.objects.add(each)
+            if kind == "app":
+                scan.apps.add(each)
+
+    def _name_all(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, held: list[tuple[str, Any, Any]], times: Mapping[str, int]) -> None:
+        """Note what each name stands for, also one that gets what a call gives back, ``const api = app.basePath("/api")``. A name that is
+        declared more than once is noted for the block or the function that binds it."""
+        found = Counter[tuple[str, _App]]()
+        grew = True
+        while grew:  # once in the order of the file, and once more to see that no other is found
+            grew, left = False, list[tuple[str, Any, Any]]()
+            for name, at, value in held:
+                app = _App(name) if value is None else self._object_of(ctx, fp, scan, value) if _is_call(value) else None
+                if app is None:
+                    left.append((name, at, value))
+                    continue
+                grew = True
+                found[name, app] += 1
+                if name in scan.twice:
+                    scan.scoped[name, _place_of(binder(at, name, scan.binds))] = app
+                else:
+                    scan.same[name] = app
+            held = left
+        for (name, app), n in found.items():
+            if n == times[name]:  # the same wherever it stands
+                scan.same[name] = app
+                scan.twice.discard(name)
+
+    @staticmethod
+    def _named(scan: _FileScan, name: str, at: Any) -> _App | None:
+        """What a name stands for where it is read; without a place, for who imports it."""
+        if name in scan.twice:
+            found = scan.scoped.get((name, _place_of(binder(at, name, scan.binds) if at is not None else None)))
+        else:
+            found = scan.same.get(name)
+        return found or (_App(name) if name in scan.objects else None)
 
     @staticmethod
     def _files(ctx: FrameworkCtx) -> list[str]:
@@ -233,13 +330,22 @@ class ExpressPlugin(BaseFrameworkPlugin):
             return "router"
         return "app" if b.imported in ("default", "*", "Hono", "Fastify", "fastify", "express") else None
 
-    def _object_of(self, scan: _FileScan, expr: Any) -> str | None:
+    def _object_of(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, expr: Any) -> _App | None:
         """The object that an expression stands for: its name, another one of it, or a call that gives it back."""
         one = _given_back(scan, expr)
-        if one is None or one.type != "identifier":
-            return scan.made.get(one.id) if one is not None else None
-        name = scan.same.get(tsast.txt(one), tsast.txt(one))
-        return name if name in scan.objects else None
+        if one is None:
+            return None
+        if one.type == "identifier":
+            return self._named(scan, tsast.txt(one), one)
+        if one.id not in scan.made and _sets_a_base(one):
+            call = cast(tsast.Call, tsast.as_call(one))
+            before = self._object_of(ctx, fp, scan, call.receiver)
+            if before is not None:
+                line = one.start_point[0] + 1
+                path = self._path(ctx, fp, scan, line, call.args[0])
+                scan.bases.add(line)
+                scan.made[one.id] = _App(before.name, before.under(path) if path is not None and before.base is not None else None)
+        return scan.made.get(one.id)
 
     @staticmethod
     def _path(ctx: FrameworkCtx, fp: str, scan: _FileScan, line: int, written: Any) -> str | None:
@@ -252,54 +358,65 @@ class ExpressPlugin(BaseFrameworkPlugin):
     def _read_call(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, call: tsast.Call) -> None:
         method = call.method
         line = call.node.start_point[0] + 1
-        obj = self._object_of(scan, call.receiver)
-        if obj is not None and method in _VERBS and len(call.args) >= 2:
+        app = self._object_of(ctx, fp, scan, call.receiver)
+        if app is not None and method in _VERBS and len(call.args) >= 2:
             path = self._path(ctx, fp, scan, line, call.args[0])
             if path is not None:
-                scan.routes[obj].append(_Route(_VERBS[method], path, *_handler_of(call.args[1:]), line))
+                scan.routes[app.holder].append(_Route(_VERBS[method], app.under(path), *_handler_of(call.args[1:]), line))
             return
-        if obj is not None and method == "route" and call.args:
-            if len(call.args) >= 2:  # Hono: app.route("/orders", orders)
-                prefix = self._path(ctx, fp, scan, line, call.args[0])
-                if prefix is not None:
-                    scan.mounts.append((obj, prefix, call.args[1], line))
-            elif (held := ts_index(ctx).value(fp, call.args[0])) is not None and held[1].type == "object":
-                self._fastify_route(ctx, fp, scan, obj, held, line)  # app.route({ method, url, handler }), also by the name of a constant
+        if app is not None and method == "route" and len(call.args) == 1:
+            held = ts_index(ctx).value(fp, call.args[0])
+            if (
+                held is not None and held[1].type == "object"
+            ):  # Fastify: app.route({ method, url, handler }), also by the name of a constant
+                self._fastify_route(ctx, fp, scan, app, held, line)
             return
         if method in _VERBS and call.receiver is not None:  # obj.route("/x").get(h).post(h)
             base = tsast.as_call(call.receiver)
             while base is not None and base.method in _VERBS:
                 base = tsast.as_call(base.receiver)
             if base is not None and base.method == "route" and len(base.args) == 1:
-                robj = self._object_of(scan, base.receiver)
-                path = self._path(ctx, fp, scan, line, base.args[0]) if robj is not None else None
-                if robj is not None and path is not None and call.args:
-                    scan.routes[robj].append(_Route(_VERBS[method], path, call.args[-1], call.args[:-1], line))
+                app = self._object_of(ctx, fp, scan, base.receiver)
+                path = self._path(ctx, fp, scan, line, base.args[0]) if app is not None else None
+                if app is not None and path is not None and call.args:
+                    scan.routes[app.holder].append(_Route(_VERBS[method], app.under(path), call.args[-1], call.args[:-1], line))
             return
-        if obj is not None and method == "use" and call.args:
-            prefix = self._path(ctx, fp, scan, line, call.args[0])
-            rest = call.args[1:] if prefix is not None else call.args
-            for arg in rest:
-                child = arg
-                inner = tsast.as_call(arg)
-                if inner is not None and inner.method in ("routes", "middleware") and not inner.args:  # koa
-                    child = inner.receiver
-                scan.mounts.append((obj, prefix or "", child, line))
-                scan.middleware.append(arg)
+        if method in _MOUNT and call.args and (app is not None or len(call.args) >= 2):
+            self._read_mount(ctx, fp, scan, app, call, line)
             return
-        if obj is not None and method == "register" and call.args:  # Fastify: register(plugin, { prefix })
+        if app is not None and method == "register" and call.args:  # Fastify: register(plugin, { prefix })
             opts = call.args[1] if len(call.args) > 1 else None
             prefix = self._path(ctx, fp, scan, line, tsast.object_value(opts, "prefix")) if opts is not None else None
-            scan.installs.append((obj, call.args[0], 0))
-            scan.mounts.append((obj, prefix or "", ("install", call.args[0], 0), line))
+            scan.installs.append((app.name, call.args[0], 0))
+            scan.mounts.append((app.holder, app.under(prefix or ""), ("install", call.args[0], 0), line))
             return
         # installer: require("./routes")(app) / installRoutes(app) / routes.attach(router)
         for i, arg in enumerate(call.args):
-            if (given := self._object_of(scan, arg)) is not None:
-                scan.installs.append((given, call.callee, i))
-                scan.mounts.append((given, "", ("install", call.callee, i), line))
+            if (given := self._object_of(ctx, fp, scan, arg)) is not None:
+                scan.installs.append((given.name, call.callee, i))
+                scan.mounts.append((given.holder, given.under(""), ("install", call.callee, i), line))
 
-    def _fastify_route(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, obj: str, held: tuple[str, Any], line: int) -> None:
+    def _read_mount(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, app: _App | None, call: tsast.Call, line: int) -> None:
+        """``app.use("/orders", guard, orders)``, and Hono's ``app.route("/orders", orders)``. On something that cannot be read, ``createApp()``, or
+        behind such a path, what is mounted has an open front: nothing serves it at "/"."""
+        prefix = self._path(ctx, fp, scan, line, call.args[0])
+        is_open = app is None or (prefix is None and call.method == "route")
+        if app is None and prefix is None and call.method == "use":  # ``server.use(app)`` says nothing of a path
+            return
+        given = call.args[1:2] if call.method == "route" else call.args[1:] if prefix is not None else call.args
+        for arg in given:
+            inner = tsast.as_call(arg)
+            child = inner.receiver if inner is not None and inner.method in ("routes", "middleware") and not inner.args else arg  # koa
+            begins = _given_back(scan, child)
+            while _sets_a_base(begins):  # it stands in the routes already: who mounts ``app.basePath("/api")`` mounts all of the app
+                begins = _given_back(scan, cast(tsast.Call, tsast.as_call(begins)).receiver)
+            known = self._object_of(ctx, fp, scan, begins)
+            on, before = (_NOBODY, prefix or "") if is_open or app is None else (app.holder, app.under(prefix or ""))
+            scan.mounts.append((on, before, ("app", known.name) if known is not None else begins, line))
+            if app is not None and call.method == "use":
+                scan.middleware.append(arg)
+
+    def _fastify_route(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, app: _App, held: tuple[str, Any], line: int) -> None:
         idx, (at, opts) = ts_index(ctx), held
         written = tsast.object_value(opts, "url") or tsast.object_value(opts, "path")
         url = self._path(ctx, fp, scan, line, written) if at == fp else idx.string(at, written)
@@ -311,7 +428,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
         )
         for m in methods:
             if url is not None and m:
-                scan.routes[obj].append(_Route(m.upper(), url, *_handler_of([opts]), line, at))
+                scan.routes[app.holder].append(_Route(m.upper(), app.under(url), *_handler_of([opts]), line, at))
 
     def _function_param(self, ctx: FrameworkCtx, fp: str, callee: Any, argi: int) -> tuple[str, str] | None:
         """(file, parameter name) of the function *callee* names, for its argument at *argi*."""
@@ -352,9 +469,9 @@ class ExpressPlugin(BaseFrameworkPlugin):
 
     def _child_obj(self, ctx: FrameworkCtx, fp: str, scans: dict[str, _FileScan], expr: Any) -> Obj | None:
         idx = ts_index(ctx)
-        if isinstance(expr, tuple):  # ("install", callee, arg index)
-            target = self._function_param(ctx, fp, expr[1], expr[2])
-            return self._known(scans, target)
+        if isinstance(expr, tuple):  # ("app", an object of this file), ("install", callee, arg index)
+            target = (fp, expr[1]) if expr[0] == "app" else self._function_param(ctx, fp, expr[1], expr[2])
+            return target if target is not None and target[0] in scans and target[1] in scans[target[0]].objects else None
         if expr is None:
             return None
         if expr.type == "identifier":
@@ -373,8 +490,8 @@ class ExpressPlugin(BaseFrameworkPlugin):
         scan = scans.get(target[0]) if target is not None else None
         if target is None or scan is None:
             return None
-        name = scan.same.get(target[1], target[1])
-        return (target[0], name) if name in scan.objects else None
+        app = ExpressPlugin._named(scan, target[1], None)
+        return (target[0], app.name) if app is not None and app.name in scan.objects else None
 
     def _prefixes(self, ctx: FrameworkCtx) -> dict[Obj, dict[tuple[str, bool], tuple[str, ...]]]:
         """Router object -> (prefix, prefix unresolved?) -> the files of the tests that alone serve it there."""
@@ -398,6 +515,10 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 # an app, or anything with routes or mounts that nothing mounts: served at "/" (a bare Router() is likely mounted
                 # somewhere this pass cannot see, and so is an app that only tests are seen to mount: its paths are marked)
                 (of_tests if test else queue).append((o, "", not is_app or o in mounted, test))
+        for fp, scan in scans.items():
+            if _NOBODY in scan.routes or any(parent == _NOBODY for parent, *_ in scan.mounts):
+                test = ctx.loaded_by_tests(fp)
+                (of_tests if test else queue).append(((fp, _NOBODY), "", True, test))
         while queue or of_tests:
             o, pre, unknown, test = (queue or of_tests).popleft()
             if not out[o].add((pre, unknown), test, _MAX_PREFIXES):
@@ -425,7 +546,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
                         # router.get("/") under app.use("/orders", router) serves /orders
                         full = (prefix if r.path in ("/", "") else routes.join(prefix, r.path)) if prefix else r.path
                         handler = idx.handler(r.of_file or fp, r.handler)
-                        meta: dict[str, object] = {"raw_path": full, "router": obj}
+                        meta: dict[str, object] = {"raw_path": full, "router": obj.partition("#")[0]}
                         if unknown:
                             meta["prefix_dynamic"] = True
                         seen: set[str] = set()
@@ -444,7 +565,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
             fp: {line for _, _, child, line in scan.mounts if self._child_obj(ctx, fp, scans, child) is not None}
             for fp, scan in scans.items()
         }
-        lines = {fp: known[fp] | {route.line for each in scan.routes.values() for route in each} for fp, scan in scans.items()}
+        lines = {fp: known[fp] | scan.bases | {route.line for each in scan.routes.values() for route in each} for fp, scan in scans.items()}
         return {fp: {(line, text) for line, text, call in scan.path_texts if call in lines[fp]} for fp, scan in scans.items()}
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
@@ -475,7 +596,7 @@ def _handler_of(given: list[Any]) -> tuple[Any, list[Any]]:
 
 
 def _given_back(scan: _FileScan, expr: Any) -> Any:
-    """What a call was made on that gives this back: ``app`` for ``app.withTypeProvider().get("/orders", list)``. A Fastify app does so for the methods
+    """What a call was made on that gives this back: ``app`` for ``app.withTypeProvider().get("/orders", list)``. An app does so for the methods
     of the list, and each of the objects for a route."""
     passed: list[int] = []
     one = tsast.unwrap(expr)
@@ -494,8 +615,25 @@ def _given_back(scan: _FileScan, expr: Any) -> Any:
 
 def _gives_it_back(call: tsast.Call) -> bool:
     if call.method == "route":
-        return len(call.args) == 1 and call.args[0].type == "object"
-    return call.method in _GIVE_THE_APP_BACK or (call.method in _VERBS and len(call.args) >= 2)
+        return len(call.args) == 2 or (len(call.args) == 1 and call.args[0].type == "object")
+    if call.method in _VERBS:  # but not ``app.get("env")``, a setting of Express
+        return len(call.args) >= 2 or (len(call.args) == 1 and (call.method != "get" or call.args[0].type in _FUNCTIONS))
+    return call.method in _GIVE_THE_APP_BACK
+
+
+def _is_call(value: Any) -> bool:
+    one = tsast.unwrap(value)
+    return one is not None and one.type in ("call_expression", "new_expression", "await_expression")
+
+
+def _place_of(around: Any) -> int:
+    return around.id if around is not None else 0
+
+
+def _sets_a_base(expr: Any) -> bool:
+    """Hono's ``app.basePath("/api")``: the same app, with a path before each route that is set on it: https://hono.dev/docs/api/routing#base-path"""
+    call = tsast.as_call(expr) if expr is not None and expr.type == "call_expression" else None
+    return call is not None and call.method == "basePath" and len(call.args) == 1 and call.receiver is not None
 
 
 def _type_name(annotation: Any) -> str:

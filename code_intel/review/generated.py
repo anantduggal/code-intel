@@ -20,6 +20,7 @@ from pathlib import Path
 
 from code_intel.review.listed import DOTTED, ChangeView, Pointer, Site, target
 from code_intel.review.own_code import docstring
+from code_intel.review.sources import as_lines
 from code_intel.skills.source import Match, view_of
 from pipeline.languages.of_file import is_python_text
 
@@ -92,7 +93,7 @@ def _docstring(lines: list[str]) -> Iterator[tuple[tuple[int, int], tuple[int, i
 def generator_sites(view: ChangeView, path: str, source: str, line: int) -> list[Site]:
     """What makes *path*: the scripts and dotted names its marker's sentence (*line* +- NEAR) mentions that exist in
     the repository, and the scripts that name the file and write files."""
-    near = "\n".join(source.splitlines()[max(0, line - 1 - NEAR) : line + NEAR])
+    near = "\n".join(as_lines(source)[max(0, line - 1 - NEAR) : line + NEAR])
     named = [_script_site(view, path, m.group()) for m in SCRIPT.finditer(near)]
     named += [_dotted_site(view, m.group()) for m in DOTTED.finditer(near)]
     name = path.rsplit("/", 1)[-1]
@@ -103,7 +104,7 @@ def generator_sites(view: ChangeView, path: str, source: str, line: int) -> list
 
 
 def _writes(source: str, name: str) -> bool:
-    lines = source.splitlines()
+    lines = as_lines(source)
     named = [n for n, text in enumerate(lines) if name in text]
     writes = [n for n, text in enumerate(lines) if WRITES.search(text)]
     return any(abs(a - b) <= WRITE_NEAR for a in named for b in writes)

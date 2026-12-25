@@ -1,0 +1,2 @@
+A route behind a call that gives its app back, app.use(guard).get("/orders", list), app.basePath("/api") or the second of two mounts in a chain, is an
+Endpoint with its whole path, and what is mounted on an app that cannot be read has prefix_dynamic.

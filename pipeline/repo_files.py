@@ -19,6 +19,7 @@ import functools
 import hashlib
 import io
 import os
+import stat
 import subprocess
 import time
 import unicodedata
@@ -30,6 +31,7 @@ from typing import Literal, ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
 from pipeline.scan import Scanner, files_named, leads_out, tracked_files
+from pipeline.source import is_left, left_beside, read_source, was_there
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -114,6 +116,10 @@ class RepoReads:
 
     def reads(self, path: str, in_git: bool = True) -> bool:
         return any(notes.reads(path, in_git) for notes in self._all())
+
+    def reads_for_all(self, path: str) -> bool:
+        """Whether a stage that is of no one language reads the text: one that an update for a question runs, too."""
+        return any(notes.reads(path) for notes in self._by_kind().values())
 
     def _all(self) -> list[LookedFor]:
         return [*self._by_kind().values(), *self.languages.values()]
@@ -286,7 +292,7 @@ def look_for(*names: str, endings: Iterable[str] = ()) -> None:
 def all_files(root: Path) -> list[str]:
     """The files of the repository at ``root``, from the build's own list; outside a build git is asked for one."""
     scanner = noted().scanner
-    return scanner.files(root) if scanner is not None else tracked_files(root)
+    return left_beside(root, scanner.files(root)) if scanner is not None else tracked_files(root)
 
 
 def named(root: Path, name: str) -> list[Path]:
@@ -294,7 +300,7 @@ def named(root: Path, name: str) -> list[Path]:
     scanner = noted().scanner
     if scanner is not None:
         with contextlib.suppress(subprocess.CalledProcessError, OSError):  # no repository
-            return [root / path for path in scanner.files(root) if path.rpartition("/")[2] == name]
+            return [root / path for path in all_files(root) if path.rpartition("/")[2] == name]
     return files_named(name, root)
 
 
@@ -302,9 +308,8 @@ def ending_with(root: Path, *endings: str) -> list[Path]:
     """The files with one of these endings anywhere under *root*, without those that git ignores; none outside a repository.
     Each is read with the functions below."""
     look_for(endings=endings)
-    scanner = noted().scanner
     try:
-        listed = scanner.files(root) if scanner is not None else tracked_files(root)
+        listed = all_files(root)
     except (subprocess.CalledProcessError, OSError):
         return []
     return [root / path for path in listed if path.endswith(endings)]
@@ -316,7 +321,10 @@ def texts_ending_with(root: Path, *endings: str, most: int) -> Iterator[tuple[st
     for path in ending_with(root, *endings):
         name = path.relative_to(root).as_posix()
         try:
-            if _leads_out(root, name):
+            if is_left(path):
+                if len(was := read_source(path)) <= most:
+                    yield name, was.decode("utf-8", errors="replace")
+            elif _leads_out(root, name):
                 is_file(root, path)  # notes it as refused
             elif path.stat().st_size <= most:
                 _take_state(path)
@@ -419,6 +427,8 @@ def refused() -> list[Path]:
 def is_file(root: Path, path: Path) -> bool:
     """Whether ``path`` is a file of the repository at ``root``."""
     _notes().names.add(folded(path.name))
+    if is_left(path):
+        return was_there(path)
     there = path.is_file()
     outside = there and _leads_out(root, str(path.relative_to(root) if path.is_relative_to(root) else path))
     if outside or not there:
@@ -442,9 +452,25 @@ def read_text(root: Path, path: Path, errors: str = "strict") -> str:
     return io.TextIOWrapper(io.BytesIO(read_as_noted(path)), encoding="utf-8", errors=errors).read()
 
 
+def read_small(root: Path, path: Path, most: int = 256 * 1024) -> str:
+    """The text of a regular file of at most ``most`` bytes; "" for anything else (missing, a FIFO, a link, a huge file)."""
+    if not is_file(root, path):  # noted, also when it is missing
+        return ""
+    try:
+        if is_left(path):
+            is_small = not path.is_symlink() and len(read_source(path)) <= most
+        else:
+            is_small = stat.S_ISREG((found := path.lstat()).st_mode) and found.st_size <= most
+        return read_text(root, path, errors="replace") if is_small else ""
+    except OSError:
+        return ""
+
+
 def read_as_noted(path: Path) -> bytes:
     """The bytes of a file that :func:`is_file` has just found. Another text than at the first question, or a file that
     was not there then, is noted as ``MIXED``."""
+    if is_left(path):
+        return read_source(path)
     states = noted().states
     try:
         data = path.read_bytes()

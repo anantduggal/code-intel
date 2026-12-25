@@ -766,8 +766,9 @@ def _build_into(
     manifest_out.looked_for = noted()
     manifest_out.read_files = as_noted(source_states(scan, repo_path, frontend_root, ts.real_paths, noted()), {"": repo_path})
     manifest_out.as_before = sorted(noted().as_before)
-    manifest_out.read_hidden = read_hidden(manifest_out.read_files, {"": (repo_path, scan.scanner)}, BuildManifest.load(output_dir))
-    keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
+    folders = {"": (repo_path, scan.scanner)}
+    manifest_out.read_hidden = read_hidden(manifest_out.read_files, folders, BuildManifest.load(output_dir))
+    keep_texts(output_dir, manifest_out, folders)
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
     manifest_out.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])

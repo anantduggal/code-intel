@@ -242,7 +242,7 @@ def _write_manifest(
     manifest.as_before = sorted(noted().as_before)
     folders = {repo.mount: (repo.root, scans[repo.name].scanner) for repo in workspace.repos}
     manifest.read_hidden = read_hidden(manifest.read_files, folders, BuildManifest.load(output_dir))
-    keep_texts(output_dir, manifest.read_files, mounted)
+    keep_texts(output_dir, manifest, folders)
     manifest.excluded = _excluded(scans)
     manifest.listed = listed(next(iter(scans.values())).scanner, [repo.root for repo in workspace.repos])
     manifest.save(output_dir)

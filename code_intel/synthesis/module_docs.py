@@ -194,7 +194,7 @@ def is_source_path(path: str) -> bool:
 def is_test_path(path: str) -> bool:
     """A test file or a file inside a test folder (``tests/``, ``__tests__/``, ``test_*.py``, ``*_test.go``, ``*.spec.ts``).
 
-    Stricter than the parser's ``_is_test_file``: a package named ``test`` (a library's test *utilities*, such as a
+    Stricter than ``pipeline.test_paths.is_python_test``: a package named ``test`` (a library's test *utilities*, such as a
     web framework's test client) is documented as source.
     """
     parts = path.split("/")

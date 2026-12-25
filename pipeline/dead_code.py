@@ -42,11 +42,11 @@ from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
 from pipeline.module_effects import ModuleEffects
 from pipeline.overrides import override_roots
-from pipeline.package_names import pyproject, read_small, table
+from pipeline.package_names import pyproject, table
 from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
-from pipeline.test_paths import is_test_path, is_test_place
+from pipeline.test_paths import is_only_a_conftest, is_test_path, is_test_place
 from pipeline.ts_file_walker import is_ts
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
@@ -138,8 +138,8 @@ def _is_test_site(node: Node) -> bool:
 
 
 def _classify_test(node: Node, graph: KnowledgeGraph) -> str | None:
-    """DEAD-007: Test functions and fixtures are alive."""
-    if _in_test_code(node):
+    """DEAD-007: Test functions and fixtures are alive. A helper in a ``conftest.py`` beside the code is when something uses it."""
+    if _in_test_code(node) and not is_only_a_conftest(node.file_path):
         return "alive_test: test function"
     return None
 
@@ -928,7 +928,7 @@ def _detect_suspected(
     extended: set[str],
 ) -> dict[str, str]:
     """Find suspected-dead symbols (test-only callers or single low-confidence caller). None of *in_live_text*: other code than
-    the tests holds their path in a string. And of the classes *extended* by other code than the tests, none for its test-only callers."""
+    the tests holds their path in a string. And of those *extended* by other code than the tests, or written for them, none for its test-only callers."""
     suspected: dict[str, str] = {}
 
     for nid in symbol_ids - dead_candidates:
@@ -1211,8 +1211,8 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
 
         cfg = configparser.ConfigParser()
         try:
-            cfg.read(setup_cfg, encoding="utf-8")
-        except (OSError, configparser.Error) as exc:
+            cfg.read_string(repo_files.read_text(repo_path, setup_cfg))
+        except (OSError, ValueError, configparser.Error) as exc:
             logger.warning("Could not read %s: %s", setup_cfg, exc)
         if cfg.has_section("options.entry_points"):
             for _group, body in cfg.items("options.entry_points"):
@@ -1683,7 +1683,7 @@ def _exports_names(repo_path: Path, project_dir: Path, inits: Iterable[Path]) ->
 def _setup_declares_scripts(repo_path: Path, project_dir: Path) -> bool:
     # setup.py too: Django declared django-admin there until 2019, then in setup.cfg; checking only setup.cfg
     # made the same project a library at some commits and an app at others (git-history oracle, 3 Django parents)
-    texts = (read_small(repo_path, project_dir / name) for name in ("setup.cfg", "setup.py"))
+    texts = (repo_files.read_small(repo_path, project_dir / name) for name in ("setup.cfg", "setup.py"))
     return any("console_scripts" in text or "gui_scripts" in text for text in texts)
 
 
@@ -2035,6 +2035,15 @@ def detect_dead_code(
         for target in (node.metadata or {}).get("dead_code_refs") or ():
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
+    # A macro call outside of any function has its file as the user, and the file is no test: what only its test modules use has a user of its own.
+    tests_of_a_file = set[str]()
+    for file in files:
+        for target in (file.metadata or {}).get("used_by_tests") or ():
+            tests = f"{file.id}#tests"
+            tests_of_a_file.add(tests)
+            callers_of[target].discard(file.id)
+            callers_of[target].add(tests)
+            caller_confidence[(tests, target)] = 1.0
     loaded, perhaps_loaded = loaded_exports(graph)
     sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE and is_module(node)]
     given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
@@ -2203,12 +2212,13 @@ def detect_dead_code(
     dead_candidates, scc_dead, name_read_gaps, read_notes, read_in_dead, in_live_text = found
 
     # 6. Suspected detection
-    test_node_ids: set[str] = set()
+    test_node_ids = tests_of_a_file
     for node in graph.iter_nodes():
         if _is_test_site(node):
             test_node_ids.add(node.id)
 
     extended = {e.target_id for e in graph.get_edges(edge_type=EdgeType.EXTENDS) if e.source_id not in test_node_ids}
+    extended |= {nid for nid in symbol_ids if is_only_a_conftest(symbol_by_id[nid].file_path)}  # tests are what it is for
     suspected = _detect_suspected(
         symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text, extended
     )

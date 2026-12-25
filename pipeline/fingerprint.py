@@ -84,6 +84,8 @@ class BuildManifest:
     # What the build read of each source file, by graph path (:func:`source_states`): the next incremental build
     # compares the files on disk with it. None when the build did not record it (an older one).
     read_files: dict[str, FileState] | None = None
+    # The commit of the last build of the whole graph: git holds in it the texts that later updates left as that build read them.
+    texts_of: str = ""
     # The other files its stages looked for (:class:`pipeline.repo_files.RepoReads`); those found are in read_files too.
     looked_for: RepoReads = field(default_factory=RepoReads)
     # The graph holds the root repository's own TS/JS at its real paths (pipeline.ts_real_paths); an incremental

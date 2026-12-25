@@ -75,6 +75,19 @@ These places stop compiling when the function or method changes, so each has a c
 - **A package variable that takes its type from a function** (`var sleep = pause`): from each user of the variable to
   the function. `metadata.via_variable` names the variable.
 
+### Calls between Go and C
+
+A Go file with `import "C"` is read as cgo reads it (`pipeline/languages/cgo.py`): the comment above the import is a C file in the folder
+of the Go file, and `C.name` means what `name` means there. The [rules for C](c-cpp.md) lead from it: a function of the comment itself, one
+of a header that it includes, or one of another C or C++ file of the repository.
+
+- `C.price(n)` is a call of `price`, `C.price` without a call is a reference to it, and calls in the comment are calls of C functions.
+- C code that calls a Go function with `//export goTotal` above it calls that function.
+- What C has from outside the repository (`C.free`, `C.int`) has no link, and neither has a C type. cgo's flags (`#cgo CFLAGS: -I..`) are
+  not read: an include finds its header anywhere in the repository.
+- An edit of C code, or of a Go file that imports C, updates both languages. After any other edit of Go code C stays as it is.
+- C code of other modules in `vendor/`, which Go lists in `vendor/modules.txt`, is left out, as the Go files there are.
+
 ### Files for different builds
 
 `open_unix.go` and `open_windows.go` can each declare `open`. A call links to every one of them, marked

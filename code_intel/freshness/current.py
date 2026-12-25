@@ -7,18 +7,26 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 
 from code_intel.freshness.revisions import DATABASE
-from code_intel.freshness.unreadable import place, without_what_cannot_be_read
+from code_intel.freshness.unreadable import asked_by_a_slow_one, place, without_what_cannot_be_read
 from code_intel.profiling import stage
 from code_intel.repo_config import ConfigError
 from code_intel.workspace import Workspace
 from pipeline import checker
 from pipeline.file_state import FileState, is_source
-from pipeline.fingerprint import BuildManifest, _git_rev_parse, changed_beside, changed_sources, listed, source_states, sources_digest
+from pipeline.fingerprint import (
+    BuildManifest,
+    _git_rev_parse,
+    changed_beside,
+    changed_sources,
+    listed,
+    source_states,
+    sources_digest,
+)
 from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.languages import load_plugins
 from pipeline.languages.of_file import suffix, with_ending
@@ -66,13 +74,33 @@ def waited_for(manifest: BuildManifest) -> frozenset[str] | None:
     return frozenset().union(*(plugin.extensions for plugin in plugins if plugin.quick_update))
 
 
-def waits_for(path: str, language: str, endings: frozenset[str], looked_for: RepoReads) -> bool:
+def waits_for(path: str, language: str, endings: frozenset[str], looked_for: RepoReads, moves: Set[str] | None = None) -> bool:
     """Whether a question waits for an edit of this file, by :func:`waited_for`: a source file, or one that says where TypeScript imports
-    lead (``package.json``). ``language``: what the first line of one without an ending names. A ``setup.py`` that moves imports needs a
-    build of the whole graph."""
-    if looked_for.links.reads(path) or looked_for.python.reads(path):
+    lead (``package.json``) or that a stage over the whole graph reads (a workflow), for its update runs these anyway. ``language``: what
+    the first line of one without an ending names. ``moves``: :func:`settings_that_move`, which need a build of the whole graph; None where
+    that is not known, and any setting of Python may be one. A file that a language asked for whose update takes long waits with it."""
+    if not endings or looked_for.links.reads(path) or (looked_for.python.reads(path) if moves is None else path in moves):
         return False
-    return suffix(with_ending(path, language)) in endings or looked_for.ts_imports.asks_whether_exists(path)
+    if suffix(with_ending(path, language)) in endings:
+        return True
+    if asked_by_a_slow_one(path, looked_for):
+        return False
+    return any(notes.asks_whether_exists(path) for notes in (looked_for.ts_imports, looked_for.whole_graph, looked_for.python))
+
+
+def settings_that_move(root: Path, manifest: BuildManifest, now: Mapping[str, FileState]) -> frozenset[str]:
+    """The changed files that say how a Python project is installed or tested, where that is another way now: all of them, for only
+    together do they say it."""
+    stored, looked_for = manifest.read_files or {}, manifest.looked_for
+    changed = changed_sources(stored, now), changed_beside(stored, now)
+    paths = frozenset(path for files in changed for path in (*files.added, *files.modified, *files.removed))
+    if not (asked := frozenset(filter(looked_for.python.asks_whether_exists, paths))):
+        return asked
+    from pipeline.package_names import says_the_same  # here: most questions find no such file changed
+
+    came_or_went = any(path in asked for files in changed for path in (*files.added, *files.removed))
+    sources = (path for path, state in now.items() if is_source(state) and path.endswith((".py", ".pyi")))  # as ``repo_tops``
+    return asked if came_or_went or not says_the_same(root, sources, looked_for) else frozenset()
 
 
 def is_waited(language: str, waits: frozenset[str] | None) -> bool:
@@ -91,14 +119,16 @@ def without_what_is_left(
     waits: frozenset[str],
     left: dict[str, str],
     folders: Iterable[tuple[str, str]] = (),
+    moves: Set[str] = frozenset(),
 ) -> dict[str, FileState]:
     """``now`` with every file that a question does not wait for as the stored build read it, so that the next build still sees
-    what it has to do. ``left`` gets the changed ones of them that the graph's links depend on, and of the changed ``folders``."""
+    what it has to do. ``left`` gets the changed ones of them that the graph's links depend on, and of the changed ``folders``.
+    ``moves``: :func:`settings_that_move`."""
     stored, looked_for = manifest.read_files or {}, manifest.looked_for
 
     def waited(path: str, state: FileState) -> bool:
         a_source = is_source(state) or suffix(with_ending(path, state.language)) not in waits
-        return a_source and waits_for(path, state.language, waits, looked_for)
+        return a_source and waits_for(path, state.language, waits, looked_for, moves)
 
     sources = {ending for plugin in load_plugins() for ending in plugin.extensions}
     changed = changed_sources(stored, now), changed_beside(stored, now)
@@ -157,7 +187,7 @@ def compare(
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     counts: Mapping[str, FileState] = now
     if waits is not None and left is not None:
-        counts = without_what_is_left(manifest, counts, waits, left, folders)
+        counts = without_what_is_left(manifest, counts, waits, left, folders, settings_that_move(repo_path, manifest, now))
     if left is not None:
         counts = without_what_cannot_be_read(manifest, db_path.parent, counts, mounts(scan, repo_path, frontend_root), left)
     if not changed_sources(manifest.read_files, counts).is_empty or not changed_beside(manifest.read_files, counts).is_empty:
