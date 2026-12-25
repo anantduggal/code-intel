@@ -27,7 +27,8 @@ single calls.
 - **Where git holds anything of `.code-intel/`, no graph in it is used**, of builds or of reviews. The folder is then the branch's, and a graph
   without one link would hide what the change breaks. That holds for a link or another repository in its place, and for the name in other letters: git
   is asked by the names in its list, before any path is followed. Nor does an update start from a graph that git holds: what it makes of that git does
-  not hold, and the next review would believe it. The first edit after such a graph is a whole build; without an edit it answers as before.
+  not hold, and the next review would believe it. So the first question or update after such a graph came is a whole build, also without an edit: the
+  commit that brings it is a newer one than the commit that it was built on. The updates after that one start from a graph that was made here.
 - **Which code is not used, a review finds out itself**, on a graph that it takes as it is, too. A build asks joined links, where one that names a
   method and one that may run it are the same link, and can come to another answer; what a review says must not depend on the graph that was there.
 - **Where no update leads from the base to the changed side, the nearest kept graph is asked** before the changed side is built whole.

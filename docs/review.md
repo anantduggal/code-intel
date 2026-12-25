@@ -13,7 +13,8 @@ and why a full build was needed. Review can refresh edits in every language: Pyt
 reading all files of that language again. Where no graph of the same version and settings is kept, or after a configuration
 change or a large edit, a full build is still needed. A project that commits its `.code-intel/` folder, or a link in its place,
 gets no quick start: whoever writes a change could bring a graph that hides what it breaks. So neither a graph kept there is used nor one that an
-update makes of it: each review builds its own, and a question or an update on such a branch builds the graph whole at the first edit.
+update makes of it: each review builds its own, and a question or an update there builds the graph whole once for each graph that git brings, also without
+an edit: the commit that brings a graph is a newer one than the commit that it was built on.
 `CODE_INTEL_REVIEW_AT_ONCE=1` opts into independent workers for distinct commits. This can use the
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 
