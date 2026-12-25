@@ -656,7 +656,8 @@ class _File:
             return "unindexed"
         literal = self.view.text_at(m)
         if literal is not None:
-            return "name-string" if names_itself(literal, m.name) or (runs_as_text(m) and not self.view.in_docs(m)) else "text"
+            is_the_name = names_itself(literal, m.name, in_go=self.path.endswith(".go"))
+            return "name-string" if is_the_name or (runs_as_text(m) and not self.view.in_docs(m)) else "text"
         if self.view.defines(m):
             return "definition"
         return "import" if self.view.imports(m) else ""
