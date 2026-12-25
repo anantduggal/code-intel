@@ -13,6 +13,7 @@ has no folder: its lines are read from git, unless git writes a file otherwise t
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -26,7 +27,7 @@ import tarfile
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -232,7 +233,8 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> dict[str, 
     *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
     own reason. Gives the name that git would have for what was written, by path: another one than git holds it under where
     a filter, a line end or an encoding made another text of it. Git makes archives for releases, and leaves out what a project keeps from
-    them (``export-ignore``: often its tests and scripts): that is written by a second one."""
+    them (``export-ignore``: often its tests and scripts): that is written by a second one. A disk can refuse a name, as a Mac's does one
+    that is no UTF-8: that file alone is left out, as by git's own checkout, and has "" for its content."""
     names, seen = _extract(repo, sha, dest, links)
     if left_out := _files_of(repo, sha) - seen:
         with _nothing_left_out(repo, dest.parent) as env:
@@ -262,29 +264,34 @@ def _extract(
                 seen.add(m.name)
                 if only is not None and m.name not in only:
                     continue
-                if links and m.issym():
-                    tar.extract(m, root, filter=_inside)
-                if not m.isfile():
-                    continue
-                target = os.path.normpath(os.path.join(root, m.name))
-                folder = os.path.dirname(target)
-                if folder not in inside:
-                    inside[folder] = Path(os.path.realpath(folder)).is_relative_to(root)
-                    if inside[folder]:
-                        os.makedirs(folder, exist_ok=True)
-                if not inside[folder] or os.path.islink(target):
-                    continue
-                src = tar.extractfile(m)
-                if src is None:
-                    continue
-                name = hashlib.new(kind, b"blob %d\0" % m.size, usedforsecurity=False)
-                with open(target, "wb") as out:
-                    while chunk := src.read(1 << 20):
-                        name.update(chunk)
-                        out.write(chunk)
-                names[m.name] = name.hexdigest()
-                if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
-                    os.chmod(target, 0o755)
+                try:
+                    if links and m.issym():
+                        tar.extract(m, root, filter=_inside)
+                    if not m.isfile():
+                        continue
+                    target = os.path.normpath(os.path.join(root, m.name))
+                    folder = os.path.dirname(target)
+                    if folder not in inside:
+                        if stands_inside := Path(os.path.realpath(folder)).is_relative_to(root):
+                            os.makedirs(folder, exist_ok=True)  # refused for its name: the same for each file in it
+                        inside[folder] = stands_inside
+                    if not inside[folder] or os.path.islink(target):
+                        continue
+                    src = tar.extractfile(m)
+                    if src is None:
+                        continue
+                    name = hashlib.new(kind, b"blob %d\0" % m.size, usedforsecurity=False)
+                    with open(target, "wb") as out:
+                        while chunk := src.read(1 << 20):
+                            name.update(chunk)
+                            out.write(chunk)
+                    names[m.name] = name.hexdigest()
+                    if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
+                        os.chmod(target, 0o755)
+                except OSError as refusal:
+                    if refusal.errno != errno.EILSEQ:
+                        raise
+                    names[m.name] = ""
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
     except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
@@ -454,6 +461,7 @@ class Side(NamedTuple):
     asked: dict[str, dict[str, list[str]]]
     languages: list[str] | None = None
     kept_as: str = ""  # the name of its file in the cache
+    refused: Sequence[str] = ()  # files that it lacks, for this disk cannot hold their names
 
 
 class SnapshotBuilder:
@@ -498,7 +506,7 @@ class SnapshotBuilder:
     def _snapshot(self, ref: str, sha: str, side: Side) -> Snapshot:
         languages = frozenset(side.languages) if side.languages is not None else None
         return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=RepoReads.from_json(side.asked),
-                        languages=languages)
+                        languages=languages, refused=tuple(side.refused))
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -591,9 +599,12 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         graph, asked = _derive(repo, sha, root, files, source, log)
         as_held = files if all(written.get(f) == held[f] for f in files) else None
         kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
-        if path is not None and not graph.unanswered:  # else the next review asks again
+        if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
             _keep(kept, path)
-    return Side(kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
+    refused = [path for path, content in written.items() if not content]
+    return Side(
+        kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "", refused
+    )
 
 
 def _load(path: Path, repo: Path) -> _Kept | None:

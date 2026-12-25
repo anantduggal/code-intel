@@ -106,6 +106,7 @@ class Snapshot:
     hidden: frozenset[str] = frozenset()  # ... in these files
     asked: RepoReads = field(default_factory=RepoReads, repr=False)  # the files besides its source that decided links
     languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
+    refused: tuple[str, ...] = ()  # files that are not in it, for the disk cannot hold their names
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 

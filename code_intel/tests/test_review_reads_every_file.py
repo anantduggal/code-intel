@@ -24,7 +24,10 @@ def _said(git_repo, name: str, attributes: str) -> list[tuple[str, str, list[str
     repo.commit("shop")
     repo.write("shop/tax.py", "def rate(place, year):\n    return 1\n")
     repo.commit("the rate of a year")
-    found = review(repo.path, "HEAD~1..HEAD").findings
+    return _rows(review(repo.path, "HEAD~1..HEAD").findings)
+
+
+def _rows(found) -> list[tuple[str, str, list[str]]]:
     return sorted((each.rule, each.message, sorted(f"{at.path}:{at.line}" for at in each.evidence)) for each in found)
 
 
@@ -32,6 +35,38 @@ def test_a_caller_in_a_folder_that_the_releases_leave_out_is_named(git_repo):
     kept_out = _said(git_repo, "kept-out", "scripts/ export-ignore\ntests/ export-ignore\n")
     assert "scripts/bill.py:5" in str(kept_out) and "tests/test_tax.py:5" in str(kept_out)
     assert kept_out == _said(git_repo, "plain", "")
+
+
+@pytest.mark.parametrize("folder", ["scripts", "shop"], ids=["kept from the releases", "in them"])
+def test_files_whose_name_the_disk_refuses_are_left_out_alone_and_named(git_repo, tmp_path, folder):
+    """A Mac holds no name that is no UTF-8, and git's own checkout leaves such a file out. Linux holds it, and there it is read."""
+    said = _said(git_repo, "shop", "scripts/ export-ignore\n")
+    repo, commits, name = tmp_path / "shop", list[str](), f"{folder}/caf\udce9/%s.toml"
+
+    def git(*command: str, given: bytes = b"") -> str:
+        return subprocess.run(["git", *command], cwd=repo, input=given, capture_output=True, check=True).stdout.decode().strip()
+
+    blob = git("hash-object", "-w", "--stdin", given=b"[rate]\n")
+    for side in ("HEAD~1", "HEAD"):
+        git("read-tree", side)
+        git(
+            "update-index",
+            "--add",
+            "-z",
+            "--index-info",
+            given="".join(f"100644 {blob}\t{name % n}\0" for n in (1, 2)).encode(errors="surrogateescape"),
+        )
+        commits.append(git("commit-tree", git("write-tree"), "-m", side, *(("-p", commits[-1]) if commits else ())))
+    try:
+        (tmp_path / name.split("/")[1]).mkdir()
+        holds_it = True
+    except OSError:
+        holds_it = False
+    report = review(repo, f"{commits[0]}..{commits[1]}")
+    assert _rows(report.findings) == said
+    assert [all(f"{folder}/caf\\xe9/{n}.toml" in note for n in (1, 2)) for note in report.notes if "this disk" in note] == (
+        [] if holds_it else [True]
+    )
 
 
 def test_such_a_file_is_written_as_the_others_are_and_the_repository_stays_as_it_is(git_repo, tmp_path):
