@@ -9,7 +9,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import ASIDE_KINDS, VARIANTS, NodeKind
+from code_intel.constants import ASIDE_KINDS, EMBEDDED, VARIANTS, NodeKind
 from code_intel.db import GIVES_NAMES_OUT, among
 from code_intel.mcp.given_out import Given, Way, names_given_out, standing_for
 from code_intel.mcp.serving import METADATA, QUALIFIED_NAME, ServingGraph
@@ -215,8 +215,14 @@ def _member(type_id: str, name: str, kind: NodeKind) -> str:
 def _has_fields_of(type_id: str, adapter: Any) -> list[str]:
     """The bases of a type, and the structs that it embeds: each is a field with the name of its type."""
     links = _query_outgoing_edges(adapter, type_id)
-    embedded = [t["id"] for t in links.get("USES_TYPE", ()) if adapter.find_node(_member(type_id, t["name"], NodeKind.FIELD)) is not None]
+    embedded = [t["id"] for t in links.get("USES_TYPE", ()) if _embeds(type_id, t["name"], adapter)]
     return [*(t["id"] for t in links.get("EXTENDS", ())), *embedded]
+
+
+def _embeds(type_id: str, name: str, adapter: Any) -> bool:
+    """Whether the field ``name`` of a type is a struct that it embeds. ``Item: Item`` is a field like any other."""
+    row = adapter.find_node(_member(type_id, name, NodeKind.FIELD))
+    return row is not None and EMBEDDED in json.loads(row[METADATA] or "{}")
 
 
 def fields_beside(q: str, adapter: Any) -> list[str]:

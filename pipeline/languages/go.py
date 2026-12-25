@@ -36,7 +36,7 @@ from itertools import count
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, ClassVar
 
-from code_intel.constants import BUILT, EdgeType, NodeKind
+from code_intel.constants import BUILT, EMBEDDED, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -411,7 +411,7 @@ def _module_paths(root: Path) -> Modules:
 
 
 #: What reading a file writes into the metadata of a node.
-_READ = frozenset({"language", "exported", "receiver", "generated", "dead_code_roots", "owner", "type", "default"})
+_READ = frozenset({"language", "exported", "receiver", "generated", "dead_code_roots", "owner", EMBEDDED, "type", "default"})
 _TRACED = frozenset({EdgeType.CALLS, EdgeType.REFERENCES, EdgeType.USES_TYPE, EdgeType.READS, EdgeType.WRITES})
 _TIERS = frozenset({"same_file", "import_resolved", "receiver_method", MEMBER_TIER})
 
