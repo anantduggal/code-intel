@@ -63,14 +63,14 @@ from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
 from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
 from pipeline.ts_parser import unwrap_expression as _unwrap
-from pipeline.ts_recover import POSTFIX, marked, prefixed
+from pipeline.ts_recover import POSTFIX, marked, modules_in_types, prefixed
 from pipeline.ts_recover import called as _called
 from pipeline.ts_scopes import CLASSES as _CLASSES
 from pipeline.ts_scopes import DECLARATIONS as _DECLARATIONS
 from pipeline.ts_scopes import FUNCTIONS as _FUNCTIONS
 from pipeline.ts_scopes import NO_CALLS as _NO_CALLS
 from pipeline.ts_scopes import block_names as _block_names
-from pipeline.ts_scopes import member_key, names_bound_by
+from pipeline.ts_scopes import member_key, named_types, names_bound_by
 from pipeline.ts_scopes import parameters as _all_parameters
 from pipeline.ts_scopes import pattern_names as _pattern_names
 from pipeline.ts_scopes import var_names as _var_names
@@ -157,6 +157,7 @@ _DECL_RANK = {
     NodeKind.INTERFACE: 4,
     NodeKind.TYPE_ALIAS: 5,
 }
+_TYPES = frozenset({NodeKind.CLASS, NodeKind.ENUM, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _UNKNOWN: tuple[Any, ...] = ("unknown",)
 _ANYTHING = ("unknown", "anything")  # ``unknown | A`` is ``unknown``: that it can be an A says nothing
 _FAR = ("unknown", "far")  # a type of the language or of a package: a class of the project can be built on it, ``extends Error``
@@ -165,6 +166,7 @@ _OF_A_TYPE = frozenset({"class", "elem", "map", "promise"})  # all values of it 
 _FURTHER = "...()"  # the way to a value of a package that a variable has got from itself, ``wait = wait.info()``: somewhere further on
 _NOTHING: tuple[Any, ...] = ("nothing",)  # of a variable before it is set, and of a value that only comes from itself: ``x = x.next``
 _METHOD_SIGNATURES = frozenset({"method_signature", "abstract_method_signature"})
+_NAMED_SIGNATURES = _METHOD_SIGNATURES | {"function_signature"}
 _CALLED = _FUNCTIONS | _METHOD_SIGNATURES | {"call_signature", "function_signature", "function_type"}  # each call says what their T is
 _TYPE_DECLARATIONS = _CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration"}
 _LITERAL_TYPES = {"string": "string", "template_string": "string", "number": "number", "true": "boolean", "false": "boolean"}
@@ -180,6 +182,13 @@ _MAX_ASKED = 60  # types that need one another, one inside the other
 
 def _text(node: Any) -> str:
     return node.text.decode("utf-8", errors="replace") if node is not None else ""
+
+
+def _parts(name: Any) -> list[str]:
+    """``all``, ``Shop`` of ``all.Shop``, which can go over several lines and have a comment inside."""
+    if "/" in (text := _text(name)) and name.type in ("member_expression", "nested_identifier", "nested_type_identifier"):
+        return [part for c in name.named_children if c.type != "comment" for part in _parts(c)]
+    return [part.strip() for part in text.split(".")]
 
 
 class _Place(TypedDict):
@@ -275,6 +284,7 @@ class Module:
     required: set[str] = field(default_factory=set)  # the names in ``imports`` that a ``require`` gives
     own_require: bool = False  # its ``require`` is a declaration of the file, not the module loader
     decls: dict[str, str] = field(default_factory=dict)  # top-level name -> graph node id
+    named_types: dict[str, str] = field(default_factory=dict)  # the same for types: ``const Order`` can stand beside ``type Order``
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     class_infos: dict[int, ClassInfo | None] = field(default_factory=dict)  # byte where a class begins -> what ``class_info`` made of it
     variables: dict[str, tuple[Any, Any]] = field(default_factory=dict)  # top-level name -> (annotation, value)
@@ -424,6 +434,8 @@ class TsCallTracer:
                 r = _DECL_RANK[n.kind]
                 if n.name not in ranked or r < ranked[n.name][0]:
                     ranked[n.name] = (r, n.id)
+                if n.kind in _TYPES:
+                    m.named_types[n.name] = n.id
         for _number, cls, shared, member in sorted(numbered):  # a stored graph can have ``size#2`` before ``size``
             first = methods[cls][shared]
             self.namesakes[member] = self.namesakes.setdefault(first, [first])
@@ -457,6 +469,7 @@ class TsCallTracer:
                 self._index_declaration(m, child)
         for name in _var_names(m.tree.root_node):  # a ``var`` in a block is a name of the whole file
             m.variables.setdefault(name, (None, None))
+        m.imports.update((_text(name), (module, "*")) for name, module, _ in modules_in_types(m.tree, m.source))
         if m.component:  # the file itself is what an import of it gives
             m.decls["default"], m.exports["default"], m.has_esm = m.component, ("local", "default"), True
 
@@ -896,10 +909,12 @@ class TsCallTracer:
         """The module-level declaration a type or value reference (identifier, ``ns.C``) names in module ``m``."""
         if ref is None:
             return None
-        if ref.type in ("identifier", "type_identifier"):
+        if ref.type == "type_identifier" and (name := _text(ref)) in m.types and name in m.imports:
+            b = ("local", m, name)  # ``import Shop from "shop"`` and ``interface Shop``: what is imported can only be a value then
+        elif ref.type in ("identifier", "type_identifier"):
             b = self.bind_module_name(m, _text(ref))
         elif ref.type in ("member_expression", "nested_type_identifier"):
-            parts = _text(ref).split(".")
+            parts = _parts(ref)
             b = self.bind_module_name(m, parts[0])
             for p in parts[1:]:
                 b = self.resolve_export(b[1], p) if b is not None and b[0] == "ns" else None
@@ -935,10 +950,10 @@ class TsCallTracer:
     def outside_name(self, m: Module, ref: Any, is_local: bool) -> dict[str, str]:
         """What a type or value that is none of the project's is called: its ``name``, with the ``package`` that exports it under this name,
         however the file calls it; the name alone for one of the language's own; ``unknown`` for what cannot be followed, ``mixin(Base)``."""
-        written = " ".join(_text(ref).split())
+        written = " ".join(m.source[ref.start_byte : ref.end_byte].decode("utf-8", errors="replace").split())
         if ref.type not in _NAMES or is_local:
             return {"unknown": written}
-        first, *more = written.split(".")
+        first, *more = _parts(ref)
         bound = self.bind_module_name(m, first)
         if bound is not None and bound[0] == "package":
             whole = bound[2] in ("default", "*")
@@ -1075,7 +1090,7 @@ class TsCallTracer:
         name = end.child_by_field_name("name") if end.type == "generic_type" else end if end.type in _TYPE_NAMES else None
         if name is None:
             return _UNKNOWN
-        bound = self.bind_module_name(m, _text(name).split(".")[0])
+        bound = self.bind_module_name(m, _parts(name)[0])
         is_far = bound is not None and bound[0] == "package"
         return _FAR if is_far or (end is name and self.is_builtin(m, name)) else _UNKNOWN
 
@@ -1316,12 +1331,7 @@ class TsCallTracer:
     @lru_cache(maxsize=_MAX_KEPT)
     def is_shadowed(ref: Any) -> bool:
         """Whether a type name means a class or type declared in a block around it, not one of the module."""
-        name, node = _text(ref).partition(".")[0], ref.parent
-        while node is not None:
-            if node.type in ("statement_block", "switch_body") and name in _types_declared_in(node):
-                return True
-            node = node.parent
-        return False
+        return _declared_around(ref) is not None
 
     def functions_named(self, b: tuple | None, depth: int = 0) -> list[tuple[Module, Any]]:
         """The declarations of a module-level function, or of what a variable holds."""
@@ -2015,6 +2025,7 @@ class TsCallTracer:
             w = self._walk(m)
             self.given.exported(w)
             w.link_possible()
+            w.link_types()
             for e in (*w.edges, *w.fields.edges(), *set_anew(self, ((n.id, self.class_of(n.id)) for n in w.own_classes()))):
                 self.graph.add_edge(e)
             added += len(w.edges)
@@ -2311,6 +2322,42 @@ def _inferred(pattern: Any) -> list[str]:
     return found
 
 
+def _declared_around(ref: Any) -> Any:
+    """The class or type that a block around a type name declares under it: that is meant, and not one of the module."""
+    name, node = _parts(ref)[0], ref.parent
+    while node is not None:
+        if node.type in ("statement_block", "switch_body") and name in _types_declared_in(node):
+            return next(c for c in _type_declarations(node) if _text(c.child_by_field_name("name")) == name)
+        if node.type == "class" and _text(node.child_by_field_name("name")) == name:
+            return node  # ``const Till = class Shop { next?: Shop }``
+        node = node.parent
+    return None
+
+
+def _type_declarations(block: Any) -> Iterator[Any]:
+    """The classes and types that stand directly in a block, or in a clause of a ``switch``; those of a namespace can be exported."""
+    for clause in [block] if block.type == "statement_block" else block.named_children:
+        for c in clause.named_children:
+            if (c := c.child_by_field_name("declaration") or c if c.type == "export_statement" else c).type in _TYPE_DECLARATIONS:
+                yield c
+
+
+def _is_declared_in_its_type(ref: Any) -> bool:
+    """Whether a name in a type stands for what that type declares itself: ``U`` in ``T extends Box<infer U> ? U : never``, and ``K`` in
+    ``{ [K in Keys]: Row<K> }``."""
+    name, inner, node = _text(ref), ref, ref.parent
+    while node is not None:
+        if node.type == "conditional_type" and inner == node.child_by_field_name("consequence"):
+            if name in _inferred(node.child_by_field_name("right")):
+                return True
+        elif node.type == "index_signature":
+            clause = next((c for c in node.named_children if c.type == "mapped_type_clause"), None)
+            if clause is not None and name == _text(clause.child_by_field_name("name")):
+                return True
+        inner, node = node, node.parent
+    return False
+
+
 def _type_arguments(ann: Any) -> list[Any]:
     args = ann.child_by_field_name("type_arguments")
     return [a for a in args.named_children if a.type != "comment"] if args is not None else []
@@ -2536,6 +2583,11 @@ def _written_name(named: Any) -> Any:
     named = _unwrap(named)
     if named is not None and named.type == "member_expression":
         return named.child_by_field_name("property")
+    if named is not None and named.type == "nested_type_identifier":
+        return named.child_by_field_name("name")
+    if named is not None and named.type == "subscript_expression":
+        index = named.child_by_field_name("index")
+        return next((c for c in index.named_children if c.type == "string_fragment"), None) if index is not None else None
     return named if named is not None and named.type in _NAMES_OF_CALLS else None
 
 
@@ -2641,9 +2693,7 @@ def _fixed_text(node: Node) -> str | None:
 @lru_cache(maxsize=_MAX_KEPT)
 def _types_declared_in(block: Any) -> frozenset[str]:
     """The names of the classes and types that stand directly in a block, or in a clause of a ``switch``."""
-    clauses = [block] if block.type == "statement_block" else block.named_children
-    declared = (c for clause in clauses for c in clause.named_children if c.type in _TYPE_DECLARATIONS)
-    return frozenset(_text(c.child_by_field_name("name")) for c in declared)
+    return frozenset(_text(c.child_by_field_name("name")) for c in _type_declarations(block))
 
 
 def _bound_names(node: Any) -> dict[str, int | None]:
@@ -2678,6 +2728,21 @@ def _plain_type(ann: Any) -> Any:
 def _overloads(m: Module, functions: list[Any]) -> list[tuple[Module, Any]]:
     """A function with overloads is seen through them; its own signature is hidden."""
     return [(m, f) for f in functions if f.type in ("method_signature", "function_signature")] or [(m, f) for f in functions]
+
+
+def _overloads_of(signature: Any) -> Iterator[Any]:
+    """A signature, and the function and the other signatures of its name that stand right behind or before it, as the overloads of a function have to."""
+    name, at = _text(signature.child_by_field_name("name")), signature.parent if signature.parent.type == "export_statement" else signature
+    yield signature
+    for step in ("next_named_sibling", "prev_named_sibling"):
+        beside = getattr(at, step)
+        while beside is not None:
+            function = beside.child_by_field_name("declaration") or beside if beside.type == "export_statement" else beside
+            if function.type != "comment":
+                if _text(function.child_by_field_name("name")) != name:
+                    break
+                yield function
+            beside = getattr(beside, step)
 
 
 def _arguments(call: Any) -> list[Any]:
@@ -3087,6 +3152,7 @@ class _Walker:
         symbols = tracer.symbols_of(m)
         self.lines, self.kinds, self.functions_at = symbols.lines, symbols.kinds, symbols.functions_at
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
+        self._users: dict[int, str] = {}  # `user_of`, for each node around what was asked for
         self.receiver: tuple[Any, Any] | None = None  # see `type_of_receiver`
         self.fields = FieldUses(self)
         self.places: dict[int, dict[int, int]] = {}  # the arguments of a call -> each of them, by its place, up to the first spread one
@@ -4755,6 +4821,77 @@ class _Walker:
 
     def own_classes(self) -> list[GraphNode]:
         return [n for n in self.tr.nodes_by_file.get(self.m.path, ()) if n.kind == NodeKind.CLASS]
+
+    def link_types(self) -> None:
+        """A link from whoever names a type to that type, for each place: a function or method, a class, an interface, an alias, a
+        constant, or the file."""
+        for named in named_types(self.m.tree):
+            target = self.type_named(named)
+            if target is None or (user := self.user_of(named)) == target:
+                continue
+            metadata = {**self.place(named, named), "language": "typescript"}
+            self.edges.append(Edge(source_id=user, target_id=target, type=EdgeType.USES_TYPE, metadata=metadata))
+
+    def type_named(self, named: Any) -> str | None:
+        """The symbol that a name in a type means: ``Order``, ``shop.Order``, ``import("./shop").Order``, and of ``Kind.One`` the enum. None for one
+        that the types around it declare, ``T``, and for one that is not the project's."""
+        if named.type not in ("type_identifier", "nested_type_identifier"):
+            if (scope := self.tr.scope_around(self.m, named, name := _parts(named)[0])) is not None:  # ``typeof x``, ``extends X`` of a value
+                return self.declared_in(scope, name)
+        elif _type_parameter(named) is not None or _is_declared_in_its_type(named):
+            return None
+        elif (local := _declared_around(named)) is not None:  # a class in a function is a symbol, a type there is none
+            return self.symbol_declared(local)
+        part = named
+        while part is not None:
+            b = self.tr.bind_reference(self.m, part)
+            if b is not None:
+                is_type = b[2] in b[1].named_types and named.parent.type != "type_query"
+                return (b[1].named_types if is_type else b[1].decls).get(b[2])
+            part = part.child_by_field_name("module") or part.child_by_field_name("object")
+        return None
+
+    def declared_in(self, scope: Any, name: str) -> str | None:
+        """The symbol of a function or class that a function or block declares under a name; None for a parameter or a variable."""
+        if (line := self.tr.bound_in(self.m, scope).get(name)) is not None:
+            return self.m.nested.get((line, name))
+        declared = _type_declarations(scope) if scope.type in ("statement_block", "switch_body") else [scope] if scope.type == "class" else ()
+        return next((self.symbol_declared(c) for c in declared if _text(c.child_by_field_name("name")) == name), None)
+
+    def symbol_declared(self, declaration: Any) -> str | None:
+        if declaration.type == "class":  # an expression, and its symbol can have another name: ``const Till = class Shop {}``
+            info = self.class_at(declaration.child_by_field_name("body"))
+            return info.node_id if info is not None else None
+        return self.m.nested.get((declaration.start_point[0] + 1, _text(declaration.child_by_field_name("name"))))
+
+    def user_of(self, node: Any) -> str:
+        """The symbol in which something is written, or the file."""
+        way: list[int] = []
+        around, found = node.parent, None
+        while found is None and around is not None and around.parent is not None:
+            found = self._users.get(around.id)
+            if found is None:
+                way.append(around.id)
+                found = self._own_symbol(around)
+                around = around.parent
+        self._users.update(dict.fromkeys(way, found or self.outside))
+        return found or self.outside
+
+    def _own_symbol(self, node: Any) -> str | None:
+        """The symbol that a function, class, type or top-level variable is itself."""
+        if node.type in _FUNCTIONS:
+            return self.symbol_of(node)
+        if node.type in _NAMED_SIGNATURES:
+            return next((symbol for f in _overloads_of(node) if (symbol := self.symbol_of(f)) is not None), None)
+        if node.type in _CLASSES:
+            info = self.class_at(node.child_by_field_name("body"))
+            return info.node_id if info is not None else None
+        if node.type not in _TYPE_DECLARATIONS and node.type != "variable_declarator":
+            return None
+        around = node.parent if node.type != "variable_declarator" or node.parent is None else node.parent.parent
+        at_top = around is not None and (around.parent is None or around.type == "export_statement")
+        names = self.m.decls if node.type == "variable_declarator" else self.m.named_types
+        return names.get(_text(node.child_by_field_name("name"))) if at_top else None
 
     def jsx(self, node: Any) -> None:
         name = node.child_by_field_name("name")

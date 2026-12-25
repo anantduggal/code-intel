@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.review.snapshot import build_graph
 from code_intel.tests.graph_fixture import write_repo
@@ -25,7 +26,7 @@ HEAD = 'import { Goods, Row, Shipping, levy, tax } from "./kinds"\nimport * as k
 def _places(graph: KnowledgeGraph, text: str) -> list[tuple[str, str]]:
     """(name of the target, the source text from the place on) for each place where ``f`` uses the other file."""
     lines, found = text.split("\n"), set()
-    for edge in graph.iter_edges():
+    for edge in (e for e in graph.iter_edges() if e.type != EdgeType.USES_TYPE):
         if edge.source_id.startswith("use.tsx:f:") and edge.target_id.startswith("kinds.tsx:"):
             assert edge.metadata and "call_at" in edge.metadata
             found |= {(edge.target_id.split(":")[1], lines[line - 1][column:]) for line, column in places_of(edge.metadata)}

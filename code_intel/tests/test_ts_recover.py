@@ -24,7 +24,23 @@ export function after() { return 1 }
 
 
 @pytest.mark.parametrize(
-    "source", [SIGNATURES, b'export type * from "./a"\nexport const f = () => 1\n', b'export type * as ns from "./a"\n']
+    "source",
+    [SIGNATURES, b'export type * from "./a"\nexport const f = () => 1\n', b'export type * as ns from "./a"\n']
+    + [
+        f"export type A = {form}\nexport function f(x: {form}): {form} {{ return x }}\n".encode()
+        for form in (
+            "import('./a').T[]",
+            "import('./a').T['id']",
+            "import('./a').T<string>",
+            "keyof import('./a').T",
+            "`${import('./a').T}`",
+            "readonly import('./a').ns.T[]",
+            "[...import('./a').T]",
+            "import('./a', { with: { type: 'json' } }).T[]",
+            "import(/* (a) */ './a').T[]",
+            "import( // a\n './a' /* (a) */)/* a */.T[]",
+        )
+    ],
 )
 def test_valid_source_is_read_in_place(source: bytes) -> None:
     assert Parser(TS_LANGUAGE).parse(source).root_node.has_error  # when this fails the grammar reads it: drop the edit
@@ -33,6 +49,12 @@ def test_valid_source_is_read_in_place(source: bytes) -> None:
     assert tree.root_node.end_byte == len(source)
     last = tree.root_node.children[-1]
     assert source[last.start_byte : last.end_byte].startswith(b"export")
+
+
+def test_comments_in_brackets_that_do_not_close_are_read_once() -> None:
+    """Each comment more took fifty times as long: with thirty of them this would not end."""
+    source = b"import('./a',\n" + b"// one two three four five six seven\n/* eight * nine */\n" * 30 + b"f(x)\n"
+    assert parse_ts(Parser(TS_LANGUAGE), source).root_node.end_byte == len(source)
 
 
 def test_an_edit_that_does_not_help_is_not_kept() -> None:

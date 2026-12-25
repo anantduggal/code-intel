@@ -1,0 +1,1 @@
+In TypeScript, whoever names a type (a function, method, class, interface, alias, constant or file) has a USES_TYPE link to it, with the place of the name.
