@@ -278,6 +278,70 @@ def test_a_repository_outside_git_is_an_error(tmp_path: Path) -> None:
     assert "[[repos]] plain: " in _build_fails(ws, tmp_path)
 
 
+# A type, what it is asked for by, and a call of it: what a language has to know of the whole repository. AA and BB are names of files.
+_EACH_LANGUAGE = {
+    "go": {
+        "go.mod": "module ex.com/shop\n\ngo 1.22\n",
+        "AA.go": "package shop\n\ntype Priced interface{ Price() int }\n\ntype Item struct{ N int }\n\nfunc (i Item) Price() int { return i.N }\n",
+        "BB.go": "package shop\n\nfunc total(p Priced) int { return p.Price() }\n\nfunc Run() int { return total(Item{N: 1}) }\n",
+    },
+    "text": {"AA.md": "any text\n"},
+    "ts": {
+        "AA.ts": "export interface Priced { price(): number }\nexport class Item implements Priced { price() { return 1 } }\n",
+        "BB.ts": "import { Item } from './AA'\nexport function run() { return new Item().price() }\n",
+    },
+    "py": {
+        "shop/__init__.py": "",
+        "shop/AA.py": "class Priced:\n    def price(self):\n        return 0\n\n\nclass Item(Priced):\n    def price(self):\n        return 1\n",
+        "shop/BB.py": "from shop.AA import Item\n\n\ndef run():\n    return Item().price()\n",
+    },
+    "rust": {
+        "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "pub mod AA;\npub mod BB;\n",
+        "src/AA.rs": "pub trait Priced { fn price(&self) -> i32; }\npub struct Item;\nimpl Priced for Item { fn price(&self) -> i32 { 1 } }\n",
+        "src/BB.rs": "use crate::AA::{Item, Priced};\npub fn total(p: &dyn Priced) -> i32 { p.price() }\npub fn run() -> i32 { total(&Item) }\n",
+    },
+    "java": {
+        "AA/Priced.java": "package AA;\npublic interface Priced { int price(); }\n",
+        "AA/Item.java": "package AA;\npublic class Item implements Priced {\n  public int price() { return 1; }\n"
+        "  static int total(Priced p) { return p.price(); }\n  static int run() { return total(new Item()); }\n}\n",
+    },
+    "c": {
+        "AA.h": "int price(int n);\n",
+        "AA.c": '#include "AA.h"\nint price(int n) { return n; }\n',
+        "BB.c": '#include "AA.h"\nint run(void) { return price(1); }\n',
+    },
+}  # fmt: skip
+
+
+def _under(graph: KnowledgeGraph, mount: str) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
+    """(the symbols of a repository, its links); not the groups, which are made of the whole graph."""
+    nodes = {(n.id, n.kind) for n in graph.iter_nodes() if (n.file_path or "").startswith(mount)}
+    links = {(e.source_id, e.type, e.target_id) for e in graph.iter_edges() if e.source_id.startswith(mount)}
+    return nodes, {link for link in links if link[1] != EdgeType.MEMBER_OF}
+
+
+def test_what_a_language_knows_of_one_repository_stays_out_of_the_next(tmp_path: Path) -> None:
+    """Each language has two repositories whose files have other names. Whichever of them comes first, which nothing can have come before for its
+    language, both are what they are in the other order."""
+    said = {"one": ("cart", "main"), "two": ("shelf", "start")}
+    built = {}
+    for order in (("one", "two"), ("two", "one")):
+        ws, names = tmp_path / order[0], [f"{which}-{language}" for which in order for language in _EACH_LANGUAGE]
+        for name in names:
+            which, _, language = name.partition("-")
+            a, b = said[which]
+            files = {path: text.replace("AA", a).replace("BB", b) for path, text in _EACH_LANGUAGE[language].items()}
+            _git_repo(ws / name, {path.replace("AA", a).replace("BB", b): text for path, text in files.items()})
+        (ws / ".code-intel.toml").write_text("".join(f'[[repos]]\nname = "{name}"\npath = "{name}"\n\n' for name in names))
+        _build("--repo", str(ws), "--db", str(ws / "out" / "graph.db"))
+        graph = load_graph(ws / "out")
+        built[order[0]] = {name: _under(graph, f"{name}/") for name in sorted(names)}
+    assert built["one"] == built["two"]
+    without_a_call = [name for name, (_, links) in built["one"].items() if not any(kind == EdgeType.CALLS for _, kind, _ in links)]
+    assert without_a_call == ["one-text", "two-text"]  # else a language says nothing here
+
+
 def test_a_top_level_frontend_folder_keeps_its_python_and_its_ts_apart(tmp_path: Path) -> None:
     """TS/JS is built alone before it joins the other languages, so a real frontend/ folder is just a folder."""
     ws = _workspace(tmp_path / "ws")
