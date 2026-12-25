@@ -230,7 +230,16 @@ class _Second:
         return frozenset((name, stamp(name)) for name in names)
 
     def make(self) -> None:
-        beside, hidden, files = graph_dir(self.stored), self._hidden(), self._files()
+        """Writes the folder and its graph. That takes its time, and one more edit can be hidden meanwhile: then once more."""
+        for _ in range(3):
+            hidden = self._hidden()
+            self._make_without(hidden)
+            if self._hidden() == hidden:
+                return
+        raise UpdateFailed("Which changes are hidden from git changed again and again while the answer was made. Ask once more.")
+
+    def _make_without(self, hidden: frozenset[str]) -> None:
+        beside, files = graph_dir(self.stored), self._files()
         shutil.rmtree(self.files, ignore_errors=True)
         shutil.rmtree(self.gits, ignore_errors=True)
         for root in self.mounts.values():
