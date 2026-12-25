@@ -8,6 +8,7 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 
 from __future__ import annotations
 
+import ast
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -268,15 +269,19 @@ def _differs(was: _File, before: Node, now: _File, n: Node, sides: Sides, go: Go
     old, new = was.head(before), now.head(n)
     if old is None or new is None or now.root is None:
         return None
-    is_retyped = False
+    retyped, is_run_otherwise = frozenset[str](), False
     if n.kind in _RUNS and (had := was.annotated(before)) is not None and (has := now.annotated(n)) is not None:
-        new, is_retyped = in_the_words_of(had, has, old, new)
+        new, retyped = in_the_words_of(had, has, old, new)
+        # a body that this Python cannot read is not known to be the same
+        is_run_otherwise = bool(retyped) and (had.asks != has.asks or (ran := was.runs(before)) is None or ran != now.runs(n))
     found = _compared(was, old, now, new, sides, go, is_exported_apart=exported_apart(now.root, n.name))
     has_no_constructor = "constructor" in implicit
     more = ["a method that Python calls by itself is gone"] if implicit and not has_no_constructor else []
     if len(was.defined(before)) > len(now.defined(n)) and _is_property(n):
         more.append(LESS_TO_SET)
-    return replace(found, what=(*found.what, *more), has_no_constructor=has_no_constructor, is_retyped=is_retyped)
+    return replace(
+        found, what=(*found.what, *more), has_no_constructor=has_no_constructor, retyped=retyped, is_run_otherwise=is_run_otherwise
+    )
 
 
 def _compared(was: _File, old: Head, now: _File, new: Head, sides: Sides, go: GoTypes, *, is_exported_apart: bool) -> Differs:
@@ -420,11 +425,23 @@ class _File:
         return Annotated.of(n.parameters, returns, n.decorators or (), self._names)
 
     @cached_property
-    def _names(self) -> dict[str, str]:
+    def _python(self) -> ast.Module | None:
         try:
-            return _module_names(parse_python((self.snap.root / self.path).read_bytes()))
+            return parse_python((self.snap.root / self.path).read_bytes())
         except (SyntaxError, ValueError, RecursionError, MemoryError):
-            return {}
+            return None
+
+    @cached_property
+    def _names(self) -> dict[str, str]:
+        return _module_names(self._python) if self._python is not None else {}
+
+    def runs(self, n: Node) -> list[str] | None:
+        """The body of a function of Python with all that is defined in it, without its docstring."""
+        for node in ast.walk(self._python) if self._python is not None else ():
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == n.name:
+                if min([node.lineno, *(d.lineno for d in node.decorator_list)]) <= (n.start_line or 0) <= node.lineno:
+                    return [ast.dump(part) for part in node.body[ast.get_docstring(node, clean=False) is not None :]]
+        return None
 
     def code(self, n: Node) -> list[str] | None:
         """The symbol's code; None when it was not read apart from its text."""

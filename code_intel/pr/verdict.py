@@ -41,7 +41,16 @@ from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSID
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import given_to_post_init
 from code_intel.review.parameters import JS, TS
-from code_intel.review.signatures import SIGNATURE_KEEPING_DECORATORS, CallSite, Signature, bind, call_sites, decorator_base, index_calls
+from code_intel.review.signatures import (
+    SIGNATURE_KEEPING_DECORATORS,
+    CallSite,
+    Signature,
+    bind,
+    call_sites,
+    decorator_base,
+    filled,
+    index_calls,
+)
 from code_intel.review.snapshot import hidden_files, tracked_at
 from code_intel.review.sources import WORKTREE, Snapshot, read_blob
 from code_intel.review.touched import TouchedSymbol
@@ -643,7 +652,13 @@ class Judge:
                 # ``price(**row)``, and ``price(rate=2)`` of a decorated one that has another name for it now
                 by_name = any(call is not None and (call[0].dstar or not gone.isdisjoint(call[0].keywords)) for call in read)
                 return worst if old is not None and not by_name and _only_other_names(old, new) else _unless_known(worst)
-            if one.differs.is_retyped:
+            if one.differs.retyped and (
+                one.differs.is_run_otherwise
+                or handed_on
+                or not is_plain
+                or not calls
+                or any(call is None or self._gives(one, new, path, call) for call in calls)
+            ):
                 rest.insert(0, "type of a parameter")
         return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if rest else USES_IT
 
@@ -674,14 +689,7 @@ class Judge:
             return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed")
         site, call = found
         is_new = self._is_new(path, call.lineno, call.end_lineno or call.lineno)
-        ways = [False]
-        # ``Mid.fill(box, 1)`` names a class between, or says it by another name: what fitted tells
-        # Not where the class itself is called, ``lib.Cart(1)``, nor after ``super()``: there the object is given
-        of = call.func.value if isinstance(call.func, ast.Attribute) else None
-        is_super = isinstance(of, ast.Call) and isinstance(of.func, ast.Name) and of.func.id == "super"
-        if isinstance(call.func, ast.Attribute) and not is_super and (one.node.name not in _BUILDS or call.func.attr == one.node.name):
-            is_class = self._is_class(path, call.func.value)
-            ways = [is_class, not is_class]
+        ways = self._ways(one, path, call)
         was_there = old is not None and one.before is not None
         asked, node = (old, one.before) if was_there and not is_new else (new, one.node)
         assert asked is not None and node is not None
@@ -702,6 +710,23 @@ class Judge:
                 gives = f"for `{a.name}`" if a is not None else "beside its parameters"
                 return Verdict(_TIER_MAY_NOT_FIT, f"what this call gives {gives} goes to `{b.name}` now")
         return USES_IT
+
+    def _ways(self, one: TouchedSymbol, path: str, call: ast.Call) -> list[bool]:
+        """Whether the call goes by the class, ``Mid.fill(box, 1)``, the likelier answer first: that names a class between, or says it by another
+        name, and what fits tells. Not where the class itself is called, ``lib.Cart(1)``, nor after ``super()``: there the object is given."""
+        of = call.func.value if isinstance(call.func, ast.Attribute) else None
+        is_super = isinstance(of, ast.Call) and isinstance(of.func, ast.Name) and of.func.id == "super"
+        if isinstance(call.func, ast.Attribute) and not is_super and (one.node.name not in _BUILDS or call.func.attr == one.node.name):
+            is_class = self._is_class(path, call.func.value)
+            return [is_class, not is_class]
+        return [False]
+
+    def _gives(self, one: TouchedSymbol, new: Signature, path: str, found: tuple[CallSite, ast.Call]) -> bool:
+        """Whether a call gives something, or may, to a parameter whose type does not take all that it took."""
+        assert one.differs is not None
+        site, call = found
+        ways = [_seen(new, one.node, by_class) for by_class in self._ways(one, path, call)]
+        return not one.differs.retyped.isdisjoint(filled(next((seen for seen in ways if not bind(seen, site)), ways[0]), site))
 
     def _is_class(self, path: str, value: ast.expr) -> bool:
         """Whether what stands before the dot is a class of the project: by its name, or by the one under which the file imports it."""
