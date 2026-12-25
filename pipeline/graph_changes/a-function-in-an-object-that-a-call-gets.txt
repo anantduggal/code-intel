@@ -1,0 +1,2 @@
+A function in an object literal that a call gets, with a text under another key of it or in front of it in the call, is a Function node, as one that the call
+gets itself, and the calls in it are its own.
