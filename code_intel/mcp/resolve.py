@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import ASIDE_KINDS, NodeKind
-from code_intel.db import among
-from code_intel.mcp.serving import QUALIFIED_NAME, ServingGraph
+from code_intel.constants import ASIDE_KINDS, VARIANTS, NodeKind
+from code_intel.db import GIVES_NAMES_OUT, among
+from code_intel.mcp.given_out import Given, Way, names_given_out, standing_for
+from code_intel.mcp.serving import METADATA, QUALIFIED_NAME, ServingGraph
 from code_intel.mcp.tools.context import _query_outgoing_edges
 from search.symbols import SymbolIndex, normalize_name_query, pin_priority
 
@@ -203,43 +205,70 @@ def _beside(q: str, ids: list[str]) -> str:
 
 
 def by_path(q: str, adapter: Any) -> list[str]:
-    """The definitions that a path means: ``cart::Price::rate``, as the code writes it or with dots; its first names may be left out. As Rust
-    looks a method up (reference, Paths): the type's own, else those of the traits that it implements, else what these traits write
-    themselves. The type arguments in a path and the brackets of a call say nothing of which one is meant."""
+    """The definitions that a path means: ``cart::Price::rate``, as the code writes it or with dots; its first names may be left out. The type
+    arguments in a path and the brackets of a call say nothing of which one is meant."""
     q = q.replace(".", "::")
     if "::" not in q:
         return []
     last = q.rpartition("::")[2]
-    called = {i for name in {last, _MARKED.sub("", last)} for i in _named(name, adapter, None)}
-    if written := [i for i in sorted(called) if f"::{_qualified(i, adapter)}".endswith(f"::{q}")]:
+    if written := [i for i in _called(last, adapter) if f"::{_qualified(i, adapter)}".endswith(f"::{q}")]:
         return written
     parts = _parts(_CALLED.sub("", q))
-    whole = parts[0] == "crate"  # then all of it is there but the name of the crate
+    way = Way(before=1 if parts[0] == "crate" else None)  # then all of it is there but the name of the crate
     while parts and parts[0] in _FROM_HERE:
         parts = parts[1:]
+    if parts and isinstance(parts[0], str):
+        parts[0] = parts[0].replace("-", "_")  # a crate, by the name of its package
+    return _followed(parts, way, adapter)
+
+
+def _followed(parts: list[_Part], way: Way, adapter: Any) -> list[str]:
+    """What stands under a path, or else under the name that a module gives out, ``pub use``, for its first part."""
+    if found := _written(parts, way, adapter):
+        return found
+    for stands, rest, further in standing_for(parts, way, _names_given_out(adapter)):
+        if found := _followed([*stands, *rest], further, adapter):
+            return found
+    return []
+
+
+def _written(parts: list[_Part], way: Way, adapter: Any) -> list[str]:
+    """What is written under a path, looked up as Rust does (reference, Paths): of a type its own method, else those of the traits that it
+    implements, else what these traits write themselves; for a variant its enum."""
     if not parts or not isinstance(name := parts[-1], str):
         return []
-    if isinstance(parts[0], str):
-        parts[0] = parts[0].replace("-", "_")  # a crate, by the name of its package
-    named = [(i, _parts(_qualified(i, adapter))) for i in _named(name, adapter, None)]
-    named = [(i, path) for i, path in named if (len(path) == len(parts) + 1 if whole else len(path) >= len(parts))]
+    named = [(i, _parts(_qualified(i, adapter))) for i in _called(name, adapter)]
+    named = [(i, path) for i, path in named if (len(path) >= len(parts) if way.before is None else len(path) == len(parts) + way.before)]
     for means in (_is_same, _is_of_type):
         if found := [i for i, path in named if all(map(means, parts, path[-len(parts) :]))]:
             return found
-    return _written_by_a_trait(parts[:-1], name, whole, adapter)
+    *owner, _ = parts
+    return (_written_by_a_trait(owner, name, way, adapter) or _has_variant(owner, name, way, adapter)) if owner else []
 
 
-def _written_by_a_trait(owner: list[_Part], name: str, whole: bool, adapter: Any) -> list[str]:
+def _called(name: str, adapter: Any) -> list[str]:
+    return sorted({i for one in {name, _MARKED.sub("", name)} for i in _named(one, adapter, None)})
+
+
+def _written_by_a_trait(owner: list[_Part], name: str, way: Way, adapter: Any) -> list[str]:
     """``Price::twice`` where only the trait ``Rated`` has a text of it, and `Price` implements that."""
-    if not owner:
-        return []
     of_type, of_trait = (owner[-1], "") if isinstance(owner[-1], str) else owner[-1]
-    path = [*(["crate"] if whole else []), *(part for part in owner[:-1] if isinstance(part, str)), of_type]
-    types = by_path("::".join(path), adapter) if len(path) > 1 else _named(of_type, adapter, None)
-    types = [i for i in types if "::" in _qualified(i, adapter)]
+    types = [i for i in _written([*owner[:-1], of_type], way, adapter) if "::" in _qualified(i, adapter)]
     traits = {t["id"]: t["name"] for i in types for t in _query_outgoing_edges(adapter, i).get("IMPLEMENTS", ())}
     methods = [_member(i, name, NodeKind.METHOD) for i, trait in sorted(traits.items()) if of_trait in ("", trait)]
     return [i for i in methods if adapter.find_node(i) is not None]
+
+
+def _has_variant(owner: list[_Part], name: str, way: Way, adapter: Any) -> list[str]:
+    """The enum of ``State::Open``: who names a variant uses it."""
+    enums = [i for i in _written(owner, way, adapter) if i.endswith(f":{NodeKind.ENUM}")]
+    return [i for i in enums if name in json.loads(adapter.find_node(i)[METADATA] or "{}").get(VARIANTS, ())]
+
+
+def _names_given_out(adapter: Any) -> dict[str, list[Given]]:
+    if isinstance(adapter, ServingGraph):
+        return adapter.given_out
+    return names_given_out([row[0] for row in adapter.query(f"SELECT metadata FROM CodeNode WHERE {GIVES_NAMES_OUT} ORDER BY id", {})])
 
 
 def _qualified(node_id: str, adapter: Any) -> str:

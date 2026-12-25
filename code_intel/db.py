@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import click
 
 from code_intel import question
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
 from code_intel.freshness.delta import RowChanges
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph, one_for_each_pair
@@ -70,12 +70,15 @@ _TABLES = (
     "CREATE TABLE FileWords (path TEXT PRIMARY KEY, cut TEXT NOT NULL, stamp TEXT, words BLOB) WITHOUT ROWID",
     "CREATE TABLE Kept (name TEXT PRIMARY KEY, value TEXT NOT NULL)",  # what the next update needs beside the graph
 )
+#: The files of Rust with a module that gives a name out, for ``WHERE``: written like this it is found in an index of these files alone.
+GIVES_NAMES_OUT = f"kind = '{NodeKind.FILE}' AND instr(metadata, '\"{GIVES_OUT}\"') > 0"
 #: Made after the rows are in, which is faster than keeping them up to date row by row.
 _INDEXES = (
     "CREATE UNIQUE INDEX symbol_id ON CodeNode (id)",
     "CREATE INDEX symbols_in_file ON CodeNode (file_path)",
     "CREATE INDEX symbols_of_a_name ON CodeNode (name)",
     "CREATE INDEX symbols_of_a_name_in_any_letters ON CodeNode (name COLLATE NOCASE)",
+    f"CREATE INDEX files_that_give_names_out ON CodeNode (kind) WHERE {GIVES_NAMES_OUT}",
     "CREATE INDEX links_into ON Link (target, type)",
 )
 

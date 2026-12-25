@@ -477,6 +477,9 @@ class RustPlugin(BaseLanguagePlugin):
                 if key not in seen_edges:
                     seen_edges.add(key)
                     graph.add_edge(Edge(source_id=key[0], target_id=key[1], type=EdgeType.IMPORTS, metadata=meta))
+        from pipeline.languages.rust_given_out import note_names_given_out  # it takes the module tree from here
+
+        note_names_given_out(graph, st, res)
         ctx.log("Rust imports: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()))
                 + f"; {len(seen_edges)} edges, {len(externals)} external crates")
         return graph
