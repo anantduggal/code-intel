@@ -24,7 +24,7 @@ from code_intel.models import NodeKind
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import Snapshot, tracked_at
-from code_intel.review.sources import read_text
+from code_intel.review.sources import as_lines, read_text
 from pipeline.doc_paths import is_docs
 
 RULE = "repo-rule-unmet"
@@ -90,7 +90,7 @@ def requirements(files: list[RuleFile]) -> list[Requirement]:
     """The checkable requirements the rule files state: the first sentence of each kind, in file order."""
     found: dict[str, Requirement] = {}
     for f in files:
-        lines = f.text.splitlines()
+        lines = as_lines(f.text)
         for n, line in enumerate(lines, 1):
             for kind, rx in _REQUIREMENTS.items():
                 if kind not in found and rx.search(line):

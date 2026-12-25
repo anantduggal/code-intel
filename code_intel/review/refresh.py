@@ -87,7 +87,7 @@ def _inputs(
     old, new = set(filter(keep, there)), set(filter(keep, now))
     others = ChangedFileSet(added=sorted(new - old), removed=sorted(old - now), modified=sorted(old & now & paths))
     looked_in = {language for language, _folder in folders}
-    whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs, looked_in)
+    whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs, looked_in, graph)
     return python, typescript, asked(changed, notes.ts_imports) is not None, asked(changed, notes.routes) is not None, whole
 
 

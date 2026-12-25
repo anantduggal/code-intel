@@ -105,6 +105,23 @@
   build again.
 
 ### Added
+- **A class that is written as a value is a symbol, in TypeScript and JavaScript, and mixins are followed.** `const Shop = class {}`, `{ Shop: class {} }`,
+  `export default class extends Base {}`, `static Inner = class {}` and a class that a function gives back had none, so nobody could ask for it, `callers`
+  knew no call of its methods, and whoever changed `Base.open` was not told that it is overridden there. With `const walks = (Base) => class extends Base
+  { walk() {} }` and `class Dog extends walks(Animal) {}` a Dog has the methods of both, through several mixins, too, and `impact` of a method of Animal
+  names those that take its place. What a call gives the function is its base: one that several calls give is a possible one of each. Existing graphs are
+  rebuilt once.
+- **Calls between Go and C have links.** Where a Go file has `import "C"`, `C.price(n)` now leads to the C function, also one in the comment
+  above the import, in a header or in a C++ file, and C code leads to the Go function that it calls by `//export`. Before, `callers` of
+  such a function named nobody, and `code-intel dead` listed it. C code of other modules in `vendor/` is left out now, as Go code there is.
+  - Your next build builds the graph once in full.
+- **A request that is sent through a function of the project leads to its route.** `get("/orders")`, where `get` hands the address on until some
+  `fetch(url)` sends it, is a request of that call now: `callers` and `impact` of the handler lead to the page, also through a hook, a class with
+  a base address, and functions that put the address together. Before, only a call of `fetch` or of a known client was one. Your next build
+  builds the graph once in full.
+- **Python: a function that a function gives back is followed.** A test that calls `make().total()`, with a pytest fixture that ends in `return _make`, had no link
+  to `_make` nor to `Cart.total`, so "which tests cover it" left it out. The same in plain code: `outer()()`, `f = outer(); f()`, a lambda or a class that is
+  given back, one that is kept in an attribute, and one of two.
 - **`code-intel review` tells a released Go name that stays and is something else now.** A function takes or gives other types, a field has another
   type, an interface asks for one more method: whoever uses your module no longer compiles, and the review said nothing. It says so once, with
   the text of the release beside the new one, as a warning where a call as it stands breaks (also `Load(nil)` or `Count(1)` for a function that
@@ -381,6 +398,19 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **In a project with Rust, C or another language whose update takes long, an answer follows your settings files.** A question beside such a
+  language left an edit of `pyproject.toml` or a workflow to the next build, and yet looked for unused code by the edited
+  file. A function that you had named there stayed "alive" after you took the name back, and `build --incremental` did not see it. Now the
+  question takes such an edit in, as it does in a project of Python and TypeScript alone. Where an edit needs a build of the whole graph
+  (it moves imports, or it is a `Cargo.toml`), the answer has all of that file as it was before, and says so. This also closes the way,
+  named as open before, by which a change of such a file that you hide from git could reach `code-intel serve` for other machines.
+- **Dead code: a `conftest.py` counts as a test's file wherever it lies**, in the root of the repository or in `testing/`, too. Code that only such a file uses is told as
+  "possibly dead: only reachable through test files"; it was taken for used. And a helper in it that a test calls is not suspected any more (`dead --possibly --tests`); what
+  nobody uses there is dead, as before.
+- **Text in a change can no longer leave its line in the question of `code-intel review`.** A carriage return inside of a changed line was read as the end
+  of the line, so what came after it stood at the left edge of the diff, where a model takes it for something else than changed text; and three backticks in a
+  Markdown file ended the block that the diff stands in. A lone carriage return is shown as `␍` now, and the block has a longer fence where the change has one.
+  Lines are counted as git counts them, also in a file with a form feed or another rare line separator: the review named the wrong line there.
 - **`AppError.code` means the field in your program again, not also the one of a class that a test declares.** In TypeScript, JavaScript and Go
   `callers` and `impact` asked which of the two you meant, and `context` gave no answer.
 - **Rust: a function that only a macro call outside of any function uses is no longer told "confirmed dead".** A helper of
@@ -1521,6 +1551,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **In a project with large settings or translation files the answer after an edit comes sooner.** The search for definitions that a settings file
+  names by path went through every character of each one twice. Now one sign that every such path has is looked for first. In umami, with 3.3 MB
+  of them, 0.21 s became 0.01.
 - Review tests prepare each repeated Git history once and give every case its own copy.
 - For contributors: a test session writes fewer files. It links the programs of a folder once, also when `PATH` names that
   folder more than once, and the repositories that tests make have no example hooks.

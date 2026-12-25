@@ -1,0 +1,1 @@
+In Python, conftest.py is a test's file wherever it lies: what it defines is marked as a test's and goes by its users for dead code, and what only it uses is suspected.

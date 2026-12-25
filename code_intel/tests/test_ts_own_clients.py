@@ -1,0 +1,258 @@
+"""A request that a project sends through functions of its own, ``get("/orders")``, is that of the call, and leads to the route."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from code_intel.db import LINKS, GraphStore
+from code_intel.freshness.revisions import resolve_graph
+from code_intel.tests.differential import Repo, build, stored_db_diff
+
+SERVER = """import express from 'express'
+import { add, list, one } from './store'
+const app = express()
+app.get('/api/orders', list)
+app.get('/api/orders/:id', one)
+app.post('/api/orders', add)
+app.get('/orders', page)
+app.get('/', page)
+"""
+STORE = "export function list(req, res) {}\nexport function one(req, res) {}\nexport function add(req, res) {}\n"
+#: umami's way: a hook gives the page what sends its requests, and four functions make the address on the way.
+URLS = """function trimmed(path: string) { return path.replace(/^\\/+/, '') }
+function join(base: string, path: string) {
+  if (!base) return `/${trimmed(path)}`
+  return `${base}/${trimmed(path)}`
+}
+export function urlOf(url: string) {
+  return join(join(process.env.BASE, '/api'), url)
+}
+export const withQuery = (path: string, query: object = {}): string => (query ? `${path}?${query}` : path)
+"""
+SEND = """import { withQuery } from './urls'
+export async function request(method: string, url: string) {
+  return fetch(url, { method }).then(async (res) => res.json())
+}
+export async function httpGet(path: string, query: object = {}) {
+  return request('GET', withQuery(path, query))
+}
+"""
+HOOK = """import { useCallback } from 'react'
+import { httpGet } from './send'
+import { urlOf } from './urls'
+export function useApi() {
+  const own = (url: string) => urlOf(url)
+  return { get: useCallback(async (url: string, query: object = {}) => httpGet(own(url), query), []) }
+}
+"""
+PAGE = """import { useApi } from './hook'
+export function Page({ id }) {
+  const { get } = useApi()
+  const all = () => get('/orders')
+  return <a onClick={all} onFocus={() => get(`/orders/${id}`, { full: 1 })} />
+}
+"""
+CHAIN = {"web/urls.ts": URLS, "web/send.ts": SEND, "web/hook.ts": HOOK, "web/page.tsx": PAGE}
+LIST, ONE, ADD = "GET:/api/orders", "GET:/api/orders/{id}", "POST:/api/orders"
+
+
+def _shop(tmp_path: Path, files: dict[str, str]) -> tuple[Repo, Path]:
+    repo, db = Repo(tmp_path / "repo"), tmp_path / "graph.db"
+    packages = '{"dependencies": {"express": "4", "axios": "1", "react": "19"}}\n'
+    for path, text in {"package.json": packages, "server.ts": SERVER, "store.ts": STORE, **files}.items():
+        repo.write(path, text)
+    repo.commit("shop")
+    build(repo.path, db, incremental=False)
+    return repo, db
+
+
+def _asked(db: Path) -> set[tuple[str, str, float]]:
+    """The function that sends a request through another one, the route that it leads to, and how sure that is; "" for no route."""
+    with GraphStore(resolve_graph(db)) as store:
+        store.init_db(read_only=True)
+        nodes = store.query("SELECT id, metadata FROM CodeNode WHERE kind = 'APICall'")
+        links = store.query(f"SELECT a.id, b.id, r.confidence FROM {LINKS} WHERE r.type = 'CALLS_ENDPOINT'")
+    found = {i: json.loads(metadata) for i, metadata in nodes}
+    through = {i: said["func_name"] for i, said in found.items() if said.get("through")}
+    led = {(through[i], route.removeprefix("endpoint:"), sure) for i, route, sure in links if i in through}
+    return led | {(name, "", 0) for i, name in through.items() if i not in {a for a, _, _ in links}}
+
+
+@pytest.mark.parametrize(
+    ("own", "call", "reached"),
+    [
+        ("export const send = (method, url) => fetch(url, { method })", "send('GET', '/api/orders')", {(LIST, 0.95)}),
+        ("export const send = (method, url) => fetch(url, { method })", "send('POST', '/api/orders')", {(ADD, 0.95)}),
+        ("export const send = ({ url, method = 'GET' }) => fetch(url, { method })", "send({ url: '/api/orders' })", {(LIST, 0.95)}),
+        ("export const send = ({ url, method: verb }) => fetch(url, { method: verb })", "send({ method: 'POST', url: '/api/orders' })", {(ADD, 0.95)}),
+        ("export function send(options) {\n  const { url, method } = options\n  return fetch(url, { method })\n}", "send({ url: '/api/orders', method: 'POST' })", {(ADD, 0.95)}),
+        ("export const send = (path, init) => fetch('/api' + path, init)", "send('/orders')", {(LIST, 0.95)}),
+        ("export const send = (path, init) => fetch('/api' + path, { ...init, cache: 'no-store' })", "send('/orders', { method: 'POST' })", {(ADD, 0.95)}),
+        ("export const send = (path, init) => fetch('/api' + path, { method: init?.method ?? 'GET' })", "send('/orders', {})", {(LIST, 0.95)}),
+        ("import axios from 'axios'\nexport const send = (options) => axios({ ...options })", "send({ url: '/api/orders', method: 'post' })", {(ADD, 0.6)}),
+        ("export class Api {\n  base = '/api'\n  get(path) { return fetch(this.base + path) }\n}\nexport const send = (path) => new Api().get(path)", "send(`/orders/${id}`)", {(ONE, 0.85)}),
+        ("export class Api {\n  constructor(private base) {}\n  get(path) { return fetch(this.base + path) }\n}\nconst api = new Api(HOST)\nexport const send = (path) => api.get(path)", "send('/api/orders')", {(LIST, 0.6)}),
+        ("export const send = (path) => fetch(new URL(path, location.origin).toString())", "send('/api/orders')", {(LIST, 0.6)}),
+        ("export const send = (path) => fetch(path.startsWith('http') ? path : `/api${path}`)", "send('/orders')", {(LIST, 0.6)}),
+        ("export const send = (path) => fetch('/api' + path)", "send(id ? `/orders/${id}` : '/orders')", {(LIST, 0.6), (ONE, 0.6)}),
+        ("export const send = (path) => {\n  const request = new XMLHttpRequest()\n  request.open('GET', path)\n}", "send('/api/orders')", {(LIST, 0.95)}),
+        ("export const send = (url, n = 3) => fetch(url).catch(() => send(url, n - 1))", "send('/api/orders')", {(LIST, 0.95)}),
+        ("export const send = (method) => fetch('/api/orders', { method })", "send('POST')", {(ADD, 0.95)}),
+        ("export function send(url) { if (!url) url = '/api/orders/1'; return fetch(url) }", "send('/api/orders')", {(LIST, 0.6), (ONE, 0.6)}),
+        # what it is given is changed before it is sent, or somebody else may run
+        ("export function send(url, init = {}) { init.method = 'POST'; return fetch(url, init) }", "send('/api/orders')", {(LIST, 0.6), (ADD, 0.6)}),
+        ("export function send(init) { init.url = '/api' + init.url; return fetch(init.url) }", "send({ url: '/orders' })", {(LIST, 0.6)}),
+        ("export const send = (url, init = { method: 'POST' }) => fetch(url, init)", "[send('/api/orders'), send('/api/orders', {})]", {(LIST, 0.95), (ADD, 0.95)}),
+        ("export const send = (url, { json, ...init } = {}) => fetch(url, init)", "send('/api/orders', { method: 'POST', json: 1 })", {(ADD, 0.95)}),
+        ("export const send = (url, n) => (n ? send(url + '/1', n - 1) : fetch(url))", "send('/api/orders', 1)", {(LIST, 0.6)}),
+        ("class A {\n  base = '/api'\n  url(path) { return this.base + path }\n  get(path) { return fetch(this.url(path)) }\n}\nclass B extends A {\n  base = '/v2'\n}\nexport const send = (path) => new B().get(path)", "send('/orders')", {("", 0)}),
+        ("class A {\n  base = '/x'\n  url(path) { return this.base + path }\n  get(path) { return fetch(this.url(path)) }\n}\nclass B extends A {\n  base = '/api'\n}\nexport const send = (path) => new B().get(path)", "send('/orders')", {(LIST, 0.95)}),
+        ("class A {\n  base = '/x'\n  url(path) { return this.base + path }\n  get(path) { return fetch(this.url(path)) }\n}\nclass B extends A {\n  base = '/api'\n}\nexport const send = (path) => new A().get(path)", "send('/orders')", {("", 0)}),
+        ("class A {\n  base = '/x'\n  url(path) { return this.base + path }\n  get(path) { return fetch(this.url(path)) }\n}\nclass B extends A {\n  constructor() { super(); this.base = '/api' }\n}\nclass C extends B {}\nexport const send = (path) => new C().get(path)", "send('/orders')", {(LIST, 0.95)}),
+        ("class A {\n  base = '/x'\n  url(path) { return this.base + path }\n  get(path) { return fetch(this.url(path)) }\n}\nclass B extends A {\n  base = '/api'\n}\nconst load = (a: A, path) => a.get(path)\nexport const send = (path) => load(MADE, path)", "send('/orders')", {(LIST, 0.6)}),
+        ("class A {\n  base = '/x'\n  use(b) { this.base = b }\n  get(path) { return fetch(this.base + path) }\n}\nexport const send = (path) => new A().get(path)", "send('/orders')", {(LIST, 0.6), ("GET:/orders", 0.6)}),
+        ("class A {\n  base = '/x'\n  constructor(on) { if (on) this.base = '/api' }\n  get(path) { return fetch(this.base + path) }\n}\nexport const send = (path) => new A(1).get(path)", "send('/orders')", {(LIST, 0.6)}),
+        ("class A {\n  base = this.base\n  get(path) { return fetch(this.base + path) }\n}\nexport const send = (path) => new A().get(path)", "send('/api/orders')", {(LIST, 0.6)}),
+        ("class A {\n  base = ''\n  get(path) { return fetch(this.base + path) }\n}\nclass B extends A {\n  base = '/api'\n}\nconst load = (a: A, path) => a.get(path)\nexport const send = (path) => load(MADE, path)", "send('/orders')", {(LIST, 0.6), ("GET:/orders", 0.6)}),
+        ("class A {\n  base = ''\n  get(path) { return fetch(this.base + path) }\n}\nconst api = new A()\napi.base = '/api'\nexport const send = (path) => api.get(path)", "send('/orders')", {(LIST, 0.6), ("GET:/orders", 0.6)}),
+        ("interface Http { get(path: string): any }\nclass A implements Http { get(path: string) { return fetch('/api' + path) } }\nclass B implements Http { get(path: string) { return fetch(path) } }\nexport const send = (http: Http, path: string) => http.get(path)", "send(made, '/orders')", {(LIST, 0.6), ("GET:/orders", 0.6)}),
+        # no address is given, the function says it itself, or the address is not what it is given
+        ("export const send = ({ url, keys }) => url ? fetch(url) : keys", "send({ keys: [] })", set()),
+        ("export const send = (id) => fetch(`/api/orders/${id}`)", "send(5)", set()),
+        ("export const send = (url) => { console.log(url); return fetch('/api/orders') }", "send('/api/orders/5')", set()),
+        ("export const send = (url) => fetch(TABLE[url])", "send('/api/orders')", set()),
+        ("export const send = (url) => fetch(url === '/api/orders' ? '/a' : '/b')", "send('/api/orders')", set()),
+    ],
+)  # fmt: skip
+def test_a_call_of_an_own_function_that_sends_a_request(tmp_path: Path, own: str, call: str, reached: set[tuple[str, float]]) -> None:
+    _, db = _shop(
+        tmp_path, {"web/api.ts": own + "\n", "web/page.ts": f"import {{ send }} from './api'\nexport const page = (id) => {call}\n"}
+    )
+    assert {(route, sure) for name, route, sure in _asked(db) if name == "page"} == reached
+
+
+@pytest.mark.parametrize(
+    ("body", "sure"),
+    [
+        ("let url = '/api' + path\n  if (query) url += '?' + query\n  return fetch(url)", 0.95),
+        ("if (!path.startsWith('/api')) path = '/api' + path\n  return fetch(path)", 0.6),
+        ("let url\n  url = `/api${path}`\n  return fetch(url)", 0.95),
+    ],
+)
+def test_an_address_that_is_made_step_by_step(tmp_path: Path, body: str, sure: float) -> None:
+    own, page = (
+        f"export function send(path, query) {{\n  {body}\n}}\n",
+        "import { send } from './api'\nexport const page = () => send('/orders')\n",
+    )
+    _, db = _shop(tmp_path, {"web/api.ts": own, "web/page.ts": page})
+    assert _asked(db) == {("page", LIST, sure)}
+
+
+def test_an_object_that_is_changed_before_the_call(tmp_path: Path) -> None:
+    page = "import { send } from './api'\nexport function page() {\n  const init: RequestInit = {}\n  init.method = 'POST'\n  return send('/api/orders', init)\n}\n"
+    _, db = _shop(tmp_path, {"web/api.ts": "export const send = (url, init) => fetch(url, init)\n", "web/page.ts": page})
+    assert _asked(db) == {("page", LIST, 0.6), ("page", ADD, 0.6)}
+
+
+def test_a_hook_and_the_functions_that_make_the_address(tmp_path: Path) -> None:
+    """The page ``/orders`` is no route of theirs: every way puts ``/api`` before it that says so much."""
+    _, db = _shop(tmp_path, CHAIN)
+    assert _asked(db) == {("Page.all", LIST, 0.6), ("Page", ONE, 0.6)}
+
+
+EDITS = [
+    ("web/send.ts", "'GET'", "'POST'", {("Page.all", ADD, 0.6), ("Page", "", 0)}),
+    ("web/urls.ts", "'/api'", "'/v2'", {("Page.all", "", 0), ("Page", "", 0)}),
+    ("web/send.ts", "fetch(url", "print(url", set()),
+    ("web/hook.ts", "httpGet(own(url)", "httpGet(url", {("Page.all", "GET:/orders", 0.95), ("Page", "", 0)}),
+    ("web/hook.ts", "=> urlOf(url)", "=> '/api/orders'", {("useApi.get", LIST, 0.95)}),
+    ("server.ts", "'/api/orders/:id'", "'/api/orders/:id/full'", {("Page.all", LIST, 0.6), ("Page", "", 0)}),
+]
+
+
+@pytest.mark.parametrize(("path", "old", "new", "asked"), EDITS)
+def test_an_edit_on_the_way_changes_the_requests_of_a_page_that_nobody_touched(
+    tmp_path: Path, path: str, old: str, new: str, asked: set[tuple[str, str, float]]
+) -> None:
+    """And taking it back gives the first ones again: each time an update has what a build from nothing has."""
+    repo, db = _shop(tmp_path, CHAIN)
+    before = {**CHAIN, "server.ts": SERVER}[path]
+    assert old in before
+    for n, (text, expected) in enumerate([(before.replace(old, new), asked), (before, {("Page.all", LIST, 0.6), ("Page", ONE, 0.6)})]):
+        repo.write(path, text)
+        repo.commit(str(n))
+        build(repo.path, db, incremental=True)
+        build(repo.path, tmp_path / f"{n}.db", incremental=False)
+        assert _asked(db) == expected and not stored_db_diff(db, tmp_path / f"{n}.db")
+
+
+def test_a_file_that_an_update_walks_twice_notes_its_requests_once(tmp_path: Path) -> None:
+    """Once for what its ``go`` is made with, and once for the path that it gives to a package from now on."""
+    make = "import { Umzug } from 'umzug'\nexport function migrator(dir: string): { go: number } { %s; return { go: 1 } }\n"
+    use = "import { go } from './start'\nexport function use() { return %s }\n"
+    start = "import { migrator } from './make'\nimport { httpGet } from './send'\n"
+    start += "export const { go } = migrator('migrations/*.ts')\nexport const orders = () => httpGet('/api/orders')\n"
+    files = {**CHAIN, "web/make.ts": make % "log(dir)", "web/use.ts": use % "1", "web/start.ts": start}
+    repo, db = _shop(tmp_path, files)
+    repo.write("web/make.ts", make % "new Umzug({ migrations: { glob: dir } })")
+    repo.write("web/use.ts", use % "go")
+    repo.commit("it gives the path on")
+    build(repo.path, db, incremental=True)
+    build(repo.path, tmp_path / "anew.db", incremental=False)
+    assert ("orders", LIST, 0.95) in _asked(db) and not stored_db_diff(db, tmp_path / "anew.db")
+
+
+def test_a_class_that_gives_a_field_another_value_in_a_file_that_nobody_touched(tmp_path: Path) -> None:
+    """Who is asked is read for the class that is made. Each time an update has what a build from nothing has."""
+    base = "export class Api {\n  base = '/x'\n  get(path: string) { return fetch(%spath) }\n}\n"
+    shop = "import { Api } from './api'\nexport class Shop extends Api {\n  base = '%s'\n}\nexport const shop = new Shop()\n"
+    page = "import { shop } from './shop'\nexport const page = () => shop.get('/orders')\n"
+    files = {"web/api.ts": base % "", "web/shop.ts": shop % "/api", "web/page.ts": page, "web/main.ts": "import './page'\n"}
+    repo, db = _shop(tmp_path, files)
+    known, other = {("page", LIST, 0.95)}, "GET:/orders"
+    assert _asked(db) == {("page", other, 0.95)}
+    states = [
+        ("web/api.ts", base % "this.base + ", known),
+        ("web/shop.ts", shop % "", {("page", other, 0.95)}),
+        ("web/shop.ts", shop % "/api", known),
+        ("web/main.ts", "import { shop } from './shop'\nshop.base = location.host\n", {("page", LIST, 0.6), ("page", other, 0.6)}),
+        ("web/main.ts", "import './page'\n", known),
+        ("web/api.ts", base % "", {("page", other, 0.95)}),
+    ]
+    for n, (path, text, asked) in enumerate(states):
+        repo.write(path, text)
+        repo.commit(str(n))
+        build(repo.path, db, incremental=True)
+        build(repo.path, tmp_path / f"{n}.db", incremental=False)
+        assert _asked(db) == asked and not stored_db_diff(db, tmp_path / f"{n}.db"), n
+
+
+STAND_IN = "import express from 'express'\nconst fake = express()\nfake.get('%s', stand)\nfunction stand(req, res) {}\n"
+ASKS = "import { httpGet } from '%s'\nexport const %s = () => httpGet('%s')\n"
+
+
+@pytest.mark.parametrize("path", ["/api/orders/7", "/api/orders/:id", "/api/:kind/7"])
+def test_a_page_does_not_ask_the_server_of_a_test(tmp_path: Path, path: str) -> None:
+    """Neither where the path of that one is more exact, nor where both have the same. Its own test asks it, through the same function."""
+    own = STAND_IN % path + ASKS % ("../web/send", "own", "/api/orders/7")
+    other = ASKS % ("../web/send", "other", "/api/orders/7")
+    page = ASKS % ("./send", "page", "/api/orders/7")
+    _, db = _shop(tmp_path, {**CHAIN, "web/page.ts": page, "test/a.test.ts": own, "test/b.test.ts": other})
+    asked = {(name, sure) for name, _, sure in _asked(db) if name in ("page", "own", "other")}
+    with GraphStore(resolve_graph(db)) as store:
+        store.init_db(read_only=True)
+        links = store.query(f"SELECT a.name, b.name FROM {LINKS} WHERE r.type = 'CALLS' AND b.name IN ('one', 'stand')")
+    assert asked == {("page", 0.95), ("own", 0.95), ("other", 0.95)}
+    assert {tuple(link) for link in links if link[0] in ("page", "own", "other")} == {("page", "one"), ("other", "one"), ("own", "stand")}
+
+
+def test_an_open_path_of_a_test_does_not_answer_for_the_page(tmp_path: Path) -> None:
+    """``/bills/:id`` of a stand-in fits all that ``send`` can ask for. The application has ``/bills/open``, and only the page says ``open``."""
+    send = "export const send = (kind: string) => fetch(`/bills/${kind}`)\n"
+    page = "import { send } from './api'\nexport const page = () => send('open')\n"
+    real = SERVER + "app.get('/bills/open', open)\nfunction open(req, res) {}\n"
+    _, db = _shop(tmp_path, {"server.ts": real, "web/api.ts": send, "web/page.ts": page, "test/a.test.ts": STAND_IN % "/bills/:id"})
+    assert _asked(db) == {("page", "GET:/bills/open", 0.95)}

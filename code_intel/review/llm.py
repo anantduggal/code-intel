@@ -36,8 +36,8 @@ from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
 from code_intel.review.replies import plain_escapes
 from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
-from code_intel.review.sources import read_listed, read_text
-from code_intel.review.whole import Whole, lines_in, room, split
+from code_intel.review.sources import as_lines, read_listed, read_text
+from code_intel.review.whole import Whole, fence_for, lines_in, room, split
 from code_intel.review.word_search import lines_naming
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -99,7 +99,7 @@ def build_prompt(
         parts += ["", GRAPH_NOTE]
     if flags:
         parts += ["", flags.rstrip()]
-    parts += ["", "## Diff", "```diff", diff_text, "```"] + (["", others] if others else [])
+    parts += ["", "## Diff", f"{(fence := fence_for(diff_text))}diff", diff_text, fence] + (["", others] if others else [])
     if unseen:
         parts += ["", f"## {UNSEEN_HEADING}", UNSEEN_NOTE, "", unseen]
     if depends:
@@ -628,7 +628,7 @@ def unseen_files(repo: Path, report: Report) -> str:
             text = data.decode(errors="replace")
         else:
             text = read_text(repo, report.head_sha, path) or ""
-        lines = text.splitlines()
+        lines = as_lines(text)
         numbered, used = [], 0
         for k, line in enumerate(lines, 1):
             row = f"{k:5}  {line}"
@@ -638,7 +638,8 @@ def unseen_files(repo: Path, report: Report) -> str:
             numbered.append(row)
             used += len(row) + 1
         left -= used
-        out.append(f"### {path} (head, {len(lines)} lines)\n```\n" + "\n".join(numbered) + "\n```")
+        fence = fence_for(text)
+        out.append(f"### {path} (head, {len(lines)} lines)\n{fence}\n" + "\n".join(numbered) + f"\n{fence}")
     return "\n\n".join(out)
 
 

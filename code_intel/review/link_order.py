@@ -15,7 +15,7 @@ from types import MappingProxyType
 from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.models import Edge, Node
-from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, load_plugins
+from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, cgo, load_plugins
 from pipeline.ts_file_walker import is_ts
 
 
@@ -162,7 +162,10 @@ class _Turns:
         self._plugins = languages_done_whole()
         self._turn: dict[str, int] = {}  # by file; 0: of no such language
 
-    def of(self, path: str) -> int:
+    def of(self, path: str, language: str | None = None) -> int:
+        """``language``: of what the link was made for, as the C code in a Go file is read by the C plug-in."""
+        if language in ("c", "cpp") and path.endswith(".go"):
+            return self.of(f"_.{language}")
         if path not in self._turn:
             first = next((plugin for plugin in self._plugins if plugin.owns(path)), None)
             together = [i for i, p in enumerate(self._plugins, 1) if first is not None and (p is first or first.id in p.shares_code_with)]
@@ -200,7 +203,8 @@ def in_order(graph: KnowledgeGraph) -> None:
     made: set[tuple[str, str]] = set()
     for edge in graph.iter_edges():
         source = graph.get_node(edge.source_id)
-        of_its_own = turns.of(source.file_path) if source is not None and edge.type not in _LINKED_LATER else 0
+        language = cgo.language_of(edge, graph.get_node(edge.target_id))
+        of_its_own = turns.of(source.file_path, language) if source is not None and edge.type not in _LINKED_LATER else 0
         place = turns.place(edge, of_its_own) if of_its_own else _place(edge, source)
         if place[1] == _Pass.MADE_WITH:  # a constant is linked to what its value uses, and again as one that reads it
             if (ends := (edge.source_id, edge.target_id)) in made:

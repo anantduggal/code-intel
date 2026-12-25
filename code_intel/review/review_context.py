@@ -25,6 +25,7 @@ from code_intel.review.body_facts import KINDS as BODY_KINDS
 from code_intel.review.checks import qual_of, span
 from code_intel.review.model import Finding, Report, unseen_note
 from code_intel.review.pack import DESIGN_RULES
+from code_intel.review.whole import fence_for
 
 SCHEMA = "code-intel.review-context/1"
 DEFAULT_TOKENS = 12_000
@@ -388,7 +389,8 @@ def markdown(ctx: dict[str, Any]) -> str:
             lines.append(f"- proof, {where}: ({p['path']}:{p['line']}) {p['note']}" + (f": `{p['snippet']}`" if p["snippet"] else ""))
         for i in f["context"]:  # an item that is not code (history, co-change) has no line, so it names no site
             place = f"{i['path']}:{i['line']}-{i['end_line']}" if i.get("line") else i["path"]
-            lines += [f"{i['kind']} ({place}), {i['why']}:", "```", i["code"], "```"]
+            fence = fence_for(i["code"])
+            lines += [f"{i['kind']} ({place}), {i['why']}:", fence, i["code"], fence]
         if f["more"]["remaining"]:
             lines.append(f"({f['more']['remaining']} more context items: review_context(flag={f['id']}, page=2))")
     if ctx.get("peers"):  # the block's own heading, raised to this answer's level so a reader sees one heading

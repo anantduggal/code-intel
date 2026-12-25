@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
-from pipeline.source import python_tree, read_source
+from pipeline.source import is_left, python_tree, read_source
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,8 @@ _cache: dict[tuple[str, int, int], ModuleScope | None] = {}
 
 def read_module_scope(path: Path) -> ModuleScope | None:
     """The module scope of the file at path; None when it can't be read or parsed (what it binds is unknown)."""
+    if is_left(path):  # its text is not the one on the disk
+        return _read(path)
     try:
         st = path.stat()
     except OSError:

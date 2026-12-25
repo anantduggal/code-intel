@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Generator, Iterator, Mapping
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
 from pipeline.languages.engine import Grammar, text
@@ -45,6 +45,13 @@ def settled(asking: Asking[_Answer]) -> _Answer:
             given.append(done.value)
             if not waiting:
                 return given.pop()
+
+
+@cache
+def go_grammar() -> Grammar:
+    from pipeline.languages.go import SPEC  # not at the top: the plug-in imports much that a question about names does without
+
+    return Grammar(SPEC)
 
 
 def parse_go(grammar: Grammar, source: bytes) -> Tree:
