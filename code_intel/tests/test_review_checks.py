@@ -296,6 +296,27 @@ def test_a_typescript_caller_that_was_renamed_with_its_file(git_repo):
     assert ("src/invoice.ts", 5) in {(e.path, e.line) for e in found.evidence}
 
 
+@pytest.mark.parametrize(
+    ("call", "told"),
+    [("web.shut(2)", False), ("till.shut(2)", True), ("till.shut(1)", True)],
+    ids=["on another object", "edited", "as it was"],
+)
+def test_a_function_of_the_same_name_in_another_file_is_the_old_one_only_with_the_same_object(git_repo, call, told):
+    repo = git_repo("web")
+    repo.write("tsconfig.json", "{}\n")
+    till = "export class Till {\n  shut(n: number) { return n }\n  open() { return 1 }\n}\n"
+    repo.write("src/till.ts", till)
+    repo.write("src/old.ts", "import { Till } from './till'\nexport function close(till: Till) {\n  return till.shut(1)\n}\n")
+    repo.commit("before")
+    repo.write("src/till.ts", till.replace("  shut(n: number) { return n }\n", ""))
+    repo.remove("src/old.ts")
+    on = call.partition(".")[0]
+    repo.write("src/new.ts", f"export function close({on}: any) {{\n  const more = 1\n  const less = more - 1\n  return less + {call}\n}}\n")
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert [(e.path, e.line) for f in found for e in f.evidence] == ([("src/new.ts", 4)] if told else [])
+
+
 SHOP = {
     ".py": "def rate(x):\n    return x * 2\n\n\ndef other(x):\n    return x\n",
     ".ts": "export function rate(x: number) {\n  return x * 2\n}\n\nexport function other(x: number) {\n  return x\n}\n",

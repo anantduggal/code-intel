@@ -802,6 +802,9 @@ def _still_written(ctx: Context, e: Edge, bn: Node, now: str, names_it: _Names) 
     same = next((ln for ln in uses if ctx.head.line(path, ln).strip() == was), None)
     if same is not None:
         return path, same, 0.95
+    if bn.kind == NodeKind.METHOD and hpath != path and not path.endswith(".go") and (read := _as_read(bn.name, was)):
+        # another file can have a new function of that name: without types only the same object says that it is the old one
+        uses = [ln for ln in uses if read & _as_read(bn.name, ctx.head.line(path, ln))]
     return (path, uses[0], 0.8) if uses else None
 
 
@@ -813,13 +816,17 @@ def _uses_now(ctx: Context, bn: Node, path: str, user: str, before: str) -> list
         there = [ln for ln, text in enumerate(ctx.head.lines(path), 1) if _word(bn.name).search(text)]
         # a method can be called by a text or taken out of its object, so there :class:`_Names` alone says what is no use of it
         return [ln for ln in there if not in_go or lost_to(ctx, bn, path, ln, user) is not None]
-    as_read = re.compile(rf"(?:[\w$.\])?!]*\.|(?<![\w$.])){re.escape(bn.name)}(?![\w$])")
-    was = set(as_read.findall(before))
+    was = _as_read(bn.name, before)
     return sorted(
         ln
         for ln, can_be in ctx.names.named(path, bn).items()
-        if can_be or (can_be is None and was.intersection(as_read.findall(ctx.head.line(path, ln))))
+        if can_be or (can_be is None and was.intersection(_as_read(bn.name, ctx.head.line(path, ln))))
     )
+
+
+def _as_read(name: str, text: str) -> set[str]:
+    """How a text reads the name: alone, or from which object, ``shop.desk.name``."""
+    return set(re.findall(rf"(?:[\w$.\])?!]*\.|(?<![\w$.])){re.escape(name)}(?![\w$])", text))
 
 
 def _uses_within(snap: Snapshot, n: Node, name: str) -> list[int]:
