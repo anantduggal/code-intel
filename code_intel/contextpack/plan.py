@@ -12,7 +12,7 @@ from code_intel.contextpack.callers import Call, direct_callers
 from code_intel.contextpack.history import Fix, past_fixes
 from code_intel.contextpack.suites import suite_hints
 from code_intel.db import GraphStore
-from code_intel.mcp.formatting import format_places
+from code_intel.mcp.formatting import format_places, notes_of
 from search.build import load_source_roots
 from search.engine import load_search_engine
 from search.hybrid import SearchResult
@@ -51,6 +51,7 @@ class Plan:
     targets: list[Target]
     tests: list[Check]
     commands: list[str]
+    notes: dict[str, str]  # by the command: what its reader has to know
     fixes: list[Fix]
     history_note: str
     steps: list[str]
@@ -146,7 +147,7 @@ def _django_label(path: str) -> str:
     return ".".join(parts) if all(part.isidentifier() for part in parts) else ""
 
 
-def _plan_commands(hits: list[SelectedTest], roots: dict[str, Path], follow: Leads | None) -> list[str]:
+def _plan_commands(hits: list[SelectedTest], roots: dict[str, Path], follow: Leads | None) -> dict[str, str]:
     suites = [h for h in hits if h.node.file_path.startswith("tests/") and h.node.file_path.endswith(".py")]
     if not suites or "" not in roots or not _has_django_runner(roots[""]):
         return run_commands(hits, roots=roots, follow=follow)
@@ -154,13 +155,13 @@ def _plan_commands(hits: list[SelectedTest], roots: dict[str, Path], follow: Lea
     # An example can belong to a mixin. Let the runner collect its module,
     # separately so a missing backend in one suite doesn't block the others.
     labels = dict.fromkeys(label for h in suites if (label := _django_label(h.node.file_path)))
-    commands = [f"python tests/runtests.py --verbosity 2 --parallel 1 {label}" for label in labels]
-    return commands + run_commands([h for h in hits if h not in suites], roots=roots, follow=follow)
+    commands = dict.fromkeys((f"python tests/runtests.py --verbosity 2 --parallel 1 {label}" for label in labels), "")
+    return commands | run_commands([h for h in hits if h not in suites], roots=roots, follow=follow)
 
 
 def _checks(
     hits: list[SelectedTest], roots: dict[str, Path], files: Iterable[str] = (), follow: Leads | None = None
-) -> tuple[list[Check], list[str]]:
+) -> tuple[list[Check], dict[str, str]]:
     # One example per file gives distinct suites a turn. Runner commands interpolate paths and identifiers.
     distinct: dict[str, SelectedTest] = {}
     for hit in hits:
@@ -260,7 +261,7 @@ def make_plan(adapter: GraphStore, index: Path, repo: Path, issue: str, limit: i
     results = load_search_engine(index, repo).search(issue.strip(), top_k=100)
     nodes = _definitions(adapter, results, limit)
     if not nodes:
-        return Plan([], [], [], [], "", ["No matching function. Try an identifier, traceback or error message."])
+        return Plan([], [], [], {}, [], "", ["No matching function. Try an identifier, traceback or error message."])
     targets = _targets(adapter, nodes, results)
     roots = load_source_roots(index, repo)
     hits = select_tests(adapter, nodes, max_depth=2, roots=roots)
@@ -269,7 +270,7 @@ def make_plan(adapter: GraphStore, index: Path, repo: Path, issue: str, limit: i
 
 
 def _with_context(
-    issue: str, targets: list[Target], checks: list[Check], commands: list[str], roots: dict[str, Path], index: Path, repo: Path
+    issue: str, targets: list[Target], checks: list[Check], commands: dict[str, str], roots: dict[str, Path], index: Path, repo: Path
 ) -> Plan:
     # File history and source lines belong to the same checkout as the leading candidate.
     frontend = "frontend/" in roots and targets[0].file.startswith("frontend/")
@@ -279,7 +280,8 @@ def _with_context(
     terms = {term.lower() for target in targets for term in (*target.matched_terms, target.name.split(".")[-1])}
     fixes, note = past_fixes(source, index, paths, terms, frontend=frontend)
     target = replace(targets[0], file=paths[0])
-    return Plan(targets, checks, commands, fixes, note, _outline(issue, target, checks, source))
+    notes = {command: said for command, said in commands.items() if said}
+    return Plan(targets, checks, [*commands], notes, fixes, note, _outline(issue, target, checks, source))
 
 
 def _target_lines(rank: int, target: Target) -> list[str]:
@@ -310,6 +312,7 @@ def format_plan(plan: Plan) -> str:
         distance = f", {check.depth} hops" if check.depth else ""
         lines.append(f"- {check.run_id} [{check.reason}{distance}]")
     lines.extend(plan.commands)
+    lines.extend(notes_of(dict.fromkeys(plan.commands, "") | plan.notes))
     if not plan.tests:
         lines.append("No test mapped. Add the regression and run the enclosing suite.")
     lines.extend(_history_lines(plan))

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from tree_sitter import Parser
 
+from code_intel.mcp.formatting import in_code, shell_word
 from pipeline.frameworks.tsast import as_call, string_value, walk
 from pipeline.languages.of_file import as_text_says
 from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
@@ -90,7 +91,8 @@ class Files(Protocol):
 
 
 class Way(NamedTuple):
-    """How a file is tested: the folder, the command before its name (without one: the command of before), and what the reader has to know."""
+    """How a file is tested: the folder, the command before its name (without one: the command of before), and what the reader has to know, in a
+    sentence of its own: what stands behind a command on its line goes to the program in some shells."""
 
     folder: str
     command: str
@@ -100,8 +102,8 @@ class Way(NamedTuple):
     program: str = ""  # the one that reads the name, where it is known
 
 
-def commands(paths: Iterable[str], files: Files) -> list[str]:
-    """The commands that run these test files, one for each package and way to run them."""
+def commands(paths: Iterable[str], files: Files) -> dict[str, str]:
+    """The commands that run these test files, one for each package and way to run them, each with what its reader has to know."""
     from code_intel.review.ts_names import files_once  # review imports this module
 
     groups: dict[tuple[Way, str], list[str]] = {}
@@ -110,19 +112,18 @@ def commands(paths: Iterable[str], files: Files) -> list[str]:
         way = _way(path, files, others)
         name = path[len(way.folder) + 1 :] if way.folder else path
         groups.setdefault((way, "" if way.together else name), []).append(name)
-    out = []
+    out: dict[str, str] = {}
     for (way, _), names in groups.items():
-        given = _given(names, way.program)
-        # where no script says it, one of the two that most projects have
-        whole = (
-            f"npx vitest run {given}   # or: npx jest {_given(names, 'jest')}"
-            if not way.command
-            else f"{way.command} {given}"
-            if way.named
-            else way.command
-        )
-        out.append((f"(cd {shlex.quote(way.folder)} && {whole})" if way.folder else whole) + way.note)
+        if way.command:
+            out[_from(way.folder, f"{way.command} {_given(names, way.program)}" if way.named else way.command)] = way.note
+        else:  # where no script says it, one of the two that most projects have
+            other = in_code(_from(way.folder, f"npx jest {_given(names, 'jest')}"))
+            out[_from(way.folder, f"npx vitest run {_given(names, way.program)}")] = f"Or, if the project uses jest: {other}"
     return out
+
+
+def _from(folder: str, command: str) -> str:
+    return f"(cd {shell_word(folder)} && {command})" if folder else command
 
 
 def _given(names: list[str], program: str) -> str:
@@ -131,7 +132,7 @@ def _given(names: list[str], program: str) -> str:
         names = [re.sub(r"[][(){}*+?^$|\\]", r"\\\g<0>", name) for name in names]
     elif program in _BY_GLOB:
         names = [name.replace("[", "[[]") for name in names]
-    return " ".join(map(shlex.quote, names))
+    return " ".join(map(shell_word, names))
 
 
 def _way(path: str, files: Files, others: OthersRead) -> Way:
@@ -165,12 +166,12 @@ def _way(path: str, files: Files, others: OthersRead) -> Way:
         if program and _in(folder, posixpath.normpath(program)) == path:
             return whole
         if by_itself.program in ("node", "bun") and not by_glob:
-            note = f"   # by itself: without the rest of the test script, {' '.join(script.split())!r}"
+            note = f"It runs by itself, without the rest of the test script: {in_code(' '.join(script.split()))}"
             if before and by_itself.program == "node":
                 return Way(folder, before, note, together=False)
             return by_itself._replace(folder=folder, note=note, together=False)
         why = "a name with [ in it is a pattern to it" if by_glob else "it takes no names of files"
-        return whole._replace(note=f"   # the whole test script: {why}, so it says nothing of a file that it does not run")
+        return whole._replace(note=f"This is the whole test script: {why}, so it says nothing of a file that it does not run")
     return by_itself
 
 
@@ -193,7 +194,7 @@ def _with_settings(path: str, files: Files) -> Way | None:
             if dirs is None:
                 return None
             if any(f"{path}/".startswith(_below(folder, each)) for each in dirs):
-                return Way(folder, _PLAYWRIGHT + (f" -c {shlex.quote(said[0])}" if said["other"] else ""), program="playwright")
+                return Way(folder, _PLAYWRIGHT + (f" -c {shell_word(said[0])}" if said["other"] else ""), program="playwright")
     return None
 
 
@@ -280,7 +281,7 @@ def _node(command: list[str]) -> tuple[str, str]:
 
 def _quoted(word: str) -> str:
     name, equals, value = word.partition("=")
-    return f"{name}={shlex.quote(value)}" if equals and re.fullmatch(r"\w+", name) else shlex.quote(word)
+    return f"{name}={shell_word(value)}" if equals and re.fullmatch(r"\w+", name) else shell_word(word)
 
 
 def _imported(path: str, text: str) -> set[str]:

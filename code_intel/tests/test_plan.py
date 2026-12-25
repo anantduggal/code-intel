@@ -132,12 +132,12 @@ def test_project_runner_isolates_modules_and_keeps_example_ids(tmp_path: Path, d
     other = NodeInfo("other", "test_login", "Method", "tests/auth/tests.py", 3, 4, True)
     checks, commands = _checks([hit, SelectedTest(other, 1, "calls")], roots)
     assert checks[0].run_id == f"{path}::PriceTests::test_sale"
-    assert commands == [
+    assert [*commands] == [
         "python tests/runtests.py --verbosity 2 --parallel 1 shop.nested.test_prices",
         "python tests/runtests.py --verbosity 2 --parallel 1 auth.tests",
     ]
     django_runner.write_text("raise AssertionError('never execute the runner')\n")
-    assert _checks([hit], roots)[1] == [f"pytest {path}::PriceTests::test_sale"]
+    assert [*_checks([hit], roots)[1]] == [f"pytest {path}::PriceTests::test_sale"]
 
 
 def test_project_runner_discovers_concrete_users_of_a_shared_test_base(tmp_path: Path, django_runner: Path):
@@ -146,8 +146,7 @@ def test_project_runner_discovers_concrete_users_of_a_shared_test_base(tmp_path:
     js = NodeInfo("js", "cart.test.ts", "File", "frontend/cart.test.ts", None, None, True)
     hits = [SelectedTest(item, 1, "calls") for item in (node, js)]
     _, commands = _checks(hits, {"": tmp_path, "frontend/": tmp_path / "web"})
-    assert commands[0] == "python tests/runtests.py --verbosity 2 --parallel 1 shop"
-    assert commands[1].startswith("npx vitest run cart.test.ts")
+    assert [*commands] == ["python tests/runtests.py --verbosity 2 --parallel 1 shop", "npx vitest run cart.test.ts"]
 
 
 def test_project_runner_never_receives_a_flag_or_an_empty_selection(tmp_path: Path, django_runner: Path):
@@ -232,7 +231,7 @@ def test_adjacent_js_suite_is_only_suggested_if_present(tmp_path: Path):
     assert suggestion.node_id == "frontend/prices.test.ts"
     assert suggestion.reason == "sibling filename only"
     _, commands = _checks([suggestion], roots)
-    assert commands[0].startswith("npx vitest run prices.test.ts")
+    assert [*commands] == ["npx vitest run prices.test.ts"]
 
 
 def test_outline_cites_the_named_setting_over_a_shared_boolean():
@@ -272,14 +271,14 @@ def test_package_root_match_does_not_cross_into_a_nested_package(tmp_path: Path)
     assert [check.file for check in checks] == ["test/rates.spec.js"]
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib/package.json").write_text("{}")
-    assert _checks([], {"": tmp_path}, source) == ([], [])
+    assert _checks([], {"": tmp_path}, source) == ([], {})
 
 
 def test_package_entry_needs_a_test_declaration_and_no_better_match(tmp_path: Path):
     (tmp_path / "package.json").write_text("{}")
     entry = tmp_path / "test.js"
     entry.write_text("export const helper = 1")
-    assert _checks([], {"": tmp_path}, ["index.js"]) == ([], [])
+    assert _checks([], {"": tmp_path}, ["index.js"]) == ([], {})
     entry.write_text("test('discount applies', () => {})")
     checks, commands = _checks([], {"": tmp_path}, ["index.js"])
     assert [c.file for c in checks] == ["test.js"] and not commands
@@ -296,7 +295,7 @@ def test_suite_hints_stay_in_checkout_and_respect_the_ten_file_limit(tmp_path: P
     outside.mkdir()
     (outside / "bad.spec.js").touch()
     (root / "tests/bad.spec.js").symlink_to(outside / "bad.spec.js")
-    assert _checks([], {"": root}, ["../bad.js", "bad.js"]) == ([], [])
+    assert _checks([], {"": root}, ["../bad.js", "bad.js"]) == ([], {})
     for i in range(12):
         (root / f"tests/case{i}.spec.js").touch()
     checks, commands = _checks([], {"": root}, (f"case{i}.js" for i in range(12)))

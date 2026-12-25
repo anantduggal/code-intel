@@ -18,6 +18,7 @@ from code_intel.mcp.formatting import (
     files_not_imported_heading,
     format_places,
     lines_left,
+    notes_of,
     users_of_values,
     with_values,
 )
@@ -352,6 +353,8 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
         out.styled(("Tests to run:", "bold"), " " + " ".join(shown) + (f" (+{left_out} more)" if left_out else ""))
         for command in run:
             out.command(command)
+        for note in notes_of(dict.fromkeys(run, "") | r["test_commands"]["notes"]):
+            out.line(note, style="dim")
         if by_hand:
             out.line(f"  by hand: {' '.join(by_hand)}", style="dim")
     else:

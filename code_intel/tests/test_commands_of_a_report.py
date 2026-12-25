@@ -3,11 +3,14 @@ commits and a graph built at its head; the comment on a pull request and the ter
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.cli_graph.render import Out, render_report
 from code_intel.pr.markdown import render_markdown
 from code_intel.tests.test_changed_fields import _changed
@@ -149,6 +152,19 @@ def test_the_command_is_the_one_of_the_projects_own_runner(tmp_path: Path, capsy
     files, path, edit, command = RUNNERS[name]
     _, report = _changed(tmp_path, files, path, edit)
     assert _said(report, capsys) == ([command], [command])
+
+
+def test_what_its_reader_has_to_know_stands_outside_of_what_is_copied(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    adapter, report = _changed(tmp_path, TS, "pay.ts", ("x * 2", "x * 3"))
+    command, note = "npx vitest run pay.test.ts", "Or, if the project uses jest: `npx jest pay.test.ts`"
+    assert report["test_commands"]["notes"] == {command: note}
+    assert _said(report, capsys) == ([command], [command, note]) and f"```\n\n{note}\n" in render_markdown(report)
+    asked = ["tests-for", "price", "--db", str(adapter.path), "--repo", str(tmp_path / "repo")]
+    only = CliRunner().invoke(cli, [*asked, "--command"])
+    assert (only.stdout, only.stderr) == (f"{command}\n", f"{note}\n")
+    said = json.loads(CliRunner().invoke(cli, [*asked, "--json"]).stdout)
+    assert (said["commands"], said["notes"]) == ([command], {command: note})
+    assert f"Run:\n  {command}\n{note}\n" in CliRunner().invoke(cli, asked).stdout
 
 
 def test_a_test_in_a_language_without_a_runner_is_named_and_has_no_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

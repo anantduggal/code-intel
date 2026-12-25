@@ -6,6 +6,7 @@ count headers used across all three tools (query, context, impact).
 
 from __future__ import annotations
 
+import re
 import shlex
 from bisect import bisect_right
 from collections import Counter
@@ -228,3 +229,35 @@ def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:
 def counted(count: int, word: str) -> str:
     """``1 line``, ``2 lines``."""
     return f"{count} {word}" + ("" if count == 1 else "s")
+
+
+def flat(text: str) -> str:
+    """``text`` on one line: a name or path from the repository must not start an answer row of its own."""
+    return " ".join(text.split())
+
+
+def in_code(text: str) -> str:
+    """A text of one line, inert: a code span, so markdown in it shows as text, and without the signs that a terminal obeys. The fence is one
+    backtick longer than the longest run of backticks inside it (CommonMark)."""
+    text = "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def shell_word(text: str) -> str:
+    """*text* as one word on one line of a shell, whatever is in it. A quote keeps a line break in the word and still ends the line that somebody
+    pastes, and a terminal takes Ctrl-C for its own: what is not printable is written ``$'a\\012b'``, which bash, zsh and ksh read (POSIX.1-2024,
+    2.2.4, "Dollar-Single-Quotes"). There a quote is written so, too: the bash of macOS looks for ``!!`` before it knows this form, and ``\\'`` ends
+    the quote for it. A plain zsh reads ``=ls`` as where the program ls is (EQUALS)."""
+    if text.isprintable():
+        quoted = shlex.quote(text)
+        return f"'{text}'" if quoted == text and text.startswith("=") else quoted
+    said = (c if c.isprintable() and c not in "\\'" else "".join(f"\\{b:03o}" for b in c.encode("utf-8", "surrogateescape")) for c in text)
+    return f"$'{''.join(said)}'"
+
+
+def notes_of(commands: Mapping[str, str]) -> list[str]:
+    """What the readers of these commands have to know, a line for each, to stand apart from them: a command is alone on its line, since a plain zsh
+    takes ``#`` for a word like any other and hands what follows to the program."""
+    return [note if len(commands) == 1 else f"{in_code(command)}: {note}" for command, note in commands.items() if note]

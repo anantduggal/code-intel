@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from code_intel.mcp.formatting import format_places, users_of_values, with_values
+from code_intel.mcp.formatting import format_places, notes_of, users_of_values, with_values
 from code_intel.mcp.tools.impact import tier_limits
 
 MARKER = "<!-- code-intel:pr-report -->"
@@ -260,7 +260,8 @@ def _tests(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     if not tests:
         return ["#### Suggested tests", "", "No test has a direct path to the changed symbols.", ""]
     run, by_hand, left_out = (r["test_commands"][key] for key in ("run", "by_hand", "left_out"))
-    lines = ["#### Suggested tests", "", *(["```bash", *run, "```"] if run else [])]
+    notes = notes_of(dict.fromkeys(run, "") | r["test_commands"]["notes"])
+    lines = ["#### Suggested tests", "", *(["```bash", *run, "```"] if run else []), *(line for note in notes for line in ("", note))]
     if by_hand:  # no runner of this language is known
         lines += [*([""] if run else []), f"Test files to run by hand: {', '.join(f'`{path}`' for path in by_hand)}"]
     return [*lines, *_more(left_out, "more test files"), ""]
