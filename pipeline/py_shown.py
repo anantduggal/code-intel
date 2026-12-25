@@ -149,22 +149,26 @@ class Readers:
         have read as well, so the way goes only through files that one of them reads."""
         wanted = self._reading.get(edited, set()) - {edited}
         offers, told = {edited: set(names)}, dict[str, set[str]]()  # ``told``: of these, what the readers of a file have been asked about
-        todo, found = [edited], set[str]()
+        todo, found, stars = [edited], set[str](), set[str]()
         while todo and not wanted <= found:
             path = todo.pop()
             new = frozenset(offers[path] - told.setdefault(path, set()))
             told[path] |= new
             for other in sorted(self._reading.get(path, set()) | self._alone.get(path, {}).keys()) if new else ():
                 on_the_way = not wanted.isdisjoint(self._reading.get(other, set()))
-                if (other in found and not on_the_way) or not (on_the_way or other in wanted):
+                if not on_the_way and (other in found or not (other in wanted or path in stars)):
                     continue
                 sees, passes_on = self._takes(other, path, new, on_the_way)
                 if sees:
                     found.add(other)
+                elif EVERYBODY in self._imported(other):
+                    stars.add(other)
                 if more := passes_on - {EVERYBODY} - offers.get(other, set()):
                     offers.setdefault(other, set()).update(more)
                     todo.append(other)
-        return found & wanted
+        # a file with a star import never says the names that it hands on: they count for it only if somebody takes one from there, also
+        # one who found nothing by it until now and is no reader of the edited file yet
+        return (found | stars if found else found) & wanted
 
     def _takes(self, other: str, path: str, new: frozenset[str], on_the_way: bool) -> tuple[bool, set[str]]:
         """Whether a file comes to one of the *new* names of the file *path*, and the names by which it hands on what it takes."""
@@ -185,7 +189,7 @@ class Readers:
         passes_on = set(plain) if star else set[str]()
         if on_the_way and (taken or members):
             passes_on |= along(taken, self._shown(other), members)
-        return bool(taken or members or beside or star), passes_on
+        return bool(taken or members or beside), passes_on
 
 
 @functools.lru_cache(maxsize=4096)
