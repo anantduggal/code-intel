@@ -211,7 +211,8 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
     # In TypeScript a decorator has no link at all.
     begins = {(node[3], str(node[1]), node[4]): i for i, node in nodes.items()}
     named = dict[str, list[tuple[str, Place]]]()
-    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in ("", *_TS_EXTENSIONS)}).items():
+    may_be = dict.fromkeys(path for path, _, _ in begins if suffix(path) in ("", *_TS_EXTENSIONS))  # each once, in the order of the symbols
+    for path, lines in source.lines_of(may_be).items():
         text = "\n".join(lines)
         if (ending := suffix(as_text_says(path, text))) not in _TS_EXTENSIONS:
             continue
