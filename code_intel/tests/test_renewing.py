@@ -59,6 +59,7 @@ def answer(m):
     if how == "ping": return say(id=m["id"], result={{"pid": os.getpid()}})
     if HOW == "ends at its first question": os._exit(9)
     if HOW == "ends when told": wait_for("told"); os._exit(9)
+    if HOW == "closes its output and stays": os.close(1); return
     name = params["name"]
     if name in ("never", "answer when told", "end when told"): here.with_name("open").touch()
     if name == "never": return
@@ -78,6 +79,7 @@ for line in sys.stdin:
             asked.append(threading.Thread(target=answer, args=(m,)))
             asked[-1].start()
 for each in asked: each.join()
+if HOW == "closes its output and stays": here.with_name("open").touch(); time.sleep(600)
 """
 
 
@@ -557,6 +559,58 @@ def test_a_second_signal_reaches_a_server_that_did_not_hear_the_first(installati
     _until(installation.beside("heard").exists)
     window.process.send_signal(signal.SIGTERM)
     assert window.process.wait(20) == 130 and not _is_there(server)
+
+
+#: Another thread gets the signal, so nothing breaks off what the main thread waits for: as when one comes the moment before it falls asleep.
+NOTHING_WAKES_IT = """
+import os, signal, sys, threading, time
+def take_it():
+    while not os.path.exists({told!r}): time.sleep(0.01)
+    signal.pthread_kill(threading.get_ident(), signal.{way})
+threading.Thread(target=take_it, daemon=True).start()
+sys.argv = ["code_intel.mcp.server"]
+from code_intel.mcp.server import main
+main()
+"""
+
+
+@pytest.mark.parametrize("way", ["SIGINT", "SIGTERM"])
+def test_a_signal_that_comes_just_before_it_waits_ends_the_connection(installation: Installation, way: str) -> None:
+    window = Window(installation.python, "-P", "-c", NOTHING_WAKES_IT.format(told=str(installation.beside("told")), way=way))
+    server = window.answer(window.call())["pid"]
+    installation.tell()
+    try:
+        assert window.process.wait(20) == 128 + getattr(signal, way) and not _is_there(server)
+    finally:
+        window.process.kill()
+
+
+def test_a_signal_leaves_no_server_that_only_closed_its_output(installation: Installation) -> None:
+    installation.install("A", "closes its output and stays")
+    window = Window(installation.python)
+    window.call()
+    installation.wait_for_the_question()  # and it was told to end, which it does not do
+    window.process.send_signal(signal.SIGTERM)
+    window.process.wait(20)
+    _until(lambda: not _is_there(installation.started()[-1]))
+
+
+def test_a_signal_ends_a_connection_whose_client_reads_nothing(installation: Installation) -> None:
+    """Its server has answered and is gone; the answer is longer than the pipe takes."""
+    before = len(installation.started())
+    say = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "1"}}, {"method": "notifications/initialized"}]
+    say.append({"id": 2, "method": "tools/call", "params": {"name": "who", "arguments": {"long": 2_000_000}}})
+    program = NOTHING_WAKES_IT.format(told=str(installation.beside("told")), way="SIGINT")
+    window = subprocess.Popen([installation.python, "-P", "-c", program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_alone())
+    try:
+        assert window.stdin is not None
+        window.stdin.write(b"".join(json.dumps(each).encode() + b"\n" for each in say))
+        window.stdin.close()
+        _until(lambda: len(installation.started()) > before and not _is_there(installation.started()[-1]))
+        installation.tell()
+        assert window.wait(20) == 128 + signal.SIGINT
+    finally:
+        window.kill()
 
 
 def test_a_ping_waits_for_no_new_server(installation: Installation, window: Window) -> None:
