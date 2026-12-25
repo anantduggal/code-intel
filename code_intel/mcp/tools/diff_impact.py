@@ -202,7 +202,7 @@ def _removed_lines(removed: list[dict[str, Any]], everything: bool) -> list[str]
             continue
         lines.append(f"## {title} ({len(used)})\n")
         for x in used[:most]:
-            at = [f"{ref['file_path']}:{line}" for ref in x[key] for line in ref["lines"]]
+            at = [f"{ref['file_path']}:{line}{ref.get('where', '')}" for ref in x[key] for line in ref["lines"]]
             more = f" (+{len(at) - len(at[:places])} more)" if len(at) > len(at[:places]) else ""
             lines.append(f"- {x['name']} (was {x['file_path']}:{x['old_line']}): {', '.join(at[:places])}{more}")
             cut = cut or bool(more)

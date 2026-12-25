@@ -277,7 +277,9 @@ def _dead_row(r: dict[str, Any]) -> list[Any]:
 
 def _named_in(refs: list[dict[str, Any]]) -> str:
     """The files that name a removed symbol, each with its lines: all of them have to change."""
-    return "; ".join(f"{ref['file_path']}:{format_places([[line] for line in ref['lines']])}" if ref["lines"] else ref["file_path"] for ref in refs)
+    return "; ".join(
+        f"{ref['file_path']}:{format_places([[line] for line in ref['lines']])}{ref.get('where', '')}" if ref["lines"] else ref["file_path"] for ref in refs
+    )
 
 
 def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
