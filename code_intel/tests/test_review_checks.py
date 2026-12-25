@@ -3168,6 +3168,23 @@ def test_a_removed_method_that_another_file_has_from_a_pattern_is_told(git_repo)
     assert "shop/states.ts" in {e.path for e in found.evidence}
 
 
+def test_a_line_that_the_graph_linked_to_another_definition_of_the_name_is_no_use_of_the_removed_one(git_repo):
+    """A class loses its method ``middleware``. The function of that name beside it stays, by an alias, and so does who calls it."""
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    factory = "export class Factory {\n  middleware(n: number) { return n }\n  app() { return 1 }\n}\n"
+    repo.write("src/factory.ts", f"{factory}export function middleware(n: number) {{ return n }}\n")
+    uses = "export const one = middleware(1)\nexport const two = (of: any) => of.middleware(2)\nexport const both = (of: any) => of.middleware(middleware(3))\n"
+    uses += "export function run(of: any) {\n  of.middleware(4)\n  return [middleware]\n}\n"  # it hands the function on, below
+    repo.write("src/use.ts", f"import {{ Factory, middleware }} from './factory'\nexport const app = new Factory().app()\n{uses}")
+    repo.commit("start")
+    repo.write("src/factory.ts", factory.replace("  middleware(n: number) { return n }\n", "") + "import { made } from './made'\nexport const middleware = made\n")
+    repo.write("src/made.ts", "export function made(n: number) { return n }\n")
+    found = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    of_the_method = [f for f in found if f.symbol == "src/factory.ts:Factory.middleware:Method"]
+    assert {(e.path, e.line) for f in of_the_method for e in f.evidence} == {("src/use.ts", line) for line in (4, 5, 7)}  # on what has no type
+
+
 def test_a_removed_function_that_is_required_and_handed_on_is_told(git_repo):
     repo = git_repo("shop")
     repo.write("package.json", '{"name": "shop"}\n')
