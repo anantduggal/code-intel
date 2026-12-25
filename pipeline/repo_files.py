@@ -431,8 +431,11 @@ def up_to_a_dot(name: str) -> str:
 
 
 def _named(path: Path) -> str:
-    root = noted().root
-    return path.relative_to(root).as_posix() if root is not None and path.is_relative_to(root) else str(path)
+    """By its text: pathlib takes many times as long, and an update asks thousands of times."""
+    root, name = noted().root, os.fspath(path)
+    if root is None or not f"{name}{os.sep}".startswith(top := os.path.join(root, "")):
+        return name
+    return name[len(top) :].replace(os.sep, "/") or "."
 
 
 def _digest(answer: Any) -> str:
@@ -459,12 +462,12 @@ def _asked_of(path: Path) -> dict[str, str] | None:
 
 
 def _written(answers: Mapping[str, Mapping[str, str]]) -> list[str]:
-    return [json.dumps([kind, question, digest]) for kind, asked in answers.items() for question, digest in asked.items()]
+    return [f"{digest} {kind} {question}" for kind, asked in answers.items() for question, digest in asked.items()]
 
 
 def _answers_in(written: Iterable[str]) -> dict[str, dict[str, str]]:
     answers: dict[str, dict[str, str]] = {}
-    for kind, question, digest in map(json.loads, written):
+    for digest, kind, question in (row.split(" ", 2) for row in written):
         answers.setdefault(kind, {})[question] = digest
     return answers
 
