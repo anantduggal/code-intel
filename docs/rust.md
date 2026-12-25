@@ -16,6 +16,11 @@
 
 Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `<Frame as fmt::Display>::fmt`.
 
+**Procedural macros.** The function under `#[proc_macro]`, `#[proc_macro_attribute]` or `#[proc_macro_derive(Show)]` is the macro, by the
+name that the attribute gives it. `seven!()`, `#[traced]`, `cfg_attr(.., traced)` and `#[derive(Show)]` have a CALLS link to it with
+`metadata.macro`, from the function, the type or the constant they stand in or on; on an `impl` from its type. The name is looked up in the
+macros' own namespaces, so a function `seven` or a trait `Show` beside it keeps its own links. What the macro writes is not in the graph.
+
 **Functions handed over.** A function that is named and not called (an argument, a tuple, an array, a field, what a function gives back, a `static`
 table, a macro's argument) has a `REFERENCES` link from who names it. `metadata.call_at` is the line and column of its name, and `metadata.places`
 holds all of them, in the order of the source, when there are several: `(first, second)` and `(second, first)` differ there. What the order means is
