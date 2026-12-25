@@ -578,8 +578,7 @@ class Judge:
                 # ``price(**row)``, and ``price(rate=2)`` of a decorated one that has another name for it now
                 by_name = any(call is not None and (call[0].dstar or not gone.isdisjoint(call[0].keywords)) for call in read)
                 return worst if old is not None and not by_name and _only_other_names(old, new) else _unless_known(worst)
-            was, now = _types(before.parameters if before is not None else None), _types(one.node.parameters)
-            if old is not None and any(was.get(name) != now.get(name) for name in {*old.names()} & {*new.names()}):
+            if one.differs.is_retyped:
                 rest.insert(0, "type of a parameter")
         return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if rest else USES_IT
 
@@ -782,15 +781,6 @@ def _only_other_names(old: Signature, new: Signature) -> bool:
         return False
     renamed = {b.name for a, b in zip(old.params, new.params, strict=True) if a.name != b.name}
     return renamed.isdisjoint(p.name for p in old.params)
-
-
-def _types(parameters: str | None) -> dict[str, str]:
-    """What stands behind the colon of each parameter that has one."""
-    tree = ast.parse(f"def f{parameters if (parameters or '').startswith('(') else f'({parameters or str()})'}: pass").body[0]
-    assert isinstance(tree, ast.FunctionDef)
-    a = tree.args
-    every = [*a.posonlyargs, *a.args, *a.kwonlyargs, *(one for one in (a.vararg, a.kwarg) if one is not None)]
-    return {one.arg: ast.dump(one.annotation) for one in every if one.annotation is not None}
 
 
 def _in_words(what: Collection[str]) -> str:

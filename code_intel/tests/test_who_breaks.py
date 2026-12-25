@@ -1588,7 +1588,7 @@ WHOLE: dict[str, tuple[dict[str, str], str, tuple[str, str], str, str, str, bool
     **{
         f"python, by a class, {name}": (
             {
-                "lib.py": "class Box:\n    def __init__(self, n):\n        self.n = n\n\n    def fill(self, n):\n        return n\n",
+                "lib.py": "class Box:\n    def __init__(self, n: str):\n        self.n = n\n\n    def fill(self, n):\n        return n\n",
                 "use.py": f"from lib import Box\nfrom lib import Box as Other\n\n\nclass Mid(Box):\n    pass\n\n\nclass use(Mid):\n    def go(self):\n        return {call}\n",
             },
             "lib.py",
@@ -1599,9 +1599,15 @@ WHOLE: dict[str, tuple[dict[str, str], str, tuple[str, str], str, str, str, bool
             tier == "will_break" or "before" in why,
         )
         for name, call, edit, tier, why in (
-            ("one between", "Mid.__init__(self, 1)", ("__init__(self, n)", "__init__(self, n: int)"), "may_not_fit", "type of a parameter"),
+            (
+                "one between",
+                "Mid.__init__(self, 1)",
+                ("__init__(self, n: str)", "__init__(self, n: int)"),
+                "may_not_fit",
+                "type of a parameter",
+            ),
             ("one between, one less", "Mid.fill(self, 1)", ("fill(self, n)", "fill(self, n, m=0)"), "uses_it", ""),
-            ("another name", "Other.__init__(self, 1)", ("__init__(self, n)", "__init__(self, n, m=0)"), "uses_it", ""),
+            ("another name", "Other.__init__(self, 1)", ("__init__(self, n: str)", "__init__(self, n: str, m=0)"), "uses_it", ""),
             ("one between breaks", "Mid.fill(self, 1)", ("fill(self, n)", "fill(self, n, m)"), "will_break", "'m'"),
             ("never fitted", "Mid.fill(self, 1, 2, 3)", ("fill(self, n)", "fill(self, n, m)"), "may_not_fit", "did not fit before"),
         )

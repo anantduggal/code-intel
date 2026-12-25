@@ -8,6 +8,7 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 
 from __future__ import annotations
 
+import ast
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -18,10 +19,12 @@ from typing import Any
 from code_intel.constants import SCOPE_KINDS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node, is_unnamed
+from code_intel.review.annotations import Annotated, in_the_words_of
 from code_intel.review.checks import Index, class_id_of, lines_outside, own_span, qual_of
 from code_intel.review.class_fields import ChangedField, Field, FieldLines, changed_fields, field_lines
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
+from code_intel.review.fields import _module_names
 from code_intel.review.file_values import VALUE_KINDS, file_values
 from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, Differs, Head, differs, exported_apart, head_of, is_asked_for
 from code_intel.review.linemap import Diff, LineIndex, git_diff
@@ -247,12 +250,15 @@ def _differs(was: _File, before: Node, now: _File, n: Node, implicit: Collection
     old, new = was.head(before), now.head(n)
     if old is None or new is None or now.root is None:
         return None
+    is_retyped = False
+    if n.kind in _RUNS and (had := was.annotated(before)) is not None and (has := now.annotated(n)) is not None:
+        new, is_retyped = in_the_words_of(had, has, old, new)
     found = differs(old, new, is_exported_apart=exported_apart(now.root, n.name))
     has_no_constructor = "constructor" in implicit
     more = ["a method that Python calls by itself is gone"] if implicit and not has_no_constructor else []
     if len(was.defined(before)) > len(now.defined(n)) and _is_property(n):
         more.append(LESS_TO_SET)
-    return replace(found, what=(*found.what, *more), has_no_constructor=has_no_constructor)
+    return replace(found, what=(*found.what, *more), has_no_constructor=has_no_constructor, is_retyped=is_retyped)
 
 
 def _fields_differ(was: _File, before: Node, now: _File, n: Node, fields: tuple[ChangedField, ...]) -> dict[str, Differs]:
@@ -368,6 +374,20 @@ class _File:
 
     def defined(self, n: Node) -> list[Definition]:
         return self.definitions.get(qual_of(n.id), [])
+
+    def annotated(self, n: Node) -> Annotated | None:
+        """A function of Python with its types, and what their names mean in this file."""
+        if not self.snap.is_python(self.path):
+            return None
+        returns = next((d.returns for d in self.defined(n) if d.first <= (n.start_line or 0) <= d.last), None)
+        return Annotated.of(n.parameters, returns, n.decorators or (), self._names)
+
+    @cached_property
+    def _names(self) -> dict[str, str]:
+        try:
+            return _module_names(ast.parse((self.snap.root / self.path).read_bytes()))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return {}
 
     def code(self, n: Node) -> list[str] | None:
         """The symbol's code; None when it was not read apart from its text."""

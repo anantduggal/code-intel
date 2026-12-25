@@ -444,12 +444,23 @@ def _type_name(node: ast.expr, names: dict[str, str]) -> str:
     """The type a name stands for. Python says which: ``typing.List.__origin__`` is ``list``. A builtin and a name of
     typing keep their module, so that a project's own ``List`` is another type. Every other type goes by its own name,
     without the module it is imported from: that changes when a class moves, and the type does not (:func:`_same_type`)."""
+    module, name = _real_name(node, names)
+    return f"{module}.{name}" if module in ("builtins", "typing") else name or _last(node)
+
+
+def _with_its_module(node: ast.expr, names: dict[str, str]) -> str:
+    """The same, and every other type with its module: two classes of one name are two."""
+    module, name = _real_name(node, names)
+    return f"{module}.{name}" if module else ast.unparse(node)
+
+
+def _real_name(node: ast.expr, names: dict[str, str]) -> tuple[str, str]:
     module, _, name = _qualified(node, names).rpartition(".")
     if module in ("typing", "typing_extensions"):
         alias = getattr(typing, name, None)
         real = getattr(alias, "__origin__", None) or alias
         module, name = (real.__module__, real.__qualname__) if isinstance(real, type) else ("typing", name)
-    return f"{module}.{name}" if module in ("builtins", "typing") else name or _last(node)
+    return module, name
 
 
 def _whole_name(node: ast.expr, names: dict[str, str]) -> str:

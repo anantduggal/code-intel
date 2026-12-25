@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.review.wording import PlainStrings
@@ -43,6 +43,7 @@ class Definition:
     last: int
     header: str = ""  # a class's code without its body
     body: tuple[tuple[str, str], ...] = ()  # a class's own statements: (code, the attribute a plain ``x = …`` sets or "")
+    returns: ast.expr | None = field(default=None, compare=False)  # what a function says that it gives
 
 
 def dropped_attributes(before: list[Definition], after: list[Definition]) -> frozenset[str]:
@@ -94,7 +95,7 @@ class _Definitions(PlainStrings):
             header = ast.dump(ast.ClassDef(node.name, node.bases, node.keywords, [], node.decorator_list))
             self.out[name].append(Definition(ast.dump(node), first, last, header, body))
         else:
-            self.out[name].append(Definition(ast.dump(node), first, last))
+            self.out[name].append(Definition(ast.dump(node), first, last, returns=node.returns))
         return None  # its own entry, so no part of the one around it
 
 
