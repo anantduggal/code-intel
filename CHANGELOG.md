@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A line where a field is only possibly read or set says so, in every answer.** `const a = price.amount` and `either.amount`, with `either: Price | Cost`,
+  in one function are one link, which is as sure as its surest line. For TypeScript, `callers`, `impact` and `diff-impact` showed both lines as sure, and for
+  Python `diff-impact` did. The second line is marked as uncertain now. Existing graphs are rebuilt once.
 - **`code-intel dead` no longer calls a function unused whose only use stands in a file that Python cannot read.** A build takes the names that stand in
   such a file for uses. An update did not: a use that came or went there after the last whole build was missed, as in a new file that is half written or in
   code for an older Python (`asyncio.async(...)`). A file that could be read before and has a syntax error now still answers as it was.
