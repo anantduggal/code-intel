@@ -465,8 +465,6 @@ class Context:
     moved: dict[str, str]  # base id -> head id (same qualified name, another file)
     renamed: dict[str, str]  # base id -> head id (same file and kind, different name, similar body)
     hub_min: int
-    unknown_authors: set[tuple[str, int]] = field(default_factory=set)  # removed lines that the history check looked at and
-    # that are older than a shallow clone's history: (base path, line)
     go_sides: tuple[Surface, Surface] | None = None  # see go_breaks.sides
     go_uses: GoUses | None = None  # see go_uses.kept
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them

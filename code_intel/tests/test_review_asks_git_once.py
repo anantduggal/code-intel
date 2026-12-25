@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from code_intel.qa.history import check_undoes_recent_fix
 from code_intel.review.checks import ALL_CHECKS
 from code_intel.review.context_sections import history
 from code_intel.review.describe import check_description, parse
@@ -32,14 +31,14 @@ def _module(guarded: int, call: str = "load(value)") -> str:
 
 @pytest.fixture
 def shop(git_repo):
-    """A module whose guards came in one by one, each with a fix of its own, and which a formatter went over afterwards."""
+    """A module whose guards came in one by one, each with a reason of its own, and which a formatter went over afterwards."""
     repo = git_repo("shop")
     repo.write("shop/__init__.py", "")
     repo.write("shop/prices.py", _module(0))
     repo.commit("shop")
     for n in range(1, FUNCTIONS + 1):
         repo.write("shop/prices.py", _module(n))
-        repo.commit(f"Fix crash on a missing price, #{n}")
+        repo.commit(f"A missing price counts as 0, #{n}")
     repo.write("shop/prices.py", _module(FUNCTIONS, "load( value )"))
     repo.commit("a hand that likes spaces")
     repo.write("shop/prices.py", _module(FUNCTIONS))
@@ -63,7 +62,6 @@ def _said(repo: Path, report: Report) -> dict[str, Any]:
     """All that a review says of the history of the lines that the change takes away."""
     assert report.context is not None
     return {
-        "undone": [f.to_dict() for f in check_undoes_recent_fix(report.context)],
         "why": [f.to_dict() for f in check_description(report, parse("Simplify.", "test"), repo=repo)],
         "facts": [f.to_dict() for f in history_facts(repo, report)],
         "history": history(report.context).text,
@@ -120,7 +118,7 @@ def test_two_reviews_at_the_same_time_say_what_each_says_alone(shop, git_repo) -
     other.write("shop/prices.py", _module(0))
     other.commit("shop")
     other.write("shop/prices.py", _module(FUNCTIONS))
-    other.commit("Fix all prices at once, #99")
+    other.commit("All prices at once, #99")
     _without_guards(shop, FUNCTIONS)
     _without_guards(other, 3)
     alone = [_said(repo.path, _review(repo.path)) for repo in (shop, other)]

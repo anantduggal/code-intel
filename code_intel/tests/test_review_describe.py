@@ -290,13 +290,12 @@ def _add_guard(shop, message: str, guard: str = GUARD) -> str:
 
 def _guard_reformatted(shop, reformat_message: str) -> str:
     """A guard added for a reason (#12), then its line reformatted in a commit of its own: that commit's sha."""
-    _add_guard(shop, "Fix crash on None prices (#12)", guard="    value = value  or 0\n")
+    _add_guard(shop, "Default missing prices to 0 (#12)", guard="    value = value  or 0\n")
     return _commit(shop, "    value = value  or 0\n", GUARD, reformat_message)
 
 
 def _review_removing_the_guard(shop):
     _change(shop, "shop/pricing.py", GUARD, "")
-    # the graph checks only: undoes-recent-fix would take over a recent fix (test_qa_history checks that hand-over)
     return review(shop.path, "HEAD~1..HEAD", checks=ALL_CHECKS)
 
 
@@ -305,10 +304,10 @@ def _why_findings(report, shop, description: str = "Simplify `round_price`."):
 
 
 def test_why_of_removed_lines_comes_from_the_commit_that_added_them(shop):
-    _add_guard(shop, "Fix crash on None prices (#12)")
+    _add_guard(shop, "Default missing prices to 0 (#12)")
     report = _review_removing_the_guard(shop)
     [f] = _why_findings(report, shop)
-    assert "#12" in f.title and "Fix crash on None prices" in f.title and f.side == "LEFT"
+    assert "#12" in f.title and "Default missing prices" in f.title and f.side == "LEFT"
     assert not _why_findings(report, shop, "Simplify `round_price`; #12 is fixed upstream.")
 
 
@@ -331,7 +330,7 @@ def test_why_looks_past_a_formatter_to_the_commit_that_wrote_the_line(shop):
     # names the commit it looked past, so the claim can be checked.
     black = _guard_reformatted(shop, "style: run black")
     [f] = _why_findings(_review_removing_the_guard(shop), shop)
-    assert "#12" in f.title and "Fix crash on None prices" in f.title
+    assert "#12" in f.title and "Default missing prices" in f.title
     assert f.evidence[0].fact == f"git blame: {f.facts['commit'][:8]}, past formatting {black[:8]}"
     assert f.facts["past_formatting"] == [black]
 

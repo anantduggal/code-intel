@@ -40,8 +40,9 @@ def signed(git_repo, tmp_path, monkeypatch):
         repo.git("config", key, value)
     repo.write("shop.py", "def price(item):\n    return item.price\n")
     repo.commit("start")
-    repo.write("shop.py", "def price(item):\n    return item.price or 0\n")
-    repo.commit("Fix crash on a missing price (#7)")
+    repo.write("cart.py", "from shop import price\n\n\ndef total(item):\n    return price(item, 2)\n")
+    repo.write("shop.py", "def price(item, digits):\n    return round(item.price, digits)\n")
+    repo.commit("Fix wrong price (#7)")
     repo.write("shop.py", "def price(item):\n    return item.price\n")
     repo.commit("simpler")
     shown = subprocess.run(["git", "log", "--format=%s"], cwd=repo.path, capture_output=True, text=True, check=True).stdout
@@ -59,7 +60,7 @@ def test_signed_commits_are_reviewed_like_others(signed):
 
     shown = review()
     signed.git("config", "log.showSignature", "false")
-    assert shown == review() and "undoes-recent-fix" in {f["rule"] for f in shown["findings"]}
+    assert shown == review() and [f for f in shown["findings"] if '"Fix wrong price (#7)"' in f["message"]]
 
 
 def test_the_mcp_server_reads_signed_commits_like_others(signed, monkeypatch, tmp_path):

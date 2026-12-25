@@ -27,7 +27,6 @@ RULES: dict[str, str] = {
     "override-drift": "an override and the method it overrides no longer agree",
     "untested-hub-change": "a widely used symbol changed and code-intel's test selection finds no test for it (a note)",
     "logic-flip": "a condition was inverted in a symbol with callers",
-    "undoes-recent-fix": "lines this change rewrites or removes were written by a code fix less than a year ago",
     "field-contract": "a data-model field (dataclass, pydantic, attrs, TypedDict, NamedTuple, Enum) was removed, "
                       "renamed or retyped and code in other files still uses it",
     "required-field": "a data model now requires a field (added without a default, or its default taken away) that "
@@ -45,7 +44,6 @@ RULES: dict[str, str] = {
     "repo-rule-unmet": "the repository's own contributor rules (base side) ask for tests, a changelog entry or "
                        "versionadded / versionchanged, and the change does not do it (--rules)",
     "description-why": "lines this change removes were added for a stated reason the description does not address",
-    "readds-fixed-code": "lines this change adds were taken out by an earlier code fix, so its bug can come back",
     "async-contract": "a caller still uses the previous await contract",
     "blocking-in-async": "a new synchronous operation can block the event loop",
     "swallowed-exception": "a new call can raise an exception that a broad handler silently consumes",

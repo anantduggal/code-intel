@@ -24,7 +24,6 @@ CUTS = {
     "backend.py": (2, "what codex prints"),
     "context_sections.py": (2, GIT),
     "describe.py": (5, "the text of a pull request, and what git prints"),
-    "fix_history.py": (1, GIT),
     "go_release.py": (1, GIT),
     "graph_tools.py": (3, "what git prints, and the tools' own log"),
     "package_contracts.py": (1, "the first lines of a docstring, joined again"),

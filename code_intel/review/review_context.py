@@ -51,8 +51,6 @@ KINDS = {
     "config-key": "config",
     "design-drift": "design",
     "repo-rule-unmet": "repo-rule",
-    "undoes-recent-fix": "history",
-    "readds-fixed-code": "history",
     "logic-flip": "logic",
     "new-dead-code": "dead",
     "untested-hub-change": "tests",
