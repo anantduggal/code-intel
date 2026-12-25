@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`Cart().log()` breaks for sure when `log` is gone from `Cart`, also where a class below still has one.** `diff-impact` and the comment on a
+  pull request called the line unclear, so the check passed. An object that is made by the name of its class, on the spot or in a variable of
+  the function, is of that class and of none below it: **will break**. A parameter `cart: Cart` stays unclear, since it may be of a class below.
 - **An import from `./Card` is no use of a function `Card` that the file lost.** A review said of `import { size } from './Card'` that it still uses
   the component `Card`, only because the file has its name. What stands in the quotes of an import is not read as code any more, unless the file is gone.
 - **A caller is no longer said to break for what it hands to a value that the changed function made.** With `const { log } = { log: createLogger("a") }`, a function that calls
