@@ -1760,6 +1760,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Code that only Windows would run is gone: the build lock, a review's scratch folder and login check, the peak memory of
+  `--profile`, the settings of Go, the limits of a question to the graph and the update that a Grep starts each have one way, that of
+  macOS and Linux. Nothing changes there.
 - **Rust: a project with a module that brings in hundreds of others is built much faster.** One file of teloxide has 204 lines like `pub use message::*;`,
   and each name was looked for behind all of them, also after it was found. The search ends now where a name is found that every build has. A build of
   teloxide takes less than 10 seconds of processor in place of more than 50. What only some builds have, by a `cfg`, is still looked for behind each line.
