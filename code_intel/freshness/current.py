@@ -322,10 +322,16 @@ def git_answers(
 
 
 def _inputs(
-    repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None, config: Path | None, no_language: tuple[str, ...]
+    repo_path: Path,
+    frontend: str,
+    exclude: tuple[str, ...],
+    exclude_file: Path | None,
+    config: Path | None,
+    no_language: tuple[str, ...],
+    scanner: Scanner | None = None,
 ) -> tuple[ScanContext, str]:
     """How a build with these options reads the project, and the digest of what it reads beside the code."""
-    scan = build_scan_context(repo_path, exclude, exclude_file, config)
+    scan = build_scan_context(repo_path, exclude, exclude_file, config, scanner)
     return scan, inputs_digest(scan, Path(frontend) if frontend and not _lists_several(scan) else None, no_language)
 
 
@@ -400,10 +406,12 @@ def matching_revision(
     *,
     left: dict[str, str] | None = None,
     names: list[str] | None = None,
+    scanner: Scanner | None = None,
 ) -> Path | None:
     """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
     ``left``: see :func:`compare`; for the first of them, the published one. An older one has to fit as a whole.
     ``names`` gets what git listed for the comparison (:func:`~pipeline.fingerprint.listed`), when one of them fits.
+    ``scanner`` lists the files and looks at each, once however many ask it: a question hands it on to the build that it starts.
 
     It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
     only after staging, and the build would then publish an identical copy.
@@ -412,7 +420,7 @@ def matching_revision(
     if not candidates:  # nothing built yet
         return None
     try:
-        scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
+        scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language, scanner)
         if _lists_several(scan):
             found = _matching_workspace(repo_path, scan, candidates, digest, left)
             if found is not None and names is not None:
