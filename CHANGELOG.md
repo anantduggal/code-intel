@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Svelte or Vue page is no longer called unreadable while it is fine.** After an edit of the markup, such as one more button, a question said "cannot be read now,
+  line 9 has a syntax error" and answered with the page as it was before. It reads the page as the build does now. A page that is half written is still told.
 - **A Playwright test gets a command that runs it, also when it takes `test` from a file of your own.** In the comment on a pull request and in
   `tests-for`, `tests/api/links.spec.ts` with `import { test } from './fixtures'` got `pnpm test`, which is vitest and never runs it. It gets
   `npx playwright test` now, started in the folder of the Playwright settings that take the file by their `testDir`, and with
