@@ -314,7 +314,7 @@ _EACH_LANGUAGE = {
 }  # fmt: skip
 
 
-def _under(graph: KnowledgeGraph, mount: str) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
+def _under(graph: KnowledgeGraph, mount: str) -> tuple[set[tuple[str, NodeKind]], set[tuple[str, str, str]]]:
     """(the symbols of a repository, its links); not the groups, which are made of the whole graph."""
     nodes = {(n.id, n.kind) for n in graph.iter_nodes() if (n.file_path or "").startswith(mount)}
     links = {(e.source_id, e.type, e.target_id) for e in graph.iter_edges() if e.source_id.startswith(mount)}
