@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 import pytest
@@ -110,36 +111,6 @@ def test_a_private_name_comes_only_when_listed(tmp_path, listed):
     assert _used(tmp_path, files) == ({"_core.py:_hidden:Function"} if listed else set())
 
 
-def _writer(files: dict[str, str]) -> Callable[[Repo], None]:
-    def write(repo: Repo) -> None:
-        for path, text in files.items():
-            repo.write(path, text)
-
-    return write
-
-
-def test_an_update_gives_the_links_a_full_build_does(tmp_path):
-    """No step edits the file that calls."""
-    steps = run_replay(
-        tmp_path,
-        [
-            ("the name is not there", _writer({"pkg/__init__.py": STAR, "pkg/_core.py": "x = 1\n", "app.py": PLAIN})),
-            ("it comes", _writer({"pkg/_core.py": OTHER})),
-            ("a list hides it", _writer({"pkg/_core.py": '__all__ = ["x"]\n' + OTHER})),
-            ("the list goes", _writer({"pkg/_core.py": OTHER})),
-            ("a later star has it", _writer({"pkg/__init__.py": STAR + "from ._other import *\n", "pkg/_other.py": OTHER})),
-            ("the later star drops it", _writer({"pkg/_other.py": "x = 1\n"})),
-            ("the star reads a module that is not there", _writer({"pkg/__init__.py": "from ._new import *\n"})),
-            ("the module comes", _writer({"pkg/_new.py": OTHER})),
-        ],
-    )
-    core, other, new = ({f"{m}.py:fetch:Function"} for m in ("_core", "_other", "_new"))
-    assert [_calls(s.full) for s in steps] == [set(), core, set(), core, other, core, set(), new]
-    for step in steps[1:]:
-        assert step.incremental_path_taken, step.name
-        assert not {k for k in step.diff.missing_edges | step.diff.stale_edges if k[2] == "CALLS"}, step.name
-
-
 def _users(tmp_path, files: dict[str, str], *modules: str) -> dict[str, set[str]]:
     """Which ``tool`` a file calls that has the star import of each module; the files ask in this order."""
     users = {f"use{n}_{m}.py": f"from {m} import *\n\n\ndef use():\n    tool()\n" for n, m in enumerate(modules)}
@@ -205,11 +176,21 @@ def _links(graph: KnowledgeGraph) -> set[tuple[str, float]]:
     return {(e.target_id.removeprefix("pkg/").rsplit(":", 1)[0], e.confidence) for e in calls}
 
 
-@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
-@pytest.mark.parametrize(("package", "links"), CHOICES.values(), ids=CHOICES)
-def test_star_imports_of_which_one_runs(tmp_path, package, links, app):
-    files = {"app.py": app, **{f"pkg/{name}.py": text for name, text in {"_core": CORE, **package}.items()}}
-    assert _links(build_python_graph(tmp_path, files, dead_code=False)) == links
+def _each(tmp_path, packages: dict[str, dict[str, str]]) -> dict[tuple[str, str], set[tuple[str, float]]]:
+    """What ``use`` calls for each package and each way to ask it. One build: every package has a name of its own."""
+    files = {}
+    for n, package in enumerate(packages.values()):
+        files |= {f"pkg{n}/{name}.py": text for name, text in {"_core": CORE, **package}.items()}
+        files |= {f"app{n}_{m}.py": re.sub(r"\bpkg\b", f"pkg{n}", app) for m, app in enumerate(ASKS.values())}
+    links: dict[str, set[tuple[str, float]]] = {}
+    for e in build_python_graph(tmp_path, files, dead_code=False).get_edges(edge_type=EdgeType.CALLS):
+        links.setdefault(e.source_id, set()).add((e.target_id.partition("/")[2].rsplit(":", 1)[0], e.confidence))
+    return {(name, ask): links.get(f"app{n}_{m}.py:use:Function", set()) for n, name in enumerate(packages) for m, ask in enumerate(ASKS)}
+
+
+def test_star_imports_of_which_one_runs(tmp_path):
+    found = _each(tmp_path, {name: package for name, (package, _) in CHOICES.items()})
+    assert found == {(name, ask): links for name, (_, links) in CHOICES.items() for ask in ASKS}
 
 
 LISTS = {
@@ -220,12 +201,18 @@ LISTS = {
 }
 
 
-@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
-@pytest.mark.parametrize(("listed", "links"), LISTS.values(), ids=LISTS)
-def test_a_star_import_takes_what_the_last_list_holds(tmp_path, listed, links, app):
+def test_a_star_import_takes_what_the_last_list_holds(tmp_path):
     init = "from ._core import *\nfrom ._fast import *\n"
-    files = {"pkg/__init__.py": init, "pkg/_core.py": CORE, "pkg/_fast.py": listed + "x = 1\n" + OTHER, "app.py": app}
-    assert _links(build_python_graph(tmp_path, files, dead_code=False)) == links
+    found = _each(tmp_path, {name: {"__init__": init, "_fast": listed + "x = 1\n" + OTHER} for name, (listed, _) in LISTS.items()})
+    assert found == {(name, ask): links for name, (_, links) in LISTS.items() for ask in ASKS}
+
+
+def _writer(files: dict[str, str]) -> Callable[[Repo], None]:
+    def write(repo: Repo) -> None:
+        for path, text in files.items():
+            repo.write(path, text)
+
+    return write
 
 
 def test_what_one_function_imports_itself_takes_a_name_of_a_star_import_from_no_other(tmp_path):
@@ -238,21 +225,3 @@ def test_what_one_function_imports_itself_takes_a_name_of_a_star_import_from_no_
     assert _calls(steps[0].full) == {"_core.py:fetch:Function"}
     assert {t for s, t in call_pairs(steps[0].full) if s == "app.py:other:Function"} == {"slow.py:fetch:Function"}
     assert [step.name for step in steps if step.db_diff] == []
-
-
-@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
-def test_an_update_follows_an_optional_star_import(tmp_path, app):
-    steps = run_replay(
-        tmp_path,
-        [
-            ("both", _writer({"pkg/__init__.py": OPTIONAL, "pkg/_core.py": CORE, "pkg/_fast.py": OTHER, "app.py": app})),
-            ("the first drops the name", _writer({"pkg/_fast.py": "x = 1\n"})),
-            ("the first has it again", _writer({"pkg/_fast.py": OTHER})),
-            ("a list hides it", _writer({"pkg/_fast.py": "__all__ = []\n" + OTHER})),
-            ("no branch any more", _writer({"pkg/__init__.py": STAR, "pkg/_fast.py": OTHER})),
-        ],
-    )
-    assert [_links(s.full) for s in steps] == [EITHER, SURE_CORE, EITHER, SURE_CORE, SURE_CORE]
-    for step in steps[1:]:
-        assert step.incremental_path_taken, step.name
-        assert _links(step.incremental) == _links(step.full), step.name

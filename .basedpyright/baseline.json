@@ -1326,32 +1326,6 @@
                 }
             }
         ],
-        "./code_intel/tests/test_rust_plugin.py": [
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 77,
-                    "endColumn": 85,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 16,
-                    "endColumn": 24,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportReturnType",
-                "range": {
-                    "startColumn": 15,
-                    "endColumn": 114,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./code_intel/tests/test_scoped_skills.py": [
             {
                 "code": "reportArgumentType",
@@ -1528,16 +1502,6 @@
                 "range": {
                     "startColumn": 15,
                     "endColumn": 22,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./code_intel/tests/test_ts_calls.py": [
-            {
-                "code": "reportOptionalSubscript",
-                "range": {
-                    "startColumn": 11,
-                    "endColumn": 57,
                     "lineCount": 1
                 }
             }

@@ -318,15 +318,18 @@ def _post(
 ) -> None:
     """Create or edit the sticky comment; with --review (diffs given), post the findings as a review and sync their
     threads. A fork's token is read-only (403/404): a warning, since the report is still in the job summary."""
-    from code_intel.pr.github import GitHubError
+    from code_intel.pr.github import GitHubError, NotTold
     from code_intel.pr.markdown import MARKER
 
     if client is None or not target.number:
         click.echo("Error: --post needs a pull_request event (--event), a repository and a token (GITHUB_TOKEN).", err=True)
         sys.exit(1)
     try:
-        action, comment = client.upsert_comment(target.number, body, MARKER)
-        click.echo(f"{action} comment {comment.get('html_url') or comment.get('id')}")
+        try:
+            action, comment = client.upsert_comment(target.number, body, MARKER)
+            click.echo(f"{action} comment {comment.get('html_url') or comment.get('id')}")
+        except NotTold as exc:
+            click.echo(f"Warning: the comment was not updated ({exc}); the report is in the job summary.", err=True)
         if diffs is not None:
             _post_review(client, target, report, diffs, review_event, resolve_fixed)
     except GitHubError as exc:

@@ -7,8 +7,8 @@ declarations"). An embedded type may be of another package: of the project, of a
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from functools import cache, cached_property
 from itertools import count
 from pathlib import Path, PurePosixPath
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from pipeline.languages.engine import Grammar, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_modules import OtherModules, module_path, oldest_go, read_mod_file
-from pipeline.languages.go_parse import in_scope, parse_go, part, type_param_nodes
+from pipeline.languages.go_parse import FUNCTIONS, in_scope, names_declared, parse_go, part, type_param_nodes
 from pipeline.languages.go_std import std_declarations, std_fields, std_name
 from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, UNKNOWN, array_length, unquoted
 
@@ -41,7 +41,10 @@ class Member:
     place: Place
     of: tuple[str, str]  # the folder or import path, and the type, that declares it
     with_receiver: bool = False
+    of_pointer: bool = False  # a method that a pointer to the type has and its value has not (Go spec, "Method sets")
 
+
+_NONE: Mapping[str, str] = {}
 
 # `struct{ B }`, `interface{ B }`, `type A = B`, `type A B`: only the first is a depth of its own (Go spec, "Selectors")
 EMBEDS, ASKS_FOR, STANDS_FOR, MADE_LIKE = "embeds", "asks for", "stands for", "made like"
@@ -56,6 +59,7 @@ class Link:
     name: str
     imports: tuple[tuple[str, str], ...] = field(compare=False)  # of the file: (the name written before the path or "", the path)
     place: Place = field(compare=False)
+    by_pointer: bool = field(default=False, compare=False)  # `struct{ *B }`
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ class Meaning:
     from_: Link | None = None  # `var Price = prices.Of`: what it is the same as
     is_alias: bool = False  # of a type: `type any = interface{}`
     parameters: int = 0  # of a type: how many type parameters it has, which are `$0`, `$1` in its parts
+    typed: tuple[str | Link, ...] = field(default=(), compare=False)  # the type of a value where the text says it; what a type is made of
 
 
 # a word of a type: a sign or a word of the language (`[`, `map`), one of its types (`int`), or the place and name of a declared one
@@ -114,6 +119,42 @@ def arguments(written: Written) -> tuple[list[Written], Written]:
     return [each for each in found if each], written[end:]
 
 
+def behind_type(written: Written, at: int) -> int:
+    """The place behind the type that begins at a place."""
+    if at >= len(written):
+        return at
+    how, word = written[at]
+    if how != SIGN or word.startswith("$"):
+        return behind_brackets(written, at + 1) if how == NAMED and written[at + 1 : at + 2] == ((SIGN, "["),) else at + 1
+    if word == "(" and written[at + 1 : at + 2] == ((SIGN, ")"),):  # a function: type parameters, what it takes, what it gives
+        return behind_brackets(written, behind_brackets(written, at + 2))
+    if word in ("struct", "interface"):
+        return behind_brackets(written, at + 1)
+    if word == "map":
+        return behind_type(written, behind_brackets(written, at + 1))
+    if word == "[":
+        return behind_type(written, behind_brackets(written, at))
+    return behind_brackets(written, at) if word == "(" else behind_type(written, at + 1)  # `*`, `chan`, `<-`, `~`, `...`
+
+
+def stand_for(asked: Written, given: Written) -> dict[int, Written] | None:
+    """Which types the type parameters of ``asked`` stand for where a value of the type ``given`` is handed over (Go spec, "Type
+    unification"); None where no choice makes the two the same."""
+    found: dict[int, Written] = {}
+    at = 0
+    for how, word in asked:
+        if how == SIGN and word[:1] == "$" and word[1:].isdigit():
+            end = behind_type(given, at)
+            if end == at or found.setdefault(int(word[1:]), given[at:end]) != given[at:end]:
+                return None
+            at = end
+        elif given[at : at + 1] == ((how, word),):
+            at += 1
+        else:
+            return None
+    return found if at == len(given) else None
+
+
 def with_arguments(written: Written, args: Sequence[Written]) -> Written:
     """A type with the arguments for its type parameters (Go spec, "Instantiations"); a parameter stays where its argument is not known."""
     means = {(SIGN, f"${i}"): arg for i, arg in enumerate(args) if arg}
@@ -144,6 +185,7 @@ class Package:
     gives: dict[str, set[str]] = field(default_factory=dict)  # `Open`, `File.Close` -> the types and functions here that say what one gets
     unreadable: dict[str, Place] = field(default_factory=dict)  # each word in what a syntax error spoils
     means: dict[str, dict[str, Meaning]] = field(default_factory=dict)  # `Open`, `File.Close` -> what it is, by the build_condition
+    interfaces: set[str] = field(default_factory=set)
 
 
 _ERRORS = Package("", members={"error": {name: Member(Place("", 0, 0), ("", "error")) for name in ERROR_METHODS}})
@@ -167,6 +209,7 @@ class _Step:
     with_receiver: bool = True  # whether it hands on the methods that are declared for it
     way: int = 0  # by which embedded type of this depth
     in_every_build: bool = True
+    by_pointer: bool = False  # whether a pointer was embedded on the way: then a value has all methods behind it
 
 
 _STEPS = count(1)
@@ -204,6 +247,7 @@ def read_package(at: str, files: Iterable[tuple[str, bytes]], called: str = "", 
 class _File:
     def __init__(self, path: str, source: bytes, package: Package, condition: str) -> None:
         self.path, self.source, self.package, self.condition = path, source, package, condition
+        self.own: dict[str, str] = {}  # the type parameters of the type that is being read, each by its place
         self.root = parse_go(_grammar(), source).root_node
         specs = [s for d in self.root.named_children if d.type == "import_declaration" for s in _specs(d, "import_spec")]
         self.imports = tuple(
@@ -222,7 +266,9 @@ class _File:
                 self._gives(text(part(decl, "name"), self.source), decl.child_by_field_name("result"))
             elif decl.type == "method_declaration":
                 if (receiver := _receiver(decl)) is not None:
-                    self._member(text(receiver, self.source), part(decl, "name"), decl, with_receiver=True)
+                    self._member(
+                        text(receiver, self.source), part(decl, "name"), decl, with_receiver=True, of_pointer=_is_of_pointer(receiver)
+                    )
                     self._means(f"{text(receiver, self.source)}.{text(part(decl, 'name'), self.source)}", self._function(decl))
                     self._gives(
                         f"{text(receiver, self.source)}.{text(part(decl, 'name'), self.source)}", decl.child_by_field_name("result")
@@ -244,10 +290,11 @@ class _File:
                 for spec in _specs(decl, "type_spec", "type_alias"):
                     name = part(spec, "name")
                     self._declare(name, spec)
-                    own, _constraints = self._parameters(spec)
-                    made = ((self.words_of(part(spec, "type"), own),),)
-                    self._means(text(name, self.source), Meaning("type", made, is_alias=spec.type == "type_alias", parameters=len(own)))
+                    self.own, _constraints = self._parameters(spec)
+                    made, is_alias = self.words_of(part(spec, "type"), self.own), spec.type == "type_alias"
+                    self._means(text(name, self.source), Meaning("type", ((made,),), None, is_alias, len(self.own), made))
                     self._made_of(text(name, self.source), part(spec, "type"), STANDS_FOR if spec.type == "type_alias" else MADE_LIKE)
+                    self.own = {}
 
     def _place(self, name: Node, inside: Node) -> Place:
         return Place(self.path, name.start_point[0] + 1, inside.start_point[0] + 1)
@@ -263,8 +310,9 @@ class _File:
     def _value(self, written: Node | None, value: Node | None, *, constant: bool = False) -> Meaning:
         """What a variable, a constant or a field is, by its type or by what it is given. It may hold a function where a type with a
         name or a call says which."""
+        typed = self._type_of(written, value)
         if constant:
-            return Meaning("constant" if written is None else "value")
+            return Meaning("constant" if written is None else "value", typed=typed)
         if (function := written or value) is not None and function.type in ("function_type", "func_literal"):
             return self._function(function)
         if written is None and value is not None and value.type in ("identifier", "selector_expression"):
@@ -280,8 +328,19 @@ class _File:
         return Meaning(
             ""
             if kind is None or named_type or (written is None and not kind.type.endswith("_literal") and kind.type != "unary_expression")
-            else "value"
+            else "value",
+            typed=typed,
         )
+
+    def _type_of(self, written: Node | None, value: Node | None) -> tuple[str | Link, ...]:
+        """The words of a value's type: as it is written, or by the literal that it is given, `Order{}` or `&Order{}`."""
+        if written is not None:
+            return self.words_of(written, self.own)
+        pointer = value is not None and value.type == "unary_expression"
+        made = value.child_by_field_name("operand") if value is not None and pointer else value
+        if made is None or made.type != "composite_literal":
+            return ()
+        return (*(("*",) if pointer else ()), *self.words_of(part(made, "type"), self.own))
 
     def _to(self, package: str, name: Node) -> Link:
         return Link(STANDS_FOR, package, text(name, self.source), self.imports, self._place(name, name))
@@ -293,11 +352,11 @@ class _File:
         words = {text(name, self.source): f"${i}" for i, (name, _constraint) in enumerate(named)}
         return words, [constraint for _name, constraint in named if constraint is not None]
 
-    def _function(self, function: Node, around: dict[str, str] | None = None) -> Meaning:
+    def _function(self, function: Node, around: Mapping[str, str] = _NONE) -> Meaning:
         """What a function takes and gives, without the names it has for them: two that differ in these alone are used alike.
-        ``around``: the type parameters of the declaration that it is written in."""
+        ``around``: the type parameters of the declaration that it stands in."""
         own, bounds = self._parameters(function)
-        own = {**(around or {}), **own}
+        own = {**self.own, **around, **own}
         result = function.child_by_field_name("result")
         gives = (
             self._taken(result, own) if result is not None and result.type == "parameter_list" else [result] if result is not None else []
@@ -368,8 +427,8 @@ class _File:
         if written is not None:
             self.package.gives.setdefault(name, set()).update(text(word, self.source) for word in _given(written))
 
-    def _member(self, of: str, name: Node, inside: Node, *, with_receiver: bool = False) -> None:
-        member = Member(self._place(name, inside), (self.package.at, of), with_receiver)
+    def _member(self, of: str, name: Node, inside: Node, *, with_receiver: bool = False, of_pointer: bool = False) -> None:
+        member = Member(self._place(name, inside), (self.package.at, of), with_receiver, of_pointer)
         self.package.members.setdefault(of, {}).setdefault(text(name, self.source), member)
         self.package.builds.setdefault(f"{of}.{text(name, self.source)}", {}).setdefault(self.condition, member.place)
 
@@ -386,6 +445,7 @@ class _File:
                     if decl.type == "field_declaration" and not names:
                         self._embedded(name, part(decl, "type"), decl)
         elif written.type == "interface_type":
+            self.package.interfaces.add(name)
             for decl in written.named_children:
                 if decl.type == "method_elem":
                     self._member(name, part(decl, "name"), decl)
@@ -410,11 +470,12 @@ class _File:
 
     def _embedded(self, name: str, written: Node, decl: Node) -> None:
         """An embedded type is a field of its own name too."""
-        named = self._link(name, written, EMBEDS, decl)
+        named = self._link(name, written, EMBEDS, decl, by_pointer=any(c.type == "*" for c in decl.children))
         if named is not None:
             self._member(name, named, decl)
+            self._means(f"{name}.{text(named, self.source)}", Meaning("", typed=self.words_of(written, self.own)))
 
-    def _link(self, name: str, written: Node, how: str, inside: Node) -> Node | None:
+    def _link(self, name: str, written: Node, how: str, inside: Node, *, by_pointer: bool = False) -> Node | None:
         """Notes the type that is written there, if it is one with a name, and gives that name."""
         at: Node | None = written
         while at is not None and at.type in ("pointer_type", "parenthesized_type", "generic_type"):
@@ -423,7 +484,7 @@ class _File:
             return None
         named = part(at, "name") if at.type == "qualified_type" else at
         package = text(part(at, "package"), self.source) if at.type == "qualified_type" else ""
-        link = Link(how, package, text(named, self.source), self.imports, self._place(named, inside))
+        link = Link(how, package, text(named, self.source), self.imports, self._place(named, inside), by_pointer)
         self.package.links.setdefault(name, {}).setdefault(link)
         return named
 
@@ -451,6 +512,16 @@ def _receiver(decl: Node) -> Node | None:
     while at is not None and at.type != "type_identifier":
         at = at.child_by_field_name("type") or next(iter(at.named_children), None)
     return at
+
+
+def _is_of_pointer(receiver: Node) -> bool:
+    """Whether the name of the type stands behind a `*` in `func (s *Stack[T]) Push()`."""
+    at = receiver.parent
+    while at is not None and at.type != "parameter_declaration":
+        if at.type == "pointer_type":
+            return True
+        at = at.parent
+    return False
 
 
 def _made_by(value: Node | None) -> Node | None:
@@ -522,6 +593,24 @@ class Surface:
         said = {path.rpartition("/")[0]: module_path(text) for path, text in self._written.items() if path.endswith("go.mod")}
         return {module: folder for folder, module in said.items() if module}
 
+    @property
+    def folders(self) -> Collection[str]:
+        """Those with Go files."""
+        return self._files.keys()
+
+    def written_at(self, place: Place) -> str:
+        """A declaration as it is written, without the body of a function; "" where the source is not the project's."""
+        if place.path.rpartition("/")[0] not in self._files or place.path not in self._files[place.path.rpartition("/")[0]]:
+            return ""
+        syntax = self.syntax(place.path)
+        for decl in syntax.root.named_children:
+            if decl.type in ("function_declaration", "method_declaration") and part(decl, "name").start_point[0] + 1 == place.line:
+                body = decl.child_by_field_name("body")
+                said = syntax.source[decl.start_byte : body.start_byte if body is not None else decl.end_byte]
+                return " ".join(said.decode(errors="replace").split())
+        lines = syntax.source.decode(errors="replace").split("\n")
+        return lines[place.line - 1].partition("//")[0].strip().removesuffix("{").rstrip()
+
     def folders_of(self, module: str) -> list[str]:
         """The folders whose Go files belong to the module of a folder: not those below the go.mod of another one."""
         return [folder for folder in self._files if self.module_around(folder) == module]
@@ -563,11 +652,15 @@ class Surface:
             file = _File(path, self._read(path), Package(""), "")
             root, source = file.root, file.source
             bound: dict[int, Node | None] = {}
+            declares: dict[int, Node] = {}
             for node, blocks in in_scope(root, source):
+                if len(blocks) > 1 or node.type in FUNCTIONS:
+                    declares |= {name.start_byte: name for name in names_declared(node)}
                 if node.type in ("identifier", "type_identifier", "package_identifier"):
                     bound[node.start_byte] = next(
                         (block[name] for block in reversed(blocks[1:]) if (name := text(node, source)) in block), None
                     )
+            bound |= {at: name for at, name in declares.items() if bound.get(at) is None}  # `price := 1` uses no other `price`
             self._syntax[path] = Syntax(root, source, bound, lambda written: file.words_of(written, {}))
         return self._syntax[path]
 
@@ -595,7 +688,7 @@ class Surface:
         """A meaning in words that are the same wherever it is written; None where that cannot be said here."""
         passed: set[tuple[Package, str]] = set()
         while (same := meaning.from_) is not None:
-            target = self._target(package, same)
+            target = self.target(package, same)
             said = next(iter(self.meanings(target, same.name).values()), None) if target is not None else None
             if (
                 target is None or said is None or (target, same.name) in passed
@@ -623,7 +716,7 @@ class Surface:
         if isinstance(word, str):
             return ((SIGN, word),), 0
         passed = set(within)
-        while (target := self._target(package, word)) is not None:
+        while (target := self.target(package, word)) is not None:
             if not word.package and word.name not in target.names and word.name in GO_BASIC_TYPES:
                 same = TYPE_ALIASES.get(word.name, word.name).split()
                 return tuple((SIGN, one) for one in same) if len(same) > 1 else ((BASIC, same[0]),), 0
@@ -669,7 +762,8 @@ class Surface:
         files = self._others.files(path)
         return read_package(path, ((file.name, file.read_bytes()) for file in files)) if files else None
 
-    def _target(self, package: Package, link: Link) -> Package | None:
+    def target(self, package: Package, link: Link) -> Package | None:
+        """The package that declares what a link names; None where its source is not on this machine."""
         if not link.package:
             if link.name == "error" and link.name not in package.names:
                 return _ERRORS
@@ -705,7 +799,7 @@ class Surface:
 
     def is_given(self, package: Package, name: str, member: str) -> bool:
         """Whether one of the types that a type embeds or stands for has a member, whatever the type declares itself."""
-        targets = ((self._target(package, link), link.name) for link in package.links.get(name, ()))
+        targets = ((self.target(package, link), link.name) for link in package.links.get(name, ()))
         return any(at is None or member in self.members(at, of).found for at, of in targets)
 
     def members(self, package: Package, name: str) -> Members:
@@ -727,17 +821,19 @@ class Surface:
                 out.unreadable |= at.unreadable
                 for member, found in at.members.get(step.name, {}).items():
                     if step.with_receiver or not found.with_receiver:
-                        here.setdefault(member, {}).setdefault(step.way, (found, step.in_every_build))
+                        had = replace(found, of_pointer=False) if step.by_pointer and found.of_pointer else found
+                        here.setdefault(member, {}).setdefault(step.way, (had, step.in_every_build))
                 links = at.links.get(step.name, {})
                 alike = step.in_every_build and len({link.place.path for link in links}) < 2  # else each file is for another build
                 for link in links:
-                    if (target := self._target(at, link)) is None:
+                    if (target := self.target(at, link)) is None:
                         out.elsewhere.append(f"{link.package}.{link.name}")
                     elif link.how == EMBEDS:
-                        deeper.append(_Step(target, link.name, way=next(_STEPS), in_every_build=alike))
+                        behind = step.by_pointer or link.by_pointer
+                        deeper.append(_Step(target, link.name, way=next(_STEPS), in_every_build=alike, by_pointer=behind))
                     else:
                         whole = step.with_receiver and link.how != MADE_LIKE
-                        inner = _Step(target, link.name, whole, step.way, alike)
+                        inner = _Step(target, link.name, whole, step.way, alike, step.by_pointer)
                         level += [inner] if inner not in level else []
             seen.update((step.package.at, step.name, step.with_receiver) for step in level)
             for member, ways in here.items():

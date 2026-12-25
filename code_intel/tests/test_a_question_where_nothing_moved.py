@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import subprocess
@@ -19,12 +20,14 @@ import pytest
 from click.testing import CliRunner
 from mcp.types import CallToolResult
 
+from code_intel import cli as cli_module
 from code_intel.commands import cli
 from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness import current, seen
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.revisions import graph_dir, resolve_graph
+from code_intel.git_settings import for_reading
 from code_intel.skills import sites
 from code_intel.tests.differential import Repo, build
 from pipeline import file_state
@@ -38,6 +41,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
         monkeypatch.setenv(name, str(tmp_path / folder))
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # the user's own settings count here
     (tmp_path / "home/.gitconfig").write_text("[user]\n\tname = t\n\temail = t@example.com\n[include]\n\tpath = more\n")
+    (tmp_path / "home/dotfiles").write_text("nothing\n")
     repo = Repo(tmp_path / "repo")
     repo.write(".gitignore", ".code-intel/\nout/\n*.log\n")
     repo.write("shop/tax.py", "def rate():\n    return 1\n")
@@ -81,6 +85,7 @@ CHANGES: dict[str, Callable[[Repo], object]] = {
     "the user names another list": lambda repo: repo.git("config", "--global", "core.excludesFile", "~/list"),
     "a commit": lambda repo: repo.git("commit", "-q", "--allow-empty", "-m", "nothing"),
     "another branch": lambda repo: repo.git("switch", "-q", "-c", "other"),
+    "what the user's list leads to": lambda repo: _in("HOME", "dotfiles").write_text("gift.py\n"),
     "settings of the build": lambda repo: repo.write(".code-intel.toml", "[exclude]\n"),
 }
 
@@ -89,6 +94,9 @@ CHANGES: dict[str, Callable[[Repo], object]] = {
 def test_every_change_that_can_count_is_seen(repo: Repo, tmp_path: Path, change: str) -> None:
     graph, file = tmp_path / "graph", repo.path / "shop/tax.py"
     graph.mkdir()
+    if change == "what the user's list leads to":
+        _in("HOME", ".gitignore").symlink_to("dotfiles")
+        repo.git("config", "--global", "core.excludesFile", "~/.gitignore")
     state = file_state.file_state(file)
     look = seen.Look.at([repo.path], [repo.path / ".code-intel.toml"], graph)
     assert look is not None and state is not None
@@ -121,6 +129,23 @@ def test_a_new_file_is_seen_where_a_folder_keeps_its_stamp(
     assert seen.what_is_left(graph) is None
 
 
+@pytest.mark.parametrize("name", [".code-intel.toml", ".gitignore", "shop/.gitignore"])
+def test_what_a_link_out_of_the_project_leads_to_is_not_opened(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Neither by a build for its note, nor by the question after it."""
+    db, secret, opened, read = repo.path / ".code-intel/graph.db", tmp_path / "secret", list[str](), Path.read_bytes
+    secret.write_text("[exclude]\n")
+    (repo.path / name).unlink(missing_ok=True)
+    (repo.path / name).symlink_to(secret)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: opened.append(os.path.realpath(self)) or read(self))
+    build(repo.path, db, incremental=False)
+    up_to_date(db)
+    repo.write("shop/gift.py", "gift = 1\n")
+    up_to_date(db)
+    assert opened and os.path.realpath(secret) not in opened
+
+
 def test_a_worktree_has_an_index_and_a_branch_of_its_own(repo: Repo, tmp_path: Path) -> None:
     side, graph = tmp_path / "side", tmp_path / "graph"
     graph.mkdir()
@@ -134,12 +159,13 @@ def test_a_worktree_has_an_index_and_a_branch_of_its_own(repo: Repo, tmp_path: P
     assert seen.what_is_left(graph) is None
 
 
-def _no_more_than_stamps(patch: pytest.MonkeyPatch) -> None:
-    def refuse(*args: object, **kwargs: object) -> None:
-        raise AssertionError("nothing moved")
+def _refuse(*args: object, **kwargs: object) -> None:
+    raise AssertionError("nothing moved")
 
-    patch.setattr(subprocess, "Popen", refuse)
-    patch.setattr("pipeline.languages.load_plugins", refuse)
+
+def _no_more_than_stamps(patch: pytest.MonkeyPatch) -> None:
+    patch.setattr(subprocess, "Popen", _refuse)
+    patch.setattr("pipeline.languages.load_plugins", _refuse)
 
 
 @pytest.mark.parametrize("asked_for", [True, False], ids=["in the project", "in the user's cache"])
@@ -414,6 +440,108 @@ def test_a_new_text_is_seen_where_a_folder_keeps_its_stamp(told: Repo, monkeypat
     assert again == _say_it(told)
     told.write("docs/new.md", "`rate`\n")
     assert ask() == _say_it(told)
+
+
+def _in_a_hook(repo: Repo, hook: str) -> None:
+    build(repo.path, repo.path / ".code-intel/graph.db", incremental=False)
+    run = f"'{sys.executable}' -P -c 'from code_intel.cli import cli; cli()' build --repo . --incremental"
+    repo.write(f".git/hooks/{hook}", f"#!/bin/sh\n{run} > ../said.txt 2>&1\n")
+    (repo.path / f".git/hooks/{hook}").chmod(0o755)
+
+
+def _commits_a_part(repo: Repo) -> None:
+    """As an editor does it, with a setting for this one command."""
+    _in_a_hook(repo, "post-commit")
+    repo.write("shop/cart.py", "from shop.tax import rate\n\n\ndef total():\n    return rate() + 1\n")
+    repo.write("docs/quiet.md", "nothing yet\n")
+    repo.git("add", "docs/quiet.md")
+    repo.git("-c", "user.useConfigOnly=true", "commit", "-q", "-m", "part", "shop/cart.py")
+
+
+def _merges(repo: Repo) -> None:
+    repo.git("switch", "-q", "-c", "side")
+    repo.write("shop/gift.py", "from shop.tax import rate\n\n\ndef gift():\n    return rate()\n")
+    repo.git("add", "shop/gift.py")
+    repo.git("commit", "-q", "-m", "gift")
+    repo.git("switch", "-q", "main")
+    _in_a_hook(repo, "post-merge")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge", "side")
+
+
+def _updates(repo: Repo) -> None:
+    build(repo.path, repo.path / ".code-intel/graph.db", incremental=False)
+    repo.write("shop/gift.py", "from shop.tax import rate\n\n\ndef gift():\n    return rate()\n")
+    build(repo.path, repo.path / ".code-intel/graph.db", incremental=True)
+
+
+def _is_the_first(repo: Repo) -> None:
+    """In a project whose own list of what git ignores says nothing of the graph's folder, which is made here."""
+    repo.write(".gitignore", "out/\n*.log\n")
+    build(repo.path, repo.path / ".code-intel/graph.db", incremental=False)
+
+
+BUILDS: dict[str, tuple[Callable[[Repo], object], set[str]]] = {
+    "a build": (_is_the_first, set()),
+    "an update": (_updates, {"shop/gift.py"}),
+    "an update in a hook, after a commit of a part": (_commits_a_part, set()),
+    "an update in a hook, after a merge": (_merges, {"shop/gift.py"}),
+}
+
+
+@pytest.mark.parametrize("by", ["the server", "the command"])
+@pytest.mark.parametrize("how", BUILDS)
+def test_the_first_question_after_a_build_compares_nothing(told: Repo, monkeypatch: pytest.MonkeyPatch, how: str, by: str) -> None:
+    build_it, more = BUILDS[how]
+    build_it(told)
+    with monkeypatch.context() as patch, for_reading() if by == "the server" else contextlib.nullcontext():  # as `serve` does
+        patch.setattr(subprocess, "Popen", _refuse)
+        patch.setattr(current, "matching_revision", _refuse)
+        assert _asks(told, by)() == {"shop/tax.py", "shop/cart.py", "docs/ask.md", "docs/loose.md"} | more
+
+
+def test_an_edit_while_a_build_runs_is_in_the_first_answer(told: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, stores = told.path / ".code-intel/graph.db", cli_module._build_into
+
+    def edited_after_it_was_read(*args: Any, **kwargs: Any) -> Any:
+        made = stores(*args, **kwargs)
+        told.write("shop/gift.py", "from shop.tax import rate\n\n\ndef gift():\n    return rate()\n")
+        return made
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli_module, "_build_into", edited_after_it_was_read)
+        build(told.path, db, incremental=False)
+    assert seen.what_is_left(graph_dir(db)) is None
+    assert "shop/gift.py" in _asks(told, "the command")()
+
+
+def test_no_build_fails_for_its_note(told: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The graph is there. What the note asks for can be gone by then, as the list of what is left out."""
+    db, stores, left_out = told.path / ".code-intel/graph.db", cli_module._build_into, tmp_path / "left-out.txt"
+    left_out.write_text("tool/\n")
+
+    def gone_after_it_was_read(*args: Any, **kwargs: Any) -> Any:
+        made = stores(*args, **kwargs)
+        left_out.unlink()
+        return made
+
+    monkeypatch.setattr(cli_module, "_build_into", gone_after_it_was_read)
+    asked = ["build", "--repo", str(told.path), "--db", str(db), "--exclude-file", str(left_out)]
+    assert CliRunner().invoke(cli, asked, catch_exceptions=False).exit_code == 0
+    assert GraphStore(resolve_graph(db)).is_readable() and not left_out.exists()
+
+
+def test_an_update_that_a_question_starts_looks_at_the_disk_once(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, looks, at = repo.path / ".code-intel/graph.db", Counter[str](), seen.Look.at
+    build(repo.path, db, incremental=False)
+    repo.write("shop/tax.py", "def rate():\n    return 3\n")
+
+    def counted(*args: Any) -> seen.Look | None:
+        looks["taken"] += 1
+        return at(*args)
+
+    monkeypatch.setattr(seen.Look, "at", counted)
+    up_to_date(db)
+    assert looks["taken"] == 1
 
 
 class _Work:

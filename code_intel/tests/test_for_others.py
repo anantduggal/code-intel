@@ -5,6 +5,7 @@ git's version of such a file, and tell the same as before where nothing is hidde
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import shutil
@@ -397,6 +398,45 @@ def test_a_server_for_others_answers_from_the_code_as_it_is_but_for_what_is_hidd
     assert "Begins." in before and "added_later" not in before
     assert "added_later" in open_one and "added_later" in hidden_one and "mine_too" not in hidden_one
     assert "added_later" in back and not any("MINE" in said for said in (before, open_one, hidden_one, back))
+
+
+def test_a_server_for_others_sees_an_edit_of_a_file_that_no_graph_holds(shop, monkeypatch):
+    _hide(shop, FLAGS[0])
+    _run("build")
+    before, after = _answers(
+        monkeypatch, lambda: None, lambda: shop.write("guide.html", "<p>See total</p>\n"), ask=("callers", {"symbol": "total"})
+    )
+    assert "guide.html" not in before and "guide.html: 1" in after and "MINE" not in after
+
+
+def test_an_edit_that_is_hidden_while_a_question_is_worked_out_is_not_told(shop, monkeypatch):
+    _run("build")
+    update = for_others.up_to_date
+
+    def slow(*args, **kwargs):
+        _hide(shop, FLAGS[0])
+        return update(*args, **kwargs)
+
+    (said,) = _answers(monkeypatch, lambda: monkeypatch.setattr(for_others, "up_to_date", slow))
+    assert "hidden from git since this server began" in said and "MINE" not in said
+
+
+@pytest.mark.parametrize(("flags", "told"), [([FLAGS[1]], "Begins."), ([FLAGS[1], "--no-assume-unchanged"], "changed again and again")])
+def test_an_edit_that_is_hidden_while_the_second_graph_is_made_is_not_told(shop, monkeypatch, flags, told):
+    _hide(shop, FLAGS[0])
+    _run("build")
+    build, turns = for_others._Second._build, itertools.cycle(flags)
+
+    def slow(self, asked):
+        build(self, asked)
+        shop.git("update-index", next(turns), "shop/app.py")
+
+    def edited():
+        shop.write("shop/app.py", 'from shop.login import start\n\n\ndef begin():\n    """SECRET"""\n    return start()\n')
+        monkeypatch.setattr(for_others._Second, "_build", slow)
+
+    before, after = _answers(monkeypatch, lambda: None, edited)
+    assert "Begins." in before and "SECRET" not in after and told in after
 
 
 def test_a_file_in_the_middle_of_an_edit_is_told_to_others_as_it_was(shop, monkeypatch):

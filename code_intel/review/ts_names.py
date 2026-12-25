@@ -16,10 +16,12 @@ from typing import Any, Literal
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
+from code_intel.review.checks import qual_of
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_modules import relative_import
 from pipeline.ts_parser import parse_file
+from pipeline.ts_scopes import FUNCTIONS, binder, is_rebound, parameters, pattern_names
 
 Answer = Literal["broken", "unclear", "found"]
 _NAMES = frozenset({"identifier", "type_identifier", "shorthand_property_identifier"})
@@ -29,6 +31,8 @@ _DECLARES = frozenset({
     "interface_declaration", "type_alias_declaration", "enum_declaration", "variable_declarator", "function_signature",
     "internal_module", "function_expression", "class", "type_parameter",
 })  # fmt: skip
+#: Values that no call can be made of.
+_NO_FUNCTION = frozenset({"number", "string", "template_string", "null", "undefined", "true", "false", "array", "object", "regex"})
 #: Nodes that hold patterns: every plain name in one is declared.
 _PATTERNS = frozenset({"object_pattern", "array_pattern", "required_parameter", "optional_parameter", "catch_clause", "rest_pattern"})
 
@@ -39,9 +43,17 @@ class _File:
     exports: dict[str, tuple[str, str]] = field(default_factory=dict)  # exported name -> (specifier or "", name there)
     stars: list[str] = field(default_factory=list)  # the specifiers of ``export * from``, of ``module.exports = require(...)``
     given: set[str] = field(default_factory=set)  # exported where it is defined: ``export function f``, ``exports.f = ...``
-    declared: set[str] = field(default_factory=set)  # every name a statement or a parameter declares, in any scope
+    declared: dict[str, list[Any]] = field(
+        default_factory=lambda: defaultdict(list)
+    )  # name -> where a statement or a parameter declares it
+    required: dict[str, list[tuple[Any, str]]] = field(
+        default_factory=lambda: defaultdict(list)
+    )  # name -> (where, the specifier of the ``require`` or ``import()`` that gives it)
+    taken: dict[str, list[tuple[Any, str]]] = field(
+        default_factory=lambda: defaultdict(list)
+    )  # `const { rate } = shop`, `shop["rate"]`: (where, object)
     named: list[tuple[int, str, str]] = field(default_factory=list)  # (line, name, the import, export or specifier it is in)
-    used: dict[str, list[tuple[int, str | None]]] = field(default_factory=lambda: defaultdict(list))  # name -> (line, object)
+    used: dict[str, list[tuple[Any, str | None]]] = field(default_factory=lambda: defaultdict(list))  # name -> (where, object)
     says_all: bool = False  # it has an ``export`` or ``import`` statement: then those say all that others can take (ECMAScript modules)
     sets_more: bool = False  # ... but for ``module.exports``, ``exports.price`` and ``export = run``
 
@@ -53,12 +65,13 @@ class TsFiles:
     leads: Callable[[str, str], str | None] = lambda _path, _specifier: None  # (file, specifier) -> the file, for one that is not relative
     extensions: frozenset[str] = _TS_EXTENSIONS
     _read: dict[str, _File] = field(default_factory=dict)
+    _before: dict[str, _File] = field(default_factory=dict)
 
     def uses(self, path: str, gone: Node, home: str, had_it: frozenset[str] = frozenset()) -> Iterator[tuple[int, Answer]]:
         """The lines of the file at *path* that use *gone*, which the file *home* lost, or have what took its place. *had_it*: the files that
         passed the name on and do no more."""
         name, homes = gone.name, had_it | {home}
-        if suffix(self._with_ending(path)) not in self.extensions:
+        if not self.reads(path):
             return
         file = self._file(path)
         member = gone.kind == NodeKind.METHOD
@@ -68,11 +81,11 @@ class TsFiles:
                     yield from self._answer(line, self._follow(path, specifier, name, homes))
         for local, (specifier, there) in file.imports.items():
             if there == name and not member:
-                for line, on in file.used.get(local, []):
+                for line, on in _lines(file, local):
                     if on is None:
                         found = self._follow(path, specifier, name, homes)
                         yield from self._answer(line, "unclear" if found == "broken" and local in file.declared else found)
-        for line, on in file.used.get(name, []):
+        for line, on in _lines(file, name):
             if on is not None:
                 specifier, there = file.imports.get(on, ("", ""))
                 if member or not specifier:
@@ -90,7 +103,48 @@ class TsFiles:
         lines = {name: line for line, name, _ in reversed(old.named)}
         for name, (_, there) in old.exports.items():
             if name != "default" and name not in new.exports and name not in new.given:
-                yield name, lines.get(there) or min((line for line, _ in old.used.get(there, ())), default=1)
+                yield name, lines.get(there) or min((line for line, _ in _lines(old, there)), default=1)
+
+    def named(self, path: str, gone: Node, home: str, before: str) -> dict[int, bool | None]:
+        """The lines whose code has the name of *gone*, and whether it can be that one. False: another thing gives the name there, and did not in
+        *before*, the text of the file as it was: an import from elsewhere, a declaration. None: the code does not say, as for a name that is
+        taken out of an object, or a property of one."""
+        name, file, was, out = gone.name, self._file(path), self._read_before(path, before), dict[int, bool | None]()
+        for line, there, specifier in file.named:
+            if there == name:
+                as_it_was = any((n, s) == (there, specifier) for _line, n, s in was.named)
+                out[line] = either(out.get(line, False), self._lost(path, specifier, name, home) or (None if as_it_was else False))
+        brought = {local for local, (specifier, there) in file.imports.items() if there == name and self._lost(path, specifier, name, home)}
+        of_the_file = any(not is_rebound(at) for at in file.declared.get(name, ()))
+        in_another = "." in qual_of(gone.id)  # a member of a class or a namespace
+        said = gone.metadata or {}
+        in_a_function = bool(said.get("nested_in")) and not said.get("member")  # an object has it only if its holder hands it out
+        for local in {name, *brought}:
+            for at, on in (*file.used.get(local, ()), *file.taken.get(local, ())):
+                if on is not None and local != name:
+                    continue
+                giver = local if on is None else on
+                if on is not None and in_a_function:
+                    can_be = None
+                elif source := _brought_by(file, giver, at, imports=on is not None):
+                    can_be = self._is_ours(source) if in_another else self._lost(path, source, name, home)
+                    if not can_be and source in _specifiers(was, giver):
+                        can_be = None
+                elif on is None and (is_rebound(at) or (of_the_file and local not in brought)):
+                    can_be = _declared_anew(file, was, giver, at)
+                elif on is None:
+                    can_be = (
+                        local in brought or name not in file.imports or (None if file.imports[name] == was.imports.get(name) else False)
+                    )
+                else:  # one of a class or a namespace is known by its last name alone
+                    can_be = in_another or None
+                line = at.start_point[0] + 1
+                out[line] = either(out.get(line, False), can_be)
+        return out
+
+    def _is_ours(self, specifier: str) -> bool:
+        """Whether it can name a file of the repository."""
+        return bool(specifier) and (specifier.startswith(".") or not self._outside(specifier))
 
     @staticmethod
     def _answer(line: int, found: Answer | None) -> Iterator[tuple[int, Answer]]:
@@ -127,6 +181,10 @@ class TsFiles:
             return "unclear" if here or "unclear" in found else "broken"
         return "broken" if "broken" in found else "unclear" if "unclear" in found else None
 
+    def _lost(self, path: str, specifier: str, name: str, home: str) -> bool:
+        """Whether an import can have brought *name* from *home*, which no longer has it."""
+        return self._follow(path, specifier, name, frozenset({home})) in ("broken", "unclear")
+
     def _outside(self, specifier: str) -> bool:
         """No folder or file of the repository has the last part of the name a non-relative import writes."""
         last = PurePosixPath(specifier).name
@@ -142,8 +200,17 @@ class TsFiles:
         """The import named *home*, a file that is gone."""
         return home not in self.files and relative_import(specifier, self._with_ending(path), {home}) == home
 
+    def reads(self, path: str) -> bool:
+        """Whether the file is TypeScript or JavaScript, a program without an ending, too."""
+        return suffix(self._with_ending(path)) in self.extensions
+
     def _with_ending(self, path: str) -> str:
         return path if suffix(path) else as_text_says(path, self.text(path))
+
+    def _read_before(self, path: str, text: str) -> _File:
+        if path not in self._before:
+            self._before[path] = _read_file(path, text.encode())
+        return self._before[path]
 
     def _file(self, path: str) -> _File:
         if path not in self._read:
@@ -156,6 +223,66 @@ def _bound_in(pattern: Any) -> Iterator[Any]:
     for part in pattern.named_children if pattern is not None else ():
         inner = part.child_by_field_name("value") if part.type == "pair_pattern" else part
         yield from [inner] if inner.type in ("identifier", "shorthand_property_identifier_pattern") else _bound_in(inner)
+
+
+def either(one: bool | None, other: bool | None) -> bool | None:
+    """What is known of a line with two uses of a name, whether one of them can be the removed one."""
+    return True if one or other else None if one is None or other is None else False
+
+
+def _brought_by(file: _File, name: str, at: Any, *, imports: bool) -> str:
+    """The specifier of the ``require`` or ``import()`` that gives a name its meaning where it is read, or of the import statement if those
+    count as well; "" where none does."""
+    if name not in file.required and not (imports and name in file.imports):
+        return ""
+    around = binder(at, name)
+    required = (specifier for declared, specifier in file.required.get(name, ()) if binder(declared, name) == around)
+    return next(required, file.imports.get(name, ("",))[0] if imports and around is None else "")
+
+
+def _specifiers(file: _File, name: str) -> set[str]:
+    """What the imports of a file, and each ``require`` or ``import()``, bring a name from."""
+    return {specifier for _declared, specifier in file.required.get(name, ())} | {
+        file.imports[name][0] for _ in (1,) if name in file.imports
+    }
+
+
+def _declared_anew(file: _File, was: _File, name: str, at: Any) -> bool | None:
+    """False: the file declares the name for where it is read, and did not declare it so before. None: it did, or the name is taken out of
+    something, `const { rate } = useShop()`, which says nothing of what it is. True: it is called there, and what has the name now is a number."""
+    around, before = binder(at, name), {_declared_as(each) for each in was.declared.get(name, ())}
+    declared = [each for each in file.declared.get(name, ()) if binder(each, name) == around]
+    there = [_declared_as(each) for each in declared]
+    if not there or None in there or not before.isdisjoint(there):
+        return None
+    called = at.parent.type == "call_expression" and at.parent.child_by_field_name("function") == at
+    return called and all(_is_no_function(each.parent) for each in declared)
+
+
+def _is_no_function(declaration: Any) -> bool:
+    value = declaration.child_by_field_name("value") if declaration.type == "variable_declarator" else None
+    return value is not None and value.type in _NO_FUNCTION
+
+
+def _declared_as(name: Any) -> tuple[str, str] | None:
+    """How a name is declared, but for where: by the kind of the declaration, with the value of a variable or the name of the function that has the
+    parameter. None: it is taken out of something."""
+    node = name.parent
+    while node is not None and (node.type in _PATTERNS or node.type in ("pair_pattern", "assignment_pattern", "object_assignment_pattern")):
+        if node.type in ("object_pattern", "array_pattern"):
+            return None
+        node = node.parent
+    if node is None:
+        return None
+    if node.type == "variable_declarator":
+        return node.type, _text(node.child_by_field_name("value"))
+    of = node.parent if node.type == "formal_parameters" else node
+    named = of.child_by_field_name("name") or (of.parent.child_by_field_name("name") if of.parent is not None else None)
+    return node.type, _text(named) if node.type == "formal_parameters" or of.type == "arrow_function" else ""
+
+
+def _lines(file: _File, name: str) -> list[tuple[int, str | None]]:
+    return [(at.start_point[0] + 1, on) for at, on in file.used.get(name, ())]
 
 
 def _text(node: Any) -> str:
@@ -184,25 +311,36 @@ def _read_file(path: str, source: bytes) -> _File:
         elif kind == "assignment_expression":
             _read_module_exports(node, out)
         name = node.child_by_field_name("name") if kind in _DECLARES else None
+        for pattern_of, brought in _brought(node):
+            given: set[str] = set()
+            pattern_names(pattern_of, given)
+            for each in given:
+                out.required[each].append((pattern_of, brought))
         if name is not None and name.type in _NAMES:
-            out.declared.add(_text(name))
+            out.declared[_text(name)].append(name)
         elif kind == "member_expression":
             on = node.child_by_field_name("object")
             read = node.child_by_field_name("property")
             if required := _required(on):  # ``require('./run').price``: the module has no name here
                 out.imports[_text(on)] = (required, "*")
-                out.declared.add(_text(on))
-            out.used[_text(read)].append((read.start_point[0] + 1, _text(on) if required or on.type == "identifier" else ""))
+                out.declared[_text(on)].append(on)
+            out.used[_text(read)].append((read, _text(on) if required or on.type == "identifier" else ""))
             todo.append((on, False))
             continue
         elif kind == "nested_type_identifier":
             read = node.child_by_field_name("name")
-            out.used[_text(read)].append((read.start_point[0] + 1, _text(node.child_by_field_name("module"))))
+            out.used[_text(read)].append((read, _text(node.child_by_field_name("module"))))
             continue
         elif kind == "shorthand_property_identifier_pattern" or (pattern and kind == "identifier"):
-            out.declared.add(_text(node))
+            out.declared[_text(node)].append(node)
+            if kind != "identifier":
+                out.taken[_text(node)].append((node, _taken_from(node)))
+        elif kind == "pair_pattern":
+            out.taken[_text(node.child_by_field_name("key"))].append((node, _taken_from(node)))
+        elif kind == "subscript_expression":
+            out.taken[_text(node.child_by_field_name("index")).strip("'\"`")].append((node, _text(node.child_by_field_name("object"))))
         elif kind in _NAMES:
-            out.used[_text(node)].append((node.start_point[0] + 1, None))
+            out.used[_text(node)].append((node, None))
         for i, child in enumerate(node.children):
             if (child == name and child.type in _NAMES) or (kind == "export_statement" and child.type == "export_clause"):
                 continue
@@ -213,6 +351,44 @@ def _read_file(path: str, source: bytes) -> _File:
                 (child, (holds and part not in ("value", "right", "type", "body", "key")) or (kind == "pair_pattern" and part == "value"))
             )
     return out
+
+
+def _taken_from(part: Any) -> str:
+    """The object that a part of ``const { rate } = shop`` is taken from; "" where it has no name."""
+    while part is not None and part.type != "variable_declarator":
+        part = (
+            part.parent
+            if part.type in ("shorthand_property_identifier_pattern", "object_assignment_pattern", "pair_pattern", "object_pattern")
+            else None
+        )
+    value = part.child_by_field_name("value") if part is not None else None
+    return _text(value) if value is not None and value.type == "identifier" else ""
+
+
+def _brought(node: Any) -> Iterator[tuple[Any, str]]:
+    """The names that a node gives to what a ``require`` or ``import()`` brings, and its specifier: ``const { rate } = require("./shop")``,
+    ``import("./shop").then((shop) => ...)``."""
+    if node.type == "variable_declarator":
+        named, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+    elif node.type == "call_expression" and (called := node.child_by_field_name("function")).type == "member_expression":
+        first = next(iter(node.child_by_field_name("arguments").named_children), None)
+        if _text(called.child_by_field_name("property")) != "then" or first is None or first.type not in FUNCTIONS or not parameters(first):
+            return
+        [taken, *_] = parameters(first)
+        named, value = taken.child_by_field_name("pattern") or taken, called.child_by_field_name("object")
+    else:
+        return
+    if specifier := _module_in(value):
+        yield named, specifier
+
+
+def _module_in(value: Any) -> str:
+    """The specifier in ``require("./shop")``, ``await import("./shop")`` or a part of one; "" for any other value."""
+    while value is not None and value.type in ("member_expression", "await_expression", "parenthesized_expression"):
+        value = value.child_by_field_name("object") or next(iter(value.named_children), None)
+    if value is None or value.type != "call_expression" or _text(value.child_by_field_name("function")) not in ("require", "import"):
+        return ""
+    return _text(next(iter(value.child_by_field_name("arguments").named_children), None)).strip("'\"`")
 
 
 def _read_import(node: Any, specifier: str, out: _File) -> None:
@@ -249,7 +425,7 @@ def _read_require(node: Any, out: _File) -> None:
         there = _text(part.child_by_field_name("key")) if part.type == "pair_pattern" else _text(part)
         if local.type in ("identifier", "shorthand_property_identifier_pattern"):
             out.imports[_text(local)] = (specifier, there)
-            out.used[_text(local)].append((part.start_point[0] + 1, None))
+            out.used[_text(local)].append((part, None))
 
 
 def _read_module_exports(node: Any, out: _File) -> None:
@@ -306,4 +482,4 @@ def _read_export(node: Any, specifier: str, out: _File) -> None:
                 if specifier:
                     out.named.append((spec.start_point[0] + 1, name, specifier))
                 else:
-                    out.used[name].append((spec.start_point[0] + 1, None))
+                    out.used[name].append((spec.child_by_field_name("name"), None))

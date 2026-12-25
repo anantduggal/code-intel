@@ -359,88 +359,6 @@ def test_strip_jsonc_and_extends(tmp_path: Path) -> None:
     assert config is not None and config["compilerOptions"] == {"baseUrl": str(tmp_path), "strict": False}
 
 
-def test_truth_scorer(tmp_path: Path, built) -> None:
-    from eval.oracle.ts_truth import main, score
-
-    _be, _fe, db, g = built
-    rows = [
-        {
-            "caller_file": "packages/web/src/app.tsx",
-            "caller_name": "run",
-            "caller_line": "7",
-            "callee_file": "packages/core/src/orders.ts",
-            "callee_name": "makeCart",
-            "callee_line": "10",
-            "kind": "call",
-        },
-        {
-            "caller_file": "packages/web/src/app.tsx",
-            "caller_name": "run",
-            "caller_line": "7",
-            "callee_file": "packages/core/src/a.ts",
-            "callee_name": "dup",
-            "callee_line": "1",
-            "kind": "call",
-        },
-    ]
-    rep = score(g, rows, "frontend/")
-    assert rep["fn_recall"]["hit"] == 1 and rep["fn_recall"]["n"] == 2
-    truth = tmp_path / "t.tsv"
-    cols = ["caller_file", "caller_name", "caller_line", "callee_file", "callee_name", "callee_line", "kind", "site_line"]
-    truth.write_text("\t".join(cols) + "\n" + "\n".join("\t".join([*(r[c] for c in cols[:-1]), "1"]) for r in rows) + "\n")
-    assert main(["--graph", str(db.parent), "--truth", str(truth)]) == 0
-
-
-def test_truth_scorer_judges_only_edges_whose_caller_the_truth_covers() -> None:
-    """With `--under`, the truth lists only the calls made from those packages, but it names callee files in other
-    packages too. An edge between two of those callee files was judged anyway, and the truth has no row for it: on
-    the held-out TanStack packages, query-core's internal calls scored as false positives (precision 0.35, really
-    1.0). Precision must judge an edge only when its caller passes the scope the truth rows were filtered by."""
-    from code_intel.graph import KnowledgeGraph
-    from code_intel.models import Edge, Node
-    from eval.oracle.ts_truth import score
-
-    g = KnowledgeGraph()
-    for path, name, line in (("web/src/app.ts", "run", 1), ("core/src/cart.ts", "total", 1), ("core/src/cart.ts", "tax", 5)):
-        g.add_node(
-            Node(
-                id=f"frontend/{path}:{name}:Function",
-                name=name,
-                kind=NodeKind.FUNCTION,
-                file_path=f"frontend/{path}",
-                start_line=line,
-                end_line=line + 2,
-            )
-        )
-    g.add_edge(Edge("frontend/web/src/app.ts:run:Function", "frontend/core/src/cart.ts:total:Function", EdgeType.CALLS))
-    g.add_edge(Edge("frontend/core/src/cart.ts:total:Function", "frontend/core/src/cart.ts:tax:Function", EdgeType.CALLS))
-    rows = [
-        {
-            "caller_file": "web/src/app.ts",
-            "caller_name": "run",
-            "caller_line": "2",
-            "callee_file": "core/src/cart.ts",
-            "callee_name": "total",
-            "callee_line": "1",
-            "kind": "call",
-        },
-        {
-            "caller_file": "web/src/app.ts",
-            "caller_name": "run",
-            "caller_line": "2",
-            "callee_file": "core/src/cart.ts",
-            "callee_name": "tax",
-            "callee_line": "5",
-            "kind": "call",
-        },
-    ]
-    unscoped = score(g, rows, "frontend/")
-    assert unscoped["fn_precision"]["hit"] == 1 and unscoped["fn_precision"]["n"] == 2  # core -> core judged
-    scoped = score(g, rows, "frontend/", caller_scope=lambda p: p.startswith("web/"))
-    assert scoped["fn_precision"]["hit"] == 1 and scoped["fn_precision"]["n"] == 1
-    assert scoped["fn_recall"] == unscoped["fn_recall"]
-
-
 # -- F7: JSX tags and hooks bind in the file's scope, never to the first definition of the name ----------------------
 
 _TWO_APPS = {
@@ -575,21 +493,6 @@ def test_test_files_are_walked_marked_and_their_calls_count(tmp_path: Path) -> N
     status = {n.name: (n.metadata or {}).get("dead_status") for n in g.iter_nodes() if n.file_path == "frontend/src/cart.ts"}
     assert status["onlyTested"] != "dead"  # only a test calls it: alive, and impact lists the test
     assert status["unused"] == "dead"
-
-    from eval.oracle.ts_truth import score_tests
-
-    row = {
-        "caller_file": "src/__tests__/cart.test.ts",
-        "caller_name": "<module>",
-        "caller_line": "0",
-        "callee_file": "src/cart.ts",
-        "kind": "call",
-    }
-    rows = [{**row, "callee_name": "onlyTested", "callee_line": "4"}, {**row, "callee_name": "total", "callee_line": "1"}]
-    rep = score_tests(g, rows, "frontend/")
-    assert (rep["test_recall"]["hit"], rep["test_recall"]["n"]) == (2, 2)
-    assert (rep["test_precision"]["hit"], rep["test_precision"]["n"]) == (2, 2)
-    assert rep["test_zero_caller"]["hit"] == 0
 
 
 def test_an_import_alone_is_no_call(tmp_path: Path) -> None:

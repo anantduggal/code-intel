@@ -82,6 +82,10 @@ class GoReleases:
         folder = file_path.rpartition("/")[0]
         return tuple(self._surface_of(self.having[folder, name]).package(folder).builds.get(name, ("",)))
 
+    def released(self, file_path: str, name: str) -> Surface:
+        """The packages as they stand in the release that promised a name."""
+        return self._surface_of(self.having[file_path.rpartition("/")[0], name])
+
     def releases_of(self, folder: str) -> list[str]:
         """The tags of the stable releases that count, of the module that the folder belongs to: the highest before the change, and
         those inside it, as in a review of all since a release: they may be without the name already, or have promised it."""

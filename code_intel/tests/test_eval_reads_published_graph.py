@@ -16,6 +16,8 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from eval import dogfood
+from eval.retrieval.queries import load_graph
 
 pytestmark = pytest.mark.measuring
 
@@ -54,3 +56,12 @@ def test_an_eval_script_reads_the_graph_a_build_published(published: tuple[Path,
     env = {**os.environ, "PYTHONPATH": str(ROOT)}
     done = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env=env, timeout=300, check=False)
     assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_the_loaders_given_the_state_directory_read_the_newest_revision(published: tuple[Path, Path]) -> None:
+    repo, db = published
+    (repo / "app.py").write_text((repo / "app.py").read_text() + "\n\ndef pay():\n    return used()\n")
+    built = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert built.exit_code == 0, built.output
+    for graph in (load_graph(db.parent), dogfood._load(db)):
+        assert any(n.name == "pay" for n in graph.iter_nodes())  # only the second revision has it

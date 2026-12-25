@@ -38,7 +38,8 @@ all of them when there are several, and `metadata.built` those that build a valu
 (`x.lines[0] = line`) is put into the field. Possible writes are `&mut x.paid`, `ref mut` in a pattern and `*x.count = 1`. A literal that is
 given to a macro which may take it for a pattern (`case![Open { since }]`) is a possible read and a possible write. A name that a pattern
 gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `impact` of `Order.paid` answer with who sets and who reads it, and
-where the type has a method of that name, with the callers of the method as well. Search and dead code leave fields out.
+where the type has a method of that name, with the callers of the method as well. Of a type that stands twice under two `cfg`s each version is
+asked that can be built with the place, and `Handle.raw` finds the field in each version that has it. Search and dead code leave fields out.
 
 ## How the crate and module structure is found
 
@@ -148,6 +149,11 @@ Some uses are not calls: a function named wherever an expression may stand (`.ma
 `done as *const ()`) or in the tokens of a macro call, and a call written in a `macro_rules!` body. These keep a
 function alive only while the function using it is alive. They are in `metadata.dead_code_refs` of the user, and are not
 CALLS edges; the first two are REFERENCES edges as well.
+
+**Macro calls outside of any function.** `fuzz_target!(|data: &[u8]| { parse(data); });`, `criterion_group!(benches, sort)` or `proptest! { .. }` is
+read as one in a function is, with its file as the user. What only such calls in test code use (`mod tests { proptest! { .. } }`) is reachable
+through tests only: it is in `metadata.used_by_tests` of the file. A local in a macro's words, `run!(let parse = 1; ..)`, hides the function of its name,
+and a `use` in them, `run!(use crate::deep::parse; parse(1))`, holds in the block that it stands in.
 
 **Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
 dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.

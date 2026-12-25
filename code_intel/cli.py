@@ -38,7 +38,7 @@ from code_intel.commands import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.for_others import for_others
-from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.ask import leaving_a_note, up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
@@ -284,8 +284,11 @@ def build(
         # Before the graph reads them, and only by a person's own command: not in CI, not by a question, nor by a command that builds at its end.
         if not for_a_question and os.environ.get("CI", "").lower() in ("", "0", "false") and click.get_current_context().parent is not None:
             _renew_what_setup_wrote(repo_path, exclude, exclude_file, config)
-        mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
-                                        frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question)
+        options = BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir)
+        # a question takes a look of its own
+        with contextlib.nullcontext() if for_a_question else leaving_a_note(Path(db), repo_path, options):
+            mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
+                                            frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question, options)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
 
@@ -328,6 +331,7 @@ def _publish_build(
     repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
     config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None, wait: bool, for_a_question: bool,
+    options: BuildOptions,
 ) -> tuple[str, Revision | None]:
     """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
     (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
@@ -348,7 +352,7 @@ def _publish_build(
                     exclude, exclude_file, config, no_language, for_a_question,
                 )
                 sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
-                BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir).save(staging)
+                options.save(staging)
                 if _written_at(staging / TEXTS_FILE) != texts_before:
                     _send_texts(repo_path, staging, verbose)
                 revision = store.publish(staging, sha)

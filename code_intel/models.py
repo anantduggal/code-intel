@@ -60,6 +60,11 @@ def is_aside(node_id: str) -> bool:
     return node_id.rpartition(":")[2] in ASIDE_KINDS
 
 
+def is_variable(node_id: str) -> bool:
+    """Whether it is the id of a variable of a module."""
+    return node_id.rpartition(":")[2] == NodeKind.VARIABLE
+
+
 @dataclass
 class Edge(metaclass=Sealed):
     """A directed edge in the knowledge graph representing a relationship between code entities."""

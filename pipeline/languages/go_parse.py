@@ -159,7 +159,7 @@ _DECLARING = {
     "range_clause": "left",
     "receive_statement": "left",
 }
-_FUNCTIONS = ("function_declaration", "method_declaration", "func_literal")
+FUNCTIONS = ("function_declaration", "method_declaration", "func_literal")
 
 
 def in_scope(root: Node, source: bytes) -> Iterator[tuple[Node, list[dict[str, Node]]]]:
@@ -183,6 +183,11 @@ def in_scope(root: Node, source: bytes) -> Iterator[tuple[Node, list[dict[str, N
             todo += reversed(_in_order(node))
 
 
+def names_declared(node: Node) -> list[Node]:
+    """The names that a node declares in the block around it or in its own."""
+    return [name for each in _in_order(node) if isinstance(each, list) for name in each]
+
+
 def not_declared(root: Node, source: bytes) -> set[str]:
     """The names with which a file selects something exported, as with the name of a package, where no block around the
     place declares them: each is imported, or declared in the package, or the language's own."""
@@ -198,9 +203,9 @@ def not_declared(root: Node, source: bytes) -> set[str]:
 def _in_order(node: Node) -> list[Node | list[Node] | None]:
     """The parts of a node, with the names that it declares where they begin to count."""
     parts: list[Node | list[Node] | None] = [*node.named_children]
-    if node.type in _DECLARING:
+    if node.type in _DECLARING and (node.type in ("var_spec", "const_spec") or any(c.type == ":=" for c in node.children)):
         return [*parts, _names_in(node, _DECLARING[node.type])]
-    if node.type in _FUNCTIONS and (body := node.child_by_field_name("body")) is not None:  # what it takes and gives counts in there only
+    if node.type in FUNCTIONS and (body := node.child_by_field_name("body")) is not None:  # what it takes and gives counts in there only
         lists = [found for f in ("receiver", "parameters", "result") if (found := node.child_by_field_name(f)) is not None]
         return [
             *(n for n in parts if n != body),

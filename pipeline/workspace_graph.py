@@ -15,7 +15,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import LOADED_BY_TESTS, EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
@@ -74,9 +74,15 @@ class WorkspaceGraph:
             self._owner[node.id] = repo
             self.graph.add_node(replace(node, metadata={**(node.metadata or {}), "repo": repo}) if self._stamp_repo else node)
             return True
-        if prior not in (repo, SHARED):
+        if prior != repo:
             self._owner[node.id] = SHARED
             kept = self.graph.get_node(node.id)
+            before, tests = ((one.metadata or {}).get(LOADED_BY_TESTS) if one is not None else None for one in (kept, node))
+            if kept is not None and before and tests:
+                kept.metadata = {**(kept.metadata or {}), LOADED_BY_TESTS: sorted({*before, *tests})}
+            elif before:  # tests alone load what serves it in the repositories before, and the application does in this one
+                kept = replace(node)
+                self.graph.add_node(kept)
             if kept is not None:
                 kept.metadata = {**(kept.metadata or {}), "repo": SHARED}
         return False
@@ -88,7 +94,7 @@ class WorkspaceGraph:
                 continue  # one folder edge that two plug-in walks both emitted is one edge
             if edge.type == EdgeType.CONTAINS:
                 self._contains.add(ends)
-            self.graph.add_edge(replace(edge, source_id=ends[0], target_id=ends[1], metadata=dict(edge.metadata or {})))
+            self.graph.add_edge(replace(edge, source_id=ends[0], target_id=ends[1], metadata=dict(move.tests(edge.metadata) or {})))
 
     def _add_mount_folders(self, repo: RepoGraph) -> None:
         """Folders for the mount itself (``a`` and ``a/b`` for ``a/b/``), so nested paths keep a CONTAINS parent. A
@@ -143,7 +149,7 @@ class _Move:
             return None
         if new == old:
             self.ids[node.id] = node.id
-            return node
+            return node if LOADED_BY_TESTS not in (node.metadata or {}) else replace(node, metadata=self.tests(node.metadata))
         if node.kind == NodeKind.FOLDER:
             node_id, name = folder_id(new), PurePosixPath(new).name
         else:
@@ -173,10 +179,16 @@ class _Move:
     def _metadata(self, node: Node) -> dict | None:
         """TS/JS leaving ``frontend/`` leaves behind the side that layout marked it with (``repo: fe``): at its real
         paths it is the repository's own, like every other language."""
-        metadata = node.metadata
+        metadata = self.tests(node.metadata)
         if not self.fold_frontend or not metadata or "repo" not in metadata:
             return metadata
         return {key: value for key, value in metadata.items() if key != "repo"} or None  # none, as dead code leaves it
+
+    def tests(self, metadata: dict | None) -> dict | None:
+        """The files that serve a route where tests alone load them, at the mount."""
+        if not metadata or LOADED_BY_TESTS not in metadata:
+            return metadata
+        return {**metadata, LOADED_BY_TESTS: [self.path(file) for file in metadata[LOADED_BY_TESTS]]}
 
     def edge(self, edge: Edge) -> tuple[str, str] | None:
         """The moved (source, target), or None when an end has no node or the move folded two nodes into one.

@@ -1,0 +1,1 @@
+A name of a Python module that an import or a star binds, too, is linked to each variable that it may be, as possible, or to the one that is surely bound last.

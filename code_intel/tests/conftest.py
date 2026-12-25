@@ -189,9 +189,14 @@ def _watchers_end_with_their_test() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True, scope="session")
-def _hermetic_git_env() -> Iterator[None]:
-    saved = {k: os.environ.get(k) for k in HERMETIC_GIT_ENV}
-    os.environ.update(HERMETIC_GIT_ENV)
+def _hermetic_git_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    template = tmp_path_factory.mktemp("git-template")  # git's own puts 14 example hooks into each new repository
+    (template / "hooks").mkdir()
+    (template / "info").mkdir()
+    (template / "info/exclude").touch()
+    env = {**HERMETIC_GIT_ENV, "GIT_TEMPLATE_DIR": str(template)}
+    saved = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
     try:
         yield
     finally:
@@ -238,13 +243,15 @@ def path_without(programs: tuple[str, ...], path: str, scratch: Path) -> str:
     """*path*, on which *programs* are not found: links to all the rest stand in for a folder that has one of them, since
     git or node can lie beside it."""
     places = path.split(os.pathsep)
+    linked: dict[str, str] = {}  # by place: a PATH can name one more than once
     for n, place in enumerate(places):
-        if any(os.path.lexists(os.path.join(place, name)) for name in programs):
-            places[n] = str(links := scratch / str(n))
+        if place not in linked and any(os.path.lexists(os.path.join(place, name)) for name in programs):
+            linked[place] = str(links := scratch / str(n))
             links.mkdir()
             for entry in Path(place).resolve().iterdir():
                 if entry.name not in programs:
                     (links / entry.name).symlink_to(entry)
+        places[n] = linked.get(place, place)
     return os.pathsep.join(places)
 
 
@@ -279,10 +286,13 @@ def _the_programs_a_test_names(request: pytest.FixtureRequest) -> Iterator[None]
 class GitRepo:
     """A throwaway git repository for tests: write files, commit, read HEAD."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, template: GitRepo | None = None) -> None:
         self.path = path
-        path.mkdir(parents=True, exist_ok=True)
-        self.git("init", "-q", "-b", "main")
+        if template is None:
+            path.mkdir(parents=True, exist_ok=True)
+            self.git("init", "-q", "-b", "main")
+        else:
+            shutil.copytree(template.path, path, symlinks=True)
 
     def git(self, *args: str) -> str:
         return subprocess.run(
@@ -314,11 +324,23 @@ class GitRepo:
         return self.git("rev-parse", "HEAD")
 
 
-@pytest.fixture
-def git_repo(tmp_path: Path) -> Callable[[str], GitRepo]:
-    """Factory: ``git_repo("name")`` creates an initialised repo under tmp_path."""
+@pytest.fixture(scope="module")
+def git_template(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], GitRepo]:
+    """Build each distinct starting history once. Tests work on copies made by git_repo."""
 
-    def make(name: str = "repo") -> GitRepo:
-        return GitRepo(tmp_path / name)
+    def make(name: str) -> GitRepo:
+        return GitRepo(tmp_path_factory.mktemp("template") / name)
+
+    return make
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Callable[[str | GitRepo], GitRepo]:
+    """Initialize a named checkout or copy a prepared history into this test's own directory."""
+
+    def make(name: str | GitRepo = "repo") -> GitRepo:
+        if isinstance(name, str):
+            return GitRepo(tmp_path / name)
+        return GitRepo(tmp_path / name.path.name, template=name)
 
     return make

@@ -29,8 +29,9 @@ SHOP = {
     "java/Till.java": "class Till { static int charge(int n) { return n; } int pay() { return charge(1); } }\n",
 }
 SOURCES = {name for name in SHOP if name.endswith((".py", ".go", ".rs", ".ts", ".java"))}
-# These ask whether a file changed during the build, or count its lines before a stage reads it.
-READ_THE_DISK = {"pipeline.file_state", "pipeline.fingerprint", "pipeline.file_walker"}
+# These ask whether a file changed during the build, or count its lines before a stage reads it. For the note of the next question that is
+# asked of a file that is younger than the coarsest clock, as each one here.
+READ_THE_DISK = {"pipeline.file_state", "pipeline.fingerprint", "pipeline.file_walker", "code_intel.freshness.seen"}
 
 
 def test_a_build_reads_each_source_file_once(tmp_path: Path, monkeypatch) -> None:

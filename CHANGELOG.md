@@ -105,6 +105,10 @@
   build again.
 
 ### Added
+- **`code-intel review` tells a released Go name that stays and is something else now.** A function takes or gives other types, a field has another
+  type, an interface asks for one more method: whoever uses your module no longer compiles, and the review said nothing. It says so once, with
+  the text of the release beside the new one, as a warning where a call as it stands breaks (also `Load(nil)` or `Count(1)` for a function that
+  gets type parameters), and as a note where only code that takes the function for a value does.
 - **Python: a call on what a property gives has a link, also without a written type.** `shop.cart.total()` leads to `Cart.total` when the
   property `cart` returns a `Cart()`, a field that holds one, or what another property gives. Existing graphs are rebuilt once.
 - **Rust: what stands in a macro call is read as the items that it is.** `cfg_fs! { pub mod fs; }`, `cfg_if! { if #[cfg(unix)] { .. } else { .. } }`,
@@ -377,6 +381,52 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a function that only a macro call outside of any function uses is no longer told "confirmed dead".** A helper of
+  `fuzz_target!(|data: &[u8]| { parse(data); });`, `criterion_group!(benches, sort)` or `proptest! { .. }` stood under dead code, though it runs.
+  Such a call is read as one in a function is, and `callers` names the calls in it. What only the macro calls of a test module use is told as
+  reachable through tests only. A local in a macro's arguments is no longer taken for the function of its name:
+  `run!(let parse = |n| n; parse(1))` had a certain call to `fn parse`. And a call of a trait's function that an impl has for each type has its link:
+  `Bytes::from_request(req, state)` with `impl<S> FromRequest<S> for Bytes` had none where the type of the first argument is known.
+- `code-intel pr --post`, and so the GitHub Action, edited the first comment on a pull request that holds its hidden
+  marker, whoever wrote it. Somebody who had pasted the marker into a comment got the report written into that comment. It
+  now edits only a comment that its own account wrote, and writes a new one when there is none.
+- `code-intel review --graph-tools` took `WishCart.total` for `Cart.total`, because the one name ends with the other. When
+  only `WishCart` had such a method, the model got its code and callers as the answer.
+- `code-intel review --run-tests` called a failing test that the change itself adds a proven regression that "passes at the
+  base". It never ran there. It is no longer called proven (`major` in place of `blocker`), and the reason says why.
+- **Python: a comment behind a decorator is no part of it.** `@property  # type: ignore` was no property: `callers` named nobody who reads it.
+  The same held for `@cached_property`, `@classmethod` and every other decorator that is told by its name. Existing graphs are rebuilt once.
+- A function that returns the words "do not edit", or a decorator named `@generated`, made a review treat the whole file as
+  generated. The words count only in a comment or in the module's docstring now.
+- **An edit that you hide from git while a server for other machines makes its answer is not told any more.** Where one change was hidden
+  already, the server writes a second folder without it, and that takes a second or more: a file that you hid in that time was told once.
+- For contributors: the tests that compare Python itself with the graph on random projects build those projects once.
+- For contributors: the tables of Python call cases are built once for each table, with a file for each case, and no longer
+  once for each case.
+- For contributors: what an update does to the links of files that nobody edited is one test with fifteen small stories. Two
+  older tests of it compared only full builds and never looked at the update.
+- **A server for other machines sees every edit, also where a change of yours is hidden from git.** It then answers from a second folder
+  without that change, and wrote this folder again only when the graph changed: a use that you wrote into a page of HTML, Markdown, SQL or CSS
+  was missing in `callers` and `impact`, though they said that every line is as it is now. And an edit that you hid while a question brought
+  the graph up to date was told once; the server looks again now, and refuses.
+- **Python: `try: from ._version import version`, `except ImportError: version = None` names both.** Who reads `version` was linked to the
+  variable of this file for certain, and never to the one that the import takes. Now each statement that may have bound the name last
+  counts, also a star import, and each is told as possible; one that surely comes last is certain. `callers` of a function of that name leaves
+  such a line to read. Existing graphs are rebuilt once.
+- **Rust: a field that only the Windows version of a type has shows who reads and who sets it.** With `#[cfg(unix)] struct Handle { fd }` beside
+  `#[cfg(windows)] struct Handle { raw }` nobody was named for `Handle.raw`, and `handle.raw.close()` had no link to `close`: a value was asked for the
+  fields of the first version alone. `callers`, `impact` and `context` find it as `Handle.raw`, and a field that both versions have in each of them.
+- **`code-intel review` tells a caller that you renamed or moved and that still uses what you removed.** You removed `rate`, and in the same change
+  renamed the file or the function that calls it: the program is broken, and the review said nothing or only gave a warning. And a line is no
+  longer called broken for a comment, a text, a variable of its own or another object's member with that name, nor where a package or another
+  file gives the name now (`from taxes import rate`), whether you edited the line or not.
+- **A request leads to the application's route, not to a stand-in of a test.** `fetch("/members/7")` of a page was linked as certain to the fake server
+  of a test that serves `/members/7`, and `callers` of the real handler of `/members/:id` did not name the page. The application is asked first now,
+  however exact the other path is: before a server that tests alone load, and before one that stands in a test. A test asks what it loads itself
+  first, then the application, and never the server of another test. Where only a test shows a route, the link is a possible one.
+  Existing graphs are rebuilt once.
+- For contributors: the tests of an upgrade under an open window take half the time, and two of them see the fault that they are
+  there for again.
 - **The docs say what a review shows.** `docs/review.md` promised the changed symbols by callers and the tests that reach the change below the
   findings of `code-intel review`. No command printed them. It says now that the issues stand there, worst first.
 - **An update knows the first override of a TypeScript method when it comes, or goes, in another file.** The method that is overridden is marked for it,
@@ -1469,6 +1519,19 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Review tests prepare each repeated Git history once and give every case its own copy.
+- For contributors: a test session writes fewer files. It links the programs of a folder once, also when `PATH` names that
+  folder more than once, and the repositories that tests make have no example hooks.
+- **The first question after `code-intel build` no longer compares the project with the graph.** It compared every file with what the build had just read. In a
+  Go project of 1,600 files a new server's first `impact` came after 1.3 s and now after 0.5. The build itself notes what it was made of, also
+  `build --incremental` in a hook of git, after a commit, a merge or a pull. A build takes 0.05 to 0.2 s longer for it. An edit is in the very next answer,
+  as before.
+- For contributors: tests hold what `code-intel review` says of a Go name that several packages have: two packages of one name, an import
+  that leads to another package now, and a function that is gone while others of its name stay. Nothing changes in how code-intel behaves.
+- **The tests of our own measuring programs for Go, Rust and TypeScript stand in files of their own**, apart from the tests of what
+  code-intel does. Nothing changes in how code-intel behaves.
+- For contributors: the 470 cases of `test_go_uses.py` are reviewed from two folders in place of two commits, in about a quarter of the time.
+  Nothing changes in how code-intel behaves.
 - **A review reads a file once for a removed name, however many lines have it.** Since programs without a file ending are in the graph, it
   went through the whole file again for each line that it asked about. The answers are the same.
 - **An edit of something that a Python file lists in `__all__` is quicker to be in the answers.** An update took such an edit for one of every name

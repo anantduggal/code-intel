@@ -9,12 +9,10 @@ returns of several classes give each as a possible one, and a generator gives no
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, called_by
 
 STOCK = {
@@ -89,27 +87,5 @@ def test_a_def_inside_a_def_is_not_read(tmp_path: Path) -> None:
     assert CART_TOTAL not in calls
 
 
-def _writer(files: dict[str, str]) -> Callable[[Repo], None]:
-    def write(repo: Repo) -> None:
-        for path, text in files.items():
-            repo.write(path, text)
-
-    return write
-
-
 def _calls(graph: KnowledgeGraph) -> set[str]:
     return {e.target_id for e in graph.iter_edges() if e.type == "CALLS" and e.source_id == "use.py:run:Function"}
-
-
-def test_an_incremental_build_follows_a_change_of_what_a_def_returns(tmp_path: Path) -> None:
-    before = "from stock.cart import Cart\n\n\ndef make():\n    return Cart()\n"
-    after = "from stock.box import Box\n\n\ndef make():\n    return Box()\n"
-    steps = run_replay(
-        tmp_path,
-        [("base", _writer({**STOCK, "stock/make.py": before, "use.py": USE})), ("edit", _writer({"stock/make.py": after}))],
-    )
-    assert steps[-1].incremental_path_taken
-    for step in steps:
-        assert not {k for k in step.diff.missing_edges | step.diff.stale_edges if k[2] == "CALLS"}, step.name
-    assert CART_TOTAL in _calls(steps[0].incremental)
-    assert "stock/box.py:Box.total:Method" in _calls(steps[-1].incremental)

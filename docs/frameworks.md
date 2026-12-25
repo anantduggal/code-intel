@@ -21,6 +21,8 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
     `/items/` (at most four shapes per route). Varying parts that are not named groups become `{param}`. A
     regex Python cannot parse keeps a textual rewrite and is marked `regex: "unparsed"`.
   - A prefix that cannot be resolved statically is marked `prefix_dynamic`.
+  - A route whose server tests alone load is marked `loaded_by_tests`, with the files that serve it: a test that makes its app or mounts its
+    router, or a file that only tests are seen to load. A file that the application loads is no test, whatever its folder is called.
 - **Alive roots.** These are the functions, methods and classes the framework calls. Each one is alive with an
   `alive_reason` that names the rule, for example `alive_framework: route GET /orders/{order_id}`.
 - **Tests that reach handlers.** A test runs a route handler without calling it by name, so the stage adds the
@@ -135,6 +137,11 @@ computed part in a parameter's place. It is 0.6, for up to three routes, when so
 address (`${process.env.API_URL}/users`), a service on this machine (`http://localhost:8000/users`), options that
 may hold a base address (`axios.get("/users", config)` with a `config` from outside), the method, a computed part on fixed text
 (`/jobs/${action}` on `/jobs/stop`), or the route's own prefix. An address on another host gives no link.
+**Who answers.** The application, however exact the path of another server is: before a server that tests alone load
+(`src/mocks/server.ts`), and before one that stands in a test. A test asks first what it loads itself, then the application, and never the
+server of another test. The link is possible (0.6) where only a test serves the request, and where the application has no more than a route
+for all that is left (`/:page/:id`) and another server a more exact one. An app that nobody but its own tests load, as `app/main.py` in FastAPI's
+guide, keeps its links as they are.
 Where several apps of the repository have the same route, the handler in the request's own package (the nearest `package.json`)
 is the one; if none or several are, or the beginning of the address was not read, each is possible, for up to three.
 What an object says for a key (options in a variable, a config of a client, constants with paths) is certain only while no place of

@@ -483,8 +483,17 @@ NESTED = "package files\n\ntype Config struct {\n\tDB struct {\n\t\tHost string\
         ),
         (NESTED.replace("struct{ Qty, Sum int }", "Item") + "\ntype Item struct{ Qty int }\n", ["public `Config.Items.Sum` was removed"]),
         (_without(NESTED, "\tItems []struct{ Qty, Sum int }\n"), ["public `Config.Items` was removed"]),
+        (NESTED.replace("[]struct{ Qty", "map[string]struct{ Qty"), ["public `Config.Items` has another type"]),
     ],
-    ids=["a field", "of a list", "of a field that nobody can read", "it gets a name", "it gets a name and loses one", "all of it"],
+    ids=[
+        "a field",
+        "of a list",
+        "of a field that nobody can read",
+        "it gets a name",
+        "it gets a name and loses one",
+        "all of it",
+        "in a map",
+    ],
 )
 def test_a_struct_without_a_name_inside_another_one_has_fields_too(git_repo, after: str, titles: list[str]) -> None:
     assert _reviewed(git_repo, {"files/c.go": after}, {"files/c.go": NESTED})[0] == titles
