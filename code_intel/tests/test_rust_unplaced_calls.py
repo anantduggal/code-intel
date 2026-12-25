@@ -8,9 +8,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.constants import EdgeType
+from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.graph_fixture import build_graph
+from code_intel.tests.test_review_checks import review
 
 pytest.importorskip("tree_sitter_rust")
 
@@ -160,3 +165,167 @@ def test_dead_is_said_only_where_no_call_can_mean_the_method(tmp_path: Path) -> 
     line = SOURCE[: SOURCE.index("n.as_ref().by_nonnull()")].count("\n") + 1
     assert said["dead_detail"] == "unplaced_call"
     assert said["dead_reason"].startswith(f"not seen in use, but src/main.rs:{line} calls `by_nonnull`")
+
+
+CARGO = '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n'
+SHOP = """\
+use std::ops::{Deref, Neg};
+pub struct Cart;
+pub struct Order;
+#[derive(Clone)]
+pub struct Pair<T>(pub T);
+pub struct Wrap(pub Cart);
+impl Deref for Wrap { type Target = Cart; fn deref(&self) -> &Cart { &self.0 } }
+impl std::fmt::Display for Order {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("o") }
+}
+impl Neg for Order { type Output = Cart; fn neg(self) -> Cart { Cart } }
+#[cfg(unix)]
+pub type Id = String;
+#[cfg(not(unix))]
+pub type Id = Cart;
+pub struct Shelf { #[cfg(unix)] pub on: String, #[cfg(not(unix))] pub on: Cart }
+#[cfg(unix)]
+pub fn first() -> String { String::new() }
+#[cfg(not(unix))]
+pub fn first() -> Cart { Cart }
+"""
+LOST = """\
+impl ToString for Cart { fn to_string(&self) -> String { String::new() } }
+impl Clone for Cart { fn clone(&self) -> Self { Cart } }
+impl std::iter::Product<u8> for Cart { fn product<I: Iterator<Item = u8>>(_: I) -> Self { Cart } }
+impl Cart { pub fn items(&self) -> u8 { 1 } pub fn is_empty(&self) -> bool { true } }
+pub trait Loud { fn loud(&self) -> u8; }
+impl Loud for u8 { fn loud(&self) -> u8 { 1 } }
+"""
+# Behind each function: `misses` what Cart loses, by rustc, in one build at least; `unsure`: it does not, and review names it, for it cannot tell.
+USERS = """\
+use shop::*;
+use std::rc::Rc;
+mod shop;
+mod given;
+fn own(c: Cart) -> String { c.to_string() }  // misses
+fn boxed(c: Box<Cart>) -> String { c.to_string() }  // misses
+fn behind(c: Rc<Wrap>) -> String { c.to_string() }  // misses
+fn inherent(c: Rc<Wrap>) -> u8 { c.items() }  // misses
+fn two(c: Cart, n: u8) -> String { n.to_string() + &c.to_string() }  // misses
+fn minus(o: Order) -> String { (-o).to_string() }  // misses
+fn copies(v: Vec<Cart>) -> Vec<Cart> { v.clone() }  // misses
+fn pair(p: Pair<Cart>) -> Pair<Cart> { p.clone() }  // misses
+fn total(v: Vec<u8>) -> Cart { v.into_iter().product() }  // misses
+fn loud(n: u8) -> u8 { n.loud() }  // misses
+fn by_path(n: u8) -> (String, fn(&Cart) -> String) { (n.to_string(), Cart::to_string) }  // misses
+fn turned() -> String { given::it().to_string() }  // misses
+fn ids(v: Vec<Id>) -> Vec<Id> { v.clone() }  // misses
+fn on(s: Shelf) -> String { s.on.to_string() }  // misses
+fn taken(s: Shelf) -> String { let Shelf { on } = s; on.to_string() }  // misses
+fn chosen() -> String { let f = first(); f.to_string() }  // misses
+fn local() -> String { #[cfg(unix)] let x = 1u8; #[cfg(not(unix))] let x = Cart; x.to_string() }  // misses
+fn order(o: Order) -> String { o.to_string() }
+fn text(s: &str) -> String { s.to_string() }
+fn number(v: Vec<u8>) -> String { v[0].to_string() }
+fn words(v: Vec<Option<String>>) -> Vec<Option<String>> { v.clone() }
+fn cards(p: Pair<Order>) -> Pair<Order> { p }
+fn many(v: Vec<Cart>) -> bool { v.is_empty() }
+fn any<T: ToString>(x: T) -> String { x.to_string() }  // unsure
+fn lent(c: Rc<Cart>) -> Rc<Cart> { c.clone() }  // unsure
+fn main() {}
+"""
+NEW = """\
+fn another(n: Vec<u8>) -> String { n[0].to_string() }
+fn first_of_its_kind(n: Vec<i64>) -> String { n[0].to_string() }  // unsure
+"""
+
+
+def _marked(source: str) -> set[int]:
+    return {i for i, line in enumerate(source.splitlines(), 1) if "// misses" in line or "// unsure" in line}
+
+
+def test_a_method_that_goes_is_missed_only_where_its_type_has_a_part_in_the_call(git_repo) -> None:
+    repo = git_repo("shop")
+    before = {
+        "Cargo.toml": CARGO,
+        "src/main.rs": USERS,
+        "src/shop.rs": SHOP + LOST,
+        "src/given.rs": "pub fn it() -> crate::Cart { crate::Cart }\n",
+    }
+    for path, text in before.items():
+        repo.write(path, text)
+    repo.commit("start")
+    repo.write("src/shop.rs", SHOP)
+    repo.write("src/given.rs", "pub struct Out;\npub fn it() -> crate::Pair<u8> { crate::Pair(1) }\n")
+    repo.write("src/main.rs", USERS + NEW)
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert {e.line for f in findings for e in f.evidence if e.path == "src/main.rs"} == _marked(USERS + NEW)
+
+
+def test_what_a_derive_gives_is_not_gone(git_repo) -> None:
+    """clippy, derivable_impls. The derive of a type with a parameter asks more: a `Cart` has no `Clone`, so rustc refuses `shared` now."""
+    by_hand = """\
+impl Default for Hint { fn default() -> Self { Hint::Any } }
+impl<T> Clone for Shared<T> { fn clone(&self) -> Self { Shared(self.0.clone()) } }
+"""
+    types = "pub struct Cart;\n{}pub enum Hint {{ {}Any, Other }}\n{}pub struct Shared<T>(pub std::rc::Rc<T>);\n"
+    repo = git_repo("derived")
+    repo.write("Cargo.toml", CARGO)
+    user = "use crate::hint::*;\npub fn any() -> Hint { Hint::default() }\npub fn shared(s: Shared<Cart>) -> Shared<Cart> { s.clone() }\n"
+    repo.write("src/lib.rs", "mod hint;\nmod user;\n")
+    repo.write("src/user.rs", user)
+    repo.write("src/hint.rs", types.format("", "", "") + by_hand)
+    repo.commit("start")
+    repo.write("src/hint.rs", types.format("#[derive(Default)]\n", "#[default] ", "#[derive(Clone)]\n"))
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert {(e.path, e.line) for f in findings for e in f.evidence} == {("src/user.rs", 3)}
+
+
+def test_that_another_build_has_another_type_makes_no_link_less_certain(tmp_path: Path) -> None:
+    source = """\
+use std::ops::Neg;
+pub struct A;
+impl A { pub fn go(&self) {} }
+impl Neg for A { type Output = A; fn neg(self) -> A { self } }
+#[cfg(unix)]
+pub type Shared = std::sync::Arc<A>;
+#[cfg(not(unix))]
+pub type Shared = std::rc::Rc<A>;
+pub struct Shelf { #[cfg(unix)] on: std::sync::Arc<A>, #[cfg(not(unix))] on: std::rc::Rc<A> }
+#[cfg(unix)]
+pub fn open() -> Result<A, u8> { Ok(A) }
+#[cfg(not(unix))]
+pub fn open() -> Result<A, u16> { Ok(A) }
+fn plain(a: A) { a.go(); }
+fn minus(a: A) { (-a).go(); }
+fn alias(a: Shared) { a.go(); }
+fn field(s: Shelf) { s.on.go(); }
+fn result() { open().unwrap().go(); }
+fn local() { #[cfg(unix)] let a = Box::new(A); #[cfg(not(unix))] let a = A; a.go(); }
+"""
+    graph = build_graph(tmp_path, {"Cargo.toml": CARGO, "src/lib.rs": source})
+    sure = {e.source_id.split(":")[1]: e.confidence for e in graph.iter_edges() if e.type == EdgeType.CALLS and ":A.go:" in e.target_id}
+    assert sure == dict.fromkeys(("plain", "minus", "alias", "field", "result", "local"), sure["plain"])
+
+
+def test_an_update_says_what_a_call_is_made_on_as_a_whole_build_does(tmp_path: Path) -> None:
+    """What `given::it()` gives changes in another file than the call."""
+    others = {f"src/bin/t{n}.rs": "fn main() {}\n" for n in range(20)}  # an update that has to do most files again is a whole build
+    main = 'mod given;\nfn a() -> String { given::it().to_string() }\nfn b() -> String { "b".to_string() }\nfn main() {}\n'
+    files = {"Cargo.toml": CARGO, "src/main.rs": main, "src/given.rs": "pub fn it() -> String { String::new() }\n", **others}
+    now = "pub fn it() -> Vec<u8> { vec![] }\n"
+    before = build_graph(tmp_path / "a", files)
+    repo, db = tmp_path / "a" / "repo", tmp_path / "a" / "out" / "graph.db"
+    (repo / "src/given.rs").write_text(now)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "now"], cwd=repo, check=True)
+    said = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--incremental", "--json"])
+    assert said.exit_code == 0 and '"mode": "incremental"' in said.output, said.output
+
+    def made_on(graph: KnowledgeGraph) -> dict[str, list[int]]:
+        file = graph.get_node("src/main.rs:main.rs:File")
+        assert file is not None and file.metadata is not None
+        return file.metadata["made_on"]["to_string"]
+
+    assert made_on(before) == {"String": [2], "str": [3]}
+    assert (
+        made_on(load_graph(db.parent))
+        == made_on(build_graph(tmp_path / "b", files | {"src/given.rs": now}))
+        == {"Vec<u8>": [2], "str": [3]}
+    )
