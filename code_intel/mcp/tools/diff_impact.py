@@ -187,8 +187,8 @@ def _field_lines(fields: list[dict[str, Any]], everything: bool) -> list[str]:
 
 
 def _removed_lines(removed: list[dict[str, Any]], everything: bool) -> list[str]:
-    """What the diff removed and code still uses. It is always shown: a use at module level is in no tier, and an unclear
-    one is in none either. *everything* lists every name and place."""
+    """What the diff removed and code still uses. It is always shown: an unclear use is in no tier. *everything* lists every
+    name and place."""
     lines: list[str] = []
     most, places = (len(removed), None) if everything else (_MAX_REMOVED, _MAX_PLACES)
     cut = False

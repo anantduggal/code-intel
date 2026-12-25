@@ -162,6 +162,11 @@ class TsFiles:
                 out.add(name)
         return frozenset(out | {name for name in names - {DEFAULT} if any(self._lost(path, star, name, home) for star in file.stars)})
 
+    def imports_in(self, path: str) -> set[int]:
+        """The lines that take a name from another file, or give it on from there."""
+        file = self._file(path)
+        return {line for line, *_ in (*file.named, *file.defaults)}
+
     def hands_on(self, path: str) -> set[int]:
         """The lines that give a module to somebody else, whole."""
         return {line for line, *_ in self._file(path).handed_on}

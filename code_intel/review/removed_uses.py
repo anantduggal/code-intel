@@ -94,6 +94,7 @@ class Use:
     owners: tuple[int, ...] | None = (
         None  # the first lines of the definitions around it, outermost first; None where nobody said (Python does)
     )
+    is_import: bool = False  # it only takes the name from another file, or gives it on from there
 
 
 class Queryable(Protocol):
@@ -405,7 +406,11 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
         given_as = head.takers(gone.file_path)[1] if gone.name == DEFAULT or head.was_the_default(gone) else frozenset[str]()
         names = bool(given_as) and head.ts.gave_names(gone.file_path, head.side.before(gone.file_path) or "")
         return sorted(
-            (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it, given_as=given_as, with_names=names)),
+            (
+                Use(p, ln, Verdict(v), is_import=ln in head.ts.imports_in(p))
+                for p in hits
+                for ln, v in head.ts.uses(p, gone, home, had_it, given_as=given_as, with_names=names)
+            ),
             key=lambda u: (u.path, u.line),
         )
     if not is_python(gone):
@@ -424,7 +429,10 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
             out |= {Use(path, line, Verdict.FOUND) for line in module.given_by_an_import(now.name)}
     head.find_setters(sorted({n for module, refs in read for ref in refs for n in module.variables_in(ref.on, ref.at)}))
     for module, refs in read:
-        out |= {Use(module.path, ref.line, _verdict(head, module, ref, now) or Verdict.UNSEEN, ref.at.owners) for ref in refs}
+        out |= {
+            Use(module.path, ref.line, _verdict(head, module, ref, now) or Verdict.UNSEEN, ref.at.owners, ref.imported is not None)
+            for ref in refs
+        }
     if any(v.verdict is Verdict.BROKEN for v in out) and any(head.may_set(m, now) for m, _ in read):
         out = {replace(u, verdict=Verdict.UNCLEAR) if u.verdict is Verdict.BROKEN else u for u in out}
     return sorted(out, key=lambda u: (u.path, u.line))
