@@ -19,6 +19,8 @@ function alive without a call by name is the language, and rustc seeds its own r
   derive expands into its call;
 - the functions of the module that `#[serde(with = "module")]` names: rust_serde.py.
 
+A function that stands in a macro call, `quickcheck! { fn prop() { .. } }`, is suspected at most as well: rust_unfold.py.
+
 Uses that are not calls but have a user, such as a function passed as a value or a call in a `macro_rules!` body, are
 not roots: L3 records them on the user (`dead_code_refs`), so a dead user does not keep them alive.
 
@@ -45,6 +47,7 @@ from pipeline.languages.rust_serde import SerdeCalls, serde_calls
 from pipeline.source import read_source
 
 if TYPE_CHECKING:
+    from code_intel.models import Node
     from pipeline.languages.rust import Item, _RepoState
 
 _ENTRY = {"bin": "binary", "example": "example", "build": "build script", "test": "test", "bench": "bench"}
@@ -115,7 +118,7 @@ def _modules(st: _RepoState) -> list[Module]:
         if id(m) not in seen:
             seen.add(id(m))
             out.append(m)
-            stack.extend(m.children.values())
+            stack.extend(child for name in m.children for child in m.named(name))
     return out
 
 
@@ -143,21 +146,20 @@ class _PublicReach:
         before = len(self.reach)
         for m in self.modules:
             if id(m) in self.reach:
-                self.reach.update(id(m.children[name]) for name in m.public_children)
+                self.reach.update(id(child) for name in m.public_children for child in m.named(name))
         return len(self.reach) != before
 
     def _reach_uses(self) -> bool:
         added = False
         for m in self.modules:
             for use in m.uses if id(m) in self.reach else ():
-                added |= self._reach_use(use)
+                for target in use.targets if use.public else ():
+                    added |= self._reach_target(target)
         return added
 
-    def _reach_use(self, use) -> bool:
-        if not use.public or use.target is None:
-            return False
+    def _reach_target(self, use_target) -> bool:
         # A variant carries its enum and a third field, the variant name. Its users can call the enum's methods.
-        kind, target = use.target[:2]
+        kind, target = use_target[:2]
         if kind == "module" and id(target) not in self.reach:
             self.reach.add(id(target))
             return True
@@ -211,9 +213,9 @@ class _PublicReach:
             module = owner
         # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
         for use in module.uses:
-            target = use.target
-            if use.name == name and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
-                yield target[1]
+            for target in use.targets if use.name == name else ():
+                if target[0] == "item" and target[1].kind in _TYPE_KINDS:
+                    yield target[1]
 
     def _seen_members(self, item: Item) -> list[Item]:
         """The members callers outside see: all of a trait's, a trait impl's, and `pub` ones."""
@@ -246,9 +248,13 @@ def _public_reach(st: _RepoState, graph) -> set[int]:
 
 
 def _named(names: dict[tuple[str | None, str], str], item: Item) -> str | None:
-    """Where an attribute of the crate names this function: `Type::name` for a method, a bare `name` for either."""
-    owner = item.owner_item.name if item.owner_item is not None else None
-    return names.get((owner, item.name)) if owner is not None and (owner, item.name) in names else names.get((None, item.name))
+    """Where an attribute of the crate names this function: `Type::name` for a method, `name` for either, and for a function a path
+    through its module (`parse::port`) or from another one (`super::port`, `crate::port`)."""
+    if item.owner_item is not None:
+        return names.get((item.owner_item.name, item.name)) or names.get((None, item.name))
+    module = item.module.path[-1] if item.module.path else item.module.crate.name
+    before = (None, module, "self", "super", "crate")
+    return next((names[qualifier, item.name] for qualifier in before if (qualifier, item.name) in names), None)
 
 
 @dataclass
@@ -335,6 +341,11 @@ _ROOT_RULES = (
 )
 
 
+def _given_to_a_macro(node: Node) -> str | None:
+    macro = (node.metadata or {}).get("in_macro_call")
+    return f"the macro `{macro}!` gets this function, and may make a test of it or hand it out" if macro else None
+
+
 def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
     """Write ``dead_code_root`` on the Rust functions and methods that are roots, and let functions and methods into
     dead code. Returns counts by reason category."""
@@ -356,7 +367,7 @@ def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
         reason = roots.reason(node_id, item, node) if not node.metadata.get("orphan") else None
         if reason is None and not node.metadata.get("orphan"):
             reason, unsure = roots.macros.of(node_id, item, node.decorators or ())
-            unsure = unsure or roots.serde.unsure.get(node_id)
+            unsure = unsure or roots.serde.unsure.get(node_id) or _given_to_a_macro(node)
             if unsure is not None:
                 node.metadata["dead_code_unsure"] = unsure
             elif node_id in st.unsure_methods:

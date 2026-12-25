@@ -1,0 +1,2 @@
+In Python, an import of a name that a module took over under another name (from ._impl import _load as load) binds that name, so its users have
+their links.

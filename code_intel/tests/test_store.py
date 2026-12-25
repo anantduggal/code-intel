@@ -298,7 +298,6 @@ def test_damage_behind_the_first_page_shows_at_the_question_that_reads_it(tmp_pa
             store.link_table,
             lambda: store.find_node("a"),
             lambda: store.ask("SELECT * FROM CodeNode", 9),
-            lambda: store.facts([b"a"]),
             store.read,
         ):
             with pytest.raises(UnreadableDatabase, match="Run `code-intel build`"):

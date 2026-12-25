@@ -7,6 +7,7 @@ server for agents, the MCP tools over HTTP.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -159,7 +160,9 @@ def serve(
     """Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise."""
     from code_intel.cli import _validate_db
     from code_intel.explorer.app import create_serve_app  # fastapi and mcp take up to a second
+    from code_intel.for_others import for_others
     from code_intel.freshness.ask import up_to_date
+    from pipeline.fingerprint import resolve_repo_root
 
     db_path = _validate_db(str(up_to_date(db, repo)))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
@@ -182,13 +185,18 @@ def serve(
             err=True,
         )
 
-    app = create_serve_app(
-        Path(db),
-        verbose=verbose,
-        host=host,
-        allowed_hosts=allowed_hosts,
-        cors_origins=cors_origins,
-        token=token,
-        repo_path=repo,
-    )  # follows the published revision (hot reload)
-    uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")
+    # a name that is let in beside this machine's own is that of a tunnel: others ask there, though the address is a local one
+    outside = host not in _LOOPBACK_BINDS or bool(set(allowed_hosts) - _LOOPBACK_BINDS)
+    root = resolve_repo_root(Path(db), repo)
+    with for_others(root, db_path, "other machines are answered", search=True) if outside else contextlib.nullcontext() as handed:
+        app = create_serve_app(
+            handed.db if handed and handed.hidden else Path(db),
+            verbose=verbose,
+            host=host,
+            allowed_hosts=allowed_hosts,
+            cors_origins=cors_origins,
+            token=token,
+            repo_path=handed.repo if handed and handed.hidden else repo,
+            now=handed.now if handed else up_to_date,
+        )  # follows the published revision (hot reload)
+        uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")

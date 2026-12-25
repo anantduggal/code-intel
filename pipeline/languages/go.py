@@ -63,6 +63,7 @@ from pipeline.languages.go_fields import MEMBER_TIER, Members, Uses, fields_of, 
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_kept import Item, as_text, digest_of, key_of, of_text
 from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
+from pipeline.languages.go_outside import Outline, Outside
 from pipeline.languages.go_parse import (
     Asking,
     Texts,
@@ -110,6 +111,7 @@ from pipeline.source import Places, read_source, written_at
 
 if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
+    from tree_sitter import Tree
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +265,10 @@ _SELECTED = {"selector_expression": ("operand", "field"), "qualified_type": ("pa
 
 
 _TRUTH = frozenset({"==", "!=", "<", "<=", ">", ">=", "&&", "||"})  # what the others give has the type of the operands
+
+
+#: The tables of a GoPackage that go by name.
+_BY_NAME = ("funcs", "tagged_funcs", "func_types", "types", "aliased", "var_types", "held", "var_values", "given", "shapes", "ranks", "declared")
 
 
 def _local_key(name: str, node_id: str) -> str:
@@ -485,7 +491,9 @@ class GoPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    quick_update = True
     import_statements = frozenset({"import_declaration"})
+    asks_settings_again = True  # see go_kept.py and `Tables.others`
 
     heritage_phase = "trace_calls"  # which types fit an interface from outside is known when the calls have been followed
     dispatch = "wrappers"  # interface calls: "wrappers" (see dispatch_targets) or "off"
@@ -519,6 +527,7 @@ class GoPlugin(BaseLanguagePlugin):
         self.local_types: dict[tuple[str, int], tuple[str, GoType | None]] = {}
         self._packages: dict[str, GoPackage] = {}
         self._others: OtherModules | None = None  # the modules that go.mod names
+        self._unread: dict[str, Outside] = {}  # packages of other modules, see go_outside.py
         self._read_from: GoPlugin | None = None  # what was read of these, as if they were of a module
         self._asked: set[str] = set()  # by that one: the packages looked for
         self._names_outside: dict[str, str | None] = {}  # see _name_outside
@@ -664,8 +673,8 @@ class GoPlugin(BaseLanguagePlugin):
             self._as_text[ipath] = key, said
         return read
 
-    def _keep_read(self, ipath: str, key: str, read: FolderRead, *, own: bool = True) -> FolderRead:
-        self._as_text[ipath] = key, as_text(read, own=own)
+    def _keep_read(self, ipath: str, key: str, read: FolderRead) -> FolderRead:
+        self._as_text[ipath] = key, as_text(read)
         return read
 
     def _parsed(self, items: Iterable[Item], there: dict[str, GoPackage] | None = None) -> FolderRead:
@@ -717,6 +726,12 @@ class GoPlugin(BaseLanguagePlugin):
         if path in self._sources:
             return ranks, self._names_of(path, tests=own == f"{path}_test"), True
         known = self._outside_package(path)
+        reader = self._read_from
+        if known is not None and reader is not None and path in reader._unread:
+            outline = reader._outline(path)
+            if outline.sure:
+                return ranks, dict.fromkeys(outline.groups, 2), False
+            reader._read_name(path, "")
         names = {*known.types, *known.func_types, *known.var_types, *known.var_values} if known is not None else set()
         return ranks, dict.fromkeys(names, 2), False
 
@@ -736,12 +751,11 @@ class GoPlugin(BaseLanguagePlugin):
             if name[:1].isupper() and name not in here and rank >= ranks.get(name, -1):
                 gf.dots[name] = path if rank > ranks.get(name, -1) else ""
 
-    def _parse_file(self, read: FolderRead, item: Item) -> None:
+    def _parse_file(self, read: FolderRead, item: Item, tree: Tree | None = None) -> None:
         """Read a file into the tables of its package. Whatever this comes to depend on has to stand in `Item` or `key_of`, or in
         FolderRead as a question with its answer: go_kept.py says why."""
         path, source, ipath, rank = item.path, item.source, item.ipath, item.rank
-        tree = declarations(self._grammar, source, own=item.own)
-        root = tree.root_node
+        root = (tree or declarations(self._grammar, source, own=item.own)).root_node
         is_test = path.endswith("_test.go")
         pkg_name = ""
         for child in root.children:
@@ -1224,7 +1238,7 @@ class GoPlugin(BaseLanguagePlugin):
         if word not in self._meant:
             self._meant[word] = None  # an alias of itself does not compile, but may be on disk
             path, _dot, name = word.rpartition(".")
-            pkg = self.package(path) if path else None
+            pkg = self.package(path, name) if path else None
             if pkg is not None:
                 said = self._reader(path)._alias_keys.get(word, ())
                 found = {self._spelled(each) for each in said}
@@ -1342,9 +1356,17 @@ class GoPlugin(BaseLanguagePlugin):
     def _kept(self, ctx) -> Tables | None:
         """The tables of the last build, if this is an update that can go by them."""
         said = self._said_before(ctx)
-        if said is None or any(self._found(path) != was for path, was in said["others"].items()):
-            return None
-        return Tables.of_data(said)
+        return Tables.of_data(said) if said is not None else None
+
+    def _moved_outside(self, kept: Tables) -> set[str]:
+        """The packages of other modules that are not what they were, and those that import one, through however many steps."""
+        moved = todo = {path for path, was in kept.others.items() if self._found(path) != was}
+        texts = {path: self._others.text(path) for path in kept.others} if moved and self._others is not None else {}
+        while todo:
+            named = [f'"{path}"'.encode() for path in todo]
+            todo = {path for path, text_of in texts.items() if path not in moved and any(name in text_of for name in named)}
+            moved = moved | todo
+        return moved
 
     def _to_follow(self, ctx, kept: Tables) -> set[str]:
         def source(gf: GoFile) -> str:
@@ -1352,7 +1374,7 @@ class GoPlugin(BaseLanguagePlugin):
 
         assert self._tables is not None
         changed = (*ctx.changed.added, *ctx.changed.modified, *ctx.changed.removed)
-        return to_follow(self._tables, kept, changed, self._files, source, lambda ask: bool(self._brought_by(ask)))
+        return to_follow(self._tables, kept, changed, self._moved_outside(kept), self._files, source, lambda ask: bool(self._brought_by(ask)))
 
     def _keep(self, graph, ctx, kept: Tables | None) -> None:
         """For the next update, as plain data."""
@@ -1364,27 +1386,25 @@ class GoPlugin(BaseLanguagePlugin):
         tables.always = frozenset(self._always)
         asked = {*self._names_outside, *(self._read_from._asked if self._read_from is not None else ()), *(kept.others if kept is not None else ())}
         tables.others = {path: self._found(path) for path in sorted(asked)}
-        read = self._read_from._as_text if self._read_from is not None else {}
+        read = {path: unread.as_data() for path, unread in self._read_from._unread.items()} if self._read_from is not None else {}
         packages, outside, compared = (
             {path: list(kept) for path, kept in some.items()} for some in (self._as_text, {**self._outside_before, **read}, self._tables.told)
         )
         graph.kept[self.id] = {**tables.as_data(), "texts": self._texts.as_data(), "packages": packages, "outside": outside, "compared": compared}
 
     def _found(self, package: str) -> str:
-        """What there is on this machine of a package of another module: a download has its version in its name, a `vendor` folder has not."""
+        """What there is on this machine of a package of another module, as a digest."""
         if package not in self._on_disk:
             found = hashlib.blake2b(digest_size=8)
-            for file in self._others.files(package) if self._others is not None else ():
-                found.update(f"{'/'.join(file.parts[-3:])} {file.stat().st_size}".encode())
-                if "vendor" in file.parts:
-                    found.update(file.read_bytes())
+            for part in self._others.said_of(package) if self._others is not None else ():
+                found.update(part)
             self._on_disk[package] = found.hexdigest()
         return self._on_disk[package]
 
     # lookups used by the walker
     def var_type(self, ipath: str, name: str) -> GoType | None:
         """The type of a package variable, read from its value on first use, when the whole module is known."""
-        pkg = self.package(ipath)
+        pkg = self.package(ipath, name)
         if pkg is None:
             return None
         if name in pkg.var_values:
@@ -1422,13 +1442,17 @@ class GoPlugin(BaseLanguagePlugin):
                 return held_in.funcs[name]
         return None
 
-    def package(self, ipath: str) -> GoPackage | None:
-        """A package of the module, or what is known of one from outside: the standard library's, or another module's."""
+    def package(self, ipath: str, name: str = "") -> GoPackage | None:
+        """A package of the module, or what is known of one from outside: the standard library's, or another module's. Of another
+        module's the tables have only the names that were asked for: ``name`` is one the caller looks up."""
         found = self._packages.get(ipath)
         if found is None:
             if ipath not in self._from_outside:
                 self._from_outside[ipath] = self._outside_package(ipath)
             found = self._from_outside[ipath]
+            reader = self._read_from
+            if name and reader is not None and (unread := reader._unread.get(ipath)) is not None and name not in unread.ready:
+                reader._read_name(ipath, name)
         return found
 
     def _outside_package(self, ipath: str) -> GoPackage | None:
@@ -1465,17 +1489,64 @@ class GoPlugin(BaseLanguagePlugin):
                 found.append((Item(f"{ipath}/{path.name}", path, source, ipath, rank, condition=condition, own=False), package))
         name = max(found, key=lambda each: each[0].rank)[1] if found else ""
         items = [item for item, package in found if package == name]
-        key = key_of(items, {})  # which builtin types they hide, they say themselves
-        read = self._taken_over(ipath, key, items)
-        if read is None:
-            declared = (self._top_level(item.source, types_only=True) for item in items if _BUILTIN_TYPE.search(item.source))
-            self._hidden[ipath] = frozenset().union(*declared) & GO_BASIC_TYPES
-            read = self._parsed(items)
-            for part in read.files:
-                part.nodes.clear()
-            self._keep_read(ipath, key, read, own=False)
-        for part in read.files:
-            self._take_in(part)
+        if items:
+            key = key_of(items, {})  # which builtin types they hide, they say themselves
+            self._unread[ipath] = Outside(items, key, self._as_text_before.get(ipath, ()))
+            self._packages[ipath] = GoPackage(ipath, name, files=[item.path for item in items])
+
+    def _outline(self, ipath: str) -> Outline:
+        unread = self._unread[ipath]
+        if unread.outline is None:
+            unread.outline = Outline(self._grammar, unread.items)
+            self._hidden[ipath] = frozenset(unread.outline.types & GO_BASIC_TYPES)
+            if not unread.outline.sure:
+                declared = (self._top_level(item.source, types_only=True) for item in unread.items if _BUILTIN_TYPE.search(item.source))
+                self._hidden[ipath] = frozenset().union(*declared) & GO_BASIC_TYPES
+        return unread.outline
+
+    def _read_name(self, ipath: str, name: str) -> None:
+        """Read what a package of another module declares under a name, on the first question about it."""
+        unread = self._unread[ipath]
+        unread.ready.add(name)
+        number = unread.numbers.get(name)
+        if unread.whole or number == -1:
+            return
+        if number is not None:
+            read = of_text(unread.texts[number], {item.path: item for item in unread.items}, self._same_answers, self._node_before)
+            if read is not None:
+                unread.ready.update(each for each, n in unread.numbers.items() if n == number)
+                return self._join(ipath, read)
+        outline = self._outline(ipath)
+        if not outline.sure:
+            unread.whole = True
+            read, names = self._parsed(unread.items), {name}
+        elif (group := outline.groups.get(name)) is None:
+            unread.numbers[name] = -1
+            return
+        else:
+            read, names = FolderRead(), group.names
+            for item, tree in outline.trees(group):
+                self._parse_file(read, item, tree)
+        for file in read.files:
+            file.nodes.clear()
+        unread.ready |= names
+        unread.take(names, as_text(read, own=False))
+        self._join(ipath, read)
+
+    def _join(self, ipath: str, read: FolderRead) -> None:
+        """Put what was read of some names into the tables of their package."""
+        package = self._packages[ipath]
+        for found in read.packages.values():
+            package.hides = found.hides
+            for table in _BY_NAME:
+                getattr(package, table).update(getattr(found, table))
+        for found_in in read.files:
+            file = found_in.file
+            file.package = package
+            if (known := self._files.get(file.path)) is not None:  # one table for all that is read of a file
+                known.func_types.update(file.func_types)
+                file.func_types = known.func_types
+            self._take_in(found_in)
 
     def _name_outside(self, ipath: str) -> str | None:
         """The name in the package clause of a package of another module."""
@@ -1494,11 +1565,11 @@ class GoPlugin(BaseLanguagePlugin):
     def _info(self, ref: GoType | None) -> TypeInfo | None:
         if isinstance(ref, TypeRef) and ref.pkg == TYPE_PARAMETER:
             return self.type_params.get(ref.name)
-        pkg = self.package(ref.pkg) if isinstance(ref, TypeRef) else None
+        pkg = self.package(ref.pkg, ref.name) if isinstance(ref, TypeRef) else None
         return pkg.types.get(ref.name) if pkg is not None and isinstance(ref, TypeRef) else None
 
     def _declared_as(self, t: TypeRef, info: TypeInfo, seen_from: GoFile | None = None) -> GoType | None:
-        shape, pkg = info.underlying, self.package(t.pkg)
+        shape, pkg = info.underlying, self.package(t.pkg, t.name)
         shapes = pkg.shapes.get(t.name, ()) if pkg is not None and seen_from is not None else ()
         if len(shapes) > 1 and seen_from is not None:
             found = compiled_with(seen_from.condition, tuple(gf.condition for gf, _shape, _alias in shapes), seen_from.release)
@@ -1643,7 +1714,7 @@ class GoPlugin(BaseLanguagePlugin):
         return t
 
     def _shapes(self, t: GoType | None) -> list[tuple[GoFile, GoType | None, bool]]:
-        pkg = self.package(t.pkg) if isinstance(t, TypeRef) else None
+        pkg = self.package(t.pkg, t.name) if isinstance(t, TypeRef) else None
         return pkg.shapes.get(t.name, []) if pkg is not None and isinstance(t, TypeRef) else []
 
     def _own_methods(
@@ -1652,7 +1723,7 @@ class GoPlugin(BaseLanguagePlugin):
         """The methods of a name that a type declares, in one build or another. ``conditions``: of its own declarations."""
         if t == ERROR and name in ERROR_METHODS:
             return [(at.way, Selected(at.of, None, FuncOf((None,)), key=ERROR_METHODS[name]))]
-        pkg = self.package(t.pkg) if isinstance(t, TypeRef) and info is not None else None
+        pkg = self.package(t.pkg, t.name) if isinstance(t, TypeRef) and info is not None else None
         if pkg is None or info is None or not isinstance(t, TypeRef):
             return []
         key = f"{t.name}.{name}"
@@ -2432,7 +2503,7 @@ class _CallWalker:
     def _is_type(self, ipath: str, name: str) -> bool | None:
         """Whether the name of a package is a type, in the builds that count for this file; None: in one of them, and a
         function or a variable in another."""
-        pkg = self.p.package(ipath)
+        pkg = self.p.package(ipath, name)
         declared = pkg.declared.get(name, ()) if pkg is not None else ()
         types = [bool(node) and not node.endswith(f":{NodeKind.FUNCTION}") for node, _condition in declared]
         if len(set(types)) > 1:
@@ -2471,7 +2542,7 @@ class _CallWalker:
 
     def declared(self, ipath: str, name: str) -> GoType | None:
         """The type of a package's function or variable."""
-        pkg = self.p.package(ipath)
+        pkg = self.p.package(ipath, name)
         if pkg is None:
             return None
         own = self.gf.func_types.get(name) if pkg is self.pkg else None
@@ -2492,7 +2563,7 @@ class _CallWalker:
         else:
             called = text(base, self.src)
             ipath = self.gf.home(called) if self.scopes.get(called) is None else ""
-        pkg = self.p.package(ipath)
+        pkg = self.p.package(ipath, called)
         return base if pkg is not None and pkg.function(called) is not None and self._is_type(ipath, called) is not True else None
 
     def _unify(self, param: GoType | None, arg: GoType | None, bound: list[GoType | None]) -> None:

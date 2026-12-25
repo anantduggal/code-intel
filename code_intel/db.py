@@ -19,15 +19,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
+import threading
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
 
 from code_intel import question
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
 from code_intel.freshness.delta import RowChanges
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph, one_for_each_pair
@@ -60,6 +61,8 @@ _COLUMNS = {
 #: Every column of a symbol, in the order :meth:`GraphStore.find_node` gives them.
 SYMBOL_COLUMNS = ", ".join(_COLUMNS)
 
+T = TypeVar("T")
+
 _TABLES = (
     f"CREATE TABLE CodeNode (num INTEGER PRIMARY KEY, {', '.join(f'{name} {kind}' for name, kind in _COLUMNS.items())})",
     "CREATE TABLE Link (source INTEGER NOT NULL REFERENCES CodeNode(num), target INTEGER NOT NULL REFERENCES CodeNode(num), "
@@ -69,15 +72,16 @@ _TABLES = (
     # Which files hold a word (:mod:`code_intel.skills.words`): no symbol and no link hangs on it.
     "CREATE TABLE FileWords (path TEXT PRIMARY KEY, cut TEXT NOT NULL, stamp TEXT, words BLOB) WITHOUT ROWID",
     "CREATE TABLE Kept (name TEXT PRIMARY KEY, value TEXT NOT NULL)",  # what the next update needs beside the graph
-    # the same, but far too much to read it all
-    "CREATE TABLE Facts (key BLOB PRIMARY KEY, value BLOB NOT NULL, CHECK (typeof(key) = 'blob' AND typeof(value) = 'blob')) WITHOUT ROWID",
 )
+#: The files of Rust with a module that gives a name out, for ``WHERE``: written like this it is found in an index of these files alone.
+GIVES_NAMES_OUT = f"kind = '{NodeKind.FILE}' AND instr(metadata, '\"{GIVES_OUT}\"') > 0"
 #: Made after the rows are in, which is faster than keeping them up to date row by row.
 _INDEXES = (
     "CREATE UNIQUE INDEX symbol_id ON CodeNode (id)",
     "CREATE INDEX symbols_in_file ON CodeNode (file_path)",
     "CREATE INDEX symbols_of_a_name ON CodeNode (name)",
     "CREATE INDEX symbols_of_a_name_in_any_letters ON CodeNode (name COLLATE NOCASE)",
+    f"CREATE INDEX files_that_give_names_out ON CodeNode (kind) WHERE {GIVES_NAMES_OUT}",
     "CREATE INDEX links_into ON Link (target, type)",
 )
 
@@ -258,6 +262,8 @@ class GraphStore:
         # dir, and the legacy layout, resolve to themselves.
         self._path = resolve_graph(db_path)
         self.read_only = False
+        self._kept: dict[Hashable, Any] = {}  # see `once`
+        self._making = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._held: _Held | None = None  # for :meth:`update`
 
@@ -312,6 +318,7 @@ class GraphStore:
         if self._conn is not None:
             self._conn.close()
         self._conn = None
+        self._kept.clear()
 
     def __enter__(self) -> GraphStore:
         return self
@@ -335,6 +342,16 @@ class GraphStore:
             raise
 
     # -- asking ---------------------------------------------------------------------------------------------------
+
+    def once(self, what: Hashable, make: Callable[[], T]) -> T:
+        """What is worked out from the rows of a graph is kept while it is open: ``make`` runs once for ``what``, however many ask at a time.
+        Only of one that is open for reading alone, which nobody changes; of another it is made each time."""
+        if not self.read_only:
+            return make()
+        with self._making:
+            if what not in self._kept:
+                self._kept[what] = make()
+            return self._kept[what]
 
     def query(self, sql: str, parameters: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
         """The rows of one question. A parameter that is a list is read with :func:`among`."""
@@ -414,8 +431,7 @@ class GraphStore:
             raise
 
     def bulk_load(self, graph: KnowledgeGraph) -> None:
-        """Store the whole graph in place of what is there, facts included (:meth:`keep_facts`). An edge without both its
-        symbols is left out."""
+        """Store the whole graph in place of what is there. An edge without both its symbols is left out."""
         with self._transaction(check_links=False) as conn:
             for kind, name in (
                 ("VIEW", "CodeRelation"),
@@ -423,7 +439,6 @@ class GraphStore:
                 ("TABLE", "CodeNode"),
                 ("TABLE", "FileWords"),
                 ("TABLE", "Kept"),
-                ("TABLE", "Facts"),
             ):
                 conn.execute(f"DROP {kind} IF EXISTS {name}")
             for table in _TABLES:
@@ -440,23 +455,6 @@ class GraphStore:
         with self._transaction(check_links=False) as conn:
             conn.executemany("DELETE FROM FileWords WHERE path = ?", ((path,) for path in gone))
             conn.executemany("REPLACE INTO FileWords VALUES (?, ?, ?, ?)", rows)
-
-    def keep_facts(self, changed: Mapping[bytes, bytes], gone: Iterable[bytes] = (), *, anew: bool = False) -> None:
-        """Store what a stage of the build worked out beside the graph and wants back piece by piece at the next update:
-        the *changed* values by their keys, without those *gone*, or in place of all that was there (``anew``). They stay
-        when rows of the graph change, so the stage has to bring them up to date after every update."""
-        with self._transaction(check_links=False) as conn:
-            if anew:
-                conn.execute("DELETE FROM Facts")
-            conn.executemany("DELETE FROM Facts WHERE key = ?", ((key,) for key in gone))
-            conn.executemany("INSERT OR REPLACE INTO Facts VALUES (?, ?)", sorted(changed.items()))  # each page is filled once
-
-    def facts(self, keys: Iterable[bytes]) -> dict[bytes, bytes]:
-        """The values that :meth:`keep_facts` stored under *keys*. A key that has none is left out."""
-        conn = self._connection()
-        with self._unless_damaged():
-            found = {key: conn.execute("SELECT value FROM Facts WHERE key = ?", (key,)).fetchone() for key in keys}
-        return {key: row[0] for key, row in found.items() if row is not None}
 
     def read(self) -> KnowledgeGraph:
         """The graph as a build left it: every symbol and link with all its values, the symbols by id and the links by the ids

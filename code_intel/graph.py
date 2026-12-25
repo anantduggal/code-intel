@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import pickle
-from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 
@@ -184,6 +185,9 @@ def _readers(table: dict[str, frozenset[str]], file_paths: set[str]) -> set[str]
     return {f for f, sources in table.items() if not sources.isdisjoint(file_paths)}
 
 
+_ByKind = tuple[list[Edge], int, dict[EdgeType, list[Edge]]]
+
+
 @dataclass
 class KnowledgeGraph:
     """In-memory accumulator for code knowledge graph nodes and edges.
@@ -211,6 +215,11 @@ class KnowledgeGraph:
     _unanswered: frozenset[str] = frozenset()
     # Language id -> what its phases want to find again at the next update: text, numbers, lists and mappings by text, theirs to choose.
     kept: dict[str, Any] = field(default_factory=dict)
+    # The links by kind, for ``get_edges``: of which list, how many of it are sorted in, and they. It is no field: those are all stored.
+    _by_kind = None
+
+    def __getstate__(self) -> dict[str, object]:
+        return {name: held for name, held in vars(self).items() if name != "_by_kind"}
 
     def kept_for_updates(self) -> dict[str, Any]:
         """All that this object holds beside its symbols and links, as values that JSON knows, by the field's name."""
@@ -254,12 +263,29 @@ class KnowledgeGraph:
 
     def get_edges(self, edge_type: EdgeType | None = None, source_id: str | None = None) -> list[Edge]:
         """Filter edges by type and/or source. Both filters optional. Returns all edges if no filters."""
-        result = self._edges
-        if edge_type is not None:
-            result = [e for e in result if e.type == edge_type]
+        result = self._edges if edge_type is None else self._of_kind(edge_type)
         if source_id is not None:
             result = [e for e in result if e.source_id == source_id]
         return result
+
+    def _of_kind(self, edge_type: EdgeType) -> list[Edge]:
+        """The links of a kind, as a list of the caller's own. A pass over the graph asks for one kind after another, that for dead code 47
+        times, and each question went through all links, a million in a large project. They are sorted by kind once, after that only
+        what is added. Who takes links away puts another list in place of ``_edges``, also from outside this class: then it is done again.
+        Another order in the same list has to be told (``_order``)."""
+        kept: _ByKind | None = self._by_kind
+        if kept is None or kept[0] is not self._edges or kept[1] > len(self._edges):
+            kept = (self._edges, 0, {})
+        of, done, by_kind = kept
+        if done < len(of):
+            for edge in islice(of, done, None):
+                by_kind.setdefault(edge.type, []).append(edge)
+            self._by_kind = (of, len(of), by_kind)
+        return list(by_kind.get(edge_type, ()))
+
+    def _order(self, key: Callable[[Edge], Any]) -> None:
+        self._edges.sort(key=key)
+        self._by_kind = None
 
     def iter_nodes(self) -> Iterable[Node]:
         """Iterate nodes without copying. Use in read-only loops."""
@@ -357,6 +383,19 @@ class KnowledgeGraph:
         imports = self.files_importing_through(file_paths)
         return imports | self.files_typed_by(file_paths | imports)
 
+    def read_by(self) -> dict[str, set[str]]:
+        """Each file with those that read it: that import, call or name something of it, whose imports were looked up there, or whose calls
+        were typed there."""
+        found: dict[str, set[str]] = {}
+        for edge in self._edges:
+            if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES):
+                found.setdefault(edge.target_id.partition(":")[0], set()).add(edge.source_id.partition(":")[0])
+        for kept in (self._import_sources, self._type_sources):
+            for reader, sources in kept.items():
+                for source in sources:
+                    found.setdefault(source, set()).add(reader)
+        return found
+
     def files_importing_through(self, file_paths: set[str]) -> set[str]:
         """The files whose imports were looked up in ``file_paths``."""
         return _readers(self._import_sources, file_paths)
@@ -440,9 +479,9 @@ class KnowledgeGraph:
         if normalize:
             self.normalize_for_storage()
             # Storage keeps one edge per triple. Confidence and metadata cannot break any more ties.
-            self._edges.sort(key=lambda e: (e.source_id, e.target_id, e.type))
+            self._order(lambda e: (e.source_id, e.target_id, e.type))
             return
-        self._edges.sort(key=lambda e: (
+        self._order(lambda e: (
             e.source_id, e.target_id, e.type.value, -float(e.confidence),
             json.dumps(e.metadata or {}, sort_keys=True, default=str),
         ))

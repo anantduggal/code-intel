@@ -12,6 +12,8 @@ import pytest
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.tests.graph_fixture import build_python_graph, dead_status
 from pipeline.frameworks import load_frameworks, routes
+from pipeline.frameworks.python_more import CliPlugin
+from pipeline.frameworks.stage import framework_alive_roots
 
 
 def _routes(graph) -> dict[tuple[str, str], set[str]]:
@@ -642,3 +644,39 @@ def test_join_and_match_key() -> None:
     assert routes.join("/shop", "/") == "/shop/"
     assert routes.join("", "") == "/"
     assert routes.match_key("/orders/{pk}/") == routes.match_key("/orders/{order_id}") == "/orders/{}"
+
+
+@pytest.mark.parametrize(
+    ("line", "kept"),
+    [
+        ("typer.run(job)", True),
+        ("fire.Fire(job)", True),
+        ("cli.add_command(job)", True),
+        ("cli.add_typer(job)", True),
+        ("parser.set_defaults(verbose=1, func=job)", True),
+        ("app = typer.Typer()\napp.command(name='job')(job)", True),
+        ("app = App()\napp.command(name='job')(job)", False),  # an App of anything: Typer is not named in the file
+    ],
+)
+def test_a_command_that_a_line_hands_to_the_cli_is_kept_by_it(tmp_path: Path, line: str, kept: bool) -> None:
+    files = {"shop/__init__.py": "import typer\n", "shop/cli.py": f"def job():\n    return 1\n\n\n{line}\n"}
+    graph = build_python_graph(tmp_path, files, dead_code=False)
+    roots = framework_alive_roots(graph, tmp_path)
+    assert roots == ({"shop/cli.py:job:Function": "alive_framework: cli: dispatched by the CLI (job)"} if kept else {})
+
+
+def test_a_file_without_the_words_of_a_command_is_searched_for_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each pattern goes through every place of a file, and "fire" is in "firefox": 2 of 22 seconds in a project with large files."""
+    asked: list[bytes] = []
+
+    class Asked:
+        def __init__(self, words: bytes) -> None:
+            self.words = words
+
+        def finditer(self, source: bytes) -> list[object]:
+            asked.append(self.words)
+            return []
+
+    monkeypatch.setattr(CliPlugin, "_REFS", tuple((words, Asked(words)) for words, _ in CliPlugin._REFS))
+    build_python_graph(tmp_path, {"a.py": "BROWSER = 'firefox'\ndef open_it():\n    return BROWSER\n", "b.py": "import typer\ntyper.run(max)\n"})
+    assert asked == [b"typer.run("]

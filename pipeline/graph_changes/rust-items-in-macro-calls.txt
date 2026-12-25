@@ -1,0 +1,3 @@
+Rust items that stand in a macro call, `cfg_fs! { pub mod fs; }`, are symbols like any other, with the calls in them, under the `cfg` that the macro
+puts in front of them.
+`x.as_mut()` on a type of the project that has none of its own is that type behind a `Pin`.

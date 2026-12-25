@@ -41,6 +41,7 @@ from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.drawing import draw, how
 from code_intel.explorer.project import SURE, Project, about, find
 from code_intel.extras import EXTRA_PACKAGES, MissingExtraError, has_extra, has_module, how_to_add
+from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.options import project_of
 from code_intel.freshness.revisions import graph_dir, resolve_graph, state_of
 from code_intel.mcp.code import Source
@@ -54,7 +55,7 @@ from code_intel.mcp.descriptions import (
 )
 from code_intel.mcp.envelope import Status, ref_error, text_of, tool_error
 from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
-from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
+from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState, LastLook
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
@@ -155,6 +156,7 @@ def register_tools(
     adapter: GraphStore,
     repo_path: str | None = None,
     db_path: Path | None = None,
+    look: LastLook | None = None,
 ) -> ServingGraph | GraphStore:
     """Register MCP tools against the FastMCP instance; returns the graph that they read, in memory where it can be held.
 
@@ -163,6 +165,7 @@ def register_tools(
         adapter: The stored graph.
         repo_path: Path to the git repository root (for git).
         db_path: Path to the graph database (for index loading).
+        look: Where the question that is asked now finds what the look at the disk for it found.
     """
     files = graph_dir(db_path) if db_path else None  # of this graph, which need not lie beside its database
     if files:
@@ -235,6 +238,10 @@ def register_tools(
     search_engine: SearchEngine | None = None
     roots = load_source_roots(files, repo_path) if files else {}
     source = Source(roots, files) if files else None
+
+    def files_now() -> Source | None:
+        return source.at(look.seen) if source is not None and look is not None else source
+
     if bm25_index is not None:
         semantic = local[0] if local is not None else None
         if embeddings_available and embedding_index is not None and cached_embed is not None:
@@ -398,10 +405,10 @@ def register_tools(
     async def callers(symbol: str) -> str | CallToolResult:
         r, asked = _resolve(symbol), normalize_name_query(symbol)
         named = symbols_of(asked, r.candidates, graph)
-        if len(named) > 1 and (each := callers_of_each(asked, named, graph, staleness_header, source, adapter)):
+        if len(named) > 1 and (each := callers_of_each(asked, named, graph, staleness_header, files_now(), adapter)):
             return marked(each)
         if r.node_id is not None or len(named) == 1:
-            return marked(r.message + format_callers(r.node_id or named[0], graph, staleness_header, source, adapter))
+            return marked(r.message + format_callers(r.node_id or named[0], graph, staleness_header, files_now(), adapter))
         if named:
             return tool_error(Status.AMBIGUOUS, which_of(asked, named, graph), candidates=named[:20], total_candidates=len(named))
         return _unresolved(r)
@@ -442,13 +449,13 @@ def register_tools(
         r, asked = _resolve(symbol), normalize_name_query(symbol)
         index = search_engine.symbols if search_engine is not None else None
         named = symbols_of(asked, r.candidates, graph) if direction == "callers" else []
-        if len(named) > 1 and (each := impact_of_each(asked, named, graph, max_depth, staleness_header, index, include, source, adapter)):
+        if len(named) > 1 and (each := impact_of_each(asked, named, graph, max_depth, staleness_header, index, include, files_now(), adapter)):
             return marked(each)
         if r.node_id is None:
             return _unresolved(r)
         parts = []
         if direction != "callees":
-            parts.append(format_impact_answer(r.node_id, graph, max_depth, staleness_header, index, include, source, adapter))
+            parts.append(format_impact_answer(r.node_id, graph, max_depth, staleness_header, index, include, files_now(), adapter))
         if direction != "callers":
             depth = MAX_CALLEE_DEPTH if max_depth is None else max_depth
             parts.append(format_callees(r.node_id, graph, depth, "" if parts else staleness_header, roots=roots))
@@ -791,6 +798,7 @@ def create_mcp_server(
     allowed_hosts: list[str] | None = None,
     allowed_origins: list[str] | None = None,
     repo_path: str | Path | None = None,
+    now: Callable[..., Path] = up_to_date,
 ) -> FastMCP:
     """Create and configure the FastMCP server with registered tools.
 
@@ -800,6 +808,7 @@ def create_mcp_server(
         adapter: An open adapter to share; by default the database is opened read-only here.
         allowed_hosts: Host headers the HTTP transport accepts (DNS-rebinding protection); default loopback only.
         allowed_origins: Origin headers it accepts; default loopback only.
+        now: What gives the graph of the code as it is, for each question.
 
     Returns:
         A configured FastMCP instance with tools registered. Without ``adapter`` it follows the
@@ -839,11 +848,11 @@ def create_mcp_server(
     def load(path: Path, rev: str | None) -> GraphState:
         revision_adapter = GraphStore(path)
         revision_adapter.init_db(read_only=True)
-        inner = FastMCP(name=_MCP_NAME)
-        graph = register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
-        return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner, graph=graph)
+        inner, look = FastMCP(name=_MCP_NAME), LastLook()
+        graph = register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path, look=look)
+        return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner, graph=graph, look=look)
 
-    follower = GraphFollower(db_path, load, given)
+    follower = GraphFollower(db_path, load, given, now)
     can_build = project_of(db_path, given) is not None
     if resolve_graph(db_path).exists() or not can_build:
         try:
@@ -867,6 +876,7 @@ def create_serve_app(
     cors_origins: tuple[str, ...] = (),
     token: str | None = None,
     repo_path: str | Path | None = None,
+    now: Callable[..., Path] = up_to_date,
 ) -> FastAPI:
     """Create the full FastAPI application wrapping the MCP server.
 
@@ -881,6 +891,7 @@ def create_serve_app(
         allowed_hosts: Further Host header names to accept (e.g. a public hostname in front of the server).
         cors_origins: Browser origins allowed to call the server (none by default).
         token: Shared secret required as a bearer token on every request.
+        now: As for :func:`create_mcp_server`.
 
     Returns:
         A FastAPI app with /health, the /api/mcp bridge, and the MCP transport mounted at /.
@@ -892,6 +903,7 @@ def create_serve_app(
         allowed_hosts=[h for n in names for h in (n, f"{n}:*")],
         allowed_origins=list(LOOPBACK_ORIGINS) + list(cors_origins),
         repo_path=repo_path,
+        now=now,
     )
     follower: GraphFollower = mcp.graph_follower  # type: ignore[attr-defined]
     from pipeline.fingerprint import resolve_repo_root

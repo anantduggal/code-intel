@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,11 +75,25 @@ def waits_for(path: str, language: str, endings: frozenset[str], looked_for: Rep
     return suffix(with_ending(path, language)) in endings or looked_for.ts_imports.asks_whether_exists(path)
 
 
+def is_waited(language: str, waits: frozenset[str] | None) -> bool:
+    """Whether a question that waits for files of these endings waits for a folder that the language has looked into."""
+    return waits is None or any(plugin.id == language and plugin.extensions <= waits for plugin in load_plugins())
+
+
+def of_no_language(folders: Iterable[tuple[str, str]]) -> str | None:
+    """One of the changed folders that no language alone has looked into, so that the whole graph can depend on it."""
+    return next((folder for language, folder in folders if not language), None)
+
+
 def without_what_is_left(
-    manifest: BuildManifest, now: Mapping[str, FileState], waits: frozenset[str], left: dict[str, str]
+    manifest: BuildManifest,
+    now: Mapping[str, FileState],
+    waits: frozenset[str],
+    left: dict[str, str],
+    folders: Iterable[tuple[str, str]] = (),
 ) -> dict[str, FileState]:
     """``now`` with every file that a question does not wait for as the stored build read it, so that the next build still sees
-    what it has to do. ``left`` gets the changed ones of them that the graph's links depend on."""
+    what it has to do. ``left`` gets the changed ones of them that the graph's links depend on, and of the changed ``folders``."""
     stored, looked_for = manifest.read_files or {}, manifest.looked_for
 
     def waited(path: str, state: FileState) -> bool:
@@ -92,8 +106,7 @@ def without_what_is_left(
         state = now.get(path) or stored[path]
         if not waited(path, state) and (suffix(with_ending(path, state.language)) in sources or looked_for.includes(path)):
             left[path] = ""
-    if (folder := looked_for.changed_folder()) is not None:
-        left[folder] = ""
+    left |= {folder: "" for language, folder in folders if not is_waited(language, waits)}
     kept = {path: state for path, state in stored.items() if not waited(path, state)}
     return kept | {path: state for path, state in now.items() if waited(path, state)}
 
@@ -138,12 +151,13 @@ def compare(
     waits = waited_for(manifest) if left is not None else None
     if waits is None and not _same_commits(repo_path, frontend_root, manifest, head):
         return other
-    if manifest.read_files is None or (waits is None and manifest.looked_for.changed_folder() is not None):
+    folders = manifest.looked_for.changed_folders(repo_path)
+    if manifest.read_files is None or any(is_waited(language, waits) for language, _folder in folders):
         return other
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     counts: Mapping[str, FileState] = now
     if waits is not None and left is not None:
-        counts = without_what_is_left(manifest, counts, waits, left)
+        counts = without_what_is_left(manifest, counts, waits, left, folders)
     if left is not None:
         counts = without_what_cannot_be_read(manifest, db_path.parent, counts, mounts(scan, repo_path, frontend_root), left)
     if not changed_sources(manifest.read_files, counts).is_empty or not changed_beside(manifest.read_files, counts).is_empty:
@@ -242,10 +256,11 @@ def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path
         now = workspace_states(workspace, scans, manifest.looked_for, manifest.read_files)
         if left is not None and path == candidates[0]:
             now = without_what_cannot_be_read(manifest, path, now, {repo.mount: repo.root for repo in workspace.repos}, left)
+        folders = manifest.looked_for.changed_folders(None)
         if waits is not None and left is not None:
-            without_what_is_left(manifest, now, frozenset(), left)
+            without_what_is_left(manifest, now, frozenset(), left, folders)
             return path
-        if manifest.looked_for.changed_folder() is not None:
+        if folders:
             continue
         if changed_sources(manifest.read_files, now).is_empty and changed_beside(manifest.read_files, now).is_empty:
             return path

@@ -66,6 +66,9 @@ class BuildManifest:
     as_before: list[str] = field(default_factory=list)
     # Digest of the names that git gave to the build (:func:`listed`). None where the build did not keep it.
     listed: str | None = None
+    # The files whose changes were hidden from git (``git update-index --skip-worktree``, ``--assume-unchanged``) when their text in
+    # ``read_files`` was read, by graph path. None when the build did not record them.
+    read_hidden: list[str] | None = None
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
     # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled
@@ -145,7 +148,7 @@ class BuildManifest:
             return None
         if path is None:
             path = Path(self.repo_root or "", graph_path)
-            if self.frontend_root and graph_path.startswith("frontend/") and _is_ts_source(graph_path):
+            if self.frontend_root and graph_path.startswith("frontend/") and _is_ts_source(graph_path, stored.language):
                 path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
         now = file_state(path, stored)
         return now is None or now.sha256 != stored.sha256
@@ -239,10 +242,10 @@ def _is_python_source(path: str, language: str = "") -> bool:
     return language == "python" or suffix(path) == ".py"
 
 
-def _is_ts_source(path: str) -> bool:
-    """Whether a path can be TS/JS source; the walk also leaves out generated JavaScript, which only its content or the
-    project's settings show."""
-    return is_ts_path(path)
+def _is_ts_source(path: str, language: str = "") -> bool:
+    """Whether a file can be TS/JS source: by its path, or by the ``language`` that its first line names. The walk also leaves out generated
+    JavaScript, which only its content or the project's settings show."""
+    return is_ts_path(path) or (language == "typescript" and "node_modules" not in path.split("/"))
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +285,7 @@ def source_states(
     walked = DEFAULT_EXTENSIONS | all_extensions(plugins)
     readers = {ext: [p for p in plugins if ext in p.extensions] for ext in walked}
     program = functools.cache(language_of(repo_path, plugins))  # of a file without an ending
+    programs = {"be": program}
 
     def reads_it(rel: str) -> bool:
         return any(p.owns(rel) for p in readers.get(suffix(rel), ())) or program(rel) is not None
@@ -290,7 +294,12 @@ def source_states(
         ("be", repo_path, "", reads_it, lambda rel: is_walked(rel, walked) or program(rel) is not None)
     ]
     if frontend_root is not None and frontend_root.exists():
-        sides.append(("fe", frontend_root, "frontend/", _is_ts_source, _is_ts_source))
+        programs["fe"] = ts_program = functools.cache(language_of(frontend_root, [p for p in load_plugins() if p.id == "typescript"]))
+
+        def is_ts(rel: str) -> bool:
+            return _is_ts_source(rel, ts_program(rel) or "")
+
+        sides.append(("fe", frontend_root, "frontend/", is_ts, is_ts))
     states: dict[str, FileState] = {}
     for side, root, mount, reads, has_node in sides:
         owned = functools.cache(reads)  # asked for the files of the last build and for those of git, mostly the same
@@ -304,7 +313,8 @@ def source_states(
             rel for p, state in stored.items() if p.startswith(mount) and not (owned(rel := p.removeprefix(mount)) and is_source(state))
         }
         # git lists no empty folder, and Python takes one for a package
-        asked = {path.removeprefix(mount) for path in looked_for.links.modules | looked_for.whole_graph.modules if path.startswith(mount)}
+        modules = looked_for.links.modules | looked_for.whole_graph.modules | looked_for.routes.modules
+        asked = {path.removeprefix(mount) for path in modules if path.startswith(mount)}
         untracked |= {rel for rel in asked - folders if os.path.isdir(root / rel)}
         linked = set(leads_out(root, [rel for rel in untracked - tracked if looked_for.includes(rel)]))
         for rel in tracked | untracked:
@@ -333,7 +343,7 @@ def source_states(
             elif state is not None and state != UNREAD and not indexed and (owned(rel) or rel not in tracked):
                 state = aside(state, is_ignored)
             if state is not None:
-                if side == "be" and indexed and (language := program(rel)) is not None:
+                if indexed and (language := programs[side](rel)) is not None:
                     state = state._replace(language=language)
                 states[mount + rel.removesuffix("/")] = as_known(state, stored_state)
     return states

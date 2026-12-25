@@ -13,10 +13,11 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from pipeline.frameworks import pyast, routes
+from pipeline.frameworks import routes
 from pipeline.frameworks.base import AliveBase, BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import py_index
+from pipeline.frameworks.pynotes import FASTAPI_OBJECTS, FLASK_OBJECTS
 from pipeline.languages.of_file import is_python
 
 _HTTP = ("get", "post", "put", "delete", "patch", "head", "options", "trace")
@@ -31,15 +32,11 @@ class RouterObj:
 
 
 class _RouterFramework(BaseFrameworkPlugin):
-    """Shared machinery; subclasses set the constructor table, decorator verbs and mount call."""
+    """Shared machinery over what ``pynotes.py`` reads in each file under the plug-in's id."""
 
     ctors: Mapping[str, str] = {}  # constructor simple name -> "app" | "router"
-    prefix_kw = "prefix"
-    mount_call = ""  # "include_router" | "register_blueprint"
-    mount_prefix_kw = "prefix"
     mount_overrides_prefix = False  # Flask: register_blueprint(url_prefix=) replaces the blueprint's own
     packages: frozenset[str] = frozenset()
-    markers: tuple[bytes, ...] = ()
     legacy_names: frozenset[str] = frozenset()  # names accepted with no constructor in sight (backward compat)
     path_style = "brace"
 
@@ -50,23 +47,10 @@ class _RouterFramework(BaseFrameworkPlugin):
         if file_path in cache:
             return cache[file_path]
         out: dict[str, RouterObj] = {}
-        src = ctx.source(file_path)
-        if src is not None and any(c.encode() in src for c in self.ctors):
-            idx = py_index(ctx)
-            root = idx.tree(file_path)
-            if root is not None:
-                # module level first, then assignments inside functions (``app = Flask(__name__)`` in create_app)
-                for name, value in [(n, v) for n, v, _ in pyast.module_assignments(root)] + _nested_assignments(root):
-                    call = pyast.as_call(value)
-                    if call is None or call.func is None:
-                        continue
-                    ctor = call.func.rsplit(".", 1)[-1]
-                    kind = self.ctors.get(ctor)
-                    if kind is None or name in out:
-                        continue
-                    pnode = call.kwargs.get(self.prefix_kw)
-                    prefix = idx.const_str(file_path, pnode) if pnode is not None else ""
-                    out[name] = RouterObj(kind, ctor, prefix or "", dynamic=pnode is not None and prefix is None)
+        idx = py_index(ctx)
+        for name, ctor, said, has_prefix in idx.web(file_path, self.id).get("objects", ()):
+            prefix = idx.const_str(file_path, said) if has_prefix else ""
+            out[name] = RouterObj(self.ctors[ctor], ctor, prefix or "", dynamic=prefix is None)
         cache[file_path] = out
         return out
 
@@ -90,31 +74,13 @@ class _RouterFramework(BaseFrameworkPlugin):
         if cached is not None:
             return cached
         out: dict[tuple[str, str], list] = defaultdict(list)
-        needle = self.mount_call.encode()
         idx = py_index(ctx)
         for fp in ctx.files("python"):
-            src = ctx.source(fp)
-            if src is None or needle not in src:
-                continue
-            root = idx.tree(fp)
-            if root is None:
-                continue
-            for node in pyast.walk(root, {"call"}):
-                call = pyast.as_call(node)
-                if call is None or call.func is None or not call.func.endswith("." + self.mount_call):
-                    continue
-                child_node = call.arg(0, "router" if self.mount_call == "include_router" else "blueprint")
-                child_ref = pyast.dotted(child_node)
-                if child_ref is None:
-                    continue
-                child = idx.resolve_module_attr(fp, child_ref)
-                parent = idx.resolve_module_attr(fp, call.func.rsplit(".", 1)[0])
-                if child is None:
-                    continue
-                pnode = call.kwargs.get(self.mount_prefix_kw)
-                prefix = idx.const_str(fp, pnode) if pnode is not None else None
-                dynamic = pnode is not None and prefix is None
-                out[child].append((parent, prefix, dynamic))
+            for on, mounted, said, has_prefix in idx.web(fp, self.id).get("mounts", ()):
+                child = idx.resolve_module_attr(fp, mounted)
+                if child is not None:
+                    prefix = idx.const_str(fp, said)
+                    out[child].append((idx.resolve_module_attr(fp, on), prefix, has_prefix and prefix is None))
         ctx.__dict__[f"_{self.id}_mounts"] = out
         return out
 
@@ -141,96 +107,39 @@ class _RouterFramework(BaseFrameworkPlugin):
 
     # -- endpoints -----------------------------------------------------------------------------------------
 
-    def _route(self, verb: str, call: pyast.Call) -> list[tuple[str, str]]:
-        """[(METHOD, path)] for one decorator call, or [] if it is not a route."""
-        raise NotImplementedError
-
-    def _candidate_files(self, ctx: FrameworkCtx) -> list[str]:
-        out = []
-        for fp in ctx.files("python"):
-            src = ctx.source(fp)
-            if src is not None and any(m in src for m in self.markers):
-                out.append(fp)
-        return out
-
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         idx = py_index(ctx)
-        for fp in self._candidate_files(ctx):
-            root = idx.tree(fp)
-            if root is None:
-                continue
-            imports_pkg: bool | None = None
-            for d in pyast.iter_definitions(root, functions=True):
-                if d.kind != "function" or not d.decorators:
-                    continue
-                for dec in d.decorators:
-                    name, call = pyast.decorator_call(dec)
-                    if call is None or name is None or "." not in name:
+        for fp in ctx.files("python"):
+            for recv, routes_, local, line, more in idx.web(fp, self.id).get("routes", ()):
+                found = self._object_for(ctx, fp, recv)
+                if found is None:
+                    imports_pkg = idx.imports_any(fp, self.packages)
+                    if not imports_pkg and (recv not in self.legacy_names or self._claimed_elsewhere(ctx, fp, recv)):
                         continue
-                    recv, verb = name.rsplit(".", 1)
-                    routes_ = self._route(verb, call)
-                    if not routes_:
-                        continue
-                    found = self._object_for(ctx, fp, recv)
-                    if found is None:
-                        if imports_pkg is None:
-                            imports_pkg = bool(idx.imported_roots(fp) & self.packages)
-                        if not imports_pkg and recv not in self.legacy_names:
-                            continue
-                        if not imports_pkg and self._claimed_elsewhere(ctx, fp, recv):
-                            continue
-                        key, obj = (fp, recv), RouterObj("router", "?", "")
-                    else:
-                        key, obj = found
-                    handler = ctx.symbol(fp, d.local)
-                    for prefix, dynamic in self._full_prefixes(ctx, key, obj):
-                        for method, raw in routes_:
-                            full = routes.join(prefix, raw) if prefix else (raw if raw.startswith("/") else "/" + raw)
-                            yield EndpointHit(
-                                method=method,
-                                path=routes.canonical(full, self.path_style),
-                                handler_id=handler.id if handler else None,
-                                file_path=fp,
-                                line=dec.start_point[0] + 1,
-                                framework=self.id,
-                                metadata={
-                                    "raw_path": full,
-                                    "router": recv,
-                                    **({"prefix_dynamic": True} if dynamic else {}),
-                                    **self._extra_meta(call),
-                                },
-                            )
+                    found = (fp, recv), RouterObj("router", "?", "")
+                handler = ctx.symbol(fp, local)
+                for prefix, dynamic in self._full_prefixes(ctx, *found):
+                    for method, raw in routes_:
+                        full = routes.join(prefix, raw) if prefix else (raw if raw.startswith("/") else "/" + raw)
+                        yield EndpointHit(
+                            method=method,
+                            path=routes.canonical(full, self.path_style),
+                            handler_id=handler.id if handler else None,
+                            file_path=fp,
+                            line=line,
+                            framework=self.id,
+                            metadata={"raw_path": full, "router": recv, **({"prefix_dynamic": True} if dynamic else {}), **more},
+                        )
 
     def _claimed_elsewhere(self, ctx: FrameworkCtx, fp: str, recv: str) -> bool:
         return False
-
-    def _extra_meta(self, call: pyast.Call) -> dict:
-        return {}
-
-
-def _nested_assignments(root) -> list[tuple[str, object]]:
-    """``name = value`` inside function bodies (any depth), in source order."""
-    out = []
-    for fn in pyast.walk(root, {"function_definition"}):
-        body = fn.child_by_field_name("body")
-        if body is None:
-            continue
-        for node in pyast.walk(body, {"assignment"}):
-            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
-            if left is not None and left.type == "identifier" and right is not None:
-                out.append((pyast.txt(left), right))
-    return out
 
 
 class FastAPIPlugin(_RouterFramework):
     id = "fastapi"
     display_name = "FastAPI"
-    ctors: Mapping[str, str] = {"FastAPI": "app", "APIRouter": "router"}
-    prefix_kw = "prefix"
-    mount_call = "include_router"
-    mount_prefix_kw = "prefix"
+    ctors = FASTAPI_OBJECTS
     packages = frozenset({"fastapi"})
-    markers = (b"fastapi", b"APIRouter", b"FastAPI", b"@router.", b"@app.")
     legacy_names = frozenset({"router", "app"})
     alive_decorators = (
         ("alive_framework", r"@router\.(get|post|put|delete|patch)"),
@@ -239,38 +148,17 @@ class FastAPIPlugin(_RouterFramework):
         ("alive_framework", r"@\w+\.(exception_handler|middleware)\s*\("),
     )
 
-    def _route(self, verb: str, call: pyast.Call) -> list[tuple[str, str]]:
-        if verb in _HTTP:
-            path = pyast.string_value(call.arg(0, "path"))
-            return [(verb.upper(), path)] if path is not None else []
-        if verb == "api_route":
-            path = pyast.string_value(call.arg(0, "path"))
-            methods = pyast.string_list(call.kwargs.get("methods")) or ["GET"]
-            return [(m.upper(), path) for m in methods] if path is not None else []
-        if verb in ("websocket", "websocket_route"):
-            path = pyast.string_value(call.arg(0, "path"))
-            return [("WS", path)] if path is not None else []
-        return []
-
     def _claimed_elsewhere(self, ctx: FrameworkCtx, fp: str, recv: str) -> bool:
         # A legacy-named receiver (``app``) in a file that builds a Flask app belongs to Flask
         return py_index(ctx).imports_any(fp, frozenset({"flask", "quart"}))
-
-    def _extra_meta(self, call: pyast.Call) -> dict:
-        rm = call.kwargs.get("response_model")
-        return {"response_model": pyast.txt(rm).strip("\"'")} if rm is not None else {}
 
 
 class FlaskPlugin(_RouterFramework):
     id = "flask"
     display_name = "Flask"
-    ctors: Mapping[str, str] = {"Flask": "app", "Blueprint": "router", "Quart": "app"}
-    prefix_kw = "url_prefix"
-    mount_call = "register_blueprint"
-    mount_prefix_kw = "url_prefix"
+    ctors = FLASK_OBJECTS
     mount_overrides_prefix = True
     packages = frozenset({"flask", "quart"})
-    markers = (b"flask", b"Flask", b"Blueprint", b"quart")
     path_style = "angle"
     alive_decorators = (
         ("alive_framework", r"@\w+\.route\s*\("),
@@ -287,17 +175,6 @@ class FlaskPlugin(_RouterFramework):
         "MethodView": AliveBase("class-based view", frozenset({*_HTTP, "dispatch_request"})),
     }
 
-    def _route(self, verb: str, call: pyast.Call) -> list[tuple[str, str]]:
-        path = pyast.string_value(call.arg(0, "rule"))
-        if path is None:
-            return []
-        if verb == "route":
-            methods = pyast.string_list(call.kwargs.get("methods")) or ["GET"]
-            return [(m.upper(), path) for m in methods]
-        if verb in ("get", "post", "put", "delete", "patch"):
-            return [(verb.upper(), path)]
-        return []
-
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         yield from super().endpoints(ctx)
         yield from self._url_rules(ctx)
@@ -305,29 +182,11 @@ class FlaskPlugin(_RouterFramework):
     def _url_rules(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         """``app.add_url_rule("/orders", view_func=OrderView.as_view("orders"))``."""
         idx = py_index(ctx)
-        for fp in self._candidate_files(ctx):
-            src = ctx.source(fp)
-            if src is None or b"add_url_rule" not in src:
-                continue
-            root = idx.tree(fp)
-            if root is None:
-                continue
-            for node in pyast.walk(root, {"call"}):
-                call = pyast.as_call(node)
-                if call is None or call.func is None or not call.func.endswith(".add_url_rule"):
-                    continue
-                rule = pyast.string_value(call.arg(0, "rule"))
-                view = call.arg(2, "view_func")
-                if rule is None or view is None:
-                    continue
-                vcall = pyast.as_call(view)
-                ref = (vcall.func.rsplit(".", 1)[0] if vcall and vcall.func and vcall.func.endswith(".as_view")
-                       else pyast.dotted(view))
+        for fp in ctx.files("python"):
+            for recv, rule, ref, methods, line in idx.web(fp, self.id).get("rules", ()):
                 handler = idx.handler(fp, ref) if ref else None
-                recv = call.func.rsplit(".", 1)[0]
                 found = self._object_for(ctx, fp, recv)
                 prefixes = self._full_prefixes(ctx, *found) if found else [("", False)]
-                methods = pyast.string_list(call.kwargs.get("methods"))
                 if methods is None and handler is not None and handler.kind.value == "Class":
                     # MethodView collects the verbs its in-repo bases define too
                     methods = [name.upper() for name in idx.inherited_members(handler) if name in _HTTP] or ["ANY"]
@@ -337,7 +196,7 @@ class FlaskPlugin(_RouterFramework):
                         yield EndpointHit(
                             method=method.upper(), path=routes.canonical(full, "angle"),
                             handler_id=handler.id if handler else None, file_path=fp,
-                            line=node.start_point[0] + 1, framework=self.id,
+                            line=line, framework=self.id,
                             metadata={"raw_path": full, "router": recv, **({"prefix_dynamic": True} if dynamic else {})},
                         )
 

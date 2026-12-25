@@ -18,7 +18,7 @@ Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `
 **Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
 a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
 all of them when there are several, and `metadata.built` those that build a value. A type that is only named, as in `fn f(t: &Twig)` or
-`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`). In the body of a
+`schema_for!(Twig)`, has no link. In the body of a
 `macro_rules!` the macro is the user, and the name is looked up where the macro is used; where nobody uses it, the link is possible only.
 
 **Fields.** Each named, tuple and variant field is a node (`src/lib.rs:Order.paid:Field`, `State.Open.since`, `Pair.0`) that names its type in
@@ -96,12 +96,24 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   other bounds and the return type may still rule it out.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
-- **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
+- **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on
+  the function counts, and so does one on the statement, arm, field or element that the call stands in.
+- **So does a call by a name that a `use`, a glob or a `mod` gives to two things, each under a `cfg`** (`#[cfg(unix)] use unix::open;` beside
+  `#[cfg(windows)] use windows::open;`), and what is called on the types behind such a name. A path that names one of the two leads to that one alone.
+  What stands under `cfg(test)` is what the tests of its crate get, and nobody else. What can never be built together with the caller is left out: a function under
+  `cfg(feature = "ai")` does not call what stands under `cfg(not(feature = "ai"))`.
 
 For a macro invoked in a module, trait or impl, `callers` names the file once per macro,
 however many times the file invokes it. A generated function with its own node owns its
-invocation instead. Only the macro itself is called at an item site. Its arguments may be
-declarations or data.
+invocation instead.
+
+**Items in a macro call.** Where the words between the brackets of such a call are items and nothing else (`cfg_fs! { pub mod fs; }`,
+`pin_project! { pub struct Take<T> { .. } }`, `lazy_static! { static ref TABLE: T = make(); }`), they are read like any other item, at their own
+place, also in a call in a call; so is each branch of `if #[cfg(X)] { .. } else { .. }`, the form of `cfg_if!`, under its `cfg`. No macro is known
+by its name. Where the project itself writes the macro, the `cfg` that it puts in front of each item counts, and one that writes nothing of what it gets
+stays closed. A function that a macro gets and nobody uses is suspected at most, never told dead: the macro may make a test of it, or
+hand it out. A call that holds anything else (`bitflags!`, a table of cases) stays as it is.
+
 An unqualified macro from a dependency needs an import, including a matching `#[macro_use]`.
 Rust keeps imports and exports inside `cfg_attr` across build configurations.
 
@@ -121,9 +133,10 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
 | `serialize` and `deserialize` of the module or type that `#[serde(with = "path")]` names on a field or a variant, each where the type derives its trait | `alive_reference` |
 
-Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
-`macro_rules!` body. These keep a function alive only while the function using it is alive. They are in
-`metadata.dead_code_refs` of the user, and are not CALLS edges.
+Some uses are not calls: a function named wherever an expression may stand (`.map(Error::regex)`, `0 => stop`,
+`done as *const ()`) or in the tokens of a macro call, and a call written in a `macro_rules!` body. These keep a
+function alive only while the function using it is alive. They are in `metadata.dead_code_refs` of the user, and are not
+CALLS edges.
 
 **Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
 dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.

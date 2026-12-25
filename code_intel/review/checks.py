@@ -41,7 +41,7 @@ from code_intel.review.signatures import (
 )
 from code_intel.review.snapshot import Snapshot
 from code_intel.review.written import ONLY_BEHIND, Does, does, language_of
-from pipeline.languages.of_file import as_written, is_python, with_ending
+from pipeline.languages.of_file import as_text_says, as_written, is_python
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
@@ -753,8 +753,8 @@ def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
 
 
 def _now(ctx: Context, n: Node) -> str | None:
-    """The head node that a base node is: itself, what it was renamed or moved to, or the member of its name in what its
-    class became. None: it is gone."""
+    """The head node that a base node is: itself, what it was renamed or moved to, or what has its name in what the class or
+    the function around it became. None: it is gone."""
     if n.id in ctx.hix.nodes:
         return n.id
     if n.kind == NodeKind.FILE:
@@ -762,8 +762,8 @@ def _now(ctx: Context, n: Node) -> str | None:
         found = f"{new_path}:{PurePosixPath(new_path).name}:{NodeKind.FILE}" if new_path else None
     else:
         found = ctx.moved.get(n.id) or ctx.renamed.get(n.id)
-        owner = class_id_of(n) if found is None else None
-        if owner is not None and (became := ctx.moved.get(owner) or ctx.renamed.get(owner)):
+        around = _defined_in(ctx.bix, n) if found is None else None
+        if around is not None and (became := _now(ctx, ctx.bix.nodes[around])) is not None:
             found = f"{became.rsplit(':', 1)[0]}.{qual_of(n.id).rsplit('.', 1)[1]}:{n.kind}"
     return found if found in ctx.hix.nodes else None
 
@@ -1056,7 +1056,7 @@ class _Names:
 
     def __init__(self, ctx: Context, gone: Node, said: Mapping[tuple[str, int], set[Verdict]] | None) -> None:
         self._ctx, self._gone, self._said = ctx, gone, said
-        self._does: dict[str, dict[int, set[Does]] | None] = {}
+        self._does: dict[str, tuple[str, dict[int, set[Does]] | None]] = {}  # file -> its language, and what the name does on its lines
         self._takes: dict[str, bool] = {}
 
     def at(self, path: str, line: int) -> bool:
@@ -1071,13 +1071,15 @@ class _Names:
             there = self._said.get((path, line), set())  # what is loaded, read behind a dot or imported there, and no name that is set
             looked_up = there - {"unseen"} if class_id_of(self._gone) is not None else there
             return bool(looked_up) or line in module.said_otherwise(self._gone.name)
-        written = with_ending(path, self._ctx.head.language(path))
         if path not in self._does:
-            self._does[path] = does(written, "\n".join(self._ctx.head.lines(path)), self._gone.name)
-        if (lines := self._does[path]) is None or line not in lines:
+            text = "\n".join(self._ctx.head.lines(path))
+            written = as_text_says(path, text)
+            self._does[path] = language_of(written), does(written, text, self._gone.name)
+        language, lines = self._does[path]
+        if lines is None or line not in lines:
             return True
         a_variable = {Does.BOUND, Does.NOTED}
-        if self._gone.kind == NodeKind.METHOD and language_of(written) in ONLY_BEHIND:
+        if self._gone.kind == NodeKind.METHOD and language in ONLY_BEHIND:
             a_variable.add(Does.READ)
         return not lines[line] <= a_variable
 
@@ -1131,9 +1133,13 @@ def _left_inside(ctx: Context, bn: Node, around: str, seen: set[tuple[str, int]]
 
 def _function_around(ix: Index, n: Node) -> str | None:
     """The function or method that *n* is defined in: its name stands for it only there."""
-    path, qual = n.file_path, qual_of(n.id)
-    around = qual.rpartition(".")[0]
-    return next((i for kind in (NodeKind.FUNCTION, NodeKind.METHOD) if (i := f"{path}:{around}:{kind}") in ix.nodes), None)
+    return _defined_in(ix, n, (NodeKind.FUNCTION, NodeKind.METHOD))
+
+
+def _defined_in(ix: Index, n: Node, kinds: Iterable[NodeKind] = (NodeKind.CLASS, NodeKind.FUNCTION, NodeKind.METHOD)) -> str | None:
+    """The symbol around *n*, where it is one of these *kinds*."""
+    around = qual_of(n.id).rpartition(".")[0]
+    return next((i for kind in kinds if (i := f"{n.file_path}:{around}:{kind}") in ix.nodes), None)
 
 
 #: The beginning of a line that defines something, up to its name; a Go method has its receiver before that.

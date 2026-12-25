@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from code_intel.review.checks import _Names
+from code_intel.review.engine import review
+from code_intel.review.snapshot import Snapshot
 from code_intel.review.written import does
 
 #: By file: lines in which ``nn`` is bound, in which it is something else (behind a dot, a key, a member), and in which it is read bare.
@@ -240,3 +243,28 @@ def test_a_comment_names_nothing_and_what_cannot_be_read_can():
     assert does("a.ts", "// nn\n/* a\n * nn */ nnn;\nf(`a\n${b} nn\n`);\n", "nn") == {1: {"noted"}, 3: {"noted"}, 5: {"other"}}
     assert does("a.go", "package p\n)) nn ((\n", "nn") == {2: {"other"}}
     assert does("a.txt", "nn", "nn") is None
+
+
+@pytest.mark.parametrize("path", ["bin/many", "src/many.ts"], ids=["a program without an ending", "a file with one"])
+def test_the_text_of_a_file_is_put_together_once_however_many_lines_are_asked_about(
+    git_repo, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    repo = git_repo()
+    repo.write("src/price.ts", "export function price(): number {\n  return 1;\n}\n")
+    repo.write(path, "#!/usr/bin/env tsx\nconst price = 1;\n" + "console.log(price);\n" * 20 + "o.price();\n")
+    before = repo.commit("before")
+    repo.write("src/price.ts", "export const other = 1;\n")
+    after = repo.commit("after")
+    read: list[str] = []
+    lines = Snapshot.lines
+    said: list[bool] = []
+
+    def ask(ctx):
+        names = _Names(ctx, ctx.bix.symbols["src/price.ts:price:Function"], None)
+        monkeypatch.setattr(Snapshot, "lines", lambda self, of: read.append(of) or lines(self, of))
+        said.extend(names.at(path, line) for line in range(2, 24))
+        monkeypatch.setattr(Snapshot, "lines", lines)
+        return []
+
+    review(repo.path, base=before, head=after, checks=[ask])
+    assert read == [path] and len(said) == 22 and said[-1]

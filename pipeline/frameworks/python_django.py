@@ -19,19 +19,16 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from code_intel.constants import NodeKind
-from pipeline.frameworks import pyast, routes
+from pipeline.frameworks import pynotes, routes
 from pipeline.frameworks.base import AliveBase, BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import py_index
 
 _HTTP = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
-_ROUTE_FUNCS = {"path": "angle", "re_path": "regex", "url": "regex"}
-_DOTTED = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
 # Mount points kept per URLconf. Real projects mount a URLconf once or twice (the three eval apps: at most 2), but
 # include() can form cycles: Django 5.1.4's tests/urlpatterns_reverse URLconfs include each other, and unbounded
 # expansion gave one URLconf 2,593 prefixes, 43,526 routes in all, and a process-detection stall. With 8: 947.
 _MAX_PREFIXES = 8
-_ROOT_URLCONF = re.compile(rb"""\bROOT_URLCONF\s*=\s*["']([A-Za-z_][\w.]*)["']""")
 
 # DRF viewset actions -> (method, detail route?)
 _VIEWSET_ACTIONS = {
@@ -74,7 +71,7 @@ class _Entry:
     file: str
     line: int
     route: Pieces  # the route pieces from this file: inline include([...]) prefixes, then the route itself
-    view: Any  # the view expression node
+    view: dict[str, Any]  # what is written there (``pynotes._view``)
     name: str | None = None  # path(..., name="order-detail"), what reverse() looks routes up by
 
 
@@ -154,85 +151,34 @@ class DjangoPlugin(BaseFrameworkPlugin):
         idx = py_index(ctx)
         out: dict[str, _UrlConf] = {}
         for fp in ctx.files("python"):
-            src = ctx.source(fp)
-            if src is None or b"urlpatterns" not in src:
-                continue
-            root = idx.tree(fp)
-            if root is None:
-                continue
             conf = _UrlConf()
-            for value in self._urlpatterns_values(root):
-                self._collect(ctx, fp, value, conf, prefix=())
+            for url in idx.web(fp, self.id).get("urls", ()):
+                self._collect(ctx, fp, url, conf)
             if conf.entries or conf.includes or conf.router_includes:
                 out[fp] = conf
         ctx.__dict__["_django_urlconfs"] = out
         return out
 
-    @staticmethod
-    def _urlpatterns_values(root: Any) -> Iterable[Any]:
-        for child in root.children:
-            stmt = child.named_children[0] if child.type == "expression_statement" and child.named_children else child
-            if stmt.type in ("assignment", "augmented_assignment"):
-                left = stmt.child_by_field_name("left")
-                if left is not None and pyast.txt(left) == "urlpatterns":
-                    right = stmt.child_by_field_name("right")
-                    if right is not None:
-                        yield right
-            elif stmt.type == "call":
-                call = pyast.as_call(stmt)
-                if call and call.func in ("urlpatterns.append", "urlpatterns.extend", "urlpatterns.insert"):
-                    yield from call.args
-
-    def _collect(self, ctx: FrameworkCtx, fp: str, value: Any, conf: _UrlConf, prefix: Pieces) -> None:
-        idx = py_index(ctx)
-        if value.type == "binary_operator":  # [...] + router.urls
-            for side in (value.child_by_field_name("left"), value.child_by_field_name("right")):
-                if side is not None:
-                    self._collect(ctx, fp, side, conf, prefix)
+    def _collect(self, ctx: FrameworkCtx, fp: str, url: list[Any], conf: _UrlConf) -> None:
+        """One thing that the ``urlpatterns`` of a file serve, as ``pynotes._url`` notes it."""
+        idx, kind = py_index(ctx), url[0]
+        pieces: Pieces = tuple((text, style) for text, style in url[1])
+        if kind == "view":
+            _view, _pieces, line, view, name = url
+            conf.entries.append(_Entry(fp, line, pieces, view, name))
             return
-        if value.type in ("list", "tuple"):
-            for item in value.named_children:
-                self._collect(ctx, fp, item, conf, prefix)
-            return
-        if value.type == "attribute" and pyast.txt(value).endswith(".urls"):
-            router = idx.resolve_module_attr(fp, pyast.txt(value).rsplit(".", 1)[0])
+        ref = url[2]
+        if kind == "router":
+            router = idx.resolve_module_attr(fp, ref)
             if router is not None:
-                conf.router_includes.append((prefix, router))
+                conf.router_includes.append((pieces, router))
             return
-        call = pyast.as_call(value)
-        if call is None or call.func is None:
-            return
-        fname = call.func.rsplit(".", 1)[-1]
-        if fname not in _ROUTE_FUNCS:
-            return
-        route = pyast.string_value(call.arg(0, "route" if fname == "path" else "regex"))
-        view = call.arg(1, "view")
-        if route is None or view is None:
-            return
-        joined = (*prefix, (route, _ROUTE_FUNCS[fname]))
-        inc = pyast.as_call(view)
-        if inc is not None and inc.func is not None and inc.func.rsplit(".", 1)[-1] == "include":
-            target = inc.arg(0, "arg")
-            if target is not None and target.type == "tuple" and target.named_children:
-                target = target.named_children[0]
-            if target is None:
-                return
-            if target.type in ("list", "tuple"):
-                self._collect(ctx, fp, target, conf, joined)
-                return
-            module = pyast.string_value(target)
-            if module is not None:
-                mf = ctx.py_module_file(module, fp)
-                if mf is not None:
-                    conf.includes.append((joined, mf))
-                return
-            ref = pyast.dotted(target)
-            if ref is None:
-                return
+        module: str | None = ref
+        if kind == "named":
             if ref.endswith(".urls"):
                 router = idx.resolve_module_attr(fp, ref.rsplit(".", 1)[0])
                 if router is not None and self._router_regs(ctx).get(router):
-                    conf.router_includes.append((joined, router))
+                    conf.router_includes.append((pieces, router))
                     return
             # include(orders.urls) with ``from orders import urls`` / ``import orders.urls``
             imp = idx.imports(fp).get(ref) or idx.imports(fp).get(ref.split(".", 1)[0])
@@ -241,11 +187,9 @@ class DjangoPlugin(BaseFrameworkPlugin):
                 module = imp.module if imp.attr is None else f"{imp.module}.{imp.attr}"
                 if imp.attr is None and ref != imp.module and ref.startswith(imp.module.split(".", 1)[0] + "."):
                     module = ref
-            mf = ctx.py_module_file(module, fp) if module else None
-            if mf is not None:
-                conf.includes.append((joined, mf))
-            return
-        conf.entries.append(_Entry(fp, call.node.start_point[0] + 1, joined, view, pyast.string_value(call.kwargs.get("name"))))
+        mf = ctx.py_module_file(module, fp) if module else None
+        if mf is not None:
+            conf.includes.append((pieces, mf))
 
     def _prefixes(self, ctx: FrameworkCtx) -> dict[str, list[Pieces]]:
         """URLconf file -> the prefixes it is served under; a URLconf nobody includes is a root (prefix ())."""
@@ -284,16 +228,8 @@ class DjangoPlugin(BaseFrameworkPlugin):
 
     def _root_urlconfs(self, ctx: FrameworkCtx, confs: dict[str, _UrlConf]) -> set[str]:
         """URLconf files named by ``ROOT_URLCONF = "pkg.urls"`` anywhere in the repo (settings modules vary)."""
-        out: set[str] = set()
-        for fp in ctx.files("python"):
-            src = ctx.source(fp)
-            if src is None or b"ROOT_URLCONF" not in src:
-                continue
-            for m in _ROOT_URLCONF.finditer(src):
-                target = ctx.py_module_file(m.group(1).decode(), near=fp)
-                if target in confs:
-                    out.add(target)
-        return out
+        named = ((fp, module) for fp in ctx.files("python") for module in py_index(ctx).web(fp, self.id).get("roots", ()))
+        return {target for fp, module in named if (target := ctx.py_module_file(module, near=fp)) in confs}
 
     # -- DRF routers ---------------------------------------------------------------------------------------
 
@@ -304,31 +240,12 @@ class DjangoPlugin(BaseFrameworkPlugin):
             return cached
         idx = py_index(ctx)
         out: dict[tuple[str, str], list] = defaultdict(list)
+        kinds = ctx.__dict__.setdefault("_django_router_kinds", {})
         for fp in ctx.files("python"):
-            src = ctx.source(fp)
-            if src is None or b".register(" not in src or b"Router" not in src:
-                continue
-            root = idx.tree(fp)
-            if root is None:
-                continue
-            routers = {name: c.func.rsplit(".", 1)[-1] for name, value, _ in pyast.module_assignments(root)
-                       if (c := pyast.as_call(value)) and c.func and c.func.rsplit(".", 1)[-1].endswith("Router")}
-            kinds = ctx.__dict__.setdefault("_django_router_kinds", {})
-            for name, ctor in routers.items():
-                kinds[(fp, name)] = ctor
-            for node in pyast.walk(root, {"call"}):
-                call = pyast.as_call(node)
-                if call is None or call.func is None or not call.func.endswith(".register"):
-                    continue
-                recv = call.func.rsplit(".", 1)[0]
-                if recv not in routers:
-                    continue
-                prefix = pyast.string_value(call.arg(0, "prefix"))
-                ref = pyast.dotted(call.arg(1, "viewset"))
-                if prefix is None or ref is None:
-                    continue
-                vs = idx.handler(fp, ref)
-                out[(fp, recv)].append((prefix, vs, fp, node.start_point[0] + 1))
+            found = idx.web(fp, self.id)
+            kinds |= {(fp, name): made_by for name, made_by in found.get("routers", {}).items()}
+            for router, prefix, view_set, line in found.get("registered", ()):
+                out[(fp, router)].append((prefix, idx.handler(fp, view_set), fp, line))
         ctx.__dict__["_django_routers"] = out
         return out
 
@@ -353,28 +270,14 @@ class DjangoPlugin(BaseFrameworkPlugin):
                 yield EndpointHit(method, path, target.id, reg_file, line, self.id,
                                   {"raw_path": _raw(pieces), "view": vs.name, "action": act, "router": "drf", **meta})
         # @action(detail=..., methods=[...], url_path=...)
-        root = py_index(ctx).tree(vs.file_path)
-        if root is None:
-            return
-        for d in pyast.iter_definitions(root):
-            if d.kind != "function" or d.parent_class != _local(vs):
-                continue
-            for dec in d.decorators:
-                name, call = pyast.decorator_call(dec)
-                if name != "action" or call is None:
-                    continue
-                detail = pyast.txt(call.kwargs.get("detail")) == "True"
-                methods = pyast.string_list(call.kwargs.get("methods")) or ["get"]
-                url_path = pyast.string_value(call.kwargs.get("url_path")) or d.name
-                pieces = (*base, ("/{pk}/" if detail else "/", "brace"), (url_path, "regex"), ("/", "brace"))
-                target = ctx.symbol(vs.file_path, d.local)
-                paths, meta = _paths(pieces)
-                for m in methods:
-                    for path in paths:
-                        yield EndpointHit(m.upper(), path, target.id if target else vs.id, vs.file_path,
-                                          dec.start_point[0] + 1, self.id,
-                                          {"raw_path": _raw(pieces), "view": vs.name, "action": d.name,
-                                           "router": "drf", **meta})
+        for name, local, dec_line, detail, methods, url_path in ctx.note(vs.file_path, pynotes.view_actions).get(_local(vs), ()):
+            pieces = (*base, ("/{pk}/" if detail else "/", "brace"), (url_path, "regex"), ("/", "brace"))
+            target = ctx.symbol(vs.file_path, local)
+            paths, meta = _paths(pieces)
+            for m in methods:
+                for path in paths:
+                    yield EndpointHit(m.upper(), path, target.id if target else vs.id, vs.file_path, dec_line, self.id,
+                                      {"raw_path": _raw(pieces), "view": vs.name, "action": name, "router": "drf", **meta})
 
     # -- endpoints -----------------------------------------------------------------------------------------
 
@@ -385,12 +288,12 @@ class DjangoPlugin(BaseFrameworkPlugin):
         prefixes = self._prefixes(ctx)
         regs = self._router_regs(ctx)
         for fp, conf in confs.items():
-            namespace = _app_name(ctx, fp)
+            namespace = py_index(ctx).web(fp, self.id).get("app_name")
             for pre in prefixes.get(fp, [()]):
                 for e in conf.entries:
                     pieces = pre + e.route
                     paths, meta = _paths(pieces)
-                    info = {"raw_path": "/" + _raw(pieces).lstrip("^/"), "view": pyast.txt(e.view)[:120], **meta,
+                    info = {"raw_path": "/" + _raw(pieces).lstrip("^/"), "view": e.view["text"], **meta,
                             **_url_name(e.name, namespace)}
                     for method, handler in self._view_methods(ctx, fp, e.view):
                         for path in paths:
@@ -407,11 +310,9 @@ class DjangoPlugin(BaseFrameworkPlugin):
                     for reg in regs.get(router, ()):
                         yield from self._viewset_hits(ctx, base, reg, fp)
 
-    def _view_methods(self, ctx: FrameworkCtx, fp: str, view: Any) -> list[tuple[str, Any]]:
-        idx = py_index(ctx)
-        call = pyast.as_call(view)
-        if call is not None and call.func is not None and call.func.endswith(".as_view"):
-            ref = call.func.rsplit(".", 1)[0]
+    def _view_methods(self, ctx: FrameworkCtx, fp: str, view: dict[str, Any]) -> list[tuple[str, Any]]:
+        idx, ref = py_index(ctx), view.get("of_class")
+        if ref is not None:
             cls = idx.handler(fp, ref)
             if cls is None:
                 return [(_generic_view_method(ref.rsplit(".", 1)[-1]), None)]
@@ -423,19 +324,14 @@ class DjangoPlugin(BaseFrameworkPlugin):
             hits = [(verb.upper(), members[verb]) for verb in _HTTP
                     if verb in members and (verb != "options" or verb in own)]
             # DRF ViewSet.as_view({"get": "list", "post": "create"})
-            if not hits and call.args and call.args[0].type == "dictionary":
-                for pair in call.args[0].named_children:
-                    k = pyast.string_value(pair.child_by_field_name("key"))
-                    v = pyast.string_value(pair.child_by_field_name("value"))
-                    if k and v:
-                        hits.append((k.upper(), members.get(v) or cls))
+            if not hits:
+                hits = [(verb.upper(), members.get(action) or cls) for verb, action in view.get("actions", ())]
             if not hits:
                 hits = [(_generic_view_method_for(ctx, cls), cls)]
             return hits
-        ref = pyast.dotted(view)
-        if ref is None:
+        if "ref" not in view:
             return []
-        fn = idx.handler(fp, ref)
+        fn = idx.handler(fp, view["ref"])
         if fn is None:
             return [("ANY", None)]
         if fn.kind == NodeKind.CLASS:
@@ -448,16 +344,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
         roots = super().alive(ctx)
         idx = py_index(ctx)
         for fp in ctx.files("python"):
-            base = fp.rsplit("/", 1)[-1]
-            if not ("settings" in base or "/settings/" in fp or base in ("celeryconfig.py", "celery.py")):
-                continue
-            root = idx.tree(fp)
-            if root is None:
-                continue
-            for s in pyast.walk(root, {"string"}):
-                value = pyast.string_value(s)
-                if value is None or not _DOTTED.match(value):
-                    continue
+            for value in idx.web(fp, self.id).get("named", ()):
                 node = idx.resolve_absolute(value, fp)
                 if node is not None:
                     roots.setdefault(node.id, f"alive_framework: django: named in settings ({value})")
@@ -466,13 +353,6 @@ class DjangoPlugin(BaseFrameworkPlugin):
                             if not m.name.rsplit(".", 1)[-1].startswith("_") or m.name.endswith("__"):
                                 roots.setdefault(m.id, f"alive_framework: django: method of {value} (named in settings)")
         return roots
-
-
-def _app_name(ctx: FrameworkCtx, fp: str) -> str | None:
-    """A URLconf's ``app_name``, the namespace ``reverse("orders:detail")`` names its routes under."""
-    root = py_index(ctx).tree(fp)
-    found = [v for n, v, _ in pyast.module_assignments(root) if n == "app_name"] if root is not None else []
-    return pyast.string_value(found[-1]) if found else None
 
 
 def _url_name(name: str | None, namespace: str | None) -> dict[str, str]:

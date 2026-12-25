@@ -137,7 +137,7 @@ def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) 
     may match by name alone (not a blocklisted builtin), and a member of a module the file imports (it may re-export
     the name). An attribute of anything else, a parameter, a local, a comment, a string, or a bare base the file does
     not import (heritage resolves only the file's own names and imports) binds nothing.
-    A module stem counts anywhere."""
+    A module stem counts in an import, as a member of what an import binds, and in a text that is a path."""
     files = {
         "attr.py": "def f(d):\n    return d.render_total(1)\n",
         "local.py": "def f(render_total):\n    x = render_total\n    return x  # render_total\n",
@@ -152,7 +152,10 @@ def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) 
         "inline.py": "if TYPE_CHECKING: from shop.helpers import render_total\n",
         "builtin_import.py": "from shop.helpers import len\n",
         "pkg_attr.py": "import reminders\n\nreminders.send()\n",
-        "stem_attr.py": "def f(shop):\n    return shop.reminders.send()\n",
+        "stem_attr.py": "import shop\n\n\ndef f():\n    return shop.reminders.send()\n",
+        "stem_text.py": 'import importlib\n\nREMIND = importlib.import_module("shop.reminders")\n',
+        "stem_of_a_parameter.py": "def f(shop):\n    return shop.reminders.send()\n",
+        "stem_word.py": '"""Sends reminders, see shop/reminders.py."""\n\n\ndef f(reminders):\n    return len(reminders)  # reminders\n',
         # a member of a module the file imports, which may re-export it; not a member of a parameter
         "module_member.py": "import shop.api as api\n\nHANDLER = api.render_total\n",
         "from_module_member.py": "from shop import api\n\n\ndef f():\n    return api . render_total(1)\n",
@@ -165,7 +168,7 @@ def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) 
     names = ChangedNames(frozenset({"render_total", "len"}), frozenset({"reminders"}))
     hits = files_mentioning(tmp_path, names, sorted(files))
     assert hits == {"bare.py", "decorated.py", "imported.py", "multiline.py", "deferred.py", "inline.py",
-                    "builtin_import.py", "pkg_attr.py", "stem_attr.py", "module_member.py", "from_module_member.py",
+                    "builtin_import.py", "pkg_attr.py", "stem_attr.py", "stem_text.py", "module_member.py", "from_module_member.py",
                     "dotted_member.py", "continued_from.py"}
 
 

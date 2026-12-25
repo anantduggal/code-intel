@@ -11,11 +11,12 @@ from pathlib import Path
 import pytest
 from tree_sitter import Parser, Tree
 
-from code_intel.constants import EdgeType
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge
 from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.tests.differential import Repo, build, load_search, stored_db_diff
-from pipeline import parse_cache
+from pipeline import call_tracer, parse_cache
 from pipeline.frameworks.context import FrameworkCtx
 from search import text_repr
 
@@ -41,6 +42,11 @@ SHOP = {
     "py/fast.py": "import json, os, string, time\nfrom py import _speedups\n\n\ndef fast():\n    return _speedups.run(os, json, string, time)\n",
     "py/__init__.py": "",
     "py/jobs.py": 'from temporalio import activity\n\n\n@activity.defn(name="send")\ndef send():\n    return 1\n',
+    "py/bill.py": (
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Bill:\n    n: int\n\n    def __post_init__(self): ...\n\n\n"
+        "class Key(str):\n    def __new__(cls, n): return str.__new__(cls, n)\n\n    def __init__(self, n): ...\n\n\n"
+        "def make():\n    return Bill(1), Key('a')\n"
+    ),
     "py/web.py": 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/health")\ndef health():\n    return True\n',
     "py/box.py": "LIMIT = 3\n\n\nclass Base:\n    size = 0\n\n\nclass Box(Base):\n    size = 1\n\n\ndef job():\n    global LIMIT\n    LIMIT = 4\n",
     "py/till.py": (
@@ -236,6 +242,102 @@ def test_a_review_has_the_routes_in_the_order_of_a_build(tmp_path: Path) -> None
             sha = repo.commit("edit")
             before, fresh = builder.at(sha, seed=before), builder.at(sha)
             assert _in_order(_whole(before.graph)[1]) == _in_order(_whole(fresh.graph)[1]), path
+
+
+#: Links of Python and TypeScript from many passes: a file loaded by its path, a value without a type, a fixture, an override, a test client;
+#: bases, fields, constants and functions handed on, components, hooks, and an import of a type.
+MORE = {
+    "py/aaa.py": (
+        "import importlib.util\n\n\ndef load():\n    spec = importlib.util.spec_from_file_location('tool', 'py/tool.py')\n"
+        "    tool = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(tool)\n    return tool.work()\n\n\n"
+        "def guess(thing):\n    thing.only_here()\n    return thing.seldom()\n"
+    ),
+    "py/tool.py": "def work():\n    return 1\n",
+    "py/zed.py": (
+        "class Rare:\n    def only_here(self):\n        return self.seldom()\n\n    def seldom(self):\n        return 1\n\n\n"
+        "class Rarer(Rare):\n    def seldom(self):\n        return 2\n\n\nPICK = {'a': Rare}\n\n\ndef use(pick: Rare):\n    return map(use, [pick.seldom()])\n"
+    ),
+    "tests/test_rare.py": (
+        "import pytest\nfrom py.zed import Rare\n\n\n@pytest.fixture\ndef rare() -> Rare:\n    return Rare()\n\n\ndef test_it(rare):\n    assert rare.seldom()\n"
+    ),
+    "tests/test_web.py": (
+        "from fastapi.testclient import TestClient\nfrom py.web import app, health\n\nclient = TestClient(app)\n\n\n"
+        "def test_health():\n    from py import tool\n\n    assert client.get('/health') and tool.work() and health\n"
+    ),
+    "web/page.tsx": (
+        "import { memo } from 'react';\nimport type { Priced } from './base';\nimport { useBill } from './use';\n\n"
+        "function Row({ of }: { of: Priced }) { return <b>{of.total}</b>; }\nexport const Line = memo(Row);\n"
+        "export function Page() { const bill = useBill(); return <div><Row of={bill} /><Line of={bill} /></div>; }\n"
+    ),
+    "web/use.ts": "import { Bill } from './bill';\nexport function useBill() { return new Bill(); }\nexport const later = () => import('./zed');\n",
+    "web/base.ts": (
+        "export interface Priced { total: number; pay(): number }\nexport class Base implements Priced {\n  total = 1;\n"
+        "  pay(): number { return this.total; }\n}\nexport const RATE = 3;\n"
+    ),
+    "web/bill.ts": (
+        "import { Base, Priced, RATE } from './base';\nexport class Bill extends Base {\n  constructor() { super(); }\n  pay(): number { return RATE; }\n"
+        "  more(p: Priced): number { this.total = RATE; return this.pay() + p.total; }\n}\n"
+        "export function twice(n: number): number { return n * RATE; }\nexport const all = [1].map(twice);\n"
+    ),
+    "web/zed.ts": (
+        "import { all, Bill, twice } from './bill';\nexport class Zed extends Bill {}\n"
+        "export function use(b: Bill): number { b.total = 5; new Zed(); return b.more(b) + [2].map(twice).length + all.length; }\n"
+    ),
+}
+
+
+def test_a_review_and_a_build_name_the_same_first_users(tmp_path: Path) -> None:
+    """After an edit in any language each link stands where a fresh build has it, whatever pass made it."""
+    repo = _shop(tmp_path / "repo")
+    for path, text in MORE.items():
+        repo.write(path, text)
+    repo.commit("more")
+    with SnapshotBuilder(repo.path) as builder:
+        before = builder.at("HEAD")
+        for path, *edit in (
+            ("cart/tax.go", "return 2", "return 3"),
+            ("src/tax.rs", "{ 2 }", "{ 3 }"),
+            ("py/tool.py", "return 1", "return 2"),
+            ("py/aaa.py", "def guess(thing):", "def guess(thing, more=1):"),
+            ("web/bill.ts", "n * RATE", "n + RATE"),
+            ("web/base.ts", "RATE = 3", "RATE = 4"),
+            ("web/page.tsx", "<b>{of.total}</b>", "<i>{of.total}</i>"),
+        ):
+            _edit(repo, path, *edit)
+            sha = repo.commit("edit")
+            before, fresh = builder.at(sha, seed=before), builder.at(sha)
+            links, fresh_links = _in_order(_whole(before.graph)[1]), _in_order(_whole(fresh.graph)[1])
+            assert Counter(links) == Counter(fresh_links), path
+            assert links == fresh_links, path
+
+
+def test_kinds_of_links_that_the_table_does_not_know_have_one_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two from each file: one that each update makes anew for the whole graph, as it does overrides, and one that stays while its file does."""
+    real = call_tracer.link_used_values
+
+    def with_new_kinds(graph: KnowledgeGraph, classes: call_tracer._ClassResolver) -> int:
+        ways = {way: [e for e in graph.iter_edges() if (e.metadata or {}).get("resolution_tier") == way] for way in ("anew", "kept")}
+        graph.remove_edges(ways["anew"])
+        kept = {edge.source_id for edge in ways["kept"]}
+        functions = [node.id for node in graph.iter_nodes() if node.kind == NodeKind.FUNCTION and node.file_path.startswith("py/m")]
+        for way, users in (("anew", functions), ("kept", [each for each in functions if each not in kept])):
+            for user in users:
+                graph.add_edge(Edge(user, "py/jobs.py:send:Function", EdgeType.CALLS, 1.0, {"resolution_tier": way}))
+        return real(graph, classes)
+
+    monkeypatch.setattr(call_tracer, "link_used_values", with_new_kinds)
+    repo = _shop(tmp_path / "repo")
+    said: list[str] = []
+    with SnapshotBuilder(repo.path, log=said.append) as builder:
+        before = builder.at("HEAD")
+        _edit(repo, "py/m1.py", "return 1", "return 2")
+        sha = repo.commit("edit")
+        after, fresh = builder.at(sha, seed=before), builder.at(sha)
+    assert any(line.startswith("Review graph refreshed") for line in said), said
+    links = _in_order(_whole(after.graph)[1])
+    functions = sum(node.kind == NodeKind.FUNCTION and node.file_path.startswith("py/m") for node in fresh.graph.iter_nodes())
+    assert functions and sum('"kept"' in link for link in links) == sum('"anew"' in link for link in links) == functions
+    assert links == _in_order(_whole(fresh.graph)[1])
 
 
 def test_a_route_that_the_settings_name_comes_with_an_edit_of_them(tmp_path: Path) -> None:

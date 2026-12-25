@@ -1,0 +1,1 @@
+The database has no table ``Facts`` any more. Nothing was ever stored in it.

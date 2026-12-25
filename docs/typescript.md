@@ -4,6 +4,11 @@
 `.mjs`, `.cjs`) with the built-in `typescript` plug-in (tree-sitter-typescript, MIT), and the components of Vue and Svelte (`.vue`,
 `.svelte`). `code-intel languages` shows its maturity. Graph paths start with `frontend/`.
 
+A program without an ending, as `bin/www` often is, is read by its first line: `#!/usr/bin/env node` as a `.js` file, for which the next
+`package.json` says whether it is a module; `zx` as `.mjs`; `deno`, `bun`, `tsx` and `ts-node` with types, as `.ts`. A first line that starts
+one of them through `npx`, `npm exec`, `pnpm`, `yarn` or `bunx`, or gives Node a loader (`node --import tsx`), is followed to it. A
+file whose first line names a shell, or nothing, is not indexed.
+
 ## What is indexed
 
 | Level | Graph content |
@@ -84,7 +89,7 @@ the test File. Mocks (`__mocks__/`) count as test files.
 
 Every other source file that git holds or does not ignore is read, whatever its folder is called, `dist` and `build` included. Left out
 are declaration files (`.d.ts`), `node_modules`, and minified JavaScript: `.min.js`, and a `.js`, `.mjs` or `.cjs`
-file whose lines average more than 110 bytes with under a tenth of its bytes whitespace, such as a bundler's
+file, or a program without an ending, whose lines average more than 110 bytes with under a tenth of its bytes whitespace, such as a bundler's
 `assets/index-<hash>.js` committed next to its source. Its names are the minifier's.
 
 Tests add build time. To leave them out, pass `--exclude '__tests__/' --exclude '*.test.*' --exclude '*.spec.*'`, or put those

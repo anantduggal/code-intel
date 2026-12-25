@@ -13,11 +13,12 @@ from collections import Counter
 import pytest
 from click.testing import CliRunner
 
+from code_intel.review import removed_uses
+from code_intel.review.bound_again import lines_bound_again
 from code_intel.review.engine import parse_range, review, review_snapshots
 from code_intel.review.linemap import diff_texts, parse_unified
 from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
 from code_intel.review.py_names import own_nodes
-from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
 
@@ -509,26 +510,86 @@ INNER_GIVEN: dict[str, tuple[str, str, str, bool | str]] = {
 }
 
 
-@pytest.mark.parametrize("use", ["rate(total)", "list(map(rate, [total]))"])
-@pytest.mark.parametrize("more", ["", "  # yes"], ids=["as it was", "edited"])
-@pytest.mark.parametrize("what", INNER_GIVEN)
-def test_a_function_inside_another_is_gone_only_where_nothing_new_gives_its_name(git_repo, what, more, use):
+def _lost_inside(git_repo, what: str, use: str, more: str = "", name: str = "bill", to: str = "app/bill.py") -> tuple[list, list]:
+    """The places told when the function in ``bill`` goes, which is called *name* afterwards and stands in *to*; and those that are lost."""
     top, was, now, lost = INNER_GIVEN[what]
     hid = top == "IMPORT"
     top = "from taxes import rate\n\n\n" if hid else top
     head, inner, rest = INNER[".py"]
     repo = git_repo("given")
-    body = rest.replace("LINE", use)
+    long = "".join(f"    shop.add({n}, x)\n" for n in range(12))  # so that it is still the same one by its lines
+    body = long + rest.replace("LINE", use)
     inner = was.replace("INNER", inner) if "INNER" in was else was + inner
-    for path, text in {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/shop.py": SHOP[".py"], "app/more.py": "LIMIT = 3\n", "app/bill.py": top * hid + head + inner + body}.items():
+    beside = {"app/bill.py": "\n\ndef first(x):\n    return [x, x + 1]\n", "app/other.py": "\n\ndef second(x):\n    return {x: x - 1}\n"}
+    for path, text in {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/shop.py": SHOP[".py"], "app/more.py": "LIMIT = 3\n", **beside, "app/bill.py": top * hid + head + inner + body + beside["app/bill.py"]}.items():
         repo.write(path, text)
     repo.commit("before")
-    text = top + head + now + body.replace("\n", more + "\n") if more else top + head + now + body
-    repo.write("app/bill.py", text)
+    if to == "app/other.py":
+        repo.write("app/bill.py", beside["app/bill.py"].lstrip())
+    elif to != "app/bill.py":
+        repo.git("mv", "app/bill.py", to)
+    text = top + head.replace("bill", name) + now + (body.replace("\n", more + "\n") if more else body)
+    repo.write(to, text + beside.get(to, beside["app/bill.py"]))
     repo.commit("after")
     found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
-    at = ("app/bill.py", text[: text.rindex("rate")].count("\n") + 1)
-    assert [{(e.path, e.line) for e in f.evidence} for f in found] == [{at}] * (use == "rate(total)" if lost == CALLED else bool(lost))
+    at = (to, text[: text.rindex("rate")].count("\n") + 1)
+    return [{(e.path, e.line) for e in f.evidence} for f in found], [{at}] * (use == "rate(total)" if lost == CALLED else bool(lost))
+
+
+@pytest.mark.parametrize("use", ["rate(total)", "list(map(rate, [total]))"])
+@pytest.mark.parametrize("more", ["", "  # yes"], ids=["as it was", "edited"])
+@pytest.mark.parametrize("what", INNER_GIVEN)
+def test_a_function_inside_another_is_gone_only_where_nothing_new_gives_its_name(git_repo, what, more, use):
+    told, lost = _lost_inside(git_repo, what, use, more)
+    assert told == lost
+
+
+@pytest.mark.parametrize(
+    ("name", "to"),
+    [("invoice", "app/bill.py"), ("bill", "app/other.py"), ("bill", "app/invoice.py"), ("invoice", "app/invoice.py")],
+    ids=["renamed", "moved to another file", "its file renamed", "both renamed"],
+)
+@pytest.mark.parametrize("what", INNER_GIVEN)
+def test_so_it_is_where_the_function_around_it_goes_elsewhere(git_repo, what, name, to):
+    told, lost = _lost_inside(git_repo, what, "rate(total)", name=name, to=to)
+    assert told == lost
+
+
+@pytest.mark.parametrize("many", [3, 6])
+def test_what_gives_the_name_now_is_asked_once_for_each_function(git_repo, monkeypatch, many):
+    """Each of the functions of a file loses a helper of the same name: as many questions as functions, and not its square."""
+    asked = []
+    monkeypatch.setattr(removed_uses, "lines_bound_again", lambda module, around, *more: asked.append(around) or lines_bound_again(module, around, *more))
+    before = "".join(f"def deco{n}(f):\n    def wrapper(*a):\n        return f(*a)\n\n    return wrapper\n\n\n" for n in range(many))
+    repo = git_repo("many")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/deco.py", before)
+    repo.commit("before")
+    repo.write("app/deco.py", before.replace("    def wrapper(*a):\n        return f(*a)\n\n", "    wrapper = partial(f)\n").replace("def deco0", "from functools import partial\n\n\ndef deco0"))
+    repo.commit("after")
+    assert _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced") == []
+    assert sorted(asked) == [f"deco{n}" for n in range(many)]
+
+
+DEEP = {  # GONE: what only `inner` can use, which is in what is renamed
+    ".py": ("def bill(x):\n    def inner(z):\nGONE        return rate(z)\n\nLONG    return inner(x)\n", "        def rate(y):\n            return y * 2\n\n"),
+    ".ts": ("export function bill(x: any) {\n  function inner(z: any) {\nGONE    return rate(z)\n  }\nLONG  return inner(x)\n}\n", "    function rate(y: any) {\n      return y * 2\n    }\n"),
+}
+
+
+@pytest.mark.parametrize("name", ["bill", "invoice"], ids=["as it was", "renamed"])
+@pytest.mark.parametrize("ext", DEEP)
+def test_a_user_inside_of_a_function_that_was_renamed_is_told(git_repo, ext, name):
+    text, gone = DEEP[ext]
+    text = text.replace("LONG", "".join(f"  {'  ' * (ext == '.py')}x.add({n})\n" for n in range(12)))
+    repo = git_repo("deep")
+    for path, what in {"pyproject.toml": PYPROJECT, "tsconfig.json": "{}\n", f"app/bill{ext}": text.replace("GONE", gone)}.items():
+        repo.write(path, what)
+    repo.commit("before")
+    repo.write(f"app/bill{ext}", text.replace("GONE", "").replace("bill", name))
+    repo.commit("after")
+    (found,) = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert {(e.path, e.line) for e in found.evidence} == {(f"app/bill{ext}", 3)}
 
 
 HOOK = "export function useShop() {\n  const items: number[] = []\n  function other(x: number) { items.push(x) }\n  REMOVED\n  return { other, rate }\n}\n"
@@ -1950,7 +2011,6 @@ def test_blast_radius_counts_every_selected_test_not_the_five_it_lists(shop):
     report = review(shop.path, "HEAD~1..HEAD")
     [quote] = [c for c in report.changed if c.name == "quote"]
     assert len(quote.tests) == 5 and quote.tests_selected == 7
-    assert "7 test(s)" in render_text(report)
 
 
 def test_constructor_signature_change(shop):

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from pipeline.languages.base import BaseLanguagePlugin
@@ -18,6 +19,12 @@ class TypeScriptPlugin(BaseLanguagePlugin):
     id = "typescript"
     display_name = "TypeScript / JavaScript"
     extensions = frozenset(_TS_EXTENSIONS)
+    # Node reads a file without an ending as it reads ``.js``, by the next package.json (nodejs.org/api/packages.html, "Syntax detection"), and
+    # zx as ``.mjs`` (google.github.io/zx/cli, "No extensions"). The others are there to run TypeScript. ``nodejs`` is Debian's name.
+    programs = MappingProxyType(
+        {"node": ".js", "nodejs": ".js", "zx": ".mjs"}
+        | dict.fromkeys(("deno", "bun", "tsx", "ts-node", "ts-node-cwd", "ts-node-esm", "ts-node-script", "ts-node-transpile-only"), ".ts")
+    )
     # L3: calls inside function bodies are traced (ts_calls.py). Against the TypeScript compiler on TanStack query
     # v5.62.0: fn->fn recall 0.978 at precision 1.000 (decisions/0050).
     maturity = "L3"

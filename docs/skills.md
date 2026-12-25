@@ -36,8 +36,8 @@ first look at the code. An issue or stack trace gets a one-line method instead (
 around the hits, `code-intel where` for a name Grep cannot place): a localize procedure cost tokens and changed
 nothing on 50 localization tasks, so the pack no longer has one. Behind each procedure stand five rules:
 
-1. A caller list is complete only when `code-intel sites` prints `Open: 0`, or when every open line has been read
-   and decided.
+1. A caller list is complete when the answer says so (`Whole` from `impact`, `Open: 0` from `sites`), or when every line that it leaves
+   open has been read and decided. The names in an answer of `impact` are not looked up again: it has followed them, to the depth that was asked for.
 2. A call inside a nested function belongs to the nested function.
 3. Literal text (an error message, a string, a config key) is found with plain Grep.
 4. When the graph, grep and the source disagree, the source file wins, and the disagreement is reported.
@@ -114,6 +114,9 @@ outside git). Every hit lands in exactly one class:
 A Python hit is credited to its innermost def, read from the source, so a call inside a nested function names
 `outer.inner`. Import aliases (`import x as y`) are searched too. The last line gives the number of open lines
 (unresolved calls, references, name strings and graph-only edges). Only `Open: 0` calls the caller list complete.
+
+With `--name` a plain word is asked for, so each line that has it is printed, the calls under the symbol that each one reaches. A section shows 40
+lines, one of prose 8; the last line says how many are not listed, and which `--limit` lists them.
 
 A use is closed only when the graph or the text settles it. A code file the graph lacks (written since the build, or
 excluded from it) is read as code, so its uses are open, and a note names it. A module-level caller is listed as

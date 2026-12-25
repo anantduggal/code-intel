@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from code_intel.constants import NodeKind
@@ -51,7 +52,8 @@ class RepoCtx:
     said: Mapping[str, Answers] = field(default_factory=dict)  # by language, what a checker was asked before in this run: of all files
     # In an update, for a language of which all phases run again: its source files that changed, with those of the languages it
     # shares code with, and their part of the stored graph (one link per pair of symbols) with what they ``kept``. A phase may
-    # put nodes and links in again from there. None in a build, and when a file changed that says how all others are read.
+    # put nodes and links in again from there. None in a build, and when a file changed that says how all others are read, unless the
+    # language asks such files again by itself (``asks_settings_again``).
     changed: ChangedFileSet | None = None
     before: KnowledgeGraph | None = None
     workspace_root: Path | None = None  # root repository, which repo-level stages read (git history, AGENTS.md)
@@ -74,12 +76,16 @@ class LanguagePlugin(Protocol):
     id: str
     display_name: str
     extensions: frozenset[str]
-    programs: frozenset[str]  # that run a file of this language without an ending, as its first line names them, without a version
+    # What runs a file of this language without an ending, as its first line names it, without a version; and the ending that says the same.
+    programs: Mapping[str, str]
     maturity: Maturity
     shares_code_with: frozenset[str]  # the ids of the languages that its code can use without a binding, and that can use it
-    # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was
-    # measured under 2 s on a large project, not merely where there is an update file by file.
+    # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was measured, and
+    # takes no longer than in the languages that say yes on a project of the same size.
     quick_update: bool
+    # A file beside its sources that its phases look for (``go.mod``) may change, and what the last build kept still serves: in each run
+    # they ask all such files again, and take over only what depends on answers that are the same.
+    asks_settings_again: bool
     heritage_phase: str  # the phase that adds its EXTENDS and IMPLEMENTS
 
     def available(self) -> bool:
@@ -122,10 +128,11 @@ class BaseLanguagePlugin:
     id = ""
     display_name = ""
     extensions: frozenset[str] = frozenset()
-    programs: frozenset[str] = frozenset()
+    programs: Mapping[str, str] = MappingProxyType({})
     maturity: Maturity = "L0"
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False
+    asks_settings_again = False
     heritage_phase: str = "parse"
     grammar_module: str | None = None
     import_statements: frozenset[str] = frozenset()  # what the grammar calls the statements that bring names into a file

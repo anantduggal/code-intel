@@ -35,7 +35,7 @@ from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.agent_guides import folder_purposes
 from pipeline.config_paths import config_paths
-from pipeline.handed_over import handed_over
+from pipeline.handed_over import handed_over, is_module
 from pipeline.languages.of_file import is_python
 from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
@@ -46,8 +46,8 @@ from pipeline.package_names import pyproject, read_small, table
 from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
-from pipeline.test_paths import is_test_path
-from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.test_paths import is_test_path, is_test_place
+from pipeline.ts_file_walker import is_ts
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
 
@@ -134,7 +134,7 @@ def _in_test_code(node: Node) -> bool:
 
 def _is_test_site(node: Node) -> bool:
     """Whether a use from *node* is a test's: test code, or a helper in a test folder."""
-    return _in_test_code(node) or "/test_" in node.file_path or "/tests/" in node.file_path
+    return _in_test_code(node) or is_test_place(node.file_path)
 
 
 def _classify_test(node: Node, graph: KnowledgeGraph) -> str | None:
@@ -627,15 +627,15 @@ def _framework_roots(
     graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node], roots: Sequence[tuple[str, Path]]
 ) -> tuple[dict[str, str], frozenset[str]]:
     """The framework plug-ins' roots among the symbols, and the classes they claim by a base or a route. A user's
-    ``[dead_code] alive_patterns`` (the config plug-in) keeps a class without saying which of its methods run, so it
-    claims none."""
+    ``[dead_code] alive_patterns`` (the config plug-in) or a path in a settings file keeps a class without saying which of its
+    methods run, so neither claims one."""
     from pipeline.frameworks.stage import framework_alive_roots
 
     alive = {nid: r for nid, r in framework_alive_roots(graph, repo_path, roots).items() if nid in symbol_by_id}
     claimed = frozenset(
         nid
         for nid, reason in alive.items()
-        if symbol_by_id[nid].kind == NodeKind.CLASS and not reason.startswith("alive_framework: config:")
+        if symbol_by_id[nid].kind == NodeKind.CLASS and not reason.startswith(("alive_framework: config:", "alive_framework: settings:"))
     )
     return alive, claimed
 
@@ -875,7 +875,7 @@ def _named_by_modules(
 ) -> dict[str, list[tuple[str, int]]]:
     """Name -> where a JavaScript or TypeScript module may name a function that a script defines for all files of the page. A module's
     ``name_reads`` leave out what it neither defines nor imports; this is asked for a candidate in a script only, so hardly ever."""
-    files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and Path(n.file_path).suffix in _TS_EXTENSIONS]
+    files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and is_ts(n)]
     scripts = {n.file_path for n in files if (n.metadata or {}).get("script")}
     wanted = {symbol_by_id[nid].name for nid in dead_candidates if symbol_by_id[nid].file_path in scripts}
     found: dict[str, list[tuple[str, int]]] = defaultdict(list)
@@ -2036,7 +2036,7 @@ def detect_dead_code(
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
     loaded, perhaps_loaded = loaded_exports(graph)
-    sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE]
+    sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE and is_module(node)]
     given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
     perhaps_loaded = perhaps_given | perhaps_loaded
     for loader, targets in loaded.items():

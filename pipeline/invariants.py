@@ -27,7 +27,7 @@ from code_intel.graph import KnowledgeGraph
 # "test_client": a test's request to the route handler it names (pipeline/frameworks/test_clients.py).
 # "request": a frontend's HTTP request to the handler of the route it reaches (pipeline/api_client_mapper.py).
 # "unwrap": a call past a decorator, through __wrapped__ or inspect.unwrap (pipeline/frameworks/wrapped_calls.py).
-# "constructor_init": a constructed class to the __init__ it runs (pipeline/call_tracer.py, _add_constructor_inits).
+# "constructor_init": a constructed class to each method that making it runs (pipeline/call_tracer.py, _add_constructor_inits).
 # "checker": what the language's own type checker says (pipeline/checker.py).
 # "fixture": a test to the fixtures that pytest runs for it (pipeline/py_fixtures.py).
 # "used_on_value": the classes that have everything the code uses on a value without a type (pipeline/used_values.py).

@@ -52,9 +52,14 @@ def parse_go(grammar: Grammar, source: bytes) -> Tree:
     (Go spec, "Allocation"), but the grammar reads only a type there, as in ``make``, whose name a local function may have:
     a call it cannot read is read as one of a function with a name as long. A method has type parameters of its own since Go 1.27 ("Method declarations"): it is read without them, and
     :func:`own_type_parameters` gives them."""
+    return _as_read(grammar, source)[0]
+
+
+def _as_read(grammar: Grammar, source: bytes) -> tuple[Tree, bytes]:
+    """The tree of :func:`parse_go`, and the text that it was made from."""
     tree = grammar.parse(source)
     if not tree.root_node.has_error:
-        return tree
+        return tree, source
     read = source
     for start, end in _own_type_parameters(source):
         read = read[:start] + re.sub(rb"[^\n]", b" ", read[start:end]) + read[end:]
@@ -63,7 +68,7 @@ def parse_go(grammar: Grammar, source: bytes) -> Tree:
         as_function = b"_" + call[1:]
         if _fails(grammar, call) and not _fails(grammar, as_function):
             read = read[:start] + as_function + read[end:]
-    return tree if read == source else grammar.parse(read)
+    return (tree, source) if read == source else (grammar.parse(read), read)
 
 
 # What looks like the body of a function, as gofmt sets it, from the line after its brace; `)` ends a long signature.
@@ -100,20 +105,25 @@ def declarations(grammar: Grammar, source: bytes, *, own: bool) -> Tree:
     The patterns only propose what may go: of `func rows() []struct {` they take the fields for a body. The tree says whether a blank stands in
     a block. The text before it is the same, so the brace before it opens that block in the whole file, too, and what is left out closes
     all that it opens, so the brace after it is the one that ends the block. Where the rest cannot be read, the whole file is."""
+    return outlined(grammar, source, own=own)[0]
+
+
+def outlined(grammar: Grammar, source: bytes, *, own: bool) -> tuple[Tree, bytes]:
+    """The tree of :func:`declarations`, and the text that it was made from: as long as ``source``, with each thing where it stands there."""
     gone: list[Span] = []
     for m in _MAY_GO.finditer(source):
         if (kind := m.lastgroup) is not None and (text_of := m[kind]).strip():
             if (_closes_all(text_of) and not (own and _declares(text_of))) if kind == "block" else not own:
                 gone.append((*m.span(kind), kind))
     while gone:
-        root = (tree := grammar.parse(_blanked(source, gone))).root_node
+        root = (tree := grammar.parse(read := _blanked(source, gone))).root_node
         if root.has_error:
             break
         sure = [span for span in gone if (at := root.named_descendant_for_byte_range(*span[:2])) is not None and at.type == span[2]]
         if len(sure) == len(gone):
-            return tree
+            return tree, read
         gone = sure
-    return parse_go(grammar, source)
+    return _as_read(grammar, source)
 
 
 def _blanked(source: bytes, spans: list[Span]) -> bytes:

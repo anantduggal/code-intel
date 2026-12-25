@@ -1,0 +1,2 @@
+In Python, what a def under a decorator of the project gives is certain only where the decorator hands it on. The same source has fewer certain
+call links.

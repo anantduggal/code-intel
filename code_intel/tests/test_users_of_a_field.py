@@ -100,7 +100,11 @@ func rated() int { return Rate }
 """,
     "go.mod": "module shop\n\ngo 1.21\n",
 }
-CART_PY = {("Cart.pay", "WRITES", (6, 8), ("4", "+= 1")), ("Cart.pay", "READS", (7, 8, 9), ()), ("check", "READS", (23,), ())}
+CART_PY = {
+    ("Cart.pay", "WRITES", (6, 8), ("4", "+= 1")),
+    ("Cart.pay", "READS", (7, 8, 9), ()),
+    ("check", "READS", (23, 23), ()),
+}  # ``cart.total + bill.total``
 CART_GO = {
     ("pay", "WRITES", (18,), ("4",)),
     ("pay", "READS", (19,), ()),

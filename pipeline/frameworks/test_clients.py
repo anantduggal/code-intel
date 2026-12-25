@@ -40,19 +40,14 @@ from urllib.parse import urlsplit
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.dead_code import is_test_path
-from pipeline.frameworks import pyast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import PyIndex, py_index
+from pipeline.frameworks.pynotes import PATH_DEPTH, Said
 from pipeline.frameworks.route_match import ANY, Route, RouteTable, path_parts
 from pipeline.languages.of_file import is_python
 
 TIER = "test_client"
-_VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
-_CLIENT_MAKERS = frozenset({"TestClient", "AsyncClient", "Client", "APIClient", "test_client"})
-_BY_NAME = frozenset({"reverse", "reverse_lazy", "url_for", "url_path_for"})  # a path built from a route name
 _TEST_HOSTS = frozenset({"testserver", "test", "localhost", "127.0.0.1"})
-_REQUEST = re.compile(rb"\.(?:get|post|put|patch|delete|head|options)\(")
 _MAX_HANDLERS = 3
 
 
@@ -70,20 +65,12 @@ def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
     if not routes:
         return 0
     idx, added, table = py_index(ctx), 0, RouteTable(routes)
-    for fp, root in _requesting_files(ctx, idx):
-        for edge in _TestFile(ctx, idx, fp, root, table).edges():
+    for fp in ctx.files("python"):
+        requests = idx.web(fp, "requests")
+        for edge in _TestFile(ctx, idx, fp, table).edges(requests) if requests else ():
             graph.add_edge(edge)
             added += 1
     return added
-
-
-def _requesting_files(ctx: FrameworkCtx, idx: PyIndex) -> Iterator[tuple[str, Any]]:
-    """(file, parse tree) of each test file that may make a test-client request, by a byte scan before any parse."""
-    for fp in ctx.files("python"):
-        src = ctx.source(fp) if is_test_path(fp) else None
-        root = idx.tree(fp) if src and b"lient" in src and _REQUEST.search(src) else None
-        if root is not None:
-            yield fp, root
 
 
 def _routes(graph: KnowledgeGraph) -> list[_Route]:
@@ -111,73 +98,29 @@ def _names(ep: Node, handler: Node) -> frozenset[str]:
 class _TestFile:
     """One test file's requests, each tied to the test function or method that makes it."""
 
-    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, fp: str, root: Any, table: RouteTable[_Route]) -> None:
-        self.ctx, self.idx, self.fp, self.root, self.table = ctx, idx, fp, root, table
-        self.defs = [d for d in pyast.iter_definitions(self.root) if d.kind == "function"]
+    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, fp: str, table: RouteTable[_Route]) -> None:
+        self.ctx, self.idx, self.fp, self.table = ctx, idx, fp, table
         self._imported: set[str] | None = None
 
-    def edges(self) -> Iterator[Edge]:
+    def edges(self, requests: list[Any]) -> Iterator[Edge]:
         seen: set[tuple[str, str]] = set()
-        for node in pyast.walk(self.root, frozenset({"call"})):
-            request = self._request(node)
-            owner = self._owner(node) if request is not None else None
-            if request is None or owner is None:
+        for method, said, named, test, line, arguments in requests:
+            path = self._path(said)
+            name = self.idx.const_str(self.fp, named) if path is None else None
+            owner = self.ctx.symbol(self.fp, test) if path is not None or name is not None else None
+            if owner is None:
                 continue
-            method, path, name = request
             handlers = self._handlers(method, path, name)
             asked = path.replace(ANY, "{}") if path is not None else f"name {name}"
             for handler in handlers:
                 if (owner.id, handler) not in seen:
                     seen.add((owner.id, handler))
-                    yield _edge(owner.id, handler, node, f"{method} {asked}", len(handlers))
+                    yield _edge(owner.id, handler, line, arguments, f"{method} {asked}", len(handlers))
 
-    def _request(self, node: Any) -> tuple[str, str | None, str | None] | None:
-        """(METHOD, path, route name) of a test-client request, one of the two known; None for any other call."""
-        fn = node.child_by_field_name("function")
-        call = pyast.as_call(node)
-        if call is None or fn is None or fn.type != "attribute":
-            return None
-        verb = pyast.txt(fn.child_by_field_name("attribute"))
-        if verb not in _VERBS or not self._is_client(fn.child_by_field_name("object"), node):
-            return None
-        arg = call.arg(0, "url") or call.kwargs.get("path")
-        path = self._path(arg, node)
-        name = self._route_name(arg, node, 3) if path is None else None
-        return (verb.upper(), path, name) if path is not None or name is not None else None
-
-    def _route_name(self, node: Any, at: Any, depth: int) -> str | None:
-        """The route name a request's path is built from (``reverse("orders:detail")``), directly or through a
-        local name."""
-        if node is None or depth < 0:
-            return None
-        if node.type == "identifier":
-            return self._route_name(self._local_value(pyast.txt(node), at), at, depth - 1)
-        call = pyast.as_call(node)
-        if call is None or (call.func or "").rsplit(".", 1)[-1] not in _BY_NAME:
-            return None
-        return self.idx.const_str(self.fp, call.arg(0, "viewname"))
-
-    def _is_client(self, receiver: Any, at: Any) -> bool:
-        if receiver is None:
-            return False
-        made = pyast.as_call(receiver)
-        if made is not None:
-            return (made.func or "").rsplit(".", 1)[-1] in _CLIENT_MAKERS
-        name = pyast.dotted(receiver)
-        return name is not None and ("client" in name.rsplit(".", 1)[-1].lower() or name in self._client_names(at))
-
-    def _client_names(self, at: Any) -> set[str]:
-        """Names bound to a new test client in the function around *at* (``with TestClient(app) as c``) or at
-        module level."""
-        scope = self._enclosing_def(at)
-        found = list(_bindings(scope.node)) if scope is not None else []
-        found += [(name, value) for name, value, _ in pyast.module_assignments(self.root)]
-        return {name for name, value in found if (pyast.as_call(value) is not None and self._is_client(value, at))}
-
-    def _path(self, arg: Any, at: Any) -> str | None:
+    def _path(self, said: Said) -> str | None:
         """The path a request names, with ANY for each part the test computes; None when it is no path of this
         app (another host, or nothing readable before the first segment)."""
-        text = self._template(arg, at, 3)
+        text = self._template(said, PATH_DEPTH)
         if text is not None and text.startswith(("http://", "https://")):
             url = urlsplit(text)
             text = (url.path or "/") if url.hostname in _TEST_HOSTS else None
@@ -186,50 +129,17 @@ class _TestFile:
         parts = path_parts(text)
         return text if not parts or any(ANY not in p for p in parts) else None
 
-    def _template(self, node: Any, at: Any, depth: int) -> str | None:
-        if node is None or depth < 0:
+    def _template(self, said: Said, depth: int) -> str | None:
+        if said is None or depth < 0:
             return None
-        known = self.idx.const_str(self.fp, node)
+        known = self.idx.const_str(self.fp, said)
         if known is not None:
             return known
-        read = {"string": self._fstring, "binary_operator": self._concat, "identifier": self._named}.get(node.type)
-        return read(node, at, depth) if read is not None else None
-
-    def _fstring(self, node: Any, at: Any, depth: int) -> str:
-        """An f-string with a part the test computes."""
-        return "".join(self._piece(c) for c in node.children if c.type in ("string_content", "interpolation"))
-
-    def _concat(self, node: Any, at: Any, depth: int) -> str | None:
-        """``"/orders/" + str(order_id)``."""
-        if pyast.txt(node.child_by_field_name("operator")) != "+":
-            return None
-        left = self._template(node.child_by_field_name("left"), at, depth - 1)
-        right = self._template(node.child_by_field_name("right"), at, depth - 1)
-        return (left or ANY) + (right or ANY)
-
-    def _named(self, node: Any, at: Any, depth: int) -> str | None:
-        """A local name: the value assigned to it earlier in the function."""
-        return self._template(self._local_value(pyast.txt(node), at), at, depth - 1)
-
-    def _piece(self, child: Any) -> str:
-        if child.type == "string_content":
-            return pyast.txt(child)
-        expr = next((c for c in child.named_children if c.type not in ("format_specifier", "type_conversion")), None)
-        return self.idx.const_str(self.fp, expr) or ANY
-
-    def _local_value(self, name: str, at: Any) -> Any | None:
-        """The value last assigned to *name* in the function around *at*, before *at*."""
-        scope = self._enclosing_def(at)
-        values = [v for n, v in _bindings(scope.node) if n == name and v.end_byte <= at.start_byte] if scope else []
-        return values[-1] if values else None
-
-    def _enclosing_def(self, at: Any) -> pyast.Definition | None:
-        """The innermost function or method the parser indexed that holds *at*."""
-        return pyast.innermost(self.defs, at)
-
-    def _owner(self, at: Any) -> Node | None:
-        scope = self._enclosing_def(at)
-        return self.ctx.symbol(self.fp, scope.local) if scope is not None else None
+        if said[0] == "format":  # an f-string with a part the test computes
+            return "".join(part if isinstance(part, str) else self.idx.const_str(self.fp, part) or ANY for part in said[1])
+        if said[0] == "+":  # ``"/orders/" + str(order_id)``
+            return "".join(self._template(side, depth - 1) or ANY for side in said[1:])
+        return self._template(said[2], depth - 1) if said[0] == "name" and len(said) > 2 else None
 
     def _handlers(self, method: str, path: str | None, name: str | None) -> list[str]:
         """The handlers the best-fitting routes name (see the module doc)."""
@@ -259,24 +169,7 @@ def _by_name(routes: list[_Route], method: str, name: str) -> list[_Route]:
     return []
 
 
-def _bindings(node: Any) -> Iterator[tuple[str, Any]]:
-    """(name, value) for each ``name = value`` and ``with value as name`` in *node*, nested ones too."""
-    for n in pyast.walk(node, frozenset({"assignment", "as_pattern"})):
-        target, value = _bound(n)
-        if target is not None and target.type == "identifier" and value is not None:
-            yield pyast.txt(target), value
-
-
-def _bound(node: Any) -> tuple[Any | None, Any | None]:
-    if node.type == "assignment":
-        return node.child_by_field_name("left"), node.child_by_field_name("right")
-    alias = node.child_by_field_name("alias")
-    target = next((c for c in alias.named_children), None) if alias is not None else None
-    return target, next((c for c in node.named_children if c is not alias), None)
-
-
-def _edge(test: str, handler: str, call: Any, request: str, candidates: int) -> Edge:
-    line = call.start_point[0] + 1
+def _edge(test: str, handler: str, line: int, arguments: int, request: str, candidates: int) -> Edge:
     return Edge(
         source_id=test,
         target_id=handler,
@@ -288,7 +181,7 @@ def _edge(test: str, handler: str, call: Any, request: str, candidates: int) -> 
             "resolution_tier": TIER,
             "call_type": TIER,
             "is_method": True,
-            "arg_count": len(call.child_by_field_name("arguments").named_children),
+            "arg_count": arguments,
             "request": request,
         },
     )

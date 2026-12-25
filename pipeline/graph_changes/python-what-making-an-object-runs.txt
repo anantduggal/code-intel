@@ -1,0 +1,1 @@
+Making an object of a Python class leads to its `__new__` and, of a dataclass, to its `__post_init__`, no longer to `__init__` alone; that of an `Enum` leads to none.
