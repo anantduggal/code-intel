@@ -171,6 +171,44 @@ def test_a_declaration_of_the_library_is_written_on_one_line(tmp_path: Path) -> 
     }
 
 
+def test_each_variable_of_the_library_has_its_type(tmp_path: Path) -> None:
+    """Whatever gives it: what another package makes, one that no module can import, a method of another variable, a constant."""
+    (tmp_path / "VERSION").write_text("go1.99\n")
+    far = [
+        "package far",
+        'import ("errors"; "far/internal")',
+        "var ErrOne = errors.New(`one`)",
+        "var ErrTwo = internal.ErrTwo",
+        "var Raw = Plain.With('=')",
+        "var Plain = make1()",
+        "var Bytes = []byte(`x`)",
+        "var Usage = func(code int) { Plain.With('x') }",
+        "var Made = errors.Make()",  # a type that needs its package's name: not said rather than said wrongly
+        "type Coding struct{}",
+        "func make1() (c *Coding) { return nil }",
+        "func (c *Coding) With(pad rune) *Coding { return c }",
+    ]
+    errors = "package errors\ntype Kind struct{}\nfunc New(text string) error { return nil }\nfunc Make() *Kind { return nil }\n"
+    files = {
+        "far/far.go": "\n".join(far),
+        "far/in_unix.go": "//go:build unix\n\npackage far\nvar In = 0\n",
+        "far/in_windows.go": "package far\nvar In = make1()\n",
+        "far/internal/two.go": 'package internal\nimport "errors"\nvar ErrTwo = errors.New("two")\n',
+        "errors/errors.go": errors,
+    }
+    for path, source in files.items():
+        (tmp_path / "src" / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "src" / path).write_text(source)
+    packages = read_release(tmp_path)["packages"]
+    found = {condition: [line for line in lines.splitlines() if line.startswith("var ")] for condition, lines in packages["far"].items()}
+    assert found == {
+        "": ["var Bytes []byte", "var ErrOne error", "var ErrTwo error", "var Plain *Coding", "var Raw *Coding", "var Usage func(int)"],
+        "unix": ["var In int"],
+        "windows": ["var In *Coding"],
+    }
+    assert packages.keys() == {"far", "errors"}
+
+
 def test_a_struct_that_each_system_has_with_other_numbers_is_written_once(tmp_path: Path) -> None:
     (tmp_path / "VERSION").write_text("go1.99\n")
     folder = tmp_path / "src" / "far"

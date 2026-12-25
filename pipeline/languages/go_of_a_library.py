@@ -7,12 +7,12 @@ that the project itself declares: name -> whose it is, how, and where it stands 
 A word is noted only where no code of the project can run there or be meant:
 
 - "fixed": a type or a function of a library's package (`http.Header`), and a method of a value whose type is a library's concrete one;
-- "interface": a method of a library's interface, or of `error`: with it stand the methods of the project that can run there, those of a type
-  that fits the interface (:func:`with_what_can_run`). For any other symbol of that name the word is settled;
+- "interface": a method of a library's interface, or of `error`: with it stand the methods of the project that can run there, those with its
+  signature (:func:`with_what_can_run`). For any other symbol of that name the word is settled;
 - "holder": a library's field or variable that can hold a function of the project (`req.GetBody = body`, `flag.Usage = usage`), so the
   reader has to know whether somebody hands on the one that is asked for. One of another type than a function is "fixed".
 
-Where the type is not known, nothing is noted.
+Where the type is not known, nothing is noted, nor where it is not known that the package is a library's.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 #: File node metadata: {name: [[whose, "fixed", "holder" or "interface", [[line, column], ...]], ...]}, for "interface" with the ids
 #: of the methods that can run there behind the places, if any can
 NOTES = "of_a_library"
+NOTED_IN = ".go"  # the files that can have them
 Notes = dict[str, list[list[Any]]]
 _LAST = {"selector_expression": ("operand", "field"), "qualified_type": ("package", "name")}
 
@@ -90,7 +91,7 @@ class OfALibrary:
         return made_of is None or isinstance(made_of, FuncOf)
 
     def _is_outside(self, package: str) -> bool:
-        return package not in ("", TYPE_PARAMETER) and not any(path in self.p._packages for path in package.split("|"))
+        return package not in ("", TYPE_PARAMETER) and all(map(self.p.is_of_a_library, package.split("|")))
 
     def _whose(self, t: GoType | None, name: str) -> tuple[str, str, str] | None:
         """The type that has the name, the name, and how; None where that can be the project's own, or is not known."""
@@ -132,7 +133,7 @@ class OfALibrary:
 
 def with_what_can_run(notes: Iterable[Notes], of_an_interface: Callable[[TypeRef, str], list[str]]) -> Iterator[Notes]:
     """The notes with the methods of the project that can run at each interface's method today behind its places. For the notes of all files,
-    also of those that an update took over: a type that has nothing to do with a file can come to fit."""
+    also of those that an update took over: a method that has nothing to do with a file can come to fit."""
     known: dict[str, list[list[str]]] = {}
 
     def run(whose: str) -> list[list[str]]:

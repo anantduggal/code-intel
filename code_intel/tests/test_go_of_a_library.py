@@ -136,6 +136,80 @@ def test_so_can_a_variable_of_its_package(tmp_path: Path, line: str, is_open: bo
     assert ("flag.Usage()" in open_lines(said)) == is_open and ("flag.Usage 1" in not_it(said)) != is_open
 
 
+CLOSER = """
+    package shop
+    import "io"
+    type closer struct{}
+    func (closer) %s { panic("") }
+    type shut interface{ Close() error }
+    type named struct{ io.Reader; io.Closer }
+    type ours struct{ io.Reader; shut }
+    func Run(rc io.ReadCloser, p []byte) {
+        rc.Close()
+        rc.Read(p)
+    }
+    """
+
+
+@pytest.mark.parametrize(
+    ("value", "method"),
+    [
+        ("struct{ io.Reader; closer }{r, closer{}}", "Close() error"),
+        ("&struct{ io.Reader; *closer }{r, &closer{}}", "Close() error"),
+        ("named{r, closer{}}", "Close() error"),
+        ("ours{r, closer{}}", "Close() error"),
+        ("io.NopCloser(closer{})", "Read(p []byte) (int, error)"),  # the struct is the library's own
+    ],
+    ids=["in place", "in place, by a pointer", "of two library interfaces", "with one of the project", "made by the library"],
+)
+def test_a_struct_around_it_has_the_other_methods(tmp_path: Path, value: str, method: str) -> None:
+    """`closer` alone is no `io.ReadCloser`, and its method runs all the same."""
+    name = method.partition("(")[0]
+    use = f'package shop\nimport "io"\nfunc Use(r io.Reader) {{ Run({value}, nil) }}\n'
+    said = answer(tmp_path, f"closer.{name}", closer=CLOSER % method, use=use)
+    assert any(f"rc.{name}(" in line for line in open_lines(said)) and "io.ReadCloser" not in not_it(said)
+
+
+def test_a_signature_that_is_not_known_whole_can_be_the_one(tmp_path: Path) -> None:
+    """Neither `go-a` nor `go-b` is on this machine, so nothing says which of them is called `alpha`."""
+    files = {
+        "vendor/modules.txt": "# example.net/lib v1.0.0\n## explicit\nexample.net/lib\n",
+        "vendor/example.net/lib/lib.go": 'package lib\nimport alpha "example.net/go-a"\ntype Doer interface{ Do(x alpha.T); Rest() }\n',
+        "mine.go": 'package shop\nimport (\n"example.net/go-a"\n"example.net/go-b"\n)\ntype Mine struct{}\nfunc (Mine) Do(x alpha.T) {}\nvar _ beta.T\n',
+        "other.go": "package shop\ntype Other struct{}\nfunc (Other) Do(n int) {}\n",
+        "use.go": 'package shop\nimport "example.net/lib"\nfunc Use(d lib.Doer) { d.Do(nil) }\n',
+    }
+    graph = link_module(tmp_path, files, needs="require example.net/lib v1.0.0")
+    node = graph.get_node("use.go:use.go:File")
+    assert node is not None and (node.metadata or {}).get(NOTES) == {
+        "Do": [["example.net/lib.Doer.Do", "interface", [[3, 25]], ["mine.go:Mine.Do:Method"]]]
+    }
+
+
+@pytest.mark.parametrize("is_named", [True, False])
+def test_a_package_that_is_not_found_is_a_librarys_only_where_a_go_mod_names_it(tmp_path: Path, is_named: bool) -> None:
+    """In a folder of a GOPATH the path of an own package leads nowhere, and so does that of code which is still to be generated."""
+    use = 'package shop\nimport "example.net/shop/cart"\nfunc Use() { cart.Header() }\n'
+    needs = "require example.net/shop v1.0.0" if is_named else ""
+    graph = link_module(tmp_path, {"cart/cart.go": "package cart\nfunc Header() {}\n", "use.go": use}, needs=needs)
+    node = graph.get_node("use.go:use.go:File")
+    found = (node.metadata or {}).get(NOTES, {}) if node is not None else None
+    assert found == ({"Header": [["example.net/shop/cart.Header", "holder", [[3, 18]]]]} if is_named else {})
+
+
+def test_a_variable_that_holds_an_error_can_hold_no_function(tmp_path: Path) -> None:
+    """`tar.ErrHeader` is made by `errors.New`, in another package: that somebody hands on the project's own changes nothing there."""
+    use = """
+        package shop
+        import "archive/tar"
+        var ErrHeader = tar.ErrHeader
+        func Mine() error { return ErrHeader }
+        func Theirs() error { return tar.ErrHeader }
+        """
+    said = answer(tmp_path, "ErrHeader", use=use)
+    assert "archive/tar.ErrHeader" in not_it(said) and "func Theirs() error { return tar.ErrHeader }" not in open_lines(said)
+
+
 def test_a_type_that_embeds_the_librarys_interface_fits_it(tmp_path: Path) -> None:
     page = """
         package shop
@@ -285,8 +359,11 @@ SHOP = {
     "cart.go": CART,
     "use.go": """
         package shop
-        import "net/http"
-        func Use(w http.ResponseWriter, r *http.Request) { w.Header(); _ = r.Host }
+        import (
+            "example.net/far"
+            "net/http"
+        )
+        func Use(w http.ResponseWriter, r *http.Request) { w.Header(); _ = r.Host; far.Header() }
         """,
 }
 FITS = """
@@ -309,8 +386,9 @@ FITS = """
         {"cart.go": None},
         {"till.go": "package shop\ntype Host struct{}\n"},
         {"use.go": "package shop\nfunc Use() {}\n"},
+        {"go.mod": "module shop\n\ngo 1.24\n\nrequire example.net/far v1.0.0\n"},
     ],
-    ids=["comes to fit", "a name more", "a name less", "the file goes", "a file comes", "the user goes"],
+    ids=["comes to fit", "a name more", "a name less", "the file goes", "a file comes", "the user goes", "go.mod names a library"],
 )
 def test_an_update_notes_what_a_build_does(tmp_path: Path, edit: dict[str, str | None]) -> None:
     updated(tmp_path, SHOP, edit)

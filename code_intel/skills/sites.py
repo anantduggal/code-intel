@@ -54,7 +54,7 @@ from code_intel.skills.source import (
 from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
-from pipeline.languages.go_of_a_library import NOTES
+from pipeline.languages.go_of_a_library import NOTED_IN, NOTES
 from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 
@@ -387,9 +387,11 @@ class _Files:
         paths = sorted(path for path, by_name in found.items() if not by_name.keys().isdisjoint(names))
         spans = _graph_spans(self._adapter, {self.indexed[path] for path in paths if path in self.indexed})
         fields = _fields_of_a_name(self._adapter, {*names, *known})
+        theirs = _words_of_a_library(self._adapter, (self.indexed[path] for path in paths if path in self.indexed), {*names, *known})
         for path in paths:
             stored = self.indexed.get(path, "")
-            yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, fields.get(stored, {})), found[path]
+            file = _File.open(self._root, path, spans.get(stored, []), path in self.indexed, fields.get(stored, {}), theirs.get(stored, {}))
+            yield file, found[path]
 
 
 @dataclass
@@ -495,8 +497,6 @@ class _Edges:
     leads: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # file -> the symbols of the name that its links lead to
     # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
     columns: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
-    # (file, line, column) -> what a word means that belongs to a library, as the build has noted it
-    of_a_library: dict[tuple[str, int, int], _OfALibrary] = field(default_factory=dict)
     handed_on: bool = False  # somebody uses one of them as a value: a library's field or variable can hold it then
     receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
 
@@ -521,10 +521,6 @@ class _Edges:
             places = places_at(confidence, meta)
             for edges in by_name[name]:
                 edges._add(user, callee, places)
-        for name, asked in by_name.items():
-            words = _words_of_a_library(adapter, name, mounts)
-            for edges in asked:
-                edges.of_a_library |= words
 
     def _add(self, user: GraphOnly, callee: str, places: Sequence[Place]) -> None:
         """A link of ``user``, whose line is not known yet, to ``callee``."""
@@ -583,13 +579,9 @@ class _Edges:
             self.receivers[path, line, symbol] = {receiver(m) for m in [m for m in words if m.col in columns] or words}
         return self.receivers[path, line, symbol]
 
-    def belongs_to_a_library(self, m: Match) -> _OfALibrary | None:
-        """What this word of a library is, where it can be nothing that is asked for: not where an interface's method can run it, nor where a
-        field or a variable can hold it."""
-        found = self.of_a_library.get((m.path, m.line, m.col))
-        if found is None or self.asked & found.may_run or (found.how == "holder" and self.handed_on):
-            return None
-        return found
+    def can_be_behind(self, word: _OfALibrary) -> bool:
+        """Whether a word of a library can lead to what is asked for: an interface's method can run it, a field or a variable can hold it."""
+        return bool(self.asked & word.may_run) or (word.how == "holder" and self.handed_on)
 
     def uncovered(self, covered: set[str]) -> list[GraphOnly]:
         """Edges into the target from a def (or, for a module-level edge, a file) that holds no code use of the names."""
@@ -608,17 +600,18 @@ class _OfALibrary(NamedTuple):
     may_run: frozenset[str]  # the project's methods that a call of an interface's method can run
 
 
-def _words_of_a_library(adapter: GraphStore, name: str, mounts: Mounts) -> dict[tuple[str, int, int], _OfALibrary]:
-    """The words of this name that the build has noted as a library's (pipeline/languages/go_of_a_library.py)."""
-    if not name.isidentifier():
-        return {}
-    noted = f"json_extract(metadata, '$.{NOTES}.\"' || :name || '\"')"
-    rows = adapter.query(f"SELECT file_path, {noted} FROM CodeNode WHERE kind = 'File' AND {noted} IS NOT NULL", {"name": name})
-    out = {}
-    for path, found in rows:
-        for whose, how, places, *may_run in json.loads(found):
+def _words_of_a_library(adapter: GraphStore, paths: Iterable[str], names: Collection[str]) -> dict[str, dict[tuple[int, int], _OfALibrary]]:
+    """By file, line and column, the words among these names that the build has noted as a library's
+    (pipeline/languages/go_of_a_library.py). Only the files of the language that has such notes are asked for, each by its own node."""
+    ids = [f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}" for path in paths if path.endswith(NOTED_IN)]
+    out: dict[str, dict[tuple[int, int], _OfALibrary]] = {}
+    asked = f"SELECT file_path, json_extract(metadata, '$.{NOTES}') FROM CodeNode WHERE id {among('ids')}"
+    for path, noted in adapter.query(asked, {"ids": ids}) if ids else ():
+        words = out[path] = {}
+        notes = json.loads(noted) if noted is not None else {}
+        for whose, how, places, *may_run in (each for name in names for each in notes.get(name, ())):
             it = _OfALibrary(f"<library>:{whose}:{NodeKind.EXTERNAL_MODULE}", how, frozenset(*may_run))
-            out |= {(mounts.to_text(path), line, column): it for line, column in places}
+            words.update(((line, column), it) for line, column in places)
     return out
 
 
@@ -651,16 +644,25 @@ class _File:
     view: SourceView
     graph_spans: list[Span]  # the graph's defs in this file
     fields: Mapping[int, Collection[str]]  # the names of the fields that begin on a line, of those that are looked for
+    theirs: Mapping[tuple[int, int], _OfALibrary]  # by line and column, what a word means that belongs to a library
     ending: str = ""  # also of a program without one, by its first line
 
     @classmethod
-    def open(cls, root: Path, path: str, spans: list[Span], indexed: bool, fields: Mapping[int, Collection[str]]) -> _File:
-        """Read the file. ``spans`` and ``fields``: the graph's defs in it, where the graph parsed it (``indexed``)."""
+    def open(
+        cls,
+        root: Path,
+        path: str,
+        spans: list[Span],
+        indexed: bool,
+        fields: Mapping[int, Collection[str]],
+        theirs: Mapping[tuple[int, int], _OfALibrary],
+    ) -> _File:
+        """Read the file. ``spans``, ``fields`` and ``theirs``: what the graph has of it, where it parsed it (``indexed``)."""
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
         view, ending = view_of(root, path, def_starts), suffix(as_file_says(root, path))
-        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, fields, ending)
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, fields, theirs, ending)
 
     def classify(self, matches: list[Match], edges: _Edges, reach: Sequence[Reach]) -> tuple[list[Hit], dict[int, str]]:
         """One hit per (line, class), and by line the graph def around it (or ``file:<path>`` at module level): a code use there can stand for
@@ -692,7 +694,9 @@ class _File:
         if lexical == "definition":
             enclosing = _scope_around_definition(enclosing, m.name)
         nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
-        use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "")
+        use = (
+            _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "", self.theirs.get((m.line, m.col)))
+        )
         if use.cls in OPEN_CLASSES and edges.target and m.name in self.fields.get(m.line, ()) and first_on_line(m):
             use = _Use(
                 "definition"
@@ -721,9 +725,12 @@ class _File:
         return "import" if self.view.imports(m) else ""
 
 
-def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Collection[Match]], outer: str) -> _Use:
+def _code_use(
+    m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Collection[Match]], outer: str, theirs: _OfALibrary | None
+) -> _Use:
     """A call, decoration or other reference, matched to the graph's edges; open for the reader when the graph has no
-    edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it."""
+    edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it. ``theirs``: what the word is
+    where it belongs to a library."""
     shape = use_shape(m)
     res = edges.resolve(m, graph_def, shape, by_line)
     if (
@@ -732,7 +739,7 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
         aside = {reached for reached in res.reached if is_aside(reached)}
         res = res._replace(reached=frozenset(aside), exact=True) if aside and edges.target not in res.reached else res
     to_target = edges.target in res.reached
-    if not (res.exact and res.reached) and (theirs := edges.belongs_to_a_library(m)) is not None:
+    if theirs is not None and not (res.exact and res.reached) and not edges.can_be_behind(theirs):
         return _Use("calls-other" if edges.target else "linked", theirs.symbol, AT_LINE)
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)

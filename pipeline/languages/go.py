@@ -134,6 +134,7 @@ _MAIN = re.compile(rb"^func[ \t]+main[ \t]*\(", re.M)
 _EVERY_BUILD = 2  # see build_rank
 _LONGEST = 1 << 16  # characters of a type without its aliases; of a longer one is not known what it is, so it may fit
 _WORD = re.compile(r"(\.\.\.)?([^\s(),*\[\]]+)")  # a name in a signature, after the dots of a variadic parameter
+_EITHER = re.compile(r"(\.\.\.)?[^\s(),*\[\]|]+(?:\|[^\s(),*\[\]|]+)+")  # a name that one of several packages has (`a|b.Thing`), see GoFile.either
 _GENERATED = re.compile(r"^// Code generated .* DO NOT EDIT\.$", re.M)
 
 
@@ -561,7 +562,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._made_of: dict[tuple[str, str, str | None, int], GoType | None] = {}  # see underlying
         self._from_outside: dict[str, GoPackage | None] = {}  # see package
         self._declared: dict[str, list[tuple[TypeRef, str]]] = {}  # the same, test files included
-        self._embedded_by: dict[TypeRef, list[tuple[TypeRef, bool]]] = {}  # see _embedders
+        self._called: dict[str, list[str]] = {}  # name -> the methods of the project with it, those of interfaces and of tests included
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -1109,6 +1110,7 @@ class GoPlugin(BaseLanguagePlugin):
         # Forward declarations and methods can live in different files. Index the final bindings in
         # package/type order here so dispatch preserves the order of edges from a full scan.
         self._dispatch_by_name.clear()
+        self._called.clear()
         self._unalias_signatures()
         self._unalias_receivers()
         self._selected.clear()  # from here on the types of the packages stay as they are
@@ -1128,7 +1130,7 @@ class GoPlugin(BaseLanguagePlugin):
                         declared[name].append((receiver, method))
                     if concrete and not path.endswith("_test.go"):
                         self._dispatch_by_name[name].append((receiver, method))
-        embedders = self._embedded_by = self._embedders()
+        embedders = self._embedders()
         for methods in (declared, self._dispatch_by_name):
             for name, found in methods.items():
                 found += [
@@ -1808,20 +1810,21 @@ class GoPlugin(BaseLanguagePlugin):
         return list(out)
 
     def may_run(self, interface: TypeRef, name: str) -> list[str]:
-        """The methods of the project that a call of an interface's method can run, also of an interface from outside: those of each type that
-        has all of its methods in some build, those of tests as well. Too many to link (see ``dispatch_targets``)."""
-        asks: dict[str, Signature | None] = {name: None, **self.method_set(interface)}  # not known: with any signature
-        having = [receiver for receiver, _node in self._declared.get(name, ())]
-        for inner, outer in self._embedded_by.items():  # a struct that embeds an interface of the project has its methods
-            if inner.pkg in self._packages and self.is_interface(inner) and name in self.method_set(inner):
-                having += (receiver for receiver, _in_tests in outer)
-        out: dict[str, None] = {}
-        for receiver in dict.fromkeys(having):
-            methods = self._in_one_build(receiver, asks, self._there(interface))
-            if methods is not None:
-                nodes = (hit.node for _candidate, hit in self._candidates(receiver, name)[0])
-                out.update(dict.fromkeys([*methods.get(name, ()), *(node for node in nodes if node in self._of_interfaces)]))
-        return list(out)
+        """The methods of the project that a call of a library's interface can run: each with this name whose signature fits. Whether its type
+        has the other methods as well does not count, since the value can be a struct that embeds it beside something that has them: one
+        written in place, or one that the library makes (`io.NopCloser(mine).Read` is `mine.Read`). Too many to link (see
+        ``dispatch_targets``)."""
+        if not self._called:
+            for node_id in self._sigs:
+                self._called.setdefault(node_id.rpartition(":")[0].rpartition(".")[2], []).append(node_id)
+        asked = self.method_set(interface).get(name)  # not known: any signature will do
+        return [n for n in self._called.get(name, ()) if asked is None or instances([_sure_of(asked)], [_sure_of(self._sigs[n])])]
+
+    def is_of_a_library(self, package: str) -> bool:
+        """Whether an import path is known to lead out of the project: to the standard library, or to a module that a go.mod names. Any other
+        that is not found can be the project's own: a folder of a GOPATH without a go.mod, or code that is still to be generated."""
+        known = package in std_declarations() or (self._others is not None and self._others.names(package))
+        return known and package not in self._packages
 
     def _there(self, t: TypeRef | InterfaceOf, which: int = -1) -> Way:
         """The builds that have a type, or that declaration of it; nothing where every build has it, or none can."""
@@ -2018,6 +2021,12 @@ class GoPlugin(BaseLanguagePlugin):
 def _is_of_package(t: TypeRef) -> bool:
     """Whether a type is one that a package declares, without type arguments: it means the same wherever it stands."""
     return not t.args and not t.keys and t.pkg != TYPE_PARAMETER and "#" not in t.name
+
+
+def _sure_of(key: Signature) -> Signature:
+    """A signature in which a type that one of several packages has can be any."""
+    any_type = rf"\1{UNKNOWN}"
+    return _EITHER.sub(any_type, key[0]), _EITHER.sub(any_type, key[1])
 
 
 def _instance(key: Signature, args: Sequence[str] | None) -> Signature:

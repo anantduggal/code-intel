@@ -43,7 +43,7 @@ func (c *Cart) Total() int { return c.price() + price.Of(c.n) }
 
 func Check(t *testing.T, tb testing.TB, k *kit.Log, err error) {
 	t.Error("wrong")
-	tb.Error("can be one")
+	tb.Error("of another signature")
 	k.Error("not ours")
 	_ = err.Error()
 }
@@ -267,12 +267,11 @@ def left_open(root: Path, symbol: str) -> set[str]:
         ),
         # What another package has under the name is linked to its own.
         ("go", "cart/more.go:made:Function", {'cart/more.go: func made() string { return "made" }'}),
+        # `*testing.T` has its own, and no method with another signature can stand behind `testing.TB`.
         (
             "go",
             "cart/cart.go:Cart.Error:Method",
             {
-                'cart/cart.go: t.Error("wrong")',
-                'cart/cart.go: tb.Error("can be one")',
                 'cart/cart.go: k.Error("not ours")',
                 "cart/cart.go: _ = err.Error()",
                 "cart/cart.go: _ = t.Error()",

@@ -6,7 +6,7 @@ struct's field asks for the interface, or `http.Handle("/", home)`, where a para
 embeds one of the library has its methods: `struct{ *net.TCPConn }` is a `net.Conn`. And what a function gives says whose a name is:
 `w := httptest.NewRecorder(); w.Header()` is no call of the project's `Header`.
 `go_std.json` holds every exported type with all of its exported fields and methods, and each type without export that one embeds
-with its own; every exported function; and the variables whose type is written or follows from a simple value. Parameters have no names there.
+with its own; every exported function; and every exported variable with its type. Parameters have no names there.
 Every package is listed, so a type that is not here is not of the standard library. All of it is taken from the source of
 the Go release it names, and nothing of it enters the graph. To write it again:
 
@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_parse import parse_go, part
+from pipeline.languages.go_types import GO_BASIC_TYPES
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -53,26 +54,29 @@ def read_release(goroot: Path) -> dict:
     """The release's name, and the declarations of each package another module can import."""
     grammar = Grammar(LanguageSpec(id="go", extensions=frozenset({".go"}), grammar_module="tree_sitter_go", queries=()))
     files: list[_File] = []
+    beside: list[_File] = []  # of the packages that no module can import, whose values some variables have
     places: set[str] = set()
     names: dict[str, str] = {}
     for path in sorted((goroot / "src").rglob("*.go")):
         where = path.relative_to(goroot / "src").parent
-        closed = {"cmd", "internal", "vendor", "testdata", "builtin"} & set(where.parts)  # no module can import these
+        closed = {"cmd", "vendor", "testdata", "builtin"} & set(where.parts)  # no module can import these, nor `internal`
         if not (closed or path.name.endswith("_test.go") or any(part.startswith(("_", ".")) for part in path.parts)):
             source = path.read_bytes()
             head, name, _cgo = head_of(source.decode())
             condition = _short(build_condition(path.name, head))
+            if "internal" in where.parts:
+                beside.append(_File(where.as_posix(), parse_go(grammar, source).root_node, source, condition))
+                continue
             places.add(where.as_posix())
             if build_rank(condition):  # not what only `-tags` compiles, such as a script
                 names[where.as_posix()] = name
                 files.append(_File(where.as_posix(), parse_go(grammar, source).root_node, source, condition))
-    declared = {(file.where, name): (file, node) for file in files for name, node in file.values.items()}
+    made, values = _Made(files), _Values([*beside, *files])
     variables: dict[_File, list[str]] = {}
-    for (_where, name), (file, node) in declared.items():
-        found = _variable_type(file, node, declared) if name[:1].isupper() and node.type == "var_spec" else None
-        if found is not None:
-            variables.setdefault(found[0], []).append(f"var {name} {found[2]}{found[0].line(found[1].start_byte, found[1].end_byte)}")
-    made = _Made(files)
+    for file in files:
+        for name, node in file.values.items():
+            if name[:1].isupper() and node.type == "var_spec" and (found := values.type_of(file, node)) is not None:
+                variables.setdefault(file, []).append(f"var {name} {found}")
     packages: dict[str, dict[str, set[str]]] = {place: {} for place in places}  # import path -> declaration -> its conditions
     for file in files:
         for line in (*file.declarations(made), *variables.get(file, ())):
@@ -144,27 +148,71 @@ def _one_struct(one: str, other: str) -> str | None:
 _Name = tuple[str, str]  # import path, type
 
 
-def _variable_type(file: _File, node: Node | None, declared: dict[_Name, tuple[_File, Node]]) -> tuple[_File, Node, str] | None:
-    """The type a package variable is written with, or has from a simple value: where its node is, and a `*` before it."""
-    pointer, seen = "", set()
-    while node is not None and node.id not in seen:
-        seen.add(node.id)
-        if node.type in ("var_spec", "function_declaration"):
-            written = node.child_by_field_name("type" if node.type == "var_spec" else "result")
-            if written is not None:
-                return (file, written, pointer) if written.type != "parameter_list" else None
-            values = node.child_by_field_name("value")
-            node = values.named_children[0] if values is not None and len(values.named_children) == 1 else None
-        elif node.type == "unary_expression" and node.children[0].type == "&":
-            pointer, node = "*", node.child_by_field_name("operand")
-        elif node.type == "composite_literal":
-            return file, part(node, "type"), pointer
-        elif node.type in ("identifier", "call_expression"):
-            named = node.child_by_field_name("function") if node.type == "call_expression" else node
-            file, node = declared.get((file.where, text(named, file.source)), (file, None))
-        else:
-            return None
-    return None
+#: The type of a constant without one (Go spec, "Constants"), by its node.
+_DEFAULT_TYPES = {
+    "int_literal": "int",
+    "float_literal": "float64",
+    "imaginary_literal": "complex128",
+    "rune_literal": "rune",
+    "interpreted_string_literal": "string",
+    "raw_string_literal": "string",
+    "true": "bool",
+    "false": "bool",
+}
+
+
+class _Values:
+    """What the variables of the library are, from how each is declared."""
+
+    def __init__(self, files: list[_File]) -> None:
+        self._declared = {(file.where, name): (file, node) for file in files for name, node in file.values.items()}
+        self._methods = {
+            (file.where, of, file._name(m)): (file, m) for file in files for of, methods in file.methods.items() for m in methods
+        }
+
+    def type_of(self, file: _File, node: Node | None) -> str | None:
+        """The type that a variable is written with, or has from its value. One that another package gives is known where it has no package
+        itself, as `error`."""
+        home, pointer, seen = file.where, "", set()
+        while node is not None and node.id not in seen:
+            seen.add(node.id)
+            given: Node | None = None  # the node of the type
+            if node.type in ("var_spec", "function_declaration", "method_declaration"):
+                given = node.child_by_field_name("type" if node.type == "var_spec" else "result")
+                if given is not None and given.type == "parameter_list":  # `(fd Handle)`
+                    each = given.named_children
+                    given = part(each[0], "type") if len(each) == 1 and len(each[0].children_by_field_name("name")) < 2 else None
+                    if given is None:
+                        return None
+                if given is None:
+                    values = node.child_by_field_name("value")
+                    node = values.named_children[0] if values is not None and len(values.named_children) == 1 else None
+            elif node.type == "unary_expression" and node.children[0].type == "&":
+                pointer, node = "*", node.child_by_field_name("operand")
+            elif node.type in ("composite_literal", "type_conversion_expression"):
+                given = part(node, "type")
+            elif node.type == "func_literal":
+                return file.head(node, node) if file.where == home else None
+            elif node.type in ("identifier", "selector_expression", "call_expression"):
+                file, node = self._named(file, part(node, "function") if node.type == "call_expression" else node)
+            else:
+                return _DEFAULT_TYPES.get(node.type)
+            if given is not None:
+                said = f"{pointer}{file.line(given.start_byte, given.end_byte)}"
+                return said if file.where == home or said.strip("*[]") in GO_BASIC_TYPES else None
+        return None
+
+    def _named(self, file: _File, node: Node) -> tuple[_File, Node | None]:
+        """The declaration of `name`, `package.Name` or `variable.Method`."""
+        if node.type == "identifier":
+            return self._declared.get((file.where, text(node, file.source)), (file, None))
+        if node.type != "selector_expression":
+            return file, None
+        on, name = part(node, "operand"), text(part(node, "field"), file.source)
+        if on.type == "identifier" and (package := file.imports.get(text(on, file.source))) is not None:
+            return self._declared.get((package[0], name), (file, None))
+        of = self.type_of(file, on) if on.type == "identifier" else None
+        return self._methods.get((file.where, of.strip("*"), name), (file, None)) if of is not None else (file, None)
 
 
 def _bare(root: Node, source: bytes) -> bytes:

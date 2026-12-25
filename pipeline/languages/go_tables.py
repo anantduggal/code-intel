@@ -248,7 +248,7 @@ def _meaning(plugin: GoPlugin, file: GoFile) -> tuple[object, ...]:
         file.condition,
         file.rank,
         file.release,
-        [p in plugin._packages for p in paths],
+        [(p in plugin._packages, plugin.is_of_a_library(p)) for p in paths],
     )
 
 
