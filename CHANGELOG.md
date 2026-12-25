@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An import from `./Card` is no use of a function `Card` that the file lost.** A review said of `import { size } from './Card'` that it still uses
+  the component `Card`, only because the file has its name. What stands in the quotes of an import is not read as code any more, unless the file is gone.
 - **A caller is no longer said to break for what it hands to a value that the changed function made.** With `const { log } = { log: createLogger("a") }`, a function that calls
   `log("x")` and passes `createLogger` on was told as "will break" once `createLogger` took one argument more. Now only the places that name the function are asked
   what they give it: this one "may not fit". `code-intel pr`, `diff-impact` and `prepush` say so.
