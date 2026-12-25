@@ -62,7 +62,7 @@ def analyze_heritage(
         if changed_files is not None and node.file_path not in changed_files:
             continue
         base_classes: list[str] = (node.metadata or {}).get("base_classes", [])
-        for base_name in base_classes:
+        for place, base_name in enumerate(base_classes):
             # Skip keyword arguments (e.g., "metaclass=ABCMeta")
             if "=" in base_name:
                 continue
@@ -82,7 +82,7 @@ def analyze_heritage(
                         target_id=target_id,
                         type=edge_type,
                         confidence=confidence,
-                        metadata={"is_direct": True},
+                        metadata={"is_direct": True} | ({"place": place} if len(base_classes) > 1 else {}),
                     )
                 )
 
