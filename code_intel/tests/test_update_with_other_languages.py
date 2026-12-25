@@ -9,6 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.freshness.made_here import MadeHere, digests_of
 from code_intel.tests.test_skills_sites_languages import committed_repo
 
 FILES = {
@@ -47,7 +48,8 @@ def test_an_update_builds_again_when_a_language_is_switched_on_or_off(shop: Path
 def test_an_update_builds_again_when_the_last_build_did_not_say_which_languages_it_had(shop: Path) -> None:
     manifest = next((shop.parent / "graph").rglob("manifest.json"))
     manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "languages_off": None}))
-    _run(shop, "build", "--incremental")
+    MadeHere(shop).note_build(manifest.parent.name, digests_of(manifest.parent))  # else it is refused before its languages are looked at
+    assert "The stored build had other languages, or did not record them" in _run(shop, "build", "--incremental", "--verbose")
     assert _has_go(shop)
 
 
