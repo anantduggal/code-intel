@@ -362,6 +362,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A call in the computed name of a method has its caller.** `class Shop { [key("open")]() {} }` and the same in an object: nobody called `key`.
+  A test found it that puts every kind of TypeScript and JavaScript into every other one, and holds that the build ends and each call has a caller.
+  Existing graphs are rebuilt once.
 - **Python: fewer wrong links under a decorator of your own.** After `@swap def make() -> Cart`, where `swap` returns a function that gives something else, the calls
   on `make()` went to `Cart` as certain. They are possible links now, unless the text of the decorator shows that it hands on what `make` gives:
   it returns the function itself, or one that returns `f(...)`.
