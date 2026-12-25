@@ -15,6 +15,7 @@ Callers are the bodies L1 records: functions, methods (impl and trait default), 
   macros        ``name!(..)`` to a workspace macro (textual scope, ``#[macro_export]``, use paths, dependencies).
                 The token trees of macro calls are re-parsed as expressions, so calls inside ``assert_eq!(..)``,
                 ``format!(..)`` or a test macro's closure count for the enclosing caller.
+  values        ``.map(f)``, ``(f, g)``: a function that is named and not called -> a REFERENCES edge with each place.
 
 A receiver whose type is unknown makes no edge: there is no name-only guessing.
 """
@@ -29,7 +30,7 @@ from itertools import combinations, groupby
 from typing import Any, ClassVar, Literal, NamedTuple, TypeGuard
 
 from code_intel.constants import MAY_RUN, EdgeType
-from code_intel.graph import KnowledgeGraph, in_order
+from code_intel.graph import KnowledgeGraph, in_order, joined_places
 from code_intel.models import Edge
 from pipeline.languages.rust import _EXTERN_PRELUDE, _TYPE_KINDS, Crate, Item, Module, Resolved, Use, _RepoState
 from pipeline.languages.rust_cfg import Gates
@@ -45,7 +46,9 @@ from pipeline.languages.rust_fields import (
     name_it_gives,
     names_a_value,
 )
+from pipeline.languages.rust_tokens import unbound_names
 from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
+from pipeline.source import Places
 
 _QUERY = """
 (call_expression) @call
@@ -446,7 +449,7 @@ class _Part(NamedTuple):
 class Frame:
     """One caller body being walked: its env of typed bindings and its scope."""
 
-    __slots__ = ("caller", "end", "env", "item", "locals", "module", "outer", "own", "parent", "parts", "scope", "uses")
+    __slots__ = ("caller", "end", "env", "item", "locals", "module", "named_at", "outer", "own", "parent", "parts", "scope", "uses")
 
     def __init__(self, caller, item, module, scope, uses, locals_, end, parent) -> None:
         self.caller, self.item, self.module, self.scope = caller, item, module, scope
@@ -454,6 +457,7 @@ class Frame:
         self.parts: dict[str, tuple[_Part, ...]] = {}  # a name that a pattern gives to a field -> that field: `*name = 1` sets it
         self.uses, self.locals, self.end, self.parent = uses, locals_, end, parent
         self.own: list[Use] = []  # every `use` in the body
+        self.named_at: int | None = None  # where a test macro's call, `rgtest!(name, |dir| { .. })`, gives this function its name
         self.outer: list[Use] = []  # those in force where the function stands in another one
 
     def enter(self, at: int) -> None:
@@ -499,16 +503,21 @@ class CallTracer:
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
         self.twins = _twins(st, graph, self.res.fits)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
-        # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs)
+        # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs);
+        # a function passed as a value has a REFERENCES edge, too
         self.refs: dict[str, set[str]] = defaultdict(set)
+        self.handed: dict[tuple[str, str], dict[tuple[int, int], float]] = defaultdict(dict)  # (who hands it over, function) -> each place, how sure
         self.ref_only = False
         self.extensions: dict[str, list[tuple]] | None = None  # a method's name -> the traits of the project that declare it
         self.unplaced: dict[str, set[UnplacedCall]] = defaultdict(set)  # by the name called: the calls with no link (rust_unplaced.py)
         self.macro_calls: dict[int, tuple[int, bytes]] = {}  # a macro's text that is read again, by its id -> where the call stands
+        self.columns, self.line_starts = Places(b""), [0]  # of the file that is read
+        self.read_from: dict[int, tuple[bytes, _Reread]] = {}  # the same text -> the text it is from
         self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
         self.on_a_likely = False  # a type that is only likely has been read for the expression that is inferred
         self.in_own_form = False  # in the tokens of a macro call that are no Rust expressions: a bare name there can be anything
         self.in_macro = False
+        self.on_its_own = False  # in what a macro is given of which nobody knows that it reads it as expressions
         self.takes_values = False  # the macro call that is read takes expressions, so a struct's name in it is a value
         # the names that can stand for a type where a value is built or matched: its own, a variant's, and those that a `use` gives them
         self.type_names = {"Self"}
@@ -541,6 +550,8 @@ class CallTracer:
             for node_id, a, b in bodies:
                 spans.setdefault((a, b), node_id)
             self.path = path
+            self.read_from.clear()
+            self.columns, self.line_starts = Places(src), [0, *(end.end() for end in re.finditer(b"\n", src))]
             tree = self.p._grammar.parse(src)
             units: list[_Unit] = []
             self.walk(tree.root_node, src, 0, spans, None, units)
@@ -550,6 +561,7 @@ class CallTracer:
         self._ask_as((None, "", ()))
         self._link_body_types()
         self._link_type_uses()
+        self._link_handed_over()
         self.stats["field_links"] = self.fields.publish()
 
     def _under_other_cfgs(self, units: list[_Unit], src: bytes, spans) -> None:
@@ -631,6 +643,7 @@ class CallTracer:
             caller = spans.get((start, -neg_end)) if spans else None
             if caller is not None and (name == "body" or name == "macro"):
                 w.frame = self.push(caller, -neg_end, w.frame)
+                w.frame.named_at = _first_named(node, w.frame.item.name, src) if name == "macro" else None
                 self._bind_parameters(node, src, w.frame)
             if name == "mdef":
                 self.on_macro_def(node, src, line0, spans)
@@ -859,20 +872,23 @@ class CallTracer:
             return
         if name in _TOKENS_ONLY:
             return
-        synthetic = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names | self.function_names, self.field_names)
-        if synthetic is None:
+        reread = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names | self.function_names, self.field_names)
+        if reread is None:
             return
         self.stats["macro_reparsed"] += 1
-        tree = self.p._grammar.parse(synthetic)
+        tree = self.p._grammar.parse(reread.text)
         if tree.root_node.has_error and (lists := self._maps_as_lists(src, tt)) is not None:
-            synthetic, tree = lists, self.p._grammar.parse(lists)
+            reread, tree = lists, self.p._grammar.parse(lists.text)
+        synthetic = reread.text
+        self.read_from[id(synthetic)] = src, reread
         self.macro_calls[id(synthetic)] = self.macro_calls.get(id(src), (node.start_byte, None))[0], synthetic
-        outer, own_form = (self.in_own_form, self.takes_values, self.in_macro), tree.root_node.has_error
+        outer, own_form = (self.in_own_form, self.takes_values, self.in_macro, self.on_its_own), tree.root_node.has_error
         self.in_macro = True
         self.in_own_form = self.in_own_form or own_form
         self.takes_values = self._takes_values(mac, src, name, frame)
+        self.on_its_own = self.on_its_own or not self.takes_values
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
-        self.in_own_form, self.takes_values, self.in_macro = outer
+        self.in_own_form, self.takes_values, self.in_macro, self.on_its_own = outer
         if own_form and not self.in_own_form:
             self._paths_in_tokens(tt, src, line0, frame)
 
@@ -880,7 +896,7 @@ class CallTracer:
         """The functions that the tokens of a macro call name, where they are in a form of the macro's own (`route!(GET "/" => index)`): the
         macro may put any path into an expression. A name behind a dot is a member, one before a colon, "=" or "!" a field, an
         argument's name or a macro."""
-        stack = [tt]
+        stack, free = [tt], frozenset(unbound_names(tt))
         while stack:
             tokens = stack.pop().children
             stack.extend(token for token in tokens if token.type == "token_tree")
@@ -890,13 +906,14 @@ class CallTracer:
                 behind = [token.type for token in tokens[i + 1 : i + 3]]
                 goes_on = behind[:1] == ["::"] and behind != ["::", "<"]  # `go::<u8>` is the function with its type
                 if not goes_on and behind[:1] not in ([":"], ["="], ["!"]):
-                    self._use_path(_path_up_to(tokens, i, src), line0 + token.start_point[0], frame)
+                    handed = token.start_byte in free and not _names_a_key(tokens, i) and not _is_called_in_tokens(tokens, i) and not self._is_bound_by_a_macro(token, src)
+                    self._use_path(_path_up_to(tokens, i, src), (token, src, line0), frame, handed=handed)
 
-    def _use_path(self, path: str, line0: int, frame: Frame) -> None:
+    def _use_path(self, path: str, written: tuple, frame: Frame, *, handed: bool) -> None:
         source = b"fn __ci_m(){" + path.encode() + b"}"
         node = self.p._grammar.parse(source).root_node.descendant_for_byte_range(12, len(source) - 1)
         if node is not None and node.type in ("identifier", "scoped_identifier"):
-            self.on_ref(node, source, line0, frame, None)
+            self._hand_over(node, source, written, frame, handed=MAY_RUN if handed else 0.0)
 
     def _takes_values(self, mac, src: bytes, name: str, frame: Frame) -> bool:
         """Whether a macro reads its arguments as expressions: by the fragments of its own rules, else as one of std's."""
@@ -909,11 +926,11 @@ class CallTracer:
 
     def _is_expression(self, text: bytes) -> bool:
         """Whether ``text`` is one whole expression."""
-        root = self.p._grammar.parse(b"fn __ci_m(){__ci_a(" + text + b");}").root_node
-        given = root.descendant_for_byte_range(len(b"fn __ci_m(){__ci_a"), len(b"fn __ci_m(){__ci_a"))
+        root, bracket = self.p._grammar.parse(_GIVEN + text + b");}").root_node, len(_GIVEN) - 1
+        given = root.descendant_for_byte_range(bracket, bracket)
         return not root.has_error and given.parent.type == "arguments" and sum(not c.is_extra for c in given.parent.named_children) == 1
 
-    def _maps_as_lists(self, src: bytes, tt) -> bytes | None:
+    def _maps_as_lists(self, src: bytes, tt) -> _Reread | None:
         """A macro call whose tokens hold a map, `json!({"id": order.id(), "at": now()})`, as a call that is given its keys and values in
         a list, byte for byte as long: `{"id": ..}` is no Rust, so its values are not read otherwise. None where there is no map."""
         text, found = bytearray(src[tt.start_byte: tt.end_byte]), False
@@ -926,7 +943,8 @@ class CallTracer:
             if signs and tree != tt:
                 text[tree.start_byte - tt.start_byte], text[tree.end_byte - 1 - tt.start_byte] = b"[]"
             found = found or bool(signs)
-        return b"fn __ci_m(){__ci_a(" + bytes(text[1:-1]) + b");}" if found else None
+        # an arm of `select! { v = rx.recv() => take(v) }` is read so, too, and binds `v`
+        return _reread(bytes(text), _GIVEN, (1, len(text) - 1), b");}", stands=tt.start_byte)._replace(unbound=frozenset(unbound_names(tt))) if found else None
 
     def _signs_of_a_map(self, tree, text: bytearray, base: int) -> list:
         """The `:` or `=>` of each pair, where a token tree holds nothing but pairs with commas between them; else none. A value ends
@@ -963,16 +981,40 @@ class CallTracer:
             at = end + 1
         return signs
 
-    def _as_match(self, src: bytes, tt) -> bytes | None:
+    def _as_match(self, src: bytes, tt) -> _Reread | None:
         """`matches!(value, pattern if guard)` as the `match` it stands for; what follows is a message's arguments. An
         expression ends at the first comma where it is whole: not at the one in `parse::<u8, u16>(x)`. None where it is not read."""
         ends = [c.start_byte for c in tt.children if c.type == ","] + [tt.end_byte - 1]
         for value, pattern in combinations(ends, 2):
-            asked = (b"fn __ci_m(){match (" + src[tt.start_byte + 1: value] + b"){" + src[value + 1: pattern] + b"=>{__ci_a("
-                     + src[pattern + 1: tt.end_byte - 1] + b");}}}")
-            if not self.p._grammar.parse(asked).root_node.has_error:
+            asked = _reread(src, b"fn __ci_m(){match (", (tt.start_byte + 1, value), b"){", (value + 1, pattern), b"=>{__ci_a(",
+                            (pattern + 1, tt.end_byte - 1), b");}}}")
+            if not self.p._grammar.parse(asked.text).root_node.has_error:
                 return asked
         return None
+
+    def _in_the_file(self, name, src: bytes) -> int:
+        """The byte of the file where ``name`` stands: one in a macro's text is followed back through each text that it was read from."""
+        at = name.start_byte
+        while (origin := self.read_from.get(id(src))) is not None:
+            src, reread = origin
+            at = reread.stands_at(at)
+        return at
+
+    def _is_bound_by_a_macro(self, name, src: bytes) -> bool:
+        """Whether the tokens of a macro call around ``name`` make it a variable, where they are not read as the Rust that binds it."""
+        at = name.start_byte
+        while (origin := self.read_from.get(id(src))) is not None:
+            src, reread = origin
+            at = reread.stands_at(at)
+            if reread.unbound is not None and at not in reread.unbound:
+                return True
+        return False
+
+    def _place(self, name, src: bytes, line0: int) -> tuple[int, int]:
+        """The line of the file where ``name`` stands, and its column there, in characters from 0."""
+        row = line0 + name.start_point[0]
+        line, column = self.columns.at(row, self._in_the_file(name, src) - self.line_starts[row])
+        return line, column
 
     @staticmethod
     def _of_the_file(file_id: str, module: Module, end: int = 0) -> Frame:
@@ -1003,13 +1045,19 @@ class CallTracer:
         if filled is not None:
             frame.env[name] = filled
 
-    def on_ref(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
+    def on_ref(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
         """A function named where an expression stands (`.map(Error::regex)`, `Some(done::<u8>)`, `0 => stop`): used, not called here."""
         last = node if node.type == "identifier" else node.child_by_field_name("name")
         if self.in_own_form or last is None or _t(last, src) not in self.function_names:  # `_paths_in_tokens` reads the own forms
             return
         if node.parent.type == "assignment_expression" and node.parent.child_by_field_name("left") == node:
             return  # nobody assigns to a function: a variable, or an argument's name in a macro (`info!(user = 1)`)
+        handed = 0.0 if _is_called(node) or self._is_bound_by_a_macro(last, src) else MAY_RUN if self.on_its_own else 1.0
+        self._hand_over(node, src, (last, src, line0), frame, handed=handed, given=cache.get(("hint", node.id)))
+
+    def _hand_over(self, node, src: bytes, written: tuple, frame: Frame, *, handed: float, given: list[Ty | None] | None = None) -> None:
+        """The function that ``node`` names, its last name ``written`` as `_place` takes it: whoever names it keeps it in use, and hands it
+        over, with the confidence ``handed``, where it is no call and no variable. ``given``: the types it is called with, where they are known."""
         if node.type == "identifier":
             name = _t(node, src)
             item = None if name in frame.env else self.value(name, frame)
@@ -1017,8 +1065,27 @@ class CallTracer:
             item = self.path_value(node, src, frame)
         if item is not None and item.kind in ("fn", "method") and item.node_id:
             self.ref(frame.caller, item)
+            if handed and not self.ref_only and self._in_the_file(*written[:2]) != frame.named_at:
+                at, (fit, sure) = self._place(*written), self._impls_it_may_be(item, given)
+                for target in (target for one in fit for target in self._alike(one)):
+                    places = self.handed[frame.caller, target.node_id]
+                    places[at] = max(min(sure, handed), places.get(at, 0.0))
         elif item is None:
-            self._keep_unplaced(node, None, src, line0, frame, {})
+            last = node if node.type == "identifier" else node.child_by_field_name("name")
+            self._keep_unplaced(node, None, src, written[2] + written[0].start_point[0] - last.start_point[0], frame, {})
+
+    def _impls_it_may_be(self, item: Item, given: list[Ty | None] | None) -> tuple[list[Item], float]:
+        """`.map_err(Error::from)` with several `impl From<X> for Error`: the one for the type it is called with, where that is known
+        (`by_argument`). Else it may be each, and for a type of another crate (`PathBuf::from`) one of that crate's own."""
+        if not item.trait or not self.trait_arg(item):
+            return [item], 1.0
+        impls = [impl for impl in self._trait_impls(item) if impl.node_id]
+        ty = given[0] if given else None
+        if ty is not None and ty.kind in ("item", "ext"):
+            name = ty.item.name if ty.item is not None else ty.last
+            impls = [impl for impl in impls if (taken := self.trait_arg(impl)) == name or taken in impl.generics]
+            return impls, 1.0 if len(impls) == 1 and not ty.likely else MAY_RUN
+        return impls, 1.0 if len(impls) == 1 and item.owner_item is not None else MAY_RUN
 
     def on_made(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """A type where a value of it is built: `Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, `Bud`, `Kind::Named { .. }`.
@@ -1218,6 +1285,15 @@ class CallTracer:
             self.graph.add_edge(Edge(source_id=user, target_id=target, type=EdgeType.USES_TYPE,
                                      confidence=MAY_RUN if (user, target) in self.possible_types else 1.0, metadata=meta))
         self.stats["type_uses"] = len(self.type_uses)
+
+    def _link_handed_over(self) -> None:
+        """One REFERENCES link for a function and who hands it over, with each place in the order of the source."""
+        for (user, target), places in self.handed.items():
+            surest = max(places.values())
+            at = joined_places(((*place, sure) for place, sure in places.items()), below=surest)
+            meta = {"language": "rust", "call_line": at[0][0], "source_line": at[0][0], "call_at": at[0][:2], **({"places": at} if at[1:] else {})}
+            self.graph.add_edge(Edge(source_id=user, target_id=target, type=EdgeType.REFERENCES, confidence=surest, metadata=meta))
+        self.stats["handed_over"] = len(self.handed)
 
     def ref(self, caller: str, callee) -> None:
         for target in self._alike(callee):
@@ -2381,7 +2457,7 @@ class CallTracer:
         """Closure arguments of a workspace function: parameter types from its ``F: FnMut(A, B)`` bounds."""
         args = call.child_by_field_name("arguments")
         kids = args.named_children if args is not None else []
-        if not callee.params or not any(c.type == "closure_expression" for c in kids):
+        if not callee.params or not any(c.type in _GIVEN_FUNCTIONS for c in kids):
             return
         scope = self._signature_scope(callee, recv)
         for c, text in _closures_to_typed_params(kids, callee.params):
@@ -2664,7 +2740,7 @@ class CallTracer:
             return
         args = call.child_by_field_name("arguments")
         for c in (args.named_children if args is not None else []):
-            if c.type == "closure_expression":
+            if c.type in _GIVEN_FUNCTIONS:
                 cache[("hint", c.id)] = params
 
     def bind_closure(self, closure, hints, src: bytes, frame: Frame, saved: dict) -> None:
@@ -2820,7 +2896,35 @@ def _impl_params(ast, args: tuple) -> dict:
     return {name: arg for name, arg in pairs if name is not None and arg is not None}
 
 
-def _macro_body(src: bytes, tt, names: Collection[str], members: Collection[str]) -> bytes | None:
+class _Reread(NamedTuple):
+    """A macro's text as it is read again, and for each piece of it where it begins there and in the text it is from."""
+
+    text: bytes
+    pieces: list[tuple[int, int]]
+    unbound: frozenset[int] | None = None  # of tokens that are read as something else than they are (`_maps_as_lists`): the names that they do not bind
+
+    def stands_at(self, at: int) -> int:
+        """Where a byte of this text stands in the text it is from."""
+        here, there = next(piece for piece in reversed(self.pieces) if piece[0] <= at)
+        return at + there - here
+
+
+_GIVEN = b"fn __ci_m(){__ci_a("  # in front of what a macro is given in ( ) or [ ], read as the arguments of a call
+
+
+def _reread(src: bytes, *parts: bytes | tuple[int, int], stands: int = 0) -> _Reread:
+    """``parts`` one behind the other: words of ours, and the pieces of ``src`` from one byte to another. ``stands``: where ``src`` itself does."""
+    text, pieces = b"", []
+    for part in parts:
+        if isinstance(part, bytes):
+            text += part
+        else:
+            pieces.append((len(text), stands + part[0]))
+            text += src[part[0]: part[1]]
+    return _Reread(text, pieces)
+
+
+def _macro_body(src: bytes, tt, names: Collection[str], members: Collection[str]) -> _Reread | None:
     """A macro call's token tree as a function to parse: ``m! { .. }`` as statements, ``m!(..)`` and ``m![..]`` as
     a call's arguments; None when it holds no call, none of the ``names`` and no field with a name of ``members``."""
     inner = src[tt.start_byte + 1: tt.end_byte - 1]
@@ -2828,7 +2932,8 @@ def _macro_body(src: bytes, tt, names: Collection[str], members: Collection[str]
             word.decode(errors="replace") in members for word in _MEMBER.findall(inner)):
         return None
     brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
-    return (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
+    within = (tt.start_byte + 1, tt.end_byte - 1)
+    return _reread(src, b"fn __ci_m(){", within, b"}") if brace else _reread(src, _GIVEN, within, b");}")
 
 
 def _innermost_first(tt) -> Iterator:
@@ -2879,13 +2984,17 @@ def _is_given_to_a_macro(node, src: bytes) -> bool:
     return up.type == "block" and up.parent.type == "function_item" and _t(up.parent.child_by_field_name("name"), src) == "__ci_m"
 
 
+# what a call is given that it may call itself: `.map(|x| go(x))`, `.map(go)`, `.map(Error::from)`
+_GIVEN_FUNCTIONS = ("closure_expression", "identifier", "scoped_identifier")
+
+
 def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
-    """Each closure among a call's arguments with the type text of the parameter it is passed to, for parameters
+    """Each closure or path among a call's arguments with the type text of the parameter it is passed to, for parameters
     that have one; ``Type::method(receiver, ..)`` passes one argument more than the method's parameters."""
     offset = 1 if len(kids) == len(params) + 1 else 0
     for i, c in enumerate(kids):
         j = i - offset
-        if c.type == "closure_expression" and 0 <= j < len(params) and params[j][1]:
+        if c.type in _GIVEN_FUNCTIONS and 0 <= j < len(params) and params[j][1]:
             yield c, params[j][1]
 
 
@@ -2932,6 +3041,41 @@ def _callee_of(call):
     if fn is not None and fn.type == "generic_function":
         fn = fn.child_by_field_name("function")
     return fn
+
+
+def _first_named(invocation, name: str, src: bytes) -> int | None:
+    """Where ``name`` stands first in a macro call."""
+    todo = [invocation]
+    while todo:
+        node = todo.pop()
+        if not node.children and _t(node, src) == name and node.parent.type == "token_tree":  # `number!(u8, ..)`: a word for a type
+            return node.start_byte
+        todo.extend(reversed(node.children))
+    return None
+
+
+def _is_called(name) -> bool:
+    """Whether ``name`` stands in front of a call's brackets: `go()`, `go::<u8>()`."""
+    if name.parent.type == "generic_function":
+        name = name.parent
+    return name.parent.type == "call_expression" and name.parent.child_by_field_name("function") == name
+
+
+def _is_called_in_tokens(tokens: list, i: int) -> bool:
+    """The same of the token ``i`` of a macro call."""
+    k = i + 1
+    if [token.type for token in tokens[k : k + 2]] == ["::", "<"]:
+        closing = next((c for c in range(k + 2, len(tokens)) if tokens[c].type in (">", ">>") and opening_of(tokens, c) == k + 1), k)
+        k = closing + 1
+    return k < len(tokens) and tokens[k].type == "token_tree" and tokens[k].children[0].type == "("
+
+
+def _names_a_key(tokens: list, i: int) -> bool:
+    """Whether the token ``i`` begins the name of a field that has dots, `span!("a", task.id = id)`."""
+    k = i + 1
+    while k + 1 < len(tokens) and tokens[k].type == "." and tokens[k + 1].type == "identifier":
+        k += 2
+    return k > i + 1 and k < len(tokens) and tokens[k].type == "="
 
 
 def _restore(frame: Frame, saved: dict) -> None:

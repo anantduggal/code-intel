@@ -10,10 +10,21 @@
 | L1 symbols | One File node per `.rs` file. Functions, methods (inherent `Type.m`, trait impls `<Type as Trait>.m`), trait members, structs, unions, enums, traits, type aliases, consts, statics, `macro_rules!` (`name!`), extern fns, and the functions that test-generating macros expand to (`rgtest!(name, ..)` → `fn name`, and one per row of a table macro `cases! { name: input, .. }`). Each has line spans, docs, attributes, `cfg` gates and `is_test`. DEFINES edges run from a type to its methods, even when the `impl` sits in another module. |
 | L2 imports | IMPORTS from a file to the file that defines each item it `use`s, with `pub use` re-exports followed to the definition. One ExternalModule node per external crate (`std`, `serde`, ...). |
 | L3 calls | CALLS from each function, method, trait default method and const/static initializer to the workspace function, method or macro it calls. Path calls (`f()`, `Type::new()`, `Self::f()`, `<T as Trait>::f()`) are tier `same_file` or `import_resolved`. Method calls (`recv.m()`) are tier `receiver_method` (confidence 0.8), resolved from the receiver's inferred type. Calls inside macro arguments (`assert_eq!(..)`, `format!(..)`) count for the enclosing function. |
+| L3 values | REFERENCES from whatever names a function or method without calling it (`app.add((first, second))`, `.map(Shape::area)`) to that function, see below. |
 | L4 heritage | IMPLEMENTS from a type to each workspace trait it implements, and from each impl method to the trait's declaration of it (`<StandardSink as Sink>.matched` → `Sink.matched`). EXTENDS from a trait to its workspace supertraits. Impls of std or dependency traits (`Display`, `From`) make no edge, because those traits have no node. |
 | L4 dead code | Functions and methods get a `dead_status`, from the roots rustc itself starts from: `main`, trait impl items, a library's public API, `#[no_mangle]`/`extern`, functions an attribute names. Types, consts and macros are not judged yet. |
 
 Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `<Frame as fmt::Display>::fmt`.
+
+**Functions handed over.** A function that is named and not called (an argument, a tuple, an array, a field, what a function gives back, a `static`
+table, a macro's argument) has a `REFERENCES` link from who names it. `metadata.call_at` is the line and column of its name, and `metadata.places`
+holds all of them, in the order of the source, when there are several: `(first, second)` and `(second, first)` differ there. What the order means is
+the library's rule. A trait's method (`.map(Shape::area)`) leads to the trait's declaration, and from there to its implementations as a call does; a
+function with versions under several `cfg`s to each that can be built with the place. With several `impl From<X> for Error`, `.map_err(Error::from)`
+leads to the one for the type that it is given. Where nobody here can say that type it has a possible link (0.6) to each, and `PathBuf::from` one to a
+project's own impl for `PathBuf`, since it may be one of std's. What stands in a macro call has a possible link, too (`routes![index]`, `route!(GET
+"/" => index)`): the macro alone knows what it makes of the name. In one that takes expressions (`vec![first]`, `$f:expr` in a macro of the project)
+it is certain. A name in the body of a `macro_rules!` has no link, nor has the name that a test macro gives its function (`rgtest!(name, ..)`).
 
 **Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
 a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
@@ -136,7 +147,7 @@ A Rust function is alive when an alive function calls it, or when it is a root
 Some uses are not calls: a function named wherever an expression may stand (`.map(Error::regex)`, `0 => stop`,
 `done as *const ()`) or in the tokens of a macro call, and a call written in a `macro_rules!` body. These keep a
 function alive only while the function using it is alive. They are in `metadata.dead_code_refs` of the user, and are not
-CALLS edges.
+CALLS edges; the first two are REFERENCES edges as well.
 
 **Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
 dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.
