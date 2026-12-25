@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
+from code_intel.graph import without_the_name
 from code_intel.models import Edge
 from pipeline.ts_fields import is_static, one_line
 from pipeline.ts_scopes import member_key
@@ -29,6 +30,7 @@ class _Uses:
     """What one function does with one field."""
 
     lines: dict[int, float] = field(default_factory=dict)  # each with how sure it is
+    named: set[int] = field(default_factory=set)  # those of them where the field's name stands
     values: list[tuple[int, str]] = field(default_factory=list)
 
 
@@ -167,13 +169,15 @@ class FieldUses:
                 c.type in ("accessibility_modifier", "readonly", "override_modifier") for c in parameter.children
             ):
                 id_ = self._declared(at, one_line(pattern))
-                self.note({id_: 1.0} if id_ is not None else {}, argument, EdgeType.WRITES, one_line(argument))
+                self.note({id_: 1.0} if id_ is not None else {}, argument, EdgeType.WRITES, one_line(argument), named=False)
 
-    def note(self, fields: dict[str, float], place: Any, kind: EdgeType, value: str = "") -> None:
+    def note(self, fields: dict[str, float], place: Any, kind: EdgeType, value: str = "", *, named: bool = True) -> None:
         for id_, sure in fields.items():
             line = self.walker.line_of(place)
             use = self.found.setdefault((self.walker.owner(line), id_, kind), _Uses())
             use.lines[line] = max(sure, use.lines.get(line, 0.0))
+            if named:
+                use.named.add(line)
             if value:
                 use.values.append((line, value))
 
@@ -185,6 +189,7 @@ class FieldUses:
             surest = max(use.lines.values())
             if unsure := sorted(line for line, sure in use.lines.items() if sure < surest):
                 metadata["possible"] = unsure  # the link is as sure as its surest line, and these are less
+            metadata |= without_the_name((line, None) for line in use.lines.keys() - use.named)
             if use.values:
                 metadata["values"] = [list(each) for each in dict.fromkeys(sorted(use.values))]
             yield Edge(source_id=user, target_id=id_, type=kind, confidence=surest, metadata=metadata)

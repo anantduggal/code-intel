@@ -511,16 +511,20 @@ class _Edges:
         )
         for caller, graph_file, meta, confidence, edge_type, callee, name, is_test in rows:
             user = GraphOnly(caller, mounts.to_text(graph_file or ""), None, edge_type, bool(is_test))
-            places = places_at(confidence, meta)
+            said = json.loads(meta or "{}")
+            places = places_at(confidence, said)
             for edges in by_name[name]:
-                edges._add(user, callee, places)
+                edges._add(user, callee, places, said.get("unnamed", ()))
 
-    def _add(self, user: GraphOnly, callee: str, places: Sequence[Place]) -> None:
-        """A link of ``user``, whose line is not known yet, to ``callee``."""
+    def _add(self, user: GraphOnly, callee: str, places: Sequence[Place], unnamed: Collection[int] = ()) -> None:
+        """A link of ``user``, whose line is not known yet, to ``callee``. ``unnamed``: the lines where the link stands without the name, for a
+        value gets into a field by its position. No word there is a use of it."""
         caller, path = user.caller, user.path
         self.leads[path].add(callee)
         if callee != self.target and is_variable(callee):  # what may be this one may be the target, too
             places = [at for at in places if not any(doubtful_lines([at]).values())]
+        first = next(iter(doubtful_lines(places)), None)
+        places = [at for at in places if at[0] not in unnamed or (len(at) > 1 and at[1] is not None)]
         lines = doubtful_lines(places)
         for line, *more in places if path else ():
             column = more[0] if more else None
@@ -533,7 +537,7 @@ class _Edges:
             self.by_caller[caller][callee].add(line)
         if callee == self.target:
             if caller != callee:
-                self.into_target.setdefault(caller, dataclasses.replace(user, line=next(iter(lines), None)))
+                self.into_target.setdefault(caller, dataclasses.replace(user, line=first))
             self.certain.update((path, line) for line, doubtful in lines.items() if not doubtful)
 
     def resolve(self, m: Match, graph_def: str, shape: Shape, by_line: Mapping[int, Collection[Match]]) -> _Resolution:

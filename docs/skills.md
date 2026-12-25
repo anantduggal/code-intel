@@ -109,7 +109,7 @@ outside git). Every hit lands in exactly one class:
 | local | Python: a parameter, a `name=` label, or a name its function assigns for itself; never the symbol (not with `--name`) |
 | text | prose in a string or a comment (in C-like languages, a trailing `//` or `/*` comment too) |
 | unindexed | a file in a language the graph does not parse (docs, config) |
-| graph-only | an edge into the symbol from a def with no code use of a searched name (an alias, a dynamic call) |
+| graph-only | an edge into the symbol from a def with no code use of a searched name (an alias, a dynamic call, a value given by its position) |
 
 A Python hit is credited to its innermost def, read from the source, so a call inside a nested function names
 `outer.inner`. Import aliases (`import x as y`) are searched too. The last line gives the number of open lines
