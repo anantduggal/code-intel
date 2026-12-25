@@ -137,13 +137,13 @@ way: [decision 0026](decisions/0026-committed-docs-pull-request.md).
 
 Nothing is posted without `--post`; without it, `code-intel pr` prints the comment it would post.
 
-```bash
-code-intel pr --base main --head HEAD             # the comment for your branch, as markdown
-code-intel pr --base main --head HEAD --previous last.md   # plus what changed since an earlier run's --output
-code-intel prepush                                # the same report as tables, working tree included
-code-intel prepush --markdown                     # exactly what the comment will say
-code-intel prepush --fail-on removed-referenced   # exit 1 when a deleted name is still used: a pre-push hook
-```
+| Command | Prints |
+|---|---|
+| `code-intel pr --base main --head HEAD` | the comment for your branch, as markdown |
+| `code-intel pr --base main --head HEAD --previous last.md` | the same, plus what changed since an earlier run's `--output` |
+| `code-intel prepush` | the same report as tables, working tree included |
+| `code-intel prepush --markdown` | exactly what the comment will say |
+| `code-intel prepush --fail-on removed-referenced` | the report, and exits with 1 when a deleted name is still used: for a pre-push hook |
 
 As a git hook (`.git/hooks/pre-push`, executable):
 

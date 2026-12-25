@@ -282,7 +282,16 @@ def files_of(root: str) -> list[str]:
     None where git gives no answer."""
     import subprocess
 
-    ask = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    ask = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]  # no program of the project's
     try:
         said = subprocess.run(ask, cwd=root, capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -291,7 +300,8 @@ def files_of(root: str) -> list[str]:
 
 
 def with_endings(names: list[str], endings: list[str] | None) -> list[str]:
-    return names if endings is None else [name for name in names if os.path.splitext(name)[1] in endings]
+    """Those that a question waits for: also each without an ending, since only its first line says what it is."""
+    return names if endings is None else [name for name in names if os.path.splitext(name)[1] in {"", *endings}]
 
 
 def names_digest(names: list[str]) -> str:

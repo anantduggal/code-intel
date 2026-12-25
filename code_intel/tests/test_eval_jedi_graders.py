@@ -11,6 +11,8 @@ pytest.importorskip("jedi")
 from eval.jedi_calls import Oracle
 from eval.jedi_recall import _innermost, _source_definition, _source_scopes, _upstream
 
+pytestmark = pytest.mark.measuring
+
 SHOP = (
     "class Widget:\n"  # 1
     "    def render(self):\n"  # 2

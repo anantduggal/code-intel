@@ -13,6 +13,7 @@ Whether a stored graph already is what a build would produce is asked first, in 
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
@@ -27,6 +28,7 @@ from code_intel.freshness.current import graph_is_current, waited_for, without_w
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts, read_hidden
 from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge
 from code_intel.profiling import no_op, stage
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
@@ -54,6 +56,7 @@ from pipeline.fingerprint import (
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import loaders, resolve_imports, waits_for
 from pipeline.languages import load_plugins
+from pipeline.languages.of_file import is_python, language_of
 from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
 from pipeline.name_cascade import (
@@ -65,12 +68,14 @@ from pipeline.name_cascade import (
 )
 from pipeline.package_names import tests_say_the_same
 from pipeline.parse_cache import release_build_trees
-from pipeline.parser import parse_repo
+from pipeline.parser import parse_repo, parse_tree
 from pipeline.process_detector import detect_processes
+from pipeline.py_field_links import names_declared
 from pipeline.py_fields import add_fields
 from pipeline.references import collect_name_reads
 from pipeline.repo_files import LookedFor, noted, noting_reads
 from pipeline.scan import ScanContext
+from pipeline.source import read_source, read_source_text
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import walk_ts_repo
@@ -228,10 +233,11 @@ def refresh(
         answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
         if answers is not None:
             return Fallback("The type checker answers now, and its links are missing", {"python": answers})
+    coupled = work.graph.get_edges(EdgeType.COUPLED_WITH)
     refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     if refused:
         return refused
-    _recompute_global(work, changes, repo_path, log, history)
+    _recompute_global(work, changes, repo_path, log, history, coupled)
     delta_files = changes.paths
     checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
     _write_search_and_manifest(
@@ -380,7 +386,7 @@ def _find_changes(
     moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
     if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
         return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
-    be, fe, other = by_language(changed)
+    be, fe, other = by_language(changed, {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language})
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = history.head if history else _git_rev_parse(repo_path)
@@ -414,14 +420,18 @@ def _is_source(path: str) -> bool:
     return any(plugin.owns(path) for plugin in load_plugins())
 
 
-def by_language(changed: ChangedFileSet) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
-    """The changed Python files, the changed TS/JS, and the files of every language with no incremental path here."""
+def by_language(changed: ChangedFileSet, programs: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
+    """The changed Python files, the changed TS/JS, and the files of every language with no incremental path here. ``programs``: the
+    language of the files without an ending, as they are now, or were where they are gone."""
 
     def only(keep: Callable[[str], bool]) -> ChangedFileSet:
         return ChangedFileSet(*(list(filter(keep, paths)) for paths in (changed.added, changed.modified, changed.removed)))
 
-    other = only(lambda path: _is_source(path) and not (_is_python_source(path) or _is_ts_source(path)))
-    return only(_is_python_source), only(_is_ts_source), sorted(other.added + other.modified + other.removed)
+    def python(path: str) -> bool:
+        return _is_python_source(path, programs.get(path, ""))
+
+    other = only(lambda path: (path in programs or _is_source(path)) and not (python(path) or _is_ts_source(path)))
+    return only(python), only(_is_ts_source), sorted(other.added + other.modified + other.removed)
 
 
 def _too_broad(changes: _Changes, graph: KnowledgeGraph) -> Fallback | None:
@@ -464,8 +474,14 @@ class _Cascade:
 
 def _tracked_files(graph: KnowledgeGraph) -> tuple[set[str], set[str]]:
     """The stored graph's files, and the Python files among them."""
-    files = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
-    return files, {f for f in files if f.endswith(".py")}
+    files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE]
+    return {n.file_path for n in files}, {n.file_path for n in files if is_python(n)}
+
+
+def _python_among(paths: set[str], graph: KnowledgeGraph) -> set[str]:
+    """The Python files among those that did not change."""
+    files = (graph.get_node(f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}") for path in paths)
+    return {node.file_path for node in files if node is not None and is_python(node)}
 
 
 def _ts_importers(graph: KnowledgeGraph, changes: _Changes, ts_walk: KnowledgeGraph, ts_root: Path, ts_real_paths: bool) -> set[str]:
@@ -499,12 +515,14 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     if changes.count:  # else no stage after this one draws them again
         unlink_requests(graph)
     old_defs = graph_definitions(graph, changes.be_paths)
+    old_fields = {node.name for node in graph.iter_nodes() if node.kind == NodeKind.FIELD}
     tracked, tracked_py = _tracked_files(graph)
     removed_ids = graph.remove_nodes_for_files(changes.paths)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
     cascade = cascade_files(graph, removed)
     cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, log)
+    cascade |= _field_cascade(changes, old_fields, tracked_py - cascade, repo_path)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
@@ -512,7 +530,7 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     readers = graph.files_reading(changed)
     cascade |= ts_importers
     # Reuse only when every dependent has a known Python parse. Mixed-language edits keep the old budget.
-    reuse = changes.fe.is_empty and cascade | readers <= tracked_py and all(p.endswith(".py") for p in changes.paths)
+    reuse = changes.fe.is_empty and cascade | readers <= tracked_py
     # With reuse, readers of a redone file's imports wait until those are resolved: most still bind what they bound.
     if reuse:
         readers = graph.files_importing_through(changed) | graph.files_typed_by(changes.paths)
@@ -564,7 +582,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
     for edge in graph.iter_edges():
         if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
-            if source and source.file_path not in files and not is_derived_again(edge):
+            if source and source.file_path not in files and not is_derived_again(edge, source):
                 files.add(source.file_path)
     return files
 
@@ -596,6 +614,27 @@ def _name_cascade(
     return named
 
 
+def _field_cascade(changes: _Changes, old_fields: set[str], candidates: set[str], repo_path: Path) -> set[str]:
+    """Unchanged files that read or set an attribute by a name that no field had so far: nobody asked whose it is."""
+    names: set[str] = set()
+    for path in changes.be_paths - changes.be_gone:
+        try:
+            names |= names_declared(parse_tree(read_source(repo_path / path)).root_node)
+        except OSError:
+            continue
+    if not (fresh := names - old_fields):
+        return set()
+    use = re.compile(rf"\.\s*(?:{'|'.join(sorted(map(re.escape, fresh)))})\b")
+    found = set()
+    for path in candidates - changes.be_paths:
+        try:
+            if use.search(read_source_text(repo_path / path)):
+                found.add(path)
+        except OSError:
+            continue
+    return found
+
+
 def _reparse(
     work: SourceState,
     changes: _Changes,
@@ -613,7 +652,7 @@ def _reparse(
     _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths)
     if not changes.be.is_empty:
         stage("parse")
-        python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
+        python = (changes.be_paths | _python_among(cascade, work.graph)) - changes.be_gone
         work.graph, symbols = parse_repo(work.graph, repo_path, changed_files=python)
         work.symbols.merge(symbols)
     if ts_walk is not None and frontend_root:
@@ -676,7 +715,8 @@ def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], c
     from pipeline.build import legacy_plans
 
     plan = legacy_plans(repo_path, None, load_plugins(), disabled=set(disabled), scan=scan)[0]
-    return walk_repo(repo_path, extensions=plan.walk_extensions, counted=counted, **scan.walk_kwargs("be", repo_path))
+    language = language_of(repo_path, plan.plugins)
+    return walk_repo(repo_path, extensions=plan.walk_extensions, counted=counted, language=language, **scan.walk_kwargs("be", repo_path))
 
 
 def _frontend_reprocess(changes: _Changes, cascade: set[str]) -> set[str]:
@@ -766,7 +806,7 @@ def _reresolve(
     cascade = invalid.resolve
     if not changes.be.is_empty:
         log("Re-resolving Python imports and calls...")
-        python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
+        python = (changes.be_paths | _python_among(cascade, work.graph)) - changes.be_gone
         stage("resolve_imports")
         held = scan.walk_kwargs("be", repo_path)["files"]
         python = _resolve_python_imports(work, python, repo_path, held, log)
@@ -824,8 +864,9 @@ def _reanalyze_changed(
     work.graph = analyze_types(work.graph, work.symbols, repo_path, changed_files=reanalyze)
 
 
-def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log, history: BuildHistory | None) -> None:
-    """Coupling and Layer 2, recomputed over the whole graph exactly as a full build computes them."""
+def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log, history: BuildHistory | None, coupled: list[Edge]) -> None:
+    """Coupling and Layer 2, recomputed over the whole graph exactly as a full build computes them. ``coupled``: what the stored graph says
+    of files that change together, which stays where git has not got the history (``NO_NET``)."""
     # Co-change coupling reads a sliding window of git history: any new commit, even one that touches no source
     # file, can change any pair (and cascade files lost their coupling edges). Recompute it over the whole window
     # (one `git log`) whenever HEAD moved; with HEAD unchanged the window and the result are the same.
@@ -834,6 +875,11 @@ def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log,
         stage("coupling")
         work.graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
         work.graph = detect_coupling(work.graph, repo_path, history=history)
+        if history is not None and not history.is_read:
+            there = work.graph.node_ids()
+            for edge in coupled:
+                if edge.source_id in there and edge.target_id in there:
+                    work.graph.add_edge(edge)
     # Layer 2 (communities, processes, dead code) is recomputed from the final Layer-1 graph whenever anything
     # changed. A smart skip (edge delta <= 100) kept communities whose members had moved, lost memberships of
     # re-parsed symbols, and left dead-code marks stale until a full build. It costs about 3 s on a 50k-node graph.

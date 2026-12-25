@@ -91,7 +91,10 @@ testpaths = ["code_intel/tests"]
 tmp_path_retention_policy = "failed"
 # Only used with -n N (pytest-xdist): keep every test module on one worker, so module-scoped fixtures build once.
 addopts = "--dist loadfile"
-markers = ["program(name): the test starts this program that asks a model (claude, codex); see tests/conftest.py"]
+markers = [
+    "program(name): the test starts this program that asks a model (claude, codex); see tests/conftest.py",
+    "measuring: the file tests a program of eval/ or tools/ that we measure with, and nothing that a user gets",
+]
 
 [tool.ruff]
 line-length = 140
@@ -218,7 +221,6 @@ exclude = [
     "code_intel/tests/test_hermetic_git.py",
     "code_intel/tests/test_hook_gate.py",
     "code_intel/tests/test_hot_serving.py",
-    "code_intel/tests/test_hybrid_search.py",
     "code_intel/tests/test_impact.py",
     "code_intel/tests/test_impact_dependents.py",
     "code_intel/tests/test_incremental.py",
@@ -242,8 +244,6 @@ exclude = [
     "code_intel/tests/test_review_checks.py",
     "code_intel/tests/test_review_describe.py",
     "code_intel/tests/test_rust_plugin.py",
-    "code_intel/tests/test_schema.py",
-    "code_intel/tests/test_scope.py",
     "code_intel/tests/test_scoped_skills.py",
     "code_intel/tests/test_search_filters.py",
     "code_intel/tests/test_security_s1.py",

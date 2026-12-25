@@ -6,8 +6,8 @@ is the one builtin type that has one.
 
 from __future__ import annotations
 
-import ast
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import NodeKind
 from pipeline.languages.engine import text
+from pipeline.languages.go_parse import own_type_parameters, type_param_nodes
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -65,7 +66,7 @@ class FuncOf:
     results: tuple[GoType | None, ...] = ()
     params: tuple[GoType | None, ...] = ()
     variadic: bool = False
-    # of a generic function, one per type parameter: what its constraint says it is made of (`~[]E`), if anything
+    # of a generic function or method, one per type parameter of its own: what its constraint says it is made of (`~[]E`), if anything
     type_params: tuple[GoType | None, ...] = ()
 
 
@@ -140,7 +141,7 @@ def substitute(t: GoType | None, args: Sequence[GoType | None], keys: Sequence[s
     if isinstance(t, ListOf):
         return ListOf(substitute(t.elem, args, keys), substitute(t.key, args, keys))
     if isinstance(t, FuncOf):
-        return replace(t, results=each(t.results), params=each(t.params))
+        return replace(t, results=each(t.results), params=each(t.params), type_params=each(t.type_params))
     if isinstance(t, EitherOf):
         return EitherOf(tuple(x for x in each(t.types) if x is not None))
     if isinstance(t, StructOf):
@@ -171,28 +172,13 @@ def agreed(a: GoType | None, b: GoType | None) -> GoType | None:
     return None
 
 
-def type_param_nodes(decl) -> list[tuple[Node, Node | None]]:
-    """The type parameters a declaration introduces: the node of each name and of its constraint. A method's are the
-    names its receiver gives to those of its type."""
-    receiver, params = decl.child_by_field_name("receiver"), decl.child_by_field_name("type_parameters")
-    if receiver is not None:
-        stack = [receiver]
-        while stack:
-            n = stack.pop()
-            if n.type == "type_arguments":
-                return [(next(iter(a.named_children), a), None) for a in n.named_children]
-            stack.extend(n.named_children)
-    declared = params.named_children if params is not None else ()
-    return [(name, d.child_by_field_name("type")) for d in declared for name in d.children_by_field_name("name")]
-
-
 def names_around(node, source: bytes) -> dict[str, Node]:
     """The type names declared around a node inside its top-level declaration, each with the node that declares it, the
     innermost first: type parameters, and the types declared before it in the blocks that hold it."""
     out: dict[str, Node] = {}
     while node is not None and node.type != "source_file":
         if node.type in _DECLARATIONS:
-            for name, _constraint in type_param_nodes(node):
+            for name, _constraint in type_param_nodes(node, source):
                 out.setdefault(text(name, source), name)
         before = None
         if node.parent is not None and node.parent.type != "source_file":
@@ -211,17 +197,17 @@ def names_around(node, source: bytes) -> dict[str, Node]:
 
 def type_bounds(decl, source: bytes, gf: GoFile) -> tuple[GoType | None, ...]:
     """What the type parameters of a declaration must satisfy, one per parameter."""
-    return tuple(read_type(constraint, source, gf, within=decl) for _name, constraint in type_param_nodes(decl))
+    return tuple(read_type(constraint, source, gf, within=decl) for _name, constraint in type_param_nodes(decl, source))
 
 
-_TYPE_ALIASES = {"any": "interface { }", "byte": "uint8", "rune": "int32"}
+TYPE_ALIASES = {"any": "interface { }", "byte": "uint8", "rune": "int32"}
 
 
 def numbered_params(node, source: bytes) -> dict[str, str]:
     """The type parameters of the declarations around a node, each as `$` and its position."""
     of: dict[str, str] = {}
     while node is not None:
-        for i, (name, _constraint) in enumerate(type_param_nodes(node) if node.type in _DECLARATIONS else ()):
+        for i, (name, _constraint) in enumerate(type_param_nodes(node, source) if node.type in _DECLARATIONS else ()):
             of.setdefault(text(name, source), f"${i}")
         node = node.parent
     return of
@@ -237,6 +223,8 @@ def signature(decl, source: bytes, gf: GoFile) -> tuple[str, str]:
     of = numbered_params(decl, source)
     name = text(decl.child_by_field_name("name"), source)
     params, results = _function_key(decl, source, gf, of)
+    if decl.type == "method_declaration" and (own := own_type_parameters(decl, source)):  # no interface asks for such a method
+        params = f"[{len(own)}] {params}"
     return params if name[:1].isupper() else f"={gf.package.import_path}.{name} {params}", results
 
 
@@ -328,7 +316,7 @@ def type_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
             return of[name]
         if name in gf.own_keys:
             return gf.own_keys[name]
-        return _TYPE_ALIASES.get(name, name) if name in GO_BASIC_TYPES - gf.package.hides else f"{gf.home(name)}.{name}"
+        return TYPE_ALIASES.get(name, name) if name in GO_BASIC_TYPES - gf.package.hides else f"{gf.home(name)}.{name}"
     if node.type == "qualified_type":
         alias = text(node.child_by_field_name("package"), source)
         return f"{gf.imports.get(alias, alias)}.{text(node.child_by_field_name('name'), source)}"
@@ -346,7 +334,7 @@ def type_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
         return " ".join(("func", *_function_key(node, source, gf, of)))
     if node.type == "array_type":
         element = type_key(node.child_by_field_name("element"), source, gf, of)
-        return f"[ {_length(text(node.child_by_field_name('length'), source))} ] {element}"
+        return f"[ {array_length(text(node.child_by_field_name('length'), source))} ] {element}"
     if node.type == "channel_type":
         return _channel_key(node, source, gf, of)
     if node.type == "struct_type":
@@ -371,7 +359,7 @@ def _channel_key(node, source: bytes, gf: GoFile, of: Mapping[str, str], words: 
     return f"{words} {type_key(value, source, gf, of)}"
 
 
-def _length(written: str) -> str:
+def array_length(written: str) -> str:
     """The length of an array as a number: one that a constant gives is not known here."""
     digits = written.replace("_", "")
     try:
@@ -390,7 +378,7 @@ def _struct_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
 
     for decl in (d for body in node.named_children for d in body.named_children if d.type == "field_declaration"):
         tag = decl.child_by_field_name("tag")
-        label = _unquoted(text(tag, source)) if tag is not None else ""  # an empty one is as none
+        label = unquoted(text(tag, source)) if tag is not None else ""  # an empty one is as none
         written = decl.child_by_field_name("type")
         said = (f"#{label} " if label else "") + type_key(written, source, gf, of)
         names = [text(name, source) for name in decl.children_by_field_name("name")]
@@ -405,13 +393,24 @@ def _struct_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
 _EMBEDDED_AS = re.compile(r"\w+")  # the last of `pkg.T`
 
 
-def _unquoted(literal: str) -> str:
-    """What a string literal says, as digits, so that no bracket in it counts."""
-    try:
-        said = literal[1:-1] if literal[0] == "`" else ast.literal_eval(literal)
-    except (SyntaxError, ValueError):
-        said = literal
-    return said.encode(errors="replace").hex()
+_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|([0-7]{3})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(.))", re.S)
+_ESCAPED = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def unquoted(literal: str) -> str:
+    """The bytes that a string literal says, as digits, so that no bracket in them counts. Go spec, "String literals": `\\xc3` and `\\303`
+    are a byte each, `\\u00e9` is a character; a raw one has no escapes, and no carriage return counts in it."""
+    if literal[0] == "`":
+        return literal[1:-1].replace("\r", "").encode(errors="replace").hex()
+    out, at = [], 1
+    for m in _ESCAPE.finditer(literal, 1, len(literal) - 1):
+        byte, octal, *characters, other = m.groups()
+        code = next(filter(None, characters), None)
+        said = chr(int(code, 16)) if code and int(code, 16) <= sys.maxunicode else _ESCAPED.get(other, other or "")
+        out += literal[at : m.start()], bytes([int(byte, 16) if byte else int(octal, 8) & 0xFF]) if byte or octal else said
+        at = m.end()
+    parts = (each if isinstance(each, bytes) else each.encode(errors="replace") for each in (*out, literal[at:-1]))
+    return b"".join(parts).hex()
 
 
 def repeated(spec):
@@ -434,7 +433,7 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
     """The type a type expression of ``gf`` denotes, or that a declaration gives its name. The type parameters are those
     of the declaration ``within``, or of ``node`` when it is one."""
     decl = within or node
-    generic = type_param_nodes(decl) if decl is not None and decl.type in _DECLARATIONS else []
+    generic = type_param_nodes(decl, source) if decl is not None and decl.type in _DECLARATIONS else []
     positions = {text(name, source): i for i, (name, _constraint) in enumerate(generic)}
 
     def read(n) -> GoType | None:
@@ -476,8 +475,14 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
         if n.type in ("function_type", "func_literal", "function_declaration", "method_declaration", "method_elem"):
             params = n.child_by_field_name("parameters")
             variadic = params is not None and any(c.type == "variadic_parameter_declaration" for c in params.named_children)
-            bounds = tuple(read(c) for _name, c in generic) if n.type == "function_declaration" else ()
-            return FuncOf(listed(n.child_by_field_name("result")), listed(params), variadic, bounds)
+            own = (
+                generic
+                if n.type == "function_declaration"
+                else [p for p in generic if p[1] is not None]
+                if n.type == "method_declaration"
+                else []
+            )
+            return FuncOf(listed(n.child_by_field_name("result")), listed(params), variadic, tuple(read(c) for _name, c in own))
         if n.type == "struct_type":
             return struct(n)
         if n.type == "interface_type":

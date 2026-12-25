@@ -18,24 +18,26 @@ import hashlib
 import itertools
 import json
 import os
+import posixpath
 import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from code_intel.review import cited, severity
 from code_intel.review.backend import UnreadAnswer
 from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
-from code_intel.review.outside import lines_that_name
+from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import WORKTREE, git, working_files
+from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
+from code_intel.review.word_search import lines_naming
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -191,12 +193,12 @@ def verify(raw: list[dict[str, Any]], report: Report) -> list[Finding]:
 def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     """The change as a model reads it. ``git diff`` leaves out a file that was never added, so for uncommitted changes the new
     ones follow it, the small ones first."""
-    args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
+    args = ["--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
-        return str(git(repo, *args, head_sha))
+        return str(git(repo, "diff", *args, head_sha))
     files = working_files(repo)
     new = [(name, data) for name in new_files(repo) if (data := read_listed(repo, name, files)) is not None]
-    return str(git(repo, *args)) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
+    return diff_of_open_files(repo, *args) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
 
 
 def llm_pass(
@@ -230,7 +232,7 @@ def llm_pass(
         for part, others in zip(whole.parts, whole.others, strict=True)
     ]
     log(f"LLM pass: {sum(map(len, prompts))} chars in {len(prompts)} part(s) to {model}, {draws} draw(s)")
-    answers = _ask(_readable(complete or _anthropic_complete, _finding_rows), prompts, model, draws)
+    answers, _lost = _ask(_readable(complete or _anthropic_complete, _finding_rows), prompts, model, draws)
     _say_unread(report, whole, answers)
     raw = [[f for a in draw if isinstance(a, str) for f in parse_findings(a)] for draw in answers]
     kept = union([verify(r, report) for r in raw])
@@ -261,18 +263,22 @@ def _readable(complete: Callable[[str, str], str], read: Callable[[str], object 
 AT_ONCE = 4  # calls that run at the same time when a change is read in parts: a service refuses too many of one user
 
 
-def _ask(complete: Callable[[str, str], str], prompts: list[str], model: str, draws: int) -> list[list[str | Exception]]:
+def _ask(
+    complete: Callable[[str, str], str], prompts: list[str], model: str, draws: int
+) -> tuple[list[list[str | Exception]], list[Exception]]:
     """For each of *draws* rounds the answer to each of *prompts*, all asked at the same time. A call that failed stands there as its
-    error, and a round without any answer is left out; if every call fails, the first error is raised."""
+    error. A round without any answer is left out. The second list has the error of each call whose prompt another round has an answer
+    to; if every call fails, the first error is raised."""
     if draws <= 1 and len(prompts) == 1:
-        return [[complete(prompts[0], model)]]
+        return [[complete(prompts[0], model)]], []
     with ThreadPoolExecutor(max_workers=max(draws, min(AT_ONCE, draws * len(prompts)))) as pool:
         rounds = [[pool.submit(complete, prompt, model) for prompt in prompts] for _ in range(max(draws, 1))]
     said: list[list[str | Exception]] = [[f.exception() or f.result() for f in futures] for futures in rounds]  # type: ignore[misc]
     answered = [answers for answers in said if any(isinstance(a, str) for a in answers)]
+    failed = [(n, a) for answers in said for n, a in enumerate(answers) if isinstance(a, Exception)]
     if not answered:
-        raise next((a for answers in said for a in answers if isinstance(a, Exception)), RuntimeError("no question was asked"))
-    return answered
+        raise next((error for _, error in failed), RuntimeError("no question was asked"))
+    return answered, [error for n, error in failed if any(isinstance(answers[n], str) for answers in answered)]
 
 
 def _say_unread(report: Report, whole: Whole, answers: list[list[str | Exception]]) -> None:
@@ -349,10 +355,9 @@ FILL_TO = 5
 ISSUES = """You are reviewing a code change before it merges{intro} Find the bugs this change introduces: code that \
 will fail, or behaviour that is now wrong for some input, caller or state.
 
-First, before any issue, walk the changed functions, the riskiest first, at most {walk}, and write each down in \
-"walk": what the callers {callers}, and its tests, pass it and rely on getting back (values, None, empty, exceptions, \
+First, before any issue, walk the changed functions{in_head}, the riskiest first, at most {walk}{written}: what the callers {callers}, and its tests, pass it and rely on getting back (values, None, empty, exceptions, \
 order, state left behind);{reach} what the new code returns, raises, mutates or requires differently from the old, also \
-through the functions it calls, followed two or three calls down; and {broken} If checks are listed at the end of this prompt, ask them in the walk too. Then \
+through the functions it calls, followed two or three calls down; and {broken} If checks are listed at the end of this prompt, ask them in the walk too.{unwritten} Then \
 report the issues: each break the walk found, and any other problem it did not reach.
 
 Report a problem only when all of these hold:
@@ -373,42 +378,67 @@ the bar, each separately (one defect per issue). Then, if you have fewer than {f
 problems in this change until you have {fill}, each with its honest confidence (it may be below 5). Report fewer \
 than {fill} only if the change cannot fail in more ways.{graph}
 
-Answer with one JSON object and nothing else{one_line}, "walk" first:
-{{"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", {reaches}\
-"now": "<what differs now, and through which callee>", "breaks": {breaks}}}], "issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
-"symbol": "<function or class>", "what": "<ONE sentence: the worst that goes wrong, and for which input or \
+Answer with one JSON object and nothing else{form}:
+{{{walk_schema}"issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
+{symbol}"what": "<ONE sentence: the worst that goes wrong, and for which input or \
 caller (an ordinary one, if there is one)>", \
 {severity_key}"confidence": <0-10>, "new": <true, or false when the base already had it>, \
-"evidence": [{evidence}], \
-"fix": "<one sentence>"}}]{design_schema}}}
+"evidence": [{evidence}]{fix}}}]{design_schema}}}
 Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable assumption \
 about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it). \
 {how} {severity_ask}{design_ask} If nothing is wrong, "issues" is []."""
 
-#: How the evidence is written: the code copied, or (*short*, for a model that opens the files itself) its place alone,
-#: in an answer without line breaks. Both spare the model words that the program does not need. The short form also has the
-#: walk name every kind of input, state and order that can reach a function, and then every way the change breaks it for these:
-#: with room for one break a function, a model that has found one goes on to the next function, and it never asks about a kind
-#: that it did not name.
+#: How the answer is written. "copies": the walk, and the code that is cited copied. "places", for a model that opens the files itself: the
+#: walk, by every kind of input, state and order that can reach each function, and places without code, in an answer without line breaks.
+#: "brief": the same walk in the model's head; of each issue the place, a sentence, how severe it is and the one other place that decides.
+#: Most of the time of a review was the model writing (78 of 137 s, the middle of eight changes), and most of that no program reads.
+Form = Literal["copies", "places", "brief"]
+#: Which code outside the diff stands beside the question. "all": what :func:`_depends` finds. "python": :func:`_python_lines`, the list
+#: that the short question was measured with.
+Lines = Literal["all", "python"]
 _COPY = "Copy evidence from {source}, with their paths and lines."
-_COPIED = {
+_WALK = (
+    '"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", {reaches}'
+    '"now": "<what differs now, and through which callee>", "breaks": {breaks}}}], '
+)
+_COPIES = {
+    "in_head": "",
+    "written": ', and write each down in "walk"',
+    "unwritten": "",
     "reach": "",
-    "reaches": "",
     "broken": 'which caller, invariant or stored state that difference breaks, or "nothing".',
-    "breaks": '"<the caller, invariant or state it breaks, or nothing>"',
-    "one_line": "",
+    "form": ', "walk" first',
+    "walk_schema": _WALK.format(reaches="", breaks='"<the caller, invariant or state it breaks, or nothing>"'),
+    "symbol": '"symbol": "<function or class>", ',
     "evidence": '{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", '
     '"text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}',
+    "fix": ', "fix": "<one sentence>"',
 }
-_SHORT = {
+_PLACES = _COPIES | {
     "reach": " every kind of input, state and order that can reach it, a few words each;",
-    "reaches": '"reach": ["<one kind of input, state or order>", "<the next>"], ',
     "broken": "for each of these kinds, every way that difference breaks a caller, an invariant or stored state, one line each.",
-    "breaks": '["<one way it breaks, and which caller, invariant or state>", "<the next way>"]',
-    "one_line": ", all on one line without line breaks or indents",
+    "form": ', all on one line without line breaks or indents, "walk" first',
+    "walk_schema": _WALK.format(
+        reaches='"reach": ["<one kind of input, state or order>", "<the next>"], ',
+        breaks='["<one way it breaks, and which caller, invariant or state>", "<the next way>"]',
+    ),
     "evidence": f"{cited.PLACE}, ...",
     "how": cited.HOW.format(source="the diff above"),
 }
+_BRIEF = _PLACES | {
+    "in_head": " in your head",
+    "written": "",
+    "unwritten": " Do not write the walk down.",
+    "reach": " every kind of input, state and order that can reach it;",
+    "broken": "for each of these kinds, every way that difference breaks a caller, an invariant or stored state.",
+    "form": ", all on one line without line breaks or indents, no walk and no fix in it",
+    "walk_schema": "",
+    "symbol": "",
+    "evidence": cited.PLACE,
+    "fix": "",
+    "how": cited.HOW_ONE,
+}
+_FORMS: dict[Form, dict[str, str]] = {"copies": _COPIES, "places": _PLACES, "brief": _BRIEF}
 
 #: The prompt's parts that name code-intel; the plain-model control of an evaluation gets the other column, so the two
 #: arms differ in code-intel alone.
@@ -448,16 +478,16 @@ USE_CODE_INTEL = (
 
 
 def issues_prompt(
-    max_issues: int | None = None, facts: bool = True, design: bool = False, *, steps: bool = True, short: bool = False
+    max_issues: int | None = None, facts: bool = True, design: bool = False, *, steps: bool = True, form: Form = "copies"
 ) -> str:
     """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
     in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it, unless *steps* is False (the
-    graph tools' note says the same steps). *short*: without facts, the answer in as few words as the program needs.
+    graph tools' note says the same steps). *form*: how the answer is written (:data:`Form`); all but "copies" are without facts.
     *max_issues*: only who asks for a limit gets one; a model that is told one leaves out what does not fit, unsaid."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
-    parts = _WITH[facts] | (_SHORT if short else _COPIED) | (asked if design else _NO_DESIGN)
+    parts = _WITH[facts] | _FORMS[form] | (asked if design else _NO_DESIGN)
     parts |= {"severity_key": severity.KEY, "severity_ask": severity.ask(max_issues)}
     text = ISSUES.format(fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, **parts)
     if anchoring():
@@ -489,9 +519,13 @@ class Drafts:
     design: list[dict[str, Any]] = field(default_factory=list)
     walk: list[dict[str, Any]] = field(default_factory=list)
     asked: bool = True  # False: the change holds nothing that a model reads
+    askings: list[int] = field(default_factory=list)  # how many of the issues each draw gave
 
 
 _ANSWER_KEYS = frozenset({"verdict", "issues", "findings", "comments", "bugs", "verdicts", "walk", "wrong_at_this_commit"})
+
+
+_OLD_LINE = re.compile(r'((?<!\\)"line"\s*:\s*)(b\d+)\b')
 
 
 def _answer_object(text: str) -> dict[str, Any]:
@@ -499,13 +533,14 @@ def _answer_object(text: str) -> dict[str, Any]:
     "}" (an answer as a whole); when that is not JSON (prose before it with a brace of its own, a note after it), each
     object that decodes from a "{", the first with an answer's key (a verdict, issues, ...) or else the first one."""
     text = text or ""
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    try:
-        data = json.loads(m.group(0)) if m else None
-    except json.JSONDecodeError:
-        data = None
-    if isinstance(data, dict):
-        return data
+    for said in (text, _OLD_LINE.sub(r'\1"\2"', text)):  # the second: no JSON has a bare b12
+        m = re.search(r"\{.*\}", said, re.DOTALL)
+        try:
+            data = json.loads(m.group(0)) if m else None
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            return data
     decoder, first = json.JSONDecoder(), None
     for start in (m.start() for m in re.finditer(r"\{", text)):
         try:
@@ -558,14 +593,19 @@ def _answer_rows(text: str) -> list[dict[str, object]] | None:
 def _issue_row(r: dict[str, Any]) -> dict[str, Any]:
     told = r.get("body") or r.get("description") or r.get("message") or r.get("explanation") or ""
     what = r.get("what") or ". ".join(str(x).strip().rstrip(".") for x in (r.get("title"), told) if x)
-    path = r.get("path") or r.get("file") or r.get("filename") or ""
+    path = str(r.get("path") or r.get("file") or r.get("filename") or "").removeprefix("b/").removeprefix("a/")
     line = r.get("line") if r.get("line") is not None else r.get("start_line", r.get("line_start"))
-    return r | {
-        "what": what,
-        "path": str(path).removeprefix("b/").removeprefix("a/"),
-        "line": _int(line),
-        "fix": r.get("fix") or r.get("suggestion") or "",
-    }
+    old = re.fullmatch(r"\s*b(\d+)\s*", line) if isinstance(line, str) else None  # a line of the old file, as the question has it written
+    return (
+        r
+        | {
+            "what": what,
+            "path": posixpath.normpath(path) if path else "",  # ``./shop/cart.py``
+            "line": _int(old[1] if old else line),
+            "fix": r.get("fix") or r.get("suggestion") or "",
+        }
+        | ({"side": "LEFT"} if old else {})
+    )
 
 
 def unseen_files(repo: Path, report: Report) -> str:
@@ -662,7 +702,8 @@ def issues_pass(
     description: str = "",
     log: Callable[[str], None] = lambda _m: None,
     graph_tools: bool = False,
-    short: bool = False,
+    form: Form = "copies",
+    lines: Lines = "all",
     opens_files: bool = False,
     say: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
@@ -671,8 +712,8 @@ def issues_pass(
     design notes. *checks*: the routed review skills (:func:`code_intel.review.skills.section`); the plain control gets
     none. *graph_tools*: the model has code-intel's graph as tools, and the backend's note
     (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
-    leaves them out: one set of steps. *short*: with ``facts=False``, the answer names places and copies no code
-    (:func:`issues_prompt`); the code is put beside them here (:mod:`code_intel.review.cited`). Grounding and severity come after (:mod:`code_intel.review.issues`).
+    leaves them out: one set of steps. *form*: how the answer is written (:data:`Form`); the code of a place, and a name that it does not
+    say, are put beside it here (:mod:`code_intel.review.cited`). *lines*: which code outside the diff stands in it (:data:`Lines`). Grounding and severity come after (:mod:`code_intel.review.issues`).
     A change that is longer than the model holds is asked about in parts (:mod:`code_intel.review.whole`); *say* tells the user, and
     *opens_files* is for a model that can read the repository: a part tells it so."""
     from code_intel.review.design import parse_design
@@ -688,6 +729,7 @@ def issues_pass(
         )
     else:
         diff, context = diff_text(repo, report.base_sha, report.head_sha), None
+    report.change = diff
     whole = split(repo, report.head_sha, diff, room(model), opens_files)
     if not whole.parts:
         _say_unread(report, whole, [])
@@ -728,8 +770,8 @@ def issues_pass(
                 part,
                 context,
                 reach=reach if facts else "",
-                instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools, short=short),
-                depends=_depends(repo, report, part),
+                instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools, form=form),
+                depends=(_python_lines if lines == "python" else _depends)(repo, report, part),
                 checks=checks if facts else "",
                 flags=flags,
                 unseen=unseen,
@@ -760,14 +802,18 @@ def issues_pass(
     if template is not None:  # which prompt went out, so a run can be matched to another harness's prompt
         sent["sha256"] = hashlib.sha256("".join(prompts).encode()).hexdigest()
     report.stats["model_prompt"] = sent
-    out, lines_of = Drafts(), cited.sides(report, repo) if short else None
+    out, lines_of = Drafts(), cited.sides(report, repo) if form != "copies" else None
     walked: list[list[str]] = []
     timings["prompt_s"] = time.perf_counter() - start
     start = time.perf_counter()
     try:
-        answers = _ask(_readable(complete, _answer_rows), prompts, model, draws)
+        answers, lost = _ask(_readable(complete, _answer_rows), prompts, model, draws)
     finally:
         timings["model_s"] = time.perf_counter() - start
+    if lost:
+        why = "; ".join(dict.fromkeys(f"{type(error).__name__}: {error}"[:200] for error in lost))
+        asked = draws * len(prompts)
+        report.notes.insert(0, f"{len(lost)} of {asked} answers did not come, so some problems may be missing here ({why})")
     _say_unread(report, whole, answers)
     for draw in answers:
         steps: list[dict[str, Any]] = []
@@ -781,7 +827,8 @@ def issues_pass(
         mine: dict[tuple[object, ...], dict[str, Any]] = {}
         for c in (c for claims in itertools.zip_longest(*told) for c in claims if c is not None):
             mine.setdefault((c["path"], c["line"], c["what"], severity.said(c.get("severity")), c.get("new") is False), c)
-        out.issues += mine.values()
+        out.issues += cited.named(repo, report, list(mine.values())) if form == "brief" else mine.values()
+        out.askings.append(len(mine))
         out.walk += steps
         walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in steps])
     # proof the model walked the changed functions before its issues: per draw, the places it walked (a "!" where it
@@ -802,6 +849,12 @@ GREP_NOTE = (
     "holds under the new behaviour."
 )
 NO_ROOM = "The diff also changes {names}: there is no room here for the lines that name them. Search for the uses that matter."
+#: What stood above the list of :func:`_python_lines` when the short question was measured, and which names it looks for.
+PYTHON_NOTE = (
+    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep: lines that name a function the diff "
+    "changes). For each listed caller, check it still holds under the new behaviour."
+)
+_DEF = re.compile(r"^[+-]?\s*(?:async\s+)?def\s+(\w+)|^@@.*@@.*\bdef\s+(\w+)", re.MULTILINE)
 
 
 def _depends(repo: Path, report: Report, diff: str) -> str:
@@ -815,6 +868,22 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
     listed = [GREP_NOTE.format(names=", ".join(f"`{name}`" for name in outside.names)), *outside.rows] if outside.rows else []
     more = ", ".join(f"`{name}` ({count} lines)" for name, count in outside.no_room.items())
     return "\n".join([*([NO_ROOM.format(names=more)] if more else []), *listed])
+
+
+def _python_lines(repo: Path, report: Report, diff: str) -> str:
+    """The lines of Python files that name a function which *diff* changes, the first :data:`DEPENDS_CAP` of them; "" when there is none.
+    The question of ``--quick`` was measured with these words and this list."""
+    names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
+    found = lines_naming(repo, report.head_sha, names, "*.py")  # one search for all: each one reads every file
+    programs = lines_in_programs(repo, report.head_sha, names, ".py")
+    rows = [
+        f"- {path}:{line}: {text.strip()[:160]}"
+        for name in names
+        for path, lines in sorted((found.get(name, {}) | programs.get(name, {})).items())
+        for line, text in lines.items()
+        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text)
+    ][:DEPENDS_CAP]
+    return f"{PYTHON_NOTE}\n" + "\n".join(rows) if rows else ""
 
 
 def _int(v: Any) -> int | None:

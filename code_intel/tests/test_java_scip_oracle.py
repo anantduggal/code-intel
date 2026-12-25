@@ -7,8 +7,12 @@ import textwrap
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 from eval import scip_oracle as so
 from eval.oracle.java_scip import JavaProfile, attribute_field_calls, owner_symbol
+
+pytestmark = pytest.mark.measuring
 
 PKG = "scip-java maven . . com/example/shop/"
 SOURCE = textwrap.dedent("""\

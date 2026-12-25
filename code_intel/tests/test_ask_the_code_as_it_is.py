@@ -666,6 +666,7 @@ QUESTIONS = {
     "changes": [["shop/tax.py:rate"], ["shop/tax.py"], []],
     "dead": [["shop"]],
     "diff-impact": [["HEAD~1"]],
+    "explain": [["the", "rate", "of", "the", "tax"]],
     "impact": [["shop/tax.py:rate"]],
     "pack": [["shop/tax.py:rate"]],
     "plan": [["the rate of the tax is wrong"]],

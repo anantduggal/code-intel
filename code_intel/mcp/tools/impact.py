@@ -20,7 +20,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import CONSTRUCTOR_INIT, RUNS, NodeKind
+from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -76,7 +76,7 @@ def dependent_weight(edge_type: str) -> float:
     return DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
 
 
-_EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES"])}
+_EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES", *ASIDE_EDGES])}
 
 
 def _edge_order(dependent: Dependent) -> tuple[int, str, str, str]:
@@ -337,15 +337,12 @@ def _batch_query_callers(adapter: GraphStore | ServingGraph, target_ids: list[st
 
 
 def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> list[Dependent]:
-    """The stored links of ``_batch_query_callers``."""
+    """The stored links of ``_batch_query_callers``, those of who reads or sets a field and of who sets a variable among them."""
+    weights = {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT, **dict.fromkeys(ASIDE_EDGES, 1.0)}
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.
-        return [
-            d for d in adapter.dependents(target_ids, {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
-            # str(): a served row mixes str, bool and float values; these two are always str (ids and kinds).
-            if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", str(d["kind"]), str(d["target_id"]).rsplit(":", 1)[-1])
-        ]
+        return [d for d in adapter.dependents(target_ids, weights) if _is_dependent(d["via"], d["kind"], d["target_id"])]
     # DEFINES rides in the IN list and is narrowed here to a def's nested defs. Spelling that rule as an OR in the
     # WHERE made each caller query ~1.6x slower (p50 1.54 -> 2.66 ms over 300 code-intel targets); the IN list plus
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
@@ -353,9 +350,9 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
         "SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, b.id, r.type, a.is_test, "
         f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0 "
         f"FROM {LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
-        {"target_ids": target_ids, "types": [*DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
+        {"target_ids": target_ids, "types": [*weights]},
     )
-    rows = [r for r in rows if r[7] != "DEFINES" or is_dependent_edge(r[7], r[2], r[6].rsplit(":", 1)[-1])]
+    rows = [r for r in rows if _is_dependent(r[7], r[2], r[6])]
     return [
         {
             "id": r[0],
@@ -363,7 +360,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
             "kind": r[2],
             "file_path": r[3],
             "start_line": r[4],
-            "confidence": (1.0 if r[5] is None else r[5]) * dependent_weight(r[7]),
+            "confidence": (1.0 if r[5] is None else r[5]) * weights[r[7]],
             "target_id": r[6],
             "via": r[7],
             "is_test": bool(r[8]),
@@ -371,6 +368,10 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
         }
         for r in rows
     ]
+
+
+def _is_dependent(edge_type: str, source_kind: str, target_id: str) -> bool:
+    return edge_type in ASIDE_EDGES or is_dependent_edge(edge_type, source_kind, target_id.rsplit(":", 1)[-1])
 
 
 def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
@@ -390,19 +391,31 @@ def places_between(
 ) -> dict[tuple[str, str, str], list[SurePlace]]:
     """Where and how surely a symbol calls or uses one of *targets*, by the symbol, the target and the type of the link: every
     symbol, or *user* alone."""
-    if not targets:
-        return {}
-    if isinstance(adapter, ServingGraph):
-        rows = adapter.links_into(targets, user)
-    else:
-        rows = adapter.query(
-            f"SELECT a.id, b.id, r.type, r.confidence, r.metadata FROM {LINKS} WHERE b.id {among('ids')}{' AND a.id = :user' if user else ''}",
-            {"ids": sorted(targets)} | ({"user": user} if user else {}),
-        )
     return {
         (source, target, via): sure_places(confidence, places_of(json.loads(metadata)))
-        for source, target, via, confidence, metadata in rows
+        for source, target, via, confidence, metadata in _stored_into(adapter, targets, user)
     }
+
+
+def values_set(adapter: GraphStore | ServingGraph, field: str) -> dict[str, list[tuple[int, str]]]:
+    """What each one sets the field, or the variable, to, with the line, by who does."""
+    return {
+        source: [(line, value) for line, value in json.loads(metadata).get("values", ())]
+        for source, _, via, _, metadata in _stored_into(adapter, [field])
+        if via == EdgeType.WRITES
+    }
+
+
+def _stored_into(adapter: GraphStore | ServingGraph, targets: Collection[str], user: str | None = None) -> list[Any]:
+    """The source, target, type, confidence and metadata of each link into *targets*, or of those that *user* has."""
+    if not targets:
+        return []
+    if isinstance(adapter, ServingGraph):
+        return adapter.links_into(targets, user)
+    return adapter.query(
+        f"SELECT a.id, b.id, r.type, r.confidence, r.metadata FROM {LINKS} WHERE b.id {among('ids')}{' AND a.id = :user' if user else ''}",
+        {"ids": sorted(targets)} | ({"user": user} if user else {}),
+    )
 
 
 def no_surer(places: Iterable[SurePlace], most: float) -> list[SurePlace]:
@@ -815,13 +828,14 @@ def _batch_bfs(
 
 
 def batch_bfs_each(
-    adapter: GraphStore | ServingGraph, symbol_ids: Collection[str], max_depth: int | None = None
+    adapter: GraphStore | ServingGraph, symbol_ids: Collection[str], max_depth: int | None = None, alone: Collection[str] = ()
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
     """The dependents by tier of each of the symbols (``_batch_bfs``). What depends on a symbol is read once for all of
-    them: one query a level, however many symbols there are."""
+    them: one query a level, however many symbols there are. ``alone``: the symbols whose members did not change with them, and
+    of which no direct use surely breaks: a class of which one field changed, which who uses the class may never read."""
     hubs = getattr(adapter, "impact_hubs", None)
-    ready = {s: hubs[s] for s in symbol_ids if s in hubs} if max_depth is None and isinstance(hubs, dict) else {}
-    members = _members_of(adapter, [s for s in symbol_ids if s not in ready])
+    ready = {s: hubs[s] for s in symbol_ids if s in hubs and s not in alone} if max_depth is None and isinstance(hubs, dict) else {}
+    members = _members_of(adapter, [s for s in symbol_ids if s not in ready and s not in alone])
     seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
     known = Dependents()
     level = {s for found in seeds.values() for s in found}
@@ -832,8 +846,8 @@ def batch_bfs_each(
             break
 
     def walk(own: set[str]) -> dict[str, list[dict[str, Any]]]:
-        declared = {s for s in own if _interface_of(s) in own}
-        return _traverse(own, max_depth, partial(known.into, once=True), declared)
+        unsure = {s for s in own if s in alone or _interface_of(s) in own}
+        return _traverse(own, max_depth, partial(known.into, once=True), unsure)
 
     return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
 

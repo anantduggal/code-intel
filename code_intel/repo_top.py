@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -158,9 +159,27 @@ def graph_meant(folder: Path, *, any_graph: bool = False, by_repo: bool = False)
     return repository, db
 
 
+def owner_of(db: Path) -> Path | None:
+    """The repository that a graph is of which ``--db`` names: the one in which it lies, unless it says that it is of another project; for
+    one that lies in none what it says. None when nobody says it."""
+    from code_intel.freshness.revisions import graph_dir  # not at the top: a command without a graph does without
+
+    folder = Path(os.path.abspath(db)).parent
+    try:
+        top_of(folder)
+    except ValueError:  # in no repository
+        with contextlib.suppress(OSError, ValueError):
+            recorded = json.loads((graph_dir(db) / "manifest.json").read_text()).get("repo_root")
+            return Path(recorded) if recorded and Path(recorded).is_dir() else None
+        return None
+    lies_in = repository_of(folder)
+    return Path(other) if (other := not_of(lies_in, db)) else lies_in
+
+
 def as_meant(ctx: click.Context) -> dict[str, object]:
     """What the parameters of a command mean from where one stands, those that mean something else than they say. It is worked out when all
-    of them are read, so their order does not matter: the repository, then its graph, then the names that are files here."""
+    of them are read, so their order does not matter. First the repository: the one that ``--repo`` names, else the one that a typed graph
+    is of, else that of the folder; then its graph; then the names that are files here, if here is in that repository."""
     any_graph, given, source = ctx.meta.get(ANY_GRAPH), ctx.params, ctx.get_parameter_source
     if any_graph is None or not given.keys() & {"repo", "db"}:
         return {}
@@ -171,15 +190,14 @@ def as_meant(ctx: click.Context) -> dict[str, object]:
     out: dict[str, object] = {}
     if "db" in given and source("db") is ParameterSource.DEFAULT:
         repository, db = graph_meant(folder, any_graph=any_graph)
-        its_own = True
         if db != here / DEFAULT_DB:
             out["db"] = str(db)
-    else:  # a graph that is typed is that of the repository in which it lies
-        repository = repository_of(folder)
-        its_own = "db" not in given or repository_of(Path(os.path.abspath(str(given["db"]))).parent) == repository
+    else:  # where any graph will do, ``--db`` is where one goes and says nothing about the repository
+        typed = None if named or any_graph or "db" not in given else owner_of(Path(str(given["db"])))
+        repository = typed or repository_of(folder)
     if not named and str(given.get("repo")) == "." and repository != here:
         out["repo"] = type(given["repo"])(repository)
-    if its_own and repository_of(here) == repository:
+    if repository_of(here) == repository:
         for param in ctx.command.params:
             if isinstance(param.type, CodeName) and (value := given[str(param.name)]):
                 words = [_from_here(here, repository, w, param.type.folders) for w in (value if isinstance(value, tuple) else (value,))]

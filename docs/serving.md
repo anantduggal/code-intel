@@ -3,10 +3,19 @@
 ## Stdio, for one agent
 
 ```bash
-python -P -m code_intel.mcp.server --db .code-intel/graph.db
+code-intel setup
 ```
 
-This is what an MCP client starts itself (see the [Quickstart](quickstart.md)). The graph is opened read-only.
+An MCP client starts this server itself; `setup` tells Claude Code, Codex and Cursor how (see the [Quickstart](quickstart.md)). It writes
+the full path of the Python that code-intel is installed in, because a plain `python` is often another one, or none:
+
+```json
+"command": "/home/you/.local/share/uv/tools/code-intel/bin/python",
+"args": ["-P", "-m", "code_intel.mcp.server", "--db", ".code-intel/graph.db"]
+```
+
+Any other client takes the same `command` and `args`, with the full path of the graph, and the same name, `codeintel`: the review's
+agents look for the tools under it. The graph is opened read-only.
 How either server finds its graph and the repository it was built from (`--db`, `CODE_INTEL_DB`, `--repo`,
 `CODE_INTEL_REPO`, the build manifest): [Pointing the server at a graph](serve-config.md).
 

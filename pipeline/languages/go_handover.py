@@ -32,7 +32,7 @@ class Handover:
         self._done: set[tuple[str, str, int]] = set()  # (user, method, the byte where the place begins)
 
     def visit(self, n, user: str) -> None:
-        look = self._PLACES.get(n.type)
+        look = self.PLACES.get(n.type)
         if look is not None:
             look(self, n, user)
 
@@ -80,6 +80,8 @@ class Handover:
 
     def _asks(self, t: GoType | None) -> bool:
         """Whether a type is an interface whose methods are known, in one build at least."""
+        if t is None:
+            return False
         t = self.p.underlying(t)
         if isinstance(t, EitherOf):
             return any(map(self._asks, t.types))
@@ -228,10 +230,10 @@ class Handover:
 
     def _generic_call(self, n, user: str) -> None:
         """`f[T](x)`, which reads as a conversion."""
-        named, written = self.w.generic_function(n), instantiated(n)
-        if named is not None and written is not None:
+        called, written = self.w.called_as_conversion(n), instantiated(n)
+        if called is not None and written is not None:
             types = _items(written.child_by_field_name("type_arguments"))
-            self._arguments(self.w.declared(*named), [n.child_by_field_name("operand")], types, user)
+            self._arguments(self.p.underlying(self.w.infer(called)), [n.child_by_field_name("operand")], types, user)
         else:
             self._values([n.child_by_field_name("operand")], [self.w.type_of(n.child_by_field_name("type"))], user)
 
@@ -254,7 +256,7 @@ class Handover:
             wanted = [*wanted[:-1], *[asked(last.elem) if isinstance(last, ListOf) else None] * max(0, given - len(wanted) + 1)]
         self._values(args, wanted, user)
 
-    _PLACES: ClassVar[dict[str, Callable[[Handover, Node, str], None]]] = {
+    PLACES: ClassVar[dict[str, Callable[[Handover, Node, str], None]]] = {
         "return_statement": _return,
         "assignment_statement": _assignment,
         "var_spec": _variable,

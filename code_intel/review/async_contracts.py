@@ -15,6 +15,7 @@ from code_intel.review.libraries import IMPLICIT_CALLS, LIBRARIES, active, own_n
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.signatures import decorator_base
 from pipeline.checker import TIER as CHECKER
+from pipeline.languages.of_file import is_python
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
@@ -135,7 +136,7 @@ class _Sources:
         if sid in self.bodies:
             return self.bodies[sid]
         node = self.index.symbols.get(sid)
-        if not node or not node.file_path.endswith(".py") or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+        if not node or not is_python(node) or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
             return None
         if node.file_path not in self.files:
             self.files[node.file_path] = self._parse(node.file_path)

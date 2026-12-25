@@ -96,6 +96,7 @@ main[aria-busy="true"] { opacity: 0.5; transition: opacity 0.2s 0.25s; }
 pre { margin: 0; font: 400 13px/20px var(--mono); white-space: pre; overflow: hidden; }
 pre em { font-style: normal; color: var(--red); }
 .one pre { font-size: 12px; text-overflow: ellipsis; }
+.one .says span { white-space: normal; line-height: 15px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .one pre div { overflow: hidden; text-overflow: ellipsis; }
 /* As large as the longest name lets it be. */
 .big .name a { font-size: clamp(15px, min(5.8vw, 34vw / var(--letters)), 84px); letter-spacing: -0.035em; line-height: 1.1; }

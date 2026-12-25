@@ -22,7 +22,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
-from pipeline.source import read_source
+from pipeline.source import Places, read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_components import Code, code_of
@@ -1023,10 +1023,10 @@ def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> l
     used other than by the names of its exports.
     """
     imports: list[dict[str, Any]] = []
-    own_require = replaces_require(tree.root_node)
+    own_require, places = replaces_require(tree.root_node), Places(source)
 
     for child in tree.root_node.children:
-        if child.type == "export_statement" and (reexport := _extract_reexport(child)) is not None:
+        if child.type == "export_statement" and (reexport := _extract_reexport(child, places)) is not None:
             imports.append(reexport)
             continue
         if child.type != "import_statement":
@@ -1070,6 +1070,7 @@ def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> l
                                     specifiers.append({
                                         "name": spec_name,
                                         "type_only": stmt_type_only or spec_type_only,
+                                        "at": places.of(spec_name_node),
                                     })
                     elif clause_child.type == "identifier":
                         # Default import: import Foo from '...'
@@ -1078,6 +1079,7 @@ def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> l
                             "name": spec_name,
                             "type_only": stmt_type_only,
                             "default": True,
+                            "at": places.of(clause_child),
                         })
                     elif clause_child.type == "namespace_import":
                         # Star import: import * as Foo from '...'
@@ -1087,6 +1089,7 @@ def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> l
                                 specifiers.append({
                                     "name": f"* as {spec_name}",
                                     "type_only": stmt_type_only,
+                                    "at": places.of(ns_child),
                                 })
                                 whole = _used_as_a_whole(spec_name, tree.root_node, source)
 
@@ -1094,10 +1097,11 @@ def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> l
             "source": module_path,
             "specifiers": specifiers,
             "type_only": stmt_type_only,
+            "at": places.of(source_node),
             **_whole(whole),
         })
 
-    imports.extend(_extract_loads((found or found_in(tree)).get("load", ()), tree.root_node, own_require, source))
+    imports.extend(_extract_loads((found or found_in(tree)).get("load", ()), tree.root_node, own_require, source, places))
     return imports
 
 
@@ -1174,28 +1178,28 @@ def _then_says_what_it_takes(holder: SyntaxNode, source: bytes) -> bool:
     return not _used_as_a_whole(_node_text(pattern), then, source) if pattern.type == "identifier" else _names_every_key(pattern)
 
 
-def _extract_reexport(stmt: Any) -> dict[str, Any] | None:
+def _extract_reexport(stmt: Any, places: Places) -> dict[str, Any] | None:
     """``export { a, b as c } from './m'``, ``export * from './m'`` or ``export * as ns from './m'``."""
     module = stmt.child_by_field_name("source")
     if module is None:
         return None
     type_only = any(c.type == "type" for c in stmt.children)
     specifiers = [
-        {"name": _node_text(spec.child_by_field_name("name")), "type_only": type_only or any(c.type == "type" for c in spec.children)}
+        {"name": _node_text(name), "type_only": type_only or any(c.type == "type" for c in spec.children), "at": places.of(name)}
         for clause in stmt.named_children
         if clause.type == "export_clause"
         for spec in clause.named_children
-        if spec.type == "export_specifier"
+        if spec.type == "export_specifier" and (name := spec.child_by_field_name("name")) is not None
     ]
     named = any(clause.type == "namespace_export" for clause in stmt.named_children)  # ``* as ns``: who takes ``ns`` is not followed
-    return {"source": _node_text(module).strip("'\""), "specifiers": specifiers, "type_only": type_only, "reexport": True, **_whole(named)}
+    return {"source": _node_text(module).strip("'\""), "specifiers": specifiers, "type_only": type_only, "at": places.of(module), "reexport": True, **_whole(named)}
 
 
 _LOADS = """(call_expression function: (import)) @load
 ((call_expression function: (identifier) @_called) @load (#eq? @_called "require"))"""
 
 
-def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: bool, source: bytes) -> list[dict[str, Any]]:
+def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: bool, source: bytes, places: Places) -> list[dict[str, Any]]:
     """Every ``import('./m')`` and ``require('./m')`` with a fixed specifier, wherever it stands, and the names taken from it:
     ``const { a } = require('./m')``, ``require('./m').a``."""
     out: list[dict[str, Any]] = []
@@ -1209,7 +1213,8 @@ def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: b
         module = next((a for a in arguments.named_children if a.type != "comment"), None)
         if module is None or module.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in module.children):
             continue
-        record = {"source": _node_text(module).strip("'\"`"), "specifiers": taken_from(node, is_require), "type_only": False}
+        taken = [{"name": _node_text(name), "type_only": False, "at": places.of(name)} for name in taken_from(node, is_require)]
+        record = {"source": _node_text(module).strip("'\"`"), "specifiers": taken, "type_only": False, "at": places.of(module)}
         record["loaded_by"] = "require" if is_require else "import"
         if not is_require or _runs_later(node):
             record["deferred"] = True
@@ -1217,19 +1222,20 @@ def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: b
     return out
 
 
-def taken_from(load: SyntaxNode, is_require: bool) -> list[dict[str, Any]]:
+def taken_from(load: SyntaxNode, is_require: bool) -> list[SyntaxNode]:
+    """The names that the code around a load takes from the module, where they are written."""
     holder, is_module = load.parent, is_require
     while holder is not None and holder.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
         is_module |= holder.type == "await_expression"
         holder = holder.parent
     if holder is None or not is_module:  # ``import("./x").then`` is a member of the promise
         return []
-    if holder.type == "member_expression":
-        return [{"name": _node_text(holder.child_by_field_name("property")), "type_only": False}]
+    if holder.type == "member_expression" and (taken := holder.child_by_field_name("property")) is not None:
+        return [taken]
     name = holder.child_by_field_name("name") if holder.type == "variable_declarator" else None
     if name is not None and name.type == "identifier" and is_require:
-        return [{"name": _node_text(name), "type_only": False}]  # as for ``import x from``
-    return _pattern_specifiers(name) if name is not None else []
+        return [name]  # as for ``import x from``
+    return _pattern_keys(name) if name is not None else []
 
 
 def _runs_later(load: SyntaxNode) -> bool:
@@ -1240,14 +1246,11 @@ def _runs_later(load: SyntaxNode) -> bool:
     return around is not None or in_one_case_only(load)
 
 
-def _pattern_specifiers(pattern: Any) -> list[dict[str, Any]]:
+def _pattern_keys(pattern: SyntaxNode) -> list[SyntaxNode]:
     """The names ``{ a, b: c }`` takes from a module: ``a`` and ``b``."""
-    specifiers: list[dict[str, Any]] = []
-    for p in pattern.children if pattern.type == "object_pattern" else ():
-        key = p if p.type == "shorthand_property_identifier_pattern" else p.child_by_field_name("key") if p.type == "pair_pattern" else None
-        if key is not None:
-            specifiers.append({"name": _node_text(key), "type_only": False})
-    return specifiers
+    parts = pattern.children if pattern.type == "object_pattern" else ()
+    keys = (p if p.type == "shorthand_property_identifier_pattern" else p.child_by_field_name("key") if p.type == "pair_pattern" else None for p in parts)
+    return [key for key in keys if key is not None]
 
 
 def _node_text(node: Any) -> str:

@@ -19,7 +19,7 @@ def entry(node_id: str, *, test: bool = False, line: int | None = 1) -> SymbolEn
 
 
 class Adapter:
-    """A database stand-in: knows some ids, answers the name query from ``rows``, and records what it was asked."""
+    """A database stand-in: knows some ids, answers the name query from ``rows``, has no field, and records what else it was asked."""
 
     def __init__(self, known: tuple[str, ...] = (), rows: list[str] | None = None) -> None:
         self.known, self.rows, self.asked = set(known), rows or [], []
@@ -29,12 +29,14 @@ class Adapter:
         return (node_id,) if node_id in self.known else None
 
     def query(self, sql: str, params: dict[str, Any]) -> list[list[str]]:
+        if "fields" in params:
+            return []
         self.asked.append(("query", sql, params))
         return [[r] for r in self.rows]
 
 
 class Serving(ServingGraph):
-    """A serving-graph stand-in: only ``find_node`` and ``named``."""
+    """A serving-graph stand-in: only ``find_node`` and ``named``, and no field."""
 
     def __init__(self, named: list[str]) -> None:  # no database
         self._named, self.asked = named, []
@@ -45,6 +47,9 @@ class Serving(ServingGraph):
     def named(self, name: str) -> list[str]:
         self.asked.append(name)
         return list(self._named)
+
+    def fields(self, name: str) -> list[str]:
+        return []
 
 
 def index(*entries: SymbolEntry) -> SymbolIndex:

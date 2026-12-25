@@ -40,11 +40,12 @@ def attach(
     them to *report*: ``findings`` (ranked, ``code-intel.review/1`` finding dicts), ``checks`` (schema, verdict,
     counts, tests_to_run, timings) and ``counts.check_errors`` / ``counts.check_warnings``. Returns *report*."""
     from code_intel.review.engine import review
+    from code_intel.review.snapshot import review_cache
 
     root = Path(repo).resolve()
     t0 = time.perf_counter()
     try:
-        rep = review(root, spec, cache_dir=(root / ".code-intel" / "review-cache") if cache else None, log=log)
+        rep = review(root, spec, cache_dir=review_cache(root) if cache else None, log=log)
     except Exception as exc:  # noqa: BLE001 -- the dependency report stands on its own
         report["findings"] = []
         report["checks"] = {"schema": SCHEMA, "error": f"{type(exc).__name__}: {exc}"}

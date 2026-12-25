@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import os
 import re
 from collections import defaultdict
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_KINDS
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import places_at
@@ -38,6 +39,7 @@ from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, 
 from pipeline.dead_code import is_test_path
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
+from pipeline.languages.of_file import LANGUAGE, with_ending
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
 DEPENDENT_EDGES = tuple(DEPENDENT_EDGE_WEIGHTS)
@@ -193,6 +195,7 @@ class Sites:
     names: list[str]
     hits: list[Hit] = field(default_factory=list)
     graph_only: list[GraphOnly] = field(default_factory=list)
+    leads: dict[str, set[str]] = field(default_factory=dict)  # by file, the symbols of the name that its links lead to
     notes: list[str] = field(default_factory=list)
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives the symbol there
     mounts: Mounts = field(default_factory=Mounts)  # how the report names a graph symbol's file
@@ -279,7 +282,7 @@ def find_sites(
         hits, cover = file_at(path).classify(in_file, edges)
         sites.hits += hits
         covered |= cover
-    sites.graph_only = edges.uncovered(covered)
+    sites.graph_only, sites.leads = edges.uncovered(covered), edges.leads
     sites.notes += _coverage_notes(set(indexed), {m.path for m in matches})
     return sites
 
@@ -353,6 +356,10 @@ class _Edges:
     into_target: dict[str, GraphOnly]  # caller id -> its first edge into the target itself
     certain: set[tuple[str, int]]  # (file, call line) where a call surely reaches the target
     of_method: bool  # the target is a method
+    leads: dict[str, set[str]]  # file -> the symbols of the name that its links lead to
+    # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
+    columns: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
+    receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, adapter: GraphStore, target: Target, names: list[str], mounts: Mounts) -> _Edges:
@@ -360,13 +367,18 @@ class _Edges:
         under the searched root."""
         rows = adapter.query(
             f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, a.is_test FROM {LINKS} "
-            f"WHERE (b.name {among('names')} OR b.id = :id) AND r.type {among('types')} ORDER BY a.id, r.type",
-            {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
+            # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
+            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')} OR id = :id) AND r.type {among('types')} "
+            "ORDER BY a.id, r.type",
+            {"names": names or [target.name], "id": target.id, "types": [*DEPENDENT_EDGES, *ASIDE_EDGES]},
         )
         by_symbol = partial(defaultdict, set)
-        edges = cls(target.id, defaultdict(by_symbol), defaultdict(set), defaultdict(by_symbol), {}, set(), target.kind == "Method")
+        edges = cls(
+            target.id, defaultdict(by_symbol), defaultdict(set), defaultdict(by_symbol), {}, set(), target.kind == "Method", by_symbol()
+        )
         for caller, graph_file, meta, confidence, edge_type, callee, caller_is_test in rows:
             caller_file = mounts.to_text(graph_file or "")
+            edges.leads[caller_file].add(callee)
             places = places_at(confidence, meta)
             lines = doubtful_lines(places)
             for line, *more in places if caller_file else ():
@@ -390,7 +402,10 @@ class _Edges:
         at_word = self.at_word.get((m.path, m.line, m.col))
         if at_word:
             return _Resolution(frozenset(at_word), AT_LINE, line=m.line, exact=True)
-        words = {other.col for other in by_line[m.line]}
+        here = m.path, m.line
+        if here not in self.columns:
+            self.columns[here] = frozenset(other.col for other in by_line[m.line])
+        words = self.columns[here]
         at_line = {symbol for symbol, columns in self.at_line.get((m.path, m.line), {}).items() if not columns <= words}
         if at_line:
             return _Resolution(frozenset(at_line), AT_LINE, line=m.line)
@@ -410,8 +425,10 @@ class _Edges:
 
     def _receivers(self, path: str, line: int, symbol: str, by_line: Mapping[int, Collection[Match]]) -> set[str]:
         """What the name is looked up on where the edge to ``symbol`` stands: at its own word, or anywhere on the line when it has none."""
-        words, columns = by_line.get(line, ()), self.at_line[(path, line)][symbol]
-        return {receiver(m) for m in [m for m in words if m.col in columns] or words}
+        if (path, line, symbol) not in self.receivers:
+            words, columns = by_line.get(line, ()), self.at_line[(path, line)][symbol]
+            self.receivers[path, line, symbol] = {receiver(m) for m in [m for m in words if m.col in columns] or words}
+        return self.receivers[path, line, symbol]
 
     def uncovered(self, covered: set[str]) -> list[GraphOnly]:
         """Edges into the target from a def (or, for a module-level edge, a file) that holds no code use of the names."""
@@ -432,6 +449,14 @@ class _Use(NamedTuple):
     uncertain: bool = False
 
 
+class _LineAt(NamedTuple):
+    """What all matches of a line share: a file can have thousands of them, and of defs, on one line."""
+
+    graph_def: str  # the graph's innermost def around it, or ``""``
+    scope: str | None  # the source's; None: it cannot tell, the graph's def stands in
+    code: str  # the line, stripped and cut
+
+
 @dataclass
 class _File:
     """One file with hits: what the source and the graph know about it."""
@@ -449,7 +474,7 @@ class _File:
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
-        return cls(path, indexed, _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans)
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans)
 
     def classify(self, matches: list[Match], edges: _Edges) -> tuple[list[Hit], set[str]]:
         """One hit per (line, class), and the graph defs (or ``file:<path>`` at module level) whose code uses can
@@ -460,9 +485,11 @@ class _File:
         hits: list[Hit] = []
         seen: set[tuple[int, str]] = set()
         covered: set[str] = set()
+        line_at = functools.cache(self._line_at)
         for m in matches:
-            graph_def = innermost(self.graph_spans, m.line)
-            hit = self._classify(m, graph_def, edges, by_line)
+            at = line_at(m.line, m.text)
+            graph_def = at.graph_def
+            hit = self._classify(m, at, edges, by_line)
             if KINDS[hit.cls].evidence:
                 covered.add(graph_def or f"file:{self.path}")
             if (hit.line, hit.cls) not in seen:
@@ -470,8 +497,11 @@ class _File:
                 hits.append(hit)
         return hits, covered
 
-    def _classify(self, m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Collection[Match]]) -> Hit:
-        scope = self.view.enclosing(m.line)  # None: the source cannot tell, the graph's def stands in
+    def _line_at(self, line: int, text: str) -> _LineAt:
+        return _LineAt(innermost(self.graph_spans, line), self.view.enclosing(line), text.strip()[:160])
+
+    def _classify(self, m: Match, at: _LineAt, edges: _Edges, by_line: Mapping[int, Collection[Match]]) -> Hit:
+        graph_def, scope, code = at
         outer = short_name(graph_def) if graph_def else ""
         enclosing = scope if scope is not None else outer
         lexical = self._lexical_class(m)
@@ -485,7 +515,7 @@ class _File:
             stands = self.view.stands(m)
             if stands is Stands.TEXT or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)
-        return Hit(m.path, m.line, m.text.strip()[:160], use.cls, m.name, enclosing, self.is_test, *use[1:])
+        return Hit(m.path, m.line, code, use.cls, m.name, enclosing, self.is_test, *use[1:])
 
     def _lexical_class(self, m: Match) -> str:
         """The class the text alone decides, or ``""`` for a code use the graph must resolve."""
@@ -504,6 +534,11 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
     edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it."""
     shape = use_shape(m)
     res = edges.resolve(m, graph_def, shape, by_line)
+    if (
+        edges.target and shape is Shape.OTHER and (receiver(m) or len(by_line[m.line]) == 1)
+    ):  # as a field is used: the edge of one stands for it
+        fields = {reached for reached in res.reached if reached.endswith(f":{NodeKind.FIELD}")}
+        res = res._replace(reached=frozenset(fields), exact=True) if fields and edges.target not in res.reached else res
     to_target = edges.target in res.reached
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
@@ -537,8 +572,8 @@ def _is_code(path: str) -> bool:
 def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
     """Source files the graph parsed, path under the searched root -> path in the graph: a File node in a parsed
     language (a YAML or Markdown file can have a File node too, but no symbols or edges, so its hits are text)."""
-    rows = adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")
-    return {mounts.to_text(r[0]): r[0] for r in rows if r[0] and _is_code(r[0])}
+    rows = adapter.query("SELECT file_path, metadata FROM CodeNode WHERE kind = 'File'")
+    return {mounts.to_text(r[0]): r[0] for r in rows if r[0] and _is_code(with_ending(r[0], json.loads(r[1] or "{}").get(LANGUAGE)))}
 
 
 def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[Span]]:

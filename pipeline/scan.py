@@ -171,12 +171,12 @@ def _ignored(base: str, paths: Iterable[str]) -> set[str]:
     """Those of *paths* that are not to be read: git ignores them, they are its own (``.git/config`` can hold a
     password), or it gives no answer. Each repository is asked about its own files, all in one call; one that lies in
     *base*'s, such as a submodule, is a file of the repository around it, which is asked about it next."""
-    home = _repository(base)
+    home = repository_of(base)
     ignored: set[str] = set()
     about = {p: p for p in paths}  # what is asked about for a path: itself, then the repository that holds it
     while about:
         repositories: dict[str | None, set[str]] = {}
-        holds = {folder: _repository(folder) for folder in {os.path.dirname(name) for name in about.values()}}
+        holds = {folder: repository_of(folder) for folder in {os.path.dirname(name) for name in about.values()}}
         for name in about.values():
             repositories.setdefault(holds[os.path.dirname(name)], set()).add(name)
         said = {top: _said_ignored(top, base, names) for top, names in repositories.items()}
@@ -225,7 +225,7 @@ def _said_ignored(top: str | None, base: str, paths: set[str]) -> set[str]:
     return own | (said & paths)
 
 
-def _repository(folder: str) -> str | None:
+def repository_of(folder: str) -> str | None:
     """The top of the repository that *folder* lies in."""
     return next((at for at in (folder, *map(str, Path(folder).parents)) if os.path.lexists(os.path.join(at, ".git"))), None)
 
@@ -328,7 +328,7 @@ def _ignored_files(root: Path) -> set[str]:
     try:
         return set(_ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory"))
     except subprocess.CalledProcessError as exc:
-        if _repository(os.path.realpath(root)):  # a review can supply a list of files outside a checkout
+        if repository_of(os.path.realpath(root)):  # a review can supply a list of files outside a checkout
             _say_not_known(root, os.fsdecode(exc.stderr).strip())
         return set()
 
@@ -352,7 +352,7 @@ def held(root: Path, names: Iterable[str]) -> list[str]:
     try:
         listed = set(_source_files(root))
     except (OSError, subprocess.CalledProcessError):
-        listed = set() if _repository(os.path.realpath(root)) else set(names)
+        listed = set() if repository_of(os.path.realpath(root)) else set(names)
     names = [n for n in names if n in listed]
     left = set(leads_out(root, names))
     return [n for n in names if n not in left]

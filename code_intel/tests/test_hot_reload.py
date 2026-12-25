@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from code_intel.freshness.revisions import RevisionStore, resolve_graph
+from code_intel.freshness.revisions import CURRENT_FILE, RevisionStore, resolve_graph
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.tests.conftest import watchers_end
 from code_intel.tests.differential import INITIAL_FILES, Repo
@@ -133,6 +133,20 @@ def test_a_published_revision_is_loaded_before_any_request_asks_for_it(tmp_path:
     stop.set()
     assert follower.get().rev == rev and len(loads.seen) == 2  # the first request finds it loaded
     assert loads.seen[1][0] == rev and loads.seen[1][2].startswith("graph-watch")
+
+
+def test_a_revision_is_loaded_once_however_often_its_name_is_written(tmp_path: Path) -> None:
+    db = tmp_path / ".code-intel" / "graph.db"
+    _publish(db)
+    follower = GraphFollower(db, loads := _Loads())
+    state, current = follower.get(), db.parent / CURRENT_FILE
+    second = current.with_name("second")
+    second.hardlink_to(current)  # as for a moment while a file is replaced: the same content, another stamp
+    second.unlink()
+
+    assert follower.get() is state and len(loads.seen) == 1
+    rev = _publish(db)
+    assert follower.get().rev == rev and len(loads.seen) == 2
 
 
 def test_no_watcher_outlives_the_test_that_made_its_server(tmp_path: Path) -> None:

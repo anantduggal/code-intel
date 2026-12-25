@@ -1,4 +1,4 @@
-"""Human CLI on the graph: ``impact``, ``callers``, ``where``, ``dead``, ``diff-impact``.
+"""Human CLI on the graph: ``impact``, ``callers``, ``where``, ``explain``, ``dead``, ``diff-impact``.
 
 Each command opens the graph read-only, answers from the same cores as the MCP tools, and prints rich tables
 (or ``--json``). Symbols can be named the way a person would: ``add_item``, ``Cart.add_item``,
@@ -44,6 +44,8 @@ def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool)
 
     res = resolve(adapter, symbol, pick=pick)
     if res.node_id:
+        if res.message:
+            click.echo(res.message.rstrip(), err=True)
         return res.node_id
     if as_json:
         _emit_json({"error": res.message, "candidates": res.candidates})
@@ -120,6 +122,33 @@ def where(name: str, limit: int, db: str, repo: str, as_json: bool) -> None:
         return
     render_where(Out(), data)
     if not data["definitions"]:
+        sys.exit(1)
+
+
+@click.command()
+@click.argument("topic", nargs=-1, required=True)
+@_common
+def explain(topic: tuple[str, ...], db: str, repo: str, as_json: bool) -> None:
+    """How TOPIC works, in your own words: the way through it, function by function, with the code."""
+    from code_intel.freshness.revisions import graph_dir
+    from code_intel.mcp.code import Source
+    from code_intel.mcp.serving import serving_graph
+    from code_intel.mcp.tools.explain import explain_topic, not_here
+    from pipeline.fingerprint import resolve_repo_root
+    from search.build import load_source_roots
+    from search.engine import load_search_engine
+
+    words, adapter = " ".join(topic), open_graph(db)
+    files, root = graph_dir(adapter.path), resolve_repo_root(db)
+    engine = load_search_engine(files, root)
+    graph, source = serving_graph(adapter), Source(load_source_roots(files, root), files)
+    told = explain_topic(words, engine, graph, source)
+    answer = told or not_here(words, engine, graph, source)
+    if as_json:
+        _emit_json({"topic": words, "answer": told, "error": None if told else answer})
+    else:
+        click.echo(answer, err=told is None)
+    if told is None:
         sys.exit(1)
 
 

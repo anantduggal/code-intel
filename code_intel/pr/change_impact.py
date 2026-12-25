@@ -3,7 +3,8 @@ the MCP tool ``diff_impact`` and the explorer's changes overlay."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +22,12 @@ from code_intel.mcp.tools.impact import (
     name_places,
 )
 from code_intel.pr.diff import DiffError, touched_in_graph
+from code_intel.pr.fields import changed_fields, members_apart
 from code_intel.pr.removed import RemovedImpact, removed_impact
+from code_intel.review.made_constructor import Constructors, changed_constructors
 from code_intel.review.removed_uses import is_dunder, unnoticed
 from code_intel.review.touched import range_diff, touched_symbols
+from pipeline.languages.of_file import is_python
 
 
 @dataclass
@@ -36,6 +40,9 @@ class Change:
     removed: RemovedImpact
     files: int  # how many the diff touches
     notes: list[str]  # what of the diff the symbols do not show
+    fields: list[dict[str, Any]] = field(default_factory=list)  # each changed field and the places that name it
+    alone: set[str] = field(default_factory=set)  # the classes of which only fields changed
+    constructors: Constructors | None = None  # those that Python makes from a changed field
 
 
 @dataclass
@@ -56,31 +63,37 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     except ValueError as exc:
         raise DiffError(str(exc)) from exc
     touched = touched_symbols(root, diff)
-    changed = touched_in_graph(adapter, touched.symbols)
+    symbols = members_apart(adapter, touched.symbols)
+    changed = touched_in_graph(adapter, symbols)
     callers = hub_scores(adapter, [c["id"] for c in changed])
     for c in changed:
         c["callers"] = callers.get(c["id"], 0)
-    unseen = unnoticed(adapter, root, diff, {t.node.id: t.dropped for t in touched.symbols})
+    unseen = unnoticed(adapter, root, diff, {t.node.id: t.dropped for t in symbols})
     code = [c for c in changed if c["change"] != "text" and c["id"] not in unseen]
-    return Change(changed, code, removed_impact(adapter, repo, diff, touched.removed), len(diff.files), touched.notes)
+    fields = changed_fields(adapter, root, diff, symbols, {c["id"] for c in changed})
+    alone = {t.node.id for t in symbols if t.only_fields}
+    with_fields = [t.node.id for t in symbols if t.fields and is_python(t.node)]
+    made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None
+    removed = removed_impact(adapter, repo, diff, touched.removed)
+    return Change(changed, code, removed, len(diff.files), touched.notes, fields, alone, made)
 
 
-def dependents(adapter: Any, seeds: list[dict[str, Any]], removed: RemovedImpact, depth: int) -> Dependents:
-    """Everything that depends on the changed symbols ``seeds`` or still uses what was removed."""
-    per_seed = batch_bfs_each(adapter, [s["id"] for s in seeds], depth)
+def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
+    """Everything that depends on the changed code or still uses what was removed."""
+    per_seed = batch_bfs_each(adapter, [s["id"] for s in change.code], depth, change.alone)
     merged = merge_tiers(per_seed)
-    may_run: dict[str, float] = {}
-    for row, seed in _through_base(adapter, seeds):
-        may_run |= dict.fromkeys(row["uses"], OVERRIDE_CONFIDENCE)
+    overriding = _through_base(adapter, change.code)
+    may_run = {method: OVERRIDE_CONFIDENCE for row, _ in overriding for method in row["uses"]}
+    built = _through_constructors(adapter, change.constructors, per_seed) if change.constructors is not None else []
+    for row, seed in [*overriding, *built]:
         _add_direct(merged, row, {seed})
-        if all(row["id"] != s["id"] for tier in per_seed[seed].values() for s in tier):
-            per_seed[seed][_classify_tier(row["path_confidence"], row["path_confidence"])].append(row)
-    for user in removed.users.values():
+        _add_best(per_seed[seed], row)
+    for user in change.removed.users.values():
         _add_direct(merged, {k: v for k, v in user.items() if k != "uses"}, user["uses"])
     for entry in merged.values():
         if entry["uses"]:
             entry["sym"] = {**entry["sym"], "uses": entry["uses"]}
-    asked = {s["id"] for s in seeds}
+    asked = {s["id"] for s in change.code}
     name_places(adapter, {"direct": [entry["sym"] for entry in merged.values()]}, {m: c for m, c in may_run.items() if m not in asked})
     return Dependents(per_seed, merged)
 
@@ -97,6 +110,46 @@ def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: s
         have["sym"] = row
     have["sym"] = {**have["sym"], "path_confidence": best}
     have["tier"] = min(have["tier"], tier, key=_TIER_ORDER.index)
+
+
+def _add_best(tiers: dict[str, list[dict[str, Any]]], row: dict[str, Any]) -> None:
+    """Add a direct dependent to one symbol's tiers, unless it is there already and as sure."""
+    tier = _classify_tier(row["path_confidence"], row["path_confidence"])
+    have = next((t for t, rows in tiers.items() if any(r["id"] == row["id"] for r in rows)), None)
+    if have is not None and _TIER_ORDER.index(have) <= _TIER_ORDER.index(tier):
+        return
+    if have is not None:
+        tiers[have] = [r for r in tiers[have] if r["id"] != row["id"]]
+    tiers[tier].append(row)
+
+
+def _direct_user(row: dict[str, Any]) -> dict[str, Any]:
+    return {**_affected_symbol(row, 1, row["confidence"]), "uses": dict([linked_to(row)])}
+
+
+def _through_constructors(adapter: Any, made: Constructors, seeds: Collection[str]) -> list[tuple[dict[str, Any], str]]:
+    """What the changed fields of a class break, with its id: a call that builds an object of it, or of a class below it, and
+    that Python refuses now, and a class below it that Python no longer lets be defined."""
+    changed = {seed: classes for seed, classes in made.changed.items() if seed in seeds}
+    lost = {seed: made.undefined(seed) - {seed} for seed in changed}
+    bases = as_view(adapter).bases(sorted({cid for undefined in lost.values() for cid in undefined}))
+    users: dict[str, list[dict[str, Any]]] = {}
+    for user in _batch_query_callers(
+        adapter, sorted({cid for classes in changed.values() for cid in classes} | {base for _, base in bases})
+    ):
+        users.setdefault(user["target_id"], []).append(user)
+    out = []
+    for seed, classes in changed.items():
+        for cid in classes:
+            for user in users.get(cid, ()):
+                line = user["start_line"] if user["kind"] != "File" else None
+                if user["via"] == "CALLS" and made.refuses(seed, cid, user["file_path"], line):
+                    out.append((_direct_user(user), seed))
+        for cid, base in bases:
+            if cid in lost[seed]:
+                found = (u for u in users.get(base, ()) if u["id"] == cid and u["via"] == "EXTENDS")
+                out += [(_direct_user(u), seed) for u in found]
+    return out
 
 
 def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:

@@ -12,6 +12,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.review.contract_changes import own_nodes
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.python_sites import Function, Source, Sources
+from pipeline.languages.of_file import is_python
 
 if TYPE_CHECKING:
     from code_intel.models import Edge, Node
@@ -196,7 +197,7 @@ def check_exception_flow(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     for sid in sorted(ctx.modified_ids | ctx.added_ids):
         caller = ctx.hix.symbols.get(sid)
-        if not caller or not caller.file_path.endswith(".py") or ctx.hix.is_test(caller):
+        if not caller or not is_python(caller) or ctx.hix.is_test(caller):
             continue
         for call in _new_calls(ctx, caller, sources):
             for raised, handler in _risks(ctx, call.source, call.expr, call.target, sources):

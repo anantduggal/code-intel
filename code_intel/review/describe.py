@@ -491,7 +491,7 @@ def _resolve(ctx, name: str) -> list[str]:
 def _ast_changed(ctx, path: str) -> bool:
     """Did the code of *path* change, docstrings and comments aside? Python: compare syntax trees without
     docstrings. Other files: any added or removed line that is not blank or a comment."""
-    if path.endswith(".py"):
+    if ctx.head.is_python(path):
         trees = []
         for snap in (ctx.base, ctx.head):
             src = "\n".join(snap.lines(path))

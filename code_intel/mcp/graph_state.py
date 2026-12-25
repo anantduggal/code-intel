@@ -131,6 +131,10 @@ class GraphFollower:
                 return self._state
             current = self._store.current()
             path = key[1] or resolve_graph(self.db)
+            served = self._state if self._key is not None and self._not_loaded is None else None
+            if current is not None and served is not None and (served.rev, served.db_path) == (current.rev, path):
+                self._key = key  # CURRENT has another stamp and names the same revision, which never changes
+                return served
             try:
                 new = self._load(path, current.rev if current else None)
             except Exception as exc:

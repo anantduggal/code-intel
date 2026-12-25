@@ -27,9 +27,10 @@ from pathlib import Path
 
 import pipeline
 from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, was_read
-from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked, suffix
+from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked
 from pipeline.git_head import damaged_branch
 from pipeline.languages import all_extensions, load_plugins
+from pipeline.languages.of_file import language_of, suffix
 from pipeline.repo_files import RepoReads, folded
 from pipeline.scan import ScanContext, Scanner, leads_out
 from pipeline.symbol_table import SymbolTable
@@ -208,13 +209,9 @@ def _git_commit_count_between(repo_path: Path, old_sha: str, new_sha: str) -> in
 # ---------------------------------------------------------------------------
 
 
-def _is_python_source(path: str) -> bool:
-    """Check if path is a Python source file (.py only).
-
-    Per D-02: filter to .py only for BE change detection, not all
-    DEFAULT_EXTENSIONS, because only .py files get parsed into the graph.
-    """
-    return Path(path).suffix == ".py"
+def _is_python_source(path: str, language: str = "") -> bool:
+    """Whether a file is Python source: by its ending, or by the ``language`` that its first line names."""
+    return language == "python" or suffix(path) == ".py"
 
 
 def _is_ts_source(path: str) -> bool:
@@ -259,8 +256,13 @@ def source_states(
     plugins = [p for p in load_plugins() if ts_at_real_paths or p.id != "typescript"]
     walked = DEFAULT_EXTENSIONS | all_extensions(plugins)
     readers = {ext: [p for p in plugins if ext in p.extensions] for ext in walked}
+    program = functools.cache(language_of(repo_path, plugins))  # of a file without an ending
+
+    def reads_it(rel: str) -> bool:
+        return any(p.owns(rel) for p in readers.get(suffix(rel), ())) or program(rel) is not None
+
     sides: list[tuple[str, Path, str, Callable[[str], bool], Callable[[str], bool]]] = [
-        ("be", repo_path, "", lambda rel: any(p.owns(rel) for p in readers.get(suffix(rel), ())), lambda rel: is_walked(rel, walked))
+        ("be", repo_path, "", reads_it, lambda rel: is_walked(rel, walked) or program(rel) is not None)
     ]
     if frontend_root is not None and frontend_root.exists():
         sides.append(("fe", frontend_root, "frontend/", _is_ts_source, _is_ts_source))
@@ -306,6 +308,8 @@ def source_states(
             elif state is not None and state != UNREAD and not indexed and (owned(rel) or rel not in tracked):
                 state = aside(state, is_ignored)
             if state is not None:
+                if side == "be" and indexed and (language := program(rel)) is not None:
+                    state = state._replace(language=language)
                 states[mount + rel.removesuffix("/")] = as_known(state, stored_state)
     return states
 

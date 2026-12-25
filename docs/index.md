@@ -1,22 +1,31 @@
 # code-intel
 
-**A code knowledge graph for coding agents and the people who work with them.** It covers every function, class,
-import, call, entry point, test and dead symbol in a repository, resolved and cited to `path:line`. Agents query it
-over MCP; people read it as generated docs. It handles Python in depth, plus TypeScript/JavaScript, Go, Java and more, runs locally, and
+**A code knowledge graph for coding agents and the people who work with them.** It links functions, classes,
+imports, calls, entry points, tests and dead symbols of a repository, each cited to `path:line`; a call that it cannot place is
+left out, not guessed. Agents query it over MCP; people read it as generated docs. It handles Python in depth, plus TypeScript/JavaScript, Go, Java and more, runs locally, and
 needs no account or API key.
 
+You need git and [uv](https://docs.astral.sh/uv/getting-started/installation/). In your repository:
+
 ```bash
-pip install "git+https://github.com/anantduggal/code-intel"
-code-intel build --repo .                  # the graph, in .code-intel/
-code-intel docs --repo .                   # docs/code-intel/: module pages, call maps, dead code, owners
-python -P -m code_intel.mcp.server --db .code-intel/graph.db   # MCP over stdio for your agent
+uv tool install --python 3.13 "git+https://github.com/anantduggal/code-intel"
+export PATH="$(uv tool dir --bin):$PATH"
+code-intel build
+code-intel docs
+code-intel setup
 ```
+
+- The `export` line lets this terminal find `code-intel`; `uv tool update-shell` does the same for every new one.
+- `build` writes the graph into `.code-intel/`.
+- `docs` writes module pages, call maps, dead code and owners into `docs/code-intel/`.
+- `setup` registers the MCP server for Claude Code, Codex and Cursor.
 
 ## What it answers
 
 | Question | Tool |
 |---|---|
 | Where is the code that does X? | `search`: exact names, literal text, then BM25 (and semantic, with [local embeddings](local-embeddings.md)) |
+| How does this work? | `explain`, with a topic in your own words: the functions it runs through, in order, with their code |
 | Who calls this? | `callers`, each with its line of code |
 | Tell me about this symbol, or these | `context`: the code as the file is now, callers, callees |
 | What breaks if I change this? | `impact`: ranked callers by file, plus the tests to run |

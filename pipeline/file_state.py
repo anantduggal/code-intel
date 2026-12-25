@@ -22,6 +22,7 @@ class FileState(NamedTuple):
     mtime_ns: int
     ctime_ns: int
     sha256: str
+    language: str = ""  # that the first line of a file without an ending names (pipeline.languages.of_file)
 
 
 MISSING = FileState(0, 0, 0, 0, "missing")  # looked for where git would not show it coming

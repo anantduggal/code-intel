@@ -46,7 +46,9 @@ APP = "from lib import Row, Till\n\nLIMIT = 3\n\n\ndef use(t: Till, r: Row, x):\
 
 
 def _graph(root: Path, files: dict[str, str]) -> KnowledgeGraph:
+    """As the checker says it: without what the build's own rules said (``test_python_own_fields.py``)."""
     graph = build_python_graph(root, files, dead_code=False)
+    graph.remove_edges([e for kind in (EdgeType.READS, EdgeType.WRITES) for e in graph.get_edges(edge_type=kind)])
     answers = ask_project(graph, root)
     assert answers is not None
     add_fields(graph, root, answers, answers.digests)
@@ -290,6 +292,8 @@ def test_a_value_that_can_be_of_several_classes_reads_the_field_of_each(tmp_path
             found.setdefault(f"{e.source_id.split(':')[1]} {kind.value}", {})[e.target_id.split(":")[1]] = e.confidence
     each = {"Cart.count": MAY_RUN, "Box.count": MAY_RUN}
     assert found == {
+        "Cart.__init__ WRITES": {"Cart.count": 1.0},
+        "Keep.__init__ WRITES": {"Keep.it": 1.0},
         "Keep.go READS": {"Keep.it": 1.0, **each},
         "sets WRITES": each,
         "one READS": {"Box.count": 1.0},
@@ -351,7 +355,9 @@ def fourth(value):
 def test_a_class_in_a_function_has_its_fields_too(tmp_path):
     """Three classes ``Row`` in one file, each with its own ``a``."""
     graph = _graph(tmp_path / "repo", {"local.py": LOCAL})
-    fields = {n.qualified_name: (n.start_line, n.metadata) for n in graph.iter_nodes() if n.kind == NodeKind.FIELD}
+    fields = {
+        (n.qualified_name or "").removeprefix("local:"): (n.start_line, n.metadata) for n in graph.iter_nodes() if n.kind == NodeKind.FIELD
+    }
     assert {name: line for name, (line, _) in fields.items()} == {
         "make.Row.a": 7, "make.Row.b": 8, "make.Till.count": 12, "other.Row.a": 25, "Row.a": 31, "fourth.Pair.left": 41,
     }  # fmt: skip
@@ -373,6 +379,7 @@ def test_a_subclass_that_sets_a_field_of_its_base(tmp_path):
     assert _links(graph, "lib.py:Till.add") == {
         ("READS", "Base.count", ""),
         ("WRITES", "Base.count", "+= n"),
+        ("WRITES", "Till.new", "n"),
         ("READS", "Base.rate", ""),
     }
     assert _links(graph, "lib.py:Till.kind") == {("WRITES", "Base.kind", '"y"')}  # it declares it anew

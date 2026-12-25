@@ -1,10 +1,10 @@
 """Which MCP tools the server exposes.
 
 Every tool definition is sent to the model on every request, used or not. Measured in an agent A/B run, the full
-set of a dozen tools cost about 10k input tokens per run and none was picked up. So the default surface is the five
+set of a dozen tools cost about 10k input tokens per run and none was picked up. So the default surface is the six
 tools that answer the questions agents actually ask, and the rest is opt-in:
 
-    CODE_INTEL_TOOLS=core                      # default: search, callers, impact, context, sql
+    CODE_INTEL_TOOLS=core                      # default: search, explain, callers, impact, context, sql
     CODE_INTEL_TOOLS=core,dead_code,coupling   # core plus named extras
     CODE_INTEL_TOOLS=all                       # everything this install can serve
 """
@@ -14,17 +14,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from code_intel.advanced import ADVANCED_TOOLS
+
+if TYPE_CHECKING:
+    from mcp.types import Implementation
 
 logger = logging.getLogger(__name__)
 
 ENV_VAR = "CODE_INTEL_TOOLS"
 
 #: The default surface, in the order the instructions mention them.
-CORE_TOOLS: tuple[str, ...] = ("search", "callers", "impact", "context", "sql")
+CORE_TOOLS: tuple[str, ...] = ("search", "explain", "callers", "impact", "context", "sql")
 
 #: Served only when named in CODE_INTEL_TOOLS (or with "all").
 OPTIONAL_TOOLS: tuple[str, ...] = (
@@ -136,11 +140,45 @@ SEEN_AT_ONCE = {"anthropic/alwaysLoad": True}
 FIRST_TOOLS = tuple(name for name in CORE_TOOLS if name != "sql")
 
 
-def show_first_tools(mcp: object) -> None:
-    """Mark the tools that answer a first question, so that they are seen from the start."""
+#: Characters that an answer with code may have. Of a tool that does not say so Claude Code puts one over 50,000 into a file and gives the
+#: model the name of that ("MCP output limits and warnings", the same page).
+LONG_ANSWERS = {"explain": 130_000, "context": 70_000}
+
+#: Codex passes on 10,000 tokens of an answer, four bytes each, its beginning and its end. From this version on its config file can say more
+#: for one tool (``output_token_limit``). ``code-intel setup`` writes that, and this variable beside it, so that the server knows.
+CODEX, CODEX_KNOWS_LIMITS = "codex-mcp-client", (0, 152)
+ENV_LONG_ANSWERS = "CODE_INTEL_LONG_ANSWERS"
+SHORT_ANSWER = 37_000  # bytes, with room for what stands around it
+
+
+def in_json(text: str) -> int:
+    """The bytes of a text as Codex counts them: those of the JSON around it, where a line break and a quote have two."""
+    return len(json.dumps(text, ensure_ascii=False).encode(errors="replace")) - 2
+
+
+def why_short(client: Implementation | None, env: Mapping[str, str] = os.environ) -> str:
+    """Why a long answer would reach this client with its middle cut out, and what helps; "" where it arrives whole."""
+    if client is None or client.name != CODEX:
+        return ""
+    numbers = re.match(r"(\d+)\.(\d+)", client.version)
+    if numbers is None or tuple(map(int, numbers.groups())) < CODEX_KNOWS_LIMITS:
+        return (
+            "This version of Codex passes on about 10,000 tokens of an answer. Update Codex and run `code-intel setup` to get more in one."
+        )
+    return (
+        ""
+        if env.get(ENV_LONG_ANSWERS)
+        else "Codex passes on about 10,000 tokens of an answer. Run `code-intel setup` once more to get more in one."
+    )
+
+
+def mark_tools(mcp: object) -> None:
+    """Mark the tools that answer a first question, so that they are seen from the start, and those with long answers."""
     for tool in mcp._tool_manager.list_tools():  # type: ignore[attr-defined]
-        if tool.name in FIRST_TOOLS:
-            tool.meta = {**(tool.meta or {}), **SEEN_AT_ONCE}
+        seen = SEEN_AT_ONCE if tool.name in FIRST_TOOLS else {}
+        long = {"anthropic/maxResultSizeChars": LONG_ANSWERS[tool.name]} if tool.name in LONG_ANSWERS else {}
+        if seen or long:
+            tool.meta = {**(tool.meta or {}), **seen, **long}
 
 
 def prune_tools(mcp: object, enabled: Iterable[str]) -> list[str]:

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import click
 import pytest
+from packaging.specifiers import SpecifierSet
 
 from code_intel.cli import cli
 from code_intel.repo_config import ConfigError, parse_config
@@ -73,6 +74,13 @@ def _code_intel_invocations(line: str) -> list[list[str]]:
     return out
 
 
+def _told_commands(text: str) -> list[str]:
+    """The `code-intel ...` commands inside sentences and tables, but for `code-intel COMMAND` and `code-intel context: ...`, an answer."""
+    prose = re.sub(r"^ *```.*?^ *```", "", text, flags=re.DOTALL | re.MULTILINE)
+    told = re.findall(r"(?<!`)`((?:\$ |uv run |[A-Z_]+=\S+ )*code-intel\s[^`]+)`(?!`)", prose)
+    return [" ".join(c.split()) for c in told if not re.search(r"code-intel\s+([A-Z]+\b|<|\S+:)", c)]
+
+
 def _check_invocation(argv: list[str]) -> str | None:
     if not argv or argv[0].startswith("-"):
         return None
@@ -91,7 +99,8 @@ def _check_invocation(argv: list[str]) -> str | None:
 @pytest.mark.parametrize("page", _hand_written(), ids=lambda p: str(p.relative_to(ROOT)))
 def test_every_command_and_flag_in_the_docs_exists(page: Path) -> None:
     problems = []
-    for line in _shell_lines(page.read_text(encoding="utf-8")):
+    text = page.read_text(encoding="utf-8")
+    for line in _shell_lines(text) + _told_commands(text):
         for argv in _code_intel_invocations(line):
             why = _check_invocation(argv)
             if why:
@@ -104,7 +113,12 @@ def test_every_page_starts_our_modules_with_python_P() -> None:
     pages = [p for p in _hand_written() if p.parent.name != "decisions"]
     pages += [p for p in sorted((ROOT / "code_intel").rglob("*.py")) if "tests" not in p.parts]
     plain = re.compile(r"\bpython[\d.]* -m code_intel\b")
-    found = [f"{p.relative_to(ROOT)}:{n}" for p in pages for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1) if plain.search(line)]
+    found = [
+        f"{p.relative_to(ROOT)}:{n}"
+        for p in pages
+        for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+        if plain.search(line)
+    ]
     assert not found, "write `python -P -m code_intel...`: " + ", ".join(found)
 
 
@@ -242,6 +256,7 @@ def test_mcp_reference_covers_every_registered_tool(monkeypatch: pytest.MonkeyPa
 # What each core tool's example reply must name, so an error or an empty answer fails the build of the MCP page.
 EXAMPLE_REPLY_NAMES = {
     "search": "format_price",
+    "explain": "bulk_discount",
     "callers": "quick_buy",
     "impact": "quick_buy",
     "context": "shop/cart.py",
@@ -259,8 +274,9 @@ def test_every_core_tool_shows_a_real_reply_on_the_mcp_page() -> None:
     for name in CORE_TOOLS:
         assert EXAMPLE_REPLY_NAMES[name] in replies[name], (name, replies[name])
     page = gen.mcp_reference()
-    # A tool's section runs to the next tool's header (a bare lowercase name): a reply may hold "## " headings itself.
-    sections = dict(re.findall(r"^## ([a-z_]+)\n(.*?)(?=^## [a-z_]+\n|\Z)", page, re.MULTILINE | re.DOTALL))
+    # A tool's section runs to the next tool's header (a bare lowercase name): a reply may hold such headings itself, in its fence.
+    section = r"^## ([a-z_]+)\n((?:^````text\n.*?^````|.)*?)(?=^## [a-z_]+\n|\Z)"
+    sections = dict(re.findall(section, page, re.MULTILINE | re.DOTALL))
     for name in CORE_TOOLS:
         assert f"````text\n{replies[name]}\n````" in sections[name], name
 
@@ -290,15 +306,17 @@ def test_numbers_come_from_the_script() -> None:
     assert mod.MARK_START in readme
 
 
-# A quickstart command the test does not run: a server runs until it is stopped.
-NOT_RUN = {"serve"}
+# What a new user follows from top to bottom.
+FOLLOWED = ("README.md", "docs/quickstart.md")
+# Commands of these pages that the test does not run: a server runs until it is stopped, a model comes from the network.
+NOT_RUN = {"serve", "models"}
 
 
-def _quickstart_runs() -> list[list[str]]:
-    """The quickstart's own `code-intel ...` lines in page order, as the argv after `code-intel`. A line that only
+def _page_runs(page: str) -> list[list[str]]:
+    """The page's own `code-intel ...` lines in page order, as the argv after `code-intel`. A line that only
     passes the name to another tool (`claude mcp add code-intel ...`) is not one."""
     runs = []
-    for line in _shell_lines((DOCS / "quickstart.md").read_text(encoding="utf-8")):
+    for line in _shell_lines((ROOT / page).read_text(encoding="utf-8")):
         for part in re.split(r"&&|;|\|", line):
             words = shlex.split(part)
             if words[:1] == ["code-intel"] and len(words) > 1 and words[1] not in NOT_RUN:
@@ -307,7 +325,7 @@ def _quickstart_runs() -> list[list[str]]:
 
 
 def _on_fixture(word: str, repo: Path, tmp: Path) -> str:
-    """A quickstart path, moved onto the fixture: the `click` checkout becomes the fixture repo, /tmp the test's folder."""
+    """A path of these pages, moved onto the fixture: the `click` checkout becomes the fixture repo, /tmp the test's folder."""
     if word == "click" or word.startswith("click/"):
         return str(repo / word.removeprefix("click").lstrip("/"))
     if word.startswith("/tmp/"):
@@ -321,8 +339,9 @@ def _committed_repo(root: Path, files: dict[str, str]) -> Path:
     return _docs_gen().committed_repo(root, files)
 
 
-def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
-    """Every quickstart command that ends on its own runs, in the page's order, on a tiny repo in place of the click
+@pytest.mark.parametrize("page", FOLLOWED)
+def test_a_new_user_can_follow_the_page_on_a_fixture_repo(page: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every command of the page that ends on its own runs, in the page's order, on a tiny repo in place of the click
     clone. A command that fails, or one that only works after a later step, fails the test."""
     from click.testing import CliRunner
 
@@ -331,16 +350,35 @@ def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
         {
             "shop/__init__.py": '"""A tiny shop."""\n',
             "shop/cart.py": "def total(items):\n    return sum(items)\n\n\ndef checkout(items):\n    return total(items)\n",
+            # the pages ask who calls it, and show the answer
+            "shop/core.py": "class Context:\n    def invoke(self):\n        return 1\n\n    def again(self):\n        return self.invoke()\n",
         },
     )
-    runs = _quickstart_runs()
+    monkeypatch.chdir(repo)  # where a line without --repo is meant
+    runs = _page_runs(page)
     assert {"build", "docs"} <= {argv[0] for argv in runs}, runs
-    runner = CliRunner()
+    runner, printed = CliRunner(), ""
     for argv in runs:
         result = runner.invoke(cli, [_on_fixture(word, repo, tmp_path) for word in argv])
         assert result.exit_code == 0, (argv, result.output)
+        printed += result.output
+    [shown] = re.findall(r"^caller .*$", (ROOT / page).read_text(encoding="utf-8"), re.MULTILINE)
+    assert shown.split() in [line.split() for line in printed.splitlines()]  # the answer has the columns that the page shows
     pages = list(tmp_path.rglob("modules/shop.md"))
     assert pages and "> A tiny shop." in pages[0].read_text()
+
+
+@pytest.mark.parametrize("page", [p for p in _hand_written() if "decisions" not in p.parts], ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_the_commands_of_a_page_can_be_pasted(page: Path) -> None:
+    """A Mac's zsh hands a comment behind a command to the command. And uv fetches the Python that a page names: one we accept."""
+    text = page.read_text(encoding="utf-8")
+    blocks = re.findall(r"```(\w+)[^\n]*\n(.*?)```", text, re.DOTALL)
+    typed = [
+        line.strip() for kind, block in blocks for line in block.splitlines() if kind in {"bash", "sh"} or line.strip().startswith("$ ")
+    ]
+    assert [line for line in typed if re.search(r"(^|\s)#", re.sub(r"'[^']*'|\"[^\"]*\"", "", line))] == []
+    accepted = SpecifierSet(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["requires-python"])
+    assert [version for version in re.findall(r"--python (\d\S*)", text) if version not in accepted] == []
 
 
 @dataclass(frozen=True)
@@ -517,7 +555,6 @@ def test_two_records_with_one_number_fail_with_the_fix(tmp_path: Path) -> None:
         hooks.records(tmp_path)
 
 
-
 def test_a_status_line_wrapped_at_the_line_width_keeps_its_relation(tmp_path: Path) -> None:
     """Records wrap prose at the line width, so "Extends" can end one line and "[0030](...)" start the next."""
     hooks = _docs_hooks()
@@ -583,8 +620,7 @@ def _commit(repo: Path, files: dict[str, str]) -> str:
     env = {**os.environ, **_docs_gen()._FIXED_AUTHOR}
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=env)
     subprocess.run(["git", "commit", "-q", "-m", "record"], cwd=repo, check=True, env=env)
-    return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, check=True, capture_output=True,
-                          text=True).stdout.strip()
+    return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def test_accepted_in_names_the_commit_that_made_each_record_accepted(tmp_path: Path) -> None:

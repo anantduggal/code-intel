@@ -39,6 +39,7 @@ class PyImport(TypedDict, total=False):
     dot_count: int
     is_star: bool
     line: int
+    at: list[list[int]]  # where the module is written, then each of ``names``: [line, column in characters]
     deferred: bool  # in a function or class body: bound only when that runs
     branch: bool  # at module scope in an ``if``, a ``try``, a ``with`` or a loop: it may not run, or not last
 

@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from functools import cache
 from itertools import groupby
 from pathlib import Path
@@ -25,6 +25,10 @@ _PATTERN_CHARS = 16_000
 _ASCII_WORDS = {"LC_ALL": "C"}
 
 
+#: The files whose name has no dot, as a pattern of git's (gitglossary, "pathspec"): it knows no "or" with an ending.
+WITHOUT_AN_ENDING = ":(exclude,glob)**/*.*"
+
+
 def lines_with(folder: Path, head: str | None, names: Iterable[str], *paths: str) -> list[tuple[str, int, str]]:
     """(path, line number, text) of each line that has one of *names* as a word, as ``git grep -w`` takes one: at the commit *head*, in
     the working tree (``WORKTREE``: with the new files that git does not ignore, and without what the user hides from git), or in a
@@ -37,18 +41,18 @@ def lines_with(folder: Path, head: str | None, names: Iterable[str], *paths: str
     rev = [head] if head is not None and head != WORKTREE else []
     patterns = _perl(wanted) if _knows_perl() else _extended(wanted)
     args = ("grep", "-z", "-n", "-I", *patterns)
-    found = _rows(folder, *args, *at, *rev, "--", *paths)
+    found = grep_rows(folder, *args, *at, *rev, "--", *paths)
     hidden = {os.fsencode(name) for name in hidden_files(folder)} if head == WORKTREE else set[bytes]()
     if hidden:  # of these, what git holds
         found = [row for row in found if row[0] not in hidden]
-        found += [row for row in _rows(folder, *args, "--cached", "--", *paths) if row[0] in hidden]
+        found += [row for row in grep_rows(folder, *args, "--cached", "--", *paths) if row[0] in hidden]
     before = f"{head}:" if rev else ""
     return [(path.decode(errors="replace").removeprefix(before), line, text) for path, line, text in found]
 
 
-def _rows(folder: Path, *args: str) -> list[tuple[bytes, int, str]]:
+def grep_rows(folder: Path, *args: str, env: Mapping[str, str] | None = _ASCII_WORDS, timeout: float = 120) -> list[tuple[bytes, int, str]]:
     """What ``git grep -z -n`` says. A name can hold a line break, so a row is read by its zero bytes: path, line, text up to its end."""
-    said = git(folder, *args, ok=(0, 1), env=_ASCII_WORDS, binary=True)  # 1: nothing matches
+    said = git(folder, *args, ok=(0, 1), env=env, binary=True, timeout=timeout)  # 1: nothing matches
     rows = re.findall(rb"([^\0]+)\0(\d+)\0([^\n]*)\n?", said if isinstance(said, bytes) else said.encode())
     return [(path, int(line), text.decode(errors="replace").removesuffix("\r")) for path, line, text in rows]
 

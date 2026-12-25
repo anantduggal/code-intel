@@ -14,6 +14,7 @@ from typing import Any
 
 from code_intel.constants import SCOPE_KINDS
 from code_intel.db import among, by_place
+from code_intel.git_settings import without_writing
 from code_intel.gitref import why_git_failed
 from code_intel.review.snapshot import PLAIN_GIT
 from code_intel.review.touched import TouchedSymbol
@@ -58,7 +59,8 @@ def run_git_diff(repo: str, spec: str | None) -> str:
         *git_diff_args(spec), "--",
     ]
     try:
-        proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60, check=False)
+        with without_writing(repo) as env:
+            proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise DiffError(f"git diff failed: {exc}") from exc
     if proc.returncode != 0:

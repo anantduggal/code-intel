@@ -13,10 +13,12 @@ import subprocess
 from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 
+from code_intel.git_settings import NO_NET, without_filters
 from pipeline.file_state import FileState, as_known, as_read, file_state, is_source, is_unparsed, unparsed
-from pipeline.fingerprint import BuildManifest, changed_sources
+from pipeline.fingerprint import BuildManifest, _is_python_source, changed_sources
 from pipeline.languages import all_extensions, load_plugins
 from pipeline.languages.base import BaseLanguagePlugin
+from pipeline.languages.of_file import language_of, language_of_text, suffix
 from pipeline.repo_files import noted
 from pipeline.scan import Scanner
 from pipeline.source import read_instead, read_source
@@ -73,16 +75,18 @@ def without_what_cannot_be_read(
 
 def _unreadable_at(path: str, manifest: BuildManifest, graph: Path, mounted: Mapping[str, Path]) -> int | None:
     """The line at which the file on the disk cannot be read, by the rule of its language. A file that git holds as it is, is meant so."""
-    if path.endswith(".py"):
-        return syntax_error(place(path, mounted))
-    from code_intel.freshness.half_written import first_line_of_loss  # tree-sitter: only an edited file needs it before an answer
-
-    state, plugin = (manifest.read_files or {}).get(path), next((p for p in load_plugins() if p.owns(path)), None)
-    if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
-        return None
     try:
         source = place(path, mounted).read_bytes()
     except OSError:
+        return None
+    language = language_of_text(path, source)
+    plugin = next((p for p in load_plugins() if p.owns(path) or p.id == language), None)
+    if plugin is not None and plugin.id == "python":
+        return syntax_error(place(path, mounted))
+    from code_intel.freshness.half_written import first_line_of_loss  # tree-sitter: only an edited file needs it before an answer
+
+    state = (manifest.read_files or {}).get(path)
+    if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
         return None
     tree = plugin.tree(path, source)
     if tree is None or not tree.root_node.has_error or (text := last_text(graph, place(path, mounted), manifest, state)) is None:
@@ -137,11 +141,12 @@ def not_readable_now(manifest: BuildManifest, graph: Path, files: Iterable[str],
     """Those of the ``files`` that cannot be read as they are on the disk, with what an answer from the ``graph`` says of each."""
     left, now, stored = dict[str, str](), dict[str, FileState](), manifest.read_files or {}
     for path in files:
-        before = stored.get(path)
-        if not (path.endswith(".py") if before is None else is_source(before)):
+        before, file = stored.get(path), place(path, mounted)
+        language = "" if suffix(path) else language_of(file.parent, load_plugins())(file.name) or ""
+        if not (_is_python_source(path, language) if before is None else is_source(before) and before.language == language):
             continue
-        if (state := file_state(place(path, mounted), as_read(before))) is not None:
-            now[path] = as_known(state, before)
+        if (state := file_state(file, as_read(before))) is not None:
+            now[path] = as_known(state._replace(language=language), before)
     without_what_cannot_be_read(manifest, graph, now, mounted, left)
     return left
 
@@ -159,7 +164,8 @@ def last_text(graph: Path, file: Path, manifest: BuildManifest, state: FileState
 
 
 def _of_git(file: Path, commit: str) -> bytes:
-    return subprocess.run(["git", "show", f"{commit}:./{file.name}"], cwd=file.parent, capture_output=True, check=False).stdout
+    asked = ["git", "show", f"{commit}:./{file.name}"]
+    return subprocess.run(asked, cwd=file.parent, env={**os.environ, **NO_NET}, capture_output=True, check=False).stdout
 
 
 def as_noted(states: dict[str, FileState], mounted: Mapping[str, Path]) -> dict[str, FileState]:
@@ -204,7 +210,7 @@ def keep_texts(graph: Path, states: Mapping[str, FileState], mounted: Mapping[st
     texts, current, endings = graph / TEXTS, {state.sha256 for state in states.values()}, tuple(all_extensions())
     for path in {*(_edited(mounted) if anew is None else anew), *noted().as_before}:
         state = states.get(path)
-        if state is None or not path.endswith(endings) or not is_source(state) or is_unparsed(state):
+        if state is None or not (state.language or path.endswith(endings)) or not is_source(state) or is_unparsed(state):
             continue
         with contextlib.suppress(OSError):
             text = read_source(place(path, mounted))
@@ -227,7 +233,7 @@ def _edited(mounted: Mapping[str, Path], paths: Iterable[str] = ()) -> set[str]:
         here = [path for path in asked if Path(path).is_relative_to(root)]
         if asked and not here:
             continue
-        said = subprocess.run([*command, *here], cwd=root, capture_output=True, check=False).stdout
+        said = subprocess.run([*command, *here], cwd=root, env=without_filters(root), capture_output=True, check=False).stdout
         base = root.resolve()
         top = next((folder for folder in (base, *base.parents) if (folder / ".git").exists()), base)
         within = f"{base.relative_to(top).as_posix()}/" if base != top else ""  # git names them from the top

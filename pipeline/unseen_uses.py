@@ -30,9 +30,10 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.call_tracer import _ClassResolver, class_resolver
+from pipeline.languages.of_file import is_python
 from pipeline.launchers import launched_modules
 from pipeline.py_imports import records
-from pipeline.source import read_source_text
+from pipeline.source import python_tree, read_source_text
 
 _Def = ast.FunctionDef | ast.AsyncFunctionDef
 # Python's own decorators that give back the def, or something around it that is called in its place, by the Library Reference. What any other
@@ -183,7 +184,7 @@ class _Files:
     def tree(self, file_path: str) -> ast.Module:
         if file_path not in self._trees:
             try:
-                self._trees[file_path] = ast.parse(self.text(file_path))
+                self._trees[file_path] = python_tree(self.text(file_path))
             except (SyntaxError, ValueError, RecursionError, MemoryError):
                 self.unread.add(file_path)
                 self._trees[file_path] = ast.Module([], [])
@@ -193,7 +194,7 @@ class _Files:
 def unseen_uses(graph: KnowledgeGraph, symbols: Mapping[str, Node], repo_path: Path) -> dict[str, str]:
     """Symbol id -> how it may be used although nothing shows it, for those of ``symbols`` that may."""
     files = _Files(graph, repo_path)
-    python = {nid: node for nid, node in symbols.items() if node.file_path.endswith(".py")}
+    python = {nid: node for nid, node in symbols.items() if is_python(node)}
     found = _handed_to_a_decorator(graph, python, files)
     found.update(
         _called_by_python(graph, {nid: node for nid, node in python.items() if nid not in found and node.kind == NodeKind.METHOD}, files)
@@ -231,7 +232,7 @@ def _handed_to_a_decorator(graph: KnowledgeGraph, symbols: Mapping[str, Node], f
             found[nid] = f"a member of {name(holder)}, which is {kept(holder)}"
     if {nid for nid, node in symbols.items() if node.kind == NodeKind.CLASS} - found.keys():
         for node in graph.iter_nodes():
-            if node.decorators and node.kind in (NodeKind.METHOD, NodeKind.CLASS) and node.file_path.endswith(".py"):
+            if node.decorators and node.kind in (NodeKind.METHOD, NodeKind.CLASS) and is_python(node):
                 for cls in classes_around(node.id):
                     if cls in symbols and cls not in found and kept(node.id) is not None:
                         found[cls] = f"the class of {name(node.id)}, which is {kept(node.id)}"
