@@ -398,6 +398,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a review tells a field, a method and a function of one name apart.** A function `iter` was removed, and `aliases.iter()` was told as a call of it
+  that will fail. Behind a dot stands a method if it is called and a field if it is not, and never a function.
 - **Python: a build ends where a name is set from its own call.** `task = task().then`, also in a loop, by two names in turns or in a field, ended the build with
   `RecursionError: maximum recursion depth exceeded`, and the repository got no graph. Such a name is followed as far as any other chain now, and then left.
 - **Hono: an app that is mounted in a chain has its path.** `app.route("/orders", orders).route("/bills", bills)` gave the routes of `bills` at `/`,
