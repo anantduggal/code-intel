@@ -442,6 +442,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: a type of another module is no longer taken for one of the standard library.** `log.Logger` of `github.com/go-kit/log` was read as Go's own
+  `log.Logger`, a struct, wherever the source of that module is not on the machine, and a review said "no longer match its signature" of calls that
+  hand over `nil`. A package of another module is known by its import path now, and a folder `log` of the project is not mixed up with Go's `log`
+  either: a caller that hands over the wrong one of the two is told. Where a module is not on the machine, another path proves no other type, since
+  the one can be an alias of the other: a change from `github.com/go-kit/kit/log` to `github.com/go-kit/log` breaks no promise of a release.
 - **`code-intel build` of several repositories no longer ends with an `AttributeError` when one with Go code comes before another.** With two entries
   in `[[repos]]`, the first with an interface in Go, the build stopped in the second one, `'NoneType' object has no attribute 'metadata'`, and there
   was no graph; a folder with a README was enough for the second. It was so since 24 December 2026 (#722). The reader of Go still knew the
