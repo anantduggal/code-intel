@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from code_intel.review.checks import is_test_path
-from code_intel.review.describe import Reason, why_of_lines
+from code_intel.review.describe import Ancestry, Reason, why_of_lines
 from code_intel.review.snapshot import git
 
 ARMS = {"plain": False, "past-formatting": True}  # arm -> why_of_lines(look_past_formatting=...)
@@ -91,7 +91,7 @@ def owner_kind(r: Reason) -> str:
 def _owners(repo: Path, base: str, path: str, lines: list[int], arm: str, res: Result) -> dict[int, str]:
     """{line: owner kind} under *arm*, with its time and counts added to *res*."""
     t0 = time.perf_counter()
-    reasons = why_of_lines(repo, base, path, lines, look_past_formatting=ARMS[arm])
+    reasons = why_of_lines(Ancestry(repo, base), path, lines, look_past_formatting=ARMS[arm])
     res.arms[arm].seconds += time.perf_counter() - t0
     kind = {ln: owner_kind(r) for r in reasons for ln in r.lines}
     owners = res.arms[arm].owners

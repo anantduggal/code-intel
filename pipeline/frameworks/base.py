@@ -82,6 +82,10 @@ class FrameworkPlugin(Protocol):
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         """Routes declared in ``ctx.files(...)``."""
 
+    def path_texts(self, ctx: FrameworkCtx) -> Mapping[str, Iterable[tuple[int, str]]]:
+        """File -> the paths of routes and the prefixes of mounts that it writes, each with its line and as it stands there."""
+        ...
+
     def alive(self, ctx: FrameworkCtx) -> Mapping[str, str]:
         """Symbol id -> reason for every symbol the framework calls."""
 
@@ -116,6 +120,9 @@ class BaseFrameworkPlugin:
 
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         return ()
+
+    def path_texts(self, ctx: FrameworkCtx) -> Mapping[str, Iterable[tuple[int, str]]]:
+        return {}
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots: dict[str, str] = {}

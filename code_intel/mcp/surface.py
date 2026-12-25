@@ -19,6 +19,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from code_intel.advanced import ADVANCED_TOOLS
+from code_intel.agent.rules import HOLDS, rules
 
 if TYPE_CHECKING:
     from mcp.types import Implementation
@@ -172,8 +173,13 @@ def why_short(client: Implementation | None, env: Mapping[str, str] = os.environ
 
 
 def mark_tools(mcp: object) -> None:
-    """Mark the tools that answer a first question, so that they are seen from the start, and those with long answers."""
-    for tool in mcp._tool_manager.list_tools():  # type: ignore[attr-defined]
+    """Mark the tools that answer a first question, so that they are seen from the start, and those with long answers. The first of them says
+    that these words hold over older ones: its description is all that a subagent of Claude Code gets of the server."""
+    tools = {tool.name: tool for tool in mcp._tool_manager.list_tools()}  # type: ignore[attr-defined]
+    first = next((name for name in (*FIRST_TOOLS, *tools) if name in tools), None)
+    if first is not None:
+        tools[first].description = f"{tools[first].description} {HOLDS}"
+    for tool in tools.values():
         seen = SEEN_AT_ONCE if tool.name in FIRST_TOOLS else {}
         long = {"anthropic/maxResultSizeChars": LONG_ANSWERS[tool.name]} if tool.name in LONG_ANSWERS else {}
         if seen or long:
@@ -193,13 +199,14 @@ def prune_tools(mcp: object, enabled: Iterable[str]) -> list[str]:
 
 
 def instructions(enabled: Iterable[str]) -> str:
-    """Short server instructions: when to reach for these tools. The tool descriptions say what each one does."""
+    """The server's instructions. Claude Code hands on the first 4,096 characters of them, and Codex advises that the first 512 be enough
+    by themselves, so they begin with what the server is for."""
     on = set(enabled)
     extra = sorted(on - set(CORE_TOOLS) - {REVIEW_TOOL})
-    text = "Code graph of this repo. Use before grep: how X works, who uses X, what breaks."
+    text = f"Code graph of this repo. Use before grep: how X works, who uses X, what breaks. {HOLDS}\n"
     if REVIEW_TOOL in on:
-        text += f" {REVIEW_TOOL}: every flag code-intel's checks raise on the change under review, with its code."
+        text += f"{REVIEW_TOOL}: every flag code-intel's checks raise on the change under review, with its code.\n"
+    text += rules(on)
     if extra:
-        text += " Also: " + ", ".join(extra) + "."
-        text += " Their scope argument takes 'fe' (frontend), 'be' (backend) or null (all)."
-    return text
+        text += "Also: " + ", ".join(extra) + ". Their scope argument takes 'fe' (frontend), 'be' (backend) or null (all)."
+    return text.rstrip("\n")

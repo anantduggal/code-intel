@@ -115,7 +115,7 @@ def _modules(st: _RepoState) -> list[Module]:
         if id(m) not in seen:
             seen.add(id(m))
             out.append(m)
-            stack.extend(m.children.values())
+            stack.extend(child for name in m.children for child in m.named(name))
     return out
 
 
@@ -143,21 +143,20 @@ class _PublicReach:
         before = len(self.reach)
         for m in self.modules:
             if id(m) in self.reach:
-                self.reach.update(id(m.children[name]) for name in m.public_children)
+                self.reach.update(id(child) for name in m.public_children for child in m.named(name))
         return len(self.reach) != before
 
     def _reach_uses(self) -> bool:
         added = False
         for m in self.modules:
             for use in m.uses if id(m) in self.reach else ():
-                added |= self._reach_use(use)
+                for target in use.targets if use.public else ():
+                    added |= self._reach_target(target)
         return added
 
-    def _reach_use(self, use) -> bool:
-        if not use.public or use.target is None:
-            return False
+    def _reach_target(self, use_target) -> bool:
         # A variant carries its enum and a third field, the variant name. Its users can call the enum's methods.
-        kind, target = use.target[:2]
+        kind, target = use_target[:2]
         if kind == "module" and id(target) not in self.reach:
             self.reach.add(id(target))
             return True
@@ -211,9 +210,9 @@ class _PublicReach:
             module = owner
         # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
         for use in module.uses:
-            target = use.target
-            if use.name == name and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
-                yield target[1]
+            for target in use.targets if use.name == name else ():
+                if target[0] == "item" and target[1].kind in _TYPE_KINDS:
+                    yield target[1]
 
     def _seen_members(self, item: Item) -> list[Item]:
         """The members callers outside see: all of a trait's, a trait impl's, and `pub` ones."""
@@ -246,9 +245,13 @@ def _public_reach(st: _RepoState, graph) -> set[int]:
 
 
 def _named(names: dict[tuple[str | None, str], str], item: Item) -> str | None:
-    """Where an attribute of the crate names this function: `Type::name` for a method, a bare `name` for either."""
-    owner = item.owner_item.name if item.owner_item is not None else None
-    return names.get((owner, item.name)) if owner is not None and (owner, item.name) in names else names.get((None, item.name))
+    """Where an attribute of the crate names this function: `Type::name` for a method, `name` for either, and for a function a path
+    through its module (`parse::port`) or from another one (`super::port`, `crate::port`)."""
+    if item.owner_item is not None:
+        return names.get((item.owner_item.name, item.name)) or names.get((None, item.name))
+    module = item.module.path[-1] if item.module.path else item.module.crate.name
+    before = (None, module, "self", "super", "crate")
+    return next((names[qualifier, item.name] for qualifier in before if (qualifier, item.name) in names), None)
 
 
 @dataclass

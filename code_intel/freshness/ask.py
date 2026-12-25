@@ -36,7 +36,7 @@ from code_intel.freshness.revisions import (
     state_dir_of,
     state_of,
 )
-from code_intel.freshness.seen import Look, what_is_left
+from code_intel.freshness.seen import Look, Seen, as_noted
 from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.repo_top import CONFIG_FILENAME
@@ -49,6 +49,8 @@ P = ParamSpec("P")
 R = TypeVar("R")
 #: Gets a line for who asks.
 Tell = Callable[[str], None]
+#: Gets what a look at the disk found, where nothing moved.
+Saw = Callable[[Seen], None]
 
 #: Marks a command that answers from a graph (:func:`from_the_code_as_it_is`).
 ASKS = "asks_the_code_as_it_is"
@@ -90,7 +92,14 @@ def _on_stderr(text: str) -> None:
     click.echo(text, err=True)
 
 
-def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = _on_stderr) -> Path:
+def up_to_date(
+    db: str | Path,
+    repo: str | Path | None = None,
+    *,
+    apart: bool = False,
+    tell: Tell = _on_stderr,
+    saw: Saw = lambda seen: None,
+) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
 
@@ -99,16 +108,17 @@ def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = 
     the content is read (:func:`_in_this_version`). A project without a graph gets its first one here, in a folder of
     the user's own, as nobody asked for one in the project. So does a graph that nothing may be written beside.
     ``apart``: an update runs in a process of its own, for a server, which holds the graph open and lives on. ``tell`` gets a line
-    for who asks when a changed file is not in the graph (:func:`~code_intel.freshness.current.waited_for`).
+    for who asks when a changed file is not in the graph (:func:`~code_intel.freshness.current.waited_for`). ``saw`` gets what the look at
+    the disk found where nothing moved, so that the question need not look again.
     """
     db = Path(db).absolute()
     if state_dir_of(db) != state_of(db):
         return _in_this_version(db)
-    if _nothing_moved(db, repo, tell):
+    if _nothing_moved(db, repo, tell, saw):
         return resolve_graph(db)
     for cache in _caches() if db.parent.name == STATE_DIR else ():
         own = _folder_of(cache, db.parent.parent, _name_of(db))
-        if _is_the_users(own) and _nothing_moved(own / DATABASE, repo, tell):
+        if _is_the_users(own) and _nothing_moved(own / DATABASE, repo, tell, saw):
             return resolve_graph(own / DATABASE)
     from code_intel.freshness.current import git_answers, matching_revision
     from pipeline.git_head import worktree_status
@@ -121,7 +131,7 @@ def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = 
     home, left = db, dict[str, str]()
     while True:
         store, names = RevisionStore(state_of(home)), list[str]()
-        if home != db and _nothing_moved(home, repo, tell):
+        if home != db and _nothing_moved(home, repo, tell, saw):
             return resolve_graph(home)
         current, look = store.input_dir(), _look(store, db, root, options)
         if current is not None and matching_revision(root, [current], *_given(options), status, left=left, names=names):
@@ -143,13 +153,16 @@ def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = 
             status = worktree_status(root)
 
 
-def _nothing_moved(db: Path, repo: str | Path | None, tell: Callable[[str], None]) -> bool:
+def _nothing_moved(db: Path, repo: str | Path | None, tell: Tell, saw: Saw) -> bool:
     """Whether the last answer from the graph fits the code still. Who asks hears again what it lacks."""
     current = RevisionStore(state_of(db)).current()
-    left = what_is_left(current.path, repo) if current is not None else None
-    if left:
-        tell(_as_of_the_last_build(left))
-    return left is not None
+    seen = as_noted(current.path, repo) if current is not None else None
+    if seen is None:
+        return False
+    if seen.left:
+        tell(_as_of_the_last_build(dict(seen.left)))
+    saw(seen)
+    return True
 
 
 def _look(store: RevisionStore, db: Path, root: Path, options: BuildOptions) -> Look | None:
@@ -191,8 +204,8 @@ def _note(
     given = repo if project_of(graph / DATABASE) is None else None
 
     def went_by(certain: bool) -> bool:
-        folder = manifest.looked_for.changed_folder()
-        if left.keys().isdisjoint(manifest.looked_for.folders) if folder is None else folder in left:
+        changed = {folder for _language, folder in manifest.looked_for.changed_folders(root)}
+        if changed == left.keys() & {folder for _language, folder in manifest.looked_for.folders}:
             return certain or goes_by(manifest, names or manifest.listed, root, *_given(options))
         return False
 
@@ -206,7 +219,7 @@ def _note(
         mounted = repositories(root, *_given(options))
         if (read := read_of(manifest, mounted)) is not None:
             edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted)
-            look.note(graph, read, manifest.looked_for.folders, given, went_by, left, edited, others, is_program, directory)
+            look.note(graph, read, manifest.looked_for.folders_on_disk(root), given, went_by, left, edited, others, is_program, directory)
 
 
 def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:

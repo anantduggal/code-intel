@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from code_intel.constants import ASIDE_KINDS
 from code_intel.models import Node
 from code_intel.profiling import count_work
 
@@ -30,11 +31,11 @@ class SymbolTable:
         return table
 
     def add(self, node: Node) -> None:
-        """Register a node by its qualified_name.
+        """Register a node by its qualified_name, unless it is one of `ASIDE_KINDS`: no import leads to such a one.
 
         Also updates the _by_name reverse index for O(1) bare-name lookups.
         """
-        if node.qualified_name is None:
+        if node.qualified_name is None or node.kind in ASIDE_KINDS:
             return
         self._choose(node)
         self._by_file.setdefault(node.file_path, []).append(node.qualified_name)

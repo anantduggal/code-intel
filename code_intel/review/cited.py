@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code_intel.review.linemap import parse_unified
-from code_intel.review.snapshot import WORKTREE, git, working_files
-from code_intel.review.sources import read_listed
+from code_intel.review.snapshot import WORKTREE, working_files
+from code_intel.review.sources import read_blob, read_listed
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -141,7 +141,6 @@ def sides(report: Report, repo: Path) -> Callable[[str, str], list[str]]:
         path = path if side == "head" else was.get(path) or path
         if sha == WORKTREE:
             return _split(read_listed(repo, path, tree) or b"")
-        data = git(repo, "show", f"{sha}:{path}", check=False, binary=True)  # as text, a lone carriage return would end a line
-        return _split(data if isinstance(data, bytes) else data.encode())  # nothing: no such file on that side
+        return _split(read_blob(repo, sha, path) or b"")  # nothing: no such file on that side
 
     return lines_of

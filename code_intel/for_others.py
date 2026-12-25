@@ -30,7 +30,7 @@ from typing import Protocol
 import click
 
 from code_intel.db import GraphStore
-from code_intel.freshness.ask import Tell, UpdateFailed, up_to_date
+from code_intel.freshness.ask import Saw, Tell, UpdateFailed, up_to_date
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.revisions import DATABASE, RevisionStore, graph_dir, resolve_graph, state_dir_of
 from code_intel.freshness.unreadable import last_text, not_readable_now, place
@@ -51,7 +51,9 @@ FRONTEND_MOUNT = "frontend/"
 class Now(Protocol):
     """:func:`~code_intel.freshness.ask.up_to_date`, or what a server for others asks in its place."""
 
-    def __call__(self, db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = ...) -> Path: ...
+    def __call__(
+        self, db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = ..., saw: Saw = ...
+    ) -> Path: ...
 
 
 @dataclass(frozen=True)
@@ -158,12 +160,14 @@ def _still_told(db: Path, mounts: Mapping[str, Path]) -> frozenset[str]:
 def _while_nothing_is_hidden(mounts: Mapping[str, Path]) -> Now:
     """For a server that began on the project itself: it reads the files there, so it cannot go on once an edit in them is hidden."""
 
-    def now(db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo) -> Path:
+    def now(
+        db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
+    ) -> Path:
         if hidden := _hidden_in(mounts):
             raise UpdateFailed(
                 f"{min(hidden)} has changes that are hidden from git since this server began. Start it again: it then leaves them out."
             )
-        graph = up_to_date(db, repo, apart=apart, tell=tell)
+        graph = up_to_date(db, repo, apart=apart, tell=tell, saw=saw)
         if told := _still_told(graph, mounts):
             raise UpdateFailed(
                 f"{min(told)} was hidden from git when it was read last, and the graph still has it so. Start the server again: it then "
@@ -198,10 +202,13 @@ class _Second:
     def of(self, folder: Path) -> Path:
         return self.files / folder.resolve().relative_to(folder.resolve().anchor)
 
-    def now(self, db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo) -> Path:
+    def now(
+        self, db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
+    ) -> Path:
         """This graph as the code is now: the user's own is brought up to date, as for any question, and this one made again where that
-        one or what is hidden changed. Who asks names this one, and means the user's."""
-        del db, repo
+        one or what is hidden changed. Who asks names this one, and means the user's. ``saw`` gets nothing: a look at the
+        user's own folder says nothing of this one."""
+        del db, repo, saw
         latest = state_dir_of(self.stored) / DATABASE  # a revision that the user names by its own path stays that one
         self.stored = up_to_date(latest if resolve_graph(latest) == self.stored else self.stored, self.repo, apart=apart, tell=tell)
         if (self.stored, self._hidden()) != self._made_from:

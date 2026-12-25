@@ -100,7 +100,11 @@ func rated() int { return Rate }
 """,
     "go.mod": "module shop\n\ngo 1.21\n",
 }
-CART_PY = {("Cart.pay", "WRITES", (6, 8), ("4", "+= 1")), ("Cart.pay", "READS", (7, 8, 9), ()), ("check", "READS", (23,), ())}
+CART_PY = {
+    ("Cart.pay", "WRITES", (6, 8), ("4", "+= 1")),
+    ("Cart.pay", "READS", (7, 8, 9), ()),
+    ("check", "READS", (23, 23), ()),
+}  # ``cart.total + bill.total``
 CART_GO = {
     ("pay", "WRITES", (18,), ("4",)),
     ("pay", "READS", (19,), ()),
@@ -227,6 +231,21 @@ def test_an_update_answers_as_a_full_build(built: Path, tmp_path: Path) -> None:
     assert updated == [_users(repo, name) for name in ("Cart.total", "Cart.Total", "Nobody")]
     assert ("Cart.pay", "WRITES", (6, 7, 9), ("7", "8", "+= 1")) in updated[0]
     assert updated[2] == {("owed", "READS", (22,), ())}
+
+
+def test_beside_a_function_of_the_name_a_variable_settles_only_its_own_words(tmp_path: Path) -> None:
+    """``price = getattr(shop, "price")`` hands the function on, by its name. A read of the variable ``fee`` is no use of the function ``fee``."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("shop.py", "def price(n):\n    return n\n\n\ndef fee(n):\n    return n\n")
+    repo.write("till.py", 'import shop\n\nprice = getattr(shop, "price")\nfee = 3\n')
+    repo.write("desk.py", "from till import fee\n\n\ndef use():\n    return fee\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    left = {
+        name: _tool(repo.path, name).partition("no link says what is meant there")[2].partition("Not it")[0] for name in ("price", "fee")
+    }
+    assert 'till.py:3 | price = getattr(shop, "price")' in left["price"]
+    assert left["fee"] == ""
 
 
 @pytest.mark.parametrize("name", ["Bill.cost", "Late.cost"])

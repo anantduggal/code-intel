@@ -121,6 +121,7 @@ def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> t
     joined.graph._import_digests = rest._import_digests.copy()
     joined.graph._checked = {**rest.checked()}
     joined.graph._unanswered = rest.unanswered | ts.unanswered
+    joined.graph.kept = {**rest.kept, **ts.kept}
     return joined.graph, joined.symtab
 
 

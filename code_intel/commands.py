@@ -136,9 +136,12 @@ _ROWS = (
         "Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise.",
     ),
     _Row(
+        "rules", "code_intel.agent.setup_cli:rules_command", "Which code-intel tool answers which question, for an agent.", any_graph=True
+    ),
+    _Row(
         "setup",
         "code_intel.agent.setup_cli:setup",
-        "Connect this repository's graph to coding agents: register the MCP server and write the trigger rules.",
+        "Connect this repository's graph to coding agents: register the MCP server and point their rules to it.",
         ("code_intel.review.cli:add_review_option", "code_intel.skills.cli:add_skills_option"),
         any_graph=True,
     ),
@@ -146,6 +149,12 @@ _ROWS = (
         "sites",
         "code_intel.skills.cli:sites",
         "Every use of SYMBOL: the graph's call edges joined with a word search of the source, every hit classified.",
+    ),
+    _Row(
+        "skill",
+        "code_intel.skills.cli:skill",
+        "The procedure NAME for a code question, for an agent to follow; without NAME, which there are.",
+        any_graph=True,
     ),
     _Row(
         "span",

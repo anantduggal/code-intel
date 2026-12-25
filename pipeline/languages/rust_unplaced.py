@@ -44,6 +44,16 @@ class UnplacedCall(NamedTuple):
         return self.arguments is None or self.arguments == own + (self.by_path and takes_self)
 
 
+def opening_of(tokens: list[SyntaxNode], closing: int) -> int:
+    """The place of the `<` that belongs to the `>` (or to the last of `>>`) at ``closing``; 0 where there is none."""
+    depth = 0
+    for k in range(closing, -1, -1):
+        depth += {b">": 1, b">>": 2, b"<": -1, b"<<": -2}.get(tokens[k].text or b"", 0)
+        if depth <= 0:
+            return k
+    return 0
+
+
 def calls_in_tokens(unread: SyntaxNode, caller: str, path: str) -> Iterator[tuple[str, UnplacedCall]]:
     """Each `.name(..)`, `::name(..)` and `.name::<T>(..)` in tokens that nobody reads as Rust, by its name. A comment or a string is no call."""
     todo = [unread]
@@ -55,12 +65,7 @@ def calls_in_tokens(unread: SyntaxNode, caller: str, path: str) -> Iterator[tupl
                 continue
             k = i - 1
             if k >= 0 and tokens[k].type in (">", ">>"):  # a turbofish: back to its `<`
-                depth = 0
-                while k >= 0:
-                    depth += {b">": 1, b">>": 2, b"<": -1, b"<<": -2}.get(tokens[k].text or b"", 0)
-                    k -= 1
-                    if depth <= 0:
-                        break
+                k = opening_of(tokens, k) - 1
                 k -= tokens[k].type == "::" if k >= 0 else 0
             if k < 1 or tokens[k].type != "identifier" or tokens[k - 1].type not in (".", "::"):
                 continue

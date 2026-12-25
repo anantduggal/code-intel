@@ -7,7 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from code_intel.constants import NodeKind
+from code_intel.constants import ASIDE_KINDS
 from code_intel.mcp.formatting import field_places, format_places
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 from code_intel.models import is_unnamed
@@ -91,7 +91,7 @@ def render_candidates(out: Out, message: str, cands: list[dict[str, Any]], limit
     out.line(message, style="yellow")
     rows = [[i, c.get("kind", ""), c.get("name", ""), loc(c), c.get("callers", ""), c.get("id") or ""]
             for i, c in enumerate(cands[:limit], 1)]
-    users = "users" if cands and cands[0].get("kind") == NodeKind.FIELD else "callers"
+    users = "users" if cands and cands[0].get("kind") in ASIDE_KINDS else "callers"
     out.table("", ["#", "kind", "name", "where", users, "id"], rows, more=max(0, len(cands) - limit))
 
 
@@ -112,7 +112,7 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     within = "" if d["depth"] is None else f" within {d['depth']} hop{'' if d['depth'] == 1 else 's'}"
     out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
     if d["whole"]:
-        out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows])}.")
+        out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows], d['asked_by_text'])}.")
     if total == 0 and not s.get("is_test"):
         note = "No dependents in the graph. Dynamic dispatch, string lookups and callers outside this repo are not tracked."
         if "public_api" in (s.get("alive_reason") or "") or "exported" in (s.get("alive_reason") or ""):
@@ -157,7 +157,7 @@ def _first(places: list[str], most: int = 3) -> str:
 
 def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
-    is_field = s.get("kind") == NodeKind.FIELD
+    is_field = s.get("kind") in ASIDE_KINDS
     title = f"{'Users' if is_field else 'Callers'} of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}"
     out.styled((title, "bold"), "  ", (loc(s), "dim"))
     if not d["callers"]:

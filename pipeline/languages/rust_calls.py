@@ -26,13 +26,25 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from itertools import combinations, groupby
-from typing import ClassVar, Literal, NamedTuple, TypeGuard
+from typing import Any, ClassVar, Literal, NamedTuple, TypeGuard
 
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
-from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Module, Resolved, Use
-from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean
+from pipeline.languages.rust import _EXTERN_PRELUDE, Crate, Item, Module, Resolved, Use
+from pipeline.languages.rust_fields import (
+    FieldLinks,
+    arguments,
+    assignment,
+    initializers,
+    is_given,
+    is_lent,
+    is_pattern,
+    matched,
+    name_it_gives,
+    names_a_value,
+)
+from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
 from pipeline.source import read_source
 
 _QUERY = """
@@ -47,14 +59,10 @@ _QUERY = """
 (const_item) @body
 (static_item) @body
 (macro_definition) @mdef
-(arguments [(identifier) (scoped_identifier)] @ref)
-(array_expression [(identifier) (scoped_identifier)] @ref)
-(tuple_expression [(identifier) (scoped_identifier)] @ref)
-(field_initializer value: [(identifier) (scoped_identifier)] @ref)
-(let_declaration value: [(identifier) (scoped_identifier)] @ref)
-(assignment_expression right: [(identifier) (scoped_identifier)] @ref)
-(return_expression [(identifier) (scoped_identifier)] @ref)
-(reference_expression value: [(identifier) (scoped_identifier)] @ref)
+(_expression/identifier) @ref
+(_expression/scoped_identifier) @ref
+(_expression/generic_function function: [(identifier) (scoped_identifier)] @ref)
+(shorthand_field_initializer (identifier) @ref)
 (struct_expression name: (_) @made)
 (call_expression function: [(identifier) (scoped_identifier) (generic_function)] @made)
 (_expression/identifier) @made
@@ -64,6 +72,11 @@ _QUERY = """
 (tuple_struct_pattern type: (_) @apart)
 (_pattern/identifier) @apart
 (_pattern/scoped_identifier) @apart
+(unary_expression (identifier) @through)
+(index_expression . (identifier) @through)
+(field_expression value: (identifier) @through)
+(field_expression) @field
+(attribute_item) @attribute
 """
 # "matches!(expression, pattern)", with a guard, and for the last two a message (std and core documentation)
 _TAKES_A_PATTERN = frozenset({"matches", "assert_matches", "debug_assert_matches"})
@@ -71,7 +84,11 @@ _TAKES_A_PATTERN = frozenset({"matches", "assert_matches", "debug_assert_matches
 _TAKES_VALUES = frozenset({"assert", "assert_eq", "assert_ne", "dbg", "debug_assert", "debug_assert_eq", "debug_assert_ne", "eprint", "eprintln", "format",
                            "format_args", "panic", "print", "println", "todo", "unimplemented", "unreachable", "vec", "write", "writeln"})
 _FRAGMENT = re.compile(r"\$\w+\s*:\s*(\w+)")
+# "stringify!" "yields an expression of type &'static str which is the stringification of all the tokens" (std documentation): it uses none
+_TOKENS_ONLY = frozenset({"stringify"})
 _WORD = re.compile(rb"[A-Za-z_]\w*")
+_POINTS_ELSEWHERE = re.compile(r"[&*]|(?:\w+::)*(?:Box|Rc|Arc|Cow|RefMut|MutexGuard|RwLockWriteGuard)\s*<")  # what stands behind such a field is not in it
+_MEMBER = re.compile(rb"[\w)\]?]\s*\.\s*(\w+)")
 _TURBOFISH = re.compile(r"\s*(?:::\s*)?<.*>", re.DOTALL)
 
 # smart pointers and guards: method calls and fields go through to the first type argument
@@ -419,14 +436,21 @@ class Scope:
         self.uses = () if uses is None else uses  # the `use`s in force: the frame's own list, which `Frame.enter` changes
 
 
+class _Part(NamedTuple):
+    owner: Item
+    field: str  # as its node names it: `total`, `Open.since`
+    type: str  # as it is written
+
+
 class Frame:
     """One caller body being walked: its env of typed bindings and its scope."""
 
-    __slots__ = ("caller", "end", "env", "item", "locals", "module", "outer", "own", "parent", "scope", "uses")
+    __slots__ = ("caller", "end", "env", "item", "locals", "module", "outer", "own", "parent", "parts", "scope", "uses")
 
     def __init__(self, caller, item, module, scope, uses, locals_, end, parent) -> None:
         self.caller, self.item, self.module, self.scope = caller, item, module, scope
         self.env: dict[str, Ty | None] = {}
+        self.parts: dict[str, tuple[_Part, ...]] = {}  # a name that a pattern gives to a field -> that field: `*name = 1` sets it
         self.uses, self.locals, self.end, self.parent = uses, locals_, end, parent
         self.own: list[Use] = []  # every `use` in the body
         self.outer: list[Use] = []  # those in force where the function stands in another one
@@ -448,6 +472,9 @@ class _BodyType(NamedTuple):
     no_struct: bool  # it stands where only a variant is meant for certain
 
 
+_Unit = tuple[Any, dict[tuple[int, str], set[int]]]  # what is read in one go, a function mostly, and the names it met (`Resolver.met`)
+
+
 class CallTracer:
     def __init__(self, plugin, graph, st, ctx) -> None:
         from tree_sitter import Query, QueryCursor
@@ -458,13 +485,16 @@ class CallTracer:
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
         self.seen: dict[tuple[str, str, int], Edge] = {}
-        self.ty_cache: dict[tuple, Resolved | None] = {}
+        self.asker: tuple[Crate | None, str, tuple[str, ...]] = (None, "", ())  # what is read: the crate whose test it is, its package, its `cfg`s
+        self.places: dict[tuple[str, int, int], set[str]] | None = None  # while a function is read under each `cfg`: a call's place -> where it leads
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
             if item.kind == "macro":
                 self.macros_of_crate[item.module.crate.root][item.name].append(item)
         self.file_of = {id(item): nid.rsplit(":", 2)[0] for nid, item in st.items.items()}
         self.function_impls = self._function_impls()
+        # the names by which a function can be handed on: its own, and those that a `use` gives it
+        self.function_names = {item.name for item in st.items.values() if item.kind in ("fn", "method")} | {u.name for u in st.uses}
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
         self.twins = _twins(st)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
@@ -477,6 +507,7 @@ class CallTracer:
         self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
         self.on_a_likely = False  # a type that is only likely has been read for the expression that is inferred
         self.in_own_form = False  # in the tokens of a macro call that are no Rust expressions: a bare name there can be anything
+        self.in_macro = False
         self.takes_values = False  # the macro call that is read takes expressions, so a struct's name in it is a value
         # the names that can stand for a type where a value is built or matched: its own, a variant's, and those that a `use` gives them
         self.type_names = {"Self"}
@@ -484,6 +515,8 @@ class CallTracer:
             if item.kind in ("struct", "union", "enum", "alias"):
                 self.type_names |= {item.name, *item.variants}
         self.type_names |= {use.name for use in st.uses if use.path and use.path[-1] in self.type_names}
+        self.field_names = {name for item in st.items.values() for fields in (item.fields, *item.variants.values()) for name in fields}
+        self.fields = FieldLinks(graph)
         self.type_uses: dict[tuple[str, str], tuple[set[int], set[int]]] = {}  # (user, type) -> its lines, those that build
         self.possible_types: set[tuple[str, str]] = set()  # (user, type) that is no more than possible
         self.body_types: dict[str, list[_BodyType]] = defaultdict(list)  # a macro -> the types that its rules' bodies name
@@ -508,20 +541,90 @@ class CallTracer:
                 spans.setdefault((a, b), node_id)
             self.path = path
             tree = self.p._grammar.parse(src)
-            self.walk(tree.root_node, src, 0, spans, None)
+            units: list[_Unit] = []
+            self.walk(tree.root_node, src, 0, spans, None, units)
+            self._under_other_cfgs(units, src, spans)
+        self._ask_as((None, "", ()))
         self._link_body_types()
         self._link_type_uses()
+        self.stats["field_links"] = self.fields.publish()
 
-    def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None) -> None:
+    def _under_other_cfgs(self, units: list[_Unit], src: bytes, spans) -> None:
+        """Read each function again that uses a name which is something else under another `cfg` (`Resolver`): its calls lead there, too."""
+        for node, met in units:
+            if any(met.values()):
+                self.places = defaultdict(set)
+                self._begin(node, spans)
+                self.walk(node, src, 0, spans, None)
+                self.res.with_other_choices(met, lambda node=node: self.walk(node, src, 0, spans, None))
+                for (caller_id, line, _start), targets in self.places.items():
+                    for target in targets if len(targets) > 1 else ():
+                        edge = self.seen[caller_id, target, line]
+                        edge.metadata = {**(edge.metadata or {}), "cfg_twin": True}
+        self.places = None
+
+    def _begin(self, node, spans) -> dict:
+        """What is read from here on is one function, or one macro outside of any. The names that it meets come into what this gives."""
+        item = self.st.items.get(spans.get((node.start_byte, node.end_byte), "")) if spans else None
+        read = self.graph.get_node(item.node_id) if item is not None else None
+        if item is not None and read is not None:
+            self._ask_as((item.module.crate if read.is_test else None, item.module.crate.package, self._gates_of(read)))
+        else:
+            self._ask_as((None, "", ()))
+        self.res.met = {}
+        return self.res.met
+
+    def _ask_as(self, asker: tuple[Crate | None, str, tuple[str, ...]]) -> None:
+        self.asker = asker
+        self.res.ask_for(*asker)
+
+    @staticmethod
+    def _gates_of(node) -> tuple[str, ...]:
+        return tuple((node.metadata or {}).get("cfg") or ())
+
+    def _alike(self, item: Item) -> list[Item]:
+        """An item and its twins under other `cfg`s, without those that cannot be built with what is read; all of them if that leaves none."""
+        twins = self.twins.get(id(item))
+        if twins is None:
+            return [item]
+        fit = [twin for twin in twins if (node := self.graph.get_node(twin.node_id)) is None
+               or self.res.fits((self.asker[1], self.asker[2]), (twin.module.crate.package, self._gates_of(node)))]
+        return fit or twins
+
+    def _under_a_cfg(self, attribute, src: bytes, w: _Walk) -> None:
+        """What an attribute in a function stands on is read as code under its `cfg`, too: a statement, an arm, a field, an element of a list."""
+        gate = _t(attribute, src)[2:-1].strip()
+        if not re.match(r"cfg\s*\(", gate):
+            return
+        on, first = attribute.next_named_sibling, attribute
+        while on is not None and on.type in ("attribute_item", "line_comment", "block_comment"):
+            on = on.next_named_sibling
+        while first.prev_sibling is not None and first.prev_sibling.type in ("attribute_item", "line_comment", "block_comment"):
+            first = first.prev_sibling
+        if first.prev_sibling is None:  # the attributes begin an arm or a field: they stand on the whole of it
+            on = attribute.parent
+        if on is not None:
+            crate, package, gates = self.asker
+            w.under.append((on.end_byte, self.asker))
+            self._ask_as((crate, package, (*gates, gate)))
+
+    def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None, units: list[_Unit] | None = None) -> None:
         """Each call, macro and reference of a file, in source order, resolved in the frame of the function holding
         it, with the bindings in scope there: a `let` once its initializer has been walked; an `if let`, `for`, match
         arm or closure binding until its end."""
         w = _Walk(frame)
-        on_use = {"call": self.on_call, "macro": self.on_macro, "ref": self.on_ref, "made": self.on_made, "apart": self.on_apart}  # events that bind nothing
+        on_use = {"call": self.on_call, "macro": self.on_macro, "ref": self.on_ref, "made": self.on_made, "apart": self.on_apart,
+                  "field": self.on_field, "through": self.on_name_of_a_field}  # events that bind nothing
         for start, neg_end, name, node in self._captures_in_order(root):
             self._settle(w, start, src)
             if spans is not None and w.frame is not None:
                 w.frame.enter(start)
+            if name == "attribute":
+                if w.frame is not None:
+                    self._under_a_cfg(node, src, w)
+                continue
+            if units is not None and w.frame is None:  # each with the names that it meets, from here on
+                units.append((node, self._begin(node, spans)))
             caller = spans.get((start, -neg_end)) if spans else None
             if caller is not None and (name == "body" or name == "macro"):
                 w.frame = self.push(caller, -neg_end, w.frame)
@@ -543,6 +646,8 @@ class CallTracer:
             self._bind_in_block(w, root.end_byte, let, src, fr)
         for _end, fr, saved in reversed(w.scoped):
             _restore(fr, saved)
+        if w.under:
+            self._ask_as(w.under[0][1])
 
     def _captures_in_order(self, root) -> list:
         """The query's captures by position, an enclosing node before the nodes inside it."""
@@ -566,6 +671,8 @@ class CallTracer:
             w.pending = still
         while w.frame is not w.base and w.frame is not None and w.frame.end <= start:
             w.frame = w.frame.parent
+        while w.under and w.under[-1][0] <= start:
+            self._ask_as(w.under.pop()[1])
 
     def _bind_in_block(self, w: _Walk, at: int, let, src: bytes, frame: Frame) -> None:
         """Bind a `let` for a walk that stands at ``at``: its names end with the block around it (Rust Reference, `let` statements).
@@ -666,7 +773,7 @@ class CallTracer:
     def _self_type(self, item) -> Ty | None:
         """What ``self`` is in a function: its trait as a bound, its impl's type, or the type an impl for a generic
         names (``impl<S: Sink> Sink for &mut S``); None outside an impl or trait."""
-        owner = item.owner_item
+        owner = self.res.owner_of(item)
         if owner is None:
             return self.ty_text(item.self_text, Scope(item.module, item.generics)) if item.self_text else None
         if owner.kind == "trait":
@@ -685,7 +792,7 @@ class CallTracer:
         self.fill_empty(node, src, frame, cache)
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
-            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
+            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra, node.start_byte)
         elif callee is None:
             self._keep_unplaced(_callee_of(node), node.child_by_field_name("arguments"), src, line0, frame, cache)
 
@@ -747,7 +854,9 @@ class CallTracer:
         name = _t(mac, src).rsplit("::", 1)[-1].strip() if mac is not None else ""
         if name in self.table_macros:  # rows like `byte_plus: ("+1b", ..)` are data: re-parsed they read as calls
             return
-        synthetic = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names)
+        if name in _TOKENS_ONLY:
+            return
+        synthetic = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names | self.function_names, self.field_names)
         if synthetic is None:
             return
         self.stats["macro_reparsed"] += 1
@@ -755,11 +864,36 @@ class CallTracer:
         if tree.root_node.has_error and (lists := self._maps_as_lists(src, tt)) is not None:
             synthetic, tree = lists, self.p._grammar.parse(lists)
         self.macro_calls[id(synthetic)] = self.macro_calls.get(id(src), (node.start_byte, None))[0], synthetic
-        outer = self.in_own_form, self.takes_values
-        self.in_own_form = self.in_own_form or tree.root_node.has_error
+        outer, own_form = (self.in_own_form, self.takes_values, self.in_macro), tree.root_node.has_error
+        self.in_macro = True
+        self.in_own_form = self.in_own_form or own_form
         self.takes_values = self._takes_values(mac, src, name, frame)
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
-        self.in_own_form, self.takes_values = outer
+        self.in_own_form, self.takes_values, self.in_macro = outer
+        if own_form and not self.in_own_form:
+            self._paths_in_tokens(tt, src, line0, frame)
+
+    def _paths_in_tokens(self, tt, src: bytes, line0: int, frame: Frame) -> None:
+        """The functions that the tokens of a macro call name, where they are in a form of the macro's own (`route!(GET "/" => index)`): the
+        macro may put any path into an expression. A name behind a dot is a member, one before a colon, "=" or "!" a field, an
+        argument's name or a macro."""
+        stack = [tt]
+        while stack:
+            tokens = stack.pop().children
+            stack.extend(token for token in tokens if token.type == "token_tree")
+            for i, token in enumerate(tokens):
+                if token.type != "identifier" or _t(token, src) not in self.function_names or (i and tokens[i - 1].type == "."):
+                    continue
+                behind = [token.type for token in tokens[i + 1 : i + 3]]
+                goes_on = behind[:1] == ["::"] and behind != ["::", "<"]  # `go::<u8>` is the function with its type
+                if not goes_on and behind[:1] not in ([":"], ["="], ["!"]):
+                    self._use_path(_path_up_to(tokens, i, src), line0 + token.start_point[0], frame)
+
+    def _use_path(self, path: str, line0: int, frame: Frame) -> None:
+        source = b"fn __ci_m(){" + path.encode() + b"}"
+        node = self.p._grammar.parse(source).root_node.descendant_for_byte_range(12, len(source) - 1)
+        if node is not None and node.type in ("identifier", "scoped_identifier"):
+            self.on_ref(node, source, line0, frame, None)
 
     def _takes_values(self, mac, src: bytes, name: str, frame: Frame) -> bool:
         """Whether a macro reads its arguments as expressions: by the fragments of its own rules, else as one of std's."""
@@ -768,7 +902,7 @@ class CallTracer:
             return name in _TAKES_VALUES
         definition = self.graph.get_node(own.node_id)
         taken = set(_FRAGMENT.findall(definition.source or "")) if definition is not None else set()
-        return "expr" in taken and taken.isdisjoint({"ty", "path", "ident", "tt"})
+        return "expr" in taken and taken.isdisjoint({"ty", "path", "ident", "tt", "pat", "pat_param"})
 
     def _is_expression(self, text: bytes) -> bool:
         """Whether ``text`` is one whole expression."""
@@ -784,8 +918,8 @@ class CallTracer:
             if tree != tt and not (tree.children[0].type == "{" and _begins_an_expression(tree)):
                 continue
             signs = self._signs_of_a_map(tree, text, tt.start_byte)
-            for sign in signs:
-                text[sign.start_byte - tt.start_byte: sign.end_byte - tt.start_byte] = b",".ljust(sign.end_byte - sign.start_byte)
+            for sign, instead in signs:
+                text[sign.start_byte - tt.start_byte: sign.end_byte - tt.start_byte] = instead.ljust(sign.end_byte - sign.start_byte)
             if signs and tree != tt:
                 text[tree.start_byte - tt.start_byte], text[tree.end_byte - 1 - tt.start_byte] = b"[]"
             found = found or bool(signs)
@@ -794,7 +928,8 @@ class CallTracer:
     def _signs_of_a_map(self, tree, text: bytearray, base: int) -> list:
         """The `:` or `=>` of each pair, where a token tree holds nothing but pairs with commas between them; else none. A value ends
         at its first comma where it is a whole expression, else at the one where each `<` and `|` in it is closed again:
-        `parse::<Map<u8, u8>>(x)`, `|a, b| a + b`. So each token is read a few times, however long the map is."""
+        `parse::<Map<u8, u8>>(x)`, `|a, b| a + b`. So each token is read a few times, however long the map is. Beside each sign stands
+        what a list has there; a bare word in front of a `:` is a name and uses nothing (`{size: 1}`), so it is a number there."""
         tokens = [c for c in tree.children[1:-1] if not c.is_extra]
 
         def whole(first: int, end: int) -> bool:
@@ -819,7 +954,9 @@ class CallTracer:
             if sign is None or tokens[sign].type == "," or not whole(at, sign):
                 return []
             end = end_of(sign + 1)
-            signs.append(tokens[sign])
+            signs.append((tokens[sign], b","))
+            if tokens[sign].type == ":" and sign == at + 1 and tokens[at].type == "identifier":
+                signs.append((tokens[at], b"0"))
             at = end + 1
         return signs
 
@@ -839,7 +976,7 @@ class CallTracer:
         if target is not None and target.node_id:
             place = (id(frame.module), frame.caller if frame.uses or frame.locals else "")
             self.macro_users[target.node_id].setdefault(place, frame)
-            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True})
+            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, mac.start_byte)
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -859,7 +996,12 @@ class CallTracer:
             frame.env[name] = filled
 
     def on_ref(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
-        """A function named as a value (`.map(Error::regex)`, `.or_else(default_fn)`): used, not called here."""
+        """A function named where an expression stands (`.map(Error::regex)`, `Some(done::<u8>)`, `0 => stop`): used, not called here."""
+        last = node if node.type == "identifier" else node.child_by_field_name("name")
+        if self.in_own_form or last is None or _t(last, src) not in self.function_names:  # `_paths_in_tokens` reads the own forms
+            return
+        if node.parent.type == "assignment_expression" and node.parent.child_by_field_name("left") == node:
+            return  # nobody assigns to a function: a variable, or an argument's name in a macro (`info!(user = 1)`)
         if node.type == "identifier":
             name = _t(node, src)
             item = None if name in frame.env else self.value(name, frame)
@@ -873,7 +1015,7 @@ class CallTracer:
     def on_made(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """A type where a value of it is built: `Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, `Bud`, `Kind::Named { .. }`.
         Left of a `=` it takes one apart: `Leaf(a) = leaf`."""
-        self._use_type(node, src, line0, frame, built=not _is_assigned(node))
+        self._use_type(node, src, line0, frame, built=assignment(node) is None and not (self.in_macro and not self.takes_values and is_pattern(node)))
 
     def on_apart(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """A type in a pattern, which takes a value of it apart: `let Twig { x } = t`, `Kind::Other => ..`."""
@@ -896,20 +1038,25 @@ class CallTracer:
             if segs[0] != "Self":
                 self.body_types[frame.caller].append(named)
             return
-        self._link_type(frame.caller, named, frame, sure=True)
+        linked = self._link_type(frame.caller, named, frame, sure=True)
+        if linked is not None:
+            item, variant, types = linked
+            self._use_members(node, src, line0, frame, types, item.variants.get(variant, {}) if variant else item.fields, f"{variant}." if variant else "", built=built)
 
-    def _link_type(self, user: str, named: _BodyType, frame: Frame, *, sure: bool) -> None:
-        item = self._type_of_value(named.segs, frame, fields=named.fields)
+    def _link_type(self, user: str, named: _BodyType, frame: Frame, *, sure: bool) -> tuple[Item, str, list[str]] | None:
+        """Link a type to who names it. Gives the type, the variant where one is named, and the nodes of the type."""
+        item, variant = self._type_of_value(named.segs, frame, fields=named.fields)
         if item is None or (item.kind != "enum" and named.no_struct):
-            return
-        for target in self.twins.get(id(item), (item,)):
-            if target.node_id:
-                lines, building = self.type_uses.setdefault((user, target.node_id), (set(), set()))
-                lines.add(named.line)
-                if named.built:
-                    building.add(named.line)
-                if not sure:
-                    self.possible_types.add((user, target.node_id))
+            return None
+        types = [target.node_id for target in self._alike(item) if target.node_id]
+        for target in types:
+            lines, building = self.type_uses.setdefault((user, target), (set(), set()))
+            lines.add(named.line)
+            if named.built:
+                building.add(named.line)
+            if not sure:
+                self.possible_types.add((user, target))
+        return item, variant, types
 
     def _users_of(self, macro: str) -> list[Frame]:
         """Where a macro is used; where another macro uses it, that one's users count."""
@@ -928,32 +1075,132 @@ class CallTracer:
         crate. A macro that nobody here calls may build the type that its own module knows by that name."""
         for macro, names in self.body_types.items():
             own, users = self.push(macro, 0, None), self._users_of(macro)
-            for named in names:
-                rooted = named.segs[0] == "crate"
-                for frame in [own] if rooted or not users else users:
-                    self._link_type(macro, named, frame, sure=rooted or bool(users))
 
-    def _type_of_value(self, segs: list[str], frame: Frame, *, fields: bool):
-        """The struct, or the enum of the variant, that a path names where a value is built or matched: with its named
+            def link(macro=macro, names=names, own=own, users=users) -> None:
+                for named in names:
+                    rooted = named.segs[0] == "crate"
+                    for frame in [own] if rooted or not users else users:
+                        self._link_type(macro, named, frame, sure=rooted or bool(users))
+
+            self.res.with_each_choice(link)
+
+
+    def _use_members(self, node, src: bytes, line0: int, frame: Frame, types: list[str], fields: dict[str, str], inside: str, *, built: bool) -> None:
+        """The fields set where ``node`` names a type or a variant to build a value of it, and read where it does in a pattern. Where a
+        macro decides which of the two it is (`given!(Line { price })`), each is possible."""
+        whole = node.parent
+        given = built and self.in_macro and not self.takes_values and is_given(node)
+
+        def use(name: str, at, value: str | None = None, *, possible: bool = given) -> None:
+            line = line0 + at.start_point[0] + 1
+            self.fields.add(frame.caller, types, inside + name, line, value=value, possible=possible)
+            if given:
+                self.fields.add(frame.caller, types, inside + name, line, possible=True)
+
+        if whole.type == "struct_expression":
+            for name, value in initializers(whole):
+                part = name.parent
+                if built and part is not None and not part.has_error:  # `#name` in `quote!` is no Rust value
+                    use(_t(name, src), name, _t(value, src))
+                elif not built and _t(value, src) != "_":
+                    use(_t(name, src), name)
+        elif whole.type == "struct_pattern":
+            for name, part in matched(whole):
+                use(_t(name, src), name)
+                if is_lent(part):
+                    use(_t(name, src), name, _t(part, src), possible=True)
+        elif whole.type == "tuple_struct_pattern" and whole.child_by_field_name("type") == node:
+            for i, part in _by_place([c for c in whole.children if c != node], len(fields)):
+                use(str(i), part)
+                if is_lent(part):
+                    use(str(i), part, _t(part, src), possible=True)
+        elif whole.type == "call_expression" and whole.child_by_field_name("function") == node:
+            parts = _by_place(whole.child_by_field_name("arguments").children, len(fields)) if given or not built else enumerate(arguments(whole))
+            for i, value in parts:
+                use(str(i), value, _t(value, src) if built else None)
+        elif "0" in fields and "pattern" not in whole.type and not given:  # `.map(Fee)`: whoever calls it sets them
+            for name in fields:
+                use(name, node, _t(node, src))
+
+    def on_field(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+        """`x.paid`: read, or set where an assignment has it on its left. Whose field it is, the type of ``x`` says."""
+        field = node.child_by_field_name("field")
+        if self.ref_only or field is None or _t(field, src) not in self.field_names or (not self.takes_values and names_a_value(node)) or (
+                node.parent.type == "call_expression" and node.parent.child_by_field_name("function") == node):
+            return
+        name, line = _t(field, src), line0 + field.start_point[0] + 1
+        value = self.infer(node.child_by_field_name("value"), src, frame, cache)
+        owner, likely = self.field_owner(value, name), value is not None and value.likely
+        if owner is None or owner.item is None:
+            return
+        types = [target.node_id for target in self.twins.get(id(owner.item), (owner.item,)) if target.node_id]
+        place, behind = self._changed_with(node, src, frame, cache)
+        setting, lent = assignment(place), place.parent
+        while lent.type == "parenthesized_expression":
+            lent = lent.parent
+        if setting is not None:
+            self.fields.add(frame.caller, types, name, line, value=_t(setting.child_by_field_name("right"), src), possible=behind or likely)
+        elif lent.type == "reference_expression" and any(c.type == "mutable_specifier" for c in lent.children):
+            self.fields.add(frame.caller, types, name, line, value=_t(lent, src), possible=True)
+        if setting is None or place != node or setting.type == "compound_assignment_expr":
+            self.fields.add(frame.caller, types, name, line, possible=likely)
+
+    def on_name_of_a_field(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+        """`*count += 1` and `lines[0] = line`, where a pattern gave the name to a field: they set the field. The pattern has read it."""
+        parts = frame.parts.get(_t(node, src), ())
+        if not parts or self.ref_only:
+            return
+        place, _behind = self._changed_with(node, src, frame, cache)
+        setting, lent = assignment(place), place.parent
+        while lent.type == "parenthesized_expression":
+            lent = lent.parent
+        if place == node or (setting is None and not (lent.type == "reference_expression" and any(c.type == "mutable_specifier" for c in lent.children))):
+            return
+        for part in parts:
+            types = [target.node_id for target in self.twins.get(id(part.owner), (part.owner,)) if target.node_id]
+            value = lent if setting is None else setting.child_by_field_name("right")
+            possible = setting is None or _POINTS_ELSEWHERE.match(part.type) is not None
+            self.fields.add(frame.caller, types, part.field, line0 + node.start_point[0] + 1, value=_t(value, src), possible=possible)
+
+    def _changed_with(self, node, src: bytes, frame: Frame, cache) -> tuple:
+        """The largest place in the field ``node`` that its value holds, so that who sets it sets the field: `x.all[0]`, `x.pair.0`. And
+        whether it lies behind a `*`: then it may be another's."""
+        behind = False
+        while True:
+            up = node.parent
+            while up.type == "parenthesized_expression" and up.parent.type in ("index_expression", "field_expression", "unary_expression"):
+                node, up = up, up.parent
+            if up.type == "unary_expression" and up.children[0].type == "*":
+                behind = True
+            elif up.type == "field_expression":
+                place = _t(up.child_by_field_name("field"), src)
+                held = self.infer(node, src, frame, cache) if place.isdigit() else None
+                if held is None or held.kind != "tuple":
+                    return node, behind
+            elif not (up.type == "index_expression" and up.named_children[0] == node):
+                return node, behind
+            node = up
+
+    def _type_of_value(self, segs: list[str], frame: Frame, *, fields: bool) -> tuple:
+        """The struct, or the enum and its variant, that a path names where a value is built or matched: with its named
         ``fields`` it is looked up as a type, so through an alias too, else as a value (Rust Reference, namespaces)."""
         if fields or segs == ["Self"]:
             ty = frame.scope.self_ty if segs == ["Self"] else self.ty_path(segs, frame.scope)
             if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.kind in ("struct", "union"):
-                return ty.item
+                return ty.item, None
         if len(segs) > 1:
             enum = _enum_with_variant(self.ty_path(segs[:-1], frame.scope), segs[-1])
             if enum is not None:
-                return enum
+                return enum, segs[-1]
             target = self._walk_use(segs[0], segs, frame) or self.res.resolve(frame.module, tuple(segs), ns="value")
         else:
             target = self.value_target(segs[0], frame)
-        if target is None or target[0] not in ("item", "variant"):
-            return None
-        item = target[1]
-        if target[0] == "variant":
-            return item
-        # a struct with named fields is no value: the name is a variable's
-        return item if item.kind == "struct" and not fields and (not item.fields or "0" in item.fields) else None
+        match target:
+            case ("variant", enum, variant):
+                return enum, variant
+            case ("item", item) if item.kind == "struct" and not fields and (not item.fields or "0" in item.fields):
+                return item, None  # one with named fields is no value: the name is a variable's
+        return None, None
 
     def _link_type_uses(self) -> None:
         """One USES_TYPE link for a user and a type, with all its lines, and in ``built`` those that build a value."""
@@ -965,7 +1212,7 @@ class CallTracer:
         self.stats["type_uses"] = len(self.type_uses)
 
     def ref(self, caller: str, callee) -> None:
-        for target in self.twins.get(id(callee), (callee,)):
+        for target in self._alike(callee):
             if target.node_id and target.node_id != caller:
                 self.refs[caller].add(target.node_id)
 
@@ -1138,7 +1385,7 @@ class CallTracer:
     def tier(self, frame: Frame, item) -> str:
         return "same_file" if self.file_of.get(id(item)) == self.path else "import_resolved"
 
-    def edge(self, caller: str, callee, tier: str, line: int, extra: dict) -> None:
+    def edge(self, caller: str, callee, tier: str, line: int, extra: dict, start: int) -> None:
         if self.ref_only:
             self.ref(caller, callee)
             return
@@ -1147,14 +1394,17 @@ class CallTracer:
             confidence = 0.5
         if extra.get("receiver") in ("likely", "unknown"):
             confidence = MAY_RUN
-        for target in self.twins.get(id(callee), (callee,)):
+        alike = self._alike(callee)
+        for target in alike:
             key = (caller, target.node_id, line)
+            if target.node_id and self.places is not None:
+                self.places[caller, line, start].add(target.node_id)
             known = self.seen.get(key)
             if not target.node_id or (known is not None and known.confidence >= confidence):
                 continue
             self.stats[tier] += known is None
             meta = {"resolution_tier": tier, "call_line": line, "source_line": line, "language": "rust", **extra}
-            if target is not callee or id(callee) in self.twins:
+            if len(alike) > 1:
                 meta["cfg_twin"] = True
             if known is not None:  # of two calls on one line the surer one counts
                 known.confidence, known.metadata = confidence, meta
@@ -1427,10 +1677,7 @@ class CallTracer:
         found = self._by_uses(segs, scope.uses, scope.module, "type") if scope.uses else None
         if found is not None:
             return found
-        key = (id(scope.module), segs)
-        if key not in self.ty_cache:
-            self.ty_cache[key] = self.res.resolve(scope.module, segs, ns="type")
-        return self.ty_cache[key]
+        return self.res.type_path(scope.module, tuple(segs))
 
     def item_ty(self, item, args, scope: Scope, depth: int) -> Ty | None:
         resolved = tuple(self.resolve_ast(a, scope, depth + 1) for a in args)
@@ -1505,25 +1752,27 @@ class CallTracer:
             return {}
         return {name: arg for name, arg in zip(ty.item.generics, ty.args) if arg is not None}
 
-    def field(self, ty: Ty | None, name: str, depth: int = 0) -> Ty | None:
-        """The type of field ``name`` of a value of type ``ty``: a tuple's numbered element, a workspace type's field,
-        or a smart pointer's pointee's."""
+    def field(self, ty: Ty | None, name: str) -> Ty | None:
+        """The type of field ``name`` of a value of type ``ty``: a tuple's numbered element, or a workspace type's field."""
+        owner = self.field_owner(ty, name)
+        if owner is None or owner.item is None:
+            return owner.arg(int(name)) if owner is not None else None
+        return self.ty_text(owner.item.fields[name], Scope(owner.item.module, owner.item.generics, owner, self.subst_of(owner)))
+
+    def field_owner(self, ty: Ty | None, name: str, depth: int = 0) -> Ty | None:
+        """The type that has field ``name`` in `x.name`, ``ty`` being the type of x: its own, else what its ``Deref`` or a smart
+        pointer leads to."""
         if ty is None or depth > 4:
             return None
         if ty.kind == "tuple" and name.isdigit():
-            return ty.arg(int(name))
+            return ty
         if ty.kind == "item" and ty.item is not None:
-            return self._item_field(ty, ty.item, name, depth)
+            if name in ty.item.fields:
+                return ty
+            return self.field_owner(self.deref_target(ty), name, depth + 1) if ty.item.deref is not None else None
         if ty.kind == "ext" and ty.last in _DEREF and ty.args:
-            return self.field(ty.args[0], name, depth + 1)
+            return self.field_owner(ty.args[0], name, depth + 1)
         return None
-
-    def _item_field(self, ty: Ty, it, name: str, depth: int) -> Ty | None:
-        """A workspace type's field: its own, else its ``Deref`` target's."""
-        text = it.fields.get(name)
-        if text is not None:
-            return self.ty_text(text, Scope(it.module, it.generics, ty, self.subst_of(ty)))
-        return self.field(self.deref_target(ty), name, depth + 1) if it.deref is not None else None
 
     def deref_target(self, ty: Ty) -> Ty | None:
         module, text = ty.item.deref
@@ -1618,8 +1867,8 @@ class CallTracer:
             return True
         for use in (*frame.uses, *frame.module.uses):
             if not use.glob and use.name != trait.name:  # aliases, including `use Trait as _`
-                target = use.target or self.res.resolve(use.module, use.path, ns="type")
-                if target and target[0] == "item" and target[1] is trait:
+                targets = use.targets or [self.res.resolve(use.module, use.path, ns="type")]
+                if any(target and target[0] == "item" and target[1] is trait for target in targets):
                     return True
         return False
 
@@ -2236,6 +2485,7 @@ class CallTracer:
         for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
             text = fields.get(str(i)) if fields else None
             self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
+            self._name_a_field(c, owner, name, str(i), text, src, frame)
 
     def _bind_wrapped(self, kids, inner: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`Some(x)`: x is the wrapped type; of several sub-patterns, none is typed."""
@@ -2253,14 +2503,17 @@ class CallTracer:
     def _bind_either(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`A(x) | B(x)`: each side binds the same names with the same types (rustc, E0408 and E0308), so the first that gives a type counts."""
         found: dict[str, Ty | None] = {}
+        parts: dict[str, tuple[_Part, ...]] = {}
         for side in pat.named_children:
             before: dict = {}
             self.bind(side, ty, src, frame, depth + 1, before)
             for name in before:
                 found[name] = found.get(name) or frame.env.get(name)
+                parts[name] = (*parts.get(name, ()), *frame.parts.get(name, ()))
             _restore(frame, before)
         for name, its in found.items():
             self.set(frame, name, its, saved)
+            frame.parts[name] = parts[name]
 
     def _bind_captured(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`x @ pattern`: x is the whole value; the pattern's names are untyped."""
@@ -2285,6 +2538,16 @@ class CallTracer:
                 self.bind(sub, fty, src, frame, depth + 1, saved)
             elif name is not None:
                 self.set(frame, _t(name, src), fty, saved)
+            if name is not None and head is not None:
+                key = _t(name, src)
+                self._name_a_field(sub or fp, owner, _t(head, src).rsplit("::", 1)[-1].strip(), key, fields.get(key) if fields else None, src, frame)
+
+    def _name_a_field(self, pattern, owner: Ty | None, head: str, key: str, text: str | None, src: bytes, frame: Frame) -> None:
+        """Keep which field a name in a pattern stands for: matched through a `&mut`, the name is one (Rust Reference, binding modes)."""
+        name = name_it_gives(pattern)
+        if name is not None and text and owner is not None and owner.item is not None:
+            inside = "" if owner.item.kind in ("struct", "union") else f"{head}."
+            frame.parts[_t(name, src)] = (_Part(owner.item, inside + key, text),)
 
     def _bind_untyped(self, pat, src: bytes, frame: Frame, saved: dict | None) -> None:
         stack = list(pat.named_children)
@@ -2310,7 +2573,8 @@ class CallTracer:
 
     def set(self, frame: Frame, name: str, ty, saved: dict | None) -> None:
         if saved is not None and name not in saved:
-            saved[name] = frame.env.get(name, _MISSING)
+            saved[name] = frame.env.get(name, _MISSING), frame.parts.get(name)
+        frame.parts.pop(name, None)
         frame.env[name] = ty.as_likely() if self.in_a_likely and ty is not None else ty
 
     def pattern_fields(self, head, ty: Ty | None, src: bytes, frame: Frame) -> tuple[dict | None, Ty | None]:
@@ -2546,11 +2810,12 @@ def _impl_params(ast, args: tuple) -> dict:
     return {name: arg for name, arg in pairs if name is not None and arg is not None}
 
 
-def _macro_body(src: bytes, tt, names: Collection[str]) -> bytes | None:
+def _macro_body(src: bytes, tt, names: Collection[str], members: Collection[str]) -> bytes | None:
     """A macro call's token tree as a function to parse: ``m! { .. }`` as statements, ``m!(..)`` and ``m![..]`` as
-    a call's arguments; None when it holds no call and none of the ``names``."""
+    a call's arguments; None when it holds no call, none of the ``names`` and no field with a name of ``members``."""
     inner = src[tt.start_byte + 1: tt.end_byte - 1]
-    if b"(" not in inner and not any(word.decode() in names for word in _WORD.findall(inner)):
+    if b"(" not in inner and not any(word.decode() in names for word in _WORD.findall(inner)) and not any(
+            word.decode(errors="replace") in members for word in _MEMBER.findall(inner)):
         return None
     brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
     return (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
@@ -2562,6 +2827,28 @@ def _innermost_first(tt) -> Iterator:
         if child.type == "token_tree":
             yield from _innermost_first(child)
     yield tt
+
+
+def _path_up_to(tokens: list, i: int, src: bytes) -> str:
+    """The path whose last name is the token ``i``, with the types it writes: `W::<A>::go`, `<u16 as Conv>::Out::go`. The arguments of
+    a type get the `::` that an expression wants in front of them (`W<A>::go`, in a macro's `$f:path`)."""
+    path = [_t(tokens[i], src)]
+    k = i - 1  # what stands before the first name of `path`
+    while k > 0 and tokens[k].type == "::":
+        k -= 1
+        if tokens[k].type in (">", ">>"):
+            opening = opening_of(tokens, k)
+            path.insert(0, " ".join(_t(token, src) for token in tokens[opening : k + 1]))
+            k = opening - 1
+            of_a_type = k >= 0 and tokens[k].type in ("::", "identifier") and not any(t.type == "as" for t in tokens[opening:i])
+            if not of_a_type:
+                break  # `<A as Go>::go` begins with it
+            k -= tokens[k].type == "::"
+        if k < 0 or tokens[k].type not in ("identifier", "self", "super", "crate"):
+            break
+        path.insert(0, _t(tokens[k], src))
+        k -= 1
+    return "::".join(path)
 
 
 def _begins_an_expression(tree) -> bool:
@@ -2580,18 +2867,6 @@ def _is_given_to_a_macro(node, src: bytes) -> bool:
     if up.type == "arguments":
         return _t(up.parent.child_by_field_name("function"), src) == "__ci_a"
     return up.type == "block" and up.parent.type == "function_item" and _t(up.parent.child_by_field_name("name"), src) == "__ci_m"
-
-
-# what a pattern looks like where it is written as an expression, left of a `=` (Rust Reference, destructuring assignments)
-_LIKE_A_PATTERN = frozenset({"scoped_identifier", "generic_function", "call_expression", "arguments", "tuple_expression", "array_expression",
-                             "struct_expression", "field_initializer_list", "field_initializer", "parenthesized_expression"})
-
-
-def _is_assigned(node) -> bool:
-    """Whether ``node`` stands in what a `=` assigns to: `(Leaf(a), b) = pair`."""
-    while node.parent is not None and node.parent.type in _LIKE_A_PATTERN:
-        node = node.parent
-    return node.parent is not None and node.parent.type == "assignment_expression" and node.parent.child_by_field_name("left") == node
 
 
 def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
@@ -2631,9 +2906,9 @@ def _by_place(parts, size: int | None) -> list[tuple]:
     """The patterns between a tuple pattern's brackets, each with the place it stands for: `_` takes one, `..` all that are
     left (Rust Reference, tuple patterns). ``size``: how many the value has; None when that is not known."""
     kids = [c for c in parts if c.type == "_" or (c.is_named and c.type not in ("line_comment", "block_comment"))]
-    rest = next((i for i, c in enumerate(kids) if c.type == "remaining_field_pattern"), len(kids))
+    rest = next((i for i, c in enumerate(kids) if c.text == b".."), len(kids))
     behind = [(size - (len(kids) - i) if size is not None else None, c) for i, c in enumerate(kids) if i > rest]
-    return [(i, c) for i, c in [*enumerate(kids[:rest]), *behind] if c.type != "_"]
+    return [(i, c) for i, c in [*enumerate(kids[:rest]), *behind] if c.text != b"_"]
 
 
 def _first_arg(args):
@@ -2650,11 +2925,15 @@ def _callee_of(call):
 
 
 def _restore(frame: Frame, saved: dict) -> None:
-    for name, old in saved.items():
+    for name, (old, part) in saved.items():
         if old is _MISSING:
             frame.env.pop(name, None)
         else:
             frame.env[name] = old
+        if part is None:
+            frame.parts.pop(name, None)
+        else:
+            frame.parts[name] = part
 
 
 def _scope_end(let_condition) -> int:
@@ -2936,10 +3215,11 @@ _CLOSURE_PARAMS: dict[str, Callable[[Ty, str], list | None]] = {
 class _Walk:
     """What CallTracer.walk carries from one capture to the next."""
 
-    __slots__ = ("base", "cache", "frame", "pending", "scoped")
+    __slots__ = ("base", "cache", "frame", "pending", "scoped", "under")
 
     def __init__(self, frame: Frame | None) -> None:
         self.frame = self.base = frame
         self.pending: list[tuple[int, object, Frame]] = []  # let declarations, bound once their initializer is walked
         self.scoped: list[tuple[int, Frame, dict]] = []  # bindings of closures, arms and loops, undone at their end
+        self.under: list[tuple[int, tuple]] = []  # the end of what stands under a `cfg`, and who asks behind it
         self.cache: dict = {}

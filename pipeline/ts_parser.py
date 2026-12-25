@@ -31,7 +31,7 @@ from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import _TS_EXTENSIONS, TS_ONLY_EXTENSIONS, is_ts_test_path
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
-from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, parameters
+from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, member_key, parameters
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
 # JSX) use the TSX grammar, which parses plain JavaScript as well.
@@ -103,7 +103,6 @@ _NAMED_HOLDERS = _CLASS_TYPES | _VALUE_HOLDERS | {"function_declaration", "gener
 _FUNCTION_NODES = _FUNCTION_VALUES | {"function_declaration", "generator_function_declaration", "method_definition"}
 _TEXTS = frozenset({"string", "template_string"})
 _LONGEST_TEXT = 60  # of what a call says beside the function that it gets, in that function's name
-_PLAIN_NAME_RE = re.compile(r"[\w$]+\Z")  # a name that can stand in ``outer.inner``
 _DEFINITION_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.COMPONENT, NodeKind.HOOK, NodeKind.CLASS, NodeKind.METHOD})
 _FUNC_BOUNDARY_TYPES = frozenset({"arrow_function", "function_declaration", "function_expression", "function"})
 
@@ -508,6 +507,7 @@ def _add_nested_symbols(
         holder = place.symbol
         holder_id = holder.id if holder is not None else file_id
         meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id, "handed": node.start_point[1]}
+        meta["said"] = [[*said] for said in _said(node, call, called)]
         if not is_component and (holder is None or holder.kind == NodeKind.CONSTANT):  # in a function only when that runs
             meta["dead_code_root"] = "alive_handed: a call that runs when the file is loaded gets it"
         nodes.append(_handed_function(node, call, called, source, file_path, holder, taken, turns, meta))
@@ -546,7 +546,7 @@ class _Surroundings:
             return _Place(True, place.owner, place.symbol if place.owner is not None else None)
         if node.type not in _NAMED_HOLDERS or (name := node.child_by_field_name("key" if node.type == "pair" else "name")) is None:
             return place
-        said = _node_text(name).strip("'\"")
+        said = member_key(name)
         holder = self._at.get((node.start_point[0] + 1, said))
         in_it = node.type not in _VALUE_HOLDERS and node.type not in _CLASS_TYPES
         if holder is not None and holder.kind in _DEFINITION_KINDS:
@@ -593,9 +593,10 @@ def _given(call: Any) -> list[Any]:
 
 def _call_around(function: Any) -> Any:
     """The call that a function is written in, through those that wrap it: ``app.get`` for ``app.get("/x", checked((c) => ...))``. A method
-    wraps nothing, it runs what it gets on its object: ``log("rows", rows.map((row) => ...))``."""
+    wraps nothing, it runs what it gets on its object: ``log("rows", rows.map((row) => ...))``. Nor does a class that is made with it:
+    ``log("rows", new Set(map(rows, (row) => ...)))``."""
     call = function.parent.parent
-    while (around := call.parent).type == "arguments" and call.child_by_field_name("function").type == "identifier":
+    while (around := call.parent).type == "arguments" and call.type != "new_expression" and call.child_by_field_name("function").type == "identifier":
         call = around.parent
     return call
 
@@ -606,9 +607,40 @@ def _is_handed(function: Any, call: Any, called: list[str], place: _Place) -> bo
     ``text.split(",").map((x) => ...)``, ``const load = cache((id) => ...)``."""
     if place.owner is not None and not place.inside:
         return False  # ``const Row = lazy("row", () => <tr />)``: that is ``Row`` itself
-    if any(c.type in _TEXTS for c in _given(call) if c.end_byte <= function.start_byte):
-        return True
-    return len(called) > 2 and called[-3] == ".route" and called[-2] != "()"  # https://expressjs.com/en/api.html#router.route
+    return _text_before(function, call) is not None or _behind_a_route(call, called) is not None
+
+
+def _said(function: Any, call: Any, called: list[str]) -> list[tuple[str, int, str]]:
+    """The texts in question as they are written, their lines and the method that gets them, and those of the calls that this one is written in:
+    ``app.on("GET", "/orders", cache.wrap("one", (c) => ...))``."""
+    route = _behind_a_route(call, called) if _text_before(function, call) is None else None
+    said = [(_node_text(route), route.start_point[0] + 1, called[-1].lstrip("."))] if route is not None else []
+    at = function.parent
+    while at is not None and at.type in ("call_expression", "arguments", "array", "parenthesized_expression"):
+        gets = at.child_by_field_name("function") if at.type == "call_expression" else None
+        if gets is not None:
+            method = _node_text(gets.child_by_field_name("property") or gets)
+            said += [(_node_text(text), text.start_point[0] + 1, method) for text in _texts_before(function, at)]
+        at = at.parent
+    return said
+
+
+def _texts_before(function: Any, call: Any) -> list[Any]:
+    return [given for given in _given(call) if given.type in _TEXTS and given.end_byte <= function.start_byte]
+
+
+def _text_before(function: Any, call: Any) -> Any:
+    return next(iter(_texts_before(function, call)), None)
+
+
+def _behind_a_route(call: Any, called: list[str]) -> Any:
+    """The path of ``app.route("/x").get((c) => ...)``, also behind ``.post((c) => ...)``: https://expressjs.com/en/api.html#router.route"""
+    at = call if len(called) > 2 and called[-3] == ".route" else None
+    while at is not None and at.type == "call_expression":
+        if at != call and not any(given.type in _FUNCTION_VALUES for given in _given(at)):
+            return next((given for given in _given(at) if given.type in _TEXTS), None)
+        at = at.child_by_field_name("function").child_by_field_name("object")
+    return None
 
 
 def _handed_function(
@@ -641,10 +673,10 @@ def _handed_function(
 def _member_name(node: Any) -> str | None:
     """The name of a function in an object literal; None for a computed name, a getter and a setter."""
     key = node.child_by_field_name("key" if node.type == "pair" else "name")
-    if key is None or key.type not in ("property_identifier", "string") or any(c.type in ("get", "set") for c in node.children):
+    if key is None or any(c.type in ("get", "set") for c in node.children):
         return None
-    name = _node_text(key).strip("'\"")
-    return name if _PLAIN_NAME_RE.match(name) else None
+    name = member_key(key)
+    return name if key.type == "property_identifier" or name != _node_text(key) else None  # a name that can stand in ``outer.inner``
 
 
 def _object_place(obj: Any) -> tuple[list[str], Any]:
@@ -686,7 +718,7 @@ def _holder_of(function: Any, at: dict[tuple[int | None, str], Node]) -> Node | 
     if function is None or function.type not in _NAMED_HOLDERS:
         return None
     name = function.child_by_field_name("key" if function.type == "pair" else "name")
-    return at.get((function.start_point[0] + 1, _node_text(name).strip("'\""))) if name is not None else None
+    return at.get((function.start_point[0] + 1, member_key(name))) if name is not None else None
 
 
 def _nested_function(node: Any, function: Any, name: str, qual: str, source: bytes, file_path: str, meta: dict[str, Any]) -> Node:
@@ -824,7 +856,7 @@ def _build_method_node(
     name_node = method_node.child_by_field_name("name")
     if not name_node:
         return None
-    method_name = name_node.text.decode("utf-8", errors="replace")
+    method_name = member_key(name_node)
     qualified_method_name = f"{class_name}.{method_name}"
     start_line = method_node.start_point[0] + 1
     end_line = method_node.end_point[0] + 1

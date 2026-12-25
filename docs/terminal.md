@@ -4,7 +4,7 @@ The questions the MCP tools answer for an agent, as tables for a person: who cal
 where a name is defined, what is dead, and what a diff can break. The commands use the same traversal as the MCP tools,
 so the terminal and an agent give the same answer for the same graph.
 
-Build the graph once with `code-intel build`; after an edit in Python, TypeScript or JavaScript the next question updates it by itself. Then ask:
+Build the graph once with `code-intel build`; after an edit in Go, Python, TypeScript or JavaScript the next question updates it by itself. Then ask:
 
 | Command | Answers |
 |---|---|
@@ -17,8 +17,8 @@ Build the graph once with `code-intel build`; after an edit in Python, TypeScrip
 
 Every command takes `--json` (for scripts and agents), `--db` (default: the graph of `--repo`) and `--repo` (default: the
 repository you stand in, from any folder of it). Each answers for the files as they are now, saved or committed: it compares
-them with the graph and [updates it first](freshness.md#a-question-brings-the-graph-up-to-date) when Python, TypeScript or
-JavaScript differs. An edited file of another language counts from the next build on, and the answer names it.
+them with the graph and [updates it first](freshness.md#a-question-brings-the-graph-up-to-date) when Go, Python, TypeScript
+or JavaScript differs. An edited file of another language counts from the next build on, and the answer names it.
 
 ## What the answers look like
 

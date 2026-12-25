@@ -53,6 +53,7 @@ class Import:
     module: str
     name: str | None
     at: Place = field(compare=False, default=Place(()))
+    line: int = field(compare=False, default=0)
 
 
 #: What binds a name: an import, or None for anything else.
@@ -129,14 +130,14 @@ class Module:
         elif isinstance(node, ast.Import):
             for a in node.names:
                 first = a.name.partition(".")[0]
-                self._bind(scope, a.asname or first, Import(a.name if a.asname else first, None, at))
+                self._bind(scope, a.asname or first, Import(a.name if a.asname else first, None, at, node.lineno))
         elif isinstance(node, ast.ImportFrom):
             module = "." * node.level + (node.module or "")
             for a in node.names:
                 if a.name == "*":
-                    self.stars.append(Import(module, "*", at))
+                    self.stars.append(Import(module, "*", at, node.lineno))
                 else:
-                    self._bind(scope, a.asname or a.name, Import(module, a.name, at))
+                    self._bind(scope, a.asname or a.name, Import(module, a.name, at, node.lineno))
         elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
             self._bind(scope, node.id)
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
@@ -253,10 +254,28 @@ class Module:
     @cached_property
     def reaches_itself(self) -> bool:
         """It uses ``sys.modules`` in a way that can be about itself, so it can become another module as it runs: any use but by a key that
-        is proven to be another module's."""
+        is proven to be another module's, or in a question that has only yes or no for an answer."""
         others = {id(n.value) for n, at in self._nodes if isinstance(n, ast.Subscript) and self._is_of_another(n.slice, at)}
+        others |= {id(n) for node, at in self._nodes for n in self._asked_only(node, at)}
         uses = ((n, at) for n, at in self._nodes if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in others)
         return any(self.origin(n, at) == "sys.modules" for n, at in uses)
+
+    def _asked_only(self, node: ast.AST, at: Place) -> Iterator[ast.expr]:
+        """What *node* only asks about, and hands to nobody: ``x`` of ``name in x``, ``x is None``, ``hasattr(x.get(name), "rate")``."""
+        asked: list[ast.expr] = []
+        match node:
+            case ast.Compare(left=left, ops=ops, comparators=others) if all(
+                isinstance(op, (ast.In, ast.NotIn, ast.Is, ast.IsNot)) for op in ops
+            ):
+                asked = [left, *others]
+            case ast.Call(func=func, args=[first, _]) if self.origin(func, at) in ("builtins.hasattr", "builtins.isinstance"):
+                asked = [first]
+        for one in asked:
+            match one:
+                case ast.Subscript(value=held) | ast.Call(func=ast.Attribute(value=held, attr="get")):
+                    yield held
+                case _:
+                    yield one
 
     def _is_of_another(self, key: ast.expr, at: Place) -> bool:
         """Whether *key* is proven to be another module's name: a text that ends otherwise, or its own name with more behind it."""

@@ -174,3 +174,7 @@ imports and the class of the object say whether the name means the deleted defin
 imports do. The answer is one of three: it breaks, another definition answers now, or the code does not settle it (an
 object of unknown class, a guarded import, a string, `getattr` with the name). In other languages a use is found by name
 alone and is always the third. A name put together at run time is not found.
+
+A name that a file had only by an import goes the same way. With `from shop.tax import rate` taken out of `shop/api.py`, or moved into a function, `rate` is
+still defined, and `api.rate()` in another file fails. So the names that a changed Python, TypeScript or JavaScript file passed on are compared, too, and those that
+nobody can take from there any more are listed with who still does.

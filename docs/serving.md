@@ -14,6 +14,13 @@ the full path of the Python that code-intel is installed in, because a plain `py
 "args": ["-P", "-m", "code_intel.mcp.server", "--db", ".code-intel/graph.db"]
 ```
 
+The server's instructions say which tool answers what, and that this holds over the text that an earlier version wrote into the project. So
+these rules need no second `setup` after an upgrade, and the server writes nothing into your files. When you run `code-intel build` or
+`code-intel setup` yourself, what an earlier version wrote is brought to today's form, and the output names each file; a build in CI leaves
+them alone. An agent that gets no instructions of a server, as a subagent of Claude Code, reads the same from `code-intel rules`.
+The agent runs `code-intel` by its name, so it has to be on the path. Who still has an older code-intel does not have this command: upgrade
+together where the rules are in git.
+
 Any other client takes the same `command` and `args`, with the full path of the graph, and the same name, `codeintel`: the review's
 agents look for the tools under it. The graph is opened read-only.
 

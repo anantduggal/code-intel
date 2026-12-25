@@ -6,6 +6,7 @@ function, is read from the syntax tree.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
@@ -19,8 +20,8 @@ from pipeline.call_tracer import PY_LANGUAGE, class_resolver
 from pipeline.checker import Declaration, Span
 from pipeline.languages.python_checker import PythonAnswers
 from pipeline.parse_cache import cached_parse
-from pipeline.py_field_links import Declared, FieldLinks, Fields, given_to_fields, one_line, use_of, user_of, written_type
-from pipeline.source import read_source
+from pipeline.py_field_links import Declared, FieldLinks, Fields, given_to_fields, one_line, use_of, user_of, where, written_type
+from pipeline.source import Places, read_source
 
 
 def add_fields(graph: KnowledgeGraph, root: Path, answers: PythonAnswers, files: Iterable[str]) -> int:
@@ -37,7 +38,8 @@ def add_fields(graph: KnowledgeGraph, root: Path, answers: PythonAnswers, files:
         return f"{found.file}:{found.qualified}:{NodeKind.CLASS}" if found.qualified else by_line.get((found.file, found.line), "")
 
     links, fields = FieldLinks(), Fields(graph, classes._lineage, asked)
-    above = fields.declare(declared, links)
+    places = functools.cache(lambda path: Places(read_source(root / path)))
+    above = fields.declare(declared, links, places)
     for each in declared:
         if f"{each.file}:{each.qualified}:{NodeKind.FIELD}" not in above and (written := written_type(each.statement)):
             for used in sorted(classes.type_classes(written, each.file)):
@@ -61,12 +63,13 @@ def add_fields(graph: KnowledgeGraph, root: Path, answers: PythonAnswers, files:
         if (path, line, column) in declares and not any(target != _own(d) for target in targets for d in leads):
             continue  # the declaration itself stands on the symbol
         source = user_of(graph, path, name)
+        at = where(places(path), name, name)
         for target in targets:
             constant = target.endswith(f":{NodeKind.CONSTANT}")
             if use.reads:
-                links.add(source, target, EdgeType.REFERENCES if constant else EdgeType.READS, line, sure=sure and len(targets) == 1)
+                links.add(source, target, EdgeType.REFERENCES if constant else EdgeType.READS, at, sure=sure and len(targets) == 1)
             if use.writes:
-                links.add(source, target, EdgeType.WRITES, line, use.value, sure and len(targets) == 1)
+                links.add(source, target, EdgeType.WRITES, at, use.value, sure and len(targets) == 1)
     for path, node, leads in _built(trees, answers):
         made = {class_id(d): answers.constructor(d) if node.type == "call" else answers.pattern(d) for d in leads}
         source, kind = user_of(graph, path, node), EdgeType.WRITES if node.type == "call" else EdgeType.READS
@@ -74,9 +77,8 @@ def add_fields(graph: KnowledgeGraph, root: Path, answers: PythonAnswers, files:
             for name, part, sure in given_to_fields(node, parameters):
                 if (target := fields.of(classes._lineage(owner), name)) is not None:
                     value = one_line(part) if kind == EdgeType.WRITES else ""
-                    links.add(
-                        source, target, kind, part.start_point[0] + 1, value, sure and len(made) == 1 and all(d.everywhere for d in leads)
-                    )
+                    at = where(places(path), part.named_children[0] if part.type == "keyword_pattern" else None, part)
+                    links.add(source, target, kind, at, value, sure and len(made) == 1 and all(d.everywhere for d in leads))
     return links.into(graph)
 
 
@@ -149,4 +151,4 @@ def _declaration(graph: KnowledgeGraph, tree: SyntaxNode, place: Declaration) ->
         statement = statement.parent
     in_body = node.parent is None or node.parent.type != "attribute"
     named = statement if statement.type.endswith("assignment") else node
-    return Declared(place.file, place.line, place.qualified, owner_id, name, in_body, named)
+    return Declared(place.file, place.line, place.column, place.qualified, owner_id, name, in_body, named)

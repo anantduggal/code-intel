@@ -1,0 +1,2 @@
+In Python, what a yield gives has the second type of the Generator or AsyncGenerator that the function is declared to return. The same source has
+more call links.

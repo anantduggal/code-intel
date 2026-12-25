@@ -10,13 +10,14 @@ there now. A stamp as young as a clock can be coarse proves nothing by itself, s
 of such a place is noted too, and git has to list the very files that the comparison, or the build, went by.
 
 The same places decide which files git lists at all, docs and settings among them. So while they stand as noted, a question for a word
-takes the names from the graph's own directory of words, with what git listed otherwise (:func:`differs_as_before`), and starts no git either.
+takes the names from the graph's own directory of words, with what git listed otherwise (:meth:`Seen.differs`), and starts no git either.
 
 Every question comes through here first, so nothing here loads the build or the comparison.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -25,12 +26,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Set
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Set
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import code_intel
-from pipeline import GRAPH_FORMAT
+from pipeline import GRAPH_FORMAT, file_state
 from pipeline.file_state import CLOCK_TICK_NS, FOLDER, MISSING, UNREAD, FileState, as_read
 
 NOTE = "seen.json"
@@ -59,32 +61,72 @@ class _Moves(Exception):
     """What is on the disk does not hold still, or cannot be told, so nothing is noted."""
 
 
-def what_is_left(graph: Path, repo: str | Path | None = None) -> dict[str, str] | None:
-    """None where anything moved since the graph in the folder ``graph`` was found up to date. Else the edits that it lacks all the same,
-    for no question waits for them. ``repo`` is where the user says that the project is, which counts for a graph whose own project is
-    not found."""
+@dataclass(frozen=True)
+class Seen:
+    """What a look at the disk found to stand as it was noted beside a ``graph``. It is true of the moment of that look, so it is for the one
+    question that the look was taken for."""
+
+    graph: Path
+    left: Mapping[str, str]  # the edits that the graph lacks all the same, for no question waits for them
+    #: Of each file that the build read, by its place on the disk, what it was noted with. None where only the names were looked at.
+    files: Mapping[str, Found]
+    directory: Mapping[str, tuple[Collection[str], Collection[str]]]  # see `Look.note`
+    _taken: dict[str, list[int]] = field(default_factory=dict)  # the stamps of other files, each taken once for the question
+
+    def differs(self, root: Path) -> tuple[Collection[str], Collection[str]] | None:
+        """By what git's list of the files under ``root`` differs from the directory of words beside the graph: which it has more, and which it
+        lacks. None where that is not known: then git has to say it."""
+        return self.directory.get(os.path.realpath(root))
+
+    def noted(self, path: str) -> list[int] | None:
+        """The stamp of a file that the build read, as `file_state.stamp` takes it; None where it is too young to tell the next change."""
+        found = self.files.get(path)
+        return found[1:5] if isinstance(found, list) and len(found) > 2 else None
+
+    def stamp(self, path: str) -> list[int]:
+        """The stamp of any file: this look has it, or it is taken now; nothing where there is no file."""
+        if (stamp := self.noted(path) or self._taken.get(path)) is None:
+            stamp = self._taken[path] = [*(file_state.stamp(path) or ())]
+        return stamp
+
+
+def _note(graph: Path) -> Mapping[str, Any]:
+    """What was noted beside the graph. A server reads the same note for each question, so the last one is kept, by its stamp."""
+    path, now = str(graph / NOTE), time.time_ns()
+    stamp = file_state.stamp(path)
+    if stamp is None or max(stamp[2:]) > now - CLOCK_TICK_NS:  # the next one can have the same stamp
+        return _read(path)
+    return _read_at(path, stamp)
+
+
+def _read(path: str) -> Mapping[str, Any]:
+    return json.loads(Path(path).read_bytes())
+
+
+@functools.lru_cache(maxsize=1)
+def _read_at(path: str, stamp: tuple[int, ...]) -> Mapping[str, Any]:
+    return _read(path)
+
+
+def as_noted(graph: Path, repo: str | Path | None = None, *, names_alone: bool = False) -> Seen | None:
+    """None where anything moved since the graph in the folder ``graph`` was found up to date. ``repo`` is where the user says that the project
+    is, which counts for a graph whose own project is not found. ``names_alone``: only what decides which files there are is looked at."""
     try:
-        note = json.loads((graph / NOTE).read_bytes())
-        if note["of"] != _of(graph) or note["given"] not in (None, _given(repo)):
+        note = _note(graph)
+        if note["of"] != _of(graph) or not (names_alone or note["given"] in (None, _given(repo))):
             return None
-        if all(_as_noted(path, found) for part in ("disk", "files") for path, found in note[part].items()):
-            return dict(note["left"])
+        files = {} if names_alone else note["files"]
+        if all(_as_noted(path, found) for part in (note["disk"], files) for path, found in part.items()):
+            return Seen(graph, dict(note["left"]), files, note["directory"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return None
 
 
-def differs_as_before(graph: Path, root: Path) -> tuple[list[str], list[str]] | None:
-    """By what git's list of the files under ``root`` differs from the directory of words beside the ``graph``: which it has more, and which it
-    lacks. None where that is not known, at this moment and by a look of its own: then git has to say it."""
-    try:
-        note = json.loads((graph / NOTE).read_bytes())
-        if note["of"] != _of(graph):
-            return None
-        more, gone = note["directory"][os.path.realpath(root)]
-        return (more, gone) if all(_as_noted(path, found) for path, found in note["disk"].items()) else None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
+def what_is_left(graph: Path, repo: str | Path | None = None) -> dict[str, str] | None:
+    """The edits that the graph lacks where nothing moved, and None where anything did."""
+    seen = as_noted(graph, repo)
+    return dict(seen.left) if seen is not None else None
 
 
 @dataclass(frozen=True)
@@ -121,7 +163,7 @@ class Look:
 
     def _with_the_note_of(self, graph: Path) -> Look | None:
         try:
-            note = json.loads((graph / NOTE).read_bytes())
+            note = _note(graph)
             if note["of"] != _of(graph) or note["around"] != self._around():
                 return None
             return replace(self, disk=note["disk"], indexes=set(note["indexes"]), ignored=set(note["ignored"])).again()

@@ -60,6 +60,7 @@ _CACHE_VERSION = "review-snapshot-1"
 PLAIN_GIT = {
     "diff": ("--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
              "--inter-hunk-context=0", "--submodule=short", "--diff-algorithm=default"),
+    "blame": ("--no-textconv",),
     "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name", "--no-recurse-submodules"),
 }
 #: The same for a setting that has no option: with this one, git writes a blank line of the context without its sign.
@@ -287,7 +288,7 @@ def _plans(
     scan = build_scan_context(root)
     if files is not None:
         scan.scanner._cache[root.resolve()] = list(files)
-    noted().scanner = scan.scanner
+    noted().scanner, noted().root = scan.scanner, root
     plugins = load_plugins()
     disabled = disabled_languages(scan, {p.id for p in plugins})
     ts, scan = ts_source(root, None, plugins, disabled, scan)

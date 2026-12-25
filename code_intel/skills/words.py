@@ -6,26 +6,27 @@ every word. So a file can be named for nothing, and none that has the word is le
 from __future__ import annotations
 
 import functools
+import json
 import os
 import re
 import time
 import unicodedata
 import zlib
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Set
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.db import GraphStore
-from code_intel.freshness.seen import differs_as_before
+from code_intel.freshness.seen import Seen, as_noted
 from code_intel.skills import source
 from pipeline import file_state
 
 if TYPE_CHECKING:
     from code_intel.skills.sites import Mounts
 
-_Rows = Mapping[str, tuple[str | None, bytes]]  # by a file's path in the graph, its stamp when it was read, and its words
+_Rows = Mapping[str, tuple[list[int] | None, bytes]]  # by a file's path in the graph, its stamp when it was read, and its words
 
 #: By what belongs to a name beside letters, digits and "_" (`source.also_in_a_name`): the words as the search has them.
 _WORD = {"": re.compile(r"\w+"), "$": re.compile(r"[\w$]+")}
@@ -73,33 +74,45 @@ def renew(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> None:
     store.renew_words(rows, known.keys() - there)
 
 
-def _with_a_row(store: GraphStore, mounts: Mounts) -> list[str]:
-    """The files that the rows are of, by their paths under the folder of ``mounts``. Those of another repository can be among them."""
-    paths = store.query("SELECT path FROM FileWords ORDER BY path")
-    return [name for (path,) in paths if not (name := mounts.to_text(path)).startswith("/")]
+def _with_a_row(store: GraphStore, mounts: Mounts) -> Mapping[str, str]:
+    """The files that the rows are of: by their paths in the graph, those under the folder of ``mounts``. Those of another repository can be
+    among them."""
+
+    def named() -> dict[str, str]:
+        paths = store.query("SELECT path FROM FileWords ORDER BY path")
+        return {path: name for (path,) in paths if not (name := mounts.to_text(path)).startswith("/")}
+
+    return store.once(("files with a row", mounts), named)
 
 
 def differences(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> dict[str, tuple[list[str], list[str]]]:
     """By folder: the files that git lists there now and that have no row, and those that have one and that it does not list."""
     found = dict[str, tuple[list[str], list[str]]]()
     for root, mounts in places:
-        listed, known = set(source.source_files(root)), set(_with_a_row(store, mounts))
+        listed, known = set(source.source_files(root)), set(_with_a_row(store, mounts).values())
         found[os.path.realpath(root)] = sorted(listed - known), sorted(known - listed)
     return found
 
 
-def _files(store: GraphStore, root: Path, mounts: Mounts) -> Iterable[str]:
-    """The files under ``root``, as `source.source_files` lists them: git is asked only where something moved since it said so."""
-    difference = differs_as_before(store.path.parent, root)
+def _files(store: GraphStore, root: Path, mounts: Mounts, seen: Seen | None) -> Mapping[str, str]:
+    """The files under ``root``, as `source.source_files` lists them, by their paths in the graph: git is asked only where something moved
+    since it said so. ``seen``: the look that was taken for this question; without one it is taken here."""
+    if seen is None or seen.graph.absolute() != store.path.parent.absolute():
+        seen = as_noted(store.path.parent, names_alone=True)
+    difference = seen.differs(root) if seen is not None else None
     if difference is None:
-        return source.source_files(root)
+        return {mounts.to_graph(name): name for name in source.source_files(root)}
     more, gone = difference
-    return {*_with_a_row(store, mounts), *more} - {*gone}
+    known = _with_a_row(store, mounts)
+    if not (more or gone):
+        return known
+    left = {*gone}
+    return {path: name for path, name in known.items() if name not in left} | {mounts.to_graph(name): name for name in more}
 
 
 def _rows_of(store: GraphStore) -> _Rows:
     return {
-        path: (stamp, words)
+        path: (json.loads(stamp) if stamp is not None else None, words)
         for path, stamp, words in store.query("SELECT path, stamp, words FROM FileWords WHERE cut = :cut", {"cut": CUT})
         if words is not None and not len(words) % _BYTES
     }
@@ -111,19 +124,40 @@ def _parts(names: Iterable[str]) -> dict[str, dict[str, list[bytes]]]:
     return {also: {name: [_number(word) for word in cut.findall(name)] for name in names} for also, cut in _WORD.items()}
 
 
-def files_that_can_hold(store: GraphStore, root: Path, mounts: Mounts, names: Collection[str]) -> tuple[dict[str, set[str]], set[str]]:
-    """By name, the files under ``root`` that had it when they were last read; and those of which that is not known, or not any more."""
-    parts, rows = _parts(names), _rows_of(store)
-    holding, unknown = {name: set[str]() for name in names}, set[str]()
-    for name in _files(store, root, mounts):
-        stamp, words = rows.get(mounts.to_graph(name), (None, b""))
-        if stamp is None or stamp != _written(file_state.stamp(f"{root}/{name}")):
-            unknown.add(name)
-            continue
-        for asked, numbers in parts[source.also_in_a_name(name)].items():
-            if all(_has(words, number) for number in numbers):
-                holding[asked].add(name)
-    return holding, unknown
+def files_that_can_hold(
+    store: GraphStore, root: Path, mounts: Mounts, names: Collection[str], seen: Seen | None = None
+) -> tuple[dict[str, set[str]], set[str]]:
+    """By name, the files under ``root`` that had it when they were last read; and those of which that is not known, or not any more. ``seen``:
+    what the look at the disk found that was taken for this question: a stamp that it has is not taken again."""
+    rows, files = store.once("rows of FileWords", lambda: _rows_of(store)), _files(store, root, mounts, seen)
+    unknown = {path for path in files if not _is_as_read(rows.get(path), f"{root}/{files[path]}", seen)}
+    holding = {name: {files[path] for path in _having(store, rows, name) if path in files and path not in unknown} for name in names}
+    return holding, {files[path] for path in unknown}
+
+
+def _having(store: GraphStore, rows: _Rows, name: str) -> Set[str]:
+    """The files, by their paths in the graph, whose row has the name."""
+
+    def by_cut() -> dict[str, list[tuple[str, bytes]]]:
+        return {also: [(path, words) for path, (_, words) in rows.items() if source.also_in_a_name(path) == also] for also in _WORD}
+
+    def found() -> set[str]:
+        having = set[str]()
+        for also, numbers in _parts([name]).items():
+            left = store.once("words by how they are cut", by_cut)[also]
+            for number in numbers[name]:
+                left = [(path, words) for path, words in left if number in words and _has(words, number)]
+            having.update(path for path, _ in left)
+        return having
+
+    return store.once(("files that have", name), found)
+
+
+def _is_as_read(row: tuple[list[int] | None, bytes] | None, path: str, seen: Seen | None) -> bool:
+    """Whether the file is the one still of which the row says the words."""
+    if row is None or row[0] is None:
+        return False
+    return row[0] == (seen.stamp(path) if seen is not None else [*(file_state.stamp(path) or ())])
 
 
 @dataclass(frozen=True)
@@ -148,7 +182,7 @@ class Directory:
         return {path for path in files if self._can_say(path, parts[source.also_in_a_name(path)].values(), root)}
 
     def _can_say(self, path: str, asked: Iterable[list[bytes]], root: Path | None) -> bool:
-        stamp, words = self._rows.get(path, (None, None))
-        if words is None or (root is not None and (stamp is None or stamp != _written(file_state.stamp(f"{root}/{path}")))):
+        row = self._rows.get(path)
+        if row is None or (root is not None and not _is_as_read(row, f"{root}/{path}", None)):
             return True
-        return any(all(_has(words, number) for number in numbers) for numbers in asked)
+        return any(all(_has(row[1], number) for number in numbers) for numbers in asked)

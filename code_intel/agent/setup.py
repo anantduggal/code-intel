@@ -1,7 +1,7 @@
 """``code-intel setup``: connect a repository's graph to coding agents in one step.
 
 For each agent it registers the code-intel MCP server (stdio) in the project's config, and writes a short managed
-block of trigger rules into the file that agent always loads.
+block into the file that agent always loads, which points to the server and its rules (``code_intel/agent/rules.py``).
 
 | agent | MCP server registration | rules block |
 |---|---|---|
@@ -18,7 +18,7 @@ this machine's interpreter and install paths. ``--no-mcp`` leaves the MCP regist
 
 Why the rules block: agents default to grep. A tool the agent never calls adds nothing and still costs its definition
 tokens on every request. In our agent A/B runs, a connected server was never called, even with a steering note in
-the system prompt. Short trigger rules in always-loaded context aim the agent at the graph exactly for the structural
+the system prompt. Short trigger rules in the context, which the server gives in its instructions, aim the agent at the graph exactly for the structural
 questions where grep is expensive or wrong (callers through ``self`` / ``super()`` / overrides, transitive impact),
 and they leave literal-text search to grep.
 
@@ -45,7 +45,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from code_intel.mcp.surface import ENV_LONG_ANSWERS, LONG_ANSWERS
+from code_intel.agent.rules import RULES
+from code_intel.mcp.surface import ENV_LONG_ANSWERS, LONG_ANSWERS, enabled_tools
 
 ENV_TOOLS = "CODE_INTEL_TOOLS"  # the server reads its tool groups from this variable
 SERVER_NAME = "codeintel"  # Claude Code shows the tools as mcp__codeintel__<tool>
@@ -53,95 +54,27 @@ BLOCK_START = "<!-- code-intel:start -->"
 BLOCK_END = "<!-- code-intel:end -->"
 TOML_START = "# code-intel:start (managed by `code-intel setup`; rewritten on every run)"
 TOML_END = "# code-intel:end"
-MAX_BLOCK_LINES = 120
 AGENTS = ("claude", "codex", "cursor")
 
-# The tools served before the surface became selectable (code_intel.mcp.surface), for installs without it.
-LEGACY_TOOLS = ("query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher",
-                "list_features", "feature_context", "api_surface")
 
-# One rule per question type: (candidate tool names, best first; the rule, with {tool} for the chosen name, or one by tool).
-# A rule is written only when one of its tools is served, so the block never names a tool the agent cannot call.
-# One question, one call: with a rule for `callers`, one for `impact` and one for `context` that all fit "who uses X", an agent asked
-# all three and then searched the text, five turns where a search alone took two (32 runs with Codex, 16 changes, lab).
-RULES: tuple[tuple[tuple[str, ...], str | dict[str, str]], ...] = (
-    (("explain",),
-     "**How does X work, what is X, explain X** (a feature, a subsystem, in any words): MUST call `{tool}` first, with the "
-     "user's words for the topic, before listing, grepping or reading files. One answer has the functions it runs through, "
-     "in order, with their code. Read a file only for lines that the answer says it left out."),
-    (("callers", "context"),
-     {"callers": "**Who calls X, where is X used, what has to change with X**: MUST call `{tool}` on X (`path:X` where you know its file), once, before you "
-      "grep or edit. Its answer holds every direct user that the graph has, with its line of code, and every other line in the files that names X: "
-      "no Grep for X after it, and no second tool.",
-      "context": "**Who calls X, where is X used**: MUST call `{tool}` on X before grepping. Grep misses calls through `self`, "
-      "`super()` and inherited or overridden methods, and it matches same-name methods of other classes."}),
-    (("impact",),
-     "**What a change of X reaches beyond its direct users (the callers of its callers), and which tests to run**: call "
-     "`{tool}` on X, instead of following callers one grep at a time."),
-    (("context",),
-     "**What a symbol does and what it touches**: call `{tool}` on it for its signature, callees and types."),
-    (("search", "query"),
-     "**Where is behaviour Y implemented, when you do not know the name**: call `{tool}` with a short description "
-     "and read the top hits."),
-    (("dead_code",),
-     "**Is X dead or unused**: call `{tool}`, then confirm each candidate with Grep for dynamic use (getattr, strings, "
-     "entry points, plugin registration)."),
-    (("detect_changes", "diff_impact"),
-     "**Before committing**: call `{tool}` to see which symbols the diff touches and what depends on them."),
-    (("impact",),
-     "**Reviewing a change (a PR, a branch, a diff)**: never judge code outside the diff from memory. Start from "
-     "code-intel's answer for the change: run `code-intel review-context <base>...HEAD --format markdown`, which "
-     "lists the flags it raises, ranked, with their proof and code, and read it before judging. Then call `{tool}` "
-     "on each changed symbol, depth 1-2, and read the lines it returns. Then, for each way the change could break "
-     "(an invariant another reader relies on, moved logic that no longer behaves the same, ordering and retries, "
-     "partial failure, caches, existing data, a past fix undone), run the query that could disprove it. Cite a "
-     "path:line the graph returned for each claim about code outside the diff: a claim without one is UNVERIFIED."),
-    (("sql", "cypher"),
-     "**Any other structural question** (all subclasses of X, who imports module M): use `{tool}` with a read-only "
-     "query over the graph."),
-)
-
-
-def served_tools(env: dict[str, str] | None = None) -> list[str]:
-    """The tool names the server will serve with this environment."""
-    try:
-        from code_intel.mcp.surface import enabled_tools  # selectable surface (CODE_INTEL_TOOLS)
-    except ImportError:
-        return list(LEGACY_TOOLS)
-    return sorted(enabled_tools(env))
-
-
-def rules_block(tools: Iterable[str], db: str, grep_hook: bool = False) -> str:
-    """The managed rules block (markers included) for the tools that are served."""
-    on = set(tools)
+def rules_block(grep_hook: bool = False, tools: str | None = None) -> str:
+    """The managed block (markers included). It stays in the project as it was written, whatever is installed later, so it says only what does
+    not get old, and where the rules are. A subagent of Claude Code reads this block and gets no instructions of a server.
+    ``tools``: the server's ``CODE_INTEL_TOOLS``, where the project sets it."""
+    command = f"code-intel rules --tools {shlex.quote(tools)}" if tools else "code-intel rules"
     lines = [
         BLOCK_START,
         "## Code navigation: use the code-intel graph",
         "",
         f"This repository has a code graph, served by the `{SERVER_NAME}` MCP server (in Claude Code the tools are "
-        f"`mcp__{SERVER_NAME}__<tool>`). One call answers a structural question that takes many greps, and its "
-        "results carry file paths and line numbers: open a file only for what the answer does not show.",
+        f"`mcp__{SERVER_NAME}__<tool>`). Ask it before you grep or read files: how something works, who uses it, what a change breaks.",
         "",
-    ]
-    for cands, text in RULES:
-        tool = next((c for c in cands if c in on), None)
-        if tool:
-            lines.append("- " + (text if isinstance(text, str) else text[tool]).format(tool=tool))
-    if grep_hook:
-        lines.append(HOOK_RULE)
-    lines += [
-        "- If a result names something that it lacks (a file that is not in the graph yet, callers farther than the depth you asked "
-        "for), look up that alone.",
-        "- For literal text (an error message, a string constant, a config key, a file name), plain Grep is right: "
-        "the graph adds nothing there.",
-        "- The server compares the graph with the files at each question, also with edits that are not committed: never rebuild it, "
-        "unless an answer ends with a line that a changed file is not in it yet.",
+        f"Which tool answers what, the server says in its instructions. Only if you see none of `{SERVER_NAME}`, as in a subagent: run "
+        f"`{command}` once and follow it.",
+        *([HOOK_RULE] if grep_hook else []),
         BLOCK_END,
     ]
-    block = "\n".join(lines) + "\n"
-    if block.count("\n") > MAX_BLOCK_LINES:
-        raise ValueError(f"rules block is {block.count(chr(10))} lines (max {MAX_BLOCK_LINES})")
-    return block
+    return "\n".join(lines) + "\n"
 
 
 HOOK_SETTINGS = Path(".claude") / "settings.local.json"
@@ -222,7 +155,7 @@ def server_entry(python: str, db: str, tools: str | None = None) -> dict:
 @dataclass
 class Change:
     path: Path
-    action: str  # created | updated | unchanged | removed | absent | refused
+    action: str  # created | updated | unchanged | removed | absent | refused | left
     detail: str = ""
 
     def line(self, root: Path) -> str:
@@ -257,14 +190,60 @@ def leads_out(root: Path, folder: str) -> Path | None:
     return there if inside and not there.is_relative_to(root.resolve()) else None
 
 
+#: The line of a fence, and what stands behind it: one with nothing there can close another. Code in a line is no fence (CommonMark, "Fenced
+#: code blocks").
+_FENCE = re.compile(r"^ {0,3}(?:(`{3,})([^`\n]*)|(~{3,})([^\n]*))$", re.MULTILINE)
+
+
+def _examples(text: str, *, nested: bool) -> list[tuple[int, int]]:
+    """What the user shows, each from its fence to the one that closes it. *nested*: a fence in it that says a language has an end of its own,
+    as people write it; to CommonMark the first end closes the outer one. A fence without an end shows nothing: so what `setup` writes at the
+    end of a file is always found again."""
+    fences = [(mark.start(), mark[1] or mark[3], (mark[2] or mark[4] or "").strip()) for mark in _FENCE.finditer(text)]
+    found, at = [], 0
+    while at < len(fences):
+        first, opened, _ = fences[at]
+        depth = 1
+        for later in range(at + 1, len(fences)):
+            last, fence, language = fences[later]
+            if fence.startswith(opened):
+                depth += -1 if not language else nested
+            if not depth:
+                found.append((first, last))
+                at = later
+                break
+        at += 1
+    return found
+
+
+def _blocks(text: str, start: str, end: str, *, or_unclear: bool = False) -> list[tuple[int, int]]:
+    """Where the managed block stands, from its first mark to behind the line of its last; more than one, as a merge of two branches can leave
+    them. A mark begins a line: a sentence can quote one, and an example can show the block, indented as code is, or in a fence by either way
+    to read them (TOML has neither). *or_unclear*: also those that only one of the two ways calls an example. A first mark that lost its last
+    one is the user's text by now."""
+    shown = all if or_unclear else any
+    is_markdown = start != TOML_START
+    readings = [_examples(text, nested=nested) for nested in (False, True)] if is_markdown else [[]]
+    before = r"^\ufeff? {0,3}" if is_markdown else r"^\ufeff?[ \t]*"
+    found: list[tuple[int, int]] = []
+    begins = None
+    for mark in re.finditer(rf"{before}(?:({re.escape(start)})[ \t\r]*$|{re.escape(end)}(?:[ \t\r]*\n)?)", text, re.MULTILINE):
+        if shown(any(first < mark.start() < last for first, last in examples) for examples in readings):
+            begins = None  # no block of ours holds an example
+        elif mark[1]:
+            begins = mark.start(1)
+        elif begins is not None:
+            found.append((begins, mark.end()))
+            begins = None
+    return found
+
+
 def _splice(old: str, start: str, end: str, block: str | None) -> str:
-    """Replace the managed block (or append it, or with ``block=None`` remove it); text outside is untouched."""
-    i, j = old.find(start), old.find(end)
-    if i != -1 and j != -1 and j > i:
-        j += len(end)
-        if j < len(old) and old[j] == "\n":
-            j += 1
-        before, after = old[:i], old[j:]
+    """Replace the managed block (or append it, or with ``block=None`` remove it); text outside is untouched. Of two one stays."""
+    if blocks := _blocks(old, start, end):
+        for first, last in reversed(blocks[1:]):
+            old = old[: old.rfind("\n", 0, first) + 1] + old[last:]
+        before, after = old[: blocks[0][0]], old[blocks[0][1] :]
         if block is None:
             return (before.rstrip("\n") + "\n" + after.lstrip("\n")) if before.strip() else after.lstrip("\n")
         return before + block + after
@@ -279,7 +258,10 @@ def apply_text_block(path: Path, block: str | None, dry_run: bool, start: str = 
                      end: str = BLOCK_END, header: str = "", around: Callable[[str], str] = str) -> Change:
     """Put the block into the file, or take it out. *around*: what is to change in the text beside it, too."""
     exists = path.exists()
-    old = path.read_text() if exists else ""
+    old = _text(path) if exists else ""
+    windows = 0 < old.count("\n") == old.count("\r\n")  # a file with the line ends of Windows keeps them
+    if windows:
+        old = old.replace("\r\n", "\n")
     if block is None and not exists:
         return Change(path, "absent")
     new = around(_splice(old, start, end, block))
@@ -291,8 +273,13 @@ def apply_text_block(path: Path, block: str | None, dry_run: bool, start: str = 
         return Change(path, "removed", "the file held only the managed block")
     if not exists and header:
         new = header + new
-    _write(path, new, dry_run)
+    _write(path, new.replace("\n", "\r\n") if windows else new, dry_run)
     return Change(path, ("updated" if exists else "created") if block is not None else "removed")
+
+
+def _text(path: Path) -> str:
+    with path.open(newline="") as file:  # with the line ends that it has
+        return file.read()
 
 
 def apply_json_server(path: Path, entry: dict | None, dry_run: bool, with_type: bool) -> Change:
@@ -374,12 +361,12 @@ def _own_table(text: str) -> dict[str, Any]:
 def _with_limits(text: str, limits: Mapping[str, int]) -> str:
     """The text with *limits* in the tables that our tools have outside the block, but where the user has set one; without any, as it was
     before setup."""
-    lines = [line for line in text.splitlines(keepends=True) if not re.fullmatch(rf"{OUTPUT_LIMIT} = \d+  {_OURS}\n", line)]
+    lines = [line for line in text.splitlines(keepends=True) if not re.fullmatch(rf"[ \t]*{OUTPUT_LIMIT} = \d+  {_OURS}\n", line)]
     said = _own_table(_splice("".join(lines), TOML_START, TOML_END, None)).get("tools", {})
     out: list[str] = []
     is_ours = False
     for line in lines:
-        is_ours = (is_ours or line.startswith(TOML_START)) and not line.startswith(TOML_END)
+        is_ours = (is_ours or line.lstrip().startswith(TOML_START)) and not line.lstrip().startswith(TOML_END)
         out.append(line)
         if not is_ours and (heading := re.match(r"\s*(\[[^\[\]]+\])\s*(?:#.*)?$", line)):
             tool = next(iter(_own_table(heading[1]).get("tools", {})), "")
@@ -403,7 +390,7 @@ def apply_codex(path: Path, entry: dict | None, dry_run: bool) -> Change:
         outside = ""
     elsewhere = _own_table(outside).get("tools", {})
     limits = LIMITS if entry is not None else {}
-    own = _own_table(old[old.find(TOML_START) : old.find(TOML_END)])
+    own = _own_table("".join(old[slice(*block)] for block in _blocks(old, TOML_START, TOML_END)[:1]))
     block = codex_block(entry, own, elsewhere) if entry is not None else None
     try:  # never write a config Codex cannot read
         tools = _own_table(_with_limits(_splice(old, TOML_START, TOML_END, block), limits)).get("tools", {})
@@ -416,6 +403,60 @@ def apply_codex(path: Path, entry: dict | None, dry_run: bool) -> Change:
 
 CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools instead of grep\nalwaysApply: true\n"
                  "---\n\n")
+
+
+def renew(repo: Path, dry_run: bool = False) -> list[Change]:
+    """Write what an earlier version left in the project as this one writes it: our blocks and skills that are there, and no other ones. For
+    commands that a person runs. A question or a server writes nothing into a project. A build is not asked to change CLAUDE.md, so here no
+    block goes. An old one that may be an example of the user's stays and is named."""
+    from code_intel.skills import install as skills  # it is built on this module
+
+    kinds = (BLOCK_START, BLOCK_END, _renewed), (skills.BLOCK_START, skills.BLOCK_END, lambda _old: skills.index_block(skills.pack()))
+    changes = []
+    for name in ("CLAUDE.md", "AGENTS.md", ".cursor/rules/code-intel.mdc"):  # where setup writes a block
+        path = repo / name
+        if leads_out(repo, name) is not None or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            old = text = _text(path)
+            is_unclear = False
+            for start, end, write in kinds:
+                for first, last in reversed(_blocks(text, start, end)):
+                    text = text[:first] + _as_now(text[first:last], write) + text[last:]
+                blocks = (text[slice(*block)] for block in _blocks(text, start, end, or_unclear=True))
+                is_unclear = is_unclear or any(_as_now(block, write) != block for block in blocks)
+            if text != old:
+                refuse_read_only(path)
+                _write(path, text, dry_run)
+                changes.append(Change(path, "updated"))
+            if is_unclear:
+                changes.append(Change(path, "left", "an old block among code fences: if it is no example of yours, move it out of them, and a build renews it"))
+        except (OSError, ValueError) as exc:  # the graph is built all the same
+            changes.append(Change(path, "refused", str(exc)))
+    return [*changes, *skills.renew_files(repo, dry_run)]
+
+
+def _as_now(block: str, write: Callable[[str], str]) -> str:
+    now = write(block) if block.endswith("\n") else write(block).rstrip("\n")
+    return now.replace("\n", "\r\n") if "\r\n" in block else now
+
+
+def refuse_read_only(path: Path) -> None:
+    if not os.access(path, os.W_OK):
+        raise PermissionError("it is read-only")
+
+
+def _renewed(block: str) -> str:
+    """The *block* as this version writes it, with the options that it was written with. They are read from the block alone: the settings
+    beside it are often not in git, and a build in each checkout would write another one."""
+    if "`code-intel rules" in block:
+        said = re.search(r"`code-intel rules --tools ([^`]+)`", block)
+        tools = " ".join(shlex.split(said[1])) or None if said else None
+    else:  # it holds the rules themselves, each with the name of a tool that is served; before there was a choice (and `callers`), all were
+        named = {tool for tools, _ in RULES for tool in tools if f"`{tool}`" in block and "`callers`" in block}
+        more = sorted(named & enabled_tools({ENV_TOOLS: "all"}) - enabled_tools({}))
+        tools = ",".join(["core", *more]) if more else None
+    return rules_block(HOOK_RULE.partition(" (")[0] in block, tools)
 
 
 def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -> list[Change]:
@@ -465,13 +506,13 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
 
 
 def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = None, dry_run: bool = False,
-              remove: bool = False, env: dict[str, str] | None = None, grep_hook: bool = False,
+              remove: bool = False, grep_hook: bool = False,
               no_mcp: bool = False, tools: str | None = None) -> tuple[list[Change], str]:
     """Apply (or with ``remove`` undo) the setup in ``repo``. Returns the changes and the rules block.
 
     ``grep_hook`` adds the Claude Code Grep hook (``--remove`` always takes it out). ``no_mcp`` leaves the MCP
     registrations and the rules blocks untouched. ``tools`` is the server's ``CODE_INTEL_TOOLS``, written into every
-    registration; the rules then name the tools it serves."""
+    registration; ``code-intel rules`` is then named with them."""
     repo = repo.resolve()
     agents = [a.strip().lower() for a in agents if a.strip()]
     bad = [a for a in agents if a not in AGENTS]
@@ -488,7 +529,7 @@ def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = N
     if no_mcp and not grep_hook and not remove:
         raise ValueError("--no-mcp with nothing else to set up: add --grep-hook")
     entry = None if remove else server_entry(python or sys.executable, db_ref, tools)
-    block = None if remove else rules_block(served_tools({ENV_TOOLS: tools} if tools else env), db_ref, grep_hook=grep_hook)
+    block = None if remove else rules_block(grep_hook, tools)
     changes: list[Change] = []
     if no_mcp:
         agents = []  # MCP registrations and rules untouched

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from functools import lru_cache
-from typing import TYPE_CHECKING, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
 from pipeline.languages.engine import Grammar, text
 
@@ -51,9 +52,14 @@ def parse_go(grammar: Grammar, source: bytes) -> Tree:
     (Go spec, "Allocation"), but the grammar reads only a type there, as in ``make``, whose name a local function may have:
     a call it cannot read is read as one of a function with a name as long. A method has type parameters of its own since Go 1.27 ("Method declarations"): it is read without them, and
     :func:`own_type_parameters` gives them."""
+    return _as_read(grammar, source)[0]
+
+
+def _as_read(grammar: Grammar, source: bytes) -> tuple[Tree, bytes]:
+    """The tree of :func:`parse_go`, and the text that it was made from."""
     tree = grammar.parse(source)
     if not tree.root_node.has_error:
-        return tree
+        return tree, source
     read = source
     for start, end in _own_type_parameters(source):
         read = read[:start] + re.sub(rb"[^\n]", b" ", read[start:end]) + read[end:]
@@ -62,7 +68,7 @@ def parse_go(grammar: Grammar, source: bytes) -> Tree:
         as_function = b"_" + call[1:]
         if _fails(grammar, call) and not _fails(grammar, as_function):
             read = read[:start] + as_function + read[end:]
-    return tree if read == source else grammar.parse(read)
+    return (tree, source) if read == source else (grammar.parse(read), read)
 
 
 # What looks like the body of a function, as gofmt sets it, from the line after its brace; `)` ends a long signature.
@@ -99,20 +105,25 @@ def declarations(grammar: Grammar, source: bytes, *, own: bool) -> Tree:
     The patterns only propose what may go: of `func rows() []struct {` they take the fields for a body. The tree says whether a blank stands in
     a block. The text before it is the same, so the brace before it opens that block in the whole file, too, and what is left out closes
     all that it opens, so the brace after it is the one that ends the block. Where the rest cannot be read, the whole file is."""
+    return outlined(grammar, source, own=own)[0]
+
+
+def outlined(grammar: Grammar, source: bytes, *, own: bool) -> tuple[Tree, bytes]:
+    """The tree of :func:`declarations`, and the text that it was made from: as long as ``source``, with each thing where it stands there."""
     gone: list[Span] = []
     for m in _MAY_GO.finditer(source):
         if (kind := m.lastgroup) is not None and (text_of := m[kind]).strip():
             if (_closes_all(text_of) and not (own and _declares(text_of))) if kind == "block" else not own:
                 gone.append((*m.span(kind), kind))
     while gone:
-        root = (tree := grammar.parse(_blanked(source, gone))).root_node
+        root = (tree := grammar.parse(read := _blanked(source, gone))).root_node
         if root.has_error:
             break
         sure = [span for span in gone if (at := root.named_descendant_for_byte_range(*span[:2])) is not None and at.type == span[2]]
         if len(sure) == len(gone):
-            return tree
+            return tree, read
         gone = sure
-    return parse_go(grammar, source)
+    return _as_read(grammar, source)
 
 
 def _blanked(source: bytes, spans: list[Span]) -> bytes:
@@ -221,6 +232,53 @@ def top_level(root: Node, source: bytes, *, types_only: bool = False) -> set[str
         elif decl.type == "function_declaration" and not types_only:
             out.add(text(part(decl, "name"), source))
     return out
+
+
+class Texts:
+    """What each text says by itself, wherever it stands and whatever is beside it, for whoever asks. It is known by the text alone, so
+    nothing else can make it wrong: a file that has the same one under another name, in another folder or beside others says the same,
+    and an update reads only the texts that are new."""
+
+    def __init__(self, grammar: Grammar) -> None:
+        self._grammar = grammar
+        self._before: Mapping[str, Mapping[str, Any]] = {"names": {}, "uses": {}}
+        self._names: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+        self._uses: dict[str, tuple[tuple[tuple[str, str], ...], frozenset[str]]] = {}
+
+    def names(self, source: bytes) -> tuple[frozenset[str], frozenset[str]]:
+        """What it declares, see `top_level`: all names, and those of types."""
+        key = _key(source)
+        if key not in self._names:
+            if (said := self._before["names"].get(key)) is None:
+                root = declarations(self._grammar, source, own=True).root_node
+                said = top_level(root, source), top_level(root, source, types_only=True)
+            self._names[key] = frozenset(said[0]), frozenset(said[1])
+        return self._names[key]
+
+    def uses(self, source: bytes) -> tuple[tuple[tuple[str, str], ...], frozenset[str]]:
+        """What it imports, see `imports_of`, and the names before a dot that it does not declare, see `not_declared`."""
+        key = _key(source)
+        if key not in self._uses:
+            if (said := self._before["uses"].get(key)) is None:
+                root = parse_go(self._grammar, source).root_node
+                said = imports_of(root, source), not_declared(root, source)
+            self._uses[key] = tuple([(name, path) for name, path in said[0]]), frozenset(said[1])
+        return self._uses[key]
+
+    def go_by(self, data: Mapping[str, Any]) -> None:
+        """Take over what the last build kept."""
+        self._before = data
+
+    def as_data(self) -> dict[str, Any]:
+        """What was asked for in this build, as a database can keep it: text, lists, and mappings by text."""
+        return {
+            "names": {key: [sorted(declared), sorted(types)] for key, (declared, types) in self._names.items()},
+            "uses": {key: [[list(each) for each in imports], sorted(free)] for key, (imports, free) in self._uses.items()},
+        }
+
+
+def _key(source: bytes) -> str:
+    return hashlib.blake2b(source, digest_size=16).hexdigest()
 
 
 def _own_type_parameters(source: bytes) -> Iterator[tuple[int, int]]:

@@ -50,7 +50,8 @@ from pipeline.parser import extract_file_symbols
 from pipeline.py_imports import PyImport, imported_module, module_keys, records
 from pipeline.source import python_tree, read_source_text
 
-_DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT})  # what an import or a bare call binds
+#: What an import or a bare call binds.
+_DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT, NodeKind.VARIABLE})
 
 #: A module-scope definition as another file can bind it: its name and its kind.
 Definition = tuple[str, NodeKind]
@@ -80,8 +81,8 @@ def parsed_definitions(repo_path: Path, file_path: str) -> set[Definition]:
     """Definitions a build would extract from the Python file as it is now: the parser's own view, the graph's too.
 
     Like is compared with like, so a file whose definitions did not change has no changed names. A regex over the
-    source used to stand in here. It also saw module-level assignments (``console = Console()``) and ``def`` lines in
-    docstrings, none of which is a node, so editing such a file re-did every file that mentions those names (59 of
+    source used to stand in here. It also saw what was no node then, module-level assignments (``console = Console()``)
+    and ``def`` lines in docstrings, so editing such a file re-did every file that mentions those names (59 of
     rich's 190 one-file edits; the files re-done beyond the edited one, summed over them all, 689 -> 4,091).
     """
     extracted = extract_file_symbols(repo_path, file_path)
@@ -469,11 +470,43 @@ def _called_in_syntax(text: str, names: AbstractSet[str]) -> bool:
     return any(_calls_one_of(node, names) for node in ast.walk(tree))
 
 
+def _means_a_module(text: str, stems: AbstractSet[str]) -> bool:
+    """Whether the file's syntax names one of these modules where it can mean one: in an import, as a member of a name that an import binds
+    (``shop.auth.login()`` after ``import shop``), or in a text that is a path (``import_module("shop.auth")``). A file Python cannot parse
+    keeps the text's verdict, a superset."""
+    try:
+        tree = python_tree(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return True
+    nodes = list(ast.walk(tree))
+    said = {id(node.value) for node in nodes if isinstance(node, ast.Expr)}  # a docstring, and any text that only stands there
+    bound: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            paths = [getattr(node, "module", None) or "", *(name.name for name in node.names)]
+            if not stems.isdisjoint(part for path in paths for part in path.split(".")):
+                return True
+            bound.update((name.asname or name.name).partition(".")[0] for name in node.names)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in said:
+            if not stems.isdisjoint(_PATH_PARTS.split(node.value)):
+                return True
+    return any(isinstance(node, ast.Attribute) and node.attr in stems and _root_of(node) in bound for node in nodes)
+
+
+_PATH_PARTS = re.compile(r"[./\\:]")
+
+
+def _root_of(node: ast.expr) -> str:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else ""
+
+
 @dataclass
 class _Matcher:
     """Whether a file's text may resolve differently after the change.
 
-    A module stem counts anywhere, as a whole identifier. A definition name counts only where another file can bind
+    A module stem counts where the syntax can mean the module (:func:`_means_a_module`). A definition name counts only where another file can bind
     it: an import statement (``from m import name``, ``import a.name``); a member of an identifier the file's imports
     bind (``api.name``: a module that may re-export the name); or, for a name the call tracer may match by name alone
     (tier 4: not on its builtin blocklist), a bare call or decorator (``name(...)``, ``@name``). Heritage and types
@@ -486,7 +519,7 @@ class _Matcher:
     nor by a module-scope import. A file the graph holds no import records for falls back to its text.
 
     Each test runs only when the ones before it found nothing, and each looks for one way to bind: a module stem as a
-    whole identifier (``str.find``); the name inside the file's import statements, read from the graph or found from
+    whole identifier (``str.find``), confirmed in the syntax; the name inside the file's import statements, read from the graph or found from
     their few ``import`` words; the name after a dot whose owner those statements bind; and last a bare call as
     ``name(`` (one pattern per name, whose literal head lets the regex engine skip ahead; a ``\\b`` heading an
     alternation of every name makes it try each position of the text) or a decorator as ``@name``. A bare call or
@@ -510,7 +543,7 @@ class _Matcher:
     def __call__(self, text: str, path: str = "") -> bool:
         bound = self.bindings.bound.get(path, frozenset()) if self.bindings is not None else frozenset()
         return (
-            _has_identifier(text, self.stems)
+            (_has_identifier(text, self.stems) and _means_a_module(text, self.names.modules))
             or self._imports(text, path)
             or _member_of_import(text, self.members)
             or (self._bare_in_text(text, bound) and _called_in_syntax(text, self.callable - bound))

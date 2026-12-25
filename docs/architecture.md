@@ -57,7 +57,7 @@ The manifest records each file's hash and the commit built. An incremental build
 1. diffs the tree against the manifest;
 2. removes the changed files' nodes and edges;
 3. re-parses those files plus the files that import or call what changed (of a language other than Python, TypeScript and
-   JavaScript: all of its files);
+   JavaScript: all of its files, but of Go it follows the calls only in files where they can lead elsewhere now);
 4. re-runs the whole-graph stages (communities, processes, dead code) after every change of a source file.
 
 It falls back to a full build when the change is too large, when a file that decides links changed (a `pyproject.toml`

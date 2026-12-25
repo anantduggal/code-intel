@@ -93,7 +93,7 @@ and Cursor: start the agent in the folder `click`, approve the server `codeintel
   ([Frameworks](docs/frameworks.md)).
 - **Fresh:** every build publishes a new graph revision atomically. A failed build leaves the last one current, and
   running servers switch to a new revision on their next request, with no restart. `--incremental` rebuilds only
-  what changed, and a question does that first when Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
+  what changed, and a question does that first when Go, Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
   when the graph falls too far behind. `code-intel check` validates graph invariants
   ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
@@ -133,7 +133,7 @@ code-intel models pull
 ```
 
 With pip, in an environment of its own, under Python 3.11 to 3.13: `python3 -m venv .venv && .venv/bin/pip install "git+https://github.com/anantduggal/code-intel"`, then
-`.venv/bin/code-intel` in place of `code-intel`.
+`.venv/bin/code-intel` in place of `code-intel`. Agents run `code-intel` by its name, so start them with that environment active.
 
 Extras are optional and the core needs none of them: `embeddings` (semantic search with Gemini instead, which needs a
 cloud key), `synthesis` (LLM feature docs), `intent` (commits, PRs, issues and design docs as a "why" layer), `all`.
@@ -151,8 +151,9 @@ code-intel setup
 That is for Claude Code, Codex and Cursor; `--agents claude` picks one, and `--dry-run` shows first what it would write.
 
 `setup` registers the stdio MCP server in `.mcp.json`, `.codex/config.toml` (Codex reads it for trusted projects)
-and `.cursor/mcp.json`. It also writes a short managed block of trigger rules into `CLAUDE.md`, `AGENTS.md` and
-`.cursor/rules/code-intel.mdc`, saying when to call which tool instead of grepping. Only the managed parts are ever
+and `.cursor/mcp.json`. It also writes a short managed block into `CLAUDE.md`, `AGENTS.md` and `.cursor/rules/code-intel.mdc`, which
+points the agent to the server instead of grep. When to call which tool, the server says itself, in the words of the version that is
+installed; for an agent that does not see them, `code-intel rules` prints the same. Only the managed parts are ever
 rewritten, so re-running is safe, and `code-intel setup --remove` takes it all out. Where `.claude`, `.codex` or
 `.cursor` is a link to another folder, the entry is written there.
 

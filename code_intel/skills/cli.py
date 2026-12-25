@@ -14,6 +14,7 @@ from typing import Any
 
 import click
 
+from code_intel.agent.setup_cli import WRITTEN
 from code_intel.freshness.ask import from_the_code_as_it_is
 
 
@@ -21,7 +22,7 @@ from code_intel.freshness.ask import from_the_code_as_it_is
 @click.argument("symbol")
 @click.option("--alias", "aliases", multiple=True, help="Also search this name (an import alias, a re-export); repeatable")
 @click.option("--tests", "include_tests", is_flag=True, default=False, help="List hits in test files too")
-@click.option("--limit", default=40, show_default=True, help="Lines shown per section")
+@click.option("--limit", default=40, show_default=True, help="Lines shown per section; of prose 8, unless more than 40 are asked for")
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @click.option("--db", default=".code-intel/graph.db", show_default=True, help="Graph database path")
 @click.option("--repo", default=".", show_default=True, help="Repository root to search")
@@ -66,6 +67,24 @@ def sites(
     click.echo(render(result, include_tests=include_tests, limit=limit), nl=False)
 
 
+@click.command("skill")
+@click.argument("name", required=False)
+def skill(name: str | None) -> None:
+    """The procedure NAME for a code question, for an agent to follow; without NAME, which there are. The skill files in a project only
+    name this command, so they need no renewal after an upgrade."""
+    from code_intel.skills.install import PREFIX, pack, procedure
+
+    shipped = {each.name.removeprefix(PREFIX): each for each in pack()}
+    if name is None:
+        for short, each in shipped.items():
+            click.echo(f"{short}: {each.description}")
+        return
+    found = shipped.get(name.removeprefix(PREFIX))
+    if found is None:
+        raise click.BadParameter(f"{name!r} is none of {', '.join(shipped)}.", param_hint="NAME")
+    click.echo(procedure(found), nl=False)
+
+
 def add_skills_option(setup: click.Command) -> None:
     """Wrap ``setup``'s callback: with ``--skills``, run setup unchanged, then install the pack."""
     inner = setup.callback
@@ -105,8 +124,9 @@ def _install_pack(options: Mapping[str, Any]) -> bool:
     """Install (or remove) the pack as ``setup``'s options say, print one line per file; True if a file was refused."""
     from code_intel.skills.install import install_skills
 
-    repo, dry = Path(options["repo"]), bool(options["dry_run"])
+    repo, dry = Path(options["repo"]).resolve(), bool(options["dry_run"])
     changes = install_skills(repo, str(options["agents"]).split(","), dry_run=dry, remove=bool(options["remove"]))
+    click.get_current_context().meta[WRITTEN].update(ch.path for ch in changes if ch.action != "unchanged")
     for ch in changes:
         click.echo(("[dry-run] " if dry else "") + ch.line(repo.resolve()))
     return any(ch.action == "refused" for ch in changes)

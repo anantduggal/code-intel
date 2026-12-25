@@ -3,7 +3,6 @@ that nobody has to run one."""
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -16,9 +15,10 @@ from code_intel.graph import CONFIDENT, places_at
 from code_intel.mcp.code import Source, cut
 from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualified_name_of, stable_key
 from code_intel.mcp.room import Place, Room
+from code_intel.mcp.tools.asked_by_text import Asked, asking_lines
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.users import users_of
-from code_intel.models import is_unnamed
+from code_intel.models import is_aside, is_unnamed
 from code_intel.skills.grammar import under_a_decorator
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
@@ -84,9 +84,7 @@ def symbols_of(asked: str, ids: list[str], adapter: Any) -> list[str]:
 def which_of(asked: str, ids: list[str], adapter: Any) -> str:
     """A name of more symbols than one answer holds: each with the number of its users, to ask again."""
     each = [(i, len({row["id"] for row in users_of(adapter, i, _seed_members(adapter, i))[0]})) for i in ids[:_IDS]]
-    lines = [
-        f"- `{i}`: {n} {'user' if _is_field(i) else 'caller'}{'' if n == 1 else 's'}" for i, n in sorted(each, key=lambda one: -one[1])
-    ]
+    lines = [f"- `{i}`: {n} {'user' if is_aside(i) else 'caller'}{'' if n == 1 else 's'}" for i, n in sorted(each, key=lambda one: -one[1])]
     more = f"\n(+{len(ids) - _IDS} more; `code-intel where` has them all)" if len(ids) > _IDS else ""
     return (
         f"`{asked}` names {len(ids)} symbols, too many users for one answer. Call again with one of these ids:\n\n"
@@ -132,12 +130,13 @@ class Open(NamedTuple):
         str, list[Place]
     ]  # the lines with a link that hand one that can be run on as a value: who runs it there need not name it
     too_many: list[str]  # the names that were not looked at
-    unknown: bool  # that cannot be all: a file that names one is not in the graph, or one has a name that no search can find (a route)
+    unknown: bool  # that cannot be all: a file that names one is not in the graph, or one has a name that no search can find
+    asked_by_text: dict[str, Asked]  # of each one without a name, a route or an event, the lines with its text
 
 
 def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphStore, most: int) -> Open:
-    """The lines that name one of these symbols and that no link explains, in ``most`` files, those of the first symbols first. The files
-    are read once for all."""
+    """The lines that name one of these symbols and that no link explains, in ``most`` files, those of the first symbols first; one without a
+    name is asked for by the text of its call. The files are read once for all."""
     ids = list(ids)
     of_name: dict[str, list[str]] = {}
     all_nodes = {i: adapter.find_node(i) for i in ids}
@@ -145,7 +144,8 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     for i, node in nodes.items():
         of_name.setdefault(node[1], []).append(i)
     found, beside, too_many = dict[str, list[Place]](), dict[str, list[Place]](), list[str]()
-    unknown = any(not node or (i not in nodes and not _is_asked_by_nobody(i, str(node[1]))) for i, node in all_nodes.items())
+    unnamed = {i: node for i, node in all_nodes.items() if node and i not in nodes and is_unnamed(i, str(node[1]))}
+    unknown = any(not node or (i not in nodes and i not in unnamed) for i, node in all_nodes.items())
     texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, most)
     as_a_value, names = (
         dict[str, dict[str, Any]](),
@@ -178,13 +178,8 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
                 handed_on.setdefault(name, set()).add((path, line))
     for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in _CAN_BE_RUN}, source, store):
         handed_on.setdefault(nodes[i][1], set()).add(place)
-    return Open(found, beside, {name: sorted(places) for name, places in handed_on.items()}, too_many, unknown)
-
-
-def _is_asked_by_nobody(node_id: str, name: str) -> bool:
-    """Whether no other line can mean it: ``socket.on("close", () => ...)`` hands on a function without a name, once. A route is asked for by
-    its path, ``app.get("/orders", (req) => ...)``."""
-    return is_unnamed(node_id, name) and re.search(r"""\(["'`]/""", name) is None
+    handed_places = {name: sorted(places) for name, places in handed_on.items()}
+    return Open(found, beside, handed_places, too_many, unknown, asking_lines(unnamed, source, store, most))
 
 
 def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
@@ -205,8 +200,9 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
         for name, line, decorator, at in under_a_decorator("\n".join(lines).encode(), suffix(path)):
             if (path, name, line) in begins:
                 named.setdefault(decorator, []).append((begins[path, name, line], (path, at)))
-    ours = store.query(f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind = 'Function'", {"names": list(named)})
-    yield from (found for (name,) in ours for found in named[name])
+    if named:
+        ours = store.query(f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind = 'Function'", {"names": list(named)})
+        yield from (found for (name,) in ours for found in named[name])
 
 
 def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, room: Room) -> tuple[list[str], set[Place]]:
@@ -224,14 +220,14 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
     moved = _take_moved(running, others, text, code, source) if source is not None and text.name else []
     start = target[4] if len(target) > 4 and isinstance(target[4], int) else None
     inside = "" if not members else ", all that is in it included" if node_id.endswith(":File") else ", its methods included"
-    is_field, ref = _is_field(node_id), format_symbol_ref(qualified_name_of(node_id, str(target[1])), node_id.split(":")[0], start)
-    if is_field:
-        lines = [f"## Field {ref}: {_how_many(running, 'WRITES', 'set')}, {_how_many(running, 'READS', 'read')}\n"]
+    aside, ref = is_aside(node_id), format_symbol_ref(qualified_name_of(node_id, str(target[1])), node_id.split(":")[0], start)
+    if aside:
+        lines = [f"## {node_id.rpartition(':')[2]} {ref}: {_how_many(running, 'WRITES', 'set')}, {_how_many(running, 'READS', 'read')}\n"]
     else:
         may_call = sum(any(row["via"] in RUNS for row in rows) and all(row["confidence"] <= MAY_RUN for row in rows) for rows in running)
         count = f"{len(running)}, {may_call} of them only may call it" if may_call else f"{len(running)}"
         lines = [f"## Callers of {ref}{inside}: {count}\n"]
-    if not running and not moved and not is_field:
+    if not running and not moved and not aside:
         lines.append(
             "The graph has no call of it." if text.name else "No calls to it were found in the indexed code (dynamic calls are not seen)."
         )
@@ -252,10 +248,6 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
             f"\nWho makes one names the class: for every line that does, ask with `{qualified_name_of(node_id).rpartition('.')[0]}`."
         )
     return lines, {place for rows in [*running, *others] for place in _places(rows)}
-
-
-def _is_field(node_id: str) -> bool:
-    return node_id.endswith(f":{NodeKind.FIELD}")
 
 
 def _how_many(users: list[Rows], via: str, does: str) -> str:
@@ -383,7 +375,7 @@ class _InText:
         each, by_shape = [cls() for _ in asked], ByShape(store)
         one = [min(ids, key=lambda i: i.endswith(":Method")) for ids, _ in asked]  # what is no method can be used in more ways
         for root, mounts in Mounts.by_root(source.roots):
-            found = find_sites_of_each(store, one, root, mounts=mounts, most=most, alike=[ids for ids, _ in asked])
+            found = find_sites_of_each(store, one, root, mounts=mounts, most=most, alike=[ids for ids, _ in asked], seen=source.seen)
             for text, (ids, nodes), sites in zip(each, asked, found, strict=True):
                 text._take(ids, nodes, sites, mounts, by_shape)
                 text.too_many |= sites.too_many

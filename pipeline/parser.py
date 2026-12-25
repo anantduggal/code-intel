@@ -17,6 +17,7 @@ from tree_sitter import Language, Parser, Tree
 from code_intel.constants import TYPING_ONLY, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import py_shown
 from pipeline.languages.of_file import LANGUAGE, is_python
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
@@ -31,6 +32,7 @@ from pipeline.py_declared_types import (
 )
 from pipeline.py_imports import bound_by_record, typing_name
 from pipeline.py_recover import Gap, recovered
+from pipeline.py_variables import set_at_top, variable_node
 from pipeline.repo_files import noted
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
@@ -95,15 +97,15 @@ def parse_repo(
         for edge in defines_edges:
             graph.add_edge(edge)
 
-        _note_file(node, _extract_import_metadata(tree, Places(read_source(repo_path / file_path))), gaps)
+        _note_file(node, _extract_import_metadata(tree, Places(read_source(repo_path / file_path))), gaps, py_shown.digest(tree))
 
     return graph, symbol_table
 
 
-def _note_file(node: Node, py_imports: list[Any], gaps: tuple[Gap, ...]) -> None:
-    """Store on a File node its imports (read by import_resolver without re-reading the file) and the statements
-    read edited (``parse_gaps``: [first line, last line, how], :mod:`pipeline.py_recover`)."""
-    notes: dict[str, Any] = {}
+def _note_file(node: Node, py_imports: list[Any], gaps: tuple[Gap, ...], shown: list[str]) -> None:
+    """Store on a File node its imports (read by import_resolver without re-reading the file), the statements
+    read edited (``parse_gaps``: [first line, last line, how], :mod:`pipeline.py_recover`) and what it shows to other files."""
+    notes: dict[str, Any] = {"shown": shown}
     if py_imports:
         notes["py_imports"] = py_imports
     if gaps:
@@ -278,6 +280,10 @@ def _extract_symbols(
     # The same def in two branches (``if WIN: def getchar() ... else: def getchar()``) is one symbol: keep the
     # last definition, as the graph's node store would, and one DEFINES edge per (owner, symbol).
     by_id = {n.id: n for n in nodes}
+    for name, statement in set_at_top(tree.root_node).items():
+        if not any(f"{file_path}:{name}:{kind}" in by_id for kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT)):
+            variable = variable_node(name, statement, file_path, _qualified_name(module_path, name), is_test)
+            by_id[variable.id] = variable  # no DEFINES edge: `ASIDE_KINDS`
     seen_edges: set[tuple[str, str]] = set()
     unique_edges = []
     for e in edges:
