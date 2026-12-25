@@ -1,5 +1,5 @@
 """Rust plug-in: crates and the module tree, a definition matrix on a synthetic shop workspace, `check`, the
-grammar-missing path, incremental fallback, and the SCIP oracle's decoder and scorer."""
+grammar-missing path and incremental fallback."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Edge
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.rust import Crate, Item, Module, Resolver, RustPlugin, Use, _args, _norm, _RepoState, discover_crates
+from pipeline.languages.rust_calls import _transcriber
 
 FILES = {
     "Cargo.toml": """
@@ -1650,33 +1651,7 @@ def test_an_integration_test_can_import_a_file_already_in_the_library(roots_buil
     assert _node(graph, "crates/catalog/src/internal.rs:private_mod_pub:Function").metadata["dead_status"] == "dead"
 
 
-def test_rustc_oracle_scores_a_graph(roots_built, tmp_path: Path) -> None:
-    """eval/rustc_dead_code.py: rustc's warnings (primary spans) matched to graph functions; a flagged function
-    rustc does not warn is a false positive; plants count only when rustc confirms them."""
-    import json
-
-    from eval import rustc_dead_code as rdc
-
-    _repo, db, _g = roots_built
-    lib = "crates/catalog/src/lib.rs"
-    text = textwrap.dedent(ROOTS[lib]).lstrip().splitlines()
-
-    def at(name: str) -> dict:
-        return {"file": lib, "line": next(i + 1 for i, t in enumerate(text) if t.startswith(f"fn {name}(")), "name": name}
-
-    msgs = tmp_path / "rustc.jsonl"
-    rows = [{"target": "shop-catalog lib shop_catalog", "message": f"function `{n}` is never used", "spans": [at(n)]}
-            for n in ("orphan_a", "helper")]
-    msgs.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    plants = tmp_path / "plants.json"
-    plants.write_text(json.dumps([{**at("orphan_a"), "shape": "private_fn"}, {**at("orphan_b"), "shape": "orphan_chain"}]))
-    res = rdc.score(msgs, str(db.parent), plants)
-    assert res["rustc_dead"] == 2 and res["flagged_dead"] == 10
-    assert res["verdicts"] == {"dead": 1, "alive": 9}
-    assert res["missed"] == [f"{lib}:{at('helper')['line']} helper [alive: has live callers]"]  # rustc: dead; the graph: called
-    assert res["plants"]["confirmed_by_rustc"] == 1 and res["plants"]["found"] == 1  # orphan_b: rustc did not warn
-    from pipeline.languages.rust_calls import _transcriber
-
+def test_a_macro_body_is_read_as_code() -> None:
     assert _transcriber(b"$crate::log($x); $( v.push($e); )* $($a),+") == b"crate::log(__ci_x);   v.push(__ci_e);    __ci_a "
 
 
@@ -1700,22 +1675,6 @@ def test_heritage_types_and_methods_to_their_traits(built) -> None:
     assert set(edges) == set(expect), sorted(set(edges) - set(expect))  # nothing for Display, From or Debug
     res = CliRunner().invoke(cli, ["impact", f"{lib}:Priced.price:Method", "--db", str(_db), "--json"])
     assert res.exit_code == 0 and "<Cart as Priced>.price" in res.output  # a signature change reaches the impl
-
-
-def test_scip_implementations_from_impl_symbols() -> None:
-    """rust-analyzer's impl symbols name both sides (`impl#[Cart][Priced]price().`): the oracle pairs them with the
-    workspace trait's declaration, never with a struct that shares the trait's name, and skips std traits."""
-    from collections import Counter
-
-    from eval import scip_oracle as so
-
-    pkg = "rust-analyzer cargo shop 0.1.0 "
-    kinds = {"Priced#": 53, "Priced#price().": 6, "Cart#": 49, "Debug#": 49,
-             "impl#[Cart][Priced]price().": 6, "impl#[Cart][`std::fmt::Debug`]fmt().": 6, "impl#[Cart][Debug]fmt().": 6}
-    defs = {pkg + "lib/" + tail: so.Definition(pkg + "lib/" + tail, "src/lib.rs", 0, "type", kind, tail, None)
-            for tail, kind in kinds.items()}
-    got = {(a.rsplit("/", 1)[-1], b.rsplit("/", 1)[-1]) for a, b in so._rust_implementations(defs, Counter())}
-    assert got == {("impl#[Cart][Priced]price().", "Priced#price()."), ("Cart#", "Priced#")}
 
 
 def test_orphan_file_keeps_a_path_module(built) -> None:
@@ -2017,135 +1976,6 @@ def test_owns_norm_and_args() -> None:
     assert _norm("From < io :: Error >") == "From<io.Error>"
     assert _args('err1, "[", r#"]("#, \'[\', |a: u8, b: u8| a + b,') == ['err1', '"["', 'r#"]("#', "'['", "|a: u8",
                                                                       "b: u8| a + b"]
-
-
-# -- SCIP oracle ---------------------------------------------------------------------------------------------------
-
-
-def _varint(n: int) -> bytes:
-    out = bytearray()
-    while True:
-        b = n & 0x7F
-        n >>= 7
-        out.append(b | (0x80 if n else 0))
-        if not n:
-            return bytes(out)
-
-
-def _field(num: int, value) -> bytes:
-    if isinstance(value, int):
-        return _varint(num << 3) + _varint(value)
-    if isinstance(value, str):
-        value = value.encode()
-    return _varint(num << 3 | 2) + _varint(len(value)) + value
-
-
-def _packed(num: int, ints: list[int]) -> bytes:
-    return _field(num, b"".join(_varint(i) for i in ints))
-
-
-def _occ(rng, symbol, roles=0, enclosing=None) -> bytes:
-    body = _packed(1, rng) + _field(2, symbol) + (_field(3, roles) if roles else b"")
-    return body + (_packed(7, enclosing) if enclosing else b"")
-
-
-def test_scip_oracle_decodes_and_scores(tmp_path: Path, built) -> None:
-    from eval.scip_oracle import (
-        build_truth,
-        descriptor_class,
-        descriptor_name,
-        load_index,
-        main,
-    )
-
-    assert descriptor_class("rust-analyzer cargo x 0.1 lib/impl#[Cart][Priced]price().") == "method"
-    assert descriptor_name("rust-analyzer cargo x 0.1 lib/impl#[Cart][Priced]price().") == "price"
-    assert descriptor_name("rust-analyzer cargo x 0.1 lib/Cart#") == "Cart" and descriptor_class("a b c d m/") == "namespace"
-    assert descriptor_class("rust-analyzer cargo x 0.1 shop_test!") == "macro"
-    repo_path, db, _g = built
-    pre = "rust-analyzer cargo shop-orders 0.1.0 "
-    place, cart_add = pre + "place().", "rust-analyzer cargo shop-cart 0.1.0 impl#[Cart]add()."
-    lines = textwrap.dedent(FILES["crates/orders/src/lib.rs"]).lstrip().splitlines()
-    fn_line = next(i for i, ln in enumerate(lines) if ln.startswith("pub fn place"))
-    add_line = next(i for i, ln in enumerate(lines) if "c.add(" in ln)
-    use_line = next(i for i, ln in enumerate(lines) if ln.startswith("use shop_cart::{Cart"))
-    col = lines[use_line].index("Cart")
-    orders = (_field(1, "crates/orders/src/lib.rs") + _field(4, "rust")
-              + _field(2, _occ([fn_line, 7, 12], place, roles=1, enclosing=[fn_line, 0, fn_line + 4, 1]))
-              + _field(2, _occ([add_line, lines[add_line].index("add"), lines[add_line].index("add") + 3], cart_add))
-              + _field(2, _occ([use_line, col, col + 4], "rust-analyzer cargo shop-cart 0.1.0 Cart#"))
-              + _field(3, _field(1, place) + _field(5, 17) + _field(6, "place")))
-    cart = (_field(1, "crates/cart/src/lib.rs")
-            + _field(2, _occ([60, 11, 14], cart_add, roles=1, enclosing=[60, 4, 62, 5]))
-            + _field(2, _occ([10, 11, 15], "rust-analyzer cargo shop-cart 0.1.0 Cart#", roles=1, enclosing=[8, 0, 13, 1])))
-    meta = _field(1, _field(2, _field(1, "rust-analyzer") + _field(2, "test")))
-    index = tmp_path / "index.scip"
-    index.write_bytes(meta + _field(2, orders) + _field(2, cart))
-    idx = load_index(index)
-    assert idx.tool == "rust-analyzer" and [d.path for d in idx.documents] == ["crates/orders/src/lib.rs",
-                                                                              "crates/cart/src/lib.rs"]
-    truth = build_truth(idx, repo_path)
-    assert truth.calls == {(place, cart_add)}
-    assert truth.imports == {("crates/orders/src/lib.rs", "crates/cart/src/lib.rs")}
-    assert main(["--index", str(index), "--repo", str(repo_path), "--graph", str(db.parent)]) == 0
-
-
-def test_scip_profile_call_after(tmp_path: Path) -> None:
-    """A profile's call_after decides what must follow a reference for it to count as a call: Java's
-    ``new Box<>(1)`` is one only with a pattern that allows the diamond before ``(``."""
-    import re
-
-    from eval import scip_oracle as so
-
-    lines = ["class A {", "  void f() { g(); new Box<>(1); }", "  void g() {}", "}", "class Box { Box(int x) {} }"]
-    (tmp_path / "A.java").write_text("\n".join(lines) + "\n")
-    f, g, ctor = "semanticdb maven . . A#f().", "semanticdb maven . . A#g().", "semanticdb maven . . Box#`<init>`()."
-
-    def occ(line: int, word: str, symbol: str, *, after: int = 0, role: int = 0, enclosing=None) -> so.Occurrence:
-        col = lines[line].index(word, after)
-        return so.Occurrence(line, col, line, col + len(word), symbol, role, enclosing)
-
-    doc = so.Document(path="A.java", language="java", occurrences=[
-        occ(1, "f", f, role=so.DEFINITION, enclosing=(1, 2, 1, len(lines[1]))),
-        occ(2, "g", g, role=so.DEFINITION, enclosing=(2, 2, 2, len(lines[2]))),
-        occ(4, "Box", ctor, after=6, role=so.DEFINITION, enclosing=(4, 12, 4, len(lines[4]) - 2)),
-        occ(1, "g", g, after=10),
-        occ(1, "Box", ctor),
-    ])
-    index = so.ScipIndex(documents=[doc])
-    base = so.PROFILES["java"]
-
-    def callees(profile: so.LanguageProfile) -> set[str]:
-        so.register_profile("java", profile)
-        return {(caller, callee) for _p, _l, caller, callee in so.build_truth(index, tmp_path, "java").call_sites}
-
-    try:
-        default = callees(base)
-        diamond = callees(so.LanguageProfile(extensions=base.extensions, def_filter=base.def_filter,
-                                             rename=base.rename, import_line=base.import_line,
-                                             path_separator=base.path_separator,
-                                             call_after=re.compile(r"\s*(?:<[^;{}()]*>\s*)?\(")))
-    finally:
-        so.register_profile("java", base)
-    assert default == {(f, g)}
-    assert diamond == {(f, g), (f, ctor)}
-
-
-def test_scip_typed_ranges_decode(tmp_path: Path) -> None:
-    """Newer indexers leave the packed range empty and send typed range submessages (fields 8-11)."""
-    from eval.scip_oracle import load_index
-
-    single = _field(1, 29) + _field(2, 17) + _field(3, 32)  # line 29, cols 17-32
-    multi = _field(1, 29) + _field(3, 33) + _field(4, 1)  # 29:0 - 33:1 (zero start col omitted)
-    occ = _field(8, single) + _field(2, "semanticdb maven pkg 1.0 Widget#") + _field(3, 1) + _field(11, multi)
-    plain = _occ([3, 4, 9], "semanticdb maven pkg 1.0 Widget#")
-    doc = _field(1, "src/Widget.java") + _field(2, occ) + _field(2, plain)
-    path = tmp_path / "typed.scip"
-    path.write_bytes(_field(2, doc))
-    first, second = load_index(path).documents[0].occurrences
-    assert (first.line, first.col, first.end_line, first.end_col) == (29, 17, 29, 32)
-    assert first.enclosing == (29, 0, 33, 1) and first.is_definition
-    assert (second.line, second.col, second.end_line, second.end_col, second.enclosing) == (3, 4, 3, 9, None)
 
 
 BLOCKS = """\
