@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **NestJS: a prefix that is set after the app may be started already is not certain.** With `if (process.env.JOBS) { await app.listen(1); return }`
+  above `app.setGlobalPrefix("api")` a route stood at `/api/guests/me` alone, though in that case Nest serves it at `/guests/me`. An `exclude` that
+  is cut out of a text with `ROUTE.substring(7, 1)`, the larger number first, is read as JavaScript reads it. Existing graphs are rebuilt once.
 - **A review no longer ends on a Python file that is not UTF-8.** Where a change brings a field that no class had so far, its name is looked up in the
   other files, and the first one in another encoding, Latin-1 for example, ended `code-intel review` with `UnicodeDecodeError`. An incremental build
   said "Incremental build failed" there and built the whole graph anew. Such a file is read like everywhere else now: what is no UTF-8 is replaced.
