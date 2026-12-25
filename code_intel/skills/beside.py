@@ -93,6 +93,11 @@ class _File(NamedTuple):
         any_word = "|".join(sorted(word for word in words if re.fullmatch(r"\w+", word))) or "(?!)"
         return cls(ending, is_docs(path), reached, words, re.compile(rf"(?<!\w)(?:{any_word})(?!\w)"))
 
+    def says_one(self, before: str) -> bool:
+        return (
+            any(word in before for word in self.words) and self.one_of_them.search(before) is not None
+        )  # a plain search is many times faster
+
 
 def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Match], list[Match]]:
     """Of the ``places`` of a name in files that the graph does not read: those that may use a symbol defined at one of these ``homes``, and
@@ -111,7 +116,7 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
         m = _near(place)
         before, after = m.text[: m.col], m.text[m.col + len(m.name) :]
         if file.docs:  # but for commands in a file with an ending of docs, crontab.txt
-            if m.path.endswith(".txt") and runs_as_text(m) and file.one_of_them.search(before):
+            if m.path.endswith(".txt") and runs_as_text(m) and file.says_one(before):
                 uses.append(place)
             continue
         if not file.reached:
@@ -129,14 +134,14 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
         elif before.endswith("/") and after[:1] in ("/", ".", "@"):  # a folder or a file of the name, an action of a workflow
             may_be = False
         elif _is_a_part(before, after):
-            may_be = after.startswith("(") or file.one_of_them.search(before) is not None
+            may_be = after.startswith("(") or file.says_one(before)
         elif _names_all_of_a_value(m.name, before, after):
             may_be = True
         elif _is_a_command(m, before, after, file.ending):
             commands.append(place)
             continue
         else:
-            may_be = after.startswith("(") or not _means_another(m, before, file.ending) or file.one_of_them.search(before) is not None
+            may_be = after.startswith("(") or not _means_another(m, before, file.ending) or file.says_one(before)
         (uses if may_be else others).append(place)
         if may_be:
             named.add((place.path, place.line))

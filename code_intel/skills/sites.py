@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import operator
 import os
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -419,7 +420,7 @@ class _Question:
         """Classifies the matches of ``names`` in the file, with those that it has there already. Whether there are any."""
         here = [m for name in names for m in matches.get(name, ())]
         if here:
-            self.matches[file.path] = sorted([*self.matches.get(file.path, ()), *here])
+            self.matches[file.path] = sorted([*self.matches.get(file.path, ()), *here], key=operator.attrgetter("line", "col"))
             self.reach = [one.read_in(file.view) if one.target.file_path == file.path else one for one in self.reach]
             self.found[file.path] = file.classify(self.matches[file.path], self.edges, self.reach)
             if (
