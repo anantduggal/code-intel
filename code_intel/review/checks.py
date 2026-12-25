@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from code_intel.review.describe import Ancestry
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
+    from code_intel.review.names import Names
     from code_intel.review.removed_uses import Verdict, _Head
     from pipeline.languages.go_surface import Surface
 
@@ -57,7 +58,15 @@ SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, No
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
 #: The other edges by which code uses code: it renders a component, uses a hook, hands a function on, asks an address, routes to a handler.
 #: They stand apart from :data:`REF_EDGES`, which the checks walk; :meth:`Index.used_by` gives both.
-OTHER_USES = (EdgeType.RENDERS, EdgeType.USES_HOOK, EdgeType.REFERENCES, EdgeType.CALLS_ENDPOINT, EdgeType.ROUTES_TO)
+OTHER_USES = (
+    EdgeType.RENDERS,
+    EdgeType.USES_HOOK,
+    EdgeType.REFERENCES,
+    EdgeType.CALLS_ENDPOINT,
+    EdgeType.ROUTES_TO,
+    EdgeType.READS,
+    EdgeType.WRITES,
+)
 #: What a change reaches: along these a break can travel.
 REACHES = (*REF_EDGES, EdgeType.RENDERS, EdgeType.USES_HOOK)
 # A hub is a function whose change reaches more call sites than most in ITS OWN repository (hub_threshold): its
@@ -179,6 +188,13 @@ class Index:
                 if e.type == EdgeType.ROUTES_TO:
                     ix.routes[e.target_id].append(ix.nodes[e.source_id])
         return ix
+
+    @cached_property
+    def names(self) -> Names:
+        """What finds a definition by the name that somebody writes."""
+        from code_intel.review.names import Names  # the server's modules, which no check needs
+
+        return Names(self)
 
     def used_by(self, sid: str) -> list[Edge]:
         """Every edge to *sid*, a component that is rendered and a function that is handed on, too."""

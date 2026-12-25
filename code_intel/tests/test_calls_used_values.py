@@ -13,7 +13,7 @@ from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.callers import format_callers
-from code_intel.review import graph_tools
+from code_intel.review import code_of
 from code_intel.review.engine import review
 from code_intel.review.pack import pack_context
 from code_intel.tests.differential import Repo, build, load, run_replay
@@ -384,9 +384,16 @@ def test_a_reviewer_is_told_that_such_a_call_only_may_be_one(git_repo):
     repo.commit("change")
     report = review(repo.path, "HEAD~1..HEAD")
     assert report.context is not None
-    first, *rows = graph_tools.callers(report.context.hix, "Cart.total").splitlines()
+    linked, _, named = code_of.callers(report.context.hix, "Cart.total").partition("\nIts name stands in ")
+    first, *rows = linked.splitlines()
+    assert "pay.py" not in named and "invoice.py" in named
     assert first.endswith(": 1 callers, 1 that may call it")
-    assert rows == ["sure.py:sure:Function  (sure.py:4)", "pay.py:pay:Function  (pay.py:1) may call it: nothing says what its value is"]
+    assert rows == [
+        "sure.py:sure:Function  (sure.py:4)",
+        "    5 |     return Cart().total()",
+        "pay.py:pay:Function  (pay.py:1) may call it: nothing says what its value is",
+        "    2 |     return bill.total()",
+    ]
     text = pack_context(report, report.context)
     assert "caller: pay.py:2 in pay, which may call it" in text and "caller: sure.py:5 in sure" in text
     assert [c.callers for c in report.changed if c.name == "total"] == [1]
