@@ -473,6 +473,8 @@ def _name_verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict 
         may_be = head.can_mean(module.path, ref.imported.module, gone.file_path)
         if not may_be and head.from_a_library(module.path, ref.imported.module):
             return Verdict.FOUND  # that one's name, and no use of the removed one
+        if head.brings_a_module(module.path, ref.imported, gone):
+            return Verdict.FOUND
         return head.lost(head.resolve_module(module.path, ref.imported.module), gone, may_be=may_be)
     if ref.on is not None:
         thing = head.type_of(module, ref.on, ref.at)
@@ -1132,6 +1134,12 @@ class _Head:
             return None
         forms = (f"{folder.parent}/{name}.py", f"{folder.parent}/{name}/__init__.py")
         return next((p for there in (self.files, self._deleted) for p in forms if p in there), None)  # a module can have become a package
+
+    def brings_a_module(self, path: str, by: Import, gone: Node) -> bool:
+        """``from shop import rate`` is the module ``shop/rate.py``, and was before: the package never had *gone* itself under that name."""
+        package = self.resolve_module(path, by.module)
+        inside = self._submodule(package, gone.name) if package is not None else None
+        return package is not None and inside is not None and inside not in self._deleted and not self._was(package, gone.name, gone)
 
     def is_no_function(self, path: str, by: Import, attribute: str = "", seen: frozenset[tuple[str, str]] = frozenset()) -> bool:
         """What an import in the file at *path* names, or an *attribute* of it, is known to be nothing that can be called: a module or a
