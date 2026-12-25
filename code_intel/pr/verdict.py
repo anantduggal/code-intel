@@ -26,13 +26,14 @@ from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _TIER_USES_IT,
     _TIER_WILL_BREAK,
+    Link,
     _batch_query_callers,
     _stored_into,
     places_between,
 )
 from code_intel.models import Edge, Node, is_unnamed
 from code_intel.pr.bases import Bases, Built
-from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, named_at
+from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, is_no_use, named_at
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_uses import new_signature, refuses, signature
 from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, RENAMED, SIGNATURES, WITHIN
@@ -61,14 +62,29 @@ _NOWHERE = Path("/nowhere")  # the folder of a side whose files are read from gi
 
 def _places_that_name(adapter: GraphStore | ServingGraph, targets: Collection[str]) -> dict[tuple[str, str, str], list[SurePlace]]:
     """:func:`places_between`, but of a link that names its target anywhere only the places that do. What is called where a value that is made
-    with the target is read (``by_another``) is that value: ``log("x")`` gives ``createLogger`` nothing."""
-    at = {}
+    with the target is read (``by_another``) is that value: ``log("x")`` gives ``createLogger`` nothing.
+
+    What stands outside of every function is run by the file, and ``@retry(3)`` or ``export const three = price(3)`` gives the graph two links there:
+    the file calls it, and the symbol that is made with it names it. The symbol is told in place of the file, so it calls it, too."""
+    at: dict[Link, list[SurePlace]] = {}
     for source, target, via, confidence, metadata in _stored_into(adapter, targets):
         link = Edge(source, target, EdgeType(via), confidence, json.loads(metadata))
         calls = each_call(link)
         named = [call for call in calls if "by_another" not in call.metadata]
         speak = named if 0 < len(named) < len(calls) else [link]
         at[source, target, via] = [place for each in speak for place in sure_places(each.confidence, places_of(each.metadata))]
+    of_file = f":{NodeKind.FILE}"
+    run = {
+        (source.partition(":")[0], target, *place[:2])
+        for (source, target, via), places in at.items()
+        if source.endswith(of_file) and via in _CALLED
+        for place in places
+    }
+    for (source, target, via), places in [*at.items()]:
+        if via == EdgeType.REFERENCES and not source.endswith(of_file):
+            calls = [place for place in places if (source.partition(":")[0], target, *place[:2]) in run]
+            at.setdefault((source, target, EdgeType.CALLS), []).extend(calls)
+            at[source, target, via] = [place for place in places if place not in calls]
     return at
 
 
@@ -116,13 +132,22 @@ class Judge:
         self._trees: dict[tuple[str, bool], Any | None] = {}
         self._stands_in: dict[str, tuple[tuple[str, str | None], str] | None] = {}  # by a symbol of Rust: see _module
         self._unsaid: dict[str, dict[str, bool]] = {}  # by a function: who uses it without naming it, and whether by a request
+        self._of_values: set[tuple[str, str]] = set()  # the files that have nothing of a function but a value that is made with it
         self._having: dict[str, set[str]] = {}  # by the name of a member: the types that have one
 
-    def judged(self, per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    def judged(
+        self, per_seed: dict[str, dict[str, list[dict[str, Any]]]], own: Mapping[Link, list[SurePlace]]
+    ) -> dict[str, dict[str, list[dict[str, Any]]]]:
         """The same rows, those that use it directly each in the tier of its verdict, with ``because``: why, by the changed symbol, and ``unread``
-        where it is open. Of a class that lost its constructor alone they are those that build one and have to look."""
+        where it is open. Of a class that lost its constructor alone they are those that build one and have to look. *own*: the places by which a
+        link is judged, where not all of them are."""
         used = {target for tiers in per_seed.values() for row in tiers[_TIER_USES_IT] for target in row.get("uses", ())}
-        self._at = _places_that_name(self.adapter, used)
+        named = _places_that_name(self.adapter, used)
+        self._at = named | {
+            link: [at for at in named[link] if at[:2] in {each[:2] for each in own[link]}] for link in named.keys() & own.keys()
+        }
+        names = {link[:2] for link, places in self._at.items() if places}
+        self._of_values = {link[:2] for link, places in own.items() if places} - names
         out = {}
         for seed, tiers in per_seed.items():
             differs = one.differs if (one := self.touched.get(seed)) is not None else None
@@ -131,8 +156,12 @@ class Judge:
             new: dict[str, list[dict[str, Any]]] = {**others, _TIER_WILL_BREAK: [], _TIER_MAY_NOT_FIT: [], _TIER_USES_IT: []}
             for row in tiers[_TIER_USES_IT]:
                 said = self.of(seed, row)
+                if "apart" in row and said.tier != _TIER_WILL_BREAK:
+                    said = USES_IT  # it takes it over from the other file, and that it still can
                 if is_built and said == USES_IT:
                     continue
+                if row["kind"] == NodeKind.FILE and row["via"] == EdgeType.REFERENCES:
+                    said = said._replace(is_open=False)  # every project hands on its functions where it is set up: told, and no alarm
                 new[said.tier].append(
                     row | ({"because": {seed: said.why}} if said.why else {}) | ({"unread": True} if said.is_open else {})
                 )
@@ -378,6 +407,8 @@ class Judge:
     def _without_its_name(self, one: TouchedSymbol, row: Mapping[str, Any]) -> bool | None:
         """Whether the user sees nothing of the function but what it gives: True where it asks for the route that runs it, ``fetch("/orders")``,
         False where it has a value that is made with it, ``log`` of ``const log = createLogger("a")``. None: it names the function."""
+        if (row["id"], one.node.id) in self._of_values:
+            return False
         if one.node.id not in self._unsaid:
             into = [(source, json.loads(data or "{}")) for source, _, _, _, data in _stored_into(self.adapter, [one.node.id])]
             self._unsaid[one.node.id] = {
@@ -481,10 +512,17 @@ class Judge:
 
     def _calls(self, one: TouchedSymbol, path: str, places: Iterable[Place]) -> list[Given | None]:
         """What stands at these places of the name: a call, or None where it is not called."""
-        tree = self._tree(path)
+        tree, rows = self._tree(path), self._lines(path)
+        return [call for at in places for call in calls_at(tree, rows, one.node.name, at[0], at[1])]
+
+    def uses_nothing(self, path: str, line: int, column: int | None) -> bool:
+        """Whether the file uses nothing of what it names there, see :func:`is_no_use`."""
+        return self._ending(path) in TS | JS and is_no_use(self._tree(path), self._lines(path), line, column)
+
+    def _lines(self, path: str) -> list[bytes]:
         if path not in self._rows:
             self._rows[path] = self._read(path).split(b"\n")
-        return [call for at in places for call in calls_at(tree, self._rows[path], one.node.name, at[0], at[1])]
+        return self._rows[path]
 
     def _ending(self, path: str) -> str:
         return suffix(self.bases.as_written(path))
@@ -650,6 +688,8 @@ class Judge:
         return self._imported[path].get(name, name) in self._classes
 
     def _places(self, row: Mapping[str, Any], via: str) -> list[Place]:
+        if "apart" in row:
+            return []  # it only imports it: what else stands in the file is in the row of another
         kinds = _CALLED if via == EdgeType.CALLS else (via,)
         return [
             [line, column]

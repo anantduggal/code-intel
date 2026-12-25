@@ -224,10 +224,13 @@ what became of each declaration. Who uses it directly is then in one of three ti
 
 - **will break**: it uses a name that is gone, or one that it cannot see any more (`export`, `pub`, `private`); its call, read as it
   stands after the change, is refused now in Python, Go, TypeScript, Rust or Java (`it takes 2 arguments now, and this gives 1`); it
-  calls what became a property, or sets one that has no setter now. A call outside every function, in a script or a test, is told with its file;
+  calls what became a property, or sets one that has no setter now;
 - **may not fit**: something else that it relies on is another now, or its call cannot be read (`price(*row)`, a function that is
   handed on), or only the types say which of several signatures it means: a type, the result, a decorator, a receiver, an `async`, a generator;
 - **use it directly**: only the body changed, or the call fits as before. It may behave differently, and it does not break.
+
+What a file does outside of every function, as a script or a test does, is told with the file. One that only imports what changed, or only hands
+it on (`export default price`), is in no tier, unless that import breaks.
 
 "Only the body" is found by exclusion: everything else in the declaration has to say what it said
 ([0171](decisions/0171-red-needs-a-reason-in-the-change.md)).

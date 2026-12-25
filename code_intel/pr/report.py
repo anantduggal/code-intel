@@ -9,7 +9,8 @@ Sections:
 - ``tiers``: everything that depends on them (impact BFS), each symbol once at its most severe tier, with ``why`` it will break or may not fit, and
   whether it is ``unread``: it may be a break, and nobody can tell from the text
 - ``outside_callers``: direct dependents the diff did not touch -- the code a reviewer has not seen
-- ``importers``: files that import changed code or use it outside every function; one that breaks there stands in the tiers instead
+- ``importers``: files that import changed code, or what uses it, and do nothing with it outside of functions but hand it on
+  (``export default price``); one that uses it there, or whose import breaks, stands in the tiers instead
 - ``dead_code``: changed symbols the graph finds unreachable (``new`` when the diff added them)
 - ``hubs``: changed symbols with many callers, and the tests that reach them (``tests_for``, any signal)
 - ``tests``: test files to run: tests with a direct path to the change (``tests_for``), then test files the diff edits
@@ -182,7 +183,7 @@ def _affected(
     adapter: Any, change: Change, diffs: list[FileDiff], depth: int
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
     """What depends on the changed code or still uses what was removed, by tier; the direct callers outside the diff; the files
-    that import changed code (module-level dependents, kept apart unless they break). A changed symbol is a dependent only when it breaks."""
+    that only import it (kept apart unless that import breaks). A changed symbol is a dependent only when it breaks."""
     merged = dependents(adapter, change, depth).merged
     code = {c["id"]: c["name"] for c in change.code}
     name_of = code | change.removed.names
@@ -194,7 +195,7 @@ def _affected(
         if sid in code and entry["sym"]["via"] != "REMOVED" and TIER_KEYS[entry["tier"]] != "will_break":
             continue
         row = _row(entry, name_of, diffs, edited)
-        if entry["sym"].get("kind") == "File" and row["tier"] != "will_break":
+        if "apart" in entry["sym"] and row["tier"] != "will_break":
             importers.append(row)
             continue
         tiers[row["tier"]].append(row)
@@ -207,13 +208,14 @@ def _affected(
 def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff], edited: set[str]) -> dict[str, Any]:
     """One dependent: the symbol, its tier, the changed symbols it reaches, and whether the diff touches it."""
     sym = entry["sym"]
+    lines = [place[0] for place in sym.get("called_at", ())] if sym.get("kind") == "File" else []  # each is as far from the others as a caller is
     return {
         **_slim(sym),
         "tier": TIER_KEYS[entry["tier"]],
         "why": because(sym, name_of).removeprefix(": "),
         "unread": bool(entry.get("unread")) and entry["tier"] == "MAY NOT FIT",
         "reaches": sorted(name_of.get(r, r) for r in entry["roots"]),
-        "in_diff": sym["id"] in edited or line_in_diff(diffs, sym["file_path"], sym["start_line"]),
+        "in_diff": sym["id"] in edited or all(line_in_diff(diffs, sym["file_path"], line) for line in lines or [sym["start_line"]]),
     }
 
 
