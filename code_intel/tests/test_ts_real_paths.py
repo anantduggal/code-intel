@@ -7,6 +7,7 @@ is built there alone, then joins its other languages at its real paths (``pipeli
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -101,6 +102,53 @@ def test_an_api_call_links_to_the_route_and_sits_at_its_real_path(shop: Knowledg
     assert [n.file_path for n in calls] == ["packages/app/src/api/orders.ts"]
     linked = {e.target_id for e in shop.iter_edges() if e.type == EdgeType.CALLS_ENDPOINT and e.source_id == calls[0].id}
     assert linked and all(t.startswith("endpoint:GET:/v1/orders") for t in linked)
+
+
+def _texts(note: object, key: str = "") -> Iterator[tuple[str, str]]:
+    """Each text in what a symbol or a link says of itself, with the first key above it."""
+    if isinstance(note, str):
+        yield key, note
+    elif isinstance(note, dict):
+        for name, held in note.items():
+            yield from _texts(name, key or name)
+            yield from _texts(held, key or name)
+    elif isinstance(note, list | tuple):
+        for held in note:
+            yield from _texts(held, key)
+
+
+def _names_a_symbol(text: str) -> bool:
+    """``src/bus.ts:bus.on:Function``, and not the place of a call, ``98:14:src/bus.ts:..``."""
+    return text.count(":") > 1 and text.rpartition(":")[2] in set(NodeKind) and not text.partition(":")[0].isdigit()
+
+
+@pytest.mark.parametrize(
+    "repos", [[""], ["frontend/"], ["web", "admin"]], ids=["one repository", "in a folder frontend", "two repositories"]
+)
+def test_a_note_that_names_a_symbol_finds_it(tmp_path: Path, repos: list[str]) -> None:
+    """The symbols of TS/JS move after they are built, those of several repositories do, and each note that has the id of one moves with it."""
+    files = {
+        "src/bus.ts": "import { one, two } from './run'\nbus.on('done', { before: () => one(), after: () => two() })\n",
+        "src/run.ts": "export function one() {\n  function inner() {}\n  return inner()\n}\nexport const two = () => 2\n",
+        "src/all.ts": "export * from './run'\n",
+        "src/api.ts": "export class Api {\n  base = '/api'\n  get(path: string) { return fetch(this.base + path) }\n}\n"
+        "export class Two extends Api {\n  get(path: string) { return fetch('/v2' + path) }\n}\n",
+        "src/page.ts": "import { Two } from './api'\nimport * as all from './all'\nexport const page = () => [new Two().get('/items'), all]\n",
+    }
+    if len(repos) == 1:
+        _git_repo(tmp_path / "ws", {repos[0] + path: text for path, text in files.items()})
+    else:
+        for name in repos:
+            _git_repo(tmp_path / "ws" / name, files)
+        (tmp_path / "ws/.code-intel.toml").write_text("".join(f'[[repos]]\nname = "{name}"\npath = "{name}"\n\n' for name in repos))
+    g, _ = _build(tmp_path / "ws", tmp_path / "out" / "graph.db")
+    ids = {n.id for n in g.iter_nodes()}
+    said = [each for held in (*g.iter_nodes(), *g.iter_edges()) for each in _texts(held.metadata) if _names_a_symbol(each[1])]
+    assert {"nested_in", "said_with", "dispatches", "owner", "dead_code_refs"} <= {key for key, _ in said}
+    inside = {
+        i.removeprefix(f"{name}/") for i in ids for name in repos if name
+    }  # what sends requests is noted without its repository's folder
+    assert not {(key, name) for key, name in said if name not in ids and not (key == "sends" and name in inside)}
 
 
 def test_no_language_typescript_leaves_ts_out(tmp_path: Path) -> None:

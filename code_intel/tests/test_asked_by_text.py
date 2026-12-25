@@ -189,6 +189,15 @@ def test_each_function_of_an_object_is_asked_for_by_its_texts(tmp_path: Path) ->
     assert ".handler`, by `/orders`: web/mail.ts: 1" in " ".join(printed.split())
 
 
+@pytest.mark.parametrize("beside", ["", "before: () => ready(), "])
+def test_each_function_beside_an_event_is_asked_for_by_its_text(tmp_path: Path, beside: str) -> None:
+    """No route leads to it, so the texts that the first one has are all there is."""
+    bus = f"import {{ load }} from './store'\nbus.on('order:done', {{ {beside}after: () => load('1') }})\n"
+    page = "export const finish = (bus) => bus.emit('order:done')\n"
+    *_, printed = _printed(tmp_path, {"src/bus.ts": bus, "web/page.ts": page})
+    assert "after`, by `order:done`: web/page.ts: 1" in " ".join(printed.split())
+
+
 def test_the_texts_of_a_long_table_do_not_fill_the_answer(tmp_path: Path) -> None:
     table = ", ".join(f"text{i}: 'Text number {i}'" for i in range(400))
     code = f"import {{ load }} from './store'\ntranslate({{ {table}, items: (n) => load(n) }})\n"

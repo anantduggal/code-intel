@@ -1,0 +1,2 @@
+The functions of one object that a call gets name the first of them, which has the texts beside them (`said_with`). In TypeScript that id kept the
+folder that the files are built in, so it named no symbol.
