@@ -151,9 +151,10 @@ class FieldUses:
 
     def made(self, node: Any, info: ClassInfo | None, arguments: list[Any]) -> None:
         """``new Till(4)`` where the constructor makes a field of its parameter, ``constructor(private count: number)``."""
-        at, seen = info, set[int]()
-        while at is not None and id(at) not in seen and "constructor" not in at.functions:
-            seen.add(id(at))
+        at = info
+        seen: set[ClassInfo] = set()
+        while at is not None and at not in seen and "constructor" not in at.functions:
+            seen.add(at)
             at = self.walker.tr.base_of(at)
         if at is None or any(a.type == "spread_element" for a in arguments):
             return
