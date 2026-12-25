@@ -26,7 +26,7 @@ from code_intel.review.own_code import Definition, dropped_attributes, module_le
 from code_intel.review.removed_uses import is_dunder
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
-from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_blob, read_listed
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
 from pipeline.languages.of_file import suffix
@@ -222,7 +222,7 @@ class _File:
         if self.snap.is_python(self.path):
             return self.changed & module_level_lines(source)
         own = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)}
-        lines = source.decode("utf-8", "replace").splitlines()
+        lines = as_lines(source.decode("utf-8", "replace"))
         quiet = quiet_lines(self.path, source)
         return {ln for ln in self.changed - own - quiet if ln <= len(lines) and lines[ln - 1].strip()}
 

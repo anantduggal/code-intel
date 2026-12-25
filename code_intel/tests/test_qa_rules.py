@@ -124,3 +124,8 @@ def test_a_requirement_wrapped_over_lines_is_quoted_whole():
     [r] = requirements([RuleFile("t.md", "0" * 64, text)])
     assert r.sentence == "Add tests that demonstrate the correct behavior of the change. Tests should fail without the change."
     assert r.line == 1
+
+
+def test_a_requirement_below_a_form_feed_keeps_its_line():
+    [r] = requirements([RuleFile("t.md", "0" * 64, "# Rules \f for all\n\n- Add tests for every change.\n")])
+    assert r.line == 3
