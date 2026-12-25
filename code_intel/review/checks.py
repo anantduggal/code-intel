@@ -990,7 +990,7 @@ class _Names:
 
     def __init__(self, ctx: Context, gone: Node, said: Mapping[tuple[str, int], set[Verdict]] | None) -> None:
         self._ctx, self._gone, self._said = ctx, gone, said
-        self._does: dict[str, dict[int, set[Does]] | None] = {}
+        self._does: dict[str, tuple[str, dict[int, set[Does]] | None]] = {}  # file -> its language, and what the name does on its lines
         self._takes: dict[str, bool] = {}
 
     def at(self, path: str, line: int) -> bool:
@@ -1005,14 +1005,15 @@ class _Names:
             there = self._said.get((path, line), set())  # what is loaded, read behind a dot or imported there, and no name that is set
             looked_up = there - {"unseen"} if class_id_of(self._gone) is not None else there
             return bool(looked_up) or line in module.said_otherwise(self._gone.name)
-        text = "\n".join(self._ctx.head.lines(path))
-        written = as_text_says(path, text)
         if path not in self._does:
-            self._does[path] = does(written, text, self._gone.name)
-        if (lines := self._does[path]) is None or line not in lines:
+            text = "\n".join(self._ctx.head.lines(path))
+            written = as_text_says(path, text)
+            self._does[path] = language_of(written), does(written, text, self._gone.name)
+        language, lines = self._does[path]
+        if lines is None or line not in lines:
             return True
         a_variable = {Does.BOUND, Does.NOTED}
-        if self._gone.kind == NodeKind.METHOD and language_of(written) in ONLY_BEHIND:
+        if self._gone.kind == NodeKind.METHOD and language in ONLY_BEHIND:
             a_variable.add(Does.READ)
         return not lines[line] <= a_variable
 
