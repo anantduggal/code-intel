@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import without_the_name
+from code_intel.graph import joined_places, without_the_name
 from code_intel.models import Edge
 from pipeline.ts_fields import is_static, one_line
 from pipeline.ts_scopes import member_key
@@ -187,8 +187,8 @@ class FieldUses:
         for (user, id_, kind), use in self.found.items():
             metadata: dict[str, Any] = {"lines": sorted(use.lines), "resolution_tier": TIER, "language": "typescript"}
             surest = max(use.lines.values())
-            if unsure := sorted(line for line, sure in use.lines.items() if sure < surest):
-                metadata["possible"] = unsure  # the link is as sure as its surest line, and these are less
+            if min(use.lines.values()) < surest:  # the link is as sure as its surest line, and one that is less sure says so itself
+                metadata["places"] = joined_places(((line, None, sure) for line, sure in use.lines.items()), below=surest)
             metadata |= without_the_name((line, None) for line in use.lines.keys() - use.named)
             if use.values:
                 metadata["values"] = [list(each) for each in dict.fromkeys(sorted(use.values))]

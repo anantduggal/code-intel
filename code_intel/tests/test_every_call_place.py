@@ -154,6 +154,31 @@ func Each(s Store, r Reader, d Disk) int {
 """
 
 
+def test_a_line_that_only_possibly_reads_a_field_says_so_in_every_answer(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Line 3 surely reads the amount of a Price, line 4 that of a Price or of a Cost: one link, and each line is as sure as it is."""
+    monkeypatch.setenv("CODE_INTEL_TOOLS", "core,diff_impact")
+    till = "export interface Price { amount: number }\nexport interface Cost { amount: string }\n"
+    repo.write("till.ts", till)
+    use = """import type { Cost, Price } from "./till"
+export function use(price: Price, either: Price | Cost) {
+  const sure = price.amount
+  return [sure, either.amount]
+}
+"""
+    repo.write("use.ts", use)
+    repo.commit("till")
+    build(repo.path, _db(repo), incremental=False)
+    field, lines = "till.ts:Price.amount:Field", "3, 4 (uncertain)"
+    for command in ("callers", "impact"):
+        assert lines in _asked(repo, command, field), command
+    assert "3 | const sure = price.amount\n   4 | return [sure, either.amount] (uncertain)\n" in _told(repo, "callers", symbol=field)
+    assert f"at {lines}" in _told(repo, "impact", symbol=field)
+    repo.write("till.ts", till.replace("amount: number", "amount: bigint"))
+    build(repo.path, _db(repo), incremental=True)
+    for said in (_asked(repo, "diff-impact", "HEAD"), _told(repo, "diff_impact", ref="HEAD")):
+        assert "use.ts:3, use.ts:4 (possible)" in " ".join(said.split()), said
+
+
 def test_a_call_through_an_interface_has_every_line_and_is_only_possible(repo: Repo) -> None:
     repo.write("go.mod", "module shop\n\ngo 1.22\n")
     repo.write("stores.go", STORES)
