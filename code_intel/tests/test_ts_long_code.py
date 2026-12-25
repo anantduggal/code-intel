@@ -54,6 +54,7 @@ LONG = {
     "cases of a switch": ("function f(x) {}\nexport function g(a) { switch (a) {", "  case {i}: f({i}); break", "} }"),
     "children of a tag": ("function B() { return 1 }\nexport function C() { return <div>", "  <B a={{{i}}} />", "</div> }"),
     "names that a file exports": ("const b = 1", "const a{i} = {i}\nexport {{ a{i} as b{i} }}", ""),
+    "functions that name another one": ("const all = []", "function a{i}() {{ return {i} }}\nfunction f{i}() {{ return a{i} }}", ""),
     "a list that a body fills": (ROW + "export function f() { const a = []", "  a.push(new A())", "  return a }"),
     "a list that callbacks fill": (ROW + "export function f(x) { const a = []", "  x.forEach(() => {{ a.push(new A()) }})", "  return a }"),
     "names of its own in a body": (

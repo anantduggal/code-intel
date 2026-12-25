@@ -22,7 +22,7 @@ import re
 import textwrap
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Container, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -616,6 +616,16 @@ def _self_reaches(reader_cls: str | None, target_cls: str | None, family: Callab
     return reader_cls is None or target_cls in family(reader_cls)
 
 
+def _around(spans: Iterable[tuple[int, int, str]], lines: Iterable[int]) -> Iterator[tuple[int, list[tuple[int, str]]]]:
+    """Each of the *lines* with those of the *spans* (first line, last line, id) that it is in: (length, id), the shortest first."""
+    waiting, begun = sorted(spans, reverse=True), list[tuple[int, int, str]]()
+    for line in sorted(lines):
+        while waiting and waiting[-1][0] <= line:
+            begun.append(waiting.pop())
+        begun = [span for span in begun if span[1] >= line]
+        yield line, sorted((end - start, sid) for start, end, sid in begun)
+
+
 def _name_read_demotions(
     graph: KnowledgeGraph,
     symbol_by_id: dict[str, Node],
@@ -672,19 +682,18 @@ def _name_read_demotions(
         if src is not None and dst is not None and src.kind == NodeKind.CLASS and dst.kind == NodeKind.METHOD:
             class_of[edge.target_id] = edge.source_id
 
-    def enclosing(file_path: str, line: int) -> str | None:
-        inside = sorted((e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e)
-        if len(inside) > 1 and inside[0][0] == inside[1][0]:
-            shared.add((file_path, line))
-        if (file_path, line) in shared:
-            return None
-        return inside[0][1] if inside else None
-
     wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
     # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
     prefix_keys = sorted(k for k in reads if k.endswith("*"))
-    owner = {(f, ln): enclosing(f, ln) for name in (wanted & reads.keys()) | set(prefix_keys) for f, ln in reads[name]}
-    owner |= {place: enclosing(*place) for places in in_text.values() for place in places}
+    asked: dict[str, set[int]] = defaultdict(set)
+    for file_path, line in chain(*(reads[name] for name in (wanted & reads.keys()) | set(prefix_keys)), *in_text.values()):
+        asked[file_path].add(line)
+    owner: dict[tuple[str, int], str | None] = {}
+    for file_path, lines in asked.items():
+        for line, inside in _around(spans.get(file_path, ()), lines):
+            if len(inside) > 1 and inside[0][0] == inside[1][0]:
+                shared.add((file_path, line))
+            owner[file_path, line] = inside[0][1] if inside and (file_path, line) not in shared else None
 
     # getattr on self reaches the reader's class, its bases and its subclasses, not a same-prefix method of any class:
     # unscoped, one `getattr(self, "_get_%s_permissions" % x)` kept 29 unrelated `_get_*` methods alive on Django
