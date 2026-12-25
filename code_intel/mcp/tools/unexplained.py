@@ -69,7 +69,7 @@ class Unexplained(NamedTuple):
             if room <= 0:
                 told.append(f"- and for {len(asked) - n} more of them")
                 break
-            by = f", by `{each['looked_for']}`" if each["looked_for"] else ""
+            by = f", by `{_begins(each['looked_for'])}`" if each["looked_for"] else ""
             said = [f"any {each['any']} can be meant"] if each["any"] else []
             if each["lines"]:
                 lines = Room(by_line=_ROOM_OF_A_NAME).by_file(each["lines"], "impact")
@@ -78,9 +78,14 @@ class Unexplained(NamedTuple):
                 said.append(f"more than {_MOST_FILES} files have it, they were not looked at")
             told.append(f"- `{name}`{by}: {'; '.join(said)}")
             room -= len(told[-1])
-        without = [f"`{name}`, by `{each['looked_for']}`" for name, each in self.asked_by_text.items() if name not in asked]
+        without = [f"`{name}`, by `{_begins(each['looked_for'])}`" for name, each in self.asked_by_text.items() if name not in asked]
         more = f" and {len(without) - _NOT_FOUND} more" if len(without) > _NOT_FOUND else ""
         return [*told, *([f"- none found for {'; '.join(without[:_NOT_FOUND])}{more}"] if without else [])]
+
+
+def _begins(text: str) -> str:
+    """All texts of a table can ask for a function in it: as much of them as there is room for."""
+    return text if len(text) <= _ROOM_OF_NAMES else f"{text[:_ROOM_OF_NAMES]}…"
 
 
 def _names(names: list[str], rest: str = "") -> str:

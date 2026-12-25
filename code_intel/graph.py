@@ -63,6 +63,13 @@ Place = list[Any]
 SurePlace = tuple[int, int | None, float]
 
 
+def without_the_name(places: Iterable[tuple[int, int | None]]) -> dict[str, list[int]]:
+    """For the metadata of a link to a field: the lines where a value gets into it by its position alone, with no column for its name. No
+    word there is a use of the field: the ``size`` in ``Box(x.size)`` is another object's."""
+    lines = sorted({line for line, column in places if column is None})
+    return {"unnamed": lines} if lines else {}
+
+
 def places_of(metadata: Mapping[str, Any] | None) -> list[Place]:
     """Where the source of a link calls or uses its target, in the order of the text."""
     found = metadata or {}
@@ -162,6 +169,8 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
             marked = [e for e in joined if _dispatched(e.metadata)]
             some = joined_places((at for e in marked for at in sure_places(e.confidence, _dispatched(e.metadata))), below=kept.confidence)
             more = {"places": each} | ({"dispatch_places": some} if some and some != each else {}) | _marks(kept, joined)
+        if lacking := {name for e in joined for name in (e.metadata or {}).get("lacks", "").split(", ") if name}:
+            more["lacks"] = ", ".join(sorted(lacking))
         own = [e for e in joined if not is_derived(e)]
         if 0 < len(own) < len(joined):
             [link] = one_for_each_pair(own, node_ids)[0].values()

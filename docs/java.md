@@ -44,6 +44,10 @@ file is indexed, because a call's target can live in any file.
   Argument types come from literals, declarations, the fields and return types of repository code, and a small table
   of JDK facts: the supertypes of common JDK types, and return types such as `toString()` → String. A type variable
   stands for its bound (`<B extends Appendable>`) where Java checks it that way.
+- **A call that fits no more keeps its link.** `price(1)` stands there, and `price` takes two arguments now: Java looks for the name first and
+  refuses the call then (JLS 15.12.1), so the call is linked to the one method of the name, and `diff-impact` says who breaks. Nothing is
+  linked where the type can have another one that no file of the project shows: a base outside the project, a file that uses Lombok or
+  has a syntax error, what an enum, a record or `Object` has by itself.
 - **Ties link nothing.** When the argument types the graph knows cannot single out one overload, the site is counted
   (`ambiguous_overload` in the `build --verbose` log), not linked. On commons-lang, linking every tied overload cost 5 points of
   precision for 1.5 points of recall. A wrong caller in `callers` or `impact` reads as fact, while a missing one is a

@@ -164,6 +164,13 @@ def test_files_that_hand_on_to_each_other_are_each_asked_once(tmp_path: Path, mo
     assert len(asked) < 1000  # by every way there is, it were millions
 
 
+def test_a_route_of_fastify_that_another_file_writes_whole(tmp_path: Path) -> None:
+    """Its path is put together there, of a constant that a third file has, and its handler stands there."""
+    route = "import { API } from './paths'\nexport const route = { method: 'GET', url: `${API}/orders`, handler: async () => [] }\n"
+    code = "import Fastify from 'fastify'\nimport { route } from './route'\nconst app = Fastify()\napp.route(route)"
+    assert _of(tmp_path, code, route_ts=route) == ROUTE
+
+
 def test_an_edit_of_a_constant_in_another_file(tmp_path: Path) -> None:
     """The route, and the request that asks for it by the same constant, are those of a build from nothing."""
     repo, db = Repo(tmp_path / "repo"), tmp_path / "graph.db"

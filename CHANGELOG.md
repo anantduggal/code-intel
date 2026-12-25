@@ -105,6 +105,31 @@
   build again.
 
 ### Added
+- **A handler that stands in an object is a function of its own.** `app.route({ method: "GET", url: "/orders", handler: async (req) => load(req.id) })`
+  is how Fastify's documentation declares a route, and `callers load` named the file. It names the handler now, and the route leads to it: also for
+  `handler(req) { ... }`, `{ handler }`, `app.get("/orders", { handler })` and `const route = { ... }; app.route(route)`. So does
+  `register({ name: "loadScene", perform: () => ... })` in a project of any kind, where a text beside the function says what it is for.
+  Existing graphs are rebuilt once.
+- **Rust: `callers` and `impact` of a procedural macro name who uses it.** In a workspace with a crate of macros nobody was linked to `#[proc_macro]`,
+  `#[proc_macro_attribute]` and `#[proc_macro_derive(Show)]` functions. Now `seven!()`, `#[traced]` and `#[derive(Show)]` lead to them with their
+  line, by a path, a `use`, a glob, another name, and through the crates that hand them on.
+- **A changed constant names who reads it, in Python, TypeScript, JavaScript and Go.** You change a limit, a timeout or a table at
+  the top of a file, and `diff-impact`, the MCP tool and the explorer now say where its value is read, in the
+  files that your diff does not touch, too: `conf.py:BASE changed: read at conf.py:2, pay.py:6, pay.py:10 (through TIMEOUT)`.
+  Before, they said "code outside every function and class changed; what reads it is not followed".
+  - A constant that is made from the changed one is followed: with `TIMEOUT = BASE * 2`, who reads `TIMEOUT` is named too. (Not yet through `A, B = BASE * 2, 1` and
+    `A += BASE`: the place itself is named.)
+  - The comment on a pull request says how many values changed, at how many places they are used, and which are new since its last
+    report. The tests that run who reads them stand among the tests to run.
+  - In Go, a constant that repeats the one above it, or counts with `iota`, changes with it, though its own line did not.
+  - A file gets a constant of its own over one that it gave on, or in Go one moves to another file and has another value now: it
+    is named as `added` where a line that you did not touch reads it.
+  - Other quotes, brackets or line breaks, and a comment on its line, are no change of a value (in Go and Rust another kind of text is one,
+    `` `a` `` for `"a"`, and in C a comment behind a `#define`). Text in a JSX element is compared as it stands.
+  - A constant of Rust and a `#define` of C are named with their change as well, and the old sentence stays beside them until the graph knows
+    who reads them.
+  - The old sentence also stays for a line that holds more than such a value: the body of a loop, `DEBUG = app.debug = False`.
+  - In TypeScript and JavaScript the old sentence stays beside the answer: who takes the type of a constant (`typeof LIMIT`) has no link yet.
 - **Rust: whoever hands a function over has a link to it.** `app.add_systems(Update, (first, second).chain())`, `.map(Shape::area)`,
   `Hold { run }` or a `static` table of functions named a function, and `callers` and `impact` of it said that nobody uses it. Now they
   name who hands it over, with the line. The link holds each line and column in the order of the source, so `(first, second)` and
@@ -410,6 +435,27 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review no longer ends at a file whose name is no UTF-8.** An old test file can have such a name. On a Mac, whose disk cannot hold it,
+  the review stopped with "Illegal byte sequence"; where the change itself touched the file, it stopped on every system. On a Mac that file
+  alone is left out now, as by git's own checkout, and is named; what the change says of it is reviewed.
+- **A question no longer undoes the options of a build that ran beside it.** A command or an agent that asked while `code-intel build
+  --exclude vendored/` ran could build over that graph right after it, with the options of the one before: the excluded files were back
+  until the next build. A question looks at the graph again now when another build has published one.
+- **Of several base classes the one that answers is asked.** `class Cart(First, Log)` loses its own `log()`: `diff-impact` read the call
+  against `Log.log` where `First` stands for another class (`from shop import A as First`, or `First = A`), and said "will break" of a call
+  that fits. And a base that comes before the others, or two that change places, let another method answer, and nobody was told: such a call
+  is read against that method now. The graph knows the order: the link from a Python class with several bases to each of them says which
+  one it is.
+- **Rust: a build no longer ends at a `cfg` with about 500 options or more.** Whether two `cfg`s hold together was worked out one option inside the
+  other, as deep as there are options, and Python stops that at a limit.
+- **A server for other machines goes on leaving out what its graph leaves out.** With a change that you hide from git, a server that was
+  started on a graph built with `--exclude` told the excluded files, too, once that graph had been updated three times beside it. Where
+  a graph that was built with options is deleted meanwhile, with such a change or without one, the server says so and gives no answer until
+  it is built again: it answered from a new graph, built without your options.
+- **`code-intel sites` no longer takes another object's attribute for the field.** In `Row(x.a)` a value gets into the field `a` by its
+  position, and the `x.a` there was listed as a sure use of it: who renamed the field by that list edited a wrong line. So in TypeScript,
+  for `new Row(x.a)` where the constructor makes the field, and in Go, for `Row{x.Host}` where the type of `x` is a library's. That the
+  function sets the field is told once, by that line as one to decide or by the link. Existing graphs are rebuilt once.
 - **What only a dead circle uses is dead too.** Two functions that call each other, and that nobody else calls, were found. What only they
   call stayed "alive: has live callers".
 - **A review reads every file of the commit.** Folders that a project keeps out of its releases (`export-ignore` in `.gitattributes`: often
@@ -1586,6 +1632,30 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **After an edit of something that a TypeScript file exports fewer files are read again.** An update read whoever imports the file, directly or
+  through others, if the file showed anything else than before. Now only those to whom a name of the edited statement leads: another prop type
+  is nothing to who imports a helper from the same file.
+  - Your next build builds the graph once in full.
+- **"Will break" is said only where something breaks, with the reason.** You change the inside of a function, and `diff-impact`, the pull
+  request report, the MCP tool and the explorer marked everybody who calls it "will break". They look at what became of the
+  declaration now, and read each call as it stands after the change:
+  - only the body changed, or the call fits as before: callers **use it directly** and may behave differently;
+  - a name that is gone or cannot be seen any more, a call that Python, Go, TypeScript, Rust or Java refuses now (`missing required
+    argument 'currency'`, `it takes 2 arguments now, and this gives 1`), a line that sets a property whose setter is gone: **will break**;
+  - a base class that goes takes its members along: `cart.log()` **will break** where `class Cart(Log)` became `class Cart` (Python).
+    Who else uses such a class **may not fit**, and the check does not pass that. Where a class of Python loses a method or a
+    constructor of its own, the call is read against the one of its base, or the one that `@dataclass` makes, and so is a call that
+    builds a class below it;
+  - a type, the result, a decorator, an `async`, or a call that nobody can read (`price(*row)`): **may not fit**, with what changed;
+  - a caller that the same diff edits is told when its call was forgotten, and so is a call outside every function, in a script or a
+    test: the report left those out;
+  - an interface asks for one method more: who implements it in TypeScript or Rust and does not have it is told, and in Go the line that
+    hands over a type without it;
+  - in Java a call that gives another number of arguments than the method takes keeps its link: it was gone from every answer;
+  - `--fail-on will-break-outside` no longer fails for a changed body. It fails for what will break, and where the parameters are different
+    and nobody can tell that a call fits (a React component, C and C++, `price(*row)`, another type), and names how many more may not fit;
+  - `impact` says who uses a symbol directly, and of nobody that they break: it does not know what you will change. In `--json` these
+    rows are under `uses_it`; `will_break` is still there, and empty.
 - **After an edit in the body of a TypeScript function you wait about a third less for the answer in a large project.** Of a function without a
   written return type its callers learn from the body what they get, so an update took any line of it for one that they can see, and read whoever
   imports the file again, directly or through others. Now only what leads to the returned value counts. In umami one more line in `getWebsite`

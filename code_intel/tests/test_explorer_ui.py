@@ -159,7 +159,7 @@ def test_impact_branch_matches_the_impact_tool(db):
     assert payload["counts"] == {t: len(v) for t, v in tiers.items()}
     assert {s["id"] for s in payload["affected"]} == {s["id"] for v in tiers.values() for s in v}
     assert {s["name"] for s in payload["affected"]} == {"add_item", "remove_item", "apply_discount", "place_order"}
-    assert all(s["depth"] == 1 and s["tier"] == "WILL BREAK" for s in payload["affected"])
+    assert all(s["depth"] == 1 and s["tier"] == "USE IT DIRECTLY" for s in payload["affected"])
     assert payload["total"] == 4 and payload["truncated"] is False and payload["callees"] == []
     order = [(-s["path_confidence"], s["depth"], s["id"]) for s in payload["affected"]]
     assert order == sorted(order)

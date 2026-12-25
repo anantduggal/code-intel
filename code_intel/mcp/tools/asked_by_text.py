@@ -115,10 +115,11 @@ def asking_lines(unnamed: Mapping[str, Any], source: Source, store: GraphStore, 
     if not unnamed:
         return {}
     handed, paths = _handed(store), _routes(store)
-    texts = {i: {_of_a_path(path) for path in paths.get(i, ())} or _of_a_call(handed.get(i, ())) for i in unnamed}
+    texts = {i: [*dict.fromkeys(map(_of_a_path, paths.get(i, ())))] or _of_a_call(handed.get(i, ())) for i in unnamed}
     lines, too_many = _lines_with({text for each in texts.values() for text in each if text.word}, source, store, most)
     requests = _requests(store)
-    told = _Told([said for each in handed.values() for said in each], _noted(store, PATH_TEXTS), requests)
+    calls = {id(each): each for each in handed.values()}  # the functions of an object share theirs
+    told = _Told([said for each in calls.values() for said in each], _noted(store, PATH_TEXTS), requests)
     unread = {(path, line) for path, line in _noted(store, UNREAD_REQUESTS)}
     found: dict[str, set[Place] | None] = {str(node[1]): set() for node in unnamed.values()}
     looked_for: dict[str, dict[str, None]] = defaultdict(dict)
@@ -235,30 +236,29 @@ class _Said(NamedTuple):
 
 
 def _handed(store: GraphStore) -> dict[str, list[_Said]]:
-    """Of each function that is written in a call, what this call says and those around it: ``app.get("/orders", wrap("one", () => ...))``."""
-    rows = store.query("SELECT id, file_path, metadata FROM CodeNode WHERE kind = 'Function' AND instr(metadata, '\"said\"') > 0")
-    return {
-        i: [_Said(text, (path, line), method) for text, line, method in json.loads(metadata).get("said", ())] for i, path, metadata in rows
-    }
+    """Of each function that is written in a call, what this call says and those around it: ``app.get("/orders", wrap("one", () => ...))``.
+    The functions of one object say the same, which is noted on the first of them."""
+    rows = store.query("SELECT id, file_path, metadata FROM CodeNode WHERE kind = 'Function' AND instr(metadata, '\"said') > 0")
+    noted = {i: (path, json.loads(metadata)) for i, path, metadata in rows}
+    said = {i: [_Said(text, (path, line), method) for text, line, method in each.get("said", ())] for i, (path, each) in noted.items()}
+    return {i: said.get(each.get("said_with", i), []) for i, (_, each) in noted.items()}
 
 
 def _routes(store: GraphStore) -> dict[str, list[str]]:
     """The paths that lead to a function, with what they are mounted under."""
     paths = defaultdict[str, list[str]](list)
-    for i, metadata in store.query(
-        f"SELECT b.id, a.metadata FROM {LINKS} WHERE r.type = 'ROUTES_TO' AND instr(b.metadata, '\"said\"') > 0"
-    ):
+    for i, metadata in store.query(f"SELECT b.id, a.metadata FROM {LINKS} WHERE r.type = 'ROUTES_TO' AND instr(b.metadata, '\"said') > 0"):
         if path := json.loads(metadata or "{}").get("route_path"):
             paths[i].append(path)
     return paths
 
 
-def _of_a_call(said: Collection[_Said]) -> set[_Text]:
-    """Where one of its texts is a path, that: ``router.get("order", "/orders/:id", ...)`` has a name, too."""
+def _of_a_call(said: Collection[_Said]) -> list[_Text]:
+    """In the order of the code. Where one of its texts is a path, that: ``router.get("order", "/orders/:id", ...)`` has a name, too."""
     inside = [(call.text[1:-1], call.text.startswith("`")) for call in said]
-    paths = {_of_a_path(_COMPUTED.sub("*", text)) for text, _ in inside if text.startswith("/")}
-    texts = {_Text(tuple(_COMPUTED.split(text)) if is_template else (text,), False) for text, is_template in inside}
-    return paths or {text for text in texts if text.word} or texts
+    paths = dict.fromkeys(_of_a_path(_COMPUTED.sub("*", text)) for text, _ in inside if text.startswith("/"))
+    texts = dict.fromkeys(_Text(tuple(_COMPUTED.split(text)) if is_template else (text,), False) for text, is_template in inside)
+    return [*paths] or [text for text in texts if text.word] or [*texts]
 
 
 def _of_a_path(path: str) -> _Text:

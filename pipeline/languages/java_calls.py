@@ -15,7 +15,8 @@ Resolve pass (``trace_calls``):
             call), a qualified name, a field chain, the return type of a resolved call, a cast, ``new``, this/super
   lookup    the receiver's type, then its supertypes in the repository: the most specific declaration of the name
             with a matching arity (varargs included). Overloads of the same arity are told apart by argument hints
-            (literal kinds, declared types); a tie that remains links every tied overload at confidence 0.5.
+            (literal kinds, declared types); a tie that remains links every tied overload at confidence 0.5. Where none takes so many
+            arguments, the one method of the name: Java refuses that call, and whoever changed the method has to find it.
   bare m()  supertypes of an anonymous class around the call, then the enclosing types inside out (with their
             supertypes), then static imports.
 Calls on types the repository does not define (the JDK, libraries) are counted, not linked.
@@ -27,6 +28,7 @@ import bisect
 import functools
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -116,6 +118,8 @@ def erase(type_text: str) -> str:
 
 _erase = erase
 
+_ENUM_METHODS = frozenset({"values", "valueOf", "name", "ordinal", "compareTo", "getDeclaringClass", "describeConstable"})  # java.lang.Enum
+
 
 @dataclass
 class MethodInfo:
@@ -157,6 +161,9 @@ class FileScope:
     on_demand: list[str]  # a.b of import a.b.*
     static_single: dict[str, str]  # member name -> owner FQN (import static a.b.C.m)
     static_on_demand: list[str]  # owner FQNs (import static a.b.C.*)
+    # Methods and constructors: Lombok writes them into a class (other processors only add files, javax.annotation.processing.Filer), and
+    # one that stands beside a syntax error may be read as none
+    hides_some: bool = False
 
 
 @dataclass
@@ -244,7 +251,8 @@ class JavaIndex:
                 on_demand.append(imp.name)
             else:
                 single.setdefault(imp.name.rsplit(".", 1)[-1], imp.name)
-        self.files[path] = FileScope(path, package, single, on_demand, static_single, static_on_demand)
+        has_lombok = b"@lombok." in source or any(name.split(".")[0] == "lombok" for name in (*single.values(), *on_demand))
+        self.files[path] = FileScope(path, package, single, on_demand, static_single, static_on_demand, has_lombok or facts.has_error)
 
         infos: dict[int, TypeInfo] = {}  # type declaration start byte -> info
         chain_bounds: dict[int, dict[str, str]] = {}
@@ -723,6 +731,34 @@ class JavaIndex:
         cands = [m for m in self.named(key, name, site) if _arity_ok(m, arity)]
         return self._pick(cands, hints, site) if cands else []
 
+    def _refused(self, key: TypeKey, name: str, arity: int, site: CallSite) -> list[MethodInfo]:
+        """The one method of the name where none takes so many arguments: Java looks for the name first and refuses the call then (JLS 15.12.1).
+        Whoever changes a method finds who has to change with it. Nothing where the type can have another one that no file of the project shows."""
+        found = self.named(key, name, site)
+        if len(found) != 1 or name in OBJECT_METHODS or not self._is_known(key, site):
+            return []
+        flavours = {info.flavour for k in self._hierarchy(key) if (info := self.info(k, site.path)) is not None}
+        by_itself = ("enum" in flavours and name in _ENUM_METHODS) or ("record" in flavours and arity == 0)
+        return [] if by_itself else found
+
+    def _is_known(self, key: TypeKey, site: CallSite) -> bool:
+        """Whether files of the project show all methods that a type has: none comes from a base outside of it, or is hidden in its file."""
+        for k in self._hierarchy(key):
+            info = self.info(k, site.path)
+            if info is None or len(self.supertypes(k)) != len(info.interfaces) + (info.superclass is not None) or self._hides_some(info):
+                return False
+        return True
+
+    def _hides_some(self, info: TypeInfo) -> bool:
+        file = self.files.get(info.path)
+        return file is None or file.hides_some
+
+    def _around(self, key: TypeKey | None) -> Iterator[TypeKey]:
+        """The type and those that it stands in, the innermost first."""
+        while key is not None:
+            yield key
+            key = self.outer_of(key)
+
     def named(self, key: TypeKey, name: str, site: CallSite) -> list[MethodInfo]:
         """The methods named ``name`` that ``key`` declares or inherits, most derived first: an override hides the
         declaration it overrides."""
@@ -1166,12 +1202,25 @@ class JavaIndex:
                 k = self.outer_of(k)
             fs = self.files.get(site.path)
             owners = ([fs.static_single[name]] if fs and name in fs.static_single else []) + (fs.static_on_demand if fs else [])
+            outside: list[TypeKey] = []
             for owner in owners:
                 ok = self.resolve_type(owner, site.path, None)
                 if ok is not None:
                     found = self.lookup(ok, name, arity, hints, site)
                     if found:
                         return found, "static_import"
+                    outside.append(ok)
+            for k in (*(self.resolve_type(text, site.path, site.scope, site.tparams) for text in site.anon), *self._around(site.scope)):
+                if k is not None and self.named(k, name, site):  # the innermost that has one of the name (JLS 15.12.1)
+                    if found := self._refused(k, name, arity, site):
+                        return found, "bare"
+                    break
+                if k is None or not self._is_known(k, site):  # it may have one that no file of the project shows
+                    break
+            else:  # nor in a class around it: then what the imports bring, if all of them are of this project
+                having = [k for k in outside if self.named(k, name, site)]
+                if len(having) == 1 and len(outside) == len(owners) and (found := self._refused(having[0], name, arity, site)):
+                    return found, "static_import"
             if owners:  # e.g. assertEquals from `import static org.junit.jupiter.api.Assertions.*`
                 return [], "external_static_import"
             if name in OBJECT_METHODS:
@@ -1183,7 +1232,7 @@ class JavaIndex:
         if rk is None:
             return [], "external"
         found = self.lookup(rk, name, arity, hints, site)
-        if found:
+        if found := found or self._refused(rk, name, arity, site):
             return found, "static" if static else "receiver"
         return [], "inherited_external" if self.info(rk) is not None else "external"
 
@@ -1201,6 +1250,9 @@ class JavaIndex:
         if site.kind == "ref_new":  # `Type::new`: no arguments to choose by, so two constructors stay a tie
             return (list(info.ctors), "constructor") if info.ctors else ([], "implicit_constructor")
         cands = [m for m in info.ctors if _arity_ok(m, site.arity)]
+        others = [m for m in info.ctors if site.kind != "this" or m.node_id != site.caller]  # `this(1)` never means the one that says it
+        if not cands and len(others) == 1 and info.flavour != "record" and not self._hides_some(info):
+            cands = others  # Java refuses the call
         if not cands:
             return [], "implicit_constructor"
         return self._pick(cands, site.hints, site), "anonymous_subclass" if site.kind == "anon" else "constructor"

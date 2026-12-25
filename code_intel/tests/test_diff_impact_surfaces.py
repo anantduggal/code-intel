@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import pytest
 
+from code_intel.cli_graph.queries import TIER_KEYS
 from code_intel.db import GraphStore
 from code_intel.explorer.changes import changes_payload
 from code_intel.mcp.tools.diff_impact import format_diff_impact
@@ -43,9 +44,10 @@ CASES = {
 @pytest.mark.parametrize(("base", "head", "breaks"), CASES.values(), ids=CASES)
 def test_the_three_answers_name_the_same_symbols(tmp_path, base, head, breaks):
     report, reply, overlay = _surfaces(tmp_path, base, head)
-    assert {r["name"] for r in report["tiers"]["will_break"]} == breaks
+    tier = "uses_it" if breaks == {"uses_keep"} else "will_break"  # only the body of ``keep`` changed
+    assert {r["name"] for r in report["tiers"][tier]} == breaks
     # The tool and the overlay count the importing files as well; the report lists those apart.
-    assert {a["name"] for a in overlay["affected"] if a["tier"] == "WILL BREAK" and a["kind"] != "File"} == breaks
+    assert {a["name"] for a in overlay["affected"] if TIER_KEYS[a["tier"]] == tier and a["kind"] != "File"} == breaks
     assert f"**{len(breaks) + report['counts']['importing_files']} symbols affected**" in reply
     assert {c["id"] for c in overlay["changed"]} == {c["id"] for c in report["changed"]}
 
@@ -68,7 +70,7 @@ def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
     reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
     assert "## Removed, but still used (1)\n\n- fetch_rate (was lib/core.py:5): app/rate.py:1, app/rate.py:3\n" in reply
     assert "## Unclear uses of removed names (1)\n\n- apply_rule (was lib/core.py:10): app/bill.py:3\n" in reply
-    assert "safe to ship" not in reply and "Review WILL BREAK symbols first" not in reply
+    assert "safe to ship" not in reply and "WILL BREAK symbols" not in reply
     overlay = changes_payload(adapter, str(tmp_path / "repo"), SPEC)
     assert (overlay["changed_total"], overlay["counts"]["WILL BREAK"]) == (0, 0)
     assert {x["name"]: (x["referenced_by"], x["unclear"]) for x in overlay["removed"]} == {

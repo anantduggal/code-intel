@@ -13,7 +13,8 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.tests.differential import Repo, stored_db_diff
+from code_intel.graph import KnowledgeGraph
+from code_intel.tests.differential import Repo, load, stored_db_diff
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.test_ts_calls import SHOP as CALLS
 from code_intel.tests.test_ts_calls_oracle import FILES as ORACLE
@@ -22,8 +23,8 @@ from code_intel.tests.test_ts_components import SVELTE, VUE
 from pipeline import ts_shown
 from pipeline.languages.ts_calls import trace_ts_calls
 from pipeline.ts_file_walker import walk_ts_repo
-from pipeline.ts_import_resolver import resolve_ts_imports
-from pipeline.ts_parser import PARSED, Parsed, parse_ts_repo, tree_of
+from pipeline.ts_import_resolver import resolve_ts_imports, taken_from, unknown_packages
+from pipeline.ts_parser import PARSED, Parsed, parse_file, parse_ts_repo, tree_of
 
 SHOP = {
     "src/shop.ts": """import { log } from "./log"
@@ -170,7 +171,14 @@ def test_nobody_is_read_again_for_what_nobody_sees(tmp_path: Path, name: str) ->
 
 @pytest.mark.parametrize("name", SEEN)
 def test_those_that_import_a_file_are_read_again_for_what_they_can_see(tmp_path: Path, name: str) -> None:
-    assert _read_again(tmp_path, "src/shop.ts", *SEEN[name]) == 3  # index.ts, use.ts and far.ts
+    """``use.ts`` says the name. ``index.ts`` passes every name on, and what ``far.ts`` has from ``use.ts`` did not change."""
+    assert _read_again(tmp_path, "src/shop.ts", *SEEN[name]) == (0 if name in UNNAMED else 2 if name in GIVEN_BACK else 1)
+
+
+#: What nobody says by its name: a class that only another one says, which nobody says either.
+UNNAMED = {"a type goes", "two functions come to stand on one line", "a function that gives what another one gives"}
+#: What a function of ``use.ts`` gives back without a type of its own: ``far.ts`` calls that one.
+GIVEN_BACK = {"a written type"}
 
 
 def test_who_names_a_function_that_was_not_there_is_read_again(tmp_path: Path) -> None:
@@ -185,7 +193,7 @@ def test_a_function_that_becomes_a_component_keeps_its_users(tmp_path: Path) -> 
         "src/page.tsx": 'import { Box } from "./box"\n\nexport function Page() {\n  return <Box />\n}\n',
         "src/top.tsx": 'import { Page } from "./page"\n\nexport const top = () => <Page />\n',
     }
-    assert _read_again(tmp_path, "src/box.tsx", "return null", "return <b>box</b>", files) == 2  # page.tsx and top.tsx
+    assert _read_again(tmp_path, "src/box.tsx", "return null", "return <b>box</b>", files) == 1  # page.tsx, but not top.tsx
 
 
 CARD = """<script lang="ts">
@@ -212,9 +220,230 @@ def test_a_component_file_shows_what_its_program_does(tmp_path: Path, old: str, 
     assert _read_again(tmp_path, "src/Card.vue", old, new, files) in ((0, 1) if again is None else (again,))
 
 
-def _digest(text: str) -> str:
+KINDS = """export class Cart { total() { return 1 } }
+
+export class Bag { total() { return 2 } }
+"""
+#: What a name leads to, through one file or several: files beside ``kinds.ts``, the edited one, its text before and after, and which of
+#: the others are read again. ``far.ts`` never says the name of what is edited, and ``no.ts`` imports it all and sees nothing of it.
+LEADS: dict[str, tuple[dict[str, str], str, str, str, set[str]]] = {
+    "a type in a type in the one that is exported": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\ninterface Inner { cart: Cart }\n\ninterface Mid { inner: Inner }\n\nexport interface Outer { mid: Mid }\n\nexport const other = 1\n',
+         "far.ts": 'import type { Outer } from "./a"\n\nexport function use(o: Outer) { return o.mid.inner.cart.total() }\n',
+         "no.ts": 'import { other } from "./a"\n\nexport const twice = other + other\n'},
+        "a.ts", "{ cart: Cart }", "{ cart: Bag }", {"far.ts"},
+    ),
+    "a function under another name": (
+        {"a.ts": 'import { Cart } from "./kinds"\n\nexport function open(): Cart { return new Cart() }\n\nexport function shut() { return 1 }\n',
+         "far.ts": 'import { open } from "./a"\n\nexport function use() { return open().total() }\n',
+         "no.ts": 'import { shut } from "./a"\n\nexport function use() { return shut() }\n'},
+        "a.ts", "function open()", "function unlock()", {"far.ts"},
+    ),
+    "one of two interfaces of a name": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport interface Row { a: Cart }\n\nexport interface Row { b: Cart }\n',
+         "far.ts": 'import type { Row } from "./a"\n\nexport function use(row: Row) { return row.b.total() }\n'},
+        "a.ts", "{ b: Cart }", "{ b: Bag }", {"far.ts"},
+    ),
+    "one of several names in a statement": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport const one = new Cart(), two = new Cart()\n',
+         "far.ts": 'import { two } from "./a"\n\nexport function use() { return two.total() }\n'},
+        "a.ts", "two = new Cart()", "two = new Bag()", {"far.ts"},
+    ),
+    "what stands behind another name": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nconst x = new Cart()\n\nconst z = new Bag()\n\nexport { x as shown }\n\nexport { z }\n',
+         "far.ts": 'import { shown } from "./a"\n\nexport function use() { return shown.total() }\n',
+         "no.ts": 'import { z } from "./a"\n\nexport function use() { return z.total() }\n'},
+        "a.ts", "{ x as shown }", "{ z as shown }", {"far.ts"},
+    ),
+    "a file under one name": (
+        {"bags.ts": "export class Cart { total() { return 3 } }\n", "a.ts": 'export * as goods from "./kinds"\n',
+         "far.ts": 'import { goods } from "./a"\n\nexport function use() { return new goods.Cart().total() }\n'},
+        "a.ts", '"./kinds"', '"./bags"', {"far.ts"},
+    ),
+    "a namespace": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport namespace Till { export function make(): Cart { return null! } }\n',
+         "far.ts": 'import { Till } from "./a"\n\nexport function use() { return Till.make().total() }\n'},
+        "a.ts", "make(): Cart", "make(): Bag", {"far.ts"},
+    ),
+    "a function that is the default, through a file that hands it on": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport default function made(): Cart { return null! }\n\nexport const other = 1\n',
+         "mid.ts": 'export { default } from "./a"\n', "named.ts": 'import start from "./mid"\n\nexport const begin = start\n',
+         "far.ts": 'import { begin } from "./named"\n\nexport function use() { return begin().total() }\n',
+         "near.ts": 'import anything from "./a"\n\nexport function use() { return anything().total() }\n',
+         "no.ts": 'import { other } from "./a"\n\nexport const twice = other + other\n'},
+        "a.ts", "made(): Cart", "made(): Bag", {"mid.ts", "named.ts", "far.ts", "near.ts"},
+    ),
+    "a class that is the default": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport default class Till { held: Cart = new Cart() }\n',
+         "far.ts": 'import Shop from "./a"\n\nexport function use() { return new Shop().held.total() }\n'},
+        "a.ts", "held: Cart = new Cart()", "held: Bag = new Bag()", {"far.ts"},
+    ),
+    "what a CommonJS file is": (
+        {"a.js": "function one() { return 1 }\n\nfunction two() { return 2 }\n\nmodule.exports = { go: one }\n",
+         "far.js": 'const { go } = require("./a")\n\nfunction use() { return go() }\n\nmodule.exports = { use }\n',
+         "near.js": 'const all = require("./a")\n\nfunction use() { return all.go() }\n\nmodule.exports = { use }\n'},
+        "a.js", "{ go: one }", "{ go: two }", {"far.js", "near.js"},
+    ),
+    "a function that a CommonJS file is, under other names": (
+        {"a.js": "function one() { return 1 }\n\nfunction two() { return 2 }\n\nmodule.exports = one\n",
+         "mid.js": 'const start = require("./a")\n\nmodule.exports = { begin: start }\n',
+         "far.js": 'const { begin } = require("./mid")\n\nfunction use() { return begin() }\n\nmodule.exports = { use }\n',
+         "near.js": 'const start = require("./a")\n\nfunction use() { return start() }\n\nmodule.exports = { use }\n'},
+        "a.js", "module.exports = one", "module.exports = two", {"mid.js", "far.js", "near.js"},
+    ),
+    "one export of a CommonJS file": (
+        {"a.js": "function one() { return 1 }\n\nfunction two() { return 2 }\n\nexports.go = one\n\nexports.stay = one\n",
+         "far.js": 'const { go } = require("./a")\n\nfunction use() { return go() }\n\nmodule.exports = { use }\n'},
+        "a.js", "exports.go = one", "exports.go = two", {"far.js"},
+    ),
+    "a type that nobody wrote, two files on": (
+        {"db.ts": 'import { Cart, Bag } from "./kinds"\n\nexport class Db { cart: Cart = new Cart() }\n',
+         "a.ts": 'import { Db } from "./db"\n\nexport function load(): Db { return new Db() }\n',
+         "far.ts": 'import { load } from "./a"\n\nexport function use() { return load().cart.total() }\n'},
+        "db.ts", "cart: Cart = new Cart()", "cart: Bag = new Bag()", {"a.ts", "far.ts"},
+    ),
+    "a method more in an interface that a class of another file has": (
+        {"a.ts": "export interface Store { get(): number }\n",
+         "far.ts": 'import type { Store } from "./a"\n\nexport class Redis implements Store { get() { return 1 } put() { return 2 } }\n',
+         "use.ts": 'import type { Store } from "./a"\n\nexport function use(s: Store) { return s.put() }\n'},
+        "a.ts", "{ get(): number }", "{ get(): number; put(): number }", {"far.ts", "use.ts"},
+    ),
+    "a method that a file sets on the class of another": (
+        {"a.ts": 'import { Cart } from "./kinds"\n\nfunction one() { return 1 }\n\nfunction two() { return 2 }\n\nCart.prototype.extra = one\n\nexport { Cart }\n',
+         "far.ts": 'import { Cart } from "./a"\n\nexport function use(c: Cart) { return c.extra() }\n'},
+        "a.ts", "extra = one", "extra = two", {"far.ts"},
+    ),
+    "what a function of a package is given": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport function open(): Cart { return new Cart() }\n',
+         "rules.ts": 'import { z } from "zod"\nimport { open } from "./a"\n\nexport const rules = z.object({ open: open() }).strict()\n',
+         "no.ts": 'import { rules } from "./rules"\n\nexport function use() { return rules.parse(1).open.total() }\n'},
+        "a.ts", "function open(): Cart", "function open(): Bag", {"rules.ts"},
+    ),
+    "one of a package that the file puts another thing over": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport function open(): Cart { return new Cart() }\n',
+         "made.ts": 'import { make } from "shop"\nimport { open } from "./a"\n\nexport let till = make()\n\nexport function fill() { till = open() }\n',
+         "far.ts": 'import { till } from "./made"\n\nexport function use() { return till.total() }\n'},
+        "a.ts", "function open(): Cart", "function open(): Bag", {"made.ts", "far.ts"},
+    ),
+    "what a function of a package is given, for a name that is exported later": (
+        {"a.ts": "export function open() { return 1 }\n",
+         "made.ts": 'import { make } from "shop"\nimport { open } from "./a"\n\nconst till = make(open)\n\nexport { till }\n',
+         "far.ts": 'import { till } from "./made"\n\nexport function use() { return till.total() }\n'},
+        "a.ts", "function open()", "function unlock()", {"made.ts", "far.ts"},
+    ),
+    "what a function of a package is given, for a part of it": (
+        {"a.ts": "export function open() { return 1 }\n",
+         "made.ts": 'import { make } from "shop"\nimport { open } from "./a"\n\nexport const { till } = make(open)\n',
+         "far.ts": 'import { till } from "./made"\n\nexport function use() { return till.total() }\n'},
+        "a.ts", "function open()", "function unlock()", {"made.ts", "far.ts"},
+    ),
+    "one of a package beside a written type": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport interface Till { cart: Cart }\n',
+         "made.ts": 'import { make } from "shop"\nimport type { Till } from "./a"\n\nexport const till: Till = make()\n',
+         "far.ts": 'import { till } from "./made"\n\nexport function use() { return till.cart.total() }\n'},
+        "a.ts", "{ cart: Cart }", "{ cart: Bag }", {"made.ts", "far.ts"},
+    ),
+    "the address that a client is given": (
+        {"a.ts": 'export const BASE = "/api"\n',
+         "client.ts": 'import axios from "axios"\nimport { BASE } from "./a"\n\nexport const client = axios.create({ baseURL: BASE })\n',
+         "far.ts": 'import { client } from "./client"\n\nexport function use() { return client.get("/carts") }\n',
+         "server.ts": 'import express from "express"\n\nconst app = express()\n\nfunction list(req, res) { res.json([]) }\n\napp.get("/api/carts", list)\n'},
+        "a.ts", '"/api"', '"/shop"', {"client.ts", "far.ts"},
+    ),
+    "what a ref of Vue holds": (
+        {"a.ts": 'import { Cart, Bag } from "./kinds"\n\nexport function open(): Cart { return null! }\n',
+         "held.ts": 'import { ref } from "vue"\nimport { open } from "./a"\n\nexport const held = ref(open())\n',
+         "far.ts": 'import { held } from "./held"\n\nexport function use() { return held.value.total() }\n'},
+        "a.ts", "function open(): Cart", "function open(): Bag", {"held.ts", "far.ts"},
+    ),
+    "a function of its own beside one of its name that it hands on": (
+        {"b.ts": "export function open() { return 1 }\n", "a.ts": 'export { open } from "./b"\n\nconst pad = 1\n',
+         "far.ts": 'import { open } from "./a"\n\nexport function use() { return open() }\n'},
+        "a.ts", "const pad = 1", "function open() { return 2 }", {"far.ts"},
+    ),
+    "a component in a wrapper": (
+        {"a.tsx": "export function Row() { return null }\n\nexport function Cell() { return null }\n",
+         "kept.tsx": 'import { memo } from "react"\nimport { Row } from "./a"\n\nexport const Kept = memo(Row)\n',
+         "use.tsx": 'import { Kept } from "./kept"\n\nexport function Page() { return <Kept /> }\n'},
+        "a.tsx", "function Row()", "function Line()", {"kept.tsx", "use.tsx"},
+    ),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("name", LEADS)
+def test_who_is_led_to_an_edit_by_a_name_has_the_links_of_a_fresh_build(tmp_path: Path, name: str) -> None:
+    files, path, old, new, again = LEADS[name]
+    files = {"kinds.ts": KINDS} | files | {f"pad{n}.ts": "export const pad = 1\n" for n in range(9)}
+    repo, kept = Repo(tmp_path / "repo"), tmp_path / "kept" / "graph.db"
+    for file, text in files.items():
+        repo.write(file, text)
+    repo.commit("before")
+    _build(repo, kept)
+    assert files[path].count(old) == 1
+    before = _links(kept)
+    # there and back; with a comment, for a text that was there before has its graph taken out again
+    for number, now in enumerate((files[path].replace(old, new), f"{files[path]}// back\n")):
+        repo.write(path, now)
+        said = _build(repo, kept, "--incremental")
+        fresh = tmp_path / f"fresh{number}" / "graph.db"
+        _build(repo, fresh)
+        assert not stored_db_diff(kept, fresh)
+        assert number or name in NOTHING_YET or _links(fresh) != before, "the edit moves nothing"
+        found = re.search(r"Cascade: (\d+) additional", said)
+        assert (int(found[1]) if found else 0) == len(again)
+
+
+def _links(db: Path) -> set[tuple[str, str, str]]:
+    return {(str(e.type), e.source_id, e.target_id) for e in load(db).iter_edges() if "use" in e.source_id}
+
+
+#: What the call tracer does not follow yet.
+NOTHING_YET = {
+    "one of two interfaces of a name",
+    "a namespace",
+    "what a CommonJS file is",
+    "a function that a CommonJS file is, under other names",
+    "one export of a CommonJS file",
+    "a method that a file sets on the class of another",
+    "what a function of a package is given",
+    "a function of its own beside one of its name that it hands on",
+}
+
+
+def _digest(text: str) -> list[str]:
     source = text.encode()
     return ts_shown.digest(tree_of("src/a.ts", source), source)
+
+
+def test_a_file_is_taken_apart_once_however_many_ways_lead_to_it() -> None:
+    """Every name that came to a file later, by another way through an ``index.ts``, had it parsed again: in a large project hundreds of them."""
+    ways = [f"way{n}.ts" for n in range(5)]
+    importers = {"shop.ts": {*ways}, **{way: {"index.ts"} for way in ways}, "index.ts": {"use.ts", *ways}}
+    texts = {way: f"import {{ a }} from './shop'\nexport const b{n} = a\n" for n, way in enumerate(ways)}
+    texts |= {"index.ts": "".join(f"export * from './way{n}'\n" for n in range(5)), "use.ts": "import { b3 } from './index'\nb3()\n"}
+    asked: Counter[str] = Counter()
+
+    def shown(path: str) -> list[ts_shown.Statement]:
+        asked[path] += 1
+        parsed = parse_file(path, texts[path].encode())
+        return ts_shown.statements(parsed.tree, parsed.source)
+
+    def taken(path: str, of: str) -> dict[str, set[str]]:
+        module = f"./{of.removesuffix('.ts')}"
+        names = {"index.ts": {ts_shown.EVERYBODY}, "use.ts": {"b3"}}.get(path, {"a"})
+        return {module: names} if module in texts[path] else {}
+
+    found = ts_shown.readers(
+        {"shop.ts": {"a"}}, importers, taken, lambda path: ts_shown.words(texts[path]), shown, lambda path: frozenset[str]()
+    )
+    assert found >= {*ways, "use.ts"} and max(asked.values()) == 1
+
+
+def test_a_callback_of_the_file_gives_it_no_names() -> None:
+    """``describe("a cart", () => {...})`` binds its names for itself, so nobody sees what is done with them."""
+    source = b"describe('a cart', () => { let cart = open(); beforeEach(() => { cart = open(); cart.total() }) })\n"
+    parsed = parse_file("a.ts", source)
+    assert b"total" not in ts_shown.masked(parsed.tree, parsed.source)
 
 
 def test_a_return_counts_for_the_function_that_it_is_in() -> None:
@@ -233,13 +462,40 @@ def test_what_a_return_tells_counts_however_it_is_written(given: str) -> None:
     assert _digest(text) != _digest(text.replace("a: 1", "a: 2"))
 
 
-def _new_names(before: str, after: str) -> frozenset[str] | None:
+def _changed(before: str, after: str) -> set[str]:
     source = after.encode()
-    return ts_shown.new_names(_digest(before), tree_of("src/a.js", source), source)
+    return set(ts_shown.changed(_digest(before), tree_of("src/a.js", source), source))
 
 
-def test_a_new_name_of_a_script_is_one_that_others_may_use() -> None:
-    assert _new_names("function old() {}\n", "function old() {}\nfunction fresh() {}\n") == {"fresh"}
+@pytest.mark.parametrize(
+    ("before", "after", "names"),
+    [
+        ("function old() {}\n", "function old() {}\nfunction fresh() {}\n", {"fresh"}),
+        (
+            'import { a } from "./b"\nexport function f() { return a() }\n',
+            'import { a, c } from "./b"\nexport function f() { return c() }\n',
+            {"c", "f"},  # its own names are told, too: an importer that names one finds it, exported or not
+        ),
+        ('import { a } from "./b"\nexport const f = a()\n', 'import { a } from "./c"\nexport const f = a()\n', {"a", "f"}),
+        ('import { a, c } from "./b"\nexport { a as x, c }\n', 'import { a } from "./b"\nexport { a as x }\n', {"c"}),
+        ("function own(a) {}\nexport function f() { own(1) }\n", "function own(a, b) {}\nexport function f() { own(1, 2) }\n", {"own"}),
+        (
+            "const own = { a: 1 }\nexport const f = own\nexport const g = 1\n",
+            "const own = { a: 2 }\nexport const f = own\nexport const g = 1\n",
+            {"f", "own"},
+        ),
+        ("export default function f() { return { a: 1 } }\n", "export default function f() { return { a: 2 } }\n", {"default", "f"}),
+        ("export const a = 1\n", 'export const a = 1\nexport * from "./b"\n', {"*"}),
+        ("module.exports = { a: 1 }\n", "module.exports = { a: 2 }\n", {"default", "a"}),
+        (
+            "export let now = 1\nexport function set() { now = 2 }\n",
+            "export let now = 1\nexport function set() { now = 3 }\n",
+            {"now", "set"},
+        ),
+    ],
+)
+def test_the_names_that_an_edit_changes(before: str, after: str, names: set[str]) -> None:
+    assert _changed(before, after) == names
 
 
 @pytest.mark.parametrize(
@@ -251,21 +507,21 @@ def test_a_new_name_of_a_script_is_one_that_others_may_use() -> None:
 )
 def test_a_file_that_becomes_a_module_is_another_one(before: str, after: str) -> None:
     """Without an export, all names of a file can be used by others; the first export hides the rest."""
-    assert _new_names(before, after) is None
+    assert _changed(before, after) == {ts_shown.EVERYBODY}
 
 
 def test_two_functions_that_come_to_stand_on_one_line_count() -> None:
     """Their members are told apart by where they stand."""
     apart = "export function x() {\n  return 1\n}\nexport function y() { return 2 }\n"
-    assert _new_names(apart, apart.replace("return 1", "return 3")) == frozenset()
-    assert _new_names(apart, apart.replace("{\n  return 1\n}", "{ return 1 }")) is None
-    assert _new_names(apart, apart.replace("}\nexport", "} export")) is None
+    assert _changed(apart, apart.replace("return 1", "return 3")) == set()
+    assert _changed(apart, apart.replace("{\n  return 1\n}", "{ return 1 }")) == {"x"}
+    assert _changed(apart, apart.replace("}\nexport", "} export")) == {"y"}
 
 
 @pytest.mark.parametrize("half", ["export function open(): Cart { return foo( }\n", "export class {\n"])
 def test_all_of_a_half_written_file_counts(half: str) -> None:
-    assert _digest(half) == "" and _new_names(half, half) is None
-    assert _new_names("export function open(): Cart { return 1 }\n", half) is None
+    assert _digest(half) == [] and _changed(half, half) == {ts_shown.EVERYBODY}
+    assert _changed("export function open(): Cart { return 1 }\n", half) == {ts_shown.EVERYBODY}
 
 
 @pytest.mark.parametrize(
@@ -448,29 +704,98 @@ COMPONENTS = {
 }
 
 
-@pytest.mark.parametrize("files", [BODIES, SHOP, CALLS, ORACLE, COMPONENTS], ids=["bodies", "shop", "calls", "oracle", "components"])
+def _built(root: Path) -> tuple[KnowledgeGraph, dict[str, Parsed]]:
+    """The graph of TypeScript files before their calls are followed, and the files as they were parsed."""
+    PARSED.clear()  # of the tests before
+    graph = walk_ts_repo(root)
+    graph, symbols = parse_ts_repo(graph, root)
+    return resolve_ts_imports(graph, symbols, root), dict(PARSED)
+
+
+def _links_with(
+    graph: KnowledgeGraph, root: Path, path: str, own: Parsed, others: dict[str, Parsed]
+) -> Counter[tuple[str, str, str, float, str]]:
+    """The links that the tracer finds for one file beside these others."""
+    PARSED.clear()
+    PARSED.update(others)
+    PARSED[path] = own
+    traced = deepcopy(graph)
+    trace_ts_calls(traced, root, changed_files={path})
+    links = Counter((str(e.type), e.source_id, e.target_id, e.confidence, str(e.metadata)) for e in traced.iter_edges())
+    # what is linked later, a request with its address, is noted at the file until then
+    noted = Counter(
+        (str(n.kind), n.id, "", 0.0, str(n.metadata)) for n in traced.iter_nodes() if n.file_path.removeprefix("frontend/") == path
+    )
+    return links + noted
+
+
+def _with_text(path: str, parsed: Parsed, text: bytes) -> Parsed:
+    grammar = path if parsed.code is None else f"src/a.{parsed.code.language}"
+    return parsed._replace(tree=tree_of(grammar, text))
+
+
+PROJECTS = {"bodies": BODIES, "shop": SHOP, "calls": CALLS, "oracle": ORACLE, "components": COMPONENTS}
+
+
+@pytest.mark.parametrize("files", PROJECTS.values(), ids=PROJECTS)
 def test_the_tracer_sees_no_more_of_another_file_than_it_shows(tmp_path: Path, files: dict[str, str]) -> None:
     """A tracer that starts to look into the bodies of other files has to say so in :mod:`pipeline.ts_shown`."""
     root = write_repo(tmp_path / "repo", {path: textwrap.dedent(text) for path, text in files.items()})
-    graph = walk_ts_repo(root)
-    graph, symbols = parse_ts_repo(graph, root)
-    graph = resolve_ts_imports(graph, symbols, root)
-    as_they_are = dict(PARSED)
+    graph, there = _built(root)
+    masked = {path: _with_text(path, parsed, ts_shown.masked(parsed.tree, parsed.source)) for path, parsed in there.items()}
+    assert any(parsed.tree.root_node.text != there[path].tree.root_node.text for path, parsed in masked.items())
+    for path, own in there.items():
+        assert _links_with(graph, root, path, own, masked) == _links_with(graph, root, path, own, there), path
 
-    def with_what_it_shows(path: str, parsed: Parsed) -> Parsed:
-        grammar = path if parsed.code is None else f"src/a.{parsed.code.language}"
-        return parsed._replace(tree=tree_of(grammar, ts_shown.masked(parsed.tree, parsed.source)))
 
-    masked = {path: with_what_it_shows(path, parsed) for path, parsed in as_they_are.items()}
+NAMED_PROJECTS = PROJECTS | {name: {"kinds.ts": KINDS, **files} for name, (files, *_) in LEADS.items()}
 
-    def links(path: str, others: dict[str, Parsed]) -> Counter[tuple[str, str, str, float, str]]:
-        PARSED.clear()
-        PARSED.update(others)
-        PARSED[path] = as_they_are[path]
-        traced = deepcopy(graph)
-        trace_ts_calls(traced, root, changed_files={path})
-        return Counter((e.type, e.source_id, e.target_id, e.confidence, str(e.metadata)) for e in traced.iter_edges())
 
-    assert any(parsed.tree.root_node.text != as_they_are[path].tree.root_node.text for path, parsed in masked.items())
-    for path in as_they_are:
-        assert links(path, masked) == links(path, as_they_are), path
+@pytest.mark.parametrize("files", NAMED_PROJECTS.values(), ids=NAMED_PROJECTS)
+def test_who_is_not_led_to_a_statement_by_a_name_has_the_same_links_without_it(tmp_path: Path, files: dict[str, str]) -> None:
+    """A tracer that finds something in another file by anything but a name that is written has to say so in :mod:`pipeline.ts_shown`."""
+    root = write_repo(tmp_path / "repo", {path: textwrap.dedent(text) for path, text in files.items()})
+    graph, there = _built(root)
+    nodes = {node.file_path: node for node in graph.iter_nodes() if node.kind == "File"}
+    importers: dict[str, set[str]] = {}
+    for edge in graph.iter_edges():
+        if edge.type == "IMPORTS":
+            importers.setdefault(edge.target_id.partition(":")[0], set()).add(edge.source_id.partition(":")[0])
+    shown = {path: ts_shown.statements(p.tree, p.source, component=p.code is not None) for path, p in there.items()}
+    unseen: dict[str, dict[str, list[tuple[int, int]]]] = {path: {} for path in there}  # file -> of another one what it is not led to
+    for path, statements in shown.items():
+        everybody = _all_importers(path, importers)
+        for statement in (each for each in statements if each.place[1]):
+            offers = statement.offers | ts_shown.passed_on(statement.names, statements, unknown=unknown_packages(nodes[path]))
+            seen = everybody
+            if ts_shown.EVERYBODY not in offers:
+                seen = ts_shown.readers(
+                    {path: offers},
+                    importers,
+                    lambda each, of: taken_from(nodes[each], of.removeprefix("frontend/")),
+                    lambda each: ts_shown.words(files[each.removeprefix("frontend/")]),
+                    shown.__getitem__,
+                    lambda each: unknown_packages(nodes[each]),
+                )
+            for other in there.keys() - seen - {path}:
+                unseen[other].setdefault(path, []).append(statement.place)
+    hidden = 0
+    for path, own in there.items():
+        others = dict(there)
+        for other, places in unseen[path].items():
+            text = bytearray(there[other].source)
+            for start, end in places:
+                text[start:end] = re.sub(rb"[^\n]", b" ", text[start:end])
+                hidden += 1
+            others[other] = _with_text(other, there[other], bytes(text))
+        assert _links_with(graph, root, path, own, others) == _links_with(graph, root, path, own, there), path
+    assert hidden
+
+
+def _all_importers(path: str, importers: dict[str, set[str]]) -> set[str]:
+    found, todo = set[str](), [path]
+    while todo:
+        more = importers.get(todo.pop(), set()) - found
+        found |= more
+        todo += more
+    return found - {path}

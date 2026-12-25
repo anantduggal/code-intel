@@ -1816,7 +1816,7 @@ def test_glob_lookup_separates_requesters_and_namespaces() -> None:
     for _ in range(2):
         assert resolver.resolve(other, path, ns="value") is None
         assert resolver.resolve(child, path, ns="type") is None
-        assert resolver.resolve(child, path, macro=True) is None
+        assert resolver.resolve(child, path, macro="!") is None
         assert resolver.resolve(child, path, ns="value") == ("item", item)
 
 

@@ -136,6 +136,6 @@ def test_who_changes_a_method_hears_of_who_runs_it_and_of_who_hands_a_value_over
             runs = {s["name"] for tier in said["tiers"].values() for s in tier if s["kind"] == "Function"}
             hands_over = {s["name"]: line for s in said["needs_only_its_shape"] if s["kind"] == "Function" for (line,) in s["called_at"]}
             found[method] = runs, hands_over
-        surely = impact_data(db, "a.go:Render.Render:Method", depth=1)["tiers"]["will_break"]
+        surely = impact_data(db, "a.go:Render.Render:Method", depth=1)["tiers"]["uses_it"]
     assert found == USERS
     assert {s["name"] for s in surely} == {"write", "value"}
