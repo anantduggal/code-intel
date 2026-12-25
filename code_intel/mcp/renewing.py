@@ -143,7 +143,7 @@ class Connection:
     def __init__(self, command: list[str]) -> None:
         self._command = command
         # who said something (None: the client), and what (None: its end)
-        self._said: queue.SimpleQueue[tuple[_Server | None, bytes | None]] = queue.SimpleQueue()
+        self._said: queue.SimpleQueue[tuple[_Server | None, bytes | None] | _Stopped] = queue.SimpleQueue()
         self._client = _Writer(sys.stdout.buffer)
         self._running: list[_Server] = []
         self._new: _Server | None = None  # one that has its handshake yet to do
@@ -157,37 +157,58 @@ class Connection:
         self._tools: Any = None  # the tools that the client knows
         self._closed = False  # the client asks nothing any more
         self._half_since = 0.0  # when an installation was first seen that is not at its end, with no server there
-        self._stopping = False
 
     def run(self) -> int:
         """Serve until the client goes away or the server ends. Returns the exit code."""
-        for name in ("SIGTERM", "SIGINT", "SIGHUP"):
-            signal.signal(getattr(signal, name), self._signalled)
+        self._hear_signals()
         number = 0
         try:
             self._server = self._start(installed(), _packages())
             threading.Thread(target=self._read, args=(sys.stdin.buffer, None), daemon=True).start()
             code = self._serve()
             self._client.close()
-            self._client.thread.join()
+            threading.Thread(target=self._say_the_end_of, args=(self._client.thread,), daemon=True).start()
+            while self._client.thread.is_alive():
+                self._next()
         except _Stopped as stopped:
             number = stopped.args[0]
             code = 128 + number
-        self._stopping = True
         for server in self._running:
             server.process.send_signal(number or signal.SIGTERM)
         for server in self._running:
             server.end()
         return code
 
-    def _signalled(self, number: int, _frame: object) -> None:
+    def _hear_signals(self) -> None:
         """The first signal ends the connection. Each one after it goes on to the servers: a client can send SIGINT, which a server that is
-        at work does not hear, and then SIGTERM."""
-        if not self._stopping:
-            self._stopping = True
-            raise _Stopped(number)
-        for server in self._running:
-            server.process.send_signal(number)
+        at work does not hear, and then SIGTERM.
+
+        Python runs a handler when the main thread takes its next step. If a signal comes just before that thread falls asleep, nothing wakes
+        it. But the number of each signal is written into this pipe at once, whatever any thread does: so a thread that reads it is told."""
+        comes, goes = os.pipe()
+        os.set_blocking(goes, False)
+        signal.set_wakeup_fd(goes, warn_on_full_buffer=False)
+        for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+            signal.signal(getattr(signal, name), lambda *_: None)  # else the system ends us, and the servers stay
+
+        def hear() -> None:
+            self._said.put(_Stopped(*os.read(comes, 1)))
+            while number := os.read(comes, 1):
+                for server in [*self._running]:
+                    server.process.send_signal(number[0])
+
+        threading.Thread(target=hear, daemon=True).start()
+
+    def _next(self, seconds: float | None = None) -> tuple[_Server | None, bytes | None]:
+        """What is said next. queue.Empty when it takes longer than that."""
+        said = self._said.get(timeout=seconds)
+        if isinstance(said, _Stopped):
+            raise said
+        return said
+
+    def _say_the_end_of(self, thread: threading.Thread) -> None:
+        thread.join()
+        self._said.put((None, None))
 
     def _start(self, program: Installed, packages: int) -> _Server:
         server = _Server(self._command, program, packages)
@@ -226,7 +247,7 @@ class Connection:
                 self._does_not_start()
                 continue
             try:
-                who, line = self._said.get(timeout=left)
+                who, line = self._next(left)
             except queue.Empty:
                 continue
             if who is not None and line is not None:
