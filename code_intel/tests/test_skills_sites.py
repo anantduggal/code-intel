@@ -219,6 +219,42 @@ def test_name_mode_prints_the_line_where_a_symbol_is_handed_on(tmp_path: Path) -
     assert ": 0 code line(s) to decide by reading" in run.output  # the graph has decided it
 
 
+def test_name_mode_prints_every_line_that_calls_or_decorates(tmp_path: Path) -> None:
+    files = {
+        "a.py": "def price(n):\n    return n\n\n\n@price\ndef rate():\n    return price(3)\n",
+        "b.py": "def price(n):\n    return n + 1\n\n\nbest = price(4)\nworst = price(5)\n",
+        "test_b.py": "from b import price\n\n\ndef test_price():\n    assert price(1) == 2\n",
+        "notes.md": "price\n" * 9,
+    }
+    db = built(tmp_path / "repo", files)
+
+    def told(*more: str) -> list[str]:
+        run = CliRunner().invoke(cli, ["sites", "--name", "price", "--db", str(db), "--repo", str(tmp_path / "repo"), *more])
+        assert run.exit_code == 0, run.output
+        return [line.strip() for line in run.output.splitlines()]
+
+    lines = told()
+    at = lines.index("CALLS THE GRAPH RESOLVES, by callee (4)")
+    callees = {lines[at + 1]: lines[at + 2 : at + 4], lines[at + 4]: lines[at + 5 : at + 7]}
+    assert callees == {
+        "-> price (a.py): 2 lines": ["a.py:5  in rate  @price", "a.py:7  in rate  return price(3)"],
+        "-> price (b.py): 2 lines": ["b.py:5  at module level  best = price(4)", "b.py:6  at module level  worst = price(5)"],
+    }
+    # what is not printed is said, and how to see it: nine lines of a page are a sample of eight, and the tests are not asked for
+    assert lines[-1].endswith("1 hit(s) are not listed above: --limit 41 lists them; 2 in tests: --tests lists them.")
+    whole = told("--tests", "--limit", "41")
+    assert whole[-1].endswith("every hit is listed above.") and "test_b.py:5  in test_price [test]  assert price(1) == 2" in whole
+    assert sum(line.startswith("notes.md:") for line in whole) == 9
+
+
+def test_name_mode_says_how_many_lines_a_limit_leaves_out(tmp_path: Path) -> None:
+    db = built(tmp_path / "repo", {"a.py": "def price(n):\n    return n\n\n\none = price(1)\ntwo = price(2)\nthree = price(3)\n"})
+    run = CliRunner().invoke(cli, ["sites", "--name", "price", "--limit", "1", "--db", str(db), "--repo", str(tmp_path / "repo")])
+    assert "-> price (a.py): 3 lines" in run.output and "a.py:5" in run.output and "a.py:6" not in run.output
+    assert "… 2 more (--limit)" in run.output and "2 hit(s) are not listed above: --limit 3 lists them." in run.output
+    assert "every hit is listed above" not in run.output
+
+
 # ------------------------------------------------------------------------------------------------ closed only when settled
 # A use is closed only when the graph or the text settles it; each spec below is a way a use could be closed wrongly.
 
