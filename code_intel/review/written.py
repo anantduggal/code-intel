@@ -18,7 +18,7 @@ from typing import Any
 from tree_sitter import Language, Parser
 
 from pipeline.languages import load_plugins
-from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE, parse_file
 
 
 class Does(StrEnum):
@@ -81,6 +81,33 @@ def does(path: str, source: str, name: str) -> dict[int, set[Does]] | None:
     if not binds or any({Does.BOUND, Does.OTHER} <= what for what in out.values()):
         return {line: {Does.OTHER if one is Does.READ else one for one in what} for line, what in out.items()}
     return out
+
+
+def declared(path: str, source: str, line: int, name: str) -> tuple[frozenset[str], str] | None:
+    """How the first member or function *name* from *line* on of a TypeScript file is declared, apart from its name and its body: the words that stand with it
+    (``private``, ``static``, ``async``, ``get``), and its type parameters, its parameters and what it gives back. A variable has those of the
+    function that it holds."""
+    found: Any = None
+    stack = [parse_file(path, source.encode()).tree.root_node]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children)
+        named = node.child_by_field_name("name")
+        if (
+            named is not None
+            and named.text == name.encode()
+            and named.start_point[0] + 1 >= line
+            and (found is None or node.start_byte < found.start_byte)
+        ):
+            found = node
+    if found is None:
+        return None
+    held = found.child_by_field_name("value")
+    made = held if held is not None and held.child_by_field_name("parameters") is not None else found
+    words = {(c.text or b"").decode() for one in (found, made) for c in one.children if not c.is_named or c.type.endswith("_modifier")}
+    called = [made.child_by_field_name(part) for part in ("type_parameters", "parameters", "return_type")]
+    text = b" ".join(part.text or b"" for part in called if part is not None).decode("utf-8", errors="replace")
+    return frozenset(w for w in words if w.isalpha() or w == "*"), "".join(text.split())
 
 
 def language_of(path: str) -> str:

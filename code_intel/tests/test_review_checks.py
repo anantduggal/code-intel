@@ -1924,6 +1924,43 @@ def test_a_new_unreached_class_is_one_dead_code_finding_with_its_methods(shop):
     assert f.symbol == "shop/orders.py:_Ledger:Class" and f.facts["members"] == 2
 
 
+@pytest.mark.parametrize(
+    ("field", "stays"),
+    [
+        ("create = this.define", True),
+        ("create = made", True),
+        ("create = this.more", False),
+        ("create = this.text", False),
+        ("private create = this.define", False),
+        ("create = 1", False),
+        ("create = [this.define]", False),
+    ],
+)
+def test_a_method_whose_class_still_gives_the_name_by_a_field_that_can_be_called_is_not_gone(git_repo, field, stays):
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    make = "interface Make {\n  (n: number): Shop\n  <T extends Shop>(n: T): Shop\n  <T extends Shop, U = T>(n: T, ...m: U[]): Shop\n}\n"  # no semicolons
+    shop = make + "export function made(n: number) { return n }\nexport class Shop {\n  create(n: number) { return n }\n  more(n: number, m: number) { return n + m }\n  text(n: number): string { return `${n}` }\n}\n"
+    repo.write("src/shop.ts", shop)
+    repo.write("src/use.ts", "import { Shop } from './shop'\nexport const one = (shop: Shop) => shop.create(1)\n")
+    repo.commit("start")
+    repo.write("src/shop.ts", shop.replace("  create(n: number) { return n }\n", f"  define(n: number) {{ return n }}\n  {field}\n"))
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert [e.line for f in findings for e in f.evidence] == ([] if stays else [2])
+
+
+@pytest.mark.parametrize(("above", "stays"), [("", True), ("@property\n    ", False)], ids=["a method", "a property, which is not called"])
+def test_in_python_a_method_can_stay_as_another_name_of_a_method(git_repo, above, stays):
+    repo = git_repo("shop")
+    shop = "class Shop:\n    def create(self):\n        return 1\n\n    def all(self):\n        return 2\n"
+    repo.write("shop.py", shop)
+    repo.write("use.py", "from shop import Shop\n\n\ndef one(shop: Shop):\n    return shop.create()\n")
+    repo.commit("start")
+    repo.write("shop.py", shop.replace("def create(self)", f"{above}def define(self)").replace("    def all", "    create = define\n\n    def all"))
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert [e.line for f in findings for e in f.evidence] == ([] if stays else [5])
+
+
 def test_removed_override_of_an_external_base_is_not_flagged(git_repo):
     repo = git_repo("wrap")
     repo.write("wrap.py", "import textwrap\n\n\nclass Wrapper(textwrap.TextWrapper):\n"
