@@ -68,6 +68,16 @@ def _bare(node: Node | None) -> Node | None:
     return node
 
 
+def _is_nothing(held: Held) -> bool:
+    """Whether a variable has no value then, or is given ``null`` or ``undefined`` as it is written."""
+    value = held.node.child_by_field_name("value") if held.how == "declared" and held.node is not None else held.node
+    return held.how == "nothing" or (held.how in ("declared", "set") and value is not None and _bare_type(value) in ("null", "undefined"))
+
+
+def _bare_type(node: Node) -> str:
+    return bare.type if (bare := _bare(node)) is not None else ""
+
+
 def _is_endless(loop: Node) -> bool:
     """Whether a loop ends only where something leaves it: ``for (;;)``, ``while (true)``."""
     test = loop.child_by_field_name("condition")
@@ -470,9 +480,11 @@ class Flow:
         right = node.child_by_field_name("right")
         state = self._run(left, state)
         after = self._run(right, state)
-        may_stop = _text(node.child_by_field_name("operator")) in ("&&=", "||=", "??=")
+        may_stop = (operator := _text(node.child_by_field_name("operator"))) in ("&&=", "||=", "??=")
         if after is not None and left is not None and left.type == "identifier" and self._binds(left):
             after = self._put(Held("set", right) if may_stop else _CHANGED)
+            if state is not None and operator in ("||=", "??="):  # it keeps only what is something
+                state = frozenset(held for held in state if not _is_nothing(held))
         return _join(state, after) if may_stop else after
 
     def _binary(self, node: Node, state: State) -> State:

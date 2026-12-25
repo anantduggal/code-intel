@@ -72,11 +72,22 @@ def is_set_at(place: Node, words: list[Node], marks: Marks) -> bool:
     *words*: where the variable is named."""
     for word in words:
         asked, says, around = word, {True: True, False: False}, word.parent
+        is_kind = False
+        if around is not None and around.type == "unary_expression" and _operator(around) == "typeof":
+            asked, around, is_kind = around, around.parent, True
         if around is not None and around.type == "binary_expression" and (operator := _operator(around)) in ("!=", "!==", "==", "==="):
-            others = {_text(side) for side in (around.child_by_field_name("left"), around.child_by_field_name("right")) if side != word}
-            if others != {"undefined"} and (others != {"null"} or len(operator) == 3):  # ``undefined !== null`` holds, too
+            other = next(
+                (_text(side) for side in (around.child_by_field_name("left"), around.child_by_field_name("right")) if side != asked), ""
+            )
+            if is_kind and other.strip("'\"") != "undefined":  # ``typeof url === "string"``; what is no text may be set, too
+                says = {operator[0] == "=": True}
+            elif not is_kind and other != "undefined" and (other != "null" or len(operator) == 3):  # ``undefined !== null`` holds, too
                 continue
-            asked, says = around, says if operator[0] == "!" else {True: False, False: True}
+            elif operator[0] == "=":
+                says = {True: False, False: True}
+            asked = around
+        elif is_kind:
+            continue
         if any(region.holds and region.start <= place.start_byte < region.end for region in _regions(asked, says, marks, 0)):
             return True
     return False

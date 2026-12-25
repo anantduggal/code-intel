@@ -24,7 +24,7 @@ Beyond = Callable[[At, "Node", int], str]
 
 NAMES = ("identifier", "shorthand_property_identifier")  # the second one is both key and value: ``{ baseURL }``
 _STANDS_FOR = (*NAMES, "member_expression")
-_MAX_STEPS = 8  # names followed from one to the next: a constant that is another constant's value. The parts of a text do not count
+MAX_STEPS = 8  # names followed from one to the next: a constant that is another constant's value. The parts of a text do not count
 _WHOLE_NUMBER = re.compile(r"0|[1-9]\d{0,14}")  # String(n) gives these as they are written
 _EITHER = {"ternary_expression": ("consequence", "alternative"), "binary_expression": ("left", "right")}
 
@@ -32,7 +32,7 @@ _EITHER = {"ternary_expression": ("consequence", "alternative"), "binary_express
 def text_of(at: At, node: Node | None, declared: Declared[At], beyond: Beyond[At] | None = None, steps: int = 0) -> str:
     """The text an expression gives, with ANY for each part that is computed when the code runs. *beyond*: what else can be read."""
     node = unwrap_expression(node)
-    if node is None or steps > _MAX_STEPS:
+    if node is None or steps > MAX_STEPS:
         return ANY
     if node.type in ("string", "template_string"):
         out, written = "", ""
@@ -68,7 +68,7 @@ def is_text(at: At, node: Node | None, declared: Declared[At], steps: int = 0) -
     """Whether an expression is a text, or a list of them, whatever it gives: ``process.env.API ?? "/api"``. A setting of the environment is one:
     https://nodejs.org/api/process.html#processenv."""
     node = unwrap_expression(node)
-    if node is None or steps > _MAX_STEPS:
+    if node is None or steps > MAX_STEPS:
         return False
     if node.type in ("string", "template_string", "regex"):
         return True
@@ -88,7 +88,7 @@ def is_text(at: At, node: Node | None, declared: Declared[At], steps: int = 0) -
 
 def is_number(at: At, node: Node | None, declared: Declared[At], steps: int = 0) -> bool:
     node = unwrap_expression(node)
-    found = declared(at, node) if node is not None and steps <= _MAX_STEPS and node.type in _STANDS_FOR else None
+    found = declared(at, node) if node is not None and steps <= MAX_STEPS and node.type in _STANDS_FOR else None
     return is_number(*found, declared, steps + 1) if found is not None else node is not None and node.type == "number"
 
 

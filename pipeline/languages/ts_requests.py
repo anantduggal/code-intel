@@ -24,7 +24,7 @@ from pipeline.test_paths import is_test_path
 from pipeline.ts_checks import is_set_at
 from pipeline.ts_modules import is_node_module
 from pipeline.ts_parser import unwrap_expression
-from pipeline.ts_texts import NAMES, constants, is_number, may_have, member, text_of
+from pipeline.ts_texts import MAX_STEPS, NAMES, constants, is_number, may_have, member, text_of
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -77,6 +77,10 @@ _MAX_STEPS = 8  # names followed from one to the next: a constant that is anothe
 
 def _text(node: Node | None) -> str:
     return node.text.decode("utf-8", errors="replace") if node is not None and node.text is not None else ""
+
+
+def _operator(node: Node) -> str:
+    return _text(node.child_by_field_name("operator"))
 
 
 @overload
@@ -332,8 +336,11 @@ class Requests:
         The object of the key comes into *read*."""
         if node.type == "member_expression":
             held = self.declared(m, _unwrap(node.child_by_field_name("object")))
-            is_object = held is not None and held[1].type == "object"
-            return self.ways_of_key(read, held, _text(node.child_by_field_name("property"))) if held is not None and is_object else None
+            if held is None or held[1].type != "object":
+                return None
+            key = _text(node.child_by_field_name("property"))
+            values = self.ways_of_key(read, held, key)
+            return [*values, UNSET] if values and self._may_be_missing(m, node, held, key) else values
         at, name, scope = m, _text(node), self.tr.scope_of(m, node)
         if scope is None:
             bound = self.tr.bind_module_name(m, name)
@@ -374,6 +381,26 @@ class Requests:
         if all(held.how != "nothing" for held in self.tr.variable(m, text, around).at(name) or ()):
             return False
         return not is_set_at(name, self.tr.marks(m).places(text, around), self.tr.marks(m))
+
+    def _may_be_missing(self, m: Module, node: Node, held: tuple[Module, Node], key: str) -> bool:
+        """The same for a key that an object does not begin with, ``const o = {}; if (beta) o.base = "/v2"``, where ``o.base`` is read."""
+        if member(held[1], key) is not None or may_have(held[1], key) or self.is_just_given(m, node, held, key):
+            return False
+        of, marks = _text(node.child_by_field_name("object")), self.tr.marks(m)
+        around = (word.parent for word in (marks.places(of, m.tree.root_node) if of.isidentifier() else ()))
+        same = [one for one in around if one is not None and one.type == "member_expression" and _text(one) == _text(node)]
+        return not is_set_at(node, same, marks)
+
+    def is_just_given(self, m: Module, node: Node, held: tuple[Module, Node], key: str) -> bool:
+        """Whether a statement above a place gives an object the key whenever the code comes there: it stands in a block that the place is in, too."""
+        for at, value in self.changes.given(*held, key):
+            given = value.parent if at is m and value is not None else None
+            statement = given.parent if given is not None and given.type == "assignment_expression" else None
+            block = statement.parent if statement is not None and statement.type == "expression_statement" else None
+            is_above = statement is not None and statement.end_byte <= node.start_byte
+            if is_above and block is not None and block.type in ("statement_block", "program") and node.start_byte < block.end_byte:
+                return True
+        return False
 
     def ways_of_key(self, read: Written, held: tuple[Module, Node], key: str) -> list[OneWay] | None:
         """The same for a key of an object literal."""
@@ -563,25 +590,31 @@ class _OneWay:
 
     def declared(self, m: Module, name: Node) -> tuple[Module, Node] | None:
         value = self._value(m, name)
-        self.asks_for_nothing |= value is UNSET
         return value if not isinstance(value, Unset) else None
 
     def beyond(self, m: Module, node: Node, steps: int) -> str:
         """``url ?? "/api/orders"`` and ``url || "/api/orders"`` where the variable has no value, or none that counts."""
-        operator = _text(node.child_by_field_name("operator")) if node.type == "binary_expression" else ""
-        left = _unwrap(node.child_by_field_name("left")) if operator in ("??", "||") else None
-        if left is None:
+        if _operator(node) in ("??", "||"):
+            text = self._or_nothing(m, node, steps)
+        else:
+            text = None if node.type in (*NAMES, "member_expression") and self._value(m, node) is UNSET else ANY
+        self.asks_for_nothing |= text is None
+        return ANY if text is None else text
+
+    def _or_nothing(self, m: Module, node: Node | None, steps: int) -> str | None:
+        """The text of an expression, None where it is ``undefined`` or ``null``."""
+        node = _unwrap(node)
+        if node is None or steps > MAX_STEPS:
             return ANY
-        value = self._value(m, left) if left.type in (*NAMES, "member_expression") else (m, left)
-        is_nothing = isinstance(value, Unset) or (value is not None and self._requests.is_nothing(value[0], _unwrap(value[1])))
-        text = (
-            text_of(value[0], value[1], self.declared, self.beyond, steps + 1)
-            if value is not None and not isinstance(value, Unset)
-            else ANY
-        )
-        if is_nothing or (operator == "||" and text == ""):
-            return text_of(m, node.child_by_field_name("right"), self.declared, self.beyond, steps + 1)
-        return text
+        if (operator := _operator(node)) in ("??", "||"):
+            left = self._or_nothing(m, node.child_by_field_name("left"), steps + 1)
+            goes_on = left is None or (operator == "||" and left == "")
+            return self._or_nothing(m, node.child_by_field_name("right"), steps + 1) if goes_on else left
+        if node.type in (*NAMES, "member_expression"):
+            value = self._value(m, node)
+            if value is not None:
+                return self._or_nothing(*value, steps + 1) if not isinstance(value, Unset) else None
+        return None if self._requests.is_nothing(m, node) else text_of(m, node, self.declared, self.beyond, steps + 1)
 
 
 class _NamesOfTheTracer:

@@ -187,6 +187,26 @@ AT = "let url\n  if (beta) url = '/v2/items'\n  "
         (AT + "return fetch(url || '/api/items')", 0.6, "api v2"),
         ("return fetch(null ?? '/api/items')", 0.95, "api"),
         (AT + "return bare(url ?? '/api/items')", 0.6, "api v2"),
+        # as a part of a longer text, in its place and over a constant
+        (SET + "return fetch((base || '/api') + '/items')", 0.6, "api v2"),
+        (SET + "return fetch((base ?? '/api') + '/items')", 0.6, "api v2"),
+        (SET + "return bare((base || '/api') + '/items')", 0.6, "api v2"),
+        (SET + "return fetch(`${base ?? '/api'}/items`)", 0.6, "api v2"),
+        (SET + "const at = base || '/api'\n  return fetch(at + '/items')", 0.6, "api v2"),
+        ("const o = {}\n  if (beta) o.base = '/v2'\n  return fetch((o.base || '/api') + '/items')", 0.6, "api v2"),
+        ("const o = {}\n  if (beta) o.base = '/v2'\n  return o.base && fetch((o.base || '/api') + '/items')", 0.95, "v2"),
+        ("const o = {}\n  if (beta) o.base = '/v2'\n  return fetch(o.base + '/items')", 0.95, "v2"),  # ``undefined/items`` is no route
+        ("const o = {}\n  o.base = '/v2'\n  return fetch((o.base || '/api') + '/items')", 0.95, "v2"),
+        ("const o = {}\n  o.base = '/v2'\n  if (beta) return send('/items', { base: o.base })", 0.95, "v2"),
+        ("const o = {}\n  if (beta) o.base = '/v2'\n  return send('/items', { base: o.base })", 0.6, "api v2"),
+        ("const o = {}\n  o.base = '/v2'\n  return send('/items', o)", 0.6, "v2"),
+        # given a value where it had none
+        (SET + "base ??= '/v3'\n  return send('/items', { base })", 0.6, "v2 v3"),
+        (SET + "base ||= '/v3'\n  return send('/items', { base })", 0.6, "v2 v3"),
+        ("let base = null\n  if (beta) base = '/v2'\n  base ??= '/v3'\n  return nullish('/items', { base })", 0.6, "v2 v3"),
+        # one behind the other
+        ("let a, b\n  if (beta) a = '/v3/items'\n  if (more) b = '/v2/items'\n  return fetch(a ?? b ?? '/api/items')", 0.6, "api v2 v3"),
+        ("return fetch(null ?? undefined ?? '/api/items')", 0.95, "api"),
         # a key that is set later, and a loop that may not run
         ("const o = {}\n  if (beta) o.base = '/v2'\n  return send('/items', o)", 0.6, "api v2"),
         ("let base\n  for (const b of beta) base = '/v2'\n  return send('/items', { base })", 0.6, "api v2"),
@@ -202,11 +222,16 @@ AT = "let url\n  if (beta) url = '/v2/items'\n  "
         (SET + "if (base === undefined) return\n  return send('/items', { base })", 0.95, "v2"),
         (SET + "if (base != null) return send('/items', { base })", 0.95, "v2"),
         (SET + "if (base !== null) return send('/items', { base })", 0.6, "api v2"),
+        (SET + "if (typeof base === 'string') return send('/items', { base })", 0.95, "v2"),
+        (SET + "if (typeof base !== 'string') return\n  return send('/items', { base })", 0.95, "v2"),
+        (SET + "if (typeof base !== 'undefined') return send('/items', { base })", 0.95, "v2"),
     ],
 )  # fmt: skip
 def test_a_variable_that_nothing_may_have_set(tmp_path: Path, code: str, sure: float, asked: str) -> None:
     """Each was run in node with and without *beta*, and asks for these."""
-    page = f"import {{ bare, either, get, nullish, second, send, through }} from './send'\nexport function load(beta) {{\n  {code}\n}}\n"
+    page = (
+        f"import {{ bare, either, get, nullish, second, send, through }} from './send'\nexport function load(beta, more) {{\n  {code}\n}}\n"
+    )
     graph = build_graph(tmp_path, {**PACKAGE, "server.ts": ITEMS, "web/send.ts": HANDS, "web/page.ts": page})
     links = [e for e in graph.iter_edges() if e.type == EdgeType.CALLS_ENDPOINT and "web/page.ts" in e.source_id]
     assert {e.target_id: e.confidence for e in links} == {f"endpoint:GET:/{version}/items": sure for version in asked.split()}

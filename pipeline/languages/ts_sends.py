@@ -417,7 +417,7 @@ class _Reader:
                     before = texts.pop(key, None)  # the last one counts, but of two objects that are spread each can have a key
                     texts[key] = text if before is None or key != "*" else ANY
             for key in self._set_later(m, argument):
-                has_none = key not in texts and not may_have(held[1], key)
+                has_none = key not in texts and not may_have(held[1], key) and not self.tr.requests.is_just_given(m, argument, held, key)
                 texts[key] = self.with_later(m, argument, key, self._part("nothing") if has_none else texts.get(key, ""), steps)
             found += [[f"{i}.{key}", self.said(text)] for key, text in texts.items()]
         return found
