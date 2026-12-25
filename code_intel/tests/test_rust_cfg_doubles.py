@@ -309,6 +309,181 @@ mod tests {
     }
 
 
+def test_a_file_that_several_crates_bring_in(tmp_path: Path) -> None:
+    """The file, and each file below it, stands in each of them under the `cfg`s that this one puts on it. What a crate has as its own is
+    built with it; what it has from the library is built without `cfg(test)`, whatever the `cfg` that makes the code that asks a test."""
+    files = {
+        "Cargo.toml": FILES["Cargo.toml"],
+        "src/lib.rs": """\
+pub struct P;
+pub mod one;
+pub mod two;
+#[cfg(not(a))] pub mod util;
+#[cfg(a)] mod imp_a;
+#[cfg(not(a))] mod imp_b;
+#[cfg(a)] pub fn on_a(p: &P) { p.shut() }
+#[cfg(not(a))] pub fn on_b(p: &P) { p.shut() }
+#[cfg(a)] fn help() {}
+#[cfg(not(a))] fn help() {}
+#[cfg(a)] #[path = "deep/mod.rs"] pub mod near;
+pub mod mid;
+#[cfg(a)] pub fn at_one_depth() { near::low::deep() }
+#[cfg(not(a))] pub fn at_the_other() { mid::far::low::deep() }
+#[cfg(not(test))] pub fn real() {}
+#[cfg(not(test))] pub fn now() {}
+#[cfg(test)] pub fn now() {}
+#[cfg(not(all(test, a)))] fn lock() {}
+#[cfg(all(test, a))] fn lock() {}
+pub fn locks() { lock() }
+#[cfg(all(test, a))] fn locks_in_tests() { lock() }
+""",
+        "src/main.rs": """\
+mod util;
+#[cfg(a)] #[path = "one.rs"] mod pick;
+#[cfg(not(a))] #[path = "two.rs"] mod pick;
+#[cfg(a)] fn picks_one() { pick::go() }
+#[cfg(not(a))] fn picks_two() { pick::go() }
+fn main() { pick::go() }
+#[cfg(a)] fn under_a(s: &util::sub::S) { util::sub::deep(); s.held() }
+#[cfg(all(test, unix))]
+mod tests {
+    fn helper() { t::real(); t::now() }
+    #[test] fn of_its_own() { crate::util::mine() }
+    #[cfg(not(a))] #[test] fn of_the_library() { t::util::lent() }
+}
+""",
+        "src/util/mod.rs": """\
+pub mod sub;
+#[cfg(a)] pub fn in_util() { sub::deep() }
+#[cfg(not(test))] pub fn lent() {}
+#[cfg(not(test))] pub fn mine() {}
+#[cfg(test)] pub fn mine() {}
+""",
+        "src/util/sub.rs": "pub fn deep() {}\npub struct S;\nimpl S { pub fn held(&self) {} }\n",
+        "src/one.rs": "pub fn go() {}\n",
+        "src/two.rs": "pub fn go() {}\n",
+        "src/imp_a.rs": "use crate::P;\nimpl P { pub fn shut(&self) { crate::help() } }\n",
+        "src/imp_b.rs": "use crate::P;\nimpl P { pub fn shut(&self) {} }\n",
+        "src/mid.rs": '#[cfg(not(a))] #[path = "deep/mod.rs"] pub mod far;\n',
+        "src/deep/mod.rs": "pub mod low;\n",
+        "src/deep/low.rs": "pub fn deep() {}\n",
+        "tests/first.rs": """\
+#[cfg(a)] mod common;
+#[cfg(a)] impl common::more::Kit { fn open(&self) {} }
+#[cfg(a)] fn opened(kit: &common::more::Kit) { kit.open() }
+#[cfg(a)] #[test] fn one() { common::more::aid() }
+""",
+        "tests/second.rs": """\
+pub struct P;
+fn help() {}
+mod common;
+#[path = "../src/imp_a.rs"] mod imp_a;
+impl common::more::Kit { fn open(&self) {} }
+fn opened(kit: &common::more::Kit) { kit.open() }
+#[cfg(not(a))] #[test] fn two() { common::more::aid() }
+""",
+        "tests/common/mod.rs": "pub mod more;\n",
+        "tests/common/more.rs": "pub fn aid() {}\npub struct Kit;\n",
+    }
+    assert _calls(build_graph(tmp_path, files)) == {
+        "lib:on_a": {"imp_a:P.shut"},
+        "lib:on_b": {"imp_b:P.shut"},
+        "lib:at_one_depth": {"low:deep"},
+        "lib:at_the_other": {"low:deep"},
+        "lib:locks": {"lib:lock*", "lib:lock#2*"},
+        "lib:locks_in_tests": {"lib:lock#2"},
+        "main:picks_one": {"one:go"},
+        "main:picks_two": {"two:go"},
+        "main:main": {"one:go*", "two:go*"},
+        "main:under_a": {"sub:deep", "sub:S.held"},
+        "main:tests.helper": {"lib:real", "lib:now"},
+        "main:tests.of_its_own": {"mod:mine#2"},
+        "main:tests.of_the_library": {"mod:lent"},
+        "mod:in_util": {"sub:deep"},
+        "imp_a:P.shut": {"lib:help"},
+        "first:one": {"more:aid"},
+        "first:opened": {"first:Kit.open"},
+        "second:two": {"more:aid"},
+        "second:opened": {"second:Kit.open"},
+    }
+
+
+def test_a_mod_line_has_its_own_cfgs_and_a_method_the_crates_of_its_type(tmp_path: Path) -> None:
+    """A file that stands somewhere else as well, under another name or in another crate, is not what this name means there."""
+    source = "pub fn go() {}\nimpl crate::P { pub fn sum(&self) {} }\n"
+    files = {
+        "Cargo.toml": FILES["Cargo.toml"],
+        "src/lib.rs": """\
+pub struct P;
+#[cfg(a)] #[path = "fast.rs"] pub mod imp;
+#[cfg(not(a))] #[path = "slow.rs"] pub mod imp;
+#[cfg(all(test, a))] #[path = "slow.rs"] mod slow;
+#[cfg(a)] pub fn under_a() { imp::go() }
+pub fn neutral() { imp::go() }
+#[cfg(a)] pub fn pick() {}
+#[cfg(not(a))] pub fn pick() {}
+pub mod kept;
+#[cfg(a)] impl kept::Kept { pub fn open(&self) {} }
+#[cfg(a)] pub fn opens(k: &kept::Kept) { k.open() }
+""",
+        "src/fast.rs": source,
+        "src/slow.rs": source,
+        "src/kept.rs": "pub struct Kept;\n",
+        "src/main.rs": """\
+mod kept;
+#[cfg(not(a))] impl kept::Kept { pub fn open(&self) {} }
+#[cfg(not(a))] fn opens(k: &kept::Kept) { k.open() }
+fn main() {}
+""",
+        "tests/it.rs": """\
+pub struct P;
+#[path = "../src/slow.rs"] mod slow;
+#[cfg(a)] fn under_a(p: &t::P) { t::imp::go(); p.sum() }
+fn neutral(p: &t::P) { t::imp::go(); p.sum() }
+""",
+        "tests/top/main.rs": "#![cfg(a)]\nmod below;\n#[test] fn t() { below::asks() }\n",
+        "tests/top/below.rs": "pub fn asks() { t::pick() }\n",
+        "tests/a_first.rs": "#[cfg(a)] mod shared;\n",
+        "tests/shared.rs": "#[cfg(not(a))] #[test] fn as_a_crate_of_its_own() { t::pick() }\n",
+    }
+    assert _calls(build_graph(tmp_path, files)) == {
+        "lib:under_a": {"fast:go"},
+        "lib:neutral": {"fast:go*", "slow:go*"},
+        "lib:opens": {"lib:Kept.open"},
+        "main:opens": {"main:Kept.open"},
+        "it:under_a": {"fast:go", "fast:P.sum"},
+        "it:neutral": {"fast:go*", "slow:go*", "fast:P.sum*", "slow:P.sum*"},
+        "main:t": {"below:asks"},
+        "below:asks": {"lib:pick"},
+        "shared:as_a_crate_of_its_own": {"lib:pick#2"},
+    }
+
+
+def test_an_attribute_leads_to_each_macro_that_its_name_is(tmp_path: Path) -> None:
+    """It is asked for by the item that it stands on, and not by the function that was read last."""
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["macros", "app"]\n',
+        "macros/Cargo.toml": '[package]\nname = "macros"\nversion = "0.1.0"\nedition = "2021"\n[lib]\nproc-macro = true\n',
+        "macros/src/lib.rs": """\
+use proc_macro::TokenStream;
+#[proc_macro_attribute]
+pub fn traced(_with: TokenStream, on: TokenStream) -> TokenStream { on }
+""",
+        "app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nmacros = { path = "../macros" }\nother = "1"\n',
+        "app/src/lib.rs": """\
+#[cfg(a)] use other::kept as mark;
+#[cfg(not(a))] use macros::traced as mark;
+#[mark] pub fn neutral() {}
+#[cfg(a)] #[mark] pub fn under_a() {}
+#[cfg(not(a))] #[mark] pub fn under_the_other() {}
+LAST
+""",
+    }
+    for at, last in enumerate(("#[cfg(a)] pub fn last() {}", "#[cfg(not(a))] pub fn last() {}")):
+        now = {**files, "app/src/lib.rs": files["app/src/lib.rs"].replace("LAST", last)}
+        assert _calls(build_graph(tmp_path / str(at), now)) == {"lib:neutral": {"lib:traced"}, "lib:under_the_other": {"lib:traced"}}, last
+
+
 def test_an_impl_belongs_to_the_type_that_is_built_with_it(graph) -> None:
     """The impl stands under the `cfg` of one of the two types that its name means."""
     who = {_short(e.source_id) for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if _short(e.target_id) == "main:Counted"}

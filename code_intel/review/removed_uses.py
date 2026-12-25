@@ -42,7 +42,7 @@ from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blob, read_listed
-from code_intel.review.ts_names import TsFiles, either
+from code_intel.review.ts_names import DEFAULT, TsFiles, either
 from code_intel.review.word_search import lines_naming
 from pipeline.import_resolver import ModuleFiles
 from pipeline.languages import code_that_can_use, load_plugins
@@ -62,6 +62,8 @@ _IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_ge
 
 
 _FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
+#: What the line of a program has that names another file: ``from './card'``, ``import('./card')``, ``require('./card')``.
+_BRINGS = re.compile(r"""(?:\bfrom|\bimport|\brequire)\b.*['"]""")
 #: A line of a longer import or export: ``rate,``, ``LIMIT as MOST, Base)``.
 _ONLY_NAMES = re.compile(r"(?!\s*import\b)[\s\w,(){}]*(?:[#\\].*)?")
 
@@ -235,10 +237,12 @@ def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     wanted = [n for n in named if n not in inner]
     if not wanted:
         return left
-    hits = head.side.lines_with(sorted({n.name for n in wanted}))
+    defaults = {n.id for n in wanted if head.was_the_default(n)}
+    hits = head.side.lines_with(sorted({n.name for n in wanted}.union(*(_imported_as(n.file_path) for n in wanted if n.id in defaults))))
     for n in wanted:
         if asked := head.lost_by(n):
-            uses = {use for one in asked for use in _uses_of(head, one, _related(hits.get(n.name, {}), one, head.text))}
+            there = hits.get(n.name, {}) | (_of_its_default(head, hits, n.file_path) if n.id in defaults else {})
+            uses = {use for one in asked for use in _uses_of(head, one, _related(there, one, head.text))}
             left[n.id] = sorted(uses, key=lambda u: (u.path, u.line))
     return left
 
@@ -274,9 +278,17 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     a *removed* definition of its language had is told with that one (:meth:`_Head._was`)."""
     told = {(n.name, ending) for n in removed if class_id_of(n) is None for ending in code_that_can_use(as_written(n))}
     paths = sorted(f.old_path for f in head.diff.files if f.old_path and _may_lose_an_import(f))
+    defaults = {n.file_path for n in removed if head.was_the_default(n)}  # told with that definition
     gone = [n for path in paths for n in head.passed_on(path) if (n.name, suffix(as_written(n))) not in told]
-    hits = head.lines_with({n.name for n in gone}.union(*(_written_as(n.file_path) for n in gone if n.file_path.endswith(".py"))))
-    found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(hits.get(n.name, {}), n, head.text)))) for n in gone]
+    gone = [n for n in gone if n.name != DEFAULT or n.file_path not in defaults]
+    words = (
+        _imported_as(n.file_path) if n.name == DEFAULT else _written_as(n.file_path)
+        for n in gone
+        if n.name == DEFAULT or n.file_path.endswith(".py")
+    )
+    hits = head.lines_with({n.name for n in gone}.union(*words))
+    there = {n.id: _of_its_default(head, hits, n.file_path) if n.name == DEFAULT else hits.get(n.name, {}) for n in gone}
+    found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(there[n.id], n, head.text)))) for n in gone]
     left = [(n, [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)]) for n, uses in found]
     return [(n, uses) for n, uses in left if uses]
 
@@ -307,6 +319,24 @@ def _who_can_take(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> d
         new = {p for p in beside.keys() & hits.keys() if p in everything or _can_take(gone.name, modules, hits[p].values())}
         out |= {p: hits[p] for p in sorted(new)}
         todo = everything | {p for p in new if (m := head.module(p)) is not None and gone.name in m.bound_in(m.tree)}
+    return out
+
+
+def _imported_as(path: str) -> set[str]:
+    """The words of which an import that leads to this file of TypeScript has one: who imports its default gives that a name of their own.
+    A file named index has the name of its folder, or of the package that it is the front of."""
+    file = PurePosixPath(path)
+    stem = file.name.split(".")[0]
+    return {stem} if stem != "index" else set(file.parts[:-1])
+
+
+def _of_its_default(head: _Head, hits: dict[str, dict[str, dict[int, str]]], path: str) -> dict[str, dict[int, str]]:
+    """The files that can import the default of the file which was at *path*, by the words of :func:`_imported_as`."""
+    out: defaultdict[str, dict[int, str]] = defaultdict(dict)
+    for word in _imported_as(path):
+        for user, lines in hits.get(word, {}).items():
+            if any(_BRINGS.search(text) for text in lines.values()):
+                out[user] |= lines
     return out
 
 
@@ -356,8 +386,10 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     home = head.moved.get(gone.file_path, gone.file_path)
     if suffix(with_ending(home, (gone.metadata or {}).get(LANGUAGE))) in head.ts.extensions:
         had_it = head.had_by_an_export.get(gone.name, frozenset()) if gone.id in head.gone else frozenset[str]()
+        as_default = head.was_the_default(gone)
         return sorted(
-            (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it)), key=lambda u: (u.path, u.line)
+            (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it, as_default=as_default)),
+            key=lambda u: (u.path, u.line),
         )
     if not is_python(gone):
         return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(as_lines(head.text(p)), gone.name, python=False)]
@@ -693,6 +725,10 @@ class _Head:
                     out[gone.name] |= {self.moved.get(path, path)}
         return out
 
+    def was_the_default(self, gone: Node) -> bool:
+        """Whether its file of TypeScript gave the definition *gone* as its default."""
+        return self._was_typescript(gone.file_path) and self.ts.was_the_default(gone, self.side.before(gone.file_path) or "")
+
     def _was_typescript(self, path: str) -> bool:
         """Or JavaScript: the file with this old path, a program without an ending, too."""
         return suffix(path if suffix(path) else as_text_says(path, self.side.before(path) or "")) in self.ts.extensions
@@ -700,9 +736,10 @@ class _Head:
     def passed_on(self, path: str) -> Iterator[Node]:
         """The names that the file with this old path gave without defining them, and does not give now."""
         if self._was_typescript(path):
-            before, language = self.side.before(path), None if suffix(path) else {LANGUAGE: "typescript"}
+            before, language = self.side.before(path), {} if suffix(path) else {LANGUAGE: "typescript"}
             for name, line in self.ts.exported_no_more(self.moved.get(path, path), path, before or ""):
-                yield Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, line, metadata=language)
+                said = language | ({"default_export": True} if name == DEFAULT else {})
+                yield Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, line, metadata=said or None)
         elif (old := self._module_before(path)) is not None:
             here = self._path_now(path)
             now = self.module(here)

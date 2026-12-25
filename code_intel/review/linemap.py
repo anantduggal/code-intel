@@ -102,8 +102,10 @@ def _quote(p: str) -> str:
 
 
 def _unquote(p: str) -> str:
+    """The path that git wrote so. Bytes that are no UTF-8 are written out, ``caf\\xe9.py``: a path goes to terminals, files and models, which
+    take none of these, and no graph has such a file on a Mac. What the change says of it is reviewed from the diff."""
     if p.startswith('"') and p.endswith('"'):
-        p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8")
+        p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8", "backslashreplace")
     return p
 
 

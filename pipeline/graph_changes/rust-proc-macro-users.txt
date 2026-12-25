@@ -1,0 +1,1 @@
+Rust: `name!()`, `#[name]` and `#[derive(Name)]` have a CALLS link to the function of the workspace that is that procedural macro.

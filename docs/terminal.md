@@ -219,6 +219,10 @@ It reports:
   by the links of the graph (Python, TypeScript, JavaScript and Go), and the other places in the code that name it. Those are unproven: another class
   may have a field of that name. None of them is in a tier. Who uses the class
   is likely affected; who builds a Python dataclass or `NamedTuple` will break where its new constructor refuses the old call;
+- **changed values** (a constant or a variable at the top of a file, in TypeScript and JavaScript an exported `const`) whose value or
+  type is another now, who sets it and who reads it by the links of the graph (Python, TypeScript, JavaScript and Go), also through a
+  constant that is made from it (`TIMEOUT = BASE * 2`). The tests that run who reads it are among the tests to run. Where the graph
+  has nobody who reads it, the notes say so, and an `export let` has that note alone;
 - every dependent by tier;
 - **callers outside the diff**: code that depends on the change but that the diff does not touch, which is the part
   a reviewer has not seen, with every line that calls or uses what changed;

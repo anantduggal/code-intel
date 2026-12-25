@@ -274,8 +274,8 @@ def scope_statements(scope: Any) -> list[tuple[Any, bool]]:
     stack = [(c, True) for c in reversed(scope.children)]
     while stack:
         node, top = stack.pop()
-        if node.type in _BRANCHES:
-            stack.extend((c, False) for c in reversed(node.children))
+        if node.type in _BRANCHES:  # its blocks hold statements, and what stands beside them is none: ``if lambda: 1:``
+            stack.extend((c, False) for c in reversed(node.children) if node.type == "block" or c.type in _BRANCHES)
         else:
             out.append((node, top))
     return out

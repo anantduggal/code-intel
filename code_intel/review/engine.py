@@ -193,6 +193,10 @@ def review(
         bsnap, hsnap, built = sb.pair(base_sha, head_sha)
         timings |= built | {"graphs_s": round(time.perf_counter() - t, 3)}  # graphs_s: both sides, built at once
         review_snapshots(bsnap, hsnap, diff, checks=checks, report=report, timings=timings)
+        if refused := sorted({*bsnap.refused, *hsnap.refused}):
+            names = [name.encode(errors="surrogateescape").decode(errors="backslashreplace") for name in refused]
+            report.notes.append(f"not in the graph, this disk cannot hold their names: {some(names, '--format json')}")
+            report.stats["not_on_this_disk"] = names
         if head_sha == WORKTREE and (outside := leads_out(repo, sorted(diff.changed_paths()))):
             report.notes.append(f"not read, {LINKED}: {some(outside, '--format json')}")
             report.stats["not_read"] = outside

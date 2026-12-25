@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,7 +29,8 @@ _SHOWN_GROUP = re.compile(r"^`*(?P<name>.+?)`* \((?P<kind>Community|Process)(?:,
 _CALLED = re.compile(r"\([^()]*\)$")
 #: What a qualified name can have behind the name of the symbol: ``new#2``, one more of that name in the file, and ``err!``, a macro.
 _MARKED = re.compile(r"(?:#\d+|!)$")
-#: The number that the graph gives a type which one file has more than once, one for each system: ``Handle#2.raw``. Nobody writes it.
+#: The number that the graph gives a definition which one file has more than once: ``pick#2``, ``Handle.new#2``, ``Handle#2.raw``. Nobody writes it.
+_NUMBER = re.compile(r"#\d+(?=[.:]|$)")
 _OF_A_VERSION = re.compile(r"#\d+(?=\.)")
 #: Where a path in Rust begins that begins at no name (reference, Path qualifiers).
 _FROM_HERE = frozenset({"", "crate", "self", "super"})
@@ -91,7 +93,7 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if adapter.find_node(q) is not None:
         return Resolution(q)
     groups = _groups(q, symbols)
-    ids = _named(q, adapter, symbols) or in_file(q, adapter, symbols) or by_path(q, adapter)
+    ids = with_versions(q, _named(q, adapter, symbols) or in_file(q, adapter, symbols) or by_path(q, adapter), adapter)
     if not ids:
         fields, whence = fields_meant(q, adapter) if not groups else ([], "")
         if len(fields) == 1:
@@ -103,14 +105,18 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if len(ids) == 1:
         both = fields_beside(q, adapter)
         return Resolution(ids[0], also, [*ids, *both] if both else [])
+    fields = fields_beside(q, adapter) if are_versions(ids) else []
     if symbols is not None and _clear_best(q, ids, symbols):
-        return _resolved_with_alternatives(q, ids, symbols, also)
-    return _listed(q, ids + groups, symbols)
+        best = _resolved_with_alternatives(q, ids, symbols, also)
+        return Resolution(best.node_id, best.message, best.candidates + fields)
+    return _listed(q, ids + fields + groups, symbols)
 
 
 def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
     """The ids of the definitions named ``q``, no File and none of `ASIDE_KINDS`: best first from the symbol index when there is one, else
-    sorted by id from the serving graph or the database."""
+    sorted by id from the serving graph or the database. ``pick#2`` is the one of that number."""
+    if m := re.search(r"#\d+$", q):
+        return [i for i in _named(q[: m.start()], adapter, symbols) if i.rsplit(":", 2)[1].endswith(m[0])]
     if symbols is not None:
         return [i for i in symbols.exact(q) if symbols.entries[i].kind != "File"]
     if isinstance(adapter, ServingGraph):
@@ -118,6 +124,31 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
     left_out = ["File", *(kind.value for kind in ASIDE_KINDS)]
     rows = adapter.query(f"SELECT id FROM CodeNode WHERE name = :q AND kind NOT {among('left_out')} ORDER BY id", {"q": q, "left_out": left_out})
     return [r[0] for r in rows]
+
+
+def with_versions(q: str, ids: list[str], adapter: Any) -> list[str]:
+    """With what a path or a name in a file found in Rust its other versions: a file can define one path twice, mostly under two ``cfg``s, and
+    the graph gives the second a number. A name that has one means that version alone, and a bare name has found them all."""
+    if _NUMBER.search(q) or not ("." in q or ":" in q):
+        return ids
+    here = {_NUMBER.sub("", i): node[1] for i in ids if _is_rust(i) and (node := adapter.find_node(i)) is not None}
+    more = (i for name in sorted(set(here.values())) for i in _named(name, adapter, None) if _NUMBER.sub("", i) in here)
+    return list(dict.fromkeys((*ids, *more)))
+
+
+def are_versions(ids: Collection[str]) -> bool:
+    """Whether these are the versions that one file of Rust has of one path."""
+    return len(ids) > 1 and len({_NUMBER.sub("", i) for i in ids}) == 1 and all(map(_is_rust, ids))
+
+
+def without_number(node_id: str) -> str:
+    """What the id of a definition says after its file, in Rust without the number of the version: ``Handle.new``."""
+    name = node_id.rsplit(":", 2)[1]
+    return _NUMBER.sub("", name) if _is_rust(node_id) else name
+
+
+def _is_rust(node_id: str) -> bool:
+    return node_id.rsplit(":", 2)[0].endswith(".rs")
 
 
 def fields_meant(q: str, adapter: Any) -> tuple[list[str], str]:
@@ -214,7 +245,7 @@ def by_path(q: str, adapter: Any) -> list[str]:
     """The definitions that a path means: ``cart::Price::rate``, as the code writes it or with dots; its first names may be left out. The type
     arguments in a path and the brackets of a call say nothing of which one is meant."""
     q = q.replace(".", "::")
-    if "::" not in q:
+    if "::" not in q and not _NUMBER.search(q):
         return []
     last = q.rpartition("::")[2]
     if written := [i for i in _called(last, adapter) if f"::{_qualified(i, adapter)}".endswith(f"::{q}")]:

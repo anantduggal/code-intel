@@ -66,6 +66,8 @@ _GIVE_THE_APP_BACK = frozenset(
         *("setValidatorCompiler", "setSerializerCompiler", "setSchemaController"),
     }
 )
+#: What Fastify runs around a handler, one function or a list of them: https://fastify.dev/docs/latest/Reference/Routes/#options
+_HOOKS = ("onRequest", "preParsing", "preValidation", "preHandler", "preSerialization", "onSend", "onResponse", "onError")
 _MOUNT = frozenset({"route", "use"})  # the methods that put one app on another, behind a path
 _MAX_PREFIXES = 8  # as for Django include(): bounded, so a mount cycle cannot multiply routes
 
@@ -100,6 +102,9 @@ class _Route:
     handler: Any  # expression node
     middleware: list[Any]
     line: int
+    of_file: str = (
+        ""  # that the handler and the middleware stand in, where it is another one: ``app.route(route)`` with an imported ``route``
+    )
 
 
 @dataclass
@@ -357,11 +362,14 @@ class ExpressPlugin(BaseFrameworkPlugin):
         if app is not None and method in _VERBS and len(call.args) >= 2:
             path = self._path(ctx, fp, scan, line, call.args[0])
             if path is not None:
-                scan.routes[app.holder].append(_Route(_VERBS[method], app.under(path), call.args[-1], call.args[1:-1], line))
+                scan.routes[app.holder].append(_Route(_VERBS[method], app.under(path), *_handler_of(call.args[1:]), line))
             return
         if app is not None and method == "route" and len(call.args) == 1:
-            if call.args[0].type == "object":  # Fastify: app.route({ method, url, handler })
-                self._fastify_route(ctx, fp, scan, app, call.args[0], line)
+            held = ts_index(ctx).value(fp, call.args[0])
+            if (
+                held is not None and held[1].type == "object"
+            ):  # Fastify: app.route({ method, url, handler }), also by the name of a constant
+                self._fastify_route(ctx, fp, scan, app, held, line)
             return
         if method in _VERBS and call.receiver is not None:  # obj.route("/x").get(h).post(h)
             base = tsast.as_call(call.receiver)
@@ -408,19 +416,19 @@ class ExpressPlugin(BaseFrameworkPlugin):
             if app is not None and call.method == "use":
                 scan.middleware.append(arg)
 
-    def _fastify_route(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, app: _App, opts: Any, line: int) -> None:
-        idx = ts_index(ctx)
-        url = self._path(ctx, fp, scan, line, tsast.object_value(opts, "url") or tsast.object_value(opts, "path"))
-        handler = tsast.object_value(opts, "handler")
+    def _fastify_route(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, app: _App, held: tuple[str, Any], line: int) -> None:
+        idx, (at, opts) = ts_index(ctx), held
+        written = tsast.object_value(opts, "url") or tsast.object_value(opts, "path")
+        url = self._path(ctx, fp, scan, line, written) if at == fp else idx.string(at, written)
         mnode = tsast.object_value(opts, "method")
         methods = (
-            [idx.string(fp, mnode)]
+            [idx.string(at, mnode)]
             if mnode is not None and mnode.type != "array"
-            else [idx.string(fp, m) for m in (mnode.named_children if mnode is not None else [])]
+            else [idx.string(at, m) for m in (mnode.named_children if mnode is not None else [])]
         )
         for m in methods:
             if url is not None and m:
-                scan.routes[app.holder].append(_Route(m.upper(), app.under(url), handler, [], line))
+                scan.routes[app.holder].append(_Route(m.upper(), app.under(url), *_handler_of([opts]), line, at))
 
     def _function_param(self, ctx: FrameworkCtx, fp: str, callee: Any, argi: int) -> tuple[str, str] | None:
         """(file, parameter name) of the function *callee* names, for its argument at *argi*."""
@@ -537,7 +545,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
                     for r in rlist:
                         # router.get("/") under app.use("/orders", router) serves /orders
                         full = (prefix if r.path in ("/", "") else routes.join(prefix, r.path)) if prefix else r.path
-                        handler = idx.handler(fp, r.handler)
+                        handler = idx.handler(r.of_file or fp, r.handler)
                         meta: dict[str, object] = {"raw_path": full, "router": obj.partition("#")[0]}
                         if unknown:
                             meta["prefix_dynamic"] = True
@@ -564,12 +572,27 @@ class ExpressPlugin(BaseFrameworkPlugin):
         roots: dict[str, str] = {}
         idx = ts_index(ctx)
         for fp, scan in self._scans(ctx).items():
-            exprs = list(scan.middleware) + [m for rl in scan.routes.values() for r in rl for m in r.middleware]
-            for expr in exprs:
-                node = idx.handler(fp, expr)
+            exprs = [(fp, m) for m in scan.middleware] + [
+                (r.of_file or fp, m) for rl in scan.routes.values() for r in rl for m in r.middleware
+            ]
+            for at, expr in exprs:
+                node = idx.handler(at, expr)
                 if node is not None:
                     roots.setdefault(node.id, f"alive_framework: {self.id}: middleware")
         return roots
+
+
+def _handler_of(given: list[Any]) -> tuple[Any, list[Any]]:
+    """What a route gets behind its path: the handler, and what runs around it. Fastify takes both in an object, too:
+    ``app.get("/x", { preHandler: [signedIn], handler: list })`` (https://fastify.dev/docs/latest/Reference/Routes/)."""
+    options = [arg for arg in given if arg.type == "object"]
+    hooks = [hook for one in options for name in _HOOKS if (hook := tsast.object_value(one, name)) is not None]
+    around = [each for hook in hooks for each in (hook.named_children if hook.type == "array" else [hook])]
+    last = given[-1]
+    return tsast.object_value(last, "handler") if last.type == "object" else last, [
+        *(arg for arg in given[:-1] if arg.type != "object"),
+        *around,
+    ]
 
 
 def _given_back(scan: _FileScan, expr: Any) -> Any:

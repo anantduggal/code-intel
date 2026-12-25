@@ -40,10 +40,8 @@ def copied_places(repo_path: Path) -> dict[str, set[str]]:
     out: dict[str, set[str]] = defaultdict(set)
     project_files = _Files(files)
     for dockerfile in dockerfiles:
-        path = repo_path / dockerfile
-        if not repo_files.is_file(repo_path, path):
-            continue
-        for sources, image_path, is_folder, project in _copies(repo_files.read_text(repo_path, path, errors="replace")):
+        file_of_it = repo_files.settings(repo_path, repo_path / dockerfile, most=None)
+        for sources, image_path, is_folder, project in file_of_it.ask(_all_copies) if file_of_it is not None else ():
             place = posixpath.relpath(image_path, project)
             if place.startswith(".."):
                 continue
@@ -107,6 +105,11 @@ def _placed(sources: list[str], place: str, is_folder: bool, files: _Files) -> I
             continue
         for file, below in files.copied(source):
             yield file, posixpath.normpath(posixpath.join(place, below or posixpath.basename(file)) if below or is_folder else place)
+
+
+@repo_files.asks
+def _all_copies(text: str) -> list[tuple[list[str], str, bool, str]]:
+    return list(_copies(text))
 
 
 def _copies(text: str) -> Iterator[tuple[list[str], str, bool, str]]:

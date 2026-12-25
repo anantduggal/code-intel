@@ -27,7 +27,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `CONTAINS`, `DEFINES` | folder → file → symbol; class → method; def → a def nested in it (`outer.inner`) |
 | `IMPORTS` | file → file or external module |
 | `CALLS` | caller → callee, with a resolution tier and the call line |
-| `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
+| `EXTENDS`, `IMPLEMENTS` | subclass → base (of a Python class with several, `metadata.place` counts them in their order); class → protocol or interface |
 | `USES_TYPE` | symbol → type used in its annotations |
 | `READS`, `WRITES` | who takes the value of a field or of a `Variable`, and who sets one, a constant of Python or a package variable of Go, with every line and the value as written. `callers`, `impact` and `context` of a field and the [explorer](explorer.md) show them; search and dead code leave them and `Field` out |
 | `ROUTES_TO` | endpoint → handler |

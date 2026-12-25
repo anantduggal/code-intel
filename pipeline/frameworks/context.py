@@ -15,12 +15,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.models import Node
 from pipeline import repo_files
 from pipeline.frameworks.pynotes import PyFile
 from pipeline.languages.of_file import LANGUAGE, as_text_says
 from pipeline.of_tests import FilesOfTests
+from pipeline.py_fixtures import FIXTURE
 from pipeline.source import read_source
 from pipeline.ts_components import code_of
 
@@ -278,6 +279,30 @@ class FrameworkCtx:
         for edge in self.graph.iter_edges():
             if edge.type in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS):
                 out[edge.source_id].append(edge.target_id)
+        return out
+
+    def calls_to(self, node_id: str) -> dict[str, set[int]]:
+        """The lines of each file with a call of a function, by its links."""
+        return self._calls.get(node_id, {})
+
+    def fixtures_of(self, node_id: str) -> list[Node]:
+        """The fixtures that pytest runs for a test or for a fixture."""
+        return self._fixtures.get(node_id, [])
+
+    @cached_property
+    def _fixtures(self) -> dict[str, list[Node]]:
+        out: dict[str, list[Node]] = defaultdict(list)
+        for edge in self.graph.get_edges(EdgeType.CALLS):
+            if (edge.metadata or {}).get("resolution_tier") == FIXTURE and (node := self.graph.get_node(edge.target_id)) is not None:
+                out[edge.source_id].append(node)
+        return out
+
+    @cached_property
+    def _calls(self) -> dict[str, dict[str, set[int]]]:
+        out: dict[str, dict[str, set[int]]] = defaultdict(dict)
+        for edge in self.graph.get_edges(EdgeType.CALLS):
+            if (node := self.graph.get_node(edge.source_id)) is not None:
+                out[edge.target_id].setdefault(node.file_path, set()).update(place[0] for place in places_of(edge.metadata))
         return out
 
     def _in_repo_bases(self, cls: Node, name: str, written: str) -> list[Node]:

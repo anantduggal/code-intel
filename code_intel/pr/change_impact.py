@@ -30,8 +30,9 @@ from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.pr.verdict import USES_IT, Judge, Verdict
 from code_intel.review.made_constructor import Constructors, changed_constructors
 from code_intel.review.removed_uses import is_dunder, unnoticed
-from code_intel.review.touched import range_diff, touched_symbols
-from pipeline.languages.of_file import is_python
+from code_intel.review.touched import not_followed, range_diff, touched_symbols
+from pipeline.languages.of_file import is_python, suffix
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 
 @dataclass
@@ -44,7 +45,7 @@ class Change:
     removed: RemovedImpact
     files: int  # how many the diff touches
     notes: list[str]  # what of the diff the symbols do not show
-    fields: list[dict[str, Any]] = field(default_factory=list)  # each changed field and the places that name it
+    fields: list[dict[str, Any]] = field(default_factory=list)  # each changed field, or value of a file, and the places that name it
     alone: set[str] = field(default_factory=set)  # the classes of which only fields changed
     constructors: Constructors | None = None  # those that Python makes from a changed field
     judge: Judge | None = None  # who of the direct users breaks
@@ -76,7 +77,7 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
         c["callers"] = callers.get(c["id"], 0)
     unseen = unnoticed(adapter, root, diff, {t.node.id: t.dropped for t in symbols})
     code = [c for c in changed if c["change"] != "text" and c["id"] not in unseen]
-    fields = changed_fields(adapter, root, diff, symbols, {c["id"] for c in changed})
+    fields = changed_fields(adapter, root, diff, symbols, {c["id"] for c in changed}, touched.values, touched.new_values)
     alone = {t.node.id for t in symbols if t.only_fields}
     with_fields = [t.node.id for t in symbols if t.fields and is_python(t.node)]
     made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None
@@ -84,7 +85,11 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     lost = lost_by_bases(bases, symbols)
     removed = removed_impact(adapter, repo, diff, touched.removed, lost)
     judge = Judge(adapter, {t.node.id: t for t in symbols}, root, diff, bases)
-    return Change(changed, code, removed, len(diff.files), touched.notes, fields, alone, made, judge, lost.base_of)
+    # The graph has no link from who takes the type of a constant (``typeof LIMIT`` in TypeScript): who is known to read one is not all.
+    of_file = [f for f in fields if not f["class"]]
+    unread = [f["file_path"] for f in of_file if suffix(f["file_path"]) in _TS_EXTENSIONS or not (f["set_at"] or f["read_at"])]
+    notes = [*touched.notes, *not_followed(list(dict.fromkeys([*touched.loose, *unread])))]
+    return Change(changed, code, removed, len(diff.files), notes, fields, alone, made, judge, lost.base_of)
 
 
 def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
@@ -117,7 +122,9 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
         row = {k: v for k, v in user.items() if k != "uses"}
         for gone, sure in sorted(user["uses"].items()):
             base = change.from_base.get(gone)
-            why = f"it came from `{base}`, which is no base of it any more" if base is not None else "it is gone"
+            why = "it is gone" if base is None else "another of its bases answers now"
+            if base:
+                why = f"it came from `{base}`, which is no base of it any more"
             tier, is_open = _classify_tier(sure, sure), False
             if tier == _TIER_USES_IT:
                 tier = _TIER_WILL_BREAK

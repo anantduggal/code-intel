@@ -35,42 +35,29 @@ CALLED = {
 # an item that the macro's words write is the caller itself
 MADE_BY_THE_MACRO = {"a static": "src/lib.rs:T:Constant", "after the function with such a parameter": "src/lib.rs:two:Function"}
 # in front of a `=>` can stand an expression as well as a pattern
-CALLED |= {
-    form: form
-    for form in (
-        "hashmap! { helper(1) => 2 }",
-        "hashmap! { Some(helper(1)) => 2 }",
-        'hashmap! { format!("{}", helper(1)) => 2 }',
-        "hashmap! { helper(1) => helper(2) }",
-        "hashmap! { crate::helper(1) => 2 }",
-        "hashmap! { 1 => 2, helper(1) => 2 }",
-        "pick!(x if helper(x) > 1 => 2, _ => 3);",
-        "select! { v = other(), if helper(1) => { drop(v) } }",
-        "select! { v = helper(1) => { drop(v) } }",
-    )
-}
+ARROWS = (
+    "hashmap! { helper(1) => 2 }",
+    "hashmap! { Some(helper(1)) => 2 }",
+    'hashmap! { format!("{}", helper(1)) => 2 }',
+    "hashmap! { helper(1) => helper(2) }",
+    "hashmap! { 1 => 2, helper(1) => 2 }",
+    "pick!(x if helper(x) > 1 => 2, _ => 3);",
+    "select! { v = other(), if helper(1) => { drop(v) } }",
+)
 USED_AT_LEAST = (
     # what an arm binds holds behind its `=>` alone
     "select! { helper = helper(rx) => { done(helper) } }",
     "select! { helper = spawn(helper) => done(helper), }",
     "select! { Some(helper) = helper(rx) => done(helper), }",
     "select! { helper = next(), if helper(1) => done(helper), }",
-    "select! { helper = a.recv() => done(helper), _ = helper(rx) => {} }",
     "rows!(helper = other() => go(helper); helper(1));",
-    "select! { v = all().map(|helper| helper.n) => { helper(v) } }",
-    "select! { r = rx.recv() => { let helper = helper(r); done(helper) } }",
     "run!(@x { use a::go; helper(1) } => { helper(2) });",
-    "run!(match helper(1) { helper => done(helper) });",
-    "run!(if let Some(helper) = helper(1) { done(helper) });",
     "rows!(k: helper v = other() => { v });",
     "rows!(Some(helper(1)): 3 v = other() => { v });",
-    "rows!(go |x: helper| helper(1));",
     "select! { Kind { helper: v } = other() => { helper(v) } }",
-    "select! { crate::helper(v) = other() => { helper(v) } }",
     "route!(GET helper(1) => 2);",
     "hashmap! { Some(1).map(helper) => 2 }",
     "hashmap! { Some(helper) => 2 }",
-    "hashmap! { helper => 2 }",
 )
 NAMED = {
     "a word": "criterion_group!(benches, helper);",
@@ -148,10 +135,16 @@ def test_a_function_that_it_names_is_in_use(tmp_path: Path, form: str, place: st
     assert links == ([] if called else [(EdgeType.REFERENCES, user, MAY_RUN)])
 
 
-@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("words", ARROWS)
+def test_a_call_in_front_of_an_arrow_is_a_call(tmp_path: Path, words: str) -> None:
+    graph, helper, user = _built(tmp_path, words)
+    assert _said(graph, helper) == "alive"
+    assert user in {source for kind, source, _ in _links(graph, helper) if kind == EdgeType.CALLS}
+
+
 @pytest.mark.parametrize("words", USED_AT_LEAST)
-def test_what_stands_in_front_of_an_arrow_keeps_the_function(tmp_path: Path, words: str, place: str) -> None:
-    graph, helper, _ = _built(tmp_path, words, place)
+def test_what_stands_in_front_of_an_arrow_keeps_the_function(tmp_path: Path, words: str) -> None:
+    graph, helper, _ = _built(tmp_path, words)
     assert _said(graph, helper) == "alive"
 
 

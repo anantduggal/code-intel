@@ -193,6 +193,10 @@ class PyIndex:
                 return self._name_value(mf, imp.attr, depth - 1)
         return None
 
+    def module_value(self, file_path: str, name: str) -> Said:
+        """What a module-level name is given in its own file."""
+        return self._values(file_path).get(name)
+
     def const_str(self, file_path: str, said: Said, depth: int = 4) -> str | None:
         """The string a simple expression (:func:`pynotes.said`) always evaluates to: literals, f-strings and ``+`` of them, module
         constants (also imported ones), ``module.CONST`` and ``settings.ATTR`` where ``settings = Settings()`` and

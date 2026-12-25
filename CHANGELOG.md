@@ -105,6 +105,34 @@
   build again.
 
 ### Added
+- **Rust: a method that a type has only through `impl<T: Named> Tag for T` has its callers.** `orange.tag()` had no link, so `callers tag` said that
+  nobody calls it. Now it leads to that impl where the trait is in scope and the type meets the bounds, by the project's own impls and derives;
+  where nobody here can say that (a type of another crate as a `Future`), the call is a possible one.
+- **A handler that stands in an object is a function of its own.** `app.route({ method: "GET", url: "/orders", handler: async (req) => load(req.id) })`
+  is how Fastify's documentation declares a route, and `callers load` named the file. It names the handler now, and the route leads to it: also for
+  `handler(req) { ... }`, `{ handler }`, `app.get("/orders", { handler })` and `const route = { ... }; app.route(route)`. So does
+  `register({ name: "loadScene", perform: () => ... })` in a project of any kind, where a text beside the function says what it is for.
+  Existing graphs are rebuilt once.
+- **Rust: `callers` and `impact` of a procedural macro name who uses it.** In a workspace with a crate of macros nobody was linked to `#[proc_macro]`,
+  `#[proc_macro_attribute]` and `#[proc_macro_derive(Show)]` functions. Now `seven!()`, `#[traced]` and `#[derive(Show)]` lead to them with their
+  line, by a path, a `use`, a glob, another name, and through the crates that hand them on.
+- **A changed constant names who reads it, in Python, TypeScript, JavaScript and Go.** You change a limit, a timeout or a table at
+  the top of a file, and `diff-impact`, the MCP tool and the explorer now say where its value is read, in the
+  files that your diff does not touch, too: `conf.py:BASE changed: read at conf.py:2, pay.py:6, pay.py:10 (through TIMEOUT)`.
+  Before, they said "code outside every function and class changed; what reads it is not followed".
+  - A constant that is made from the changed one is followed: with `TIMEOUT = BASE * 2`, who reads `TIMEOUT` is named too. (Not yet through `A, B = BASE * 2, 1` and
+    `A += BASE`: the place itself is named.)
+  - The comment on a pull request says how many values changed, at how many places they are used, and which are new since its last
+    report. The tests that run who reads them stand among the tests to run.
+  - In Go, a constant that repeats the one above it, or counts with `iota`, changes with it, though its own line did not.
+  - A file gets a constant of its own over one that it gave on, or in Go one moves to another file and has another value now: it
+    is named as `added` where a line that you did not touch reads it.
+  - Other quotes, brackets or line breaks, and a comment on its line, are no change of a value (in Go and Rust another kind of text is one,
+    `` `a` `` for `"a"`, and in C a comment behind a `#define`). Text in a JSX element is compared as it stands.
+  - A constant of Rust and a `#define` of C are named with their change as well, and the old sentence stays beside them until the graph knows
+    who reads them.
+  - The old sentence also stays for a line that holds more than such a value: the body of a loop, `DEBUG = app.debug = False`.
+  - In TypeScript and JavaScript the old sentence stays beside the answer: who takes the type of a constant (`typeof LIMIT`) has no link yet.
 - **Rust: whoever hands a function over has a link to it.** `app.add_systems(Update, (first, second).chain())`, `.map(Shape::area)`,
   `Hold { run }` or a `static` table of functions named a function, and `callers` and `impact` of it said that nobody uses it. Now they
   name who hands it over, with the line. The link holds each line and column in the order of the source, so `(first, second)` and
@@ -410,6 +438,57 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A new function that only has the name of a deleted one is not told as still using its methods.** A file with `createWSContext(ws)` was deleted and
+  another package got a function of that name; its `socket.close()`, on a socket of the browser, was told as a call of the removed `close`.
+- **Python: `if lambda: ...:` at the top level of a file no longer ends the whole build.** A lambda without parentheses as the condition of an `if`, `elif` or `while`, or as what a `for`, a `match` or an
+  `except` takes, was read as a statement of the module and asked for its name, and the project got no graph at all.
+- **A function that you rename to `_key`, with a new `key` in front of it, is not told as broken.** A review said that the helper inside it was
+  removed and still called: it looked for the call in the new function that has the old name. Each line is asked by the function it stands in now.
+- **Rust: a call inside a macro at the top of a file no longer ends the whole build.** `once!(SUM, Price(1).total())`, where two traits
+  have a method `total`, stands in no function. Since the change that finds the method which Rust runs, its search asked for that
+  function's own trait, and the project got no graph at all. The call has its link now, as one in a function has.
+- **A review by the `claude` program says when its answer was cut.** An answer that reached the model's limit just behind an issue was read as a whole
+  one, with the issues that came by then and no word of the rest. It ends with "the review reached its output token limit" now, as with an API key.
+- **The first TypeScript of a project is in the graph before you commit it.** In a project without any, a new `price.ts`, `price.js`, `Price.vue` or program of
+  Node.js was left out of every answer, and `build --incremental` said that nothing had changed, until the file was committed or something else was edited.
+- **`impact` in Go no longer names the address of a package, or a comment of an assembler file, as a line that may use your function.** For a method `sort`
+  the text `"example.com/kit/sort"` counted, and so did each comment in a `.s` file that has the word, so an answer that had every user was not whole.
+- **A model's answer that lacks only its last bracket is read.** A review ended with "the model's answer cannot be read" and lost all that it said. The same
+  reader takes the answers about a fix, about what the author accepts and of the model that checks: a backslash that JSON does not know cost the first
+  two their whole answer.
+- **A review no longer names a line that uses another definition of the same name.** A class lost its method `createMiddleware`, and each call of the
+  function `createMiddleware` beside it was told as a use that will fail. A line that the graph of the old side already leads to another definition
+  is no lost use.
+- **Rust: a type, a function or a method that one file has twice, for two systems, is answered with both.** With `#[cfg(unix)] fn pick()` beside
+  `#[cfg(windows)] fn pick()`, `impact crate::pick` named the users of the first alone and said that this was all. `callers`, `impact` and
+  `context` now show each version with its own file, line and users, and `pick#2` means the second alone.
+- **Rust: of several methods with one name, a call leads to the one that Rust runs.** It went to the first in the file: `Boxed::make()` to a trait's `make` beside
+  the type's own, `b.mark()` to `mark(&mut self)` where a trait's `mark(&self)` runs, a `Cache<u16>` to the method of `impl Cache<u8>`, `bag.put(at, key)` to
+  the first `impl Put<..>` whatever `key` is, and a call to a trait that is not in scope, as `waker.wake()` to a project's trait for `Waker`. Where the code does
+  not say which one it is, each is a possible call.
+- A FastAPI or Flask route on a router class of your own (`class AdminRouter(APIRouter)`) has its whole address now, with the prefix that the
+  class hands on; so has one on an app that a function is given. Where the beginning cannot be known, the route says so. Before, such a route
+  stood in the graph at an address that no client asks for, and the pages that call it had no link to it.
+- **A default export that a change takes away is told, with every file that imports it.** `export default function Card` became `export function Card`: each
+  `import Card from './Card'` failed, and `review` and `diff-impact` said nothing, for the function was still there. Whatever name a file gives to the default
+  that it imports, its lines are named now, and `export { default as Card } from './Card'` too.
+- **A React component that you wrap is not told as gone.** After `const Card = observer(...)` with the same `export default Card`, a review
+  said that each file with `import Card from "./card"` will fail. A default import is followed to what is the default of that file now, also where
+  that has another name, none, or comes from another file. Where nothing is the default any more, each use is told as before.
+- **A method that a class still gives by a field is not told as gone.** After `createMiddleware = this.defineMiddleware`, the old name kept for its callers,
+  a review said that each call of `factory.createMiddleware()` will fail. The same in Python for `create = define`. The other
+  method has to be declared as the old one was, and the field may not be more private.
+- **A review no longer ends at a file whose name is no UTF-8.** An old test file can have such a name. On a Mac, whose disk cannot hold it,
+  the review stopped with "Illegal byte sequence"; where the change itself touched the file, it stopped on every system. On a Mac that file
+  alone is left out now, as by git's own checkout, and is named; what the change says of it is reviewed.
+- **A question no longer undoes the options of a build that ran beside it.** A command or an agent that asked while `code-intel build
+  --exclude vendored/` ran could build over that graph right after it, with the options of the one before: the excluded files were back
+  until the next build. A question looks at the graph again now when another build has published one.
+- **Of several base classes the one that answers is asked.** `class Cart(First, Log)` loses its own `log()`: `diff-impact` read the call
+  against `Log.log` where `First` stands for another class (`from shop import A as First`, or `First = A`), and said "will break" of a call
+  that fits. And a base that comes before the others, or two that change places, let another method answer, and nobody was told: such a call
+  is read against that method now. The graph knows the order: the link from a Python class with several bases to each of them says which
+  one it is.
 - **Rust: a build no longer ends at a `cfg` with about 500 options or more.** Whether two `cfg`s hold together was worked out one option inside the
   other, as deep as there are options, and Python stops that at a limit.
 - **A server for other machines goes on leaving out what its graph leaves out.** With a change that you hide from git, a server that was
@@ -1596,6 +1675,34 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Beside Rust or C, a new version number, a comment or a workflow step that starts no script makes no question wait.** An edit of a
+  settings file has the graph updated, about 7 seconds in a project of our own size, only where it tells the graph something new.
+  Existing graphs are rebuilt once.
+- For contributors: the test of what an update does to links begins with an update that reads only the calling files, and has two stories in which
+  the calling file itself is edited: its own branches, and a call that it gets.
+- **A file with thousands of functions no longer slows down the search for unused code.** For each line that reads a name, all functions of the file
+  were gone through to find the one around it. Now its lines and functions are gone through once, together.
+- **The README and the docs name every language in their first lines.** They left Rust out, and C, C++ and Kotlin stood there as "and more".
+- **`impact` names every line of a direct user.** It named the first ten and then said "... (23 places)", but whoever changes the function has to edit each of them. A
+  file of tests that uses the symbol outside of a named test, as in TypeScript, stood there by its name alone: it has its lines now, too. In a long answer the rows come
+  first, then the lines of the program, then those of the tests, and what has no room is told with the command that has it.
+- **The first answer after an edit comes a little sooner.** Such a question asked git three times for the list of all files, and looked at each
+  file as often: to compare the graph with them, to look for an older graph that fits, and to update. Now it hands on what it has seen.
+- Tests only: the forms that a Rust macro can have in front of an arrow (`hashmap! { helper(1) => 2 }`) are tested at the
+  top of a file alone, no longer in a function as well, and the ten that were right before the cure they came with are gone.
+- **`impact` answers sooner for a name that is a common word in a large data file.** For `url` and `search`, which stand 97,000 and 48,000 times in one file,
+  a fifth and two fifths of the time of the processor went into three questions asked of each place at more than they cost.
+- **`impact` names a line of settings, a script or a page only where it may use the symbol, and counts the others.** For a function `set` it named each
+  `set -e` of the shell, and for `test` each job `test:` of a workflow, so the answer was never whole. Now a line is counted, not named, where its form
+  shows another meaning: a command of its own, a key, a comment, a part of a path, of an option or of a longer word. The answer says how many there are and
+  gives the command that lists them, for whoever renames or deletes the symbol: `code-intel sites --name set --beside`. Every other form is named:
+  `lib:duty`, `on_pay: add_item`, `uv run invoke lint`, `gulp styles`, `<hook>add_item</hook>`. And every file that has a name is looked at: the answer
+  stopped after 200 files, and could not be whole for a name that stands in more. Only a name with more than 150 open lines of code, for which no answer
+  is whole, has the lines of further files counted, with the command that judges them. In a file over 2 MB each place of a name on a line counts, not the first.
+- **After an edit of something that a TypeScript file exports fewer files are read again.** An update read whoever imports the file, directly or
+  through others, if the file showed anything else than before. Now only those to whom a name of the edited statement leads: another prop type
+  is nothing to who imports a helper from the same file.
+  - Your next build builds the graph once in full.
 - **"Will break" is said only where something breaks, with the reason.** You change the inside of a function, and `diff-impact`, the pull
   request report, the MCP tool and the explorer marked everybody who calls it "will break". They look at what became of the
   declaration now, and read each call as it stands after the change:
