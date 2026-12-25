@@ -67,7 +67,14 @@ FORMS: dict[str, dict[str, tuple[str, str | dict[str, str]]]] = {
             TS + "let H: unknown\nexport function a(s: typeof shop) {\n  const all = ({ H } = s) // HANDED\n  return 1\n}\n"
             "export const b = () => wrap(H)\n",
         ),
-        "a_wrapped_one_is_run": ("G", TS + "const one = wrap(G) // HANDED\nexport function a() {\n  one.reset()\n}\n"),
+        "a_wrapped_one_is_run": ("G", TS + "const one = wrap(G) // HANDED\nexport function a() {\n  one.reset() // HANDED\n}\n"),
+        "one_is_run_beside_another_line": (
+            "C",
+            {
+                "send.ts": "import { C } from './lib'\nconst up = new C()\nexport function send(res: unknown) {\n  up.pipe(res) // HANDED\n}\n",
+                "kinds.ts": "import { C } from './lib'\nexport const kinds = { one: C } // HANDED\n",
+            },
+        ),
         "beside_another_word": ("F", TS + OUT + "const later = go(() => F(1))\nexport const a = { F: later } // HANDED\n"),
         "what_a_library_made_of_it": (
             "F",
@@ -81,7 +88,7 @@ FORMS: dict[str, dict[str, tuple[str, str | dict[str, str]]]] = {
         "an_element": ("F", "import { F } from './lib'\n" + OUT + "export const a = go([{ path: '/', element: <F /> }]) // HANDED\n"),
         "an_element_of_a_wrapped_one": (
             "F",
-            "import { F } from './lib'\n" + OUT + "const One = go(F) // HANDED\nexport const a = () => <One />\n",
+            "import { F } from './lib'\n" + OUT + "const One = go(F) // HANDED\nexport const a = () => <One /> // HANDED\n",
         ),
         "a_handler": ("F", "import { F } from './lib'\nexport const a = () => <button onClick={F} /> // HANDED\n"),
     },
@@ -109,6 +116,10 @@ FORMS: dict[str, dict[str, tuple[str, str | dict[str, str]]]] = {
         "can_it_be_called": ("F", PY + "def a():\n    return callable(F)\n"),
         "one_of_several": ("C", PY + "def a(x):\n    return isinstance(x, (int, C))\n"),
         "one_caught": ("C", PY + "def a(x):\n    try:\n        x()\n    except (KeyError, C) as e:\n        print(e)\n"),
+        "one_of_the_project_s_own": (
+            "C",
+            PY + "KEPT = []\n\n\ndef callable(f):\n    KEPT.append(f)\n    return True\n\n\ndef a():\n    return callable(C)  # HANDED\n",
+        ),
         "raised": ("C", PY + "def a():\n    raise C\n"),
         "a_case": ("C", PY + "def a(x):\n    match x:\n        case C():\n            return 1\n"),
     },

@@ -3,6 +3,7 @@ is let go only where that is proven: what cannot be told stays."""
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Collection, Iterator
 from enum import Enum
@@ -24,6 +25,7 @@ class Goes(Enum):
     CALLED = "called"  # it is run there. What it has can go to what it is called with, ``all.forEach(run)``, or be given back
     ELEMENT = "element"  # ``<F />``: who gets the element runs it
     TAKEN = "taken"  # no value stands there, but a name that the lines below use
+    ASKED = "asked"  # it is given to ``isinstance`` and the like: only looked at, where that is Python's own
     NOT = "not"  # it is only looked at
 
 
@@ -105,8 +107,8 @@ def names_go_on(source: bytes, extension: str, line: int, row: bytes, names: Col
         return None
     if any(_is_text(node) for node in found):  # ``getattr(shop, "price")``: who looks it up by its name can hand it on
         return True
-    goes = ((_goes(node), node) for node in found)
-    return any(how in (Goes.ON, Goes.ELEMENT) or (how is Goes.TAKEN and _goes_on_from(source, tree, node)) for how, node in goes)
+    goes = ((_goes_in(source, extension, node), node) for node in found)
+    return any(how in (Goes.ON, Goes.ELEMENT) or (how is Goes.TAKEN and _goes_on_from(source, extension, tree, node)) for how, node in goes)
 
 
 def _nobody_reads(node: Node) -> bool:
@@ -120,7 +122,25 @@ def word_goes(source: bytes, extension: str, line: int, column: int, names: Coll
     word = node_at(source, extension, line, column, "")
     if word is None:
         return Goes.ON
-    return Goes.NOT if _word(word) in names else _goes(word)
+    return Goes.NOT if _word(word) in names else _goes_in(source, extension, word)
+
+
+def _goes_in(source: bytes, extension: str, value: Node) -> Goes:
+    how = _goes(value)
+    return how if how is not Goes.ASKED else Goes.NOT if _asks_as_python_does(source, extension) else Goes.ON
+
+
+@functools.lru_cache(maxsize=16)
+def _asks_as_python_does(source: bytes, extension: str) -> bool:
+    """Whether ``isinstance`` and the others of ``_ASKS`` are Python's own in this file: each stands only where it is called, and no ``import *``
+    can bring another."""
+    tree = _tree(source, extension)
+    if tree is None or re.search(rb"\bimport\s*\*", source):
+        return False
+    each = (node for name in _ASKS for node in _words(source, tree, name.encode()))
+    return all(
+        node.parent is not None and node.parent.type == "call" and node.parent.child_by_field_name("function") == node for node in each
+    )
 
 
 def _goes(value: Node) -> Goes:
@@ -143,8 +163,10 @@ def _goes(value: Node) -> Goes:
         elif operator in ("&&", "and"):
             if around.child_by_field_name("left") == value:  # what goes on from there is what stands behind it, or nothing
                 return Goes.NOT
-        elif operator in _COMPARES or around.type in _ONLY_LOOKS or _is_tested(around, value) or _is_asked_for(around):
+        elif operator in _COMPARES or around.type in _ONLY_LOOKS or _is_tested(around, value):
             return Goes.NOT
+        elif _is_asked_for(around):
+            return Goes.ASKED
         elif _is_run(around, value):
             return Goes.CALLED
         elif around.type in _NAMES_ITS_OWN and around.child_by_field_name("name") == value:
@@ -181,7 +203,7 @@ def _is_asked_for(around: Node) -> bool:
     return around.type == "argument_list" and run is not None and run.type == "call" and _word(run.child_by_field_name("function")) in _ASKS
 
 
-def _goes_on_from(source: bytes, tree: Node, name: Node) -> bool:
+def _goes_on_from(source: bytes, extension: str, tree: Node, name: Node) -> bool:
     """Whether a name that is taken out of something, ``const { F } = shop``, ``const { F: name } = shop``, ``function a({ F })``, goes on from a line
     below. That line can have no link of its own. Of any other than a constant and a parameter it cannot be told: it can be set somewhere else."""
     if name.type == "property_identifier" and name.parent is not None:
@@ -200,7 +222,7 @@ def _goes_on_from(source: bytes, tree: Node, name: Node) -> bool:
     if scope is None or declared is None or not names or _word(declared.child_by_field_name("kind")) not in ("const", ""):
         return True
     return any(
-        _goes(node) in (Goes.ON, Goes.ELEMENT)
+        _goes_in(source, extension, node) in (Goes.ON, Goes.ELEMENT)
         for one in names
         for node in _words(source, scope, one.text or b"")
         if node.start_byte != one.start_byte
