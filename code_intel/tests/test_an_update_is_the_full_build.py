@@ -1,21 +1,18 @@
 """After every update the graph is the one that a full build of the same files gives, in every stored column.
 
-Each case below is one way in which an update once differed. The cases lie side by side in one repository, each in packages
-and with names of its own, and are edited together: one history, one full build for each step, however many cases there are.
-A case says what it needs of the graph as well, so that it cannot be equal by being empty.
+Each case below is one way in which an update once differed, and has a repository of its own. That costs a few builds more than one
+history for all of them, and it has to: an update does much of its work for the whole project or not at all (it looks for routes,
+derives overrides, asks who can see an edit), so of two cases that share a project one does that work for the other, and a fault
+that only one of them would show stays unseen.
 
-A new case: files at the first commit, then what changes in each step (None: the file goes). A settings file, such as
-pyproject.toml, does not belong here: its change makes the update a full build, which would hide every other case.
-Routes are looked for in the whole project or not at all, so a case whose edit has to start that search is alone with it in its
-step: step 0 is OWN_ROUTER's, no other case edits a file there that mounts or declares a route.
+A new case: files at the first commit, then what changes in each step (None: the file goes), and what the graph has to say, so that it
+cannot be equal by being empty.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -24,12 +21,39 @@ from code_intel.tests.graph_fixture import call_pairs
 from code_intel.tests.test_imports_across_projects import HERE, LAYOUTS, USER, _graph_says, _repository
 
 Files = dict[str, str | None]
+#: A step in which nothing of the graph changes: the update gives what the first build gave.
+NOTHING: Files = {"notes.txt": "nothing of the graph's\n"}
+#: Beside each case, for an update of which more than ``MAX_CHANGED_FILE_SHARE`` of the files changed is a full build.
+BESIDE_IT = {f"beside/n{n}.py": "" for n in range(16)}
 
 
 @dataclass(frozen=True)
 class Case:
     files: dict[str, str]
     steps: list[Files] = field(default_factory=list)
+
+
+def _replay(tmp_path: Path, case: Case) -> list[StepResult]:
+    """Each step of a case as an update and as a full build, which have to say the same."""
+
+    def step(changed: Files):
+        def apply(repo: Repo) -> None:
+            for path, text in changed.items():
+                if text is None:
+                    (repo.path / path).unlink()
+                else:
+                    repo.write(path, text)
+
+        return apply
+
+    done = run_replay(
+        tmp_path, [(f"step {n}", step(changed)) for n, changed in enumerate(case.steps)], initial_files={**case.files, **BESIDE_IT}
+    )
+    for one in done:
+        assert one.incremental_path_taken, one.name
+        assert one.strict == [], one.name
+        assert one.db_diff == "", one.name
+    return done
 
 
 def _targets(graph: KnowledgeGraph, source: str, edge_type: EdgeType) -> set[str]:
@@ -75,7 +99,8 @@ DISPATCH = Case(
 )
 
 
-def test_a_method_that_calls_its_base_twice_still_reaches_the_overrides(steps: list[StepResult]) -> None:
+def test_a_method_that_calls_its_base_twice_still_reaches_the_overrides(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, DISPATCH)
     calls = steps[0].incremental.get_edges(edge_type=EdgeType.CALLS, source_id="dispatch/catalog.py:Router.items:Method")
     derived = {e.target_id for e in calls if (e.metadata or {}).get("resolution_tier") == "override_dispatch"}
     assert "dispatch/catalog.py:Remote.items:Method" in derived
@@ -97,7 +122,8 @@ OTHER_LANGUAGE = Case(
 )
 
 
-def test_a_python_call_binds_nothing_of_another_language(steps: list[StepResult]) -> None:
+def test_a_python_call_binds_nothing_of_another_language(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, OTHER_LANGUAGE)
     for graph in (steps[0].incremental, steps[0].full):
         assert graph.get_node("picks/errors.ts:TimeoutError:Class") and graph.get_node("picks/settings.go:Default:Function")
         assert _targets(graph, "picks/pick.py:pick:Function", EdgeType.CALLS) == set()
@@ -120,12 +146,13 @@ METHODS = Case(
 )
 
 
-def test_a_method_that_comes_or_goes_reaches_its_callers(steps: list[StepResult]) -> None:
+def test_a_method_that_comes_or_goes_reaches_its_callers(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, METHODS)
     callers = {
         ("methods/x.py:x:Function", "methods/cart.py:Cart.get:Method"),
         ("methods/c.py:go:Function", "methods/cart.py:Cart.get:Method"),
     }
-    assert [callers <= call_pairs(step.incremental) for step in steps[:2]] == [True, False]
+    assert [callers <= call_pairs(step.incremental) for step in steps] == [True, False]
 
 
 # ``RENDER = 1`` that becomes ``def RENDER()`` keeps its name, and a bare ``RENDER()`` elsewhere has a candidate now. A bare
@@ -145,9 +172,10 @@ KINDS = Case(
 )
 
 
-def test_a_name_that_changes_its_kind_is_a_changed_name(steps: list[StepResult]) -> None:
+def test_a_name_that_changes_its_kind_is_a_changed_name(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, KINDS)
     link = ("kinds/bare_call.py:f:Function", "kinds/helpers.py:RENDER:Function")
-    assert [link in call_pairs(step.incremental) for step in steps[:3]] == [True, False, True]
+    assert [link in call_pairs(step.incremental) for step in steps] == [True, False, True]
 
 
 # Files that import another module's name, define it themselves or take it from outside are left alone; a bare call that has
@@ -176,7 +204,8 @@ NAMES = Case(
 )
 
 
-def test_a_new_name_is_followed_through_a_chain_of_modules(steps: list[StepResult]) -> None:
+def test_a_new_name_is_followed_through_a_chain_of_modules(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, NAMES)
     assert ("bound/via_chain.py:f:Function", "bound/helpers.py:render_total:Function") in call_pairs(steps[0].incremental)
 
 
@@ -198,12 +227,14 @@ WAITING = Case(
 )
 
 
-def test_calls_that_wait_for_a_class_reach_it_when_it_comes(steps: list[StepResult]) -> None:
+def test_calls_that_wait_for_a_class_reach_it_when_it_comes(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, WAITING)
+
     def reached(step: StepResult) -> set[str]:
         found = _targets(step.incremental, "waiting/app.py:Page.rows:Method", EdgeType.CALLS)
         return {target.split(":")[1] for target in found} - {"Goods.fresh", "Cheap.fresh"}
 
-    assert [reached(step) for step in steps[:2]] == [{"Goods.price", "Cheap.price", "Shown.shown"}, {"Goods.price"}]
+    assert [reached(step) for step in steps] == [{"Goods.price", "Cheap.price", "Shown.shown"}, {"Goods.price"}]
 
 
 # -- imports --------------------------------------------------------------------------------------------------------
@@ -223,9 +254,10 @@ FOLDERS = Case(
 )
 
 
-def test_a_folder_that_gains_its_first_file_is_a_module(steps: list[StepResult]) -> None:
+def test_a_folder_that_gains_its_first_file_is_a_module(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, FOLDERS)
     library = "<external>:extkit:ExternalModule"
-    seen = [library in _targets(step.incremental, "user_top_ns.py:user_top_ns.py:File", EdgeType.IMPORTS) for step in steps[:3]]
+    seen = [library in _targets(step.incremental, "user_top_ns.py:user_top_ns.py:File", EdgeType.IMPORTS) for step in steps]
     assert seen == [False, True, False]
 
 
@@ -248,9 +280,10 @@ ALIASES = Case(
 )
 
 
-def test_an_import_under_an_alias_follows_the_name_behind_it(steps: list[StepResult]) -> None:
+def test_an_import_under_an_alias_follows_the_name_behind_it(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, ALIASES)
     for user in ("alias/uses_alias.py:uses_alias.py:File", "alias/uses_chain.py:uses_chain.py:File"):
-        seen = ["alias/pkg/impl.py:helper:Function" in _targets(step.incremental, user, EdgeType.IMPORTS) for step in steps[:3]]
+        seen = ["alias/pkg/impl.py:helper:Function" in _targets(step.incremental, user, EdgeType.IMPORTS) for step in steps]
         assert seen == [True, False, True], user
 
 
@@ -267,7 +300,8 @@ TIE = Case(
 )
 
 
-def test_a_new_module_that_ties_with_the_old_ones_is_taken_by_its_path(steps: list[StepResult]) -> None:
+def test_a_new_module_that_ties_with_the_old_ones_is_taken_by_its_path(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, TIE)
     assert _targets(steps[0].incremental, "till/x.py:x.py:File", EdgeType.IMPORTS) == {"pkg_0/utils.py:utils.py:File"}
 
 
@@ -283,7 +317,8 @@ MOVED_BASE = Case(
 )
 
 
-def test_a_base_read_through_a_re_export_follows_its_move(steps: list[StepResult]) -> None:
+def test_a_base_read_through_a_re_export_follows_its_move(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, MOVED_BASE)
     assert _targets(steps[0].incremental, "pallet.py:Pallet:Class", EdgeType.EXTENDS) == {"stock/other.py:Crate:Class"}
 
 
@@ -310,18 +345,20 @@ BINDS = Case(
         "binds/conf/__init__.py": "class Config:\n    pass\n\n\nhelpers = Config()\n",
         "binds/conf/use.py": "from binds.conf import helpers\n\n\ndef read():\n    return helpers\n",
     },
-    [{}, {"binds/ascii/core.py": _CORE}],
+    [NOTHING, {"binds/ascii/core.py": _CORE}],
 )
 
 
-def test_an_import_is_what_its_module_binds(steps: list[StepResult]) -> None:
+def test_an_import_is_what_its_module_binds(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, BINDS)
+
     def unbound(graph: KnowledgeGraph, file_id: str) -> list[dict]:
         node = graph.get_node(file_id)
         assert node is not None
         return (node.metadata or {}).get("unbound_imports", [])
 
     basic, conf = "binds/ascii/basic.py:basic.py:File", "binds/conf/use.py:use.py:File"
-    before, after = (step.incremental for step in steps[:2])
+    before, after = (step.incremental for step in steps)
     assert "binds/ascii/core.py:any:Function" in _targets(before, basic, EdgeType.IMPORTS) and unbound(before, basic) == []
     assert unbound(after, basic) == [{"line": 1, "module": ".core", "name": "any"}]  # io is core's ``import io``
     for source, kind in ((basic, EdgeType.IMPORTS), ("binds/ascii/basic.py:has_rows:Function", EdgeType.CALLS)):
@@ -338,14 +375,15 @@ BESIDE = Case(
         user: f"from {module} import tool\n\n\ndef use():\n    tool()\n"
         for user, module in (("scripts/run.py", "sidekick"), ("scripts/also.py", "run"), ("top.py", "scripts.run"))
     },
-    [{}, {"scripts/sidekick.py": "def tool(): ...\n"}, {"scripts/__init__.py": ""}, {"scripts/__init__.py": None}],
+    [NOTHING, {"scripts/sidekick.py": "def tool(): ...\n"}, {"scripts/__init__.py": ""}, {"scripts/__init__.py": None}],
 )
 
 
-def test_a_file_beside_a_script_is_found_when_it_comes(steps: list[StepResult]) -> None:
+def test_a_file_beside_a_script_is_found_when_it_comes(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, BESIDE)
     for user in ("scripts/run.py", "scripts/also.py", "top.py"):  # the last two take the name through the first
         link = (f"{user}:use:Function", "scripts/sidekick.py:tool:Function")
-        assert [link in call_pairs(step.incremental) for step in steps[:4]] == [False, True, False, True], user
+        assert [link in call_pairs(step.incremental) for step in steps] == [False, True, False, True], user
 
 
 # A package that lies in several projects (PEP 420), and becomes a real one in one of them.
@@ -353,7 +391,7 @@ _TELE = "sdk/src/tele/sdk/use.py"
 PROJECTS = Case(
     {path: text for path, text in {**_repository(*LAYOUTS["src"]), _TELE: USER}.items() if not path.startswith("api/src/tele/trace/")},
     [
-        {},
+        NOTHING,
         {"api/src/tele/trace/__init__.py": HERE.format("tracer")},
         {"out/common/src/tele/__init__.py": ""},
         {"out/common/src/tele/__init__.py": None},
@@ -362,8 +400,9 @@ PROJECTS = Case(
 )
 
 
-def test_a_package_in_several_projects_is_followed(steps: list[StepResult]) -> None:
-    missing, there, real, again, moved = (_graph_says(step.incremental, _TELE) for step in steps[:5])
+def test_a_package_in_several_projects_is_followed(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, PROJECTS)
+    missing, there, real, again, moved = (_graph_says(step.incremental, _TELE) for step in steps)
     assert (missing["names"], there["names"]) == ("", "api/src/tele/trace/__init__.py")
     assert real["names"] == "" and real["below_a_gap"] == "out/common/src/tele/out/proto/common/__init__.py"
     assert again == there and moved == {**there, "second_name": "sdk/src/tele/context.py"}
@@ -382,11 +421,12 @@ HANDLER = Case(
             '@router.get("/setup")\ndef setup() -> str:\n    return greeting()\n'
         ),
     },
-    [{"web/greet.py": _GREET + "# the greeting is fixed\n"}],
+    [{"web/greet.py": "class Polite(str): ...\n\n\ndef greeting() -> Polite:\n    return Polite('hello')\n"}],
 )
 
 
-def test_a_route_survives_an_edit_of_what_its_handler_imports(steps: list[StepResult]) -> None:
+def test_a_route_survives_an_edit_of_what_its_handler_imports(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, HANDLER)
     assert ("endpoint:GET:/setup", "web/setup.py:setup:Function") in _routes(steps[0].incremental)
 
 
@@ -424,7 +464,6 @@ MOUNTS = Case(
         "flaskapp/app.py": _flask("/api"),
     },
     [
-        {},
         {"webapp/main.py": _main("/goods")},
         {"tests/test_items.py": _asks("/goods/list")},
         {"webapp/main.py": _main("/goods", orders=True)},
@@ -434,13 +473,14 @@ MOUNTS = Case(
 )
 
 
-def test_a_route_moves_with_the_place_where_its_router_is_mounted(steps: list[StepResult]) -> None:
+def test_a_route_moves_with_the_place_where_its_router_is_mounted(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, MOUNTS)
     items, order, ping = (
         "webapp/routers/items.py:list_items:Function",
         "webapp/routers/orders.py:new_order:Function",
         "flaskapp/views.py:ping:Function",
     )
-    prefix, follows, mount, unmount, blueprint = (step.incremental for step in steps[1:6])
+    prefix, follows, mount, unmount, blueprint = (step.incremental for step in steps)
     assert ("endpoint:GET:/goods/list", items) in _routes(prefix)
     asked = "tests/test_items.py:test_list:Function"  # reaches the handler only at the path that the mount gives
     assert [items in _targets(graph, asked, EdgeType.CALLS) for graph in (prefix, follows)] == [False, True]
@@ -458,28 +498,33 @@ _SHOP = (
     "app = FastAPI()\napp.include_router(debug.router)\nadd_alive(app)\n"
 )
 OWN_ROUTER = Case(
-    {
-        "shop/__init__.py": "",
-        "shop/routers.py": _ADMIN,
-        "shop/debug.py": "from shop.routers import Admin\n\nrouter = Admin()\n\n\n@router.get('/log')\ndef log() -> list[str]:\n    return []\n",
-        "shop/views.py": "def add_alive(app) -> None:\n    @app.get('/alive')\n    def alive() -> str:\n        return 'ok'\n",
-        "shop/main.py": _SHOP,
-    },
-    [{"shop/routers.py": _ADMIN.replace("'/admin'", "'/staff'")}, {"shop/main.py": _SHOP.replace("add_alive(app)", "add_alive(object())")}],
+    {"shop/__init__.py": ""},
+    [
+        {
+            "shop/routers.py": _ADMIN,
+            "shop/debug.py": "from shop.routers import Admin\n\nrouter = Admin()\n\n\n@router.get('/log')\ndef log() -> list[str]:\n    return []\n",
+            "shop/views.py": "def add_alive(app) -> None:\n    @app.get('/alive')\n    def alive() -> str:\n        return 'ok'\n",
+            "shop/main.py": _SHOP,
+        },
+        {"shop/routers.py": _ADMIN.replace("'/admin'", "'/staff'")},
+        {"shop/main.py": _SHOP.replace("add_alive(app)", "add_alive(object())")},
+    ],
 )
 
 
-def test_a_route_follows_the_class_of_its_router_and_the_call_that_gives_an_app(steps: list[StepResult]) -> None:
-    others = [case for case in CASES if case is not OWN_ROUTER and case.steps]
-    edited = [text or "" for case in others for path, text in case.steps[0].items() if text != case.files.get(path)]
-    assert not [text for text in edited if "fastapi" in text or "flask" in text], "another case starts the search for routes in step 0"
+def test_a_route_follows_the_class_of_its_router_and_the_call_that_gives_an_app(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, OWN_ROUTER)
 
     def shop(graph: KnowledgeGraph) -> dict[str, bool]:
         """Each address, and whether a part of it is not known"""
         nodes = [n.metadata or {} for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT and n.file_path.startswith("shop/")]
         return {said["route_path"]: bool(said.get("prefix_dynamic")) for said in nodes}
 
-    assert [shop(step.incremental) for step in steps[:2]] == [{"/staff/log": False, "/alive": False}, {"/staff/log": False, "/alive": True}]
+    assert [shop(step.incremental) for step in steps] == [
+        {"/admin/log": False, "/alive": False},
+        {"/staff/log": False, "/alive": False},
+        {"/staff/log": False, "/alive": True},
+    ]
 
 
 # One node stands for all files that declare a route, and lies in one of them; each file has a link of its own into its handler.
@@ -515,40 +560,11 @@ SHARED = Case(
 )
 
 
-def test_each_file_that_declares_a_shared_route_keeps_its_link(steps: list[StepResult]) -> None:
+def test_each_file_that_declares_a_shared_route_keeps_its_link(tmp_path: Path) -> None:
+    steps = _replay(tmp_path, SHARED)
+
     def files(step: StepResult, route: str) -> str:
         return "".join(sorted(target.split(":")[1][-1] for node, target in _routes(step.incremental) if node == route))
 
     assert [files(step, "activity:send_report") for step in steps] == ["ab", "ab", "ab", "b", "ab", "a"]
     assert [files(step, "endpoint:GET:/health") for step in steps] == ["ab", "ab", "ab", "b", "ab", "ab"]
-
-
-# -- all of them ----------------------------------------------------------------------------------------------------
-
-CASES = [value for value in list(globals().values()) if isinstance(value, Case)]
-
-
-@pytest.fixture(scope="module")
-def steps(tmp_path_factory: pytest.TempPathFactory) -> list[StepResult]:
-    def step(n: int):
-        def apply(repo: Repo) -> None:
-            for case in CASES:
-                for path, text in case.steps[n].items() if n < len(case.steps) else ():
-                    if text is None:
-                        (repo.path / path).unlink()
-                    else:
-                        repo.write(path, text)
-
-        return apply
-
-    files = {path: text for case in CASES for path, text in case.files.items()}
-    assert len(files) == sum(len(case.files) for case in CASES)  # no case takes a file of another
-    most = max(len(case.steps) for case in CASES)
-    return run_replay(Path(tmp_path_factory.mktemp("cases")), [(f"step {n}", step(n)) for n in range(most)], initial_files=files)
-
-
-def test_every_update_equals_a_full_build(steps: list[StepResult]) -> None:
-    for step in steps:
-        assert step.incremental_path_taken, step.name
-        assert step.strict == [], step.name
-        assert step.db_diff == "", step.name
