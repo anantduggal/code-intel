@@ -506,6 +506,11 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript type that only has another name is no change for who calls the function.** `wrap(id: string)` that becomes `wrap(id: Id)` with
+  `type Id = string` told every caller "the type of `id` changed", and an alias in the result "its return type changed". The two are read as
+  types now, through aliases, what is given to their parameters and, for a parameter, interfaces, also from another file. What changed in the
+  type itself is listed there, not at each function that names it. The same for an object that gets a key which can be left out, with a comment
+  above it: the comment was taken for a key that has to be there.
 - **Go: `diff-impact` and `code-intel pr` say who breaks when a function or a type goes.** `diff-impact` told each line that has the word as "unclear", also one with a
   name of its own. Now a line that uses it is among the places that break, in its package and in others, in tests, and under another name of the import; where only some
   builds lose it, the line says which: `main.go:5 on windows`. A line that goes on working, as through an alias, is not told, and one that may read another copy of the
