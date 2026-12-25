@@ -438,6 +438,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`impact` gives the same answer in every session.** Where TypeScript classes under a decorator of your project use the symbol, their names under
+  "hand one of these on as a value" stood in another order each time the server or the command was started, and in a long answer other names had
+  their lines shown. The order stays the same now for as long as the project does.
 - **A Vue or Svelte component that changes to `<script setup>` is no lost default.** `review` and `diff-impact` said of its file that it "has no default
   export any more", an error with every file that imports it, though nothing breaks: a component is the default of its file, whatever its script says. The
   same for a file that says `export * as default from "./all"` now. And a deleted component without an
