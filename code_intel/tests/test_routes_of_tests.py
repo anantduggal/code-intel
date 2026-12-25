@@ -105,7 +105,7 @@ ROWS: dict[str, tuple[dict[str, str], dict[str, float], set[str]]] = {
             "server/users.test.ts": ALONE.replace('"/"', '"/members"'),
         },
         {"user": 0.6},
-        {"GET /members/{id}"},
+        set(),  # it serves that path, too, behind what cannot be read
     ),
     "the_application_mounts_it_in_a_loop": (
         {
