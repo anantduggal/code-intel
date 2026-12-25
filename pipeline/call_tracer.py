@@ -72,7 +72,7 @@ from pipeline.py_declared_types import (
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import split_top_level as _split_top_level
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
-from pipeline.py_field_links import FieldLinks, Fields, declared_in, given_to_fields, one_line, set_on_a_type, use_of, user_of
+from pipeline.py_field_links import FieldLinks, Fields, Place, declared_in, given_to_fields, one_line, set_on_a_type, use_of, user_of, where
 from pipeline.py_fixtures import FIXTURE, Fixtures, may_ask
 from pipeline.py_imports import (
     OWN_IMPORTS,
@@ -275,7 +275,7 @@ def trace_calls(
             if call.sets is not None:  # ``conf.MODE = "off"``: as who sets a field, with the value
                 held = [edge for edge in links if edge.target_id.endswith(f":{NodeKind.CONSTANT}")]
                 for edge in held:
-                    setters.add(edge.source_id, edge.target_id, EdgeType.WRITES, call.call_line, call.sets, edge.confidence > MAY_RUN)
+                    setters.add(edge.source_id, edge.target_id, EdgeType.WRITES, _place_of_use(call), call.sets, edge.confidence > MAY_RUN)
                 links = [edge for edge in links if edge not in held or not call.only_sets]
             for edge in links:
                 if call.one_of:
@@ -375,9 +375,9 @@ class _VariableUses:
         for target in targets:
             sure = not unsure and not call.one_of
             if not call.only_sets:
-                self.links.add(call.caller_node_id, target, EdgeType.READS, call.call_line, sure=sure)
+                self.links.add(call.caller_node_id, target, EdgeType.READS, _place_of_use(call), sure=sure)
             if call.sets is not None and not (call.caller_node_id.endswith(f":{NodeKind.FILE}") and call.call_line == self._lines[target]):
-                self.links.add(call.caller_node_id, target, EdgeType.WRITES, call.call_line, call.sets, sure)
+                self.links.add(call.caller_node_id, target, EdgeType.WRITES, _place_of_use(call), call.sets, sure)
         return bool(targets) and not unsure
 
     def _variable(self, path: str, dotted: str) -> str:
@@ -413,7 +413,8 @@ class _FieldUses:
         named = (each for path in sorted(held) for each in declared_in(path, held[path], classes._defs(path)))
         declared = [each for each in named if classes.lookup(each.owner, each.name) is None]  # ``self.size = 4`` of a property runs its setter
         self._links = FieldLinks()
-        Fields(graph, classes._lineage, asked).declare(declared, self._links)
+        self._places = functools.cache(lambda path: Places(classes._source(path)))
+        Fields(graph, classes._lineage, asked).declare(declared, self._links, self._places)
         self._links.into(graph)
         for node in graph.iter_nodes():
             if node.kind == NodeKind.FIELD and is_python(node):
@@ -428,11 +429,12 @@ class _FieldUses:
         key = (call.caller_node_id, call.read_in, call.call_type, call.receiver, *(call.attr_chain or ()), call.receiver_hint, call.one_of, call.call_name)
         if key not in self._seen:
             self._seen[key] = self._fields_of(call)
+        at = _place_of_use(call)
         for target, sure in self._seen[key]:
             if not call.only_sets:
-                self._links.add(call.caller_node_id, target, EdgeType.READS, call.call_line, sure=sure)
+                self._links.add(call.caller_node_id, target, EdgeType.READS, at, sure=sure)
             if call.sets is not None:
-                self._links.add(call.caller_node_id, target, EdgeType.WRITES, call.call_line, call.sets, sure)
+                self._links.add(call.caller_node_id, target, EdgeType.WRITES, at, call.sets, sure)
 
     def _fields_of(self, call: RawCall) -> list[tuple[str, bool]]:
         """The fields that the attribute can be, each with whether it is that one for certain."""
@@ -458,7 +460,7 @@ class _FieldUses:
         arguments = node.child_by_field_name("arguments") if node is not None and node.type == "call" else None
         if node is None or arguments is None:
             return
-        named = [(name_text(a.child_by_field_name("name")), a.child_by_field_name("value"), True) for a in arguments.named_children if a.type == "keyword_argument"]
+        named = [(name_text(a.child_by_field_name("name")), a, True) for a in arguments.named_children if a.type == "keyword_argument"]
         for edge in built:
             self._note_lineage(edge.target_id)
             parameters = made.get(edge.target_id, {})
@@ -467,7 +469,13 @@ class _FieldUses:
                 for kept in parameters.get(name, (False, ()))[1]:
                     if (target := self._classes.lookup(edge.target_id, f"{_FIELD}{kept}")) is not None:
                         sure = sure and len(links) == 1 and edge.confidence > MAY_RUN
-                        self._links.add(call.caller_node_id, target, EdgeType.WRITES, part.start_point[0] + 1, one_line(part), sure)
+                        value = part.child_by_field_name("value") if part.type == "keyword_argument" else part
+                        self._links.add(call.caller_node_id, target, EdgeType.WRITES, self._place(call.caller_file, part, kept), one_line(value), sure)
+
+    def _place(self, path: str, part: SyntaxNode, field: str) -> Place:
+        """Where ``Order(total=4)`` or ``case Order(total=t)`` uses the field: at its name, if it stands there."""
+        name = part.named_children[0] if part.type in ("keyword_argument", "keyword_pattern") else None
+        return where(self._places(path), name if name is not None and name_text(name) == field else None, part)
 
     def _note_lineage(self, class_id: str) -> None:
         """What a class above declares decides, too: a change of it is a change for who builds this one."""
@@ -514,7 +522,7 @@ class _FieldUses:
                 self._note_lineage(cls)
                 for name, part, sure in given_to_fields(pattern, self._matched(cls)):
                     if (target := self._classes.lookup(cls, f"{_FIELD}{name}")) is not None:
-                        self._links.add(user, target, EdgeType.READS, part.start_point[0] + 1, sure=sure and not unsure and len(found) == 1)
+                        self._links.add(user, target, EdgeType.READS, self._place(path, part, name), sure=sure and not unsure and len(found) == 1)
 
     def _kept_by(self, method_id: str) -> dict[str, tuple[bool, tuple[str, ...]]]:
         """``def __init__(self, total): self.total = total``: outside any branch, where no statement before it sets ``total`` to something else,
@@ -727,7 +735,12 @@ def _set_own(call: RawCall, graph: KnowledgeGraph, setters: FieldLinks) -> None:
         return
     if call.caller_node_id.endswith(f":{NodeKind.FILE}") and call.call_line == constant.start_line:
         return
-    setters.add(call.caller_node_id, constant.id, EdgeType.WRITES, call.call_line, call.sets)
+    setters.add(call.caller_node_id, constant.id, EdgeType.WRITES, _place_of_use(call), call.sets)
+
+
+def _place_of_use(call: RawCall) -> Place:
+    """Where the field or the constant is named; ``f()`` after ``f = self.price`` has another name, so it is the line alone."""
+    return call.call_at if call.call_at is not None and call.via_alias is None else (call.call_line,)
 
 
 def _as_reference(
