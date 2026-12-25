@@ -461,6 +461,13 @@ def _asked_of(path: Path) -> dict[str, str] | None:
     return noted().answers.setdefault(_named(path), {}).setdefault(kind, {})
 
 
+def asks_nothing(root: Path, *endings: str) -> None:
+    """By a stage that would ask the files with one of these endings, and has no question now: no edit of one tells it anything. Where
+    another edit gives it a question, it runs again and asks them all."""
+    for path in ending_with(root, *endings):
+        _asked_of(path)
+
+
 def _written(answers: Mapping[str, Mapping[str, str]]) -> list[str]:
     return [f"{digest} {kind} {question}" for kind, asked in answers.items() for question, digest in asked.items()]
 

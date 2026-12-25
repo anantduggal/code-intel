@@ -36,6 +36,7 @@ SETTINGS = {
     ".mocharc.json": '{"require": "./app/setup.ts"}\n',
     "AGENTS.md": "# Shop\n\nSells things.\n\nMore of it.\n",
     "shop/AGENTS.md": "# Its code\n\nThe shop.\n",
+    "index.html": "<h1>Shop</h1>\n<a onclick='up()'>Open</a>\n<a onclick='shut()'>Shut</a>\n",
 }
 PROJECT_FILES = (
     FILES
@@ -53,6 +54,7 @@ SAME = [
     ("run.sh", "set -e\ntorchrun --nproc 8 shop/job.py\n"),
     (".github/workflows/ci.yml", WORKFLOW.replace("@v4", "@v5") + "      - run: ruff check .\n"),
     ("AGENTS.md", "# Our shop\n\nSells things.\n\nNothing more of it.\n"),
+    ("index.html", "<h1>Our Page</h1>\n<a class=big onclick='up()'>Open it</a>\n<p>Or</p>\n<a onclick='shut()'>Shut</a>\n"),
     ("tests/data.json", '{"a": 2}\n'),  # opened, and asked nothing
 ]
 ANOTHER = {
@@ -63,6 +65,8 @@ ANOTHER = {
     "a program that is none any more": ("Procfile", "#!/bin/sh\necho 1\n"),
     "a hook": ("mkdocs.yml", "site_name: shop\n"),
     "a link to one that says the same": ("mkdocs.yml", Path("docs/site.yml")),
+    "a name in a page": ("index.html", SETTINGS["index.html"] + "<a onclick='Page()'>Page</a>\n"),
+    "the line of a name in a page": ("index.html", "<p>Our</p>\n" + SETTINGS["index.html"]),
     "what a folder is for": ("shop/AGENTS.md", "# Its code\n\nDeprecated: ask the till.\n"),
 }
 
@@ -97,6 +101,23 @@ def test_settings_that_say_something_else_are_taken_in(tmp_path: Path, monkeypat
     assert asked.differs_from_a_build() == ""
     there = diff_graphs(before, load(resolve_graph(asked.db)), attrs=True)
     assert there.nodes_changed or there.nodes_only_a, "the edit changes nothing, so this proves nothing"
+
+
+def test_a_page_is_no_matter_until_a_name_is_looked_for_in_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _Asked(
+        tmp_path,
+        monkeypatch,
+        SLOW["c"] | {"shop/tax.py": FILES["shop/tax.py"], "app/start.ts": "console.log(1)\n", "docs/index.html": "<h1>Till</h1>\n"},
+    )
+    graph = resolve_graph(asked.db)
+    asked.write("docs/index.html", "<h1>Our till</h1>\n<a onclick='up()'>Open</a>\n")
+    assert (asked.ask(), resolve_graph(asked.db)) == ("", graph)
+    asked.write("app/setup.ts", "export function up() {\n  return 1\n}\n")
+    asked.ask()
+    assert asked.differs_from_a_build() == ""
+    with GraphStore(resolve_graph(asked.db)) as store:
+        store.init_db(read_only=True)
+        assert "docs/index.html:2" in str(store.query("SELECT * FROM CodeNode WHERE name = 'up'"))
 
 
 def test_settings_of_a_frontend_are_found_however_its_path_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
