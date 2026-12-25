@@ -288,6 +288,40 @@ def test_a_line_is_asked_by_the_function_that_it_stands_in_now(git_repo):
     assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
 
 
+LOADED_LATE = {
+    "global": "rate = None\n\n\ndef show():\n    global rate\n    if rate is None:\n        from app import rate\n    return rate.OLD\n",
+    "nonlocal": "def make():\n    rate = None\n\n    def show():\n        nonlocal rate\n        from app import rate\n\n        return rate.OLD\n\n    return show\n",
+}
+
+
+@pytest.mark.parametrize("load", LOADED_LATE.values(), ids=LOADED_LATE)
+def test_a_module_that_is_loaded_when_it_is_first_needed_ends_no_review(git_repo, load):
+    """The import gives the name to what is around the function. It is the module's, and that is still there: the function of its name is not."""
+    repo = git_repo("late")
+    for path, text in {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/rate.py": "OLD = 1\n\n\ndef rate():\n    return 1\n"}.items():
+        repo.write(path, text)
+    repo.write("app/desk.py", load)
+    repo.commit("before")
+    repo.write("app/rate.py", "OLD = 1\n")
+    repo.write("app/desk.py", load + "\n\nMORE = 1\n")
+    repo.commit("after")
+    assert not [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.severity == "error"]
+
+
+def test_a_function_that_is_imported_when_it_is_first_needed_is_told_when_it_went(git_repo):
+    """The name of the file has two givers, ``None`` and the import, and the import fails."""
+    repo = git_repo("late")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/__init__.py", "OLD = 1\n\n\ndef rate():\n    return 1\n")
+    repo.write("app/desk.py", LOADED_LATE["global"])
+    repo.commit("before")
+    repo.write("app/__init__.py", "OLD = 1\n")
+    repo.write("app/desk.py", LOADED_LATE["global"] + "\n\nMORE = 1\n")
+    repo.commit("after")
+    [found] = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert found.severity == "error" and ("app/desk.py", 7) in {(e.path, e.line) for e in found.evidence}
+
+
 def test_a_typescript_caller_that_was_renamed_with_its_file(git_repo):
     repo = git_repo("web")
     rates = "export function rate(x: number) {\n  return x * 2\n}\n"
