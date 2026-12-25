@@ -181,9 +181,23 @@ export function f(p: Price, x: any) {
     }
     said = {"resolution_tier": "field", "language": "typescript"}
     assert set_ == {
-        "Price.amount": (1.0, {"lines": [6, 7], "possible": [7], "values": [[6, "4"], [7, "x"]], **said}),
+        "Price.amount": (1.0, {"lines": [6, 7], "places": [[6], [7, None, 0.6]], "values": [[6, "4"], [7, "x"]], **said}),
         "Cost.amount": (0.6, {"lines": [7], "values": [[7, "x"]], **said}),
     }
+
+
+@pytest.mark.parametrize("command", ["callers", "impact"])
+def test_an_answer_says_which_lines_of_a_field_are_only_possible(tmp_path: Path, command: str) -> None:
+    """Line 3 surely reads the price, and line 4 reads that of a Price or of a Cost."""
+    repo = Repo(tmp_path / "repo")
+    use = 'import type { Cost, Price } from "./till"\nexport function f(p: Price, either: Price | Cost) {\n  const sure = p.amount\n  return sure + either.amount\n}\n'
+    for path, text in {"till.ts": TILL, "use.ts": use}.items():
+        repo.write(path, text)
+    repo.commit("start")
+    db = str(tmp_path / "graph.db")
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", db]).exit_code == 0
+    said = CliRunner().invoke(cli, [command, "Price.amount", "--repo", str(repo.path), "--db", db], env={"COLUMNS": "200"}).output
+    assert "3, 4 (uncertain)" in said, said
 
 
 def test_this_in_an_object_is_what_the_object_is_said_to_be(tmp_path: Path) -> None:

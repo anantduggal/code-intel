@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import CONFIDENT, Place
+from code_intel.graph import Place
 from code_intel.mcp.tools.impact import places_between
 from code_intel.mcp.tools.users import users_of
 from code_intel.models import Node
@@ -164,7 +164,8 @@ def _made_there(reading: list[dict[str, Any]], name: str, values_in: ValuesIn) -
         if row["kind"] == NodeKind.FILE or row["kind"] in VALUE_KINDS:
             at.setdefault(row["file_path"], []).extend(row["places"])
     for path, places in sorted(at.items()):
-        exact, by_line = {(p[0], p[1]) for p in places if len(p) > 1}, {p[0] for p in places if len(p) == 1}
+        exact = {(line, column) for line, *more in places for column in more[:1]}
+        by_line = {line for line, *more in places if not more or more[0] is None}
         for row, value in values_in(path):
             if any((line, column) in exact or (line in by_line and text == name) for line, column, text in value.made_from):
                 yield row
@@ -182,10 +183,16 @@ def _linked(adapter: Any, owner: Node, name: str) -> tuple[list[dict[str, Any]] 
 
 
 def _places(users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The lines of some users by file, the sure ones apart from those where it is only possible: of one user a line can be sure and another not."""
     at: dict[tuple[bool, str], set[int]] = {}
     for user in users:
-        at.setdefault((user["confidence"] < CONFIDENT, user["file_path"]), set()).update(line for line, *_ in user["places"])
-    return [{"file_path": path, "lines": sorted(lines), "possible": possible} for (possible, path), lines in sorted(at.items()) if lines]
+        for line, *more in user["places"]:
+            at.setdefault((len(more) > 1, user["file_path"]), set()).add(line)
+    return [
+        {"file_path": path, "lines": left, "possible": possible}
+        for (possible, path), lines in sorted(at.items())
+        if (left := sorted(lines - at.get((False, path), set()) if possible else lines))
+    ]
 
 
 def members_apart(adapter: Any, touched: list[TouchedSymbol]) -> list[TouchedSymbol]:

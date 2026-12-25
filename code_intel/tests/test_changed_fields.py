@@ -14,12 +14,15 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.constants import NodeKind
 from code_intel.db import GraphStore
 from code_intel.explorer.changes import changes_payload
 from code_intel.mcp.tools.diff_impact import format_diff_impact
+from code_intel.pr.fields import _made_there
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.report import build_report
 from code_intel.review.class_fields import field_lines
+from code_intel.review.file_values import Value
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
 from code_intel.tests.test_tier_rule import _built
@@ -596,6 +599,56 @@ def test_the_places_are_those_of_the_commit_whatever_is_checked_out(tmp_path: Pa
     (root / "later.py").write_text("def later(order):\n    return order.total\n")
     assert _field(build_report(adapter, str(root), SPEC), "total")[1] == {"order.py": [13], "use.py": [14]}
     assert "later.py" not in format_diff_impact(adapter, str(root), SPEC, 3, "")
+
+
+@pytest.mark.parametrize(
+    ("path", "types", "edit", "use"),
+    [
+        (
+            "till.py",
+            "class Price:\n    amount: int = 0\n\n\nclass Cost:\n    amount: str = ''\n",
+            ("amount: int = 0", "amount: float = 0"),
+            "from till import Cost, Price\n\n\ndef f(p: Price, either: Price | Cost):\n    a = p.amount\n    return a, either.amount\n",
+        ),
+        (
+            "till.ts",
+            "export interface Price { amount: number }\nexport interface Cost { amount: string }\n",
+            ("amount: number", "amount: bigint"),
+            """import type { Cost, Price } from "./till"
+
+
+export function f(p: Price, either: Price | Cost) {
+  const a = p.amount
+  return [a, either.amount]
+}
+""",
+        ),
+    ],
+)
+def test_a_line_that_only_possibly_reads_a_changed_field_is_told_apart(
+    tmp_path: Path, path: str, types: str, edit: tuple[str, str], use: str
+) -> None:
+    """One function surely reads it in line 5, and in line 6 what may be of another class: one link, and each line as sure as it is."""
+    user = f"use.{path.rpartition('.')[2]}"
+    adapter, report = _changed(tmp_path, {path: types, user: use}, path, edit)
+    (field,) = report["fields"]
+    assert field["read_at"] == [
+        {"file_path": user, "lines": [5], "possible": False},
+        {"file_path": user, "lines": [6], "possible": True},
+    ]
+    assert f"read at {user}:5, {user}:6 (possible)" in format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
+
+
+def test_a_constant_is_made_of_another_also_where_that_is_only_possible() -> None:
+    """The place of a possible use has no column where its language gives none: ``[3, None, 0.6]``."""
+    row = {"id": "a.ts:SHOWN:Constant", "name": "SHOWN"}
+    used = [{"kind": NodeKind.FILE, "file_path": "a.ts", "places": [[3, None, 0.6]]}]
+
+    def made_in(line: int) -> list[dict[str, Any]]:
+        shown = Value(("LIMIT",), "export", frozenset({line}), frozenset({(line, 21, "LIMIT")}))
+        return [*_made_there(used, "LIMIT", lambda path: [(row, shown)])]
+
+    assert (made_in(3), made_in(4)) == ([row], [])
 
 
 def test_an_attribute_of_a_rust_field_is_the_fields(tmp_path: Path) -> None:
