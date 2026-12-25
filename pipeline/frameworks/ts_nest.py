@@ -25,6 +25,7 @@ from typing import Any
 from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks.route_match import ANY
 from pipeline.frameworks.tsindex import LANG, ts_index
 
 _ROUTE_DECORATORS = {
@@ -116,9 +117,9 @@ _LIFECYCLE = {
 class _Controller:
     file: str
     name: str
-    paths: list[str | None]  # None: a path that is there but cannot be read
+    paths: list[str]  # with ANY for what is computed when the code runs
     line: int
-    methods: list[tuple[str, str, list[str | None], int]] = field(default_factory=list)  # (name, verb, paths, line)
+    methods: list[tuple[str, str, list[str], int]] = field(default_factory=list)  # (name, verb, paths, line)
 
 
 class NestPlugin(BaseFrameworkPlugin):
@@ -149,13 +150,13 @@ class NestPlugin(BaseFrameworkPlugin):
             for node in idx.find(fp, {"call_expression"}):
                 call = tsast.as_call(node)
                 if call is not None and call.method == "setGlobalPrefix" and call.args:
-                    s = idx.string(fp, call.args[0])
-                    if s is not None:
-                        app = ctx.ts_package_dir(fp)
-                        found.setdefault(app, set()).add(s)
-                        opts = call.args[1] if len(call.args) > 1 else None
-                        exclude = tsast.object_value(opts, "exclude") if opts is not None and opts.type == "object" else None
-                        excluded.setdefault(app, set()).update(self._excluded(idx, fp, exclude))
+                    app, prefix = ctx.ts_package_dir(fp), idx.text(fp, call.args[0])
+                    if ANY in prefix and ctx.loaded_by_tests(fp):  # the app that a test makes says nothing of the project's own
+                        continue
+                    found.setdefault(app, set()).add(prefix)
+                    opts = call.args[1] if len(call.args) > 1 else None
+                    exclude = tsast.object_value(opts, "exclude") if opts is not None and opts.type == "object" else None
+                    excluded.setdefault(app, set()).update(self._excluded(idx, fp, exclude))
         return {d: (next(iter(v)), excluded.get(d, set())) for d, v in found.items() if len(v) == 1}
 
     @staticmethod
@@ -226,9 +227,9 @@ class NestPlugin(BaseFrameworkPlugin):
         return out
 
     @staticmethod
-    def _paths(idx, fp: str, args: list[Any], key: str | None) -> list[str | None]:
+    def _paths(idx, fp: str, args: list[Any], key: str | None) -> list[str]:
         """The paths a decorator argument names: none -> [""], a string, an array of strings, or ``{ path }``;
-        None for a path that is there but cannot be read."""
+        with ANY for a part that is computed when the code runs."""
         if not args:
             return [""]
         arg = args[0]
@@ -236,10 +237,7 @@ class NestPlugin(BaseFrameworkPlugin):
             arg = tsast.object_value(arg, key)
             if arg is None:
                 return [""]
-        found = idx.value(fp, arg)
-        if found is not None and found[1].type == "array":
-            return [idx.string(found[0], a) for a in found[1].named_children] or [""]
-        return [idx.string(fp, arg)]
+        return idx.texts(fp, arg) or [""]
 
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         if not self._files(ctx):
@@ -251,17 +249,16 @@ class NestPlugin(BaseFrameworkPlugin):
                 handler = ctx.symbol(c.file, f"{c.name}.{mname}")
                 for cpath in c.paths:
                     for mpath in mpaths:
-                        if mpath is None:
+                        if routes.is_unread(mpath):
                             continue
                         meta: dict[str, object] = {"controller": c.name}
-                        if cpath is None:  # @Controller(somethingComputed): only the method's own path is known
-                            full = routes.join(mpath)
+                        own = routes.join(cpath, mpath)
+                        key = routes.match_key(routes.canonical(own, "colon"))
+                        out = (None, key) in excluded or (verb, key) in excluded
+                        full, is_open = routes.known_end(own if out else routes.join(gprefix, cpath, mpath))
+                        full = full or "/"
+                        if is_open:  # @Controller(somethingComputed): only the end is known
                             meta["prefix_dynamic"] = True
-                        else:
-                            own = routes.join(cpath, mpath)
-                            key = routes.match_key(routes.canonical(own, "colon"))
-                            out = (None, key) in excluded or (verb, key) in excluded
-                            full = own if out else routes.join(gprefix, cpath, mpath)
                         meta["raw_path"] = full
                         path, tests = routes.canonical(full, "colon"), tuple(filter(None, [ctx.test(c.file)]))  # a test's own controller
                         yield EndpointHit(verb, path, handler.id if handler else None, c.file, line, self.id, meta, tests=tests)

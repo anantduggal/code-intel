@@ -9,6 +9,8 @@ parameter of an exported function that another file calls with a router (``requi
 across files through imports, ``require`` and exports. Prefixes compose from the objects nothing mounts, at most
 ``_MAX_PREFIXES`` per object; a ``Router()`` nothing visibly mounts keeps its own paths, marked
 ``prefix_dynamic``, and so does what is mounted on something that cannot be read: ``createApp().route("/bills", bills)``.
+A path is put together of constants (``ts_texts.py``), and a list of paths is each of them. Behind a part that is computed when the code
+runs, ``app.use(process.env.BASE, orders)``, a route has the end that is known, and is marked in the same way.
 A call that gives its app back stands for it, ``app.use(guard).get(...)``, and Hono's ``app.basePath("/api")`` for the app with
 that path before each route.
 
@@ -26,8 +28,10 @@ from typing import Any, NamedTuple, cast
 from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks.route_match import ANY
 from pipeline.frameworks.tsindex import LANG, ts_index
 from pipeline.ts_scopes import binder, names_bound_by
+from pipeline.ts_texts import may_have, member
 
 _PACKAGES = ("express", "hono", "koa-router", "@koa/router", "fastify")
 _VERBS = {
@@ -78,16 +82,10 @@ _FUNCTIONS = {"function_declaration", "function_expression", "function", "arrow_
 
 
 class _App(NamedTuple):
-    """What an expression stands for: an object, and the path that Hono's ``basePath("/api")`` sets before each of its routes; None for one
-    that cannot be read."""
+    """What an expression stands for: an object, and the path that Hono's ``basePath("/api")`` sets before each of its routes."""
 
     name: str
-    base: str | None = ""
-
-    @property
-    def holder(self) -> str:
-        """The object that a route or a mount is noted on."""
-        return self.name if self.base is not None else _NOBODY
+    base: str = ""
 
     def under(self, path: str) -> str:
         if not self.base or path in ("/", ""):
@@ -342,27 +340,33 @@ class ExpressPlugin(BaseFrameworkPlugin):
             before = self._object_of(ctx, fp, scan, call.receiver)
             if before is not None:
                 line = one.start_point[0] + 1
-                path = self._path(ctx, fp, scan, line, call.args[0])
+                path = self._paths(ctx, fp, scan, line, call.args[0])[0]
                 scan.bases.add(line)
-                scan.made[one.id] = _App(before.name, before.under(path) if path is not None and before.base is not None else None)
+                scan.made[one.id] = _App(before.name, before.under(path))
         return scan.made.get(one.id)
 
     @staticmethod
-    def _path(ctx: FrameworkCtx, fp: str, scan: _FileScan, line: int, written: Any) -> str | None:
-        """The path or the prefix that an argument of a router's call is; one that is written there is noted."""
-        text = tsast.unwrap(written)
-        if text is not None and tsast.string_value(text) is not None:
-            scan.path_texts.add((text.start_point[0] + 1, tsast.txt(text), line))
-        return ts_index(ctx).string(fp, written)
+    def _paths(ctx: FrameworkCtx, fp: str, scan: _FileScan, line: int, written: Any) -> list[str]:
+        """The paths or the prefixes that an argument of a router's call is, with ANY where one is computed when the code runs; those that are
+        written there are noted."""
+        _note_paths(scan, line, written)
+        return ts_index(ctx).texts(fp, written) or [ANY]
+
+    def _add_route(
+        self, scan: _FileScan, app: _App, method: str, paths: list[str], handler: Any, middleware: list[Any], line: int, of_file: str = ""
+    ) -> None:
+        """A route at each of the paths; at none of whose end nothing is known."""
+        scan.routes[app.name] += [
+            _Route(method, app.under(path), handler, middleware, line, of_file) for path in paths if not routes.is_unread(path)
+        ]
 
     def _read_call(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, call: tsast.Call) -> None:
         method = call.method
         line = call.node.start_point[0] + 1
         app = self._object_of(ctx, fp, scan, call.receiver)
         if app is not None and method in _VERBS and len(call.args) >= 2:
-            path = self._path(ctx, fp, scan, line, call.args[0])
-            if path is not None:
-                scan.routes[app.holder].append(_Route(_VERBS[method], app.under(path), *_handler_of(call.args[1:]), line))
+            paths, given = self._paths(ctx, fp, scan, line, call.args[0]), _handler_of(call.args[1:])
+            self._add_route(scan, app, _VERBS[method], paths, *given, line)
             return
         if app is not None and method == "route" and len(call.args) == 1:
             held = ts_index(ctx).value(fp, call.args[0])
@@ -377,33 +381,35 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 base = tsast.as_call(base.receiver)
             if base is not None and base.method == "route" and len(base.args) == 1:
                 app = self._object_of(ctx, fp, scan, base.receiver)
-                path = self._path(ctx, fp, scan, line, base.args[0]) if app is not None else None
-                if app is not None and path is not None and call.args:
-                    scan.routes[app.holder].append(_Route(_VERBS[method], app.under(path), call.args[-1], call.args[:-1], line))
+                if app is not None and call.args:
+                    paths = self._paths(ctx, fp, scan, line, base.args[0])
+                    self._add_route(scan, app, _VERBS[method], paths, call.args[-1], call.args[:-1], line)
             return
         if method in _MOUNT and call.args and (app is not None or len(call.args) >= 2):
             self._read_mount(ctx, fp, scan, app, call, line)
             return
         if app is not None and method == "register" and call.args:  # Fastify: register(plugin, { prefix })
-            opts = call.args[1] if len(call.args) > 1 else None
-            prefix = self._path(ctx, fp, scan, line, tsast.object_value(opts, "prefix")) if opts is not None else None
+            prefix = self._prefix_of(ctx, fp, scan, line, call.args[1]) if len(call.args) > 1 else ""
             scan.installs.append((app.name, call.args[0], 0))
-            scan.mounts.append((app.holder, app.under(prefix or ""), ("install", call.args[0], 0), line))
+            scan.mounts.append((app.name, app.under(prefix), ("install", call.args[0], 0), line))
             return
         # installer: require("./routes")(app) / installRoutes(app) / routes.attach(router)
         for i, arg in enumerate(call.args):
             if (given := self._object_of(ctx, fp, scan, arg)) is not None:
                 scan.installs.append((given.name, call.callee, i))
-                scan.mounts.append((given.holder, given.under(""), ("install", call.callee, i), line))
+                scan.mounts.append((given.name, given.under(""), ("install", call.callee, i), line))
 
     def _read_mount(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, app: _App | None, call: tsast.Call, line: int) -> None:
-        """``app.use("/orders", guard, orders)``, and Hono's ``app.route("/orders", orders)``. On something that cannot be read, ``createApp()``, or
-        behind such a path, what is mounted has an open front: nothing serves it at "/"."""
-        prefix = self._path(ctx, fp, scan, line, call.args[0])
-        is_open = app is None or (prefix is None and call.method == "route")
-        if app is None and prefix is None and call.method == "use":  # ``server.use(app)`` says nothing of a path
+        """``app.use("/orders", guard, orders)``, and Hono's ``app.route("/orders", orders)``. On something that cannot be read, ``createApp()``,
+        what is mounted has an open front: nothing serves it at "/". ``use`` begins with a path where the argument is a text or a list of them,
+        and may where nothing is known of it, ``(app, config) => app.use(config.prefix, orders)``; else with a function that runs before the others."""
+        idx, first = ts_index(ctx), call.args[0]
+        may_be_one = len(call.args) > 1 and idx.is_unknown(fp, first) and self._object_of(ctx, fp, scan, first) is None
+        has_path = call.method == "route" or idx.is_text(fp, first) or may_be_one
+        if app is None and not has_path:  # ``server.use(app)`` says nothing of a path
             return
-        given = call.args[1:2] if call.method == "route" else call.args[1:] if prefix is not None else call.args
+        prefixes = self._paths(ctx, fp, scan, line, call.args[0]) if has_path else [""]
+        given = call.args[1:2] if call.method == "route" else call.args[1:] if has_path else call.args
         for arg in given:
             inner = tsast.as_call(arg)
             child = inner.receiver if inner is not None and inner.method in ("routes", "middleware") and not inner.args else arg  # koa
@@ -411,15 +417,27 @@ class ExpressPlugin(BaseFrameworkPlugin):
             while _sets_a_base(begins):  # it stands in the routes already: who mounts ``app.basePath("/api")`` mounts all of the app
                 begins = _given_back(scan, cast(tsast.Call, tsast.as_call(begins)).receiver)
             known = self._object_of(ctx, fp, scan, begins)
-            on, before = (_NOBODY, prefix or "") if is_open or app is None else (app.holder, app.under(prefix or ""))
-            scan.mounts.append((on, before, ("app", known.name) if known is not None else begins, line))
+            on = app if app is not None else _App(_NOBODY)
+            scan.mounts += [(on.name, on.under(prefix), ("app", known.name) if known is not None else begins, line) for prefix in prefixes]
             if app is not None and call.method == "use":
                 scan.middleware.append(arg)
+
+    def _prefix_of(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, line: int, options: Any) -> str:
+        """The prefix in the options of Fastify's ``register``; ANY where they may hold one that cannot be read."""
+        found = ts_index(ctx).value(fp, options)
+        if found is None or found[1].type != "object" or ts_index(ctx).changes.is_written(*found, "prefix"):
+            return ANY
+        prefix = member(found[1], "prefix")
+        if prefix is None:
+            return ANY if may_have(found[1], "prefix") else ""
+        if found[0] == fp:
+            _note_paths(scan, line, prefix)
+        return ts_index(ctx).text(found[0], prefix)
 
     def _fastify_route(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, app: _App, held: tuple[str, Any], line: int) -> None:
         idx, (at, opts) = ts_index(ctx), held
         written = tsast.object_value(opts, "url") or tsast.object_value(opts, "path")
-        url = self._path(ctx, fp, scan, line, written) if at == fp else idx.string(at, written)
+        paths = self._paths(ctx, fp, scan, line, written) if at == fp else idx.texts(at, written) or [ANY]
         mnode = tsast.object_value(opts, "method")
         methods = (
             [idx.string(at, mnode)]
@@ -427,8 +445,8 @@ class ExpressPlugin(BaseFrameworkPlugin):
             else [idx.string(at, m) for m in (mnode.named_children if mnode is not None else [])]
         )
         for m in methods:
-            if url is not None and m:
-                scan.routes[app.holder].append(_Route(m.upper(), app.under(url), *_handler_of([opts]), line, at))
+            if m:
+                self._add_route(scan, app, m.upper(), paths, *_handler_of([opts]), line, at)
 
     def _function_param(self, ctx: FrameworkCtx, fp: str, callee: Any, argi: int) -> tuple[str, str] | None:
         """(file, parameter name) of the function *callee* names, for its argument at *argi*."""
@@ -545,9 +563,11 @@ class ExpressPlugin(BaseFrameworkPlugin):
                     for r in rlist:
                         # router.get("/") under app.use("/orders", router) serves /orders
                         full = (prefix if r.path in ("/", "") else routes.join(prefix, r.path)) if prefix else r.path
+                        full, is_open = routes.known_end(full)
+                        full = full or "/" if is_open else full
                         handler = idx.handler(r.of_file or fp, r.handler)
                         meta: dict[str, object] = {"raw_path": full, "router": obj.partition("#")[0]}
-                        if unknown:
+                        if unknown or is_open:
                             meta["prefix_dynamic"] = True
                         seen: set[str] = set()
                         for form in routes.colon_forms(full):  # an optional part serves two shapes
@@ -580,6 +600,14 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 if node is not None:
                     roots.setdefault(node.id, f"alive_framework: {self.id}: middleware")
         return roots
+
+
+def _note_paths(scan: _FileScan, line: int, written: Any) -> None:
+    given = tsast.unwrap(written)
+    for each in given.named_children if given is not None and given.type == "array" else [given]:
+        text = tsast.unwrap(each)
+        if text is not None and tsast.string_value(text) is not None:
+            scan.path_texts.add((text.start_point[0] + 1, tsast.txt(text), line))
 
 
 def _handler_of(given: list[Any]) -> tuple[Any, list[Any]]:
