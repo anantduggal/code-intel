@@ -1,0 +1,127 @@
+name: Gate
+
+# A new version of code-intel beside the present one on real projects (eval/gate): does every command end, is a link or a line of an answer gone, is an
+# update what a whole build is, what does it cost. The projects are read and never run, no model is asked, and no job has a secret.
+#
+# The release line starts it for a candidate. A branch gate-trial/** starts it by itself, with what eval/gate/trial.json says in place of the inputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: The present version, a full sha
+        required: true
+      new:
+        description: The new one, a full sha
+        required: true
+      projects:
+        description: Names out of eval/gate/projects.json, with commas between; all without a word
+        default: ""
+      at_once:
+        description: How many projects at one time
+        default: "20"
+  push:
+    branches: ["gate-trial/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    name: which projects
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runs: ${{ steps.list.outputs.runs }}
+      at_once: ${{ steps.list.outputs.at_once }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        env:
+          BASE: ${{ inputs.base }}
+          NEW: ${{ inputs.new }}
+          PROJECTS: ${{ inputs.projects }}
+          AT_ONCE: ${{ inputs.at_once }}
+        run: python3 eval/gate/runs.py >> "$GITHUB_OUTPUT"
+
+  project:
+    name: ${{ matrix.run.project }} (${{ matrix.run.shown }})
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.list.outputs.at_once) }}
+      matrix:
+        run: ${{ fromJSON(needs.list.outputs.runs) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: gate
+
+      - uses: actions/checkout@v4
+        with:
+          path: base
+          ref: ${{ matrix.run.base }}
+
+      - uses: actions/checkout@v4
+        with:
+          path: new
+          ref: ${{ matrix.run.new }}
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "*/uv.lock"
+
+      - name: Install both (locked)
+        run: |
+          uv sync --locked --python 3.12 --directory base
+          uv sync --locked --python 3.12 --directory new
+
+      # Made anew each time: a cache that one candidate's branch leaves is not seen from the next one's
+      - name: The present version
+        run: python3 gate/eval/gate/side.py ${{ matrix.run.project }} base base.json.gz
+
+      - name: The new version
+        run: python3 gate/eval/gate/side.py ${{ matrix.run.project }} new new.json.gz --than base.json.gz
+
+      - name: Beside each other
+        run: |
+          set -o pipefail
+          named=()
+          for file in new/eval/gate/named/*.txt; do
+            [ -e "$file" ] && [ ! -e "base/${file#new/}" ] && named+=("$file")
+          done
+          judge() { python3 gate/eval/gate/judge.py base.json.gz new.json.gz --named "${named[@]}" "$@" | tee said.txt; }
+          code=0
+          judge || code=$?
+          if [ "$code" = 3 ]; then  # the machine or the version: both once more on this one
+            python3 gate/eval/gate/side.py ${{ matrix.run.project }} base again-base.json.gz
+            python3 gate/eval/gate/side.py ${{ matrix.run.project }} new again-new.json.gz --than again-base.json.gz
+            code=0
+            judge --again again-base.json.gz again-new.json.gz || code=$?
+          fi
+          { echo '```'; head -c 60000 said.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.run.project }}-${{ matrix.run.shown }}-${{ github.run_attempt }}
+          path: |
+            base.json.gz
+            new.json.gz
+            said.txt
+          retention-days: 7
+
+  gate:
+    name: gate
+    needs: [list, project]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # A project that was left out, did not start or ran out of time is no success either
+      - name: Every project was good
+        run: test "${{ needs.list.result }} ${{ needs.project.result }}" = "success success"
