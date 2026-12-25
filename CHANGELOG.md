@@ -438,6 +438,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: `if lambda: ...:` at the top level of a file no longer ends the whole build.** A lambda without parentheses as the condition of an `if`, `elif` or `while`, or as what a `for`, a `match` or an
+  `except` takes, was read as a statement of the module and asked for its name, and the project got no graph at all.
 - **A function that you rename to `_key`, with a new `key` in front of it, is not told as broken.** A review said that the helper inside it was
   removed and still called: it looked for the call in the new function that has the old name. Each line is asked by the function it stands in now.
 - **Rust: a call inside a macro at the top of a file no longer ends the whole build.** `once!(SUM, Price(1).total())`, where two traits
