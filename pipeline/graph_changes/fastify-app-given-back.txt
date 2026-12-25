@@ -1,0 +1,1 @@
+A Fastify app that a call gives back, `app.withTypeProvider()`, `app.register(...)`, is that app: its routes are in the graph.
