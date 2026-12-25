@@ -1365,6 +1365,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A line more in `go.mod` no longer builds all of Go anew.** After `go get`, an update of GitHub's CLI took 14 seconds, whatever the line said. Now Go
+  asks its settings again and takes over all that has the same answers: for a module that no file imports, no Go file is read. Another name of the module,
+  another version of one that is imported, another Go release or a `vendor` folder still bring what they change.
 - **A build of a Go project reads only what it asks for of other modules.** One question about a package of another module had all that it
   declares read: 43,140 names in a build of GitHub's CLI, of which it asks for at most 1,991. Now the names are looked up, and a declaration
   is read when a call, a type or an alias leads to it. The graph is the same.
