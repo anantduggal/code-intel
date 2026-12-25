@@ -46,7 +46,6 @@ THROUGH = "through"  # the function of the project that sends a request for the 
 _NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, BASES_GIVEN, UNREAD_REQUESTS, OBJECTS_READ)
 OF_REQUESTS = (OBJECTS_READ, UNREAD_REQUESTS)  # those that go with the requests of a file, which such an edit can change as well
 ASKED_ANEW = (GIVEN, ASKED_OF_SETTINGS)  # those that an edit in another file can change (`ts_given.Given.finish`)
-_FRONTEND = "frontend/"  # where the TS stages put a frontend beside the repository
 _COMPUTED = ":param"  # a computed part of an address, as url_path shows it
 ADDRESS_STARTS = ("/", "http://", "https://")
 _HOST_RE = re.compile(r"(?:https?:)?//([^/?#]*)")
@@ -131,7 +130,7 @@ def put_requests(graph: KnowledgeGraph, files: Collection[str] | None, requests:
     graph.remove_nodes({n.id for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and (files is None or n.file_path in files)})
     for request in requests:
         if files is None or request.file in files:
-            graph.add_node(_node(request))
+            graph.add_node(_node(request, built_in="frontend/"))
 
 
 def put_notes(node: Node, notes: Mapping[str, object]) -> None:
@@ -146,7 +145,8 @@ def _put_notes(node: Node, notes: Mapping[str, object]) -> None:
     node.metadata = kept if kept or node.metadata else node.metadata
 
 
-def _node(request: Request) -> Node:
+def _node(request: Request, *, built_in: str = "") -> Node:
+    """Its id is without the folder that the files are *built_in*."""
     address = request.address
     metadata: dict[str, object] = {
         "http_method": request.method,
@@ -165,7 +165,7 @@ def _node(request: Request) -> Node:
     if request.unsure:
         metadata["unsure"] = list(request.unsure)
     return Node(
-        id=f"apicall:{request.method}:{address.path}:{request.file.removeprefix('frontend/')}:{request.line}:{request.column}",
+        id=f"apicall:{request.method}:{address.path}:{request.file.removeprefix(built_in)}:{request.line}:{request.column}",
         name=f"{request.method} {address.host or ''}{address.path}",
         kind=NodeKind.API_CALL,
         file_path=request.file,
@@ -374,8 +374,7 @@ def _app(file_path: str, files: Mapping[str, Node]) -> tuple[str | None, str]:
     """The app a file belongs to: its repository, and the folder of its package."""
     file = files.get(file_path)
     note = (file.metadata or {}) if file is not None else {}
-    folder = file_path.removesuffix(note[INSIDE]) if INSIDE in note else _FRONTEND if file_path.startswith(_FRONTEND) else ""
-    return note.get("repo"), folder
+    return note.get("repo"), file_path.removesuffix(note[INSIDE]) if INSIDE in note else ""
 
 
 def _address(request: Node, changed: set[str]) -> Address:

@@ -144,7 +144,7 @@ class Sends:
                 said[call["function"]].append((path, call))
         found: dict[str, list[SentCall]] = defaultdict(list)
         todo, asked = [r["of"] for those in self._all_requests(held).values() for r in those], set[str]()
-        bases = replaced_by(self.tr.graph) if todo else {}
+        bases = replaced_by(self.tr.graph, built_in=_FRONTEND) if todo else {}
         while todo:
             if (function := todo.pop()) in asked:
                 continue
@@ -160,14 +160,12 @@ class Sends:
         }
 
     def _calls_named(self, function: str) -> list[tuple[_Walker, SyntaxNode]]:
-        return [*self._calls.get(function, ()), *self._calls.get(f"{_FRONTEND}{function}", ())]
+        return self._calls.get(f"{_FRONTEND}{function}", [])
 
     def _not_walked(self, calls: Mapping[str, list[SentCall]], held: Mapping[str, SendNotes]) -> set[str]:
         """The files with a call of a function that sends something, of which there is no note: it did not when they were read. Only one in a
         file that was read again can be such a function."""
-        asked = {
-            name for name in self._asked if not {name.partition(":")[0], f"{_FRONTEND}{name.partition(':')[0]}"}.isdisjoint(self.tr.walked)
-        }
+        asked = {name for name in self._asked if f"{_FRONTEND}{name.partition(':')[0]}" in self.tr.walked}
         there = {(path, call["function"]) for path, those in calls.items() for call in those}
         links = (e for kind in (EdgeType.CALLS, EdgeType.USES_HOOK) for e in self.tr.graph.get_edges(kind)) if asked else ()
         new = {(e.source_id.partition(":")[0], name) for e in links if (name := _plain(e.target_id)) in asked}
@@ -201,20 +199,20 @@ class Sends:
     def _family(self, name: str) -> list[str]:
         """A class, those that extend it, and those that it extends, over any others between."""
         if self._extends is None:
-            self._extends = extending(self.tr.graph)
+            self._extends = extending(self.tr.graph, built_in=_FRONTEND)
         return [name, *reached(name, self._extends.above), *reached(name, self._extends.below)]
 
     def _field_of(self, name: str, field_name: str) -> Said:
         """What a class gives a field of its objects itself: in its constructor, else where it declares it. An empty list for nothing, and ANY
         where any code of it can give it something else."""
-        c = self.tr.class_of(name) or self.tr.class_of(f"{_FRONTEND}{name}")
+        c = self.tr.class_of(f"{_FRONTEND}{name}")
         if c is None or c.body is None:
             return []
         reader = _Reader(self, self.tr.walker(c.module), None)
         value = self.tr.requests.given_by(c, field_name)
         others = [other for other in self.tr.set_on_this(c).get(field_name, []) if other != value]
         texts = [reader.said(reader.text(c.module, one)) if one is not None else ANY for one in (value, *others)]
-        self._read[c.module.path, f"{_plain(name)}.{field_name}"] = reader.read
+        self._read[c.module.path, f"{name}.{field_name}"] = reader.read
         if field_name in self._counted(c):
             return ANY
         if others:
@@ -239,19 +237,19 @@ class Sends:
 
     def _given_back(self, name: str) -> list[Said]:
         """The texts that a function returns, ANY for one that cannot be read."""
-        path = name.partition(":")[0]
-        for mounted in (path, f"{_FRONTEND}{path}"):
-            if mounted not in self._functions and mounted in self.tr.nodes_by_file and (m := self.tr.module(mounted)) is not None:
-                self._functions[mounted] = _functions_in(self.tr.walker(m))
-            walker, functions = self._functions.get(mounted, (None, {}))
-            function = functions.get(name) or functions.get(f"{_FRONTEND}{name}")
-            if walker is not None and function is not None:
-                values = self.tr.results(walker.m, function)[:_MOST_RETURNS]
-                reader = _Reader(self, walker, function)
-                texts = [reader.said(reader.text(walker.m, value)) for value in values]
-                self._read[mounted, name] = reader.read
-                return texts or [ANY]
-        return [ANY]
+        symbol = f"{_FRONTEND}{name}"
+        path = symbol.partition(":")[0]
+        if path not in self._functions and path in self.tr.nodes_by_file and (m := self.tr.module(path)) is not None:
+            self._functions[path] = _functions_in(self.tr.walker(m))
+        walker, functions = self._functions.get(path, (None, {}))
+        function = functions.get(symbol)
+        if walker is None or function is None:
+            return [ANY]
+        values = self.tr.results(walker.m, function)[:_MOST_RETURNS]
+        reader = _Reader(self, walker, function)
+        texts = [reader.said(reader.text(walker.m, value)) for value in values]
+        self._read[path, name] = reader.read
+        return texts or [ANY]
 
     def _call(self, walker: _Walker, call: SyntaxNode, function: str) -> SentCall:
         """What a call gives to a function that sends it, with the holes of the nearest function around it that hands on a parameter."""
