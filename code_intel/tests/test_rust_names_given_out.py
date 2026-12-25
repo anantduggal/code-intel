@@ -63,6 +63,51 @@ mod sys;
 mod sys;
 pub use sys::handle;
 
+pub mod lines {
+    #[cfg(unix)]
+    pub mod unix { pub fn open() -> u32 { 1 } }
+    #[cfg(windows)]
+    pub mod windows { pub fn open() -> u32 { 2 } }
+    #[cfg(unix)]
+    pub use unix::open;
+    #[cfg(windows)]
+    pub use windows::open;
+}
+
+pub mod globs {
+    #[cfg(unix)]
+    pub mod unix { pub fn open() -> u32 { 1 } }
+    #[cfg(windows)]
+    pub mod windows { pub fn open() -> u32 { 2 } }
+    #[cfg(unix)]
+    pub use unix::*;
+    #[cfg(windows)]
+    pub use windows::*;
+}
+
+pub mod renamed {
+    #[cfg(unix)]
+    pub mod unix { pub fn open() -> u32 { 1 } }
+    #[cfg(windows)]
+    pub mod windows { pub fn open() -> u32 { 2 } }
+    #[cfg(unix)]
+    use unix as imp;
+    #[cfg(windows)]
+    use windows as imp;
+    pub use imp::open;
+}
+
+pub mod whole {
+    #[cfg(unix)]
+    pub mod unix { pub fn open() -> u32 { 1 } }
+    #[cfg(windows)]
+    pub mod windows { pub fn open() -> u32 { 2 } }
+    #[cfg(unix)]
+    pub use unix as sys;
+    #[cfg(windows)]
+    pub use windows as sys;
+}
+
 pub mod left {
     pub use super::right::*;
     pub fn west() -> u32 { 1 }
@@ -185,9 +230,19 @@ def test_a_path_through_a_name_that_is_given_out(shop: Path, path: str, found: s
     assert f"**File:** {symbol['file_path']}:{symbol['start_line']}\n" in by_server(shop, path)
 
 
-def test_a_name_that_is_another_one_under_another_cfg_leads_to_each(shop: Path) -> None:
-    each = [f"shop-core/src/{system}.rs:handle:Function" for system in ("unix", "windows")]
-    assert all(one in told for one in each for told in (by_server(shop, "shop_core::handle"), by_command(shop, "shop_core::handle")))
+@pytest.mark.parametrize(
+    ("path", "each"),
+    [
+        ("shop_core::handle", "shop-core/src/{}.rs:handle:Function"),
+        ("shop_core::lines::open", LIB + ":lines.{}.open:Function"),
+        ("shop_core::globs::open", LIB + ":globs.{}.open:Function"),
+        ("shop_core::renamed::open", LIB + ":renamed.{}.open:Function"),
+        ("shop_core::whole::sys::open", LIB + ":whole.{}.open:Function"),
+    ],
+)
+def test_a_name_that_is_another_one_under_another_cfg_leads_to_each(shop: Path, path: str, each: str) -> None:
+    for told in (by_server(shop, path), by_command(shop, path)):
+        assert all(each.format(system) in told for system in ("unix", "windows"))
 
 
 @pytest.mark.parametrize("path", REFUSED)

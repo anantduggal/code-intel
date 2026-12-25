@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -223,12 +224,14 @@ def by_path(q: str, adapter: Any) -> list[str]:
 
 
 def _followed(parts: list[_Part], way: Way, adapter: Any) -> list[str]:
-    """What stands under a path, or else under the name that a module gives out, ``pub use``, for its first part."""
+    """What stands under a path, or else under the name that a module gives out, ``pub use``, for its first part: the longest one that leads
+    somewhere, with all that it is, for under each `cfg` it can be something else."""
     if found := _written(parts, way, adapter):
         return found
-    for stands, rest, further in standing_for(parts, way, _names_given_out(adapter)):
-        if found := _followed([*stands, *rest], further, adapter):
-            return found
+    given = standing_for(parts, way, _names_given_out(adapter))
+    for _, same in itertools.groupby(given, key=lambda each: len(each[1])):
+        if found := dict.fromkeys(i for stands, rest, further in same for i in _followed([*stands, *rest], further, adapter)):
+            return [*found]
     return []
 
 
