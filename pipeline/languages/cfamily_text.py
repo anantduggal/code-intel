@@ -219,11 +219,14 @@ def taken_back(src: bytes) -> Callable[[str, int], int | None]:
     branches: list[tuple[int, int]] = []  # the open conditions: where each begins, and which branch of it this is
     at: list[int] = [0]
     around: list[tuple[tuple[int, int], ...]] = [()]  # the conditions from each byte of ``at`` on
-    undone: dict[bytes, list[tuple[int, tuple[tuple[int, int], ...]]]] = {}
+    # name -> of each ``#undef`` of it the byte, the line, and the conditions around it
+    undone: dict[bytes, list[tuple[int, int, tuple[tuple[int, int], ...]]]] = {}
+    line, counted = 1, 0  # the lines are counted once, from one ``#undef`` to the next
     for found in _CONDITIONS.finditer(src):
         word, name = found.group(1), found.group(2)
         if name is not None:
-            undone.setdefault(name, []).append((found.start(), tuple(branches)))
+            line, counted = line + src.count(b"\n", counted, found.start()), found.start()
+            undone.setdefault(name, []).append((counted, line, tuple(branches)))
             continue
         if word.startswith(b"if"):
             branches.append((found.start(), 0))
@@ -236,8 +239,8 @@ def taken_back(src: bytes) -> Callable[[str, int], int | None]:
 
     def line_of(name: str, defined: int) -> int | None:
         here = around[bisect_right(at, defined) - 1]
-        later = (start for start, under in undone.get(name.encode(), ()) if start > defined and here[: len(under)] == under)
-        first = next(later, None)
-        return src.count(b"\n", 0, first) + 1 if first is not None else None
+        found = undone.get(name.encode(), [])
+        later = range(bisect_right(found, defined, key=lambda one: one[0]), len(found))
+        return next((found[i][1] for i in later if here[: len(found[i][2])] == found[i][2]), None)
 
     return line_of

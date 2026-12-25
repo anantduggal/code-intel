@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import write_repo
+from pipeline.languages.cfamily_text import taken_back
 
 FILES = {
     "src/util.h": """
@@ -218,6 +219,22 @@ def test_a_macro_that_is_taken_back_hides_no_function(calls) -> None:
 
 def test_a_macro_that_is_taken_back_under_a_condition_may_still_be_there(calls) -> None:
     assert {callee for caller, callee in calls if caller == "gen/maybe.c:chosen"} == {"gen/maybe.h:pick!"}
+
+
+def test_the_lines_are_counted_once_for_all_the_macros_of_a_file() -> None:
+    counted = 0
+
+    class Source(bytes):
+        def count(self, sub, start=0, end=None, /):
+            nonlocal counted
+            counted += len(self[start:end])
+            return super().count(sub, start, end)
+
+    names = [f"step{n}" for n in range(100)]
+    text = "".join(f"#define {name} other\n#undef {name}\n" for name in names)
+    line_of = taken_back(Source(text.encode()))
+    assert [line_of(name, text.index(f"#define {name} ")) for name in names] == list(range(2, 202, 2))
+    assert counted <= len(text)
 
 
 def test_a_macro_in_a_header_the_caller_does_not_include_is_not_called(edges) -> None:
