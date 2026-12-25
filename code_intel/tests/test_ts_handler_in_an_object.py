@@ -86,8 +86,8 @@ def test_what_runs_around_a_handler_is_in_use(tmp_path: Path, way: str, hooks: s
         ('app.route({ url: "/a", handler() {} }).route({ url: "/b", handler() {} })', {"app.route.handler#1": 'app.route({ url: "/a" }).handler', "app.route.handler#2": 'app.route({ url: "/b" }).handler'}),
         (f"app.route({ROUTE})", {"app.route.handler#1": f"app.route({ROUTE[:60]}…).handler"}),  # as far as a name has room
         ('define("sum", () => load("1"))()', {"define#1": 'define("sum")'}),
+        (f"translate({{ {TABLE}, items: (n) => load(n) }})", {"translate.items#1": f"translate({f'{{ {TABLE} }}'[:60]}…).items"}),
         # nothing says what it is for, or somebody holds it
-        (f"translate({{ {TABLE}, items: (n) => load(n) }})", {}),  # nor does a table say it of each function in it
         ("sort({ by: (a) => load(a) })", {}),
         ('sort({ name: "", by: (a) => load(a) })', {}),
         ('store("cart", { actions: { add() { load("1") } } })', {}),

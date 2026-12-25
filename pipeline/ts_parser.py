@@ -8,7 +8,6 @@ Component/Hook nodes and DEFINES/CALLS edges.
 from __future__ import annotations
 
 import functools
-import itertools
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -105,7 +104,6 @@ _NAMED_HOLDERS = _CLASS_TYPES | _VALUE_HOLDERS | {"function_declaration", "gener
 _FUNCTION_NODES = _FUNCTION_VALUES | {"function_declaration", "generator_function_declaration", "method_definition"}
 _TEXTS = frozenset({"string", "template_string"})
 _LONGEST_TEXT = 60  # of what a call says beside the function that it gets, in that function's name
-_MOST_TEXTS = 8  # of one call or one object that say what a function is for: in a table of a thousand each would be said for each
 _DEFINITION_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.COMPONENT, NodeKind.HOOK, NodeKind.CLASS, NodeKind.METHOD})
 _FUNC_BOUNDARY_TYPES = frozenset({"arrow_function", "function_declaration", "function_expression", "function"})
 
@@ -518,17 +516,22 @@ def _add_nested_symbols(
         argument = _argument_with(node)
         place, call = around.of(node), _call_around(argument)
         called = around.called(call)
-        gets, beside = around.gets(call), around.texts_beside(node)
+        gets, beside = around.gets(call), around.beside(node)
         if not _is_handed(node, argument, call, called, place, gets, beside):
             continue
         function = unwrap_expression(node.child_by_field_name("value")) if node.type == "pair" else node
         holder = place.symbol
         holder_id = holder.id if holder is not None else file_id
         meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id, "handed": function.start_point[1]}
-        meta["said"] = [[*said] for said in _said(argument, call, called, around, beside)]
+        together = node.parent.id if node.parent is not None and node.parent.type == "object" else node.id
+        if (first := around.said_on.get(together)) is not None:  # the texts are the same for all functions of an object
+            meta["said_with"] = first
+        else:
+            meta["said"] = [[*said] for said in _said(argument, call, called, around, beside)]
         if not is_component and (holder is None or holder.kind == NodeKind.CONSTANT):  # in a function only when that runs
             meta["dead_code_root"] = "alive_handed: a call that runs when the file is loaded gets it"
         nodes.append(_handed_function(node, function, gets, called, beside, source, file_path, holder, taken, turns, meta))
+        around.said_on.setdefault(together, nodes[-1].id)
         edges.append(Edge(source_id=holder_id, target_id=nodes[-1].id, type=EdgeType.DEFINES))
 
 
@@ -540,8 +543,18 @@ class _Place(NamedTuple):
     symbol: Node | None
 
 
+class _Beside(NamedTuple):
+    """The texts in an object, each with its key, ``url`` and ``"/x"``, and how they are written in a name. An empty one says nothing."""
+
+    texts: list[tuple[str, Any]]
+    written: str
+
+
+_NOTHING_BESIDE = _Beside([], "")
+
+
 class _Gets(NamedTuple):
-    """What a call gets: the first of it, also as it is written on one line, and the texts, as many as are said."""
+    """What a call gets: the first of it, also as it is written on one line, and the texts."""
 
     first: Any
     written: str
@@ -564,7 +577,8 @@ class _Surroundings:
         self._in: dict[int, _Place] = {}  # node -> the place of what stands in it
         self._left_out: dict[int, list[str]] = {}  # a call that gets a function -> what it is called on, see ``called``
         self._gets: dict[int, _Gets] = {}  # a call -> what it gets
-        self._texts: dict[int, list[tuple[str, Any]]] = {}  # an object -> its texts, see ``texts_beside``
+        self._beside: dict[int, _Beside] = {}  # an object -> its texts
+        self.said_on: dict[int, str] = {}  # an object -> the function in it that the texts are noted on
 
     def of(self, node: Any) -> _Place:
         way: list[Any] = []
@@ -591,17 +605,16 @@ class _Surroundings:
     def gets(self, call: Any) -> _Gets:
         if call.id not in self._gets:
             given = _given(call)
-            texts = list(itertools.islice((each for each in given if each.type in _TEXTS), _MOST_TEXTS))
+            texts = [each for each in given if each.type in _TEXTS]
             self._gets[call.id] = _Gets(given[0], " ".join(_node_text(given[0]).split()), texts) if given else _Gets(None, "", [])
         return self._gets[call.id]
 
-    def texts_beside(self, function: Any) -> list[tuple[str, Any]]:
-        """The texts that stand in the same object literal as a function, each with its key: ``url`` and ``"/x"``. An empty one says nothing, nor
-        does one of a table: ``{ hello: "Hello", bye: "Bye", ..., items: (n) => plural(n) }``."""
+    def beside(self, function: Any) -> _Beside:
+        """The texts that stand in the same object literal as a function."""
         obj = function.parent
         if obj.type != "object":
-            return []
-        if obj.id not in self._texts:
+            return _NOTHING_BESIDE
+        if obj.id not in self._beside:
             texts = [
                 (member_key(part.child_by_field_name("key")), value)
                 for part in obj.named_children
@@ -610,8 +623,8 @@ class _Surroundings:
                 and value.type in _TEXTS
                 and value.named_child_count
             ]
-            self._texts[obj.id] = texts if len(texts) <= _MOST_TEXTS else []
-        return self._texts[obj.id]
+            self._beside[obj.id] = _Beside(texts, f"{{ {', '.join(f'{key}: {_node_text(text)}' for key, text in texts)} }}")
+        return self._beside[obj.id]
 
     def called(self, call: Any) -> list[str]:
         """What a call calls, in parts, with the texts that it says: ``app``, ``.route``, ``("/x")`` and ``.get`` for
@@ -678,7 +691,7 @@ def _call_around(function: Any) -> Any:
 
 
 def _is_handed(
-    function: Any, argument: Any, call: Any, called: list[str], place: _Place, gets: _Gets, beside: list[tuple[str, Any]]
+    function: Any, argument: Any, call: Any, called: list[str], place: _Place, gets: _Gets, beside: _Beside
 ) -> bool:
     """Whether a function that a call gets has a symbol of its own: only where a text of that call says what it is for, a path or an event,
     ``app.get("/x", (c) => ...)``, or behind Express' ``router.route("/x")``. In an object that is a text under another key of it, ``{ url: "/x",
@@ -686,20 +699,20 @@ def _is_handed(
     ``const load = cache((id) => ...)``, ``sort({ by: (a) => a.size })``."""
     if place.owner is not None and not place.inside:
         return False  # ``const Row = lazy("row", () => <tr />)``: that is ``Row`` itself
-    if beside:
+    if beside.texts:
         return True
     is_near = function == argument or function.parent == argument  # not what stands deeper in the object: ``store("cart", { actions: { add() {} } })``
     return is_near and (gets.text_before(argument) is not None or _behind_a_route(call, called) is not None)
 
 
 def _said(
-    argument: Any, call: Any, called: list[str], around: _Surroundings, beside: list[tuple[str, Any]]
+    argument: Any, call: Any, called: list[str], around: _Surroundings, beside: _Beside
 ) -> list[tuple[str, int, str]]:
     """The texts in question as they are written, their lines and the method that gets them, and those of the calls that this one is written in:
     ``app.on("GET", "/orders", cache.wrap("one", (c) => ...))``, and those beside it in an object: ``{ id: "sum", run: () => ... }``."""
     route = _behind_a_route(call, called) if around.gets(call).text_before(argument) is None else None
     said = [(_node_text(route), route.start_point[0] + 1, called[-1].lstrip("."))] if route is not None else []
-    said += [(_node_text(text), text.start_point[0] + 1, called[-1].lstrip(".") if called else "") for _, text in beside]
+    said += [(_node_text(text), text.start_point[0] + 1, called[-1].lstrip(".") if called else "") for _, text in beside.texts]
     at = argument.parent
     while at is not None and at.type in ("call_expression", "arguments", "array", "parenthesized_expression"):
         gets = at.child_by_field_name("function") if at.type == "call_expression" else None
@@ -725,7 +738,7 @@ def _handed_function(
     function: Any,
     gets: _Gets,
     called: list[str],
-    beside: list[tuple[str, Any]],
+    beside: _Beside,
     source: bytes,
     file_path: str,
     holder: Node | None,
@@ -742,8 +755,8 @@ def _handed_function(
     callee = "".join(part for part in parts if part[0] != "(").lstrip(".") or "call"
     said = "".join(parts).lstrip(".") or callee
     given = gets.written if gets.first.end_byte <= function.start_byte else ""
-    if beside and not (given and gets.first.type in _TEXTS):
-        given = f"{{ {', '.join(f'{key}: {_node_text(text)}' for key, text in beside)} }}"
+    if beside.texts and not (given and gets.first.type in _TEXTS):
+        given = beside.written
     title = f"{said if len(said) <= _LONGEST_TEXT else callee}({given if len(given) <= _LONGEST_TEXT else given[:_LONGEST_TEXT] + '…'})"
     key = "" if node == function and node.type != "method_definition" else f".{_member_name(node)}"
     path = re.sub(r"[^\w$.]", "_", f"{callee}{key}")
