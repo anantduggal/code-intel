@@ -35,7 +35,7 @@ from code_intel.freshness.revisions import STATE_DIR, LinkedState, make_state_di
 from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
-from code_intel.review.scratch import STALE_AFTER_S, ScratchDir, stop_waits
+from code_intel.review.scratch import PREFIX, STALE_AFTER_S, ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
@@ -63,8 +63,10 @@ PLAIN_GIT = {
     "blame": ("--no-textconv",),
     "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name", "--no-recurse-submodules"),
 }
-#: The same for a setting that has no option: with this one, git writes a blank line of the context without its sign.
-PLAIN_SETTINGS = {"diff": ("-c", "diff.suppressBlankEmpty=false")}
+#: A clone that lacks files fetches them when git needs one, and a fetch can end with tidying up the user's repository.
+_NO_TIDYING = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+#: The same for a setting that has no option: with the first one, git writes a blank line of the context without its sign.
+PLAIN_SETTINGS = {"diff": ("-c", "diff.suppressBlankEmpty=false"), "grep": _NO_TIDYING}
 
 
 class GitTooSlow(subprocess.TimeoutExpired, RuntimeError):
@@ -173,19 +175,54 @@ def _held(repo: Path, sha: str) -> dict[str, str]:
     return {path: said.split()[2] for said, _, path in rows}
 
 
+@contextlib.contextmanager
+def _nothing_left_out(repo: Path, sha: str, beside: Path) -> Iterator[Mapping[str, str]]:
+    """The environment in which ``git archive`` also writes what a project keeps from its releases (``export-ignore``: often its tests and
+    scripts). The file ``info/attributes`` of git's folder has the last word on that (gitattributes(5)), and that folder is the user's. So
+    where the commit has the mark, git gets a folder of its own under *beside*: links to all that is in the user's, whose settings it
+    includes, and this one file with one line more."""
+    if not git(repo, "grep", "-l", "-a", "export-ignore", sha, "--", ":(top,glob)**/.gitattributes", check=False):
+        yield {}
+        return
+    said = str(git(repo, "rev-parse", "--git-common-dir", "--git-dir")).split("\n")
+    theirs, of_this_tree = ((repo / each).resolve() for each in said[:2])
+    # what git reads before it follows an ``include``: the form of the repository
+    form = str(git(repo, "config", "-z", "--get-regexp", r"^(core\.repositoryformatversion|extensions\..*)$", check=False)).split("\0")
+    keys = {key: value for key, _, value in (row.partition("\n") for row in form if row)}
+    settings = [theirs / "config"] + ([of_this_tree / "config.worktree"] if keys.pop("extensions.worktreeconfig", "") else [])
+    with tempfile.TemporaryDirectory(prefix=PREFIX, dir=beside) as folder:
+        own = Path(folder)
+        (own / "info").mkdir()
+        for there in (*theirs.iterdir(), *(theirs / "info").glob("*")):
+            if (name := there.relative_to(theirs)).as_posix() not in ("HEAD", "config", "config.worktree", "info", "info/attributes"):
+                (own / name).symlink_to(there)
+        shutil.copyfile(theirs / "HEAD", own / "HEAD")  # git takes no link for it
+        given = [*keys.items(), *(("include.path", str(path)) for path in settings)]
+        parts = ((*key.split(".", 1), json.dumps(value, ensure_ascii=False)) for key, value in given)
+        (own / "config").write_text("".join(f"[{section}]\n\t{name} = {value}\n" for section, name, value in parts))
+        attributes = theirs / "info/attributes"
+        (own / "info/attributes").write_bytes((attributes.read_bytes() if attributes.is_file() else b"") + b"\n* -export-ignore\n")
+        yield {"GIT_DIR": str(own), "GIT_COMMON_DIR": str(own)}
+
+
 def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> dict[str, str]:
-    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
+    """Write every file of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
     *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
     own reason. Gives the name that git would have for what was written, by path: another one than git holds it under where
     a filter, a line end or an encoding made another text of it."""
+    with _nothing_left_out(repo, sha, dest.parent) as env:
+        return _extract(repo, sha, dest, links, env)
+
+
+def _extract(repo: Path, sha: str, dest: Path, links: bool, env: Mapping[str, str]) -> dict[str, str]:
     names: dict[str, str] = {}
     kind = "sha256" if len(sha) == 64 else "sha1"
     # the commit's tree: of the commit itself git also writes the id, and that alone, with no file behind it, is an archive that Python
     # calls broken; and it rewrites the files marked ``export-subst``
     tree = f"{sha}^{{tree}}"
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
-    proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
-                            stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
+    proc = subprocess.Popen(["git", *LFS_AS_STORED, *_NO_TIDYING, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
+                            stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"} | env)
     assert proc.stdout is not None
     root = os.path.realpath(dest)
     inside: dict[str, bool] = {}  # by folder: whether it stands under the root, wherever links on the way lead
@@ -515,7 +552,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
     if not root.exists():
         root.mkdir(parents=True)
         written = extract(repo, sha, root)
-    files = [f for f in held if (root / f).is_file()]  # export-ignore'd files are absent
+    files = [f for f in held if (root / f).is_file()]  # no link, and no commit of another repository
     if kept is None:
         source = seed or (_nearest(repo, sha, path.parent, version) if path is not None else None)
         graph, asked = _derive(repo, sha, root, files, source, log)

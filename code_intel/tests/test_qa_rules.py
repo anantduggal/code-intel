@@ -93,15 +93,6 @@ def test_the_rules_come_from_the_base_side(git_repo):
     assert _unmet(repo) == ["changelog", "tests"]
 
 
-def test_rule_files_a_source_archive_leaves_out_still_count(git_repo):
-    # export-ignore keeps .github out of `git archive` (the review's snapshot), not out of the repository's rules
-    repo = _repo(git_repo, {".github/pull_request_template.md": TEMPLATE, ".gitattributes": ".github export-ignore\n"})
-    with SnapshotBuilder(repo.path) as sb:
-        snap = sb.at("HEAD")
-        assert ".github/pull_request_template.md" not in snap.files
-        assert [f.path for f in rule_files(snap)] == [".github/pull_request_template.md"]
-
-
 def test_review_rules_flag_adds_the_note_and_is_off_by_default(git_repo):
     repo = _repo(git_repo, {".github/pull_request_template.md": TEMPLATE})
     repo.write("lib/geometry.py", LIB.replace("w * h", "h * w"))

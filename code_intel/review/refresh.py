@@ -38,7 +38,7 @@ from pipeline.ts_file_walker import is_ts
 from pipeline.ts_real_paths import TsSource
 
 _DECLARATIONS = {NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.CONSTANT}
-_RULES = {".code-intel.toml", ".gitattributes"}  # what is read, and what git archive leaves out
+_RULES = {".code-intel.toml", ".gitattributes"}  # what is read, and as which text git writes it
 MAX_CHANGED_FILES = 500  # with more, the head's graph is built from nothing
 
 
@@ -75,7 +75,7 @@ def _inputs(
     if "python" in disabled:
         return Fallback("Python analysis disabled")
 
-    # Compare membership as well as the diff. A worktree holds untracked files, and those that an archive leaves out.
+    # Compare membership as well as the diff. A worktree holds untracked files.
     keep = ts.scan.source_predicate("be", lambda _path: True)
     old, new = {n.file_path for n in known if is_python(n)}, {p for p in now if _is_python_source(p, programs_now.get(p, ""))}
     old, new = set(filter(keep, old)), set(filter(keep, new))

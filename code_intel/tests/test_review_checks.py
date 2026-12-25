@@ -2635,6 +2635,8 @@ def test_review_command_json_markdown_and_fail_on(shop):
 
 FAKE_GIT = """\
 import io, os, sys, tarfile, time
+if "archive" not in sys.argv:
+    sys.exit(1)
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
     info = tarfile.TarInfo("a.py")
@@ -2678,7 +2680,7 @@ def test_extract_reads_the_archive_to_its_end(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "fake_git.py").write_text(FAKE_GIT)
-    (bin_dir / "git").write_text(f"#!/bin/sh\nexec {sys.executable} {bin_dir / 'fake_git.py'}\n")
+    (bin_dir / "git").write_text(f"#!/bin/sh\nexec {sys.executable} {bin_dir / 'fake_git.py'} \"$@\"\n")
     (bin_dir / "git").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     extract(tmp_path, "0" * 40, tmp_path / "out")
