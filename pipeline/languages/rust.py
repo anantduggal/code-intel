@@ -160,6 +160,9 @@ class Use:
         return self.module.lets_see(self.scope if self.scope is not None else self.module.path, requester)
 
 
+Borrows = tuple[bool, ...]
+
+
 @dataclass
 class Item:
     name: str
@@ -185,6 +188,10 @@ class Item:
     variants: dict[str, dict[str, str]] = field(default_factory=dict)  # enums: variant -> field (or index) -> type
     assoc: dict[str, tuple[Module, str]] = field(default_factory=dict)  # impl `type X = T;` -> (impl module, text)
     impl_trait: Item | None = None
+    owner_by_name: bool = False  # methods: nothing leads from their impl to the type; it is the only one of its name in the crate
+    trait_path: tuple[str, ...] | None = None  # methods of an impl of a trait: the trait as it is written there
+    receiver: Borrows | None = None  # methods: () for `self`, (False,) for `&self`; None for `self: Pin<..>` and without a self
+    trait_impls: dict[int, set[Borrows]] = field(default_factory=dict)  # types: the id of a trait in `traits` -> for `T`, `&T`, `&mut T`
     blanket_members: dict[str, Item] | None = None  # methods from the same impl of a trait for a type parameter
     await_output: tuple[Module, str] | None = None
     for_outside: bool = False  # traits: one of its impls is for a type of another crate or for a type parameter
@@ -223,6 +230,18 @@ class RustFile:
 
     def read(self) -> bytes:
         return without(read_source(self.abs_path), self.blanks)
+
+
+_ONE_BORROW = re.compile(r"\s*&\s*(?:'\w+\s*)?(mut\b)?")
+
+
+def borrows(text: str | None) -> Borrows:
+    """The references in front of a type, a `self` or an expression's operator, the outer one first: `&'a mut T` is (True,), True for `mut`."""
+    found, at = [], 0
+    while m := _ONE_BORROW.match(text or "", at):
+        found.append(m[1] is not None)
+        at = m.end()
+    return tuple(found)
 
 
 def _gates(attributes: Iterable[str]) -> tuple[str, ...]:
@@ -363,7 +382,7 @@ class _RepoState:
     items: dict[str, Item] = field(default_factory=dict)  # node id -> item
     # impl members: (node id, the impl, self type name, self type path, trait path or None)
     impl_links: list[tuple[str, _Block, str, tuple[str, ...] | None, tuple[str, ...] | None]] = field(default_factory=list)
-    impls: list[tuple[_Block, tuple[str, ...] | None, tuple[str, ...] | None]] = field(default_factory=list)
+    impls: list[tuple[_Block, tuple[str, ...] | None, tuple[str, ...] | None, Borrows]] = field(default_factory=list)  # the last: `for &T`
     uses: list[Use] = field(default_factory=list)  # every binding, module- and function-level
     bodies: dict[str, list[tuple[str, int, int]]] = field(default_factory=lambda: defaultdict(list))  # path -> callers
     derefs: list[tuple[_Block, tuple[str, ...] | None, str, str]] = field(default_factory=list)
@@ -701,6 +720,8 @@ class RustPlugin(BaseLanguagePlugin):
                 item.owner_item.members[item.name].append(item)
         cache: dict[tuple, list[Item]] = {}
 
+        guessed: set[tuple[int, int]] = set()
+
         def type_items(block: _Block, path, name: str) -> list[Item]:
             """The type an impl is for, and what else it is under another `cfg` that the impl is built with."""
             module = block.module
@@ -716,22 +737,37 @@ class RustPlugin(BaseLanguagePlugin):
                     cands = by_crate[module.crate.root].get(name, [])
                     same = [c for c in cands if c.module is module]
                     found = same[:1] or (cands if len(cands) == 1 and cands[0].module.within is None else [])  # none of a function
+                    guessed.update((id(module), id(item)) for item in found if item.module is not module)
                 cache[key] = found
             return cache[key]
+
+        # `impl Seek { .. }` stands in the crate that has Seek (Rust Reference, inherent implementations). Where no source and no `use` shows
+        # one by that name, a macro writes it beside the impl: `seek!(pub enum Seek { .. })`.
+        hidden: dict[tuple[int, str], Item] = {}
+        for _method_id, block, self_type, self_path, trait_path in st.impl_links:
+            name = self_type.split("<", 1)[0].rsplit(".", 1)[-1]
+            if trait_path is None and self_path == (name,) and not type_items(block, self_path, name) and not res.every(block.module, (name,)):
+                hidden.setdefault((id(block.module), name), Item(name, "struct", "", block.module))
+        if hidden:
+            for item in hidden.values():
+                item.module.items[item.name].append(item)
+            cache.clear()
+            res = st.resolver = Resolver(st)
 
         for method_id, block, self_type, self_path, _trait_path in st.impl_links:
             name = self_type.split("<", 1)[0].rsplit(".", 1)[-1]
             owners = type_items(block, self_path, name)
             item = st.items.get(method_id)
             node = graph.get_node(method_id)
-            parent = owners[0].node_id if owners else f"{node.file_path}:{node.file_path.rsplit('/', 1)[-1]}:File"
+            parent = (owners[0].node_id if owners else "") or f"{node.file_path}:{node.file_path.rsplit('/', 1)[-1]}:File"
             graph.add_edge(Edge(source_id=parent, target_id=method_id, type=EdgeType.DEFINES))
             if owners and item is not None:
                 item.owner_item, item.other_owners = owners[0], owners[1:]
+                item.owner_by_name = (id(block.module), id(owners[0])) in guessed
                 for owner in owners:
                     owner.members[item.name].append(item)
-            elif item is not None and item.kind == "method" and name not in item.generics and re.match(r"\w+$", name):
-                st.ext_impls[name][item.name].append(item)  # a workspace trait (or inherent method) on a std type
+            if item is not None and not any(owner.node_id for owner in owners) and item.kind == "method" and name not in item.generics and re.match(r"\w+$", name):
+                st.ext_impls[name][item.name].append(item)  # a workspace trait on a std type, or a type that no source shows
                 item.ext_key = name
         for block, self_path, self_name, trait_path, name, target in st.assoc_links:
             for owner in type_items(block, self_path, self_name.split("<", 1)[0].rsplit(".", 1)[-1]):
@@ -748,7 +784,7 @@ class RustPlugin(BaseLanguagePlugin):
             for owner in type_items(block, self_path, self_name):
                 if owner.deref is None:
                     owner.deref = (block.module, target)
-        for block, self_path, trait_path in st.impls:
+        for block, self_path, trait_path, borrowed in st.impls:
             res.ask_for(*block.asker)
             t = res.resolve(block.module, trait_path) if trait_path else None
             if t is None or t[0] != "item" or t[1].kind != "trait":
@@ -759,6 +795,7 @@ class RustPlugin(BaseLanguagePlugin):
             for owner in owners:
                 if t[1] not in owner.traits:
                     owner.traits.append(t[1])
+                owner.trait_impls.setdefault(id(t[1]), set()).add(borrowed)
         self._heritage(graph, st, res, type_items)
         res.ask_for(None, "", ())
 
@@ -790,13 +827,15 @@ class RustPlugin(BaseLanguagePlugin):
                 traits[key] = t[1] if t is not None and t[0] == "item" and t[1].kind == "trait" else None
             return traits[key]
 
-        for block, self_path, trait_path in st.impls:
+        for block, self_path, trait_path, _borrowed in st.impls:
             tr = trait_of(block, trait_path)
             for owner in type_items(block, self_path, self_path[-1]) if self_path and tr is not None else ():
                 add(owner.node_id, tr.node_id, EdgeType.IMPLEMENTS)
         for method_id, block, _self_type, _self_path, trait_path in st.impl_links:
             tr = trait_of(block, trait_path) if trait_path else None
             item = st.items.get(method_id)
+            if item is not None and trait_path:
+                item.trait_path = tuple(trait_path)
             if tr is None or item is None or item.kind != "method":
                 continue
             item.impl_trait = tr
@@ -1325,8 +1364,8 @@ class Resolver:
             it = target[1]
             if it.kind in _TYPE_KINDS:
                 found = it.members.get(seg)
-                if found:
-                    return ("item", found[0])
+                if found:  # the type's own, before a trait's (Rust Reference, paths)
+                    return ("item", next((member for member in found if member.trait is None), found[0]))
                 for tr in it.traits:  # a trait's default method reached through the type
                     found = tr.members.get(seg)
                     if found:
@@ -1681,7 +1720,7 @@ class _Emitter:
             # `#[cfg(test)] impl X { .. }`: its members are test code, compiled only in the test build
             is_test = is_test or _any(_CFG_TEST.search, attrs)
             block = _Block(module, tuple(self._cfgs(attrs, self._around(child))), is_test)
-            self.st.impls.append((block, *paths))
+            self.st.impls.append((block, *paths, borrows(self.t(ty))))
             self._macro_attributes(child, paths[0] or (), module)
             self._members(body, block, prefix=prefix, owner=self_type, trait=trait, parent_id=None, is_test=is_test,
                           trait_body=False, paths=paths, generics=generics, self_text=self.t(ty))
@@ -1933,6 +1972,11 @@ class _Emitter:
         item.generics = {**outer, **self._generics(decl)}
         params = decl.child_by_field_name("parameters")
         for prm in (params.named_children if params is not None else []):
+            if prm.type == "self_parameter":
+                item.receiver = borrows(self.t(prm))
+            elif prm.type == "parameter" and (name := prm.child_by_field_name("pattern")) is not None and self.t(name) in ("self", "mut self"):
+                written = self.t(prm.child_by_field_name("type"))  # `self: &Self`; what a `self: Pin<&mut Self>` is called on is another type
+                item.receiver = borrows(written) if re.fullmatch(r"[&\s]*(?:'\w+\s+)?(?:mut\s+)?Self", written) else None
             if prm.type == "parameter":
                 pat, ty = prm.child_by_field_name("pattern"), prm.child_by_field_name("type")
                 name = self.t(pat).removeprefix("mut ").strip() if pat is not None else None
