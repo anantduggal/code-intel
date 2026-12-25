@@ -377,6 +377,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a field that only the Windows version of a type has shows who reads and who sets it.** With `#[cfg(unix)] struct Handle { fd }` beside
+  `#[cfg(windows)] struct Handle { raw }` nobody was named for `Handle.raw`, and `handle.raw.close()` had no link to `close`: a value was asked for the
+  fields of the first version alone. `callers`, `impact` and `context` find it as `Handle.raw`, and a field that both versions have in each of them.
 - **`code-intel review` tells a caller that you renamed or moved and that still uses what you removed.** You removed `rate`, and in the same change
   renamed the file or the function that calls it: the program is broken, and the review said nothing or only gave a warning. And a line is no
   longer called broken for a comment, a text, a variable of its own or another object's member with that name, nor where a package or another
