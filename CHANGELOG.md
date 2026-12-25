@@ -1760,6 +1760,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Four tests of a review tried every value of one list with every value of another. They try each value once now, and the pairs
+  that the code treats apart: 39 cases in place of 64.
 - Code that only Windows would run is gone: the build lock, a review's scratch folder and login check, the peak memory of
   `--profile`, the settings of Go, the limits of a question to the graph and the update that a Grep starts each have one way, that of
   macOS and Linux. Nothing changes there.
