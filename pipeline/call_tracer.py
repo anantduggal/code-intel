@@ -145,7 +145,7 @@ class RawCall:
     receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
     file_defs: frozenset[str] = frozenset()  # Non-method def/class names anywhere in the file, never imported there
     scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
-    local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
+    local_defs: Mapping[str, str | None] | None = None  # Nested defs and classes visible from the caller: name -> node; None: something else there
     on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)
     at: tuple[int, int] | None = None  # The place of the called name: line from 1, column from 0 in bytes
     span: Span | None = None  # The whole call expression; of an attribute that is taken without a call, its own (``x.run``)
@@ -1665,12 +1665,12 @@ def _extract_from_children(
     class_node_id: str | None = None,
     module_hints: dict[str, tuple[str, str]] | None = None,
     file_reads: _FileReads | None = None,
+    own: _ClassBody | None = None,
 ) -> None:
-    """Walk top-level children to find function/class definitions and extract calls."""
-    held: set[str] = set()  # what the class body has bound so far: a header sees it before the module's names
+    """Walk top-level children to find function/class definitions and extract calls. ``own``: the class body, where these are a part of it."""
+    own = own or _ClassBody()
     for child in children:
-        if class_name:
-            held |= _bound_by(child)
+        first, inner = len(out), len(out.comps)
         actual = child
         decorator_nodes: list[Any] = []
 
@@ -1713,9 +1713,12 @@ def _extract_from_children(
             dec_owner = (_existing(graph, class_node_id) if class_name else None) or file_node_id
             header = len(out)
             _walk_header(actual, out, dec_owner, file_path, None, {}, caller_id)
-            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(held - {func_name}), reads=file_reads))
+            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(own.defs), reads=file_reads))
             for dec_node in decorator_nodes:
                 _extract_decorator_calls(dec_node, out, dec_owner, file_path, None, caller_id)
+            if class_name:
+                own.seen_by(out, header, inner)
+                own.bind(func_name, _existing(graph, f"{file_path}:{class_name}.{func_name}:{NodeKind.METHOD}"))
 
         elif actual.type == "class_definition":
             name_node = actual.child_by_field_name("name")
@@ -1733,7 +1736,10 @@ def _extract_from_children(
             # Calls in the header (``class A(make_base(X)):``)
             header = len(out)
             _walk_header(actual, out, dec_owner, file_path, None, {}, _existing(graph, cls_node_id))
-            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(held - {cls_name}), reads=file_reads))
+            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(own.defs), reads=file_reads))
+            if class_name:
+                own.seen_by(out, first, inner)
+                own.bind(cls_name, None)
 
             # Recurse into class body for methods
             body = actual.child_by_field_name("body")
@@ -1755,8 +1761,57 @@ def _extract_from_children(
             # "__main__":`` blocks, registrations, ...): calls here run at import or
             # class-creation time, so the File or Class node is the caller.
             _walk_scope_statement(
-                child, out, file_path, file_node_id, graph, class_name, class_node_id,
+                child, out, file_path, file_node_id, graph, class_name, class_node_id, own,
             )
+            if class_name:
+                own.seen_by(out, first, inner)
+                own.after(child)
+
+
+@dataclass
+class _ClassBody:
+    """What a bare name means in the statements of a class body, line by line: first what the body itself has bound above, then the module's
+    (Python reference, 4.2.2). Kept are its functions, and None for a name that has another value: a class inside is found by its name
+    (``_resolve_tier1``)."""
+
+    defs: dict[str, str | None] = field(default_factory=dict)
+
+    def bind(self, name: str, function: str | None) -> None:
+        self.defs.pop(name, None)
+        if function is not None:
+            self.defs[name] = function
+
+    def after(self, statement: Any) -> None:
+        """After ``ready = 1`` the name is no function any more, after ``del ready`` it is the module's again. Under an ``if`` the first
+        may not run: then a name that the body had not bound can still be the module's."""
+        for node in [*([statement] if statement.type in _LOCAL_BINDING_TYPES else ()), *_binding_nodes(statement, None)]:
+            if node.type in _DEFINITIONS or (node.type == "assignment" and node.child_by_field_name("right") is None):
+                continue
+            for name in _names_bound_by(node):
+                if node.type in ("delete_statement", *_IMPORTS, *_DECLARATIONS):
+                    self.defs.pop(name, None)
+                elif name in self.defs or statement.type == "expression_statement":
+                    self.defs[name] = None
+
+    def seen_by(self, out: _Found, first: int, inner: int, end: int | None = None) -> None:
+        """The calls ``out[first:end]`` stand in one statement; ``inner``: its comprehensions and lambdas are ``out.comps[inner:]``. What runs in
+        the scope of one of these, or in a function, has no view of the body's names."""
+        for at, raw in enumerate(out[first:end], first) if self.defs else ():
+            read_in = raw.read_in or raw.caller_node_id
+            if raw.call_type == "simple" and raw.call_name in self.defs and not read_in.endswith((f":{NodeKind.METHOD}", f":{NodeKind.FUNCTION}")):
+                if all(_is_read_outside(scope, raw) for scope, start, end in out.comps[inner:] if start <= at < end):
+                    raw.local_defs = {**(raw.local_defs or {}), raw.call_name: self.defs[raw.call_name]}
+
+
+def _is_read_outside(scope: Any, raw: RawCall) -> bool:
+    """Whether a call that is written in a comprehension or a lambda runs before that has a scope: the first thing that a comprehension goes
+    through, the default of a lambda's parameter."""
+    if scope.type == "lambda":
+        part = scope.child_by_field_name("parameters")
+    else:
+        clause = next((c for c in scope.named_children if c.type == "for_in_clause"), None)
+        part = clause.child_by_field_name("right") if clause is not None else None
+    return part is not None and raw.at is not None and part.start_point <= (raw.at[0] - 1, raw.at[1]) < part.end_point
 
 
 @dataclass(frozen=True)
@@ -1918,14 +1973,22 @@ def _trace_class_scope(
     members: list[tuple[Any, list[Any]]] = []
     body = cls_ts.child_by_field_name("body")
     aliases = _aliases_in_class(body, closure.aliases)
+    qual, own, seen = cls_id.rsplit(":", 2)[1], _ClassBody(), list[tuple[int, int, int, _ClassBody]]()
     for child in body.children if body is not None else ():
-        if not _collect_nested_def(child, members):
+        first, inner = len(out), len(out.comps)
+        if _collect_nested_def(child, members):
+            defn, decorators = members[-1]
+            own_id = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
+            _walk_nested_header(defn, decorators, out, cls_id, file_path, None, aliases, own_id)
+            seen.append((first, len(out), inner, _ClassBody(dict(own.defs))))
+            own.bind(name_text(defn.child_by_field_name("name")), own_id if defn.type == "function_definition" else None)
+        else:
             _walk_for_calls(child, out, cls_id, file_path, None, aliases)
-    qual = cls_id.rsplit(":", 2)[1]
-    for defn, decorators in members:
-        own_id = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
-        _walk_nested_header(defn, decorators, out, cls_id, file_path, None, aliases, own_id)
+            seen.append((first, len(out), inner, _ClassBody(dict(own.defs))))
+            own.after(child)
     _apply_closure(out[start:], closure)
+    for first, end, inner, there in seen:
+        there.seen_by(out, first, inner, end)
     for defn, _ in members:
         nid = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
         _trace_nested(defn, nid, out, cls_id, file_path, cls_id, graph, closure)
@@ -2046,16 +2109,6 @@ def _postpones_annotations(module: SyntaxNode) -> bool:
     """Whether a file has ``from __future__ import annotations``, which leaves its annotations unevaluated."""
     futures = (c for c in module.named_children if c.type == "future_import_statement")
     return any(name_text(n.child_by_field_name("name") or n) == "annotations" for f in futures for n in f.named_children)
-
-
-def _bound_by(statement: SyntaxNode) -> set[str]:
-    """The names that a ``def``, a ``class`` or an assignment in a class body binds."""
-    inner = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
-    if inner is not None and inner.type == "expression_statement" and inner.named_children:
-        inner = inner.named_children[0]
-    field = {"function_definition": "name", "class_definition": "name", "assignment": "left"}.get(inner.type) if inner is not None else None
-    name = inner.child_by_field_name(field) if inner is not None and field is not None else None
-    return {name_text(name)} if name is not None and name.type == "identifier" else set()
 
 
 def _apply_closure(raws: list[RawCall], closure: _Closure, there: Callable[[RawCall], dict[str, tuple[str, str]]] | None = None) -> None:
@@ -2439,6 +2492,7 @@ def _walk_scope_statement(
     graph: KnowledgeGraph,
     class_name: str | None,
     class_node_id: str | None,
+    own: _ClassBody | None = None,
 ) -> None:
     """Find calls in a module/class-body statement; nested definitions are handled as definitions.
 
@@ -2455,7 +2509,7 @@ def _walk_scope_statement(
         kind = node.type
         stands_in = stands.enter(node, kind)
         if kind in _DEFINITIONS:
-            _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id)
+            _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id, own=own)
             continue
         if kind == "assignment" and class_name is None and (left := node.child_by_field_name("left")) is not None and left.type == "identifier":
             if (named := _existing(graph, f"{file_path}:{name_text(left)}:{NodeKind.CONSTANT}")) is not None:
@@ -7999,6 +8053,10 @@ def _resolve_call(
     # A bare call to a nested def visible from here (own or an enclosing def's): that def's node.
     if simple and call.local_defs and call.call_name in call.local_defs:
         target = call.local_defs[call.call_name]
+        if target is None:
+            stats.scope_bound += 1
+            stats.skipped += 1
+            return None
         stats.resolved += 1
         if target == call.caller_node_id:
             stats.self_calls += 1
