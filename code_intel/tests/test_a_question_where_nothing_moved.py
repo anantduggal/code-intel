@@ -626,7 +626,7 @@ def test_a_file_that_a_link_explains_whole_is_not_opened(served: tuple[Repo, Cal
     opened, view_of = list[str](), sites.view_of
     monkeypatch.setattr(sites, "view_of", lambda root, path, starts: opened.append(path) or view_of(root, path, starts))
     said = ask("impact", "rate")
-    assert "- `one`:4 -- will break" in said and "shop/uses.py" not in opened and "shop/cart.py" in opened, opened
+    assert "- `one`:4 -- calls it directly" in said and "shop/uses.py" not in opened and "shop/cart.py" in opened, opened
 
 
 def test_two_questions_at_a_time_share_what_is_kept(served: tuple[Repo, Callable[..., str]]) -> None:
