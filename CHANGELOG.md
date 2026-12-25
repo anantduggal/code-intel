@@ -377,6 +377,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- For contributors: the tests of an upgrade under an open window take half the time, and two of them see the fault that they are
+  there for again.
 - **The docs say what a review shows.** `docs/review.md` promised the changed symbols by callers and the tests that reach the change below the
   findings of `code-intel review`. No command printed them. It says now that the issues stand there, worst first.
 - **An update knows the first override of a TypeScript method when it comes, or goes, in another file.** The method that is overridden is marked for it,
