@@ -115,6 +115,9 @@ A Python hit is credited to its innermost def, read from the source, so a call i
 `outer.inner`. Import aliases (`import x as y`) are searched too. The last line gives the number of open lines
 (unresolved calls, references, name strings and graph-only edges). Only `Open: 0` calls the caller list complete.
 
+With `--name` a plain word is asked for, so each line that has it is printed, the calls under the symbol that each one reaches. A section shows 40
+lines, one of prose 8; the last line says how many are not listed, and which `--limit` lists them.
+
 A use is closed only when the graph or the text settles it. A code file the graph lacks (written since the build, or
 excluded from it) is read as code, so its uses are open, and a note names it. A module-level caller is listed as
 `path:<module>`.
