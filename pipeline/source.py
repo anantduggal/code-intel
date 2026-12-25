@@ -114,8 +114,8 @@ def read_source(path: Path) -> bytes:
     return known
 
 
-def read_source_text(path: Path, *, encoding: str | None = None, errors: str = "strict") -> str:
-    """Read the same source with Path.read_text's decoding and universal newlines."""
+def read_source_text(path: Path, *, encoding: str = "utf-8", errors: str = "replace") -> str:
+    """The same source as text, with universal newlines. A file of a project can be in any encoding: what is no UTF-8 is replaced, and ends nothing."""
     with io.TextIOWrapper(io.BytesIO(read_source(path)), encoding=encoding, errors=errors) as stream:
         return stream.read()
 

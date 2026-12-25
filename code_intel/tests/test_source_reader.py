@@ -14,11 +14,9 @@ def test_source_bytes_and_text_match_the_original_file(tmp_path: Path) -> None:
         path.write_bytes(body)
         assert read_source(path) == body
         assert read_file(tmp_path, path.name, source=True) == body
-        assert read_source_text(path) == path.read_text()
+        assert read_source_text(path) == path.read_text(encoding="utf-8")
     path.write_bytes(b"# \xff\r\n")
-    assert read_source_text(path, encoding="utf-8", errors="replace") == "# \ufffd\n"
-    with pytest.raises(UnicodeDecodeError):
-        read_source_text(path, encoding="utf-8")
+    assert read_source_text(path) == "# \ufffd\n"
 
 
 def test_checked_source_read_preserves_the_repository_boundary(tmp_path: Path) -> None:
