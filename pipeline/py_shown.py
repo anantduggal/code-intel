@@ -54,6 +54,7 @@ _TARGETS = frozenset(
 _LOADERS = frozenset({"run_path", "SourceFileLoader", "spec_from_file_location"})
 #: A dotted path in quotes, ``"shop.db.make"`` or ``"shop.db:make"``.
 _QUOTED = re.compile(rb"[\"']([^\W\d]\w*(?:\.\w+)*[.:]\w+)[\"']")
+_PLAIN_NAME = re.compile(rb"[\"']([^\W\d]\w*)[\"']")
 #: Who calls one of these can bind a name that the text does not say.
 _BY_ANY_NAME = re.compile(rb"(?<![\w.])(?:globals|vars|exec|eval|setattr)\s*\(")
 
@@ -229,7 +230,7 @@ def statements(tree: Tree) -> list[Statement]:
     """The statements at the top of a file, without those that are only text."""
     source, scopes = tree.root_node.text or b"", _scopes(tree)
     unseen, inside = _unseen(source, *scopes), {scope.node.id: scope for scope in scopes[0].inner}
-    found, own, at = list[Statement](), set[str](), 0
+    found, own, at, lists = list[Statement](), set[str](), 0, _plain_lists(tree.root_node) if b"__all__" in source else {}
     for node in tree.root_node.named_children:
         if node.type == "comment" or _is_text(node):
             continue
@@ -241,8 +242,8 @@ def statements(tree: Tree) -> list[Statement]:
             here = unseen[at][1]
             at += 1
         text = _LAYOUT.sub(b"\n", b"".join((*pieces, source[here : node.end_byte]))).rstrip(b" \t\n;")
-        if node.type in _IMPORTS:
-            each = [*_of_an_import(node)]
+        if node.type in _IMPORTS or node.id in lists:
+            each = [*_of_an_import(node)] if node.type in _IMPORTS else [*_of_a_list(lists[node.id])]
             own |= {name for statement in each for name in statement.names}
         elif (definition := _definition(node)) is not None:
             globals_, with_attributes = _set_from_inside(inside[definition.id])
@@ -440,6 +441,41 @@ def _set_from_inside(definition: _Scope) -> tuple[frozenset[str], frozenset[str]
 
 def _text_of(node: Node | None) -> bytes:
     return node.text or b"" if node is not None else b""
+
+
+def _plain_lists(root: Node) -> dict[int, list[str]]:
+    """The statements by which a file lists the names for a star import, each with its names: one ``__all__ = ["shop", "cart"]`` and any
+    ``__all__ += (...)`` behind it. None where anything else in the file says ``__all__``, or one of these has more than plain names: what
+    the list holds then only the whole says."""
+    those = [node for node in root.named_children if b"__all__" in (node.text or b"") and node.type != "comment"]
+    found: dict[int, list[str]] = {}
+    for number, node in enumerate(those):
+        inner = node.named_children[0] if node.type == "expression_statement" and len(node.named_children) == 1 else None
+        kind = "augmented_assignment" if number else "assignment"
+        if inner is None or inner.type != kind or _text_of(inner.child_by_field_name("left")) != b"__all__":
+            return {}
+        operator, written = inner.child_by_field_name("operator"), inner.child_by_field_name("right")
+        if written is None or written.type not in ("list", "tuple") or (operator is not None and operator.text != b"+="):
+            return {}
+        names = [_plain_name(part) for part in written.named_children if part.type != "comment"]
+        if None in names:
+            return {}
+        found[node.id] = [name for name in names if name is not None]
+    return found
+
+
+def _plain_name(written: Node) -> str | None:
+    """``shop`` for ``"shop"``; None for anything else, a text with an escape or in two pieces too."""
+    match = _PLAIN_NAME.fullmatch(written.text or b"") if written.type == "string" else None
+    return match[1].decode(errors="replace") if match is not None else None
+
+
+def _of_a_list(names: list[str]) -> Iterator[Statement]:
+    """One for each name that a file lists for a star import, in no order: another name in the list is an edit of that name alone, and an
+    edit of what one of them means is none of the others. And one for that there is a list."""
+    yield Statement(frozenset({"__all__"}), b"__all__")
+    for name in sorted(set(names)):
+        yield Statement(frozenset({name}), b"__all__ " + name.encode(), name.encode())
 
 
 def _of_an_import(node: Node) -> Iterator[Statement]:
