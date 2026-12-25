@@ -560,6 +560,16 @@ def breaks_by_another_name():
     return Basket().log()
 
 
+def breaks_under_a_wider_type():
+    c: Paper = Cart()
+    return c.log()
+
+
+def fine_under_a_wider_type():
+    c: Paper = Big()
+    return c.log()
+
+
 def fine_as_a_default():
     def use(c=Cart()):
         return c.log()

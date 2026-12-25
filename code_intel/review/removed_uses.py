@@ -491,7 +491,8 @@ def _member_verdict(head: _Head, module: Module, ref: Ref, name: str, owner: str
         return Verdict.UNCLEAR
     if thing.what not in ("class", "instance", "super"):
         return None
-    return head.lookup(thing.id, name, owner, above=thing.what == "super", below=not head.made_here(module, ref.on, ref.at))
+    made = head.made_here(module, ref.on, ref.at)  # ``c: Paper = Big()`` is a ``Big``, whatever type is written on it
+    return head.lookup(made or thing.id, name, owner, above=thing.what == "super", below=made is None)
 
 
 def _in_class_body(module: Module, ref: Ref, name: str, owner: str) -> Verdict | None:
@@ -1171,17 +1172,17 @@ class _Head:
         thing = self.type_of(module, stands_for, at) if stands_for is not None else None
         return _Thing("super", cid, of_class=thing is not None and thing.what == "class")
 
-    def made_here(self, module: Module, node: ast.expr, at: Place) -> bool:
-        """Whether *node* is what a call of a class by its name makes, or a variable of a function that holds only that: ``Cart()`` is a
-        ``Cart`` and nothing below it, where a parameter ``c: Cart`` may be more. Not where the class says itself what a call gives."""
+    def made_here(self, module: Module, node: ast.expr, at: Place) -> str | None:
+        """The class of what a call of it by its name makes, on the spot or in a variable of a function that holds only that: ``Cart()`` is a
+        ``Cart`` and nothing below it, where a parameter ``c: Cart`` may be more. None where the class says itself what a call gives."""
         if isinstance(node, ast.Name):
             found, held = module.binding(node.id, at), _values(module, node, at)
             if found is None or not isinstance(found[1].scopes[-1], FUNCTIONS) or len(held) != 1:
-                return False
+                return None
             node, at = held[0]
         cid = self._class_by_name(module, node.func, at) if isinstance(node, ast.Call) else None
         said = [self._statement(c) for c in self._line(cid)] if cid is not None else [None]
-        return all(s is not None and "__new__" not in s[0].bound_in(s[1]) for s in said)
+        return cid if all(s is not None and "__new__" not in s[0].bound_in(s[1]) for s in said) else None
 
     def _class_by_name(self, module: Module, name: ast.expr, at: Place) -> str | None:
         """The class of the project whose statement a name leads to, through imports and variables that are set once; None for one that
