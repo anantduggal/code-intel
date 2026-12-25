@@ -1,0 +1,1 @@
+An object of a Python class that is written inside a function is as sure as any other (its links had a smaller certainty where the class has a decorated __call__).
