@@ -100,6 +100,44 @@ def test_beside_another_class_the_bound_is_possible_all_the_same(tmp_path, ret):
     assert ("Session.query", 0.6) in _calls(build_python_graph(tmp_path, {"lib.py": lib, "app.py": code}))
 
 
+OTHER = "\n\nclass Other:\n    def query(self): ...\n\n\n_O = TypeVar('_O', bound=Other)\n_W = TypeVar('_W', bound=Session)\n_F = TypeVar('_F')\n\n\n"
+FOUND = """class Found(Generic[_S]):
+    def results(self, kind: type[_F] | None = None) -> {0}: ...
+
+
+def user(found: Found[Session]):
+    for each in found.results(): each.query()
+"""
+
+
+@pytest.mark.parametrize(
+    ("ret", "links"),
+    {
+        "Iterator[_S | _F]": {("Session.query", 0.6)},
+        "Iterator['_S | _F']": {("Session.query", 0.6)},
+        "'Iterator[_S | _F]'": {("Session.query", 0.6)},
+        "Iterator[Union[_S, _F]]": {("Session.query", 0.6)},
+        "Iterator[Optional[_S | _F]]": {("Session.query", 0.6)},
+        "Iterator[_S | _O]": {("Session.query", 0.6), ("Other.query", 0.6)},
+        "Iterator[_S | _W]": {("Session.query", 0.8)},
+        "list[_S | Other]": {("Session.query", 0.6), ("Other.query", 0.6)},
+        "Iterator[_F]": set(),
+        "Iterator[_S]": set(),
+        "Iterator[_S | None]": set(),
+        "Iterator[Optional[_S]]": set(),
+        "list[_S]": set(),
+    }.items(),
+)
+def test_beside_another_in_what_a_loop_goes_through(tmp_path, ret, links):
+    """Textual: ``results(Tab)`` is an ``Iterator[QueryType | ExpectType]``."""
+    lib = LIB.replace("import Any, Generic, TypeVar", "import Any, Generic, Iterator, Optional, TypeVar, Union") + OTHER + FOUND.format(ret)
+    graph = build_python_graph(tmp_path, {"lib.py": lib})
+    found = {
+        (e.target_id.split(":")[1], e.confidence) for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id.split(":")[1] == "user"
+    }
+    assert found - {("Found.results", 0.8)} == links
+
+
 @pytest.mark.parametrize("use", ["client.request('x').read()", "r = client.get() if x else client.request('x')\n    r.read()"])
 def test_a_name_with_two_imports_in_a_result_and_a_parameter(tmp_path, use):
     """Starlette's ``TestClient``, with ``httpx`` or ``httpx2``."""

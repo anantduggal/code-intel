@@ -4190,6 +4190,20 @@ def _written_with(ann: str) -> tuple[str, list[str]]:
     return (m.group(1), _split_top_level(m.group(2))) if m is not None else ("", [])
 
 
+def _with_any(ann: str, name: str, beside: bool = False) -> str:
+    """``ann`` with ``typing.Any`` wherever ``name`` stands alone, as in ``dict[str, T]``. ``beside`` another in a union, ``Iterator[T | Order]``, it stays."""
+    ann = ann.strip().strip("'\"").strip()
+    beside = beside or len(_union_members(ann)) > 1
+    parts = []
+    for part in _split_top_level(ann, "|"):
+        head, args = _written_with(part)
+        if args:
+            in_union = beside and head.rsplit(".", 1)[-1] in _UNION_HEADS
+            part = f"{head}[{', '.join(_with_any(arg, name, in_union) for arg in args)}]"
+        parts.append("typing.Any" if part.strip("'\"") == name and not beside else part)
+    return " | ".join(parts)
+
+
 def _tuple_item(ann: str, index: int) -> str | None:
     """Element ``index`` of a ``tuple[A, B]`` / ``Tuple[A, B]`` annotation (not ``tuple[A, ...]``)."""
     m = re.match(r"^(?:[\w.]*\.)?(?:tuple|Tuple)\[(.*)\]$", ann.strip().strip("'\""), re.DOTALL)
@@ -6035,18 +6049,16 @@ class _ClassResolver:
     def _without_what_others_say(self, text: str, written: list[str], at: Node) -> str:
         """A type without the type variables that stand in ``written``, too: the types of the arguments, ``def find(self, kind: type[T]) -> T``, or
         the head of the class, ``class Bag(dict[str, T])``. Who calls it, or has the bag, knows more than what ``T`` is bound to. Not those of a
-        ``Callable[[F], F]``, which is asked with what it is given (``_handed_over``), nor one beside another class, ``T | Order``: there it is
-        possible all the same. It is kept, so it asks nothing of the run that comes by first: a name that two imports bind may be either."""
+        ``Callable[[F], F]``, which is asked with what it is given (``_handed_over``), nor one beside another class, ``Iterator[T | Order]``: there
+        it is possible all the same. It is kept, so it asks nothing of the run that comes by first: a name that two imports bind may be either."""
         members = _union_members(text) if written else []
         names = {name for name in re.findall(r"[^\W\d]\w*", text) if any(re.search(rf"\b{name}\b", each) for each in written)} if written else set()
         for name in sorted(names):
-            if name in members and len(members) > 1:
-                continue
             answers, _ = self.ways.answers(
                 lambda name=name: self._is_type_variable(name, at) and all(self._callable_parts(member, at.file_path) is None for member in members)
             )
             if any(answers):
-                text = re.sub(rf"(?<![\w.]){name}\b", "typing.Any", text)
+                text = _with_any(text, name)
         return text
 
     def _as_field(self, how: str, text: str, cls: Node) -> list[str]:
