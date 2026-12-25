@@ -702,3 +702,21 @@ def test_the_graph_holds_every_module_that_the_tracer_follows(tmp_path: Path, mo
     imports = {(e.source_id.split(":")[0], e.target_id.split(":")[0]) for e in graph.get_edges(EdgeType.IMPORTS)}
     assert len(set(followed)) > len(forms)
     assert set(followed) <= imports, sorted(set(followed) - imports)
+
+
+def test_the_first_override_of_a_method_comes_and_goes_in_another_file(tmp_path: Path) -> None:
+    """The method itself is marked for it, in a file that nobody edited and that the update does not read."""
+    files = {
+        "src/job.ts": "export class Job { run() { return 1 } }\n",
+        "src/use.ts": "import { Job } from './job'\n\nexport function use(job: Job) { return job.run() }\n",
+        "src/late.ts": "export const late = 1\n",
+    }
+    late = "import { Job } from './job'\n\nexport class Late extends Job { run() { return 2 } }\n"
+    steps = [lambda web: web.write("src/late.ts", late), lambda web: web.write("src/late.ts", "export const late = 2\n")]
+    marks = []
+    for _, updated, fresh in _kept_and_fresh(tmp_path, "its own", files, steps):
+        assert updated == fresh
+        marks.append(
+            "dispatches" in next(row for row in fresh if row.startswith("Node(") and "src/job.ts:Job.run:Method" in row.split(",")[0])
+        )
+    assert marks == [True, False]
