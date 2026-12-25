@@ -116,6 +116,11 @@ class EdgeType(_Stored):
 ASIDE_KINDS = frozenset({NodeKind.FIELD, NodeKind.VARIABLE})
 ASIDE_EDGES = (EdgeType.READS, EdgeType.WRITES)
 
+#: On a file of Rust: what its modules give out. In it, by module: the names for everybody, those for its own crate alone, and what the
+#: crate calls another one that ``Cargo.toml`` renames. On an enum: the names of its variants (``pipeline/languages/rust_given_out.py``).
+GIVES_OUT, VARIANTS = "gives_out", "variants"
+TO_ALL, IN_CRATE, OTHER_CRATES = "to_all", "in_crate", "other_crates"
+
 #: The edges whose source runs its target: a call, a component it renders, a hook it uses. What has any other edge only refers
 #: to the target (passes it on, extends it, imports it).
 RUNS = (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK)

@@ -7,7 +7,8 @@ Accepted forms, tried in order:
 - a file path: ``code_intel/graph.py`` (or a unique suffix such as ``graph.py``)
 - a dotted name: ``KnowledgeGraph.add_node``, ``module.func`` or ``pkg.module.Class.method`` (matched against the
   qualified name; the leading package may be left out). Rust paths work the same way, typed with ``::`` or dots:
-  ``Db::get`` and ``Db.get`` both find ``mini_redis::db::Db::get``, and a method of a trait is found by the type (`by_path`)
+  ``Db::get`` and ``Db.get`` both find ``mini_redis::db::Db::get``, a method of a trait is found by the type, and what a
+  module gives out by `pub use` by that name (`by_path`)
 - a bare name: ``add_node``; case-insensitive if nothing matches exactly
 - a name in a file: ``graph.py:add_node``, ``code_intel/graph.py:KnowledgeGraph.add_node``
 - where no definition has the name, a field: ``Cart.total``, ``cart.py:Cart.total`` or ``total``
