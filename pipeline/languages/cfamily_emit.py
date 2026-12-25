@@ -117,6 +117,7 @@ class ParsedFile:
     guard: int | None = None  # start byte of the include-guard block
     guard_name: str = ""  # its macro
     guard_line: int = -1  # the 0-based line of the guard's own #define
+    prefix: str = ""  # of the names in its nodes' ids: "C." in a Go file, whose own functions may have the same names (cgo.py)
 
 
 @dataclass
@@ -210,7 +211,7 @@ class Emitter:
         symbol: str | None = None,
     ) -> Node:
         """Add one definition, with DEFINES from ``parent_id`` (default: the enclosing class, else the file)."""
-        node_id, qual = self.ids.add(symbol or qual, kind, qual)
+        node_id, qual = self.ids.add(self.f.prefix + (symbol or qual), kind, qual)
         node = Node(
             id=node_id,
             name=name,

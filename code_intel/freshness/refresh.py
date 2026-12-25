@@ -59,7 +59,7 @@ from pipeline.fingerprint import (
 from pipeline.frameworks.stage import finds_routes_in
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import loaders, resolve_imports, waits_for
-from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, load_plugins
+from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, cgo, load_plugins
 from pipeline.languages.of_file import is_python, language_of
 from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
@@ -439,7 +439,9 @@ def _find_changes(
     programs = before | today
     be, fe = by_language(changed, before, today)
     looked_in = {language for language, _folder in folders if is_waited(language, waits)}
-    whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs, looked_in)
+    whole = done_whole(
+        repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs, looked_in, work.graph
+    )
     be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
     changes = _Changes(
@@ -506,10 +508,11 @@ def done_whole(
     beside: ChangedFileSet,
     programs: Mapping[str, str],
     looked_in: AbstractSet[str],
+    graph: KnowledgeGraph,
 ) -> DoneWhole:
     """The languages that a change makes an update do whole: a source file of theirs changed, or one that their phases asked for
     (it may be in ``beside``), or a folder that they ``looked_in``. With each goes the language whose code it shares, for its names lead
-    there. ``files``: those of the stored graph; ``programs``: as :func:`by_language`."""
+    there: Go and C as `cgo.binds` says. ``files``: those of the stored ``graph``; ``programs``: as :func:`by_language`."""
 
     def is_of(plugin: LanguagePlugin, path: str) -> bool:
         return plugin.owns(path) or programs.get(path) == plugin.id
@@ -526,9 +529,15 @@ def done_whole(
         if p.id in looked_in or any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))
     }
     hit = told | {p.id for p in plugins if any(is_of(p, path) for path in paths)}
-    again = [p for p in plugins if p.id in hit or not hit.isdisjoint(p.shares_code_with)]
+    c_or_settings = not hit.isdisjoint(cgo.LANGUAGES - {"go"}) or "go" in told
+    bound = cgo.LANGUAGES if not hit.isdisjoint(cgo.LANGUAGES) and cgo.binds(graph, repo_path, paths, c_or_settings) else frozenset[str]()
+
+    def shares_with(plugin: LanguagePlugin) -> frozenset[str]:
+        return plugin.shares_code_with | bound if plugin.id in bound else plugin.shares_code_with
+
+    again = [p for p in plugins if p.id in hit or not hit.isdisjoint(shares_with(p))]
     unasked = told - {p.id for p in plugins if p.asks_settings_again}
-    over = frozenset(p.id for p in again if p.id in unasked or not unasked.isdisjoint(p.shares_code_with))
+    over = frozenset(p.id for p in again if p.id in unasked or not unasked.isdisjoint(shares_with(p)))
 
     def theirs(some: Iterable[str]) -> list[str]:
         return [path for path in some if any(is_of(p, path) for p in again)]
@@ -720,7 +729,9 @@ def _invalidate(work: SourceState, changes: _Changes, typescript: _TypeScript, r
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
     quiet = typescript.quiet.keys() | edits.names.keys()
-    cascade = cascade_files(graph, {i for i in removed if i.partition(":")[0] not in quiet} | edits.gone)
+    # What stands in an unchanged file of a language that is done whole comes back as it was: who has a link to it keeps that.
+    back = changes.whole.files - {*changes.whole.changed.added, *changes.whole.changed.modified, *changes.whole.changed.removed}
+    cascade = cascade_files(graph, {i for i in removed if (path := i.partition(":")[0]) not in quiet and path not in back} | edits.gone)
     cascade |= edits.seen_by & (tracked_py - changes.paths)
     cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, work.words, log)
     cascade |= _field_cascade(changes, old_fields, tracked_py - cascade, repo_path, work.words)
@@ -972,6 +983,8 @@ def _redo_whole(
     others = [p for p in plan.plugins if p.id not in whole.told]
     carried = RepoPlan(replace(plan.ctx, changed=whole.changed, before=before), others, full_walk=False)
     built = language_phases([anew, carried], walk_root=lambda _plan: walk)
+    if before is not None and "go" in whole.languages and "c" not in whole.languages:
+        cgo.take_over(before, built.graph)
     for node in built.graph.iter_nodes():
         if node.file_path in whole.files or work.graph.get_node(node.id) is None:  # the second: a package from outside
             work.graph.add_node(node)

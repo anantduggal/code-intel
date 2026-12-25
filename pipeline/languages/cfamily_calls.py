@@ -86,6 +86,16 @@ def _is_macro(n: Node) -> bool:
     return bool((n.metadata or {}).get("macro"))
 
 
+def _is_plain_cpp(n: Node) -> bool:
+    meta = n.metadata or {}
+    return (
+        n.kind == NodeKind.FUNCTION
+        and meta.get("language") == "cpp"
+        and "::" not in (n.qualified_name or n.name)
+        and not meta.get("static")
+    )
+
+
 class _Includes:
     """What a file sees: itself and each header it includes, directly or through other headers (the include edges). A
     source file compiled only inside the file including it also sees what that file sees: a fragment, which another
@@ -144,9 +154,11 @@ def _fragments(graph, included: frozenset[str]) -> frozenset[str]:
 
 
 class Functions:
-    """The repository's functions and macros of one language, by name, and which of them a file can call."""
+    """The repository's functions and macros of one language, by name, and which of them a file can call. ``also_cpp``: those of C++
+    outside of namespaces and classes, too, one of which C code means by a name that is no C function's. A Go function that is
+    exported to C (cgo.py) counts in every language."""
 
-    def __init__(self, graph, files: list[ParsedFile], language: str) -> None:
+    def __init__(self, graph, files: list[ParsedFile], language: str, *, also_cpp: bool = False) -> None:
         self.by_name: dict[str, list[Node]] = defaultdict(list)
         # name -> file -> its definitions: generated headers define one macro name a thousand times
         self._by_file: dict[str, dict[str, list[Node]]] = defaultdict(dict)
@@ -154,7 +166,12 @@ class Functions:
         self.by_start: dict[tuple[str, int], str] = {}
         self._starts: dict[str, list[tuple[int, str]]] = defaultdict(list)  # each file's functions by first line
         self._end: dict[str, int] = {}
+        self._for_c: set[str] = set()  # functions of other languages that C code can reach
         for n in graph.iter_nodes():
+            if (n.metadata or {}).get("cgo_export") or (also_cpp and _is_plain_cpp(n)):
+                self._for_c.add(n.id)
+                self.by_name[n.name].append(n)
+                self._by_file[n.name].setdefault(n.file_path, []).append(n)
             if (n.metadata or {}).get("language") != language:
                 continue
             if n.kind == NodeKind.FUNCTION or (n.kind == NodeKind.CONSTANT and _is_macro(n)):
@@ -266,7 +283,7 @@ class Functions:
     def offered(self, name: str) -> list[Node]:
         """The functions under one name that a file can reach without seeing them."""
         if name not in self._offered:
-            self._offered[name] = [n for n in self.by_name.get(name, ()) if self._linkable(n)]
+            self._offered[name] = [n for n in self.by_name.get(name, ()) if self._linkable(n) or n.id in self._for_c]
         return self._offered[name]
 
     def _one_seen(self, found: list[Node], path: str) -> tuple[Node, str] | tuple[None, str]:
@@ -384,13 +401,14 @@ class CallLinker:
         target, rule = self.functions.resolve(name, path, line)
         self.link(caller, target, rule, path, line, name)
 
-    def link(self, caller: str, target: Node | None, rule: str, path: str, line: int, name: str, expansion=None) -> None:
+    def link(self, caller: str, target: Node | None, rule: str, path: str, line: int, name: str, expansion=None, at=None) -> None:
         """The edge to what a call of ``name`` resolved to, and, when that is a macro, to the calls its body makes:
-        ``expansion`` when the caller's language resolved them (C++), else by C's rules."""
+        ``expansion`` when the caller's language resolved them (C++), else by C's rules. ``at``: line and column of the name, where
+        they are known."""
         self.stats[rule] += 1
         if target is None:
             return
-        self._edge(caller, target, rule, line, {})
+        self._edge(caller, target, rule, line, {"call_at": at} if at is not None else {})
         for inner, inner_rule in self.functions.expansion(target, path) if expansion is None else expansion:
             if not (inner.metadata or {}).get("macro"):  # a macro a body invokes is invoked there, not by the caller
                 self.stats["in_a_macro_body"] += 1
@@ -409,9 +427,9 @@ class CallLinker:
         self.graph.add_edge(Edge(source_id=caller, target_id=target.id, type=EdgeType.CALLS, confidence=_CONFIDENCE[rule], metadata=meta))
 
 
-def trace_calls(graph, files: list[ParsedFile], language: str) -> dict[str, int]:
+def trace_calls(graph, files: list[ParsedFile], language: str, linker: CallLinker | None = None) -> dict[str, int]:
     """Add a CALLS edge for each call that resolves; return how many calls each rule linked or left out."""
-    linker = CallLinker(graph, Functions(graph, files, language), language)
+    linker = linker or CallLinker(graph, Functions(graph, files, language), language)
     for f in files:
         for definition, body in function_bodies(f.tree.root_node):
             caller = linker.functions.by_start.get((f.path, definition.start_point[0] + 1))
