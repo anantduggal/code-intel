@@ -134,6 +134,7 @@ class Open(NamedTuple):
     unjudged: dict[
         str, tuple[int, int]
     ]  # where ``code`` has more than an answer holds: how many further lines have the name, in how many files
+    one_of_several: dict[str, str]  # for a name that the graph has more than once: the id of the first one asked for
     outside: list[str]  # the files that name one and are not in the graph, where ``code`` has no line of them: none there can use it
     nameless: bool  # one has a name that no search can find
     asked_by_text: dict[str, Asked]  # of each one without a name, a route or an event, the lines with its text
@@ -189,7 +190,11 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
         handed_on.setdefault(nodes[i][1], set()).add(place)
     by_name = {name: sorted(places) for name, places in handed_on.items()}
     outside -= {path for places in (*found.values(), *beside.values()) for path, _ in places}  # it is to be read, for another name
-    return Open(found, beside, only_the_word, by_name, unjudged, sorted(outside), nameless, asking_lines(unnamed, source, store, most))
+    told = {"names": [name for name in of_name if name in found or name in beside or name in by_name]}
+    several = store.query(f"SELECT name FROM CodeNode WHERE name {among('names')} GROUP BY name HAVING count(*) > 1", told)
+    ids_of = {name: of_name[name][0] for (name,) in several}
+    asked = asking_lines(unnamed, source, store, most)
+    return Open(found, beside, only_the_word, by_name, unjudged, ids_of, sorted(outside), nameless, asked)
 
 
 def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:

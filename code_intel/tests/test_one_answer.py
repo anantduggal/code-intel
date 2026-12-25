@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import shutil
 import sqlite3
 from pathlib import Path
@@ -458,6 +459,46 @@ def test_the_lines_that_no_answer_can_hold_are_counted_and_their_files_are_not_o
     assert len([path for path in opened if path.startswith("open/")]) == 16 and "Whole" not in said and "- `price`: z.yml: 1" in said
     hits = json.loads(_printed(repo.path, "sites", "price", "--json"))["hits"]
     assert len({(hit["path"], hit["line"]) for hit in hits if hit["path"].startswith("open/")}) == 400
+
+
+def test_the_command_for_the_lines_without_room_is_of_one_symbol_and_takes_no_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Typed as it stands, for a name of two symbols it was refused; and a long command took the lines of the next name out of the answer."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("the shop/lib.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n\n\ndef pay():\n    return total()\n")
+    repo.write("other.py", "def price():\n    return 2\n")
+    for n in range(40):
+        repo.write(f"open/use_{n:02}.py", "def show(box):\n" + "    box.price, box.total\n" * 10)
+    repo.write("z.py", "def show(box):\n    return box.pay\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    one = "the shop/lib.py:price:Function"
+    lines = _told(repo.path, one, "impact").split("no link says what is meant there:\n")[1].splitlines()
+    assert lines[0].startswith("- `price`: open/use_00.py: 2, 3, ") and lines[1].startswith("- `total`: open/use_00.py: 2, 3, ")
+    assert lines[2] == "- `pay`: z.py: 2"
+    commands = [re.findall(r"`code-intel (.*?)`", line) for line in lines[:2]]
+    assert commands == [[f"sites '{one}' --json"], ["sites total --json"]]
+    for (command,) in commands:
+        hits = json.loads(_printed(repo.path, *shlex.split(command)))["hits"]
+        assert len({(hit["path"], hit["line"]) for hit in hits if hit["path"].startswith("open/")}) == 400
+
+    further = "; and 241 lines in 25 further files with the name, which that command judges, too"  # the other definition, too
+    assert lines[0].endswith(further) and lines[1].endswith(further.replace("241", "240").replace("25", "24"))
+    of_price = len(lines[0].removesuffix(further).replace(f"'{one}'", "price"))
+    monkeypatch.setattr(unexplained, "_ROOM_OPEN", of_price + 1)  # as if the name were short and all files read: the next one has its lines
+    assert "\n- `total`: open/use_00.py: 2, 3, " in _told(repo.path, one, "impact")
+    monkeypatch.setattr(unexplained, "_ROOM_OPEN", of_price)
+    said = _told(repo.path, one, "impact")
+    assert "\n321 lines of code name one of these" in said
+    assert "\n- and 161 lines for 2 more names, and 240 in further files, `callers` has them: `total`, `pay`" in said
+
+
+def test_the_lines_of_one_file_without_room_are_of_one_file(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("lib.py", "def price():\n    return 1\n")
+    repo.write("use.py", "def show(box):\n" + "    box.price\n" * 120)
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    assert "- `price`: 120 more lines in 1 file (`code-intel sites price --json` has them all)" in _told(repo.path, "price", "impact")
 
 
 def test_the_names_whose_lines_have_no_room_are_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
