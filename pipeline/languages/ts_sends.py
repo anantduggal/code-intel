@@ -376,7 +376,8 @@ class _Reader:
     def _ways(self, m: Module, node: SyntaxNode) -> list[tuple[Module, SyntaxNode] | None] | None:
         """The values of a name or a member that may have several. Of a variable of the function :meth:`_hole` knows more: ``url = BASE + url``."""
         is_own = self.function is not None and node.type in _NAMES and self.tr.scope_of(m, node) is not None
-        return self.tr.requests.ways(self.read, m, node) if not is_own else None
+        ways = self.tr.requests.ways(self.read, m, node) if not is_own else None
+        return ways if ways is None or not self.tr.requests.may_have_none(m, node) else None
 
     def said(self, text: str) -> Said:
         """A text as it is noted."""

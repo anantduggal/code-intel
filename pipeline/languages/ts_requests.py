@@ -347,6 +347,20 @@ class Requests:
         ]
         return self._any_number(ways) if any(ways) else None
 
+    def may_have_none(self, m: Module, node: Node) -> bool:
+        """Whether a variable may be without a text that can be read, ``let base; if (beta) base = "/v2"``, or an object begins without one for the key.
+        For a request that is no address, ``fetch(url)``; what is handed to a function counts there, ``({ base = "/api" })``."""
+        if node.type == "member_expression":
+            held = self.declared(m, _unwrap(node.child_by_field_name("object")))
+            first = member(held[1], _text(node.child_by_field_name("property"))) if held is not None else None
+            return held is not None and (first is None or not self.text(held[0], first).strip(ANY))
+        at, name, scope = m, _text(node), self.tr.scope_of(m, node)
+        if scope is None and (bound := self.tr.bind_module_name(m, name)) is not None and bound[0] == "local":
+            _, at, name = bound
+        flow = self.tr.variable(at, name, scope if scope is not None else at.tree.root_node)
+        values = (_value_of(at, held) for held in (flow.at(node) if at is m else flow.at_last()) or ())
+        return any(value is None or not self.text(*value).strip(ANY) for value in values)
+
     def ways_of_key(self, read: Written, held: tuple[Module, Node], key: str) -> list[tuple[Module, Node] | None] | None:
         """The same for a key of an object literal."""
         if (of := self.names.name_of(*held)) is not None:
