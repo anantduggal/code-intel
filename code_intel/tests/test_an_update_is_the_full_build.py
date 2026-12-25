@@ -562,7 +562,7 @@ def _declares(name: str, *, routed: tuple[bool, bool] = (True, True), more: str 
 SHARED = Case(
     {
         **dict.fromkeys(("jobs/__init__.py", "svc_a/__init__.py", "svc_b/__init__.py"), ""),
-        **{path: text or "" for name in "ab" for path, text in _declares(name).items()},
+        **{path: text for name in "ab" for path, text in _declares(name).items() if isinstance(text, str)},
     },
     [
         _declares("a", comment="# fixed\n"),
