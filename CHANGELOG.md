@@ -1566,6 +1566,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A commit that a test makes no longer starts git's own maintenance behind it.** The tests have one file of git settings, which switches it
+  off; 19 files of the tests named an empty one, where git's defaults hold.
 - **In a project with large settings or translation files the answer after an edit comes sooner.** The search for definitions that a settings file
   names by path went through every character of each one twice. Now one sign that every such path has is looked for first. In umami, with 3.3 MB
   of them, 0.21 s became 0.01.
