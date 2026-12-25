@@ -70,6 +70,10 @@ STEPS: Mapping[str, tuple[Mapping[str, str], Sequence[Step]]] = {
         [{"crate.py": AREA_OF_CRATE.replace("(Box)", "")}, UPDATE],
     ),
     "the last file of a folder goes": ({"py/only/a.py": "def a():\n    return 1\n"}, [{"py/only/a.py": GONE}, ()]),
+    "the last TypeScript file of a folder goes": (
+        {"price.ts": "export const price = 1\n", "web/only/a.ts": "export const a = 1\n"},
+        [{"web/only/a.ts": GONE}, ()],
+    ),
     "C goes and comes back while Go lets go of it": (
         {
             "go.mod": "module shop\n\ngo 1.22\n",
@@ -195,17 +199,21 @@ def test_the_kept_graph_of_the_changed_side_is_taken_where_no_update_leads_to_it
 
 
 def _without_calls(path: Path) -> None:
+    """Nor the imports, which would have the file read again."""
     with sqlite3.connect(resolve_graph(path / ".code-intel/graph.db")) as graph:
-        graph.execute("DELETE FROM Link WHERE type = 'CALLS'")
+        graph.execute("DELETE FROM Link WHERE type IN ('CALLS', 'IMPORTS')")
     graph.close()
 
 
-@pytest.mark.parametrize("which", ["a build's", "a review's"])
+RATE = {"rate.py": "def rate(a):\n    return a\n", "cart.py": "from rate import rate\n\n\ndef total():\n    return rate(1)\n"}
+#: What the branch commits as a link to a folder of its own, for a review's graphs.
+LINKED = {"a review's, behind a link": ".code-intel", "a review's, in a folder that is a link": ".code-intel/review-cache"}
+
+
+@pytest.mark.parametrize("which", ["a build's", "a review's", *LINKED])
 def test_a_graph_that_the_branch_brings_is_not_believed(git_repo, tmp_path: Path, which: str) -> None:
     """Whoever writes the change would else say what it breaks: here, that nobody calls it."""
-    repo = _made(
-        git_repo, {"rate.py": "def rate(a):\n    return a\n", "cart.py": "from rate import rate\n\n\ndef total():\n    return rate(1)\n"}
-    )
+    repo = _made(git_repo, RATE)
     if which == "a build's":
         _build(repo)
         _without_calls(repo.path)
@@ -219,12 +227,36 @@ def test_a_graph_that_the_branch_brings_is_not_believed(git_repo, tmp_path: Path
         kept.graph.remove_edges(kept.graph.get_edges(edge_type=EdgeType.CALLS))
         snapshot._keep(kept, path)
         assert side.graph.get_edges(edge_type=EdgeType.CALLS)
+    if which in LINKED:
+        link, own = repo.path / LINKED[which], repo.path / "tools/kept"
+        own.parent.mkdir()
+        link.rename(own)
+        link.symlink_to(own.relative_to(link.parent, walk_up=True))
+        repo.git("add", "-f", "tools")
     repo.write("rate.py", "def rate(a, b):\n    return a * b\n")
     repo.git("add", "-f", ".code-intel", "rate.py")
     repo.git("commit", "-qm", "a rate, and a graph")
     repo.git("clone", "-q", str(repo.path), str(tmp_path / "clone"))
     said = _as_alone(tmp_path / "clone", "HEAD~1", "HEAD")
     assert len(_whole_builds(said)) == 1 and said[0].startswith("No graph kept in .code-intel/ is used"), said
+
+
+@pytest.mark.parametrize("how", [QUESTION, UPDATE, ()], ids=["a question", "an update", "a whole build"])
+def test_what_is_made_of_such_a_graph_is_not_believed_either(git_repo, how: tuple[str, ...]) -> None:
+    """Somebody looks at the branch, edits a line, asks, and goes back: git holds nothing of the folder any more."""
+    repo = _made(git_repo, RATE)
+    repo.git("switch", "-qc", "side")
+    repo.write("rate.py", "def rate(a, b):\n    return a * b\n")
+    repo.git("commit", "-qam", "a rate")
+    _build(repo)
+    _without_calls(repo.path)
+    repo.git("add", "-f", ".code-intel")
+    repo.git("commit", "-qm", "and a graph")
+    repo.write("pad/p1.py", PADS["pad/p1.py"] + "# mine\n")
+    _build(repo, *how)
+    repo.git("checkout", "-qf", "-")
+    assert repo.git("ls-files", ".code-intel") == ""
+    _as_alone(repo.path, "HEAD", "side")
 
 
 @pytest.mark.parametrize(
@@ -254,6 +286,18 @@ def test_a_damaged_graph_ends_no_review(git_repo, damage: str) -> None:
     with GraphStore(database) as store, pytest.raises(UnreadableDatabase):
         store.init_db(read_only=True)
         store.read()
+    assert len(_whole_builds(_as_alone(repo.path, "HEAD"))) == 1
+
+
+def test_a_symbol_of_no_kind_ends_no_review(git_repo) -> None:
+    """The store reads it as a text; the order of a review asks what it is."""
+    repo = _made(
+        git_repo, {"box.py": "class Box:\n    def __init__(self):\n        self.size = 1\n\n    def grow(self):\n        self.size = 2\n"}
+    )
+    _build(repo)
+    with sqlite3.connect(resolve_graph(repo.path / ".code-intel/graph.db")) as graph:
+        assert graph.execute("UPDATE CodeNode SET id = replace(id, ':Field', ':Fiele') WHERE kind = 'Field'").rowcount
+    graph.close()
     assert len(_whole_builds(_as_alone(repo.path, "HEAD"))) == 1
 
 

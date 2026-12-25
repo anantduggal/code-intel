@@ -24,7 +24,7 @@ from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
 from pipeline.languages.of_file import LANGUAGE, language_of, suffix
 from pipeline.scan import tracked_files
-from pipeline.source import read_source
+from pipeline.source import is_left, read_source, was_there
 from pipeline.ts_components import COMPONENT_EXTENSIONS
 
 logger = logging.getLogger(__name__)
@@ -181,7 +181,9 @@ def walk_ts_repo(
     # 2. Leave out what is no source
     matched_files = source_files(frontend_root, all_tracked, known=counted or ()).kept
 
-    # 3. Build pruned folder set (only folders containing matched files)
+    # 3. Build pruned folder set (only folders containing matched files that are there, as `pipeline.file_walker.walk_repo` does)
+    paths = ((f, frontend_root / f) for f in matched_files)
+    matched_files = [f for f, path in paths if f in (counted or ()) or (was_there(path) if is_left(path) else path.is_file())]
     folders: set[str] = set()
     for file_path in matched_files:
         for parent in Path(file_path).parents:

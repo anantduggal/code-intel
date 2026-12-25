@@ -355,7 +355,7 @@ def _publish_build(
                 texts_before = _written_at(staging / TEXTS_FILE)
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
-                    exclude, exclude_file, config, no_language, for_a_question,
+                    exclude, exclude_file, config, no_language, for_a_question, made_from=before,
                 )
                 sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
                 options.save(staging)
@@ -375,6 +375,16 @@ def _publish_build(
         _fail(f"{exc}.", "remove the link, or name the folder to use with --db")
     click.echo(f"Published revision {revision.rev}")
     return ("incremental" if went_incremental else "full"), revision
+
+
+def _is_in_git(graph: Path | None, repo_path: Path, scan: ScanContext) -> bool:
+    """Whether git holds a file of the stored graph that an update started from. What the update makes of it git does not hold, and a review
+    would take that for a graph of this user's own (``review/snapshot.py``, ``_comes_with_the_code``)."""
+    if graph is None:
+        return False
+    names = {place.relative_to(top).as_posix().casefold() for place in (graph.absolute(), graph.resolve())
+             for top in (repo_path.absolute(), repo_path.resolve()) if place.is_relative_to(top)}
+    return any(name.casefold().startswith(f"{folder}/") for name in scan.scanner.files(repo_path) for folder in names)
 
 
 def _is_another(graph: Path | None, in_place_of: str | None) -> bool:
@@ -459,8 +469,10 @@ def _build_into(
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
     for_a_question: bool = False,
+    made_from: Path | None = None,
 ) -> tuple[bool, BuildHistory | None]:
-    """Build in staging. Return whether the build was incremental and the history it observed."""
+    """Build in staging, of which the files are a copy of those of the graph ``made_from``. Return whether the build was incremental and the
+    history it observed."""
     repo_path = Path(repo).resolve()
     from code_intel.repo_config import ConfigError
     from pipeline.languages import load_plugins
@@ -526,6 +538,9 @@ def _build_into(
                 _log_inc(f"{fallback.reason} -- falling back to full build")
                 said = fallback.said
             incremental_succeeded = fallback is None
+            if incremental_succeeded and _is_in_git(made_from, repo_path, scan):
+                _log_inc("Git holds the stored graph, so whoever wrote the branch can have changed it -- falling back to full build")
+                incremental_succeeded = False
         except Exception as exc:
             click.echo(printable(f"  Incremental build failed ({exc}), falling back to full build"))
 

@@ -16,7 +16,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import LANGUAGE, language_of, suffix
 from pipeline.scan import tracked_files
-from pipeline.source import is_there
+from pipeline.source import is_left, was_there
 
 DEFAULT_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -114,7 +114,8 @@ def walk_repo(
 
     # 3. Build pruned folder set (only folders containing matched files that are there: git lists a deleted one until that is committed)
     counted = counted or {}
-    matched_files = [f for f in matched_files if f in counted or is_there(repo_path / f)]
+    paths = ((f, repo_path / f) for f in matched_files)
+    matched_files = [f for f, path in paths if f in counted or (was_there(path) if is_left(path) else path.is_file())]
     folders: set[str] = set()
     for file_path in matched_files:
         folder = file_path.rpartition("/")[0]

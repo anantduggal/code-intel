@@ -72,13 +72,13 @@ def _read(database: Path) -> KnowledgeGraph | None:
     try:
         store.init_db(read_only=True)
         graph = store.read()
-    except (OSError, UnreadableDatabase, DatabaseError):  # a build that runs now can delete it, and a disk can damage it
+        graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
+        graph.clear_layer2()
+        as_reviewed(graph)
+    except (OSError, UnreadableDatabase, DatabaseError, ValueError, KeyError, TypeError):  # a build can delete it now, and a disk damage it
         return None
     finally:
         store.close()
-    graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
-    graph.clear_layer2()
-    as_reviewed(graph)
     return graph
 
 

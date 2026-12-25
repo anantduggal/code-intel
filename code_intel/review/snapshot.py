@@ -421,9 +421,10 @@ def review_cache(repo: Path) -> Path:
 
 def _comes_with_the_code(repo: Path) -> bool:
     """Whether git holds anything of the folder that the graphs are kept in, or the folder itself as a link or another repository. Then who
-    wrote the code under review can have written the graphs, and one without a link would hide what the change breaks. In any letters: a disk
-    can take ``.Code-Intel`` for the same folder."""
-    return bool(git(repo, "ls-files", "-z", "--", f":(icase){STATE_DIR}", check=False))
+    wrote the code under review can have written the graphs, and one without a link would hide what the change breaks. By the name alone, not
+    by where it leads, and in any letters: a disk can take ``.Code-Intel`` for the same folder."""
+    held = str(git(repo, "ls-files", "-z", check=False)).split("\0")
+    return any(name.partition("/")[0].casefold() == STATE_DIR for name in held)
 
 
 def _has_a_limit(repo: Path, cache: Path) -> bool:
@@ -491,7 +492,7 @@ class SnapshotBuilder:
     def __init__(self, repo: Path, cache_dir: Path | None = None, log: Callable[[str], None] = lambda _m: None):
         self.repo = repo.resolve()
         self.log = log
-        if cache_dir is not None and _has_a_limit(self.repo, cache_dir) and _comes_with_the_code(self.repo):
+        if cache_dir is not None and _comes_with_the_code(self.repo):
             log(f"No graph kept in {OWN_DIR} is used: git holds files of that folder")
             cache_dir = None
         self.cache_dir = cache_dir

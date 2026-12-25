@@ -25,7 +25,9 @@ single calls.
 - Another graph format, other languages, filters or checkers, a graph of several repositories and one with the calls of an index (`--scip`) are
   not taken. Nor is one from before the project's first TypeScript: it does not know of these files.
 - **Where git holds anything of `.code-intel/`, no graph in it is used**, of builds or of reviews. The folder is then the branch's, and a graph
-  without one link would hide what the change breaks. That holds for a link or another repository in its place, and for the name in other letters.
+  without one link would hide what the change breaks. That holds for a link or another repository in its place, and for the name in other letters: git
+  is asked by the names in its list, before any path is followed. Nor does an update start from a graph that git holds: what it makes of that git does
+  not hold, and the next review would believe it. The first edit after such a graph is a whole build; without an edit it answers as before.
 - **Which code is not used, a review finds out itself**, on a graph that it takes as it is, too. A build asks joined links, where one that names a
   method and one that may run it are the same link, and can come to another answer; what a review says must not depend on the graph that was there.
 - **Where no update leads from the base to the changed side, the nearest kept graph is asked** before the changed side is built whole.
