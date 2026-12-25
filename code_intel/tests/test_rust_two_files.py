@@ -14,7 +14,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages import rust_calls
-from pipeline.languages.rust import Crate, Item, Module
+from pipeline.languages.rust import Crate, Item, Module, Resolver
 
 pytest.importorskip("tree_sitter_rust")
 
@@ -176,9 +176,10 @@ def test_many_impls_of_one_trait_are_not_compared_with_each_other() -> None:
             asked.append(node_id)
             return super().get_node(node_id)
 
-    def fits(one: object, other: object) -> bool:
-        asked.append((one, other))
-        return True
+    class Asked(Resolver):
+        def one_or_the_other(self, one: tuple, other: tuple) -> bool:
+            asked.append((one, other))
+            return False
 
     graph, st = Graph(), rust_calls._RepoState()
     for i in range(count):
@@ -187,5 +188,5 @@ def test_many_impls_of_one_trait_are_not_compared_with_each_other() -> None:
         st.items[node_id] = Item("from", "method", node_id, module, trait="From", owner_item=owner, self_text="Error")
         graph.add_node(Node(node_id, "from", NodeKind.METHOD, f"src/m{i}.rs", 1, 1, metadata={"trait": trait}))
     asked.clear()
-    assert rust_calls._twins(st, graph, fits) == {}
+    assert rust_calls._twins(st, graph, Asked(st)) == ({}, {})
     assert len(asked) <= 2 * count

@@ -44,18 +44,19 @@ from pipeline.languages.rust import (
     _EXTERN_PRELUDE,
     _TYPE_KINDS,
     Borrows,
-    Crate,
     Item,
     MacroAttribute,
     Module,
+    Place,
     Resolved,
+    Resolver,
     Use,
     _flatten_use,
     _RepoState,
+    _under,
     borrows,
 )
 from pipeline.languages.rust_blankets import Asked, Blankets, Bounds, all_of, any_of, by_std_itself
-from pipeline.languages.rust_cfg import Gates
 from pipeline.languages.rust_constants import CONSTANTS, NO_FORMAT, ConstantLinks, format_string_at, named_in_text
 from pipeline.languages.rust_fields import (
     FieldLinks,
@@ -631,7 +632,7 @@ class CallTracer:
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
         self.seen: dict[tuple[str, str, int], Edge] = {}
-        self.asker: tuple[Crate | None, str, tuple[str, ...]] = (None, "", ())  # what is read: the crate whose test it is, its package, its `cfg`s
+        self.asker: tuple[Module | None, tuple[str, ...], bool] = (None, (), False)  # what is read: its module, its `cfg`s there, if it is a test
         self.places: dict[tuple[str, int, int], set[str]] | None = None  # while a function is read under each `cfg`: a call's place -> where it leads
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
@@ -642,7 +643,7 @@ class CallTracer:
         self.function_impls = self._function_impls()
         self.blankets = Blankets(st, self._trait_named, self.trait_member)
         self.in_scope_of: dict[tuple, set[int]] = {}  # a module, a function with items of its own, the `use`s in force -> the traits in scope
-        self.written: dict[tuple, Ty | None] = {}  # a method, a type as it or its impl writes it, and who asks (its crate, its `cfg`s) -> that type
+        self.written: dict[tuple, Ty | None] = {}  # a method, a type as it or its impl writes it, and who asks (its module, its `cfg`s) -> that type
         self.asked_of: dict[int, Asked] = {}  # a type of the workspace -> what is known of its traits
         self.traits_outside, self.impls_outside = self._traits_of_types_outside(), self._impls_of_traits_outside()
         # the names by which a function can be handed on: its own, and those that a `use` gives it
@@ -655,7 +656,7 @@ class CallTracer:
             self.constant_names |= more
         self.constants = ConstantLinks(graph)
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
-        self.twins = _twins(st, graph, self.res.fits)
+        self.twins, self.of_the_library = _twins(st, graph, self.res)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
         # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs);
         # a function passed as a value has a REFERENCES edge, too
@@ -718,8 +719,11 @@ class CallTracer:
                 self._macro_edge(macro, at, src.count(b"\n", 0, at) + 1, self._of_the_file(*self.st.item_macros[path, at][:2]))
             for use in self.st.macro_attributes.get(path, ()):
                 if use.path.rsplit("::", 1)[-1] in self.attribute_macros:
+                    item = self.st.items.get(use.on) if isinstance(use.on, str) else None
+                    node = self.graph.get_node(use.on) if isinstance(use.on, str) else None
+                    self._ask_as((use.module, _under(item) if item is not None else (), node is not None and bool(node.is_test)))
                     self._attribute_edge(use)
-        self._ask_as((None, "", ()))
+        self._ask_as((None, (), False))
         self._link_body_types()
         self._link_body_constants()
         self._link_type_uses()
@@ -746,32 +750,30 @@ class CallTracer:
         item = self.st.items.get(spans.get((node.start_byte, node.end_byte), "")) if spans else None
         read = self.graph.get_node(item.node_id) if item is not None else None
         if item is not None and read is not None:
-            self._ask_as((item.module.crate if read.is_test else None, item.module.crate.package, self._gates_of(read)))
+            self._ask_as((item.module, _under(item), bool(read.is_test)))
         else:
-            self._ask_as((None, "", ()))
+            self._ask_as((None, (), False))
         self.res.met = {}
         return self.res.met
 
-    def _ask_as(self, asker: tuple[Crate | None, str, tuple[str, ...]]) -> None:
+    def _ask_as(self, asker: tuple[Module | None, tuple[str, ...], bool]) -> None:
         self.asker = asker
-        self.res.ask_for(*asker)
-
-    @staticmethod
-    def _gates_of(node) -> tuple[str, ...]:
-        return tuple((node.metadata or {}).get("cfg") or ())
+        module, gates, is_test = asker
+        self.res.ask_for(module, gates, is_test=is_test)
 
     def _alike(self, item: Item) -> list[Item]:
-        """An item and its twins under other `cfg`s, without those that cannot be built with what is read; all of them if that leaves none."""
-        twins = self.twins.get(id(item))
-        if twins is None:
-            return [item]
-        return [twin for twin in twins if self._is_built_here(twin)] or twins
+        """An item and its twins under other `cfg`s, without those that cannot be built with what is read; all the twins if that leaves none. A
+        value gets its type where it is bound: in a block under a narrower `cfg` a method of that type can be one that is not there. Code that no
+        build has at all, two `cfg`s on the way to it shut each other out, keeps what it names."""
+        twins = self.twins.get(id(item), [item])
+        places = self.res.places_of_item
+        fit = self.res.built_with(twins, places) or self.res.built_with(self.of_the_library.get(id(item), []), places)
+        return fit or (twins if len(twins) > 1 or not self.res.is_built() else [])
 
     def _is_built_here(self, item: Item) -> bool:
         """Whether some build has an item together with what is read. Code that no build has, `all(loom, test)` in a module that is `not(loom)`,
         uses what stands beside it."""
-        node, here = self.graph.get_node(item.node_id), (self.asker[1], self.asker[2])
-        return node is None or self.res.fits(here, (item.module.crate.package, self._gates_of(node))) or not self.res.fits(here, here)
+        return bool(self.res.built_with([item], self.res.places_of_item)) or not self.res.is_built()
 
     def _under_a_cfg(self, attribute, src: bytes, w: _Walk) -> None:
         """What an attribute in a function stands on is read as code under its `cfg`, too: a statement, an arm, a field, an element of a list."""
@@ -786,9 +788,9 @@ class CallTracer:
         if first.prev_sibling is None:  # the attributes begin an arm or a field: they stand on the whole of it
             on = attribute.parent
         if on is not None:
-            crate, package, gates = self.asker
+            module, gates, is_test = self.asker
             w.under.append((on.end_byte, self.asker))
-            self._ask_as((crate, package, (*gates, gate)))
+            self._ask_as((module, (*gates, gate), is_test))
 
     def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None, units: list[_Unit] | None = None,
              brought_in: list[Use] | None = None, ahead: int = 0) -> None:
@@ -1325,17 +1327,27 @@ class CallTracer:
         return names
 
     def _attribute_edge(self, use: MacroAttribute) -> None:
-        """`#[traced]` and `#[derive(Show)]`: the item that they stand on uses the macro, of an `impl` its type."""
+        """`#[traced]` and `#[derive(Show)]`: the item that they stand on uses the macro, of an `impl` its type. Where the name is a macro of
+        another project first, it is what else the name is under a `cfg`."""
         segs = tuple(use.path.removeprefix("::").split("::"))
-        target = _macro_of(self.res.resolve(use.module, ("", *segs) if use.path.startswith("::") else segs, macro="#"))
-        if target is None:
+        found: dict[str, Item] = {}
+
+        def ask() -> None:
+            if (target := _macro_of(self.res.resolve(use.module, ("", *segs) if use.path.startswith("::") else segs, macro="#"))) is not None:
+                found[target.node_id] = target
+
+        ask()
+        if not found:
+            self.res.with_each_choice(ask)
+        if not found:
             return
         user = use.on if isinstance(use.on, str) else None
         if user is None:
             of = self.res.resolve(use.module, use.on, ns="type") if use.on else None
             user = of[1].node_id if of is not None and of[0] == "item" else ""
         file_id = f"{self.path}:{self.path.rsplit('/', 1)[-1]}:File"
-        self.edge(user or file_id, target, "import_resolved", use.line, {"macro": True}, use.at)
+        for _id, target in sorted(found.items()):
+            self.edge(user or file_id, target, "import_resolved", use.line, {"macro": True}, use.at)
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -1663,7 +1675,10 @@ class CallTracer:
         item, variant = self._type_of_value(named.segs, frame, fields=named.fields)
         if item is None or (item.kind != "enum" and named.no_struct):
             return None
-        types = [target.node_id for target in self._alike(item) if target.node_id]
+        alike = self._alike(item)
+        if not alike:
+            return None
+        types = [target.node_id for target in alike if target.node_id]
         for target in types:
             lines, building = self.type_uses.setdefault((user, target), (set(), set()))
             lines.add(named.line)
@@ -2065,8 +2080,8 @@ class CallTracer:
 
     def _as_written(self, method: Item, text: str, self_ty: Callable[[], Ty | None] | None = None) -> Ty | None:
         """The type that a method or the head of its impl writes: n impls of one trait are asked again by each of n calls."""
-        crate, *under = self.asker
-        key = id(method), text, self_ty is None, id(crate), *under
+        module, *under = self.asker
+        key = id(method), text, self_ty is None, id(module), *under
         if key not in self.written:
             self.written[key] = self.ty_text(text, Scope(method.module, method.generics, self_ty() if self_ty is not None else None))
         return self.written[key]
@@ -2869,6 +2884,8 @@ class CallTracer:
         """The methods of this name that a type has: its own, from the impls whose arguments fit, and those of its traits, in an impl or as
         the trait writes them. Where there are several, those of traits in scope alone. ``by_path``: `Boxed::mark` is none that is for `&Boxed`."""
         written = [m for m in it.members.get(name, ()) if m.kind in _CALLABLE]
+        if len(written) > 1:  # each for itself: a crate can have its own copy of a type and use the library's as well
+            written = [m for m in written if self.res.built_with([m], self.res.places_of_item)] or written
         own = [m for m in written if m.trait is None]
         offers = [_Offer(m, borrows(m.self_text)) for m in written if m.trait is not None]
         in_an_impl = {(id(m.impl_trait), borrows(m.self_text)) for m in written if m.impl_trait is not None}
@@ -4191,7 +4208,7 @@ def _scope_end(let_condition) -> int:
     return let_condition.end_byte
 
 
-def _twins(st: _RepoState, graph: KnowledgeGraph, fits: Callable[[Gates, Gates], bool]) -> dict[int, list[Item]]:
+def _twins(st: _RepoState, graph: KnowledgeGraph, res: Resolver) -> tuple[dict[int, list[Item]], dict[int, list[Item]]]:
     """cfg twins (`#[cfg(unix)] fn f` + `#[cfg(windows)] fn f`), by item id: a call may reach any of them, so each
     gets the edge. Twins share a symbol, and the plug-in suffixes later ones `#2`, `#3`, etc. A trait's arguments are in
     the id, so `From<u32>` and `From<String>` impls are not twins.
@@ -4199,29 +4216,45 @@ def _twins(st: _RepoState, graph: KnowledgeGraph, fits: Callable[[Gates, Gates],
     The methods that `mod unix;` and `mod windows;` each write for one type are twins, too: rustc takes no two of one name in one build where
     both are the type's own or both are of one trait (E0592, E0119), so with other `cfg`s they are one. Arguments are read by their text,
     `From<Step>`, and a trait of another crate by its last name: there only two that no build has together are one. Only methods with the
-    same head are compared, and of those with the same `cfg`s one: an error type can have thousands of `impl From<X>`.
+    same head are compared, and of those with the same `cfg`s one: an error type can have thousands of `impl From<X>`. So are those that two
+    crates write for a type in a file that both bring in, two files in tests/ mostly. Of a library and a crate that uses it the ones are kept
+    apart, second in what this gives: which of the two a call means depends on the crate that its path goes through.
 
     Two items of a function are twins where one block declares both: two blocks can each have a `step` in one build."""
-    groups: dict[tuple, list[Item]] = defaultdict(list)
-    methods: dict[tuple, dict[Gates, list[Item]]] = defaultdict(lambda: defaultdict(list))
+    first: dict[tuple, Item] = {}
+    joined_to: dict[int, int] = {}  # an item -> another one of its group, and the last of them -> itself
+    methods: dict[tuple, dict[tuple[Place, ...], list[Item]]] = defaultdict(lambda: defaultdict(list))
     for nid, item in st.items.items():
         if item.kind in _CALLABLE or item.kind in _TYPE_KINDS or (item.kind in CONSTANTS and _metadata(item, graph).get("cfg")):
             block = id(item.module) if item.module.within is not None else None  # also of a method, whose type stands in it
-            groups[(_TWIN_SUFFIX.sub("", nid), item.self_text, block)].append(item)
+            joined_to[id(item)] = id(first.setdefault((_TWIN_SUFFIX.sub("", nid), item.self_text, block), item))
         if item.kind == "method" and item.owner_item is not None and item.owner_item.kind != "trait":
-            meta = _metadata(item, graph)
-            head = item.trait, _arguments_of(item.self_text), _arguments_of(meta.get("trait"))
-            methods[id(item.owner_item), item.name, *head][item.module.crate.package, tuple(meta.get("cfg") or ())].append(item)
-    of = {id(item): group for group in groups.values() for item in group}
-    for (_owner, _name, trait, *written), by_gates in methods.items():
-        for (gates, ones), (others_gates, others) in combinations(by_gates.items(), 2):
+            head = item.trait, _arguments_of(item.self_text), _arguments_of(_metadata(item, graph).get("trait"))
+            methods[id(item.owner_item), item.name, *head][res.places_of_item(item)].append(item)
+
+    def last(at: int) -> int:
+        while joined_to[at] != at:
+            joined_to[at] = at = joined_to[joined_to[at]]
+        return at
+
+    of_the_library: dict[int, list[Item]] = defaultdict(list)
+    for (_owner, _name, trait, *written), by_places in methods.items():
+        for (places, ones), (others_places, others) in combinations(by_places.items(), 2):
             one, other = ones[0], others[0]
             # what a word means in an argument, and a trait of another crate, can be another thing in each file
             may_differ = any(written) or (trait and (one.impl_trait is None or one.impl_trait is not other.impl_trait))
-            if not may_differ or not fits(gates, others_gates):
-                joined = list({id(item): item for method in (*ones, *others) for item in of[id(method)]}.values())
-                of.update((id(item), joined) for item in joined)
-    return {item: group for item, group in of.items() if len(group) > 1}
+            if res.one_may_use_the_other(places, others_places):
+                for some, more in ((ones, others), (others, ones)) if not may_differ else ():
+                    for item in some:
+                        of_the_library[id(item)] += more
+            elif not may_differ or res.one_or_the_other(places, others_places):
+                for item in (*ones, *others):
+                    joined_to[last(id(item))] = last(id(one))
+    groups: dict[int, list[Item]] = defaultdict(list)
+    for item in st.items.values():
+        if id(item) in joined_to:
+            groups[last(id(item))].append(item)
+    return {id(item): group for group in groups.values() if len(group) > 1 for item in group}, of_the_library
 
 
 def _metadata(item: Item, graph: KnowledgeGraph) -> dict:

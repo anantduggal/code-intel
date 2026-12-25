@@ -99,6 +99,9 @@ class Crate:
     features: dict[str, frozenset[str]] = field(default_factory=dict)  # each feature of the package -> those that it turns on
 
 
+Place = tuple[str, str, tuple[str, ...]]  # code in one crate: the file at its root, its package, and the `cfg`s that the code is under there
+
+
 @dataclass
 class Module:
     crate: Crate
@@ -108,7 +111,9 @@ class Module:
     children: dict[str, Module] = field(default_factory=dict)
     inline: bool = False
     items: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))
-    cfg: tuple[str, ...] = ()  # cfg(...) gates on the `mod` declarations that lead here
+    mods: list[tuple[Module, tuple[str, ...]]] = field(default_factory=list)  # of a file: each `mod x;` for it, by the file that has it, its `cfg`s
+    places: tuple[Place, ...] = ()  # of a file: the crates that have it, with the `cfg`s of each way of `mod`s to it
+    file_gates: tuple[str, ...] = ()  # of a file: its `#![cfg(..)]`
     uses: list[Use] = field(default_factory=list)  # module-level `use` bindings (incl. `pub use` re-exports)
     macro_use: bool = False  # declared `#[macro_use] mod x`: its macros stay visible after the declaration
     public_children: set[str] = field(default_factory=set)  # visibility belongs to the binding, not the file
@@ -116,12 +121,28 @@ class Module:
     within: Module | None = None  # of the items in a block of a function: what stands around them (`inside_block`)
     own: dict[str, list[Item]] = field(default_factory=dict)  # those items
     own_uses: list[Use] = field(default_factory=list)  # and the `use`s beside them
-    gates: tuple[str, ...] = ()  # the `cfg`s of its declaration and of its file
+    gates: tuple[str, ...] = ()  # of one with a body: the `cfg`s of its declaration
+    outer_gates: tuple[str, ...] = ()  # of one with a body: those of what its declaration stands in
     doubles: dict[str, list[Module]] = field(default_factory=dict)  # name -> the modules declared under it beside the one in `children`
+    lines: dict[tuple[str, int], list[ModLine]] = field(default_factory=dict)  # by the name and the id of a file's module: each `mod x;` for it
 
     def named(self, name: str) -> list[Module]:
         """The modules declared in this one under a name: more than one where a `cfg` picks the file."""
         return [self.children[name], *self.doubles.get(name, ())] if name in self.children else []
+
+    @property
+    def of_file(self) -> Module:
+        """The module that the file is in which this one stands."""
+        module = self.real
+        while module.inline and module.parent is not None:
+            module = module.parent
+        return module
+
+    @property
+    def cfg(self) -> tuple[str, ...]:
+        """The `cfg`s under which the file is in a build at all: those that each way to it has."""
+        ways = [gates for _root, _package, gates in self.places]
+        return tuple(gate for gate in ways[0] if all(gate in way for way in ways)) if ways else ()
 
     @property
     def qual(self) -> str:
@@ -142,6 +163,15 @@ class Module:
 
 
 @dataclass
+class ModLine:
+    """One `mod x;`. A file can have several, in one crate or in more, each with `cfg`s of its own."""
+
+    module: Module  # where it stands
+    gates: tuple[str, ...]  # its `cfg`s, those around it in its file, and the `#![cfg(..)]` of the file that it brings in
+    outer_gates: tuple[str, ...] = ()
+
+
+@dataclass
 class Use:
     """One binding of a ``use`` tree: ``use a::{b::C as D, e::*}`` -> (D, a::b::C), (*, a::e)."""
 
@@ -157,6 +187,7 @@ class Use:
     scope: tuple[str, ...] | None = None  # restricted visibility, relative to the crate root
     block: tuple[int, int] | None = None  # in a function: the bytes of the block it is written in, where it holds
     gates: tuple[str, ...] = ()  # the `cfg`s of its attributes
+    outer_gates: tuple[str, ...] = ()  # those of what it stands in, in its file
 
     def visible_from(self, requester: Module) -> bool:
         # Rust Reference, items.use.visibility and vis.access: a private binding is visible in the
@@ -177,11 +208,13 @@ class Item:
     module: Module
     owner: str | None = None  # self type (impl members) or trait name (trait members)
     trait: str | None = None  # trait name, for members of `impl Trait for Type`
+    trait_arguments: bool = False  # whether that trait is written with arguments: `From<Step>`
     members: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))  # types/traits: assoc items
     traits: list[Item] = field(default_factory=list)  # types: module traits implemented for it
     owner_item: Item | None = None  # impl/trait members: the resolved self type or trait
     other_owners: list[Item] = field(default_factory=list)  # impl members: what the self type is under another `cfg`
     gates: tuple[str, ...] = ()  # the `cfg`s of its attributes
+    outer_gates: tuple[str, ...] = ()  # those of the `mod`s and macro calls that it stands in, in its file
     # signature data for call resolution (L3); type texts are resolved in `module`
     ret: str | None = None  # return type text
     params: list[tuple[str | None, str | None]] = field(default_factory=list)  # (binding name, type text)
@@ -227,6 +260,7 @@ class RustFile:
     is_test: bool = False
     blanks: list[Blank] = field(default_factory=list)  # what is taken out of its text, so that the items in macro calls stand like the others
     in_calls: list[InCall] = field(default_factory=list)  # those items
+    file_gates: tuple[str, ...] = ()  # its `#![cfg(..)]`
 
     def gates_at(self, byte: int) -> tuple[str, ...]:
         """The `cfg`s that a macro call puts on the item there."""
@@ -255,6 +289,12 @@ def borrows(text: str | None) -> Borrows:
 def _gates(attributes: Iterable[str]) -> tuple[str, ...]:
     """The `cfg(..)`s among these attributes: what has one stands in some builds only."""
     return tuple(a for a in attributes if re.match(r"cfg\s*\(", a))
+
+
+def _file_gates(root, source: bytes) -> tuple[str, ...]:
+    """The `#![cfg(..)]` of a file."""
+    inner = (text(child, source) for child in root.named_children if child.type == "inner_attribute_item")
+    return tuple(m[1] for each in inner if (m := re.match(r"#!\[\s*(cfg\s*\(.*\))\s*\]$", each, re.DOTALL)))
 
 
 def _any(test: Callable[[str], object], texts: Iterable[str]) -> bool:
@@ -378,10 +418,6 @@ class _Block:
     is_test: bool = False
     head: str = field(default="", compare=False)  # an impl's: the type that it is for, as it is written
     generics: dict[str, list[str]] = field(default_factory=dict, compare=False)  # an impl's own type parameters -> their bounds
-
-    @property
-    def asker(self) -> tuple[Crate | None, str, tuple[str, ...]]:
-        return self.module.crate if self.is_test else None, self.module.crate.package, self.gates
 
 
 @dataclass(frozen=True)
@@ -557,38 +593,63 @@ class RustPlugin(BaseLanguagePlugin):
 
     # module tree ------------------------------------------------------------------------------------------------
     def _place_files(self, st: _RepoState, trees, sources, mount: str) -> None:
+        for path, tree in trees.items():
+            if (rf := st.files.get(path)) is not None:
+                rf.file_gates = _file_gates(tree.root_node, sources[path])
         for crate in st.crates:
             rf = st.files.get(crate.root)
-            if rf is None or rf.module is not None:
+            if rf is None:
                 continue
-            root = Module(crate, (), crate.root)
+            if rf.module is not None:  # an earlier crate brings it in, too
+                rf.module.places += ((crate.root, crate.package, ()),)
+                continue
+            root = Module(crate, (), crate.root, places=((crate.root, crate.package, ()),), file_gates=rf.file_gates)
             rf.module, rf.mod_rs, rf.is_test = root, True, crate.kind in ("test", "bench")
             st.modules[crate.root] = root
             queue = [rf]
             while queue:
                 cur = queue.pop(0)
+                here = cur.module
+                assert here is not None  # it is put into the queue with it
                 for name, path_attr, inline, cfg_test, cfgs, macro_use in self._mod_decls(cur, trees[cur.path].root_node,
                                                                                           sources[cur.path]):
                     child = self._child_file(st, cur, name, path_attr, inline)
                     if child is None:
                         continue
-                    parent = self._inline_module(cur.module, tuple(inside for inside, _path in inline))
-                    if child.module is not None:
-                        # A test can include a library source again with #[path]. Bind it without parsing it twice.
-                        parent.children.setdefault(name, child.module)
-                        continue
-                    mod = Module(crate, (*parent.path, name), child.path, parent, cfg=(*parent.cfg, *cfgs),
-                                 macro_use=macro_use, gates=cfgs)
-                    if name in parent.children:
-                        parent.doubles.setdefault(name, []).append(mod)
-                    else:
+                    parent = self._inline_module(here, tuple(inside for inside, _path in inline))
+                    known = child.module  # a test can include a library source again with #[path]: it is bound without parsing it twice
+                    mod = known or Module(crate, (*parent.path, name), child.path, parent, macro_use=macro_use, file_gates=child.file_gates)
+                    if name not in parent.children:
                         parent.children[name] = mod
+                    elif not any(mod is each for each in parent.named(name)):
+                        parent.doubles.setdefault(name, []).append(mod)
+                    parent.lines.setdefault((name, id(mod)), []).append(ModLine(parent, (*cfgs, *child.file_gates)))
+                    mod.mods.append((here, cfgs))
+                    if known is not None:
+                        continue
                     child.module = mod
                     child.mod_rs = path_attr is not None or child.path.endswith("/mod.rs")
                     child.is_test = cur.is_test or cfg_test
                     st.modules[child.path] = mod
                     queue.append(child)
+        self._follow_each_way(st)
         self._place_orphans(st, mount)
+
+    @staticmethod
+    def _follow_each_way(st: _RepoState) -> None:
+        """Give each file its places: a file that several `mod x;` bring in, and with it each file below, is there once for each of them."""
+        below: dict[int, list[tuple[Module, tuple[str, ...]]]] = defaultdict(list)
+        for module in st.modules.values():
+            for above, gates in module.mods:
+                below[id(above)].append((module, gates))
+        news = [(module, module.places) for module in st.modules.values() if module.places]
+        while news:
+            above, places = news.pop(0)
+            for module, gates in below[id(above)]:
+                more = tuple((root, package, tuple(dict.fromkeys((*way, *above.file_gates, *gates)))) for root, package, way in places)
+                if more := tuple(place for place in dict.fromkeys(more) if place not in module.places):
+                    module.places += more
+                    news.append((module, more))
 
     @staticmethod
     def _orphan_crate(st: _RepoState, rf: RustFile, mount: str) -> Crate:
@@ -612,7 +673,8 @@ class RustPlugin(BaseLanguagePlugin):
                 parts = parts[1:]
             if parts and parts[-1] in ("mod", "lib", "main"):
                 parts = parts[:-1]
-            rf.module = Module(crate, tuple(_crate_ident(p) for p in parts), rf.path)
+            place = crate.root, crate.package, ()
+            rf.module = Module(crate, tuple(_crate_ident(p) for p in parts), rf.path, places=(place,), file_gates=rf.file_gates)
             rf.mod_rs = rf.path.endswith(("/mod.rs", "/lib.rs", "/main.rs")) or rf.path in ("mod.rs", "lib.rs", "main.rs")
             st.modules[rf.path] = rf.module
 
@@ -722,9 +784,7 @@ class RustPlugin(BaseLanguagePlugin):
             rf.module.crate.std_prelude = not any(
                 re.fullmatch(r"#!\[\s*no_implicit_prelude\s*\]", text(c, source))
                 for c in root.named_children if c.type == "inner_attribute_item")
-        emitter.file_cfg = [m.group(1) for c in root.named_children if c.type == "inner_attribute_item"
-                            if (m := re.match(r"#!\[\s*(cfg\s*\(.*\))\s*\]$", text(c, source), re.DOTALL))]
-        rf.module.gates = (*rf.module.gates, *emitter.file_cfg)
+        emitter.file_cfg = list(rf.file_gates)
         emitter.items(root, rf.module, prefix="", parent_id=fnode.id, is_test=rf.is_test)
 
     def _link_impls(self, graph, st: _RepoState) -> None:
@@ -748,7 +808,7 @@ class RustPlugin(BaseLanguagePlugin):
             module = block.module
             key = (id(module), block.gates, block.is_test, path, name)
             if key not in cache:
-                res.ask_for(*block.asker)
+                res.ask_for(block.module, block.gates, is_test=block.is_test)
                 targets = res.every(module, path) if path else []
                 found = [t[1] for t in targets if t[0] == "item" and t[1].kind in _TYPE_KINDS]
                 # unresolved (no path, or a name the resolver cannot see): a same-name type of the crate. A path that
@@ -795,7 +855,7 @@ class RustPlugin(BaseLanguagePlugin):
                 owner.assoc.setdefault(name, (block.module, target))
                 # Rust Reference, await expressions. Future has a blanket IntoFuture impl with the same Output.
                 if name == "Output" and trait_path:
-                    res.ask_for(*block.asker)
+                    res.ask_for(block.module, block.gates, is_test=block.is_test)
                     trait = res.resolve(block.module, trait_path, ns="type")
                     if trait and trait[0] == "external":
                         path = trait[1]
@@ -806,7 +866,7 @@ class RustPlugin(BaseLanguagePlugin):
                 if owner.deref is None:
                     owner.deref = (block.module, target)
         for block, self_path, trait_path, borrowed in st.impls:
-            res.ask_for(*block.asker)
+            res.ask_for(block.module, block.gates, is_test=block.is_test)
             t = res.resolve(block.module, trait_path) if trait_path else None
             if t is None or t[0] != "item" or t[1].kind != "trait":
                 continue
@@ -818,7 +878,7 @@ class RustPlugin(BaseLanguagePlugin):
                     owner.traits.append(t[1])
                 owner.trait_impls.setdefault(id(t[1]), set()).add(borrowed)
         self._heritage(graph, st, res, type_items)
-        res.ask_for(None, "", ())
+        res.ask_for(None)
 
     def _heritage(self, graph, st: _RepoState, res: Resolver, type_items) -> None:
         """IMPLEMENTS from a type to each workspace trait it implements and from each impl method to the trait's
@@ -843,7 +903,7 @@ class RustPlugin(BaseLanguagePlugin):
         def trait_of(block: _Block, path) -> Item | None:
             key = (id(block.module), block.gates, block.is_test, tuple(path or ()))
             if key not in traits:
-                res.ask_for(*block.asker)
+                res.ask_for(block.module, block.gates, is_test=block.is_test)
                 t = res.resolve(block.module, tuple(path), ns="type") if path else None
                 traits[key] = t[1] if t is not None and t[0] == "item" and t[1].kind == "trait" else None
             return traits[key]
@@ -1158,7 +1218,20 @@ _Gated = TypeVar("_Gated", Item, Use)
 _Steps = Generator[_Lookup, tuple | None, tuple | None]
 _Name = tuple[int, str]  # a name of one module, or of one block of `use`s in a function
 _Answer = tuple[tuple | None, dict[_Name, set[int]]]  # what a lookup gave, and the names with several meanings that it met
-_Asker = tuple[str | None, tuple]  # the crate whose test asks, and the package and the `cfg`s of the code that does
+_Asker = tuple[tuple[Place, ...], bool]  # where the code that asks stands, and whether it is a test
+_IN_NO_TEST = ("cfg(not(test))",)
+_T = TypeVar("_T")
+
+
+def _under(by: Item | Module | ModLine | Use) -> tuple[str, ...]:
+    """The `cfg`s that a declaration stands under in its file."""
+    return *by.gates, *by.outer_gates
+
+
+def _in_several_builds(declared: list[Item | Module | ModLine | Use]) -> bool:
+    """Whether these declarations of one name can each belong to builds of their own: by a `cfg` of theirs, or since they stand in two bodies
+    of one `mod`. What stands around all of them says nothing of which one is meant."""
+    return len(declared) > 1 and (any(by.gates for by in declared) or len({by.outer_gates for by in declared}) > 1)
 
 
 def _same(one: tuple, other: tuple) -> bool:
@@ -1166,7 +1239,7 @@ def _same(one: tuple, other: tuple) -> bool:
 
 
 def _gates_of(target: tuple) -> tuple[str, ...]:
-    return target[1].gates if target[0] != "external" else ()
+    return _under(target[1]) if target[0] != "external" else ()
 
 
 class _UsesOf(NamedTuple):
@@ -1190,16 +1263,19 @@ class Resolver:
     def __init__(self, st: _RepoState) -> None:
         self.st = st
         self.lib_of_package = {c.package: c for c in st.crates if c.kind == "lib"}
+        self.libraries = {c.root for c in st.crates if c.kind == "lib"}
         self.root_of = {c.root: st.modules[c.root] for c in st.crates if c.root in st.modules}
         self.stats: dict[str, int] = defaultdict(int)
         self.choice: dict[_Name, int] = {}  # which meaning a name has now; the first where it is not here
         self.met: dict[_Name, set[int]] = {}  # the names with several meanings that were met -> the further ones
-        self.asked_by: _Asker = (None, ())  # whose question it is: what cannot stand in one build with it is no answer
+        self.asked_by: _Asker = ((), False)  # whose question it is: what cannot stand in one build with it is no answer
         self.features = {c.package: c.features for c in st.crates}
         self._together: dict[tuple, bool] = {}
         self._uses: dict[int, _UsesOf] = {}
         self.cfgs = 0  # goes up with each answer that has a `cfg` on the way to it
         self._behind_a_cfg: set[tuple] = set()  # the questions with such an answer
+        self._places: dict[tuple, tuple[Place, ...]] = {}
+        self._places_of_items: dict[int, tuple[Place, ...]] = {}
         self._always: dict[tuple, tuple | None] = {}  # the answers that met no name with several meanings
         self._of_asker: dict[_Asker, dict[tuple, _Answer]] = defaultdict(dict)  # the others, with no choice made
         self._answers = self._of_asker[self.asked_by]
@@ -1211,8 +1287,7 @@ class Resolver:
     def in_one_build(self) -> Iterator[None]:
         """What is asked meanwhile takes a declaration, a `use` or a module on the way only if some build has it together with the code that asks.
         Else such a one is taken where there is no other: a wrong guess at a build is better than no link. Code that no build has asks as always."""
-        asker = self.asked_by[1]
-        if not asker or not asker[1] or not self.fits(asker, asker):
+        if not any(gates for _root, _package, gates in self.asked_by[0]) or not self.is_built():
             yield
             return
         outside = self._always, self._answers
@@ -1224,22 +1299,23 @@ class Resolver:
         finally:
             (self._always, self._answers), self._in_any, self.only_built = outside, {}, False
 
-    def _built(self, declared: list[_Gated], crate: Crate) -> list[_Gated]:
+    def _built(self, declared: list[_Gated], module: Module) -> list[_Gated]:
         """Those that count now (`in_one_build`)."""
-        return [by for by in declared if self._counts(by, crate)] if self.only_built else declared
+        return [by for by in declared if self._counts(by, module)] if self.only_built else declared
 
-    def _counts(self, by: Item | Use, crate: Crate) -> bool:
-        return not self.only_built or self.fits(self.asked_by[1], (crate.package, by.gates))
+    def _counts(self, by: Item | Module | Use, module: Module) -> bool:
+        return not self.only_built or bool(self.built_with([by], lambda each: self._places_of_declared(each, module)))
 
     def one_of(self, declared: tuple[Item, ...]) -> Item:
         """Of the items of one name in one block of a function, each under a `cfg` of its own, the one that is taken now."""
         if len(declared) == 1:
             return declared[0]
-        return self._choose((id(declared[0]), declared[0].name), declared[0].module.crate, [(("item", item), item) for item in declared])[1]
+        return self._choose((id(declared[0]), declared[0].name), declared[0].module, [(("item", item), item) for item in declared])[1]
 
-    def ask_for(self, tests_of: Crate | None, package: str, gates: tuple[str, ...]) -> None:
-        """What is asked from here on is asked by code under these `cfg`s, and by a test of the crate ``tests_of``."""
-        self.asked_by = tests_of.root if tests_of is not None else None, (package, gates)
+    def ask_for(self, module: Module | None, gates: tuple[str, ...] = (), *, is_test: bool = False) -> None:
+        """What is asked from here on is asked by code of this module, under these `cfg`s in its file."""
+        places = self.places_of(module, gates) if module is not None else ()
+        self.asked_by = places, is_test or (bool(places) and all(self._only_in_tests(package, held) for _root, package, held in places))
         self._answers = {} if self.choice else self._of_asker[self.asked_by]
 
     def every(self, module: Module, segs: tuple[str, ...]) -> list[tuple]:
@@ -1315,24 +1391,94 @@ class Resolver:
         if not item.other_owners:
             return item.owner_item
         owners = [item.owner_item, *item.other_owners]
-        return self._choose((id(item), "Self"), item.module.crate, [(("item", owner), owner) for owner in owners if owner is not None])[1]
+        return self._choose((id(item), "Self"), item.module, [(("item", owner), owner) for owner in owners if owner is not None])[1]
 
-    def _choose(self, name: _Name, crate: Crate, found: list[tuple[tuple, Item | Module | Use]]) -> tuple:
+    def _choose(self, name: _Name, module: Module, found: list[tuple[tuple, Item | Module | ModLine | Use]]) -> tuple:
         """Of what a name is by several declarations, the one that is taken now. What cannot stand in one build with the code that asks is left
         out, and what stands under `cfg(test)` is what the tests of its crate get, and nobody else."""
-        tests_of, asker = self.asked_by
-        held = [each for each in found if self.fits(asker, (crate.package, each[1].gates))] or found
-        held = [each for each in held if _any(_CFG_TEST.fullmatch, each[1].gates) == (tests_of == crate.root)] or held
+        places, a_test_asks = self.asked_by
+        own = a_test_asks and not {root for root, *_ in places}.isdisjoint(root for root, *_ in module.of_file.places)
+        held = self.built_with(found, lambda each: self._places_of_declared(each[1], module)) or found
+        held = [each for each in held if _any(_CFG_TEST.fullmatch, _under(each[1])) == own] or held
         first = held[0][0]
         self.met.setdefault(name, set()).update(id(by) for target, by in held if target[0] != "external" and not _same(target, first))
         chosen = self.choice.get(name)
         return next((target for target, by in held if id(by) == chosen), first)
 
-    def fits(self, one: tuple, other: Gates) -> bool:
-        """Whether some build has the code that asks and the other."""
-        if not one or (one, other) not in self._together:
-            self._together[one, other] = not one or can_hold_together(one, other, self.features)
-        return self._together[one, other]
+    def built_with(self, found: list[_T], places: Callable[[_T], tuple[Place, ...]]) -> list[_T]:
+        """Those that some build has together with the code that asks. A file can be part of the crate that asks and of the library that this
+        crate uses: what fits as its own comes first."""
+        asker = self.asked_by[0]
+        if not asker:
+            return found
+        others = [places(each) for each in found]
+        return [each for each, other in zip(found, others, strict=True) if self._meet_in_a_build(asker, other, own=True)] or [
+            each for each, other in zip(found, others, strict=True) if self._meet_in_a_build(asker, other, own=False)
+        ]
+
+    def one_or_the_other(self, one: tuple[Place, ...], other: tuple[Place, ...]) -> bool:
+        """Whether no build of a crate has both."""
+        return not self._meet_in_a_build(one, other, own=True)
+
+    def is_built(self) -> bool:
+        """Whether any build has the code that asks."""
+        return not self.asked_by[0] or any(self._hold((package, gates), (package, gates)) for _root, package, gates in self.asked_by[0])
+
+    def places_of(self, module: Module, gates: tuple[str, ...]) -> tuple[Place, ...]:
+        file = module.of_file
+        key = id(file), gates
+        if key not in self._places:
+            self._places[key] = tuple((root, package, (*way, *file.file_gates, *gates)) for root, package, way in file.places)
+        return self._places[key]
+
+    def one_may_use_the_other(self, one: tuple[Place, ...], other: tuple[Place, ...]) -> bool:
+        """Whether these are of two crates, and one of them is a library."""
+        roots, others = ({root for root, *_ in places} for places in (one, other))
+        return roots.isdisjoint(others) and not self.libraries.isdisjoint(roots | others)
+
+    def _places_of_declared(self, by: Item | Module | ModLine | Use, module: Module) -> tuple[Place, ...]:
+        return self.places_of(module if isinstance(by, Module) else by.module, _under(by))
+
+    def places_of_item(self, item: Item) -> tuple[Place, ...]:
+        """A method of a file that several crates have belongs to those of them that may write its impl: `impl crate::P` is for another `P` in
+        each. One of the type's own stands in the crate of the type (rustc E0116), one of a trait in that of the type or of the trait. Where the
+        trait has arguments, a type of any of the crates can be among them (E0117): the method belongs to each."""
+        known = self._places_of_items.get(id(item))
+        if known is None:
+            known = self.places_of(item.module, _under(item))
+            owners = [owner for owner in (item.owner_item, *item.other_owners) if owner is not None and owner.kind != "trait"]
+            if item.impl_trait is not None:
+                owners.append(item.impl_trait)
+            roots = {root for owner in owners for root, *_ in owner.module.of_file.places}
+            if not item.trait_arguments:
+                known = tuple(place for place in known if place[0] in roots) or known
+            self._places_of_items[id(item)] = known
+        return known
+
+    def _meet_in_a_build(self, asker: tuple[Place, ...], other: tuple[Place, ...], *, own: bool) -> bool:
+        """``own``: in one crate. Else in a library and a crate that uses it: the library is then built without `cfg(test)`. A file of the
+        library itself has no other way to it, and nobody uses the code of a binary or a test."""
+        key = asker, other, own
+        if key not in self._together:
+            roots = {root for root, *_ in asker}
+            if own:
+                pairs = [(one, two) for one in asker for two in other if one[0] == two[0]]
+            else:
+                pairs = [(one, two) for two in other if two[0] in self.libraries and two[0] not in roots for one in asker]
+            self._together[key] = not other or any(self._hold(one[1:], two[1:], apart=not own) for one, two in pairs)
+        return self._together[key]
+
+    def _only_in_tests(self, package: str, gates: tuple[str, ...]) -> bool:
+        """Whether code under these `cfg`s is in no other build than one of tests."""
+        under = package, gates
+        return any("test" in gate for gate in gates) and not self._hold((package, _IN_NO_TEST), under) and self._hold(under, under)
+
+    def _hold(self, one: Gates, other: Gates, *, apart: bool = False) -> bool:
+        """Whether some build has both. ``apart``: the other is of a library that the one uses."""
+        key = one, other, apart
+        if key not in self._together:
+            self._together[key] = can_hold_together(one, other, self.features, apart=apart)
+        return self._together[key]
 
     def crate_root(self, module: Module) -> Module:
         module = module.real
@@ -1457,31 +1603,32 @@ class Resolver:
         return self.member(("module", module), name, module, macro=macro, ns=ns)
 
     @staticmethod
-    def _pick(items: list[Item], ns: str) -> Item | None:
+    def _pick(items: list[Item], ns: str) -> list[Item]:
+        """The definitions that a name can mean, more than one where each stands under a `cfg` of its own."""
         if ns == "type":
-            return next((i for i in items if i.kind in _TYPE_KINDS), None)
-        if ns == "value":  # functions, consts and statics first; a struct name can be its constructor
-            return next((i for i in items if i.kind not in _TYPE_KINDS), None) or (items[0] if items else None)
-        return items[0] if items else None
+            return [i for i in items if i.kind in _TYPE_KINDS]
+        if ns == "value" and (values := [i for i in items if i.kind not in _TYPE_KINDS]):
+            return values  # functions, consts and statics first; a struct name can be its constructor
+        return [i for i in items if (i.kind in _TYPE_KINDS) == (items[0].kind in _TYPE_KINDS)]
 
     def _in_module(self, module: Module, name: str, requester: Module, *, macro: str, ns: str) -> _Steps:
         if module.within is not None:
-            own = self._pick(self._built(module.own.get(name) or [], module.crate), ns) if not macro else None
-            inside = ("item", own) if own is not None else (yield from self._by_uses(module.own_uses, (name,), requester, macro=macro, ns=ns))
+            own: list[tuple[tuple, Item | Module | ModLine | Use]] = []
+            if not macro:
+                own += [(("item", item), item) for item in self._pick(self._built(module.own.get(name) or [], module), ns)]
+            inside = self._of_globs((id(module), name), module, own) or (
+                yield from self._by_uses(module.own_uses, (name,), requester, macro=macro, ns=ns)
+            )
             return inside if inside is not None else (yield module.within, name, requester, macro, ns)
-        found: list[tuple[tuple, Item | Module | Use]] = []
-        if self.only_built and not self.fits(self.asked_by[1], (module.crate.package, (*module.cfg, *module.gates))):
+        if not self._counts(module, module):
             return None
-        pick = next(iter(module.items.get(name + macro) or ()), None) if macro else self._pick(self._built(module.items.get(name) or [], module.crate), ns)
-        if pick is not None:
-            found.append((("item", pick), pick))
-            if pick.kind in ("const", "static"):  # `static LOG: File` beside `static LOG: Pipe`, each under a `cfg`
-                found += [(("item", item), item) for item in module.items[name] if item is not pick and item.kind in ("const", "static") and item.gates]
+        items = (module.items.get(name + macro) or [])[:1] if macro else self._pick(self._built(module.items.get(name) or [], module), ns)
+        found: list[tuple[tuple, Item | Module | ModLine | Use]] = [(("item", item), item) for item in items]
         if not macro and ns != "value":
-            found += [(("module", child), child) for child in module.named(name)]
+            found += [(("module", child), by) for child in module.named(name) for by in module.lines.get((name, id(child))) or [child]]
         brought_in = self._uses_of(module)
-        uses = [use for use in brought_in.named.get(name, ()) if self._counts(use, module.crate) and use.visible_from(requester)]
-        several = len(found) + len(uses) > 1 and any(by.gates for by in (*(by for _target, by in found), *uses))
+        uses = [use for use in brought_in.named.get(name, ()) if self._counts(use, module) and use.visible_from(requester)]
+        several = _in_several_builds([*(by for _target, by in found), *uses])
         for use in uses:
             if found and not several:
                 break
@@ -1492,7 +1639,7 @@ class Resolver:
             items = module.items.get(name + "!") or module.items.get(name + "#")  # `use crate::some_macro;`
             if items:
                 return ("item", items[0])
-        globs = (use for use in brought_in.globs if self._counts(use, module.crate) and use.visible_from(requester))
+        globs = (use for use in brought_in.globs if self._counts(use, module) and use.visible_from(requester))
         for use in self._globs_beside(found, globs, module.crate):
             t = yield from self._path(use.module, use.path, ns="type")
             if t is not None and t[0] == "module":
@@ -1501,7 +1648,7 @@ class Resolver:
                     found.append((member, use))
             elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                 found.append((("variant", t[1], name), use))
-        return self._of_globs((id(module), name), module.crate, found)
+        return self._of_globs((id(module), name), module, found)
 
     def _uses_of(self, module: Module) -> _UsesOf:
         """The `use`s of a module, sorted once: it is asked for each name of each path that leads through it."""
@@ -1511,28 +1658,28 @@ class Resolver:
                 (uses.globs if use.glob else uses.named[use.name]).append(use)
         return self._uses[id(module)]
 
-    def _globs_beside(self, found: list[tuple[tuple, Item | Module | Use]], globs: Iterable[Use], crate: Crate) -> Iterator[Use]:
+    def _globs_beside(self, found: list[tuple[tuple, Item | Module | ModLine | Use]], globs: Iterable[Use], crate: Crate) -> Iterator[Use]:
         """The globs that may bring a name in beside its declarations: a declaration wins over a glob (Rust Reference, glob imports), but
         not in a build that has the glob alone. The caller adds to ``found`` what a glob gives before it takes the next one. What no `cfg`
         stands on, all the way to it, is there in every build, and a further glob gives the same or rustc refuses the name: none is asked
         after it, a module can have hundreds."""
-        declared = [by.gates for _target, by in found]
+        declared = [_under(by) for _target, by in found]
         if not all(declared):
             return
         for use in globs:
-            if not any(self.fits((crate.package, gates), (crate.package, use.gates)) for gates in declared):
+            if not any(self._hold((crate.package, gates), (crate.package, _under(use))) for gates in declared):
                 before, cfgs = len(found), self.cfgs
                 yield use
-                if len(found) > before and self.cfgs == cfgs and not use.gates and not _gates_of(found[-1][0]):
+                if len(found) > before and self.cfgs == cfgs and not _under(use) and not _gates_of(found[-1][0]):
                     return
 
-    def _of_globs(self, name: _Name, crate: Crate, found: list[tuple[tuple, Item | Module | Use]]) -> tuple | None:
+    def _of_globs(self, name: _Name, module: Module, found: list[tuple[tuple, Item | Module | ModLine | Use]]) -> tuple | None:
         """What a name's declarations and the globs that bring it in say it is. Two that hold together give the same thing, or rustc refuses the
         name."""
-        if any(by.gates for _target, by in found):
+        if any(_under(by) for _target, by in found):
             self.cfgs += 1
-            if len(found) > 1:
-                return self._choose(name, crate, found)
+        if _in_several_builds([by for _target, by in found]):
+            return self._choose(name, module, found)
         return found[0][0] if found else None
 
     def by_uses(self, uses: list[Use], segs: tuple[str, ...], requester: Module, ns: str, macro: str = "") -> tuple | None:
@@ -1541,11 +1688,11 @@ class Resolver:
     def _by_uses(self, uses: list[Use], segs: tuple[str, ...], requester: Module, *, macro: str, ns: str) -> _Steps:
         """What the `use`s of one block in a function say of a path: the ones that name its first segment, then the globs. A type or module
         that ``requester`` may not see is not brought in by a glob, and what a glob of another crate brings in is not known."""
-        uses = self._built(uses, requester.crate)
+        uses = self._built(uses, requester)
         name = (id(uses[0]), segs[0]) if uses else (0, "")
         named = [use for use in uses if not use.glob and use.name == segs[0]]
         several = len(named) > 1 and any(use.gates for use in named)
-        every: list[tuple[tuple, Item | Module | Use]] = []
+        every: list[tuple[tuple, Item | Module | ModLine | Use]] = []
         for use in named:
             found = yield from self._path(use.module, (*use.path, *segs[1:]), macro=macro, ns=ns)
             if found is not None:
@@ -1567,7 +1714,7 @@ class Resolver:
                 found = (yield from self._member(found, segment, requester, macro=macro, ns=ns if i == len(segs) else "type")) if found is not None else None
             if found is not None:
                 every.append((found, use))
-        return self._of_globs(name, requester.crate, every)
+        return self._of_globs(name, requester, every)
 
     @staticmethod
     def _may_see(within: Module, found: tuple, name: str, requester: Module) -> bool:
@@ -1629,6 +1776,10 @@ class _Emitter:
             n = n.parent
         return out
 
+    @staticmethod
+    def _gates_around(around: list[tuple[str, list[str]]]) -> tuple[str, ...]:
+        return _gates(attribute for _kind, outer in around for attribute in outer)
+
     def _cfgs(self, attrs: list[str], around: list[tuple[str, list[str]]]) -> list[str]:
         """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
         assert self.rf.module is not None
@@ -1653,6 +1804,7 @@ class _Emitter:
             attrs, _doc = self._leading(decl)
             inner = self.p._inline_module(module, (name,))
             inner.gates = inner.gates or _gates(attrs)
+            inner.outer_gates = inner.outer_gates or self._gates_around(self._around(decl))
             inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, _macro_attrs(attrs))
             test = is_test or _any(_CFG_TEST.search, attrs)
             self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
@@ -1667,10 +1819,10 @@ class _Emitter:
         if item is not None:
             item.scope = self._scope(decl, item.module)
         attrs, doc = self._leading(decl)
-        if item is not None:
-            item.gates = _gates(attrs)
         around = self._around(decl)
         cfgs = self._cfgs(attrs, around)
+        if item is not None:
+            item.gates, item.outer_gates = _gates(attrs), self._gates_around(around)
         # `#[test]`, or `#[cfg(test)]` on the item itself (as on a module or an impl): test code, in the test build only
         test = is_test or _any(_TEST_ATTRS.match, attrs) or _any(_CFG_TEST.fullmatch, cfgs)
         if cfgs:
@@ -2062,8 +2214,8 @@ class _Emitter:
             if arg is None:
                 return []
             bindings = _flatten_use(arg, self.src, ())
-        scope, gates = self._scope(decl, module), _gates(self._leading(decl)[0])
-        return [Use(n, p, g, module, self.rf.path, line, public=scope is None, scope=scope, gates=gates) for n, p, g in bindings]
+        scope, gates, outer = self._scope(decl, module), _gates(self._leading(decl)[0]), self._gates_around(self._around(decl))
+        return [Use(n, p, g, module, self.rf.path, line, public=scope is None, scope=scope, gates=gates, outer_gates=outer) for n, p, g in bindings]
 
     def _scope(self, decl, module: Module) -> tuple[str, ...] | None:
         """The module that sees a declaration of ``module``, with all below it; None for `pub`."""
@@ -2214,7 +2366,7 @@ class _Emitter:
                 has_self = params is not None and re.match(r"\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", params)
                 meta["associated"] = not has_self
                 item = Item(name, "method", "", module, owner=owner,
-                            trait=(trait.split("<", 1)[0].rsplit(".", 1)[-1] if trait else None))
+                            trait=(trait.split("<", 1)[0].rsplit(".", 1)[-1] if trait else None), trait_arguments="<" in (trait or ""))
                 node = self._add(kind=NodeKind.METHOD, symbol=f"{sym_owner}.{name}", name=name,
                                  qual=f"{qual_owner}::{name}", decl=m, parent_id=parent_id or "", is_test=is_test,
                                  meta=meta, params=params, is_async=is_async, item=item)

@@ -11,6 +11,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
 
+_COMMENT = re.compile(r'("[^"]*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
 _TOKEN = re.compile(r'\s*(r?#*"[^"]*"#*|[A-Za-z_]\w*|[(),=])')
 _ONE_VALUE = frozenset(
     {"target_os", "target_arch", "target_env", "target_endian", "target_pointer_width", "target_vendor", "target_abi", "panic"}
@@ -27,15 +28,18 @@ _MOST = 4_000  # steps for one question, after which the answer is "may be": ten
 
 Option = tuple[str, str, str]  # whose it is ("" for the target's), its name, its value ("" for none)
 _Holds = Callable[[Mapping[Option, bool]], bool | None]  # None: what the build is known to be does not say
+_TEST_OF_ANOTHER: Option = ("another crate", "test", "")
 Gates = tuple[str, tuple[str, ...]]  # a package, and the `cfg(..)`s of something in it, all of which hold
 
 
-def can_hold_together(one: Gates, other: Gates, features: Mapping[str, Mapping[str, frozenset[str]]]) -> bool:
-    """Whether some build has both. ``features``: package -> feature -> those that it turns on."""
-    if not one[1] or not other[1]:
+def can_hold_together(one: Gates, other: Gates, features: Mapping[str, Mapping[str, frozenset[str]]], *, apart: bool = False) -> bool:
+    """Whether some build has both. ``features``: package -> feature -> those that it turns on. ``apart``: the one is of the tests of a crate,
+    and the other is of a crate that they use, which is built without `cfg(test)`."""
+    if not other[1] or not (one[1] or apart):
         return True
-    read = sorted((_read(package, gate) for package, gates in (one, other) for gate in gates), key=lambda each: len(each[1]))
-    todo: list[dict[Option, bool]] = [{}]
+    read = [_read(one[0], gate) for gate in one[1]] + [_read(other[0], gate, apart=apart) for gate in other[1]]
+    read.sort(key=lambda each: len(each[1]))
+    todo: list[dict[Option, bool]] = [{_TEST_OF_ANOTHER: False} if apart else {}]
     for _step in range(_MOST):
         if not todo:
             return False
@@ -71,9 +75,9 @@ def _is_a_build(build: Mapping[Option, bool], features: Mapping[str, Mapping[str
 
 
 @lru_cache(maxsize=4096)
-def _read(package: str, gate: str) -> tuple[_Holds, frozenset[Option]]:
-    """A `cfg(..)` as a question to a build, and the options that it asks for."""
-    tokens = [m[1] for m in _TOKEN.finditer(gate)]
+def _read(package: str, gate: str, *, apart: bool = False) -> tuple[_Holds, frozenset[Option]]:
+    """A `cfg(..)` as a question to a build, and the options that it asks for. ``apart``: its `test` is not the one of who asks."""
+    tokens = [m[1] for m in _TOKEN.finditer(_COMMENT.sub(lambda m: m[1] or " ", gate))]
     options: set[Option] = set()
     at = 0
 
@@ -104,6 +108,8 @@ def _read(package: str, gate: str) -> tuple[_Holds, frozenset[Option]]:
         if name in ("true", "false"):
             return lambda _build: name == "true"
         option = ("" if name.startswith("target_") or name == "panic" else package, name, value)
+        if apart and option == (package, "test", ""):
+            option = _TEST_OF_ANOTHER
         options.add(option)
         return lambda build: build.get(option)
 
