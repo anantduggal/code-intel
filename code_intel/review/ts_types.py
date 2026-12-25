@@ -25,6 +25,7 @@ from code_intel.review.wording import COMMENTS, says
 from pipeline.languages.of_file import suffix
 from pipeline.scan import read_file
 from pipeline.ts_modules import ModuleResolver
+from pipeline.ts_scopes import parameters, pattern_names
 
 _DECLARE = frozenset({
     "type_alias_declaration", "interface_declaration", "class_declaration", "abstract_class_declaration", "enum_declaration", "type_parameter",
@@ -33,6 +34,7 @@ _AROUND = frozenset({"type_annotation", "parenthesized_type", "default_type"})
 _OBJECTS = frozenset({"object_type", "interface_body"})
 _OF_A_TYPE = frozenset({"function_type", "constructor_type", "method_signature", "call_signature", "construct_signature"})
 _SAY_ALL = frozenset({"literal_type", "predefined_type"})  # ``"open"``, ``string``: there is no name in it
+_TAKEN = ("required_parameter", "optional_parameter")
 _VALUES = frozenset({"identifier", "shorthand_property_identifier"})  # ``schema`` of ``typeof schema``
 _Place = tuple[str, str]  # the file that declares a name, what an import says, or "" where no import brings it; and the name there
 
@@ -124,10 +126,19 @@ class _Each(NamedTuple):
 
 
 class Types:
-    """The types that a declaration names, in its file as that *was* and as it is *now*."""
+    """The types that a function names, in its file as that *was* and as it is *now*: *had* and *has* are the function itself. *for_a_call*: as who
+    calls it sees them, for whom a type parameter that only one side has is its default, where it has one."""
 
-    def __init__(self, sides: Sides, was: str, now: str) -> None:
+    def __init__(self, sides: Sides, was: str, now: str, had: Any = None, has: Any = None, *, for_a_call: bool = False) -> None:
         self._sides, self._was, self._now = sides, was, now
+        self._beside: dict[int, int] = {had.id: has.id} if had is not None and has is not None else {}  # what stands where on both sides
+        self._asks = _type_parameters(had), _type_parameters(has)
+        self._given: list[tuple[tuple[str, _Type], ...]] = [(), ()]  # what the type parameters of the function are, as it was and as it is
+        both = min(map(len, self._asks))
+        for i, (asks, at) in enumerate(zip(self._asks, (self._old, self._new), strict=True)):
+            for one in asks[both:] if for_a_call else ():
+                if (default := one.child_by_field_name("value")) is not None:
+                    self._given[i] = (*self._given[i], (_text(one.child_by_field_name("name")), _plain(at(default, is_taken=False))))
         self._said: dict[tuple[str, int, int], bool] = {}  # by the question: each caller of a function asks the same
         self._asked: dict[Any, bool] = {}  # of one question: what was found, or is taken for true until it is
         self._held: list[Any] = []  # what is true there, in the order in which it was asked
@@ -135,6 +146,19 @@ class Types:
     def same(self, was: Any, now: Any, *, is_taken: bool = False) -> bool:
         """*is_taken*: it is the type of a parameter."""
         return self._ask(("same", was.id, now.id), lambda: self._is_same(self._old(was, is_taken), self._new(now, is_taken)))
+
+    def says_one(self, was: Any, now: Any, *, is_taken: bool = False) -> bool:
+        """The same, but for what is written in the same words: what changed below these is told where it changed. Only where the function has
+        other type parameters the words can mean another."""
+        had, has = self._asks
+        return (says(was) == says(now) and _names(had) == _names(has)) or self.same(was, now, is_taken=is_taken)
+
+    @cached_property
+    def asks_no_other(self) -> bool:
+        """Whether a call that writes no types means the same ones. One that only one side has stands in no type that both have, or that type is
+        another one; and how many a call may write is counted there."""
+        had, has = self._asks
+        return not _change_places(_names(had), _names(has)) and all(self.same(was, now) for was, now in zip(had, has, strict=False))
 
     def widens(self, was: Any, now: Any) -> bool:
         """Whether the type of a parameter takes all that it took: ``number | string`` where it said ``number``, or an object that may have one key
@@ -162,10 +186,10 @@ class Types:
         return self._said[about]
 
     def _old(self, node: Any, is_taken: bool) -> _Type:
-        return _Type(node, self._was, self._sides.before, is_taken=is_taken)
+        return _Type(node, self._was, self._sides.before, self._given[0], is_taken=is_taken)
 
     def _new(self, node: Any, is_taken: bool) -> _Type:
-        return _Type(node, self._now, self._sides.after, is_taken=is_taken)
+        return _Type(node, self._now, self._sides.after, self._given[1], is_taken=is_taken)
 
     def _was_first(self, a: _Type, b: _Type) -> tuple[_Type, _Type]:
         return (a, b) if a.side is self._sides.before else (b, a)
@@ -213,10 +237,11 @@ class Types:
         if a.node.type in _OBJECTS and b.node.type in _OBJECTS:
             return self._have_the_same(a, b)
         if _is_a_value(a.node) and _is_a_value(b.node):
-            return self._is_one_place(a, b, _place(a), _place(b))
+            is_one = self._is_one_parameter(a.node, b.node)
+            return is_one if is_one is not None else self._is_one_place(a, b, _place(a), _place(b))
         if not a.node.named_children or not b.node.named_children or "string" in a.node.type:
             return says(a.node) == says(b.node)
-        return a.node.type == b.node.type and not _change_places(a.node, b.node) and self._in_order(a, b)
+        return a.node.type == b.node.type and not _change_places(_taken(a.node), _taken(b.node)) and self._in_order(a, b)
 
     def _is_one_name(self, a: _Type, b: _Type) -> bool:
         """Whether both name the same type, and give it the same: then nobody looks into it, since what changed there is told there."""
@@ -224,7 +249,8 @@ class Types:
         if a.called is None or b.called is None or len(a.called.given) != len(b.called.given):
             return False
         if a.home is None or b.home is None:
-            is_one = a.home is b.home and a.called[:2] == b.called[:2]
+            is_one = a.home is b.home and self._is_one_parameter(a.node, b.node, is_type=True)
+            is_one = a.called[:2] == b.called[:2] if is_one is None else is_one
         else:
             is_one = self._is_one_place(a, b, a.home[:2], b.home[:2])
         is_given = a.called[:2] != ("", "Array")  # a list only holds it
@@ -239,7 +265,16 @@ class Types:
         had, has = ([_Type(n.parent, place[0], one.side) for n in one.side.at_the_top(*place)] for one, place in ((a, was), (b, now)))
         return len(had) == len(has) and all(self._is_same(one, other) for one, other in zip(had, has, strict=True))
 
+    def _is_one_parameter(self, was: Any, now: Any, *, is_type: bool = False) -> bool | None:
+        """Whether both name the same parameter, or type parameter, of functions that stand side by side, whatever it is called. None where none
+        of the two is one of these."""
+        had, has = _bound(was, is_type), _bound(now, is_type)
+        if had is None or has is None:
+            return None if had is has else False
+        return (self._beside[had[0].id], had[1]) == (has[0].id, has[1]) if had[0].id in self._beside else None
+
     def _in_order(self, a: _Type, b: _Type, without: Collection[str] = ()) -> bool:
+        self._beside[a.node.id] = b.node.id
         each_a, each_b = ([n for n in _parts(one.node) if n.type not in without] for one in (a, b))
         return len(each_a) == len(each_b) and all(self._is_same(a.at(one), b.at(other)) for one, other in zip(each_a, each_b, strict=True))
 
@@ -383,8 +418,7 @@ def _opened(one: _Type) -> _Type | None:
         meaning = declaration.child_by_field_name("body")
     else:
         return None
-    listed = declaration.child_by_field_name("type_parameters")
-    asks = [n for n in listed.named_children if n.type == "type_parameter"] if listed is not None else []
+    asks = _type_parameters(declaration)
     if asks and meaning.type == "conditional_type":  # it is asked for each type of a union by itself, which nobody does here
         return None
     given: tuple[tuple[str, _Type], ...] = ()
@@ -409,25 +443,58 @@ def _name_of(member: Any) -> str:
 
 
 def _parts(node: Any) -> list[Any]:
-    """What it consists of. What a type of a function calls its parameters is no matter of who has one."""
-    named = _called_there(node)
+    """What it consists of, without the names that nobody can use: of a part of a tuple, and of the key in ``{ [key: string]: number }``."""
+    around = node.parent if node.type == "rest_pattern" else node
+    named = _name_in(around.child_by_field_name("name")) if around.type in ("index_signature", *_TAKEN) else None
     return [n for n in node.children if n.type not in (*COMMENTS, ",", ";") and n != named]
 
 
-def _called_there(node: Any) -> Any | None:
-    """What a type of a function calls one of its parameters, and ``{ [key: string]: number }`` any key."""
-    around = node.parent.parent if node.type in ("required_parameter", "optional_parameter") else None
-    named = node.child_by_field_name("pattern") if around is not None and around.type in _OF_A_TYPE else None
-    named = node.child_by_field_name("name") if node.type == "index_signature" else named
-    return named if named is not None and named.type == "identifier" else None
+def _name_in(pattern: Any | None) -> Any | None:
+    """The name in ``name`` and ``...name``; none where a parameter is taken apart."""
+    if pattern is not None and pattern.type == "rest_pattern":
+        pattern = pattern.named_children[0]
+    return pattern if pattern is not None and pattern.type == "identifier" else None
 
 
-def _change_places(was: Any, now: Any) -> bool:
-    """Whether a parameter of a type of a function has the name that another one had: ``(from, to)`` and ``(to, from)``."""
-    if was.type != "formal_parameters":
-        return False
-    had, has = ([_text(_called_there(n)) for n in _members(one)] for one in (was, now))
-    return any(one != other and other and other in had for one, other in zip(had, has, strict=False))
+def _taken(node: Any) -> list[str]:
+    """The names of the parameters of a function, of its type parameters, or of the parts of a tuple; "" for one that has none."""
+    if node.type == "type_parameters":
+        return _names(_members(node))
+    if node.type not in ("formal_parameters", "tuple_type"):
+        return []
+    return [_text(_name_in(n.child_by_field_name("pattern") or n.child_by_field_name("name"))) for n in _members(node)]
+
+
+def _change_places(had: list[str], has: list[str]) -> bool:
+    """Whether one has the name that another one had, or its own stands elsewhere now: ``(from, to)`` and ``(to, from)``."""
+    return any(was != now and ((now and now in had) or (was and was in has)) for was, now in zip(had, has, strict=False))
+
+
+def _bound(name: Any, is_type: bool) -> tuple[Any, int | str] | None:
+    """The function that has a parameter of that name, or the declaration that has such a type parameter, and which one it is: its place, or in one
+    that is taken apart its name."""
+    said, around = _text(name), name.parent
+    while around is not None:
+        listed = _type_parameters(around) if is_type else parameters(around)
+        for i, one in enumerate(listed):
+            pattern = one.child_by_field_name("name" if is_type else "pattern") or one
+            if _text(pattern if is_type else _name_in(pattern)) == said:
+                return around, i
+            names: set[str] = set()
+            pattern_names(None if is_type else pattern, names)
+            if said in names:
+                return around, said
+        around = around.parent
+    return None
+
+
+def _names(type_parameters: list[Any]) -> list[str]:
+    return [_text(one.child_by_field_name("name")) for one in type_parameters]
+
+
+def _type_parameters(declaration: Any | None) -> list[Any]:
+    listed = declaration.child_by_field_name("type_parameters") if declaration is not None else None
+    return [n for n in listed.named_children if n.type == "type_parameter"] if listed is not None else []
 
 
 def _is_optional(member: Any) -> bool:
