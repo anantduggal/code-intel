@@ -234,7 +234,7 @@ class _Said(NamedTuple):
 
 def _handed(store: GraphStore) -> dict[str, list[_Said]]:
     """Of each function that is written in a call, what this call says and those around it: ``app.get("/orders", wrap("one", () => ...))``."""
-    rows = store.query("SELECT id, file_path, metadata FROM CodeNode WHERE kind = 'Function' AND metadata LIKE '%\"said\"%'")
+    rows = store.query("SELECT id, file_path, metadata FROM CodeNode WHERE kind = 'Function' AND instr(metadata, '\"said\"') > 0")
     return {
         i: [_Said(text, (path, line), method) for text, line, method in json.loads(metadata).get("said", ())] for i, path, metadata in rows
     }
@@ -243,7 +243,9 @@ def _handed(store: GraphStore) -> dict[str, list[_Said]]:
 def _routes(store: GraphStore) -> dict[str, list[str]]:
     """The paths that lead to a function, with what they are mounted under."""
     paths = defaultdict[str, list[str]](list)
-    for i, metadata in store.query(f"SELECT b.id, a.metadata FROM {LINKS} WHERE r.type = 'ROUTES_TO' AND b.metadata LIKE '%\"said\"%'"):
+    for i, metadata in store.query(
+        f"SELECT b.id, a.metadata FROM {LINKS} WHERE r.type = 'ROUTES_TO' AND instr(b.metadata, '\"said\"') > 0"
+    ):
         if path := json.loads(metadata or "{}").get("route_path"):
             paths[i].append(path)
     return paths
@@ -327,10 +329,10 @@ class _Told:
 
 def _noted(store: GraphStore, note: str) -> list[tuple[str, Any]]:
     """What the files say of themselves under this key, one by one."""
-    rows = store.query(f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND metadata LIKE '%\"{note}\"%'")
+    rows = store.query(f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND instr(metadata, '\"{note}\"') > 0")
     return [(path, each) for path, metadata in rows for each in json.loads(metadata).get(note, ())]
 
 
 def _has_a_client_by_members(store: GraphStore) -> bool:
-    imports = " OR ".join(f"metadata LIKE '%\"{package}\"%'" for package in _BY_MEMBERS)
+    imports = " OR ".join(f"instr(metadata, '\"{package}\"') > 0" for package in _BY_MEMBERS)
     return bool(store.query(f"SELECT 1 FROM CodeNode WHERE kind = 'File' AND ({imports}) LIMIT 1"))
