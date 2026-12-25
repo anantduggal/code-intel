@@ -141,6 +141,12 @@ def are_versions(ids: Collection[str]) -> bool:
     return len(ids) > 1 and len({_NUMBER.sub("", i) for i in ids}) == 1 and all(map(_is_rust, ids))
 
 
+def without_number(node_id: str) -> str:
+    """What the id of a definition says after its file, in Rust without the number of the version: ``Handle.new``."""
+    name = node_id.rsplit(":", 2)[1]
+    return _NUMBER.sub("", name) if _is_rust(node_id) else name
+
+
 def _is_rust(node_id: str) -> bool:
     return node_id.rsplit(":", 2)[0].endswith(".rs")
 
