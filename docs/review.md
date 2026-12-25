@@ -11,9 +11,9 @@ For a missing head, it applies the diff to a private copy of the base, even with
 Run `code-intel review main...HEAD --no-model --verbose` to see which trees were reused or refreshed
 and why a full build was needed. Review can refresh edits in every language: Python and TypeScript by file, any other by
 reading all files of that language again. Where no graph of the same version and settings is kept, or after a configuration
-change or a large edit, a full build is still needed. A project that commits its `.code-intel/` folder gets no quick start: whoever
-writes a change could bring a graph that hides what it breaks, so no graph kept there is used, and each review builds its own. A question or an update
-on such a branch builds the graph whole at the first edit.
+change or a large edit, a full build is still needed. A project that commits its `.code-intel/` folder, or a link in its place,
+gets no quick start: whoever writes a change could bring a graph that hides what it breaks. So neither a graph kept there is used nor one that an
+update makes of it: each review builds its own, and a question or an update on such a branch builds the graph whole at the first edit.
 `CODE_INTEL_REVIEW_AT_ONCE=1` opts into independent workers for distinct commits. This can use the
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 
