@@ -179,6 +179,11 @@ def _paths_asked(folder: Path, own: str, page: str) -> set[str]:
         ("let url = `/api/${os}/a`\n  url ||= '/api/b'\n  get(url)", {"/api/mac/a", "/api/b"}),
         ("let url = `/api/${os}`\n  url += '/b'\n  get(url)", {"/api/mac", "/api/mac/b"}),
         ("let url = `/api/${os}/`\n  url += 1\n  get(url)", {"/api/mac/", "/api/mac/1"}),
+        # digits in quotes are a text
+        ("let v = '1'\n  if (n) v = '2'\n  get(`/api/v${v}/${os}`)", {"/api/v1/mac", "/api/v2/mac"}),
+        ("let v = '1'\n  v ||= '2'\n  get(`/api/${os}/${v}`)", {"/api/mac/1", "/api/mac/2"}),
+        ("let v = '1'\n  v += 2\n  get(`/api/${os}/${v}`)", {"/api/mac/1", "/api/mac/12"}),
+        ("let v = 1\n  if (n) v = 2\n  get(`/api/v${v}/${os}`)", {"/api/v:param/mac"}),
     ],
 )
 def test_a_variable_that_is_given_a_value_by_an_operator(tmp_path: Path, body: str, paths: set[str]) -> None:
