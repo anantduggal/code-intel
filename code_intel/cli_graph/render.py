@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from code_intel.constants import ASIDE_KINDS
-from code_intel.mcp.formatting import field_places, format_places
+from code_intel.mcp.formatting import MAY_BE_LOADED, field_places, files_not_imported_heading, format_places
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 from code_intel.models import is_unnamed
 
@@ -222,6 +222,12 @@ def render_dead(out: Out, d: dict[str, Any], limit: int, show_possibly: bool) ->
             shown = d[key][:limit]
             out.table(f"{title} ({c[key]})", ["symbol", "kind", "where", "why"], [_dead_row(r) for r in shown],
                       styles=[style] * len(shown), more=c[key] - len(shown))
+    if files := d["files_not_imported"]:
+        shown = [[file["file_path"], ", ".join(file["exports"])] for file in files[:limit]]
+        out.line(files_not_imported_heading(len(files)), style="bold")  # wider than the table may be
+        out.table("", ["file", "exports of which no use is seen"], shown, more=len(files) - len(shown))
+        out.line(MAY_BE_LOADED, style="dim")
+        out.line()
     _render_possibly(out, d, limit, show_possibly)
 
 

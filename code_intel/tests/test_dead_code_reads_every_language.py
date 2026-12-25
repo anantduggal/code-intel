@@ -61,7 +61,7 @@ UNUSED = {
     "python": ("spare.py", "def unused(n):\n    return unused(n - 1) if n else 0\n"),
     "typescript": (
         "src/spare.ts",
-        "export function unused(n: number): number { return n > 0 ? unused(n - 1) : 0 }\nfunction shown(unused: number) { return [unused] }\nconsole.log(shown(1))\n",
+        "function unused(n: number): number { return n > 0 ? unused(n - 1) : 0 }\nfunction shown(unused: number) { return [unused] }\nconsole.log(shown(1))\n",
     ),
 }
 
@@ -158,7 +158,8 @@ def test_what_a_line_exports_is_dead_until_another_file_takes_it(tmp_path: Path,
     line, use = EXPORTED[name]
     files = {
         "package.json": '{"name": "shop"}\n',
-        "src/quote.ts": f"function quote() {{ return 1 }}\nfunction spare() {{ return 2 }}\n{line}\n",
+        "src/quote.ts": f"export const kept = 1\nfunction quote() {{ return 1 }}\nfunction spare() {{ return 2 }}\n{line}\n",
+        "src/kept.ts": "import { kept } from './quote'\nconsole.log(kept)\n",  # a file that no code imports may be loaded by a tool
     }
     assert _dead(tmp_path / "used", files | {"src/use.ts": use}) == {"spare": "confirmed"}
     # with another name nothing says ``quote`` where an import is not resolved, so it stays alive
@@ -324,7 +325,9 @@ def test_a_default_export_that_another_file_imports(tmp_path: Path, name: str) -
         "src/y.tsx": "export default function lonely() {\n  return 1\n}\n",
         "src/use.tsx": DEFAULT[name],
     }
-    assert _dead(tmp_path, files) == {"spare": "confirmed", "lonely": "confirmed"}
+    assert _dead(tmp_path, files) == {"spare": "confirmed"}
+    lonely = next(n for n in build_graph(tmp_path, sorted(files)).iter_nodes() if n.name == "lonely")
+    assert (lonely.metadata or {})["dead_detail"] == "file_not_imported"
 
 
 def test_a_class_that_is_the_default_export(tmp_path: Path) -> None:
@@ -348,7 +351,7 @@ def _seconds(text: str, own: dict[str, bool]) -> tuple[dict[str, list[int]], flo
     source = text.encode()
     tree = Parser(TSX_LANGUAGE).parse(source)
     start = time.process_time()
-    return names_read(tree, source, own, found_in(tree)), time.process_time() - start
+    return names_read(tree, source, own, found_in(tree))[0], time.process_time() - start
 
 
 def test_a_large_file_is_read_in_time() -> None:

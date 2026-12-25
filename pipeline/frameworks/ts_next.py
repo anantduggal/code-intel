@@ -35,6 +35,7 @@ _VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 _PAGES_SPECIAL = {"_app", "_document", "_error", "404", "500", "_middleware"}
 _APP_FILES = {"page", "layout", "template", "loading", "error", "global-error", "not-found", "default", "forbidden", "unauthorized"}
 _METADATA_FILES = {"sitemap", "robots", "manifest", "icon", "apple-icon", "opengraph-image", "twitter-image"}
+_TOP_FILES = {"middleware", "proxy", "instrumentation", "instrumentation-client", "mdx-components"}
 _FRAMEWORK_EXPORTS = {
     "getServerSideProps",
     "getStaticProps",
@@ -58,6 +59,7 @@ _FRAMEWORK_EXPORTS = {
     "experimental_ppr",
     "config",
     "middleware",
+    "useMDXComponents",  # of mdx-components.tsx: https://nextjs.org/docs/app/api-reference/file-conventions/mdx-components
     "proxy",  # what middleware is called since Next.js 16: https://nextjs.org/docs/messages/middleware-to-proxy
     "register",
     "onRequestError",
@@ -85,6 +87,8 @@ class NextPlugin(BaseFrameworkPlugin):
         candidates: dict[str, set[str]] = {}
         for fp in ctx.files(LANG):
             parts = PurePosixPath(fp).parts
+            if PurePosixPath(fp).stem in _TOP_FILES:  # an app whose pages are all MDX has no source file in its folders
+                candidates.setdefault("/".join(parts[:-2] if parts[-2:-1] == ("src",) else parts[:-1]), set())
             for i, part in enumerate(parts[:-1]):
                 if part in ("pages", "app"):
                     base = parts[: i - 1] if i >= 1 and parts[i - 1] == "src" else parts[:i]
@@ -100,8 +104,7 @@ class NextPlugin(BaseFrameworkPlugin):
                     routers[kind] = top
                 elif src in dirs:
                     routers[kind] = src
-            if routers:
-                out[base] = routers
+            out[base] = routers
         ctx.__dict__["_next_apps"] = out
         return out
 
@@ -249,7 +252,7 @@ class NextPlugin(BaseFrameworkPlugin):
                 and place.startswith(routers["app"] + "/")
                 and (stem in _APP_FILES or stem in _METADATA_FILES or stem == "route")
             )
-            or (top_level and stem in ("middleware", "proxy", "instrumentation", "instrumentation-client"))
+            or (top_level and stem in _TOP_FILES)
         )
         return stem if called else None
 
