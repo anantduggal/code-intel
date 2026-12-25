@@ -1,0 +1,2 @@
+A Python file's File symbol holds what the framework stage has read of it (framework_notes): its routes, mounts, requests and the constants
+that a route was asked for, so that an update reads the changed files alone.

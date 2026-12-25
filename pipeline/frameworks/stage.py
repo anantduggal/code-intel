@@ -107,9 +107,10 @@ def detect_framework_endpoints(
     """Make the graph's framework Endpoint nodes and their ROUTES_TO edges the routes every plug-in finds in every
     file; returns the number of routes found.
 
-    Every file is read, in an incremental build too: a route's path can come from another file (a router mounted
-    with a prefix), so a change to that file alone moves routes declared elsewhere. Routes found again keep their
-    nodes, and with them the edges other stages drew to them.
+    Every file counts, in an incremental build too: a route's path can come from another file (a router mounted
+    with a prefix), so a change to that file alone moves routes declared elsewhere. What a Python file itself says is
+    noted with it (``pynotes.py``), so only the changed ones are read. Routes found again keep their nodes, and with
+    them the edges other stages drew to them.
     """
     if sections is None:
         sections = repo_sections(roots[0][1] if roots else None)
@@ -130,6 +131,7 @@ def detect_framework_endpoints(
     t0 = time.perf_counter()
     linked = link_test_clients(graph, ctx)  # tests that request a route reach its handler
     linked += link_wrapped_calls(graph, ctx)  # and those that call it past its decorators
+    ctx.keep_notes()
     _LAST_TIMINGS["test_links"] = time.perf_counter() - t0
     _LAST_TIMINGS["endpoints"] = time.perf_counter() - t_start
     logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client and unwrap links, in %.3fs", len(hits),
