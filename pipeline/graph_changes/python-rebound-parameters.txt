@@ -1,0 +1,2 @@
+In Python, a parameter that its function assigns again has the type of the assignment that reaches the place where it is used, no longer the written
+one everywhere. The same source has more call links, and some go to another method.

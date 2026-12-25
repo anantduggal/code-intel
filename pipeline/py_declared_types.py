@@ -28,6 +28,8 @@ import tree_sitter_python
 from tree_sitter import Language, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
+from pipeline.py_reaching import reaching
+
 _BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*(?![\w\0])")  # none that has its place already (`read_at`)
 _SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
 _DEFINITIONS = frozenset({"function_definition", "class_definition", "decorated_definition"})
@@ -219,6 +221,15 @@ def _value_hints(value: Any | None, params: dict[str, str], self_name: str | Non
     if hint is not None and hint[0] == "call_attr" and self_name and hint[1].startswith(self_name + "."):
         hint = ["call_attr", "self." + hint[1][len(self_name) + 1 :]]
     return [hint] if hint is not None else []
+
+
+def _as_called(value: Any | None, params: dict[str, str]) -> dict[str, str]:
+    """The parameters that still are what the function was called with where ``value`` stands: not ``x`` after ``x = T(x)``, which the
+    call tracer reads."""
+    if value is None:
+        return {}
+    ways = {name: reaching(value, name.encode()) or () for name in params if name in name_text(value)}
+    return {name: params[name] for name, reached in ways.items() if all(way.binding is None for way in reached)}
 
 
 def _nested_classes(body: Any | None) -> dict[str, int]:
@@ -418,7 +429,8 @@ def class_attributes(cls_node: Any, qualified: str, *, methods: bool = True) -> 
                         if ann is not None:
                             add(name_text(attr), [["annotation", read_at(name_text(ann), imported, line)]], declared=True)
                         else:
-                            hints = _value_hints(node.child_by_field_name("right"), params, self_name)
+                            right = node.child_by_field_name("right")
+                            hints = _value_hints(right, _as_called(right, params), self_name)
                             add(
                                 name_text(attr),
                                 [[how, text if how == "annotation" else read_at(text, imported, line)] for how, text in hints],
