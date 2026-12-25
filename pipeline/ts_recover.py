@@ -9,7 +9,7 @@ Its error recovery drops the statements around the error, and with them their sy
 The edits keep every byte position, so nodes keep their line and column.
 
 It also puts an operator before a call with type arguments inside the call: ``await query<User>(id)`` is read as
-``(await query)<User>(id)``. ``called`` and ``prefixed`` say what such a call calls, and what the operator is for.
+``(await query)<User>(id)``. ``called``, ``calling`` and ``prefixed`` say what such a call calls, and what the operator is for.
 """
 
 from __future__ import annotations
@@ -60,6 +60,14 @@ def called(call: Node) -> Node | None:
     while fn is not None and fn.type in _PREFIXED:
         fn = fn.named_children[-1]
     return fn
+
+
+def calling(fn: Node) -> Node | None:
+    """The call that calls an expression: the other way round."""
+    around = fn.parent
+    while around is not None and around.type in _PREFIXED:
+        around = around.parent
+    return around if around is not None and around.type == "call_expression" and called(around) == fn else None
 
 
 def marked(tree: Tree) -> dict[str, list[Node]]:

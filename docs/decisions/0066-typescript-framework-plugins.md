@@ -35,7 +35,9 @@ TS/JS differs from Python in four ways that shape the design:
    and string enum members, here or imported, by the reader that the address of a request has, too
    (`pipeline/ts_texts.py`). A part that is present but unreadable is never taken as empty: an
    unreadable controller path marks the route `prefix_dynamic`, and an unreadable method path gives no route.
-   `setGlobalPrefix` applies to the controllers under the same nearest `package.json`, minus its `exclude` list.
+   What an app sets, `setGlobalPrefix`, `enableVersioning` and `RouterModule.register`, applies to the controllers
+   of the modules that it imports, over any between (`ts_nest_apps.py`). It went by the nearest `package.json` first:
+   in a repository with its controllers in `libs/` and its apps in `apps/` that was no app or the wrong one.
 5. **Next.js routes come from file paths, inside a confirmed app.** A `pages/` or `app/` directory counts only
    when its app has a `next.config.*` or a `next` dependency.
 6. **Whole-file searches use tree-sitter's query engine** (`tsast.walk` with the tree's language), not a

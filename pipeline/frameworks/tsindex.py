@@ -19,7 +19,7 @@ from pipeline.frameworks.route_match import ANY
 from pipeline.languages.ts_changed import Changes
 from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_scopes import DECLARATIONS, binder, names_bound_by, pattern_names
-from pipeline.ts_texts import NAMES, constants, is_text, member, text_of
+from pipeline.ts_texts import NAMES, Beyond, Declared, constants, is_text, member, text_of
 
 LANG = "typescript"
 _IN_PLACE = ("arrow_function", "function_expression", "generator_function", "method_definition")
@@ -57,11 +57,11 @@ class TsIndex:
             )
         return self._modules[file_path]
 
-    def text(self, file_path: str, node: Any) -> str:
+    def text(self, file_path: str, node: Any, declared: Declared[str] | None = None, beyond: Beyond[str] | None = None) -> str:
         """The text of an expression, with ANY for each part that is computed when the code runs, and before all of it where an object that says
-        it goes on to a function that may change it: the front of the path is open then."""
+        it goes on to a function that may change it: the front of the path is open then. *declared* and *beyond*: what else can be read."""
         self._goes_on = False
-        text = text_of(file_path, node, self.declared)
+        text = text_of(file_path, node, declared or self.declared, beyond)
         return ANY + text if self._goes_on else text
 
     def texts(self, file_path: str, node: Any) -> list[str]:
@@ -207,8 +207,8 @@ class TsIndex:
     def is_known(self, at: str, name: str) -> bool:
         return name in self.module(at).bindings or name in self.values(at) or _defined_in(self.tree(at), name) is not None
 
-    def function_named(self, at: str, name: str) -> tuple[str, Any] | None:
-        found = _defined_in(self.tree(at), name)
+    def function_named(self, at: str, name: str, block: Any = None) -> tuple[str, Any] | None:
+        found = _defined_in(block if block is not None else self.tree(at), name)
         return (at, found) if found is not None else None
 
     def package_of(self, at: str, name: str) -> str | None:

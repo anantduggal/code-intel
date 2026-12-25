@@ -18,7 +18,7 @@ FASTIFY = "import Fastify from 'fastify'\nconst list = async () => []\nasync fun
 HONO = (
     "import { Hono } from 'hono'\nconst list = (c) => c.json([])\nconst orders = new Hono().get('/latest', list)\nconst app = new Hono()\n"
 )
-NEST = "import { Controller, Get } from '@nestjs/common'\nimport { API, Area } from './paths'\n"
+NEST = "import { Controller, Get } from '@nestjs/common'\nimport { NestFactory } from '@nestjs/core'\nimport { API, Area } from './paths'\n"
 PATHS = "export const API = '/api'\nexport const SHOP = { orders: `${API}/orders`, old: { orders: '/v1/orders' } } as const\nexport enum Area { Orders = 'orders' }\nexport default { api: { prefix: '/api' } }\n"
 FILES = {"package.json": '{"dependencies": {"express": "5", "fastify": "5", "hono": "4", "@nestjs/common": "11"}}', "paths.ts": PATHS}
 ROUTE, LATEST = {"GET /api/orders"}, {"GET /api/orders/latest"}
@@ -67,9 +67,12 @@ def test_express(tmp_path: Path, code: str, routes: set[str]) -> None:
         (FASTIFY + "app.register(shop, { ...settings() })", {"GET /orders?"}),
         (HONO + "const API = '/api'\napp.route(`${API}/orders`, orders)", LATEST),
         (HONO + "const API = '/api'\napp.basePath(API + '/v1').route('/orders', orders)", {"GET /api/v1/orders/latest"}),
+        # behind ``await``, with a type: the grammar puts the operator into the call
+        ("import Fastify from 'fastify'\nconst app = Fastify()\nasync function orders(shop) { shop.get('/latest', async () => []) }\nawait app.register<Options>(orders, { prefix: '/api/orders' })", LATEST),
+        ("import Fastify from 'fastify'\nconst app = Fastify()\nawait app.get<{ Reply: Order[] }>('/api/orders/latest', async () => [])", LATEST),
         (NEST + "@Controller(`${API}/${Area.Orders}`)\nexport class Orders { @Get('latest') latest() { return 1 } }", LATEST),
         (NEST + "@Controller(`${process.env.API}/orders`)\nexport class Orders { @Get('latest') latest() { return 1 } }", {"GET /orders/latest?"}),
-        (NEST + "@Controller('orders')\nexport class Orders { @Get() all() { return 1 } }\nexport const main = (app) => app.setGlobalPrefix(process.env.API)", {"GET /orders?"}),
+        (NEST + "@Controller('orders')\nexport class Orders { @Get() all() { return 1 } }\nconst made = NestFactory.create({ module: class App {}, controllers: [Orders] })\n(await made).setGlobalPrefix(process.env.API)", {"GET /orders?"}),
     ],
 )  # fmt: skip
 def test_the_others(tmp_path: Path, code: str, routes: set[str]) -> None:

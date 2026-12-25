@@ -267,6 +267,12 @@ def test_nest_global_prefix_belongs_to_the_app_that_sets_it(tmp_path: Path) -> N
         "package.json": '{"name": "samples"}',
         "shop/package.json": '{"name": "shop", "dependencies": {"@nestjs/core": "11.0.0"}}',
         "shop/src/main.ts": NEST["src/main.ts"],
+        "shop/src/app.module.ts": """
+            import { Module } from "@nestjs/common";
+            import { OrdersController, RootController } from "./orders.controller";
+            @Module({ controllers: [OrdersController, RootController] })
+            export class AppModule {}
+        """,
         "shop/src/orders.controller.ts": """
             import { Controller, Get, Sse } from "@nestjs/common";
             @Controller("orders")
@@ -278,6 +284,13 @@ def test_nest_global_prefix_belongs_to_the_app_that_sets_it(tmp_path: Path) -> N
             export class RootController { @Get() index() { return "shop"; } }
         """,
         "admin/package.json": '{"name": "admin", "dependencies": {"@nestjs/core": "11.0.0"}}',
+        "admin/src/main.ts": NEST["src/main.ts"].replace('app.setGlobalPrefix("api");', ""),
+        "admin/src/app.module.ts": """
+            import { Module } from "@nestjs/common";
+            import { UsersController } from "./users.controller";
+            @Module({ controllers: [UsersController] })
+            export class AppModule {}
+        """,
         "admin/src/users.controller.ts": """
             import { Controller, Get } from "@nestjs/common";
             @Controller("users")
@@ -298,8 +311,10 @@ def test_nest_enum_paths_prefix_exclusions_and_unreadable_paths(tmp_path: Path) 
         "src/main.ts": """
             import { NestFactory } from "@nestjs/core";
             import { RequestMethod } from "@nestjs/common";
+            import { AppModule } from "./app.module";
             import { excludePaths } from "./constants";
-            async function bootstrap(app: any) {
+            async function bootstrap() {
+              const app = await NestFactory.create(AppModule);
               app.setGlobalPrefix("api", { exclude: [...excludePaths, { path: "health", method: RequestMethod.GET }] });
             }
         """,
@@ -312,6 +327,14 @@ def test_nest_enum_paths_prefix_exclusions_and_unreadable_paths(tmp_path: Path) 
               @Get(paths.RECENT) recent() { return []; }
               @Post() create() { return {}; }
             }
+        """,
+        "src/app.module.ts": """
+            import { Module } from "@nestjs/common";
+            import { DynamicController } from "./dynamic.controller";
+            import { MiscController } from "./misc.controller";
+            import { OrdersController } from "./orders.controller";
+            @Module({ controllers: [OrdersController, MiscController, DynamicController] })
+            export class AppModule {}
         """,
         "src/paths.ts": 'export const RECENT = "recent";\n',
         "src/misc.controller.ts": """
