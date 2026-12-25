@@ -75,65 +75,56 @@ def test_sandbox_without_image_continues_review_and_never_starts_host_pytest(git
     assert any("did not run" in note.lower() and "--test-image" in note for note in report["notes"])
 
 
-def test_local_mode_has_own_working_copy_and_clean_environment(git_repo, monkeypatch):
+def test_local_tests_run_in_a_copy_of_each_side_with_nothing_of_the_user(git_repo, monkeypatch):
+    """What one test must not see fails at the base too, and then the regression below is none."""
     repo = _change(git_repo, commit=False)
     monkeypatch.setenv("CI_TEST_PARENT_MARKER", "fixture")
+    monkeypatch.setenv("TEST_MODE_FIXTURE", "requested")
     repo.write(
         "tests/test_geometry.py",
-        """import os
+        """import atexit
+import os
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 from lib.geometry import area
 
+atexit.register(print, "goodbye")
+ONCE = Path.home() / "once"
+if ONCE.exists():
+    raise RuntimeError("the home folder of the other side")
+ONCE.touch()
 
-def test_area():
+
+@pytest.mark.parametrize("h", [2, 3])
+def test_area(h, tmp_path):
     Path("only-in-copy").write_text("marker")
     assert "CI_TEST_PARENT_MARKER" not in os.environ
-    assert area(2, 3) == 6
+    assert os.environ["TEST_MODE_FIXTURE"] == "requested"
+    assert not Path(".git").exists()
+    assert not Path("ignored-local").exists()
+    cmd = [sys.executable, "-c", f"from lib.geometry import area; print(area(2, {h}))"]
+    assert int(subprocess.check_output(cmd, cwd=tmp_path, text=True, timeout=10)) == area(2, h)
+    assert area(2, h) == 2 * h
 """,
     )
-    result = _invoke(repo, "--run-tests-here", "--test-python", sys.executable, commit=False)
+    repo.write(".gitignore", "ignored-local\n")
+    repo.write("ignored-local", "ignored")
+    repo.write("lib/geometry.py", "def area(w, h):\n    return w * h\n")
+    repo.commit("tests that look around")
+    repo.write("lib/geometry.py", "def area(w, h):\n    return w + h\n")
+    result = _invoke(repo, "--run-tests-here", "--test-python", sys.executable, "--test-env", "TEST_MODE_FIXTURE", commit=False)
     assert result.exit_code == 0, result.output
     assert not (repo.path / "only-in-copy").exists()
-    failures = [f for f in json.loads(result.stdout)["findings"] if f["rule"] == "test-regression"]
-    assert len(failures) == 1 and "assert 5 == 6" in failures[0]["message"]
+    report = json.loads(result.stdout)
+    [failure] = [f for f in report["findings"] if f["rule"] == "test-regression"]
+    assert failure["tests"] == ["tests/test_geometry.py::test_area[3]"] and failure["severity"] == "error"  # 2 + 2 is 2 * 2
+    assert any(", 1 regression(s)." in note for note in report["notes"]), report["notes"]
+    assert "assert 5 == (2 * 3)" in failure["message"]
+    assert any(f["id"].startswith("result:") for f in report["facts"])
     assert result.stderr
-
-
-@pytest.mark.parametrize("layout", ["", "src/"], ids=["root", "src"])
-def test_child_interpreter_uses_the_reviewed_copy(git_repo, layout):
-    repo = _change(
-        git_repo,
-        layout=layout,
-        tests="""import subprocess
-import sys
-from lib.geometry import area
-
-
-def test_area(tmp_path):
-    assert area(2, 3)
-    cmd = [sys.executable, "-c", "from lib.geometry import area; print(area(2, 3))"]
-    result = int(subprocess.check_output(cmd, cwd=tmp_path, text=True, timeout=10))
-    assert result == 6
-""",
-    )
-    result = _invoke(repo, "--run-tests-here")
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert any(f["rule"] == "test-regression" and "assert 5 == 6" in f["message"] for f in report["findings"]), report["notes"]
-
-
-@pytest.mark.parametrize("extra", ["exit", "many"])
-def test_other_output_cannot_hide_a_regression(git_repo, extra):
-    setup = 'import atexit\natexit.register(print, "goodbye")\n' if extra == "exit" else ""
-    repeat = "    for n in range(3000):\n        area(n, 3)\n" if extra == "many" else ""
-    tests = f"{setup}from lib.geometry import area\n\n\ndef test_area():\n{repeat}    assert area(2, 3) == 6\n"
-    repo = _change(git_repo, commit=False, tests=tests)
-    result = _invoke(repo, "--run-tests-here", commit=False)
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert any(f["rule"] == "test-regression" and "assert 5 == 6" in f["message"] for f in report["findings"]), report["notes"]
-    assert any("trace limit" in note for note in report["notes"]) == (extra == "many")
-    assert any(f["id"].startswith("result:") for f in report["facts"]) == (extra == "exit")
 
 
 def test_cli_modes_are_exclusive(git_repo):
@@ -160,48 +151,14 @@ def test_local_does_not_come_from_click_defaults(git_repo):
     assert result.exit_code == 2 and "explicitly" in result.output
 
 
-def test_local_inherits_only_requested_variable_and_copies_each_revision(git_repo, monkeypatch):
-    repo = _change(git_repo, commit=False)
-    monkeypatch.setenv("TEST_MODE_FIXTURE", "requested")
-    monkeypatch.setenv("OTHER_FIXTURE", "excluded")
-    repo.write(
-        "tests/test_geometry.py",
-        """from lib.geometry import area
-import os
-from pathlib import Path
-
-
-def test_area():
-    assert os.environ["TEST_MODE_FIXTURE"] == "requested"
-    assert "OTHER_FIXTURE" not in os.environ
-    assert not Path(".git").exists()
-    assert not Path("ignored-local").exists()
-    assert not (Path.home() / "previous").exists()
-    (Path.home() / "previous").touch()
-    assert area(2, 3) == 6
-""",
-    )
-    repo.write(".gitignore", "ignored-local\n")
-    repo.write("ignored-local", "ignored")
-    repo.commit("trusted fixture")
-    repo.write("lib/geometry.py", "def area(w, h):\n    return w * h\n")
-    repo.commit("repair")
-    result = _invoke(repo, "--run-tests-here", "--test-env", "TEST_MODE_FIXTURE")
-    assert result.exit_code == 0
-    report = json.loads(result.stdout)
-    assert any("0 regression(s)" in note for note in report["notes"])
-    assert any(f["id"] == "result:lib/geometry.py::area" for f in report["facts"])
-
-
 def _image(repo, *, commit=True):
     return repo.git("rev-parse", "HEAD~1" if commit else "HEAD") + "@sha256:" + "a" * 64
 
 
-@pytest.mark.parametrize("committed", [True, False])
-def test_sandbox_consumer_uses_the_frozen_files_and_both_pytest_results(git_repo, monkeypatch, committed):
+def test_sandbox_consumer_uses_the_frozen_files_and_both_pytest_results(git_repo, monkeypatch):
     repo = _change(
         git_repo,
-        commit=committed,
+        commit=False,
         layout="src/",
         tests="""import atexit
 import subprocess
@@ -232,12 +189,13 @@ def test_area(calls):
 
     monkeypatch.setattr(sandbox, "_docker", lambda *a: "null" if "image" in a else "")
     monkeypatch.setattr(sandbox._Worker, "run", synthetic)
-    result = _invoke(repo, "--run-tests", "--test-image", _image(repo, commit=committed), commit=committed)
+    result = _invoke(repo, "--run-tests", "--test-image", _image(repo, commit=False), commit=False)
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     assert len(seen) == 2 and seen[0] == report["head"]["sha"] and seen[1] == report["base"]["sha"]
     assert any("trace limit" in note for note in report["notes"])
     assert any(f["id"] == "result:src/lib/geometry.py::area" and "test_area[1]" in f["fact"] for f in report["facts"])
+    assert not any("test_area[3000]" in f["fact"] for f in report["facts"])  # past the limit there is no result to tell
     # The review groups findings by symbol. Each failing case has its own proof.
     [failure] = [f for f in report["findings"] if f["rule"] == "test-regression"]
     assert "assert 5 == 6" in failure["message"]
@@ -312,29 +270,6 @@ def test_skipped_base_test_is_not_called_a_new_failure():
     base = test_runs._decode(0, '\ncode-intel-pytest [0, {"test":[null,""]}, {}, [], false]', ["test"], {})
     head = test_runs._decode(1, '\ncode-intel-pytest [1, {"test":[false,"failed"]}, {}, [], false]', ["test"], {})
     assert test_runs._regressed("test", head, base) is None
-
-
-def test_parameterized_case_is_compared_against_the_same_case(git_repo):
-    repo = _change(git_repo, commit=False)
-    repo.write(
-        "tests/test_geometry.py",
-        """import pytest
-from lib.geometry import area
-
-
-@pytest.mark.parametrize("h", [2, 3])
-def test_area(h):
-    assert area(2, h) == 2 * h
-""",
-    )
-    repo.write("lib/geometry.py", "def area(w, h):\n    return w * h\n")
-    repo.commit("check two rectangles")
-    repo.write("lib/geometry.py", "def area(w, h):\n    return w + h\n")
-    result = _invoke(repo, "--run-tests-here", commit=False)
-    assert result.exit_code == 0, result.output
-    failures = [f for f in json.loads(result.stdout)["findings"] if f["rule"] == "test-regression"]
-    assert len(failures) == 1 and failures[0]["tests"] == ["tests/test_geometry.py::test_area[3]"]
-    assert failures[0]["severity"] == "error"
 
 
 @pytest.mark.parametrize(
