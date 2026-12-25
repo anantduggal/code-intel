@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- For contributors: what an update does to the links of files that nobody edited is one test with fifteen small stories. Two
+  older tests of it compared only full builds and never looked at the update.
 - **A server for other machines sees every edit, also where a change of yours is hidden from git.** It then answers from a second folder
   without that change, and wrote this folder again only when the graph changed: a use that you wrote into a page of HTML, Markdown, SQL or CSS
   was missing in `callers` and `impact`, though they said that every line is as it is now. And an edit that you hid while a question brought
