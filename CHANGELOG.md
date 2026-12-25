@@ -1664,6 +1664,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` answers sooner for a name that is a common word in a large data file.** For `url` and `search`, which stand 97,000 and 48,000 times in one file,
+  a fifth and two fifths of the time of the processor went into three questions asked of each place at more than they cost.
 - **`impact` names a line of settings, a script or a page only where it may use the symbol, and counts the others.** For a function `set` it named each
   `set -e` of the shell, and for `test` each job `test:` of a workflow, so the answer was never whole. Now a line is counted, not named, where its form
   shows another meaning: a command of its own, a key, a comment, a part of a path, of an option or of a longer word. The answer says how many there are and
