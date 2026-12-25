@@ -1675,6 +1675,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- For contributors: the test of what an update does to links begins with an update that reads only the calling files, and has two stories in which
+  the calling file itself is edited: its own branches, and a call that it gets.
 - **A file with thousands of functions no longer slows down the search for unused code.** For each line that reads a name, all functions of the file
   were gone through to find the one around it. Now its lines and functions are gone through once, together.
 - **The README and the docs name every language in their first lines.** They left Rust out, and C, C++ and Kotlin stood there as "and more".
