@@ -9,6 +9,7 @@ import json
 
 import pytest
 
+from code_intel.review import removed_uses
 from code_intel.review.engine import review
 from code_intel.tests.test_commands import _type
 from code_intel.tests.test_pr_report import _report
@@ -67,6 +68,26 @@ def test_who_has_it_from_a_file_in_between_or_from_the_package_is_told_too(tmp_p
     impact, reviewed = _told(tmp_path, {**files, "shop/__init__.py": "from shop.tax import rate\n"}, {"shop/__init__.py": ""})
     wanted = {("shop/between.py", 1), *((f"shop/{name}.py", line) for name in ("near", "same", "far", "last") for line in (1, 5))}
     assert (impact, reviewed) == (wanted, wanted)
+
+
+def test_nobody_looks_behind_a_file_that_has_the_name_from_elsewhere(tmp_path, monkeypatch):
+    """One ``import json`` went, and the search went on through each file with a ``json`` of its own: to 1,150 modules, for two minutes."""
+    use = "\n\n\ndef show(order):\n    return {}.dumps(order.json())\n"
+    files = {
+        "shop/api.py": "import json\n\nLIMIT = 5\n",
+        "shop/own.py": "import json\n\nfrom shop import api" + use.format("json"),
+        "shop/behind.py": "from shop import own" + use.format("own.json"),
+        "shop/given.py": "from shop.api import json\n",
+        "shop/again.py": "from shop import given\n\njson = given.json\n",
+        "shop/far.py": "from shop.again import json" + use.format("json"),
+    }
+    asked, real = set[str](), removed_uses.lines_naming
+    monkeypatch.setattr(
+        removed_uses, "lines_naming", lambda repo, head, names, *more: asked.update(names) or real(repo, head, names, *more)
+    )
+    impact, reviewed = _told(tmp_path, files, {"shop/api.py": "LIMIT = 5\n"})
+    assert (impact, reviewed) == ({("shop/given.py", 1), ("shop/again.py", 3)},) * 2
+    assert {"api", "given"} <= asked and not {"own", "again", "behind", "far"} & asked, asked
 
 
 STILL_GIVEN = {
