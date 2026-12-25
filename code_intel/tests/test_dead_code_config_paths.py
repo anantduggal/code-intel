@@ -279,11 +279,11 @@ def test_an_update_goes_once_through_what_a_configuration_says(tmp_path: Path, m
         "tool.jsonc": '{"run": "src/run.ts"} // by hand\n',
         "tool.json": json.dumps({"all": "src/**", "jobs": "jobs/*.sql", "none": "gone/**/*.ts"}),
     }
-    for path, text in files.items():
+    sources = [*(f"src/s{n}.ts" for n in range(500)), "jobs/one.ts", "src/run.ts"]
+    for path, text in {**files, **dict.fromkeys(sources, "")}.items():
         (tmp_path / path).parent.mkdir(exist_ok=True)
         (tmp_path / path).write_text(text)
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    sources = [*(f"src/s{n}.ts" for n in range(500)), "jobs/one.ts", "src/run.ts"]
     assert {one.text for one in config_paths([("", tmp_path)], sources)} == {"src/run.ts", "src/**"}
     assert cleaned == [files["tool.jsonc"]]
     assert len(asked) == 2  # one file is enough to know that src/** means some, and jobs/*.sql can only mean what is in jobs
@@ -293,6 +293,8 @@ def test_only_what_can_mean_a_source_file_is_handed_on(tmp_path: Path) -> None:
     """A project holds thousands of versions, links and names in such files, and what a path means is a question to every file."""
     texts = ["1.2.3", "#/components/schemas/Cart", "application/json", "src/gone.ts", "**/dist/**", "src/*.sql", "src/cart", "src/c*.ts"]
     (tmp_path / "tool.json").write_text(json.dumps([{"at": text} for text in texts]))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/cart.ts").touch()
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     assert [one.text for one in config_paths([("", tmp_path)], ["src/cart.ts"])] == ["src/cart", "src/c*.ts"]
 

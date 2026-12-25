@@ -1,0 +1,1 @@
+The manifest keeps, for each settings file, a digest of what each stage over the whole graph took from it.
