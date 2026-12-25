@@ -1365,6 +1365,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A build of a Go project reads only what it asks for of other modules.** One question about a package of another module had all that it
+  declares read: 43,140 names in a build of GitHub's CLI, of which it asks for at most 1,991. Now the names are looked up, and a declaration
+  is read when a call, a type or an alias leads to it. The graph is the same.
 - **Builds, updates and reviews of a large project take less time.** What asks the graph for all links of one kind went through every link
   each time, 47 times for dead code alone. They are sorted by kind once now.
 - **Dead code in a large Python project takes less time.** Whether a function is a fixture of pytest was looked up in a list of all fixtures of
