@@ -12,9 +12,11 @@ Run `code-intel review main...HEAD --no-model --verbose` to see which trees were
 and why a full build was needed. Review can refresh edits in every language: Python and TypeScript by file, any other by
 reading all files of that language again. Where no graph of the same version and settings is kept, or after a configuration
 change or a large edit, a full build is still needed. A review starts only from graphs that were
-made here: each build and each review notes what it made in the repository's git folder (`.git/code-intel/made-here`), by name and content. A graph that came
-from elsewhere is not used. An update of such a graph, by a build or a question, is a whole build, once, where a note can be written. A CI job that carries `.code-intel/` from run to run carries `.git/code-intel/` with it, as the
-[GitHub Action](pull-requests.md) does; without it, each run builds whole.
+made here: each build and each review notes what it made in the repository's git folder (`.git/code-intel/made-here`), by name
+and content. A review does not use a graph that came from elsewhere. Where a note can be written, a build or a question does not
+update such a graph either: it starts from the last one kept that was made here, else it builds whole, once. A CI job that
+carries `.code-intel/` from run to run carries `.git/code-intel/` with it, as the [GitHub Action](pull-requests.md) does;
+without it, each run builds whole.
 `CODE_INTEL_REVIEW_AT_ONCE=1` opts into independent workers for distinct commits. This can use the
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 
