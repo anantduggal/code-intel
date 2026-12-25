@@ -20,6 +20,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.api_surface import _unlisted_clients
 from code_intel.synthesis.module_docs import generate_docs
 from code_intel.tests.differential import Repo, load
+from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.http_clients import PACKAGES
 from pipeline.languages.ts_calls import TsCallTracer
 
@@ -1014,3 +1015,12 @@ def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatc
         assert [tracer() for tracer in tracers] == [None]
     finally:
         gc.enable()
+
+
+@pytest.mark.parametrize("held", ["let cached = undefined", "let cached", "let cached = null", "let cached = 1", "let cached = () => 1"])
+def test_an_address_beside_a_member_that_is_given_a_variable(tmp_path: Path, held: str) -> None:
+    """Whether what is put there is a function is asked, for that could write to the object. Of ``undefined`` it ended the build."""
+    code = f"{held}\nconst options = {{ url: '/orders', origin: null }}\n"
+    code += "export function go() { options.origin = cached; return fetch(options.url) }\nexport function set(x) { cached = x }\n"
+    requests = [n.name for n in build_graph(tmp_path, {"a.js": code}).iter_nodes() if n.kind == NodeKind.API_CALL]
+    assert requests == ["GET /orders"]

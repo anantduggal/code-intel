@@ -264,10 +264,11 @@ class Changes:
         if value.type in ("identifier", "shorthand_property_identifier"):
             held = self.requests.declared(m, value)
             if held is None and self.tr.scope_of(m, value) is None:
-                held = next(iter(self.tr.functions_named(self.tr.bind_module_name(m, _text(value)))), None)
-            return (
-                held[1] if held is not None and held[1].type in FUNCTIONS and (held[0] is m or held[1].type == "arrow_function") else None
-            )
+                named = self.tr.functions_named(self.tr.bind_module_name(m, _text(value)))
+                held = named[0] if len(named) == 1 else None  # a name that is set again can be each of several, or none that is known
+            if held is None or held[1] is None or held[1].type not in FUNCTIONS:
+                return None
+            return held[1] if held[0] is m or held[1].type == "arrow_function" else None
         return value if value.type in FUNCTIONS else None
 
     def _places(self, m: Module, name: str) -> dict[int, list[Node]]:
