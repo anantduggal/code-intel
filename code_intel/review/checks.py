@@ -774,6 +774,15 @@ def _now(ctx: Context, n: Node) -> str | None:
     return found if found in ctx.hix.nodes else None
 
 
+def _around(ctx: Context, now: str, line: int) -> str:
+    """What a line of the head stands in: *now*, or the innermost symbol there if that has only taken the old name over."""
+    node = ctx.hix.nodes[now]
+    inside = [n for n in ctx.hix.by_file.get(node.file_path, []) if n.start_line and span(n)[0] <= line <= span(n)[1]]
+    if node.kind == NodeKind.FILE or node in inside or not inside:
+        return now
+    return max(inside, key=lambda n: (span(n)[0], -span(n)[1])).id
+
+
 def _still_written(ctx: Context, e: Edge, bn: Node, now: str, names_it: _Names) -> tuple[str, int, float] | None:
     """Where the code of a base reference has the name of *bn* today, and how sure it is that this is the same reference: on
     the line that it was, on what that line was edited to, or in the body of *now*, the head node of its source, where
@@ -956,6 +965,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             if written is None:
                 continue
             hpath, hline, conf = written
+            hline_owner = _around(ctx, hline_owner, hline)
             text = ctx.head.line(hpath, hline)
             if (hpath, hline) in found or not names_it.at(hpath, hline):
                 continue
