@@ -23,7 +23,7 @@ from code_intel.skills.grammar import under_a_decorator
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
 from pipeline.doc_paths import is_docs
-from pipeline.languages.of_file import suffix
+from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from search.symbols import GROUP_KINDS
 
@@ -130,7 +130,8 @@ class Open(NamedTuple):
         str, list[Place]
     ]  # the lines with a link that hand one that can be run on as a value: who runs it there need not name it
     too_many: list[str]  # the names that were not looked at
-    unknown: bool  # that cannot be all: a file that names one is not in the graph, or one has a name that no search can find
+    outside: list[str]  # the files that name one and are not in the graph, where ``code`` has no line of them: none there can use it
+    nameless: bool  # one has a name that no search can find
     asked_by_text: dict[str, Asked]  # of each one without a name, a route or an event, the lines with its text
 
 
@@ -143,9 +144,9 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     nodes = {i: node for i, node in all_nodes.items() if node and is_a_name(str(node[1]))}
     for i, node in nodes.items():
         of_name.setdefault(node[1], []).append(i)
-    found, beside, too_many = dict[str, list[Place]](), dict[str, list[Place]](), list[str]()
+    found, beside, too_many, outside = dict[str, list[Place]](), dict[str, list[Place]](), list[str](), set[str]()
     unnamed = {i: node for i, node in all_nodes.items() if node and i not in nodes and is_unnamed(i, str(node[1]))}
-    unknown = any(not node or (i not in nodes and i not in unnamed) for i, node in all_nodes.items())
+    nameless = any(not node or (i not in nodes and i not in unnamed) for i, node in all_nodes.items())
     texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, most)
     as_a_value, names = (
         dict[str, dict[str, Any]](),
@@ -155,7 +156,7 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
         if text.too_many:
             too_many.append(name)
             continue
-        unknown |= text.unknown
+        outside |= text.outside - {path for path, _ in text.code}
         explained = set(text.its_imports)
         names |= {(name, path): [name, *others] for path, others in text.aliases.items()}
         for i in same:
@@ -178,8 +179,9 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
                 handed_on.setdefault(name, set()).add((path, line))
     for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in _CAN_BE_RUN}, source, store):
         handed_on.setdefault(nodes[i][1], set()).add(place)
-    handed_places = {name: sorted(places) for name, places in handed_on.items()}
-    return Open(found, beside, handed_places, too_many, unknown, asking_lines(unnamed, source, store, most))
+    by_name = {name: sorted(places) for name, places in handed_on.items()}
+    outside -= {path for places in (*found.values(), *beside.values()) for path, _ in places}  # it is to be read, for another name
+    return Open(found, beside, by_name, too_many, sorted(outside), nameless, asking_lines(unnamed, source, store, most))
 
 
 def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
@@ -196,8 +198,11 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
     # In TypeScript a decorator has no link at all.
     begins = {(node[3], str(node[1]), node[4]): i for i, node in nodes.items()}
     named = dict[str, list[tuple[str, Place]]]()
-    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in _TS_EXTENSIONS}).items():
-        for name, line, decorator, at in under_a_decorator("\n".join(lines).encode(), suffix(path)):
+    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in ("", *_TS_EXTENSIONS)}).items():
+        text = "\n".join(lines)
+        if (ending := suffix(as_text_says(path, text))) not in _TS_EXTENSIONS:
+            continue
+        for name, line, decorator, at in under_a_decorator(text.encode(), ending):
             if (path, name, line) in begins:
                 named.setdefault(decorator, []).append((begins[path, name, line], (path, at)))
     if named:
@@ -361,7 +366,7 @@ class _InText:
     its_imports: set[Place] = field(default_factory=set)  # the imports in files whose links all lead to it
     no_code: set[Place] = field(default_factory=set)  # in a comment, in a longer string, in a file that is no code
     in_settings: set[Place] = field(default_factory=set)  # those in a file that is no code and no docs: each may be a use
-    unknown: bool = False  # a file that names it is not in the graph
+    outside: set[str] = field(default_factory=set)  # the files that name it and are not in the graph
     too_many: bool = False  # it was not looked at, for too many files have it
 
     @classmethod
@@ -383,7 +388,7 @@ class _InText:
 
     def _take(self, ids: list[str], nodes: list[Any], sites: Sites, mounts: Mounts, by_shape: ByShape) -> None:
         own = {(node[3], node[4]) for node in nodes}  # the lines that define them: each has its heading
-        self.unknown |= bool(sites.unknown)
+        self.outside |= {mounts.to_graph(path) for path in sites.unknown}
         self.name = sites.names[0] if sites.names else ""
         self.aliases |= {mounts.to_graph(path): names for path, names in sites.aliases.items()}
         for hit in sites.hits:

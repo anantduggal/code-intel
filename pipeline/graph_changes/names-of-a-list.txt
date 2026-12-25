@@ -1,0 +1,1 @@
+Of a list of names in `__all__` a Python file keeps what it shows (`shown`) name by name.

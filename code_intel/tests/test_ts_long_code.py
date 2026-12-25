@@ -52,6 +52,11 @@ LONG = {
     "children of a tag": ("function B() { return 1 }\nexport function C() { return <div>", "  <B a={{{i}}} />", "</div> }"),
     "names that a file exports": ("const b = 1", "const a{i} = {i}\nexport {{ a{i} as b{i} }}", ""),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
+    "callbacks": (
+        "import { useCallback } from 'react'",
+        "export function C{i}() {{ const save = useCallback(() => {i}, []); return save }}",
+        "",
+    ),
 }
 
 

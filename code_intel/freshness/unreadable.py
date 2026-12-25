@@ -18,7 +18,7 @@ from pipeline.file_state import FileState, as_known, as_read, file_state, is_sou
 from pipeline.fingerprint import BuildManifest, _is_python_source, changed_sources
 from pipeline.languages import all_extensions, load_plugins
 from pipeline.languages.base import BaseLanguagePlugin
-from pipeline.languages.of_file import language_of, language_of_text
+from pipeline.languages.of_file import language_of, language_of_text, suffix
 from pipeline.repo_files import noted
 from pipeline.scan import Scanner
 from pipeline.source import read_instead, read_source
@@ -89,7 +89,7 @@ def _unreadable_at(path: str, manifest: BuildManifest, graph: Path, mounted: Map
     if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
         return None
     tree = plugin.tree(path, source)
-    if tree is None or not tree.root_node.has_error or (text := _last_text(graph, place(path, mounted), manifest, state)) is None:
+    if tree is None or not tree.root_node.has_error or (text := last_text(graph, place(path, mounted), manifest, state)) is None:
         return None
     before = plugin.tree(path, text)
     line = first_line_of_loss((before, text), (tree, source)) if before is not None else None
@@ -124,30 +124,35 @@ def read_as_before(graph: Path, scanner: Scanner, mounted: Mapping[str, Path]) -
     manifest = BuildManifest.load(graph)
     if manifest is None or manifest.read_files is None:
         return {}
-    left, now = dict[str, str](), dict[str, FileState]()
-    for mount, root in mounted.items():
-        program = language_of(root, load_plugins())
-        for name in scanner.files(root):
-            path, language = mount + name, program(name) or ""
-            before = manifest.read_files.get(path)
-            if not (_is_python_source(path, language) if before is None else is_source(before) and before.language == language):
-                continue
-            if (state := file_state(root / name, as_read(before))) is not None:
-                now[path] = as_known(state._replace(language=language), before)
-    without_what_cannot_be_read(manifest, graph, now, mounted, left)
+    left = not_readable_now(manifest, graph, (mount + name for mount, root in mounted.items() for name in scanner.files(root)), mounted)
     for path in left:
         state = manifest.read_files.get(path)
         if state is None:
             noted().as_before[path] = None
         elif is_unparsed(state):
             noted().as_before[path] = state
-        elif (text := _last_text(graph, place(path, mounted), manifest, state)) is not None:
+        elif (text := last_text(graph, place(path, mounted), manifest, state)) is not None:
             read_instead(place(path, mounted), text)
             noted().as_before[path] = state
     return left
 
 
-def _last_text(graph: Path, file: Path, manifest: BuildManifest, state: FileState) -> bytes | None:
+def not_readable_now(manifest: BuildManifest, graph: Path, files: Iterable[str], mounted: Mapping[str, Path]) -> dict[str, str]:
+    """Those of the ``files`` that cannot be read as they are on the disk, with what an answer from the ``graph`` says of each."""
+    left, now, stored = dict[str, str](), dict[str, FileState](), manifest.read_files or {}
+    for path in files:
+        before, file = stored.get(path), place(path, mounted)
+        language = "" if suffix(path) else language_of(file.parent, load_plugins())(file.name) or ""
+        if not (_is_python_source(path, language) if before is None else is_source(before) and before.language == language):
+            continue
+        if (state := file_state(file, as_read(before))) is not None:
+            now[path] = as_known(state._replace(language=language), before)
+    without_what_cannot_be_read(manifest, graph, now, mounted, left)
+    return left
+
+
+def last_text(graph: Path, file: Path, manifest: BuildManifest, state: FileState) -> bytes | None:
+    """What the build of ``graph`` read of a file, by its ``state`` there; None where nobody has it any more."""
     digest = as_read(state).sha256
     try:
         text = (graph / TEXTS / digest).read_bytes()
@@ -173,6 +178,35 @@ def as_read_here(states: Mapping[str, FileState]) -> dict[str, FileState]:
     """``states`` with the files that this build reads as an earlier one did (:func:`read_as_before`)."""
     before = noted().as_before
     return {path: state for path, state in states.items() if path not in before} | {path: s for path, s in before.items() if s is not None}
+
+
+def read_hidden(
+    states: Mapping[str, FileState],
+    mounted: Mapping[str, tuple[Path, Scanner]],
+    before: BuildManifest | None,
+    update: bool = False,
+) -> list[str]:
+    """The files that were hidden from git when their text in ``states`` was read. ``mounted``: each folder, with what listed its files.
+    An *update* read those whose text is another one than in the build ``before``, a settings file as well as code. Of the others, and of one
+    that this build has as it was, that build says it."""
+    now = {mount + name for mount, (root, scanner) in mounted.items() for name in _hidden(root, scanner)}
+    of_then = set(states) if before is None or before.read_hidden is None else set(before.read_hidden)
+    stored = (before.read_files if before is not None else None) or {}
+
+    def is_as_stored(path: str) -> bool:
+        return path in stored and as_read(stored[path]).sha256 == as_read(states[path]).sha256
+
+    def hidden(path: str) -> bool:
+        return path in (of_then if path in noted().as_before or (update and is_as_stored(path)) else now)
+
+    return sorted(filter(hidden, states))
+
+
+def _hidden(root: Path, scanner: Scanner) -> Set[str]:
+    try:
+        return {name for name in scanner.hidden(root) if (root / name).is_file()}  # one that a sparse checkout leaves out is not there
+    except (OSError, subprocess.CalledProcessError):  # no repository, or no git: nothing is hidden from it
+        return frozenset()
 
 
 def keep_texts(graph: Path, states: Mapping[str, FileState], mounted: Mapping[str, Path], anew: Set[str] | None = None) -> None:

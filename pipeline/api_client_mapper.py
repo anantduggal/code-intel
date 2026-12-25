@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 TIER = "request"  # of the CALLS links drawn here
 
 _NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, UNREAD_REQUESTS)
+ASKED_ANEW = (GIVEN, ASKED_OF_SETTINGS)  # those that an edit in another file can change (`ts_given.Given.finish`)
 _FRONTEND = "frontend/"  # where the TS stages put a frontend beside the repository
 _COMPUTED = ":param"  # a computed part of an address, as url_path shows it
 _HOST_RE = re.compile(r"(?:https?:)?//([^/?#]*)")
@@ -97,9 +98,19 @@ def place_requests(
             graph.add_node(_node(request))
     for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and (files is None or node.file_path in files):
-            kept = {k: v for k, v in (node.metadata or {}).items() if k not in _NOTES}
-            kept |= {key: notes[key][node.file_path] for key in _NOTES if node.file_path in notes.get(key, ())}
-            node.metadata = kept if kept or node.metadata else node.metadata
+            _put_notes(node, {key: notes[key][node.file_path] for key in _NOTES if node.file_path in notes.get(key, ())})
+
+
+def put_notes(node: Node, notes: Mapping[str, object]) -> None:
+    """Gives a File node these notes in place of those it has by their keys, None: none, and leaves the others."""
+    held = {k: v for k, v in (node.metadata or {}).items() if k in _NOTES and k not in notes}
+    _put_notes(node, {**held, **{k: v for k, v in notes.items() if v is not None}})
+
+
+def _put_notes(node: Node, notes: Mapping[str, object]) -> None:
+    kept = {k: v for k, v in (node.metadata or {}).items() if k not in _NOTES}
+    kept |= {key: notes[key] for key in _NOTES if key in notes}
+    node.metadata = kept if kept or node.metadata else node.metadata
 
 
 def _node(request: Request) -> Node:

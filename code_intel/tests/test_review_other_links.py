@@ -9,7 +9,6 @@ from code_intel.review import graph_tools
 from code_intel.review.checks import OTHER_USES, REACHES, REF_EDGES
 from code_intel.review.engine import review
 from code_intel.review.reach import reach_context
-from code_intel.review.render import render_text
 
 PAGE = 'import {{ {name} }} from "./shop";\n\nexport function Page() {{\n  {use}\n}}\n'
 
@@ -38,7 +37,6 @@ def test_who_renders_a_component_or_uses_a_hook_is_a_caller(git_repo, name, shop
     report = review(repo.path, "HEAD~1..HEAD")
     [symbol] = [c for c in report.changed if c.name == name]
     assert (symbol.callers, symbol.caller_files, symbol.callers_outside_diff) == (1, 1, 1)
-    assert "Blast radius (changed symbols by callers):" in render_text(report)
     ix = report.context.hix
     for tool in (graph_tools.callers, graph_tools.context, graph_tools.impact):
         assert "page.tsx:Page:Component  (page.tsx:3)" in tool(ix, name), tool

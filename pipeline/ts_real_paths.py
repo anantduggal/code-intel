@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import NodeKind
+from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
+from pipeline.api_client_mapper import ASKED_ANEW, put_notes
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
 from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import SourceFiles, has_source, is_ts_path, source_files
+from pipeline.ts_file_walker import SourceFiles, has_source, is_ts, source_files
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
 
 if TYPE_CHECKING:
@@ -154,9 +156,17 @@ def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph,
     for edge in moved.graph.iter_edges():
         graph.add_edge(edge)
     take_over_marks(graph, moved.graph)
+    for node in moved.graph.iter_nodes():
+        own = graph.get_node(node.id) if node.kind == NodeKind.FILE and node.file_path not in files else None
+        if own is not None and any((own.metadata or {}).get(key) != (node.metadata or {}).get(key) for key in ASKED_ANEW):
+            put_notes(own, {key: (node.metadata or {}).get(key) for key in ASKED_ANEW})
+    for node in moved.graph.iter_nodes():  # whether another method takes a method's place is said by any file
+        own = graph.get_node(node.id) if node.kind == NodeKind.METHOD else None
+        if own is not None and (own.metadata or {}).get(DISPATCHES) != (mark := (node.metadata or {}).get(DISPATCHES)):
+            own.metadata = {k: v for k, v in (own.metadata or {}).items() if k != DISPATCHES} | ({DISPATCHES: mark} if mark else {})
     symbols.merge(moved.symtab)
 
 
 def _ts_nodes(graph: KnowledgeGraph) -> list[Node]:
     """The files and symbols of the TS/JS. An endpoint and a request in it have an id of their own."""
-    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and is_ts_path(n.file_path) and n.id.startswith(f"{n.file_path}:")]
+    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and is_ts(n) and n.id.startswith(f"{n.file_path}:")]

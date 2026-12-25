@@ -1059,10 +1059,8 @@ def test_a_server_whose_graph_may_not_be_written_follows_the_one_in_the_cache(re
     assert "gift" in _ask(server, "shop/cart.py:total")
 
 
-def test_questions_that_come_together_are_compared_once(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_questions_that_come_together_are_compared_once(repo: Repo) -> None:
     build(repo.path, _db(repo), incremental=False)
-    server = create_mcp_server(_db(repo))
-    assert isinstance(server, FollowingFastMCP)
     compared, begun, go_on = [], threading.Event(), threading.Event()
 
     def compare(*asked: Any, **more: Any) -> Path:
@@ -1071,7 +1069,8 @@ def test_questions_that_come_together_are_compared_once(repo: Repo, monkeypatch:
         assert go_on.wait(30)
         return up_to_date(*asked, **more)
 
-    monkeypatch.setattr("code_intel.mcp.graph_state.up_to_date", compare)
+    server = create_mcp_server(_db(repo), now=compare)
+    assert isinstance(server, FollowingFastMCP)
     first = threading.Thread(target=server.graph_follower.ask)
     first.start()
     assert begun.wait(30)
@@ -1143,8 +1142,7 @@ def test_an_update_that_fails_is_told_and_no_older_answer_given(repo: Repo, monk
         _ask(server, "shop/cart.py:total")
 
 
-def test_the_list_of_tools_is_no_question(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_list_of_tools_is_no_question(repo: Repo) -> None:
     build(repo.path, _db(repo), incremental=False)
-    server = create_mcp_server(_db(repo))
-    monkeypatch.setattr("code_intel.mcp.graph_state.up_to_date", lambda *_args, **_options: pytest.fail("no question was asked"))
+    server = create_mcp_server(_db(repo), now=lambda *_args, **_options: pytest.fail("no question was asked"))
     assert "callers" in {tool.name for tool in asyncio.run(server.list_tools())}

@@ -19,19 +19,19 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from os.path import splitext
 from typing import Any, NamedTuple, NotRequired, Protocol, TypedDict
 
 from code_intel.constants import MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import KnowledgeGraph
+from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
 
 DISPATCHES = "dispatches"
 OTHERS_FIT = "dispatches_open"
 #: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
 _PASSED_ON = (EdgeType.CALLS, EdgeType.REFERENCES)
 _METHOD, _PROTOCOL = f":{NodeKind.METHOD}", "Protocol"
-_PYTHON = frozenset({*PYTHON_EXTENSIONS, ""})  # a file without an ending that has symbols is a program
+_PYTHON = frozenset(PYTHON_EXTENSIONS)
 #: The languages where a type fits another by its shape (:class:`ByShape`). Go's does, too, and its build knows every type that fits.
 _FITS_BY_SHAPE = (_PYTHON, frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"}))
 
@@ -259,14 +259,23 @@ class ByShape:
         if not (called.endswith(_METHOD) and method.endswith(_METHOD)):
             return False
         types = _owner(called), _owner(method)
-        written_in = {splitext(one.partition(":")[0])[1] for one in types}
-        if types[0] == types[1] or not any(written_in <= language for language in _FITS_BY_SHAPE):
+        if types[0] == types[1]:
+            return False
+        written_in = {suffix(one.partition(":")[0]) or self._ending(one) for one in types}
+        if not any(written_in <= language for language in _FITS_BY_SHAPE):
             return False
         asked, has = map(self._type, types)
         if not has.is_class or _PROTOCOL in has.bases or (written_in <= _PYTHON and _PROTOCOL not in asked.bases):
             return False  # an interface has nothing to run
         # Which of an interface's methods may be missing is not known, nor what a base brings.
         return not asked.is_class or bool(has.bases) or asked.methods <= has.methods
+
+    def _ending(self, owner: str) -> str:
+        """Of a type in a program without an ending: one of the endings of its language."""
+        ids = [f"{owner}:{kind}" for kind in (NodeKind.CLASS, NodeKind.INTERFACE)]
+        rows = self._query(f"SELECT id, metadata FROM CodeNode WHERE id {among('ids')}", {"ids": ids})
+        said = next((language for _, metadata in rows if (language := json.loads(metadata or "{}").get(LANGUAGE))), None)
+        return suffix(with_ending(owner.partition(":")[0], said))
 
     def _read(self, owner: str) -> _Type:
         ids = [f"{owner}:{kind}" for kind in (NodeKind.CLASS, NodeKind.INTERFACE)]

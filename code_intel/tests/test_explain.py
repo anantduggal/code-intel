@@ -185,7 +185,7 @@ def test_no_line_of_a_file_that_can_hold_a_key(tmp_path: Path) -> None:
             assert all(f"\n{place}\n" in out for place in (".env:1", "conf.yaml:1", "docs/keys.md:3", "shop/own.py:1")), out
 
 
-@pytest.mark.parametrize("how", ["a_link_to_it", "a_name_with_a_line_break", "git_does_not_say"])
+@pytest.mark.parametrize("how", ["a_link_to_it", "a_name_with_a_line_break", "the_folder_of_another_user", "git_does_not_say"])
 def test_no_way_around_to_a_line_that_can_hold_a_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str) -> None:
     files = {
         "shop/total.py": "def total(rows):\n    return sum(rows)\n",
@@ -202,17 +202,20 @@ def test_no_way_around_to_a_line_that_can_hold_a_key(tmp_path: Path, monkeypatch
     subprocess.run([*git, "update-index", "--skip-worktree", "shop/own.py"], check=True)
     if how == "a_name_with_a_line_break":
         (tmp_path / "repo" / "notes\rREADME.md").write_text("own zebra secret-3\n")
+    if how == "the_folder_of_another_user":  # as in a container: of the index alone git says it all the same (`hidden_files`)
+        monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")  # git's own switch for its tests
     if how == "git_does_not_say":
-        monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")  # git's own switch for its tests: it refuses the folder of another user
+        (tmp_path / "repo" / ".git" / "index").write_bytes(b"cut off")
     for topic in ("own total", "OWN", "zebra total"):
         out = ask(tmp_path, topic)
         assert "secret" not in out and ("return sum(rows)" in out) == (how != "git_does_not_say" and "total" in topic), out
         if how == "git_does_not_say":  # and what it has not said is not told as if it had
-            assert "hidden from git" not in out and "nowhere" not in out, out
-            assert ("zebra` stands in other files of repo is not known: git grep" in out and "dubious ownership" in out) == (
-                "zebra" in topic
-            ), out
-            assert "own_total [shop/own.py:1-2] Its code is not shown: git does not say whether" in out, out
+            assert "hidden from git" not in out and "own_total [shop/own.py:1-2] Its code is not shown: git does not say whether" in out, (
+                out
+            )
+        if how == "the_folder_of_another_user" and "zebra" in topic:  # git searches none
+            assert "zebra` stands in other files of repo is not known: git grep" in out and "dubious ownership" in out, out
+            assert "nowhere" not in out, out
 
 
 def test_nothing_is_shown_at_lines_that_an_edit_has_moved(tmp_path: Path) -> None:

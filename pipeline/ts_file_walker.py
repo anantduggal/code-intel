@@ -22,6 +22,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
+from pipeline.languages.of_file import LANGUAGE, language_of, suffix
 from pipeline.scan import tracked_files
 from pipeline.source import read_source
 from pipeline.ts_components import COMPONENT_EXTENSIONS
@@ -51,6 +52,19 @@ def is_ts_test_path(rel_path: str) -> bool:
     return False
 
 
+def ts_programs(root: Path, tracked: list[str]) -> set[str]:
+    """The files without an ending that are TS/JS by their first line, as ``bin/www`` is."""
+    from pipeline.languages import load_plugins  # the plug-in is built on this module
+
+    program = language_of(root, [plugin for plugin in load_plugins() if plugin.id == "typescript"])
+    return {f for f in tracked if program(f) is not None}
+
+
+def is_ts(node: Node) -> bool:
+    """Whether a file, or the file of a symbol, is TS/JS: by its path, or by its first line."""
+    return is_ts_path(node.file_path) or (node.metadata or {}).get(LANGUAGE) == "typescript"
+
+
 def is_ts_path(rel_path: str) -> bool:
     """Whether a path can be TS/JS source: not a declaration file, which holds types and no code, and not in
     ``node_modules``, where Node's module resolution looks for installed packages."""
@@ -74,7 +88,7 @@ _MINIFIED_SUFFIXES = (".js", ".mjs", ".cjs")
 
 
 def _is_minified(path: Path) -> bool:
-    if not path.name.endswith(_MINIFIED_SUFFIXES):
+    if path.suffix and not path.name.endswith(_MINIFIED_SUFFIXES):  # a program without an ending can be a bundle, too
         return False
     try:
         data = read_source(path)
@@ -99,11 +113,14 @@ class SourceFiles:
 def source_files(root: Path, tracked: list[str], known: Container[str] = ()) -> SourceFiles:
     """Every tracked TS/JS file is source, whatever its folder is called and whoever wrote it, except a minified one: the
     names in it are the minifier's. Those that are ``known`` to be source are not opened to see it."""
-    paths = [f for f in tracked if Path(f).suffix in _TS_EXTENSIONS]
+    programs = ts_programs(root, tracked)
+    paths = [f for f in tracked if f in programs or Path(f).suffix in _TS_EXTENSIONS]
     left_out: dict[str, str] = {}
     for f in paths:
-        if not is_ts_path(f):
-            left_out[f] = "in node_modules" if "node_modules" in PurePosixPath(f).parts else "with types only (.d.ts)"
+        if "node_modules" in PurePosixPath(f).parts:
+            left_out[f] = "in node_modules"
+        elif f not in programs and not is_ts_path(f):
+            left_out[f] = "with types only (.d.ts)"
         elif f not in known and _is_minified(root / f):
             left_out[f] = "minified"
     return SourceFiles([f for f in paths if f not in left_out], left_out)
@@ -112,7 +129,9 @@ def source_files(root: Path, tracked: list[str], known: Container[str] = ()) -> 
 def has_source(root: Path, tracked: list[str]) -> bool:
     """Whether :func:`source_files` keeps any of them. One that shows it is enough, and most show it by their name."""
     paths = [f for f in tracked if is_ts_path(f)]
-    return any(not f.endswith(_MINIFIED_SUFFIXES) for f in paths) or any(not _is_minified(root / f) for f in paths)
+    if any(not f.endswith(_MINIFIED_SUFFIXES) for f in paths) or any(not _is_minified(root / f) for f in paths):
+        return True
+    return any("node_modules" not in PurePosixPath(f).parts and not _is_minified(root / f) for f in ts_programs(root, tracked))
 
 
 def _measured(path: Path) -> tuple[int, int]:
@@ -208,7 +227,7 @@ def walk_ts_repo(
                 is_test=True if is_ts_test_path(file_path) else None,
                 size_bytes=size_bytes,
                 line_count=line_count,
-                metadata={"repo": "fe"},
+                metadata={"repo": "fe"} if suffix(file_path) else {"repo": "fe", LANGUAGE: "typescript"},
             )
         )
 

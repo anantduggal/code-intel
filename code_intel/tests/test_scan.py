@@ -207,8 +207,8 @@ def test_scanner_lists_each_root_once(tmp_path: Path, monkeypatch: pytest.Monkey
     calls = []
     import pipeline.scan as scan_mod
 
-    real = scan_mod._source_files
-    monkeypatch.setattr(scan_mod, "_source_files", lambda root: calls.append(root) or real(root))
+    real = scan_mod._listed
+    monkeypatch.setattr(scan_mod, "_listed", lambda root: calls.append(root) or real(root))
     s = Scanner()
     assert s.files(repo) == s.files(repo / ".") and len(calls) == 1
     ctx = build_scan_context(repo, ["vendor/"])

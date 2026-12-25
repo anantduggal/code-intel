@@ -14,7 +14,7 @@ import posixpath
 import re
 import weakref
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Set
 from functools import partial
 from typing import TYPE_CHECKING, TypedDict
 
@@ -47,6 +47,7 @@ _MADE = ("string", "template_string", "binary_expression", "call_expression", "n
 #: The arguments that may be a path or hold one.
 _HOLD_PATHS = frozenset({*_MADE, *_WRAPPERS, *_NAMES, "member_expression", "ternary_expression"})
 _SYMBOLS = (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.HOOK, NodeKind.COMPONENT)
+_CALLS, _KINDS = frozenset({EdgeType.CALLS, EdgeType.USES_HOOK}), frozenset({"call", "possible"})
 
 
 class _Text(TypedDict):
@@ -77,11 +78,10 @@ class Given:
     def __init__(self, tracer: TsCallTracer) -> None:
         self.tr: TsCallTracer = weakref.proxy(tracer)  # its owner, see Requests
         self.found: dict[str, _Notes] = {}  # file -> what GIVEN says of it
+        self.walked: set[str] = set()  # the files of which that is known; the tracer walks others too, for the value of a name
         self._calls: dict[str, list[tuple[_Walker, SyntaxNode]]] = defaultdict(list)  # function of the project -> its calls
         self._known: dict[str, set[str]] = {}  # file -> its names that hold something from a package
         self._tests: dict[str, bool] = {}
-        self._folders: dict[str, set[str]] = {}  # folder -> the names of those in it
-        self._near: dict[str, set[str]] = {}  # file -> the names of the folders that a word in it may mean
 
     # -- what the walk meets -------------------------------------------------------------------------------------------
 
@@ -93,7 +93,7 @@ class Given:
         # What a name holds takes long to find out, and is asked only where a package is in sight.
         known, function = self._from_packages(walker.m), call.child_by_field_name("constructor") or call.child_by_field_name("function")
         names = bool(known) and (_first_name(function) in known or any(a.type == "identifier" and _text(a) in known for a in arguments))
-        if (not names and kinds <= _NAMES_ONLY) or not any(self._may_hold_one(walker.m, a, 0, names) for a in arguments):
+        if (not names and kinds <= _NAMES_ONLY) or not any(self._may_hold_one(walker, walker.m, a, 0, names) for a in arguments):
             return  # nearly every other call
         if package := self._package(walker, call, arguments):
             for argument in arguments:
@@ -110,33 +110,72 @@ class Given:
             return
         for child in walker.m.tree.root_node.named_children:
             value = _exported_value(child)
-            if value is not None and self._may_hold_one(walker.m, value, 0):
+            if value is not None and self._may_hold_one(walker, walker.m, value, 0):
                 self._notes(walker)["settings"] += [one for one in self._texts(walker, value, child, "") if not one["of"]]
 
-    def finish(self) -> None:
-        """Notes the calls of each function that gives a parameter on to a package, itself or through another one."""
-        # an update walks through the changed files and those that import them: of the others the notes are in the graph
-        held = {n.file_path: (n.metadata or {}).get(GIVEN) for n in self.tr.graph.iter_nodes() if n.kind == NodeKind.FILE}
-        said = {path: notes for path, notes in held.items() if notes and path not in self.tr.walked} | self.found
-        todo = [f"{path}:{one['of']}" for path, notes in said.items() for one in notes["texts"] if one["of"]]
-        asked: set[str] = set()
-        while todo:
-            if (function := todo.pop()) not in asked:
-                asked.add(function)
-                for walker, call in self._calls.pop(function, ()):
-                    todo += self._note_call(walker, call, function)
+    def finish(self) -> list[str]:
+        """Notes the calls of each function that gives a parameter on to a package, itself or through another one.
+
+        An update walks through the changed files and those that can see the change: of the others the notes are in the graph. Whether a
+        function gives a parameter on is seen by nobody but here, so who calls one that begins to, or no longer does, is walked again now.
+        Returns those files."""
+        files = {n.file_path: n for n in self.tr.graph.iter_nodes() if n.kind == NodeKind.FILE}
+        held: dict[str, _Notes] = {}
+        for path, node in files.items():
+            if path not in self.walked and (notes := (node.metadata or {}).get(GIVEN)):
+                held[path] = notes
+        asked, again = set[str](), list[str]()
+        self._follow(held, asked)
+        while more := self._callers_without_a_note(files.keys(), held, asked) or _with_a_note_too_many(held, asked):
+            for path in more:
+                held.pop(path, None)
+                self.tr.walk_again(path)
+            again += more
+            self._follow(held, asked)
         self._calls.clear()
+        for notes in self.found.values():  # an update walks fewer files than a build, so it comes to them in another order
+            notes["calls"].sort(key=lambda each: (each["file"], each["function"], sorted(each["texts"].items())))
+        return again
+
+    def _follow(self, held: Mapping[str, _Notes], asked: set[str]) -> None:
+        """Adds to *asked* each function that gives a parameter on, and notes those of its calls that were walked."""
+        said = {**held, **self.found}
+        todo = [f"{path}:{one['of']}" for path, notes in said.items() for one in notes["texts"] if one["of"]]
+        todo += [function for function in self._calls if function in asked]  # of the files that were walked since
+        between: dict[str, list[str]] = defaultdict(list)  # function -> those that call it with a parameter of their own, by the graph
+        for path, notes in held.items():
+            for call in notes["calls"]:
+                between[_function_of(path, notes, call)] += [f"{path}:{of}" for _, of in call["texts"].values() if of]
+        while todo:
+            function = todo.pop()
+            if function not in asked:
+                todo += between.get(function, ())
+            asked.add(function)
+            for walker, call in self._calls.pop(function, ()):
+                todo += self._note_call(walker, call, function)
+
+    def _callers_without_a_note(self, files: Set[str], held: Mapping[str, _Notes], asked: Set[str]) -> list[str]:
+        """The files that this update left as they are with a call of one of these functions and no note of it."""
+        if not asked or len(self.walked) >= len(files):
+            return []
+        noted = {(path, _function_of(path, notes, call)) for path, notes in held.items() for call in notes["calls"]}
+        found: set[str] = set()
+        for edge in self.tr.graph.iter_edges():
+            if edge.target_id in asked and edge.type in _CALLS and (edge.metadata or {}).get("call_kind") in _KINDS:
+                path = edge.source_id.partition(":")[0]
+                if path in files and path not in self.walked and (path, edge.target_id) not in noted and not self._in_a_test(path):
+                    found.add(path)
+        return sorted(found)
 
     def _note_call(self, walker: _Walker, call: SyntaxNode, function: str) -> list[str]:
-        """Notes what a call gives to a function, and says which functions' own parameters that are."""
+        """Notes what a call gives to a function, also if that is nothing, and says which functions' own parameters that are."""
         given = call.child_by_field_name("arguments")
         texts: dict[str, list[str]] = {}
         for i, argument in enumerate(a for a in (given.named_children if given is not None else ()) if a.type != "comment"):
             for text, _, of in self._leaves(walker, walker.m, argument, (), 0):
                 texts[str(i)] = [text, of]
-        if texts:
-            path, _, symbol = function.partition(":")
-            self._notes(walker)["calls"].append(_Call(file=path.removeprefix("frontend/"), function=symbol, texts=texts))
+        path, _, symbol = function.partition(":")
+        self._notes(walker)["calls"].append(_Call(file=path.removeprefix("frontend/"), function=symbol, texts=texts))
         return [f"{walker.m.path}:{of}" for _, of in texts.values() if of]
 
     def _notes(self, walker: _Walker) -> _Notes:
@@ -153,8 +192,10 @@ class Given:
     # -- which calls ---------------------------------------------------------------------------------------------------
 
     def _is_test(self, walker: _Walker) -> bool:
+        return self._in_a_test(walker.m.path)
+
+    def _in_a_test(self, path: str) -> bool:
         """A test gives paths away to look at a file or to replace it: ``vi.mock("../cart")``."""
-        path = walker.m.path
         if path not in self._tests:
             self._tests[path] = is_test_path(path) or any(n.is_test for n in self.tr.nodes_by_file.get(path, ()) if n.kind == NodeKind.FILE)
         return self._tests[path]
@@ -185,15 +226,15 @@ class Given:
             self._known[m.path] = known
         return self._known[m.path]
 
-    def _may_hold_one(self, m: Module, value: SyntaxNode | None, depth: int, names: bool = True) -> bool:
+    def _may_hold_one(self, walker: _Walker, m: Module, value: SyntaxNode | None, depth: int, names: bool = True) -> bool:
         """Whether an argument can hold a path, by a look at its shape; *names*: also at what its names hold."""
         node = unwrap_expression(value)
         if node is None or depth > _MAX_DEPTH:
             return False
-        again = partial(self._may_hold_one, depth=depth + 1, names=names)
+        again = partial(self._may_hold_one, walker, depth=depth + 1, names=names)
         if node.type in ("string", "template_string", "binary_expression"):
             text = node.text or b""
-            return b"/" in text or b"dirname" in text or (node.type == "string" and _written(node) in self._folders_near(m))
+            return b"/" in text or b"dirname" in text or (node.type == "string" and _written(node) in self._folders_near(walker, m))
         if node.type in ("call_expression", "new_expression"):
             function = node.child_by_field_name("constructor") or node.child_by_field_name("function")
             return function is not None and _text(function).rpartition(".")[2] in _MAKES_A_PATH
@@ -217,19 +258,12 @@ class Given:
         held = self.tr.requests.declared(m, node)
         return held is not None and again(*held)
 
-    def _folders_near(self, m: Module) -> set[str]:
-        """The names of the folders that a word in a file may mean: beside it, in its package or in the root."""
-        if not self._folders:
-            self._folders[""] = set()
-            for folder in filter(None, self.tr.resolver.folders):
-                self._folders.setdefault(posixpath.dirname(folder), set()).add(posixpath.basename(folder))
-        if m.path in self._near:
-            return self._near[m.path]
+    def _folders_near(self, walker: _Walker, m: Module) -> frozenset[str]:
+        """The names of the folders that a word in a file may mean, noted as asked by the file that is walked: a folder that comes later
+        is nothing that anybody imports. The word may stand in another file, ``export const DIR = "migrations"``."""
         file = m.path.removeprefix("frontend/")
-        self._near[m.path] = set().union(
-            *(self._folders.get(base, ()) for base in {"", posixpath.dirname(file), self.tr.resolver.package_around(file)})
-        )
-        return self._near[m.path]
+        self.tr.of_settings(walker.m.path, "folders", "" if m.path == walker.m.path else file)
+        return self.tr.resolver.folders_near(file)
 
     # -- the paths in an expression --------------------------------------------------------------------------------------
 
@@ -270,7 +304,7 @@ class Given:
             # ``path.resolve("src/jobs")`` and ``${process.cwd()}/src/jobs``: from where the program is started
             text = self.tr.requests.text(m, node, beyond=partial(self._beyond, walker, of)).removeprefix(f"{ANY}/")
             for one in (text, *self._sources_of(walker, m, text)) if len(of) < 2 else ():
-                if self._may_be_a_path(m, one):
+                if self._may_be_a_path(walker, m, one):
                     yield one, names, next(iter(of), "")
 
     def _beyond(self, walker: _Walker, of: set[str], m: Module, node: SyntaxNode, steps: int) -> str:
@@ -304,7 +338,7 @@ class Given:
         inside = sorted(path for path in paths if not path.startswith(".."))
         return sorted({f"{HERE}{source}" for path in inside for source in self.tr.of_settings(walker.m.path, "sources", path)})
 
-    def _may_be_a_path(self, m: Module, text: str) -> bool:
+    def _may_be_a_path(self, walker: _Walker, m: Module, text: str) -> bool:
         """Whether it leads somewhere in the project, or says that it is a path. Where it leads, the first folder is known already."""
         if not text.strip(f"{HERE}{ANY}./") or len(text) > _MAX_LENGTH or _NO_PATH.search(text):
             return False
@@ -312,7 +346,17 @@ class Given:
             return True
         if text.startswith((ANY, "/", "#", "@")) or SCHEME.match(text):
             return False
-        return text.partition("/")[0] in self._folders_near(m)
+        return text.partition("/")[0] in self._folders_near(walker, m)
+
+
+def _with_a_note_too_many(held: Mapping[str, _Notes], asked: Set[str]) -> list[str]:
+    """The files with a note of a call of a function that gives nothing on any more."""
+    return sorted(path for path, notes in held.items() if any(_function_of(path, notes, call) not in asked for call in notes["calls"]))
+
+
+def _function_of(path: str, notes: _Notes, call: _Call) -> str:
+    """The function that a call in the notes of a file means, by its id: the notes leave out the folder that a mount puts before a path."""
+    return f"{path.removesuffix(notes['file'])}{call['file']}:{call['function']}"
 
 
 def _parameter(function: SyntaxNode, name: SyntaxNode) -> tuple[int, SyntaxNode] | None:

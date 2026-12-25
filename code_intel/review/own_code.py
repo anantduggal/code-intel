@@ -9,11 +9,12 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Any
 
+from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_components import markup_lines
-from pipeline.ts_parser import _TS_EXTENSIONS, parse_file
+from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_parser import parse_file
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -118,7 +119,7 @@ def module_level_lines(source: bytes) -> set[int]:
 
 def quiet_lines(path: str, source: bytes) -> set[int]:
     """The lines of a TS/JS file that hold no code: comments alone, or nothing. Empty for any other file."""
-    if PurePosixPath(path).suffix not in _TS_EXTENSIONS:
+    if suffix(as_text_says(path, source)) not in _TS_EXTENSIONS:
         return set()
     parsed = parse_file(path, source)
     code = markup_lines(source, parsed.source) if parsed.code is not None else set[int]()

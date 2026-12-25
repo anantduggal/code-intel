@@ -46,7 +46,7 @@ from code_intel.review.ts_names import TsFiles
 from code_intel.review.word_search import lines_naming
 from pipeline.import_resolver import ModuleFiles
 from pipeline.languages import code_that_can_use
-from pipeline.languages.of_file import as_text_says, as_written, is_python, is_python_text, suffix
+from pipeline.languages.of_file import LANGUAGE, as_text_says, as_written, is_python, is_python_text, suffix, with_ending
 from pipeline.py_imports import PyImport, records
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
@@ -87,7 +87,9 @@ class Use:
     path: str
     line: int
     verdict: Verdict
-    owners: tuple[int, ...] = ()  # the first lines of the definitions around it, outermost first (Python)
+    owners: tuple[int, ...] | None = (
+        None  # the first lines of the definitions around it, outermost first; None where nobody said (Python does)
+    )
 
 
 class Queryable(Protocol):
@@ -254,7 +256,7 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     a *removed* definition of its language had is told with that one (:meth:`_Head._was`)."""
     told = {(n.name, ending) for n in removed if class_id_of(n) is None for ending in code_that_can_use(as_written(n))}
     paths = sorted(f.old_path for f in head.diff.files if f.old_path and _may_lose_an_import(f))
-    gone = [n for path in paths for n in head.passed_on(path) if (n.name, suffix(path)) not in told]
+    gone = [n for path in paths for n in head.passed_on(path) if (n.name, suffix(as_written(n))) not in told]
     hits = head.lines_with({n.name for n in gone}.union(*(_written_as(n.file_path) for n in gone if n.file_path.endswith(".py"))))
     found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(hits.get(n.name, {}), n, head.text)))) for n in gone]
     left = [(n, [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)]) for n, uses in found]
@@ -334,7 +336,7 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     found by the class's own name."""
     hits = {p: lines for p, lines in hits.items() if p in head.files}
     home = head.moved.get(gone.file_path, gone.file_path)
-    if PurePosixPath(home).suffix in head.ts.extensions:
+    if suffix(with_ending(home, (gone.metadata or {}).get(LANGUAGE))) in head.ts.extensions:
         had_it = head.had_by_an_export.get(gone.name, frozenset()) if gone.id in head.gone else frozenset[str]()
         return sorted(
             (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it)), key=lambda u: (u.path, u.line)
@@ -586,17 +588,21 @@ class _Head:
         """For TypeScript what :meth:`_was` says for Python: the files that gave a name before and do not now, by the name."""
         out: defaultdict[str, frozenset[str]] = defaultdict(frozenset)
         for path in sorted(f.old_path for f in self.diff.files if f.old_path and _may_lose_an_import(f)):
-            if PurePosixPath(path).suffix in self.ts.extensions:
+            if self._was_typescript(path):
                 for gone in self.passed_on(path):
                     out[gone.name] |= {self.moved.get(path, path)}
         return out
 
+    def _was_typescript(self, path: str) -> bool:
+        """Or JavaScript: the file with this old path, a program without an ending, too."""
+        return suffix(path if suffix(path) else as_text_says(path, self.side.before(path) or "")) in self.ts.extensions
+
     def passed_on(self, path: str) -> Iterator[Node]:
         """The names that the file with this old path gave without defining them, and does not give now."""
-        if PurePosixPath(path).suffix in self.ts.extensions:
-            before = self.side.before(path)
+        if self._was_typescript(path):
+            before, language = self.side.before(path), None if suffix(path) else {LANGUAGE: "typescript"}
             for name, line in self.ts.exported_no_more(self.moved.get(path, path), path, before or ""):
-                yield Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, line)
+                yield Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, line, metadata=language)
         elif (old := self._module_before(path)) is not None:
             here = self._path_now(path)
             now = self.module(here)

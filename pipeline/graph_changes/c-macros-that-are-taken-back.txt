@@ -1,0 +1,2 @@
+A C or C++ macro holds the line on which its file takes it back with #undef (undef_line); a call below that line, or in another file, leads
+to the function of that name.

@@ -162,7 +162,8 @@ def format_impact_answer(
         parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
         parts += beside.told()
         checked = "No line of code, settings or scripts in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
-        is_told = beside.lines_without_a_link or beside.lines_beside_the_code or beside.asked_by_text
+        rest = (beside.lines_without_a_link, beside.lines_beside_the_code, beside.handed_on, beside.not_looked_at, beside.not_in_the_graph)
+        is_told = any(rest) or beside.asked_by_text
         parts.append(f"{UNSEEN}{'' if is_told else f' {checked}'}")
         return "\n".join(parts)
 

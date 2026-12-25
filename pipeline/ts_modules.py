@@ -9,6 +9,7 @@ the source it is built from, found through the package's tsconfig. Without one t
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
@@ -23,6 +24,7 @@ from typing import Any, NamedTuple
 import yaml
 
 from pipeline import repo_files
+from pipeline.languages.of_file import as_file_says, suffix
 from pipeline.ts_framework_paths import frameworks_of, options_of, project_of
 from pipeline.tsconfig import config_at, read_tsconfig, source_layout
 
@@ -79,7 +81,10 @@ class ModuleResolver:
     def __init__(self, root: Path, files: Iterable[str]) -> None:
         self.root = Path(os.path.abspath(root))  # links kept: one may lead out
         self.files = frozenset(files)
+        self._programs = frozenset(f for f in self.files if not suffix(f))  # bin/www, whose first line names node
         self.folders = {folder for f in self.files for folder in _parents(f)}
+        self._near: dict[frozenset[str], frozenset[str]] = {}
+        self._of_sources = {folder for f in self.files - self._programs for folder in _parents(f)}  # a build reads no program
         self._folders_in: dict[str, list[str]] = defaultdict(list)  # folder -> those that lie in it, for a package's many entries
         for folder in sorted(self.folders - {""}):
             self._folders_in[posixpath.dirname(folder)].append(folder)
@@ -103,6 +108,9 @@ class ModuleResolver:
     def resolve(self, specifier: str, importing: str, loaded_by: str | None = None) -> Resolved | None:
         """*loaded_by* is ``require`` for a call of it, ``import`` for ``import()``, None for an import statement."""
         folder = posixpath.dirname(importing)
+        if self._programs and specifier.startswith(".") and (path := _join(folder, specifier)) in self._programs:
+            if not _names_folder(specifier) and by_whole_name(as_file_says(self.root, importing)):
+                return Resolved(path, "relative")
         if loaded_by is None and not specifier.startswith("."):
             loaded_by = self._statement_loads(importing)
         key = (specifier, folder, loaded_by)
@@ -132,9 +140,12 @@ class ModuleResolver:
         return self._depends_on(name[0], folder)
 
     def of_settings(self, question: str, text: str, importing: str) -> bool | list[str]:
-        """The answer to one of three questions about a text that is no import. A file notes what it asked, and an update asks it again."""
+        """The answer to one of four questions about a text that is no import. A file notes what it asked, and an update asks it again.
+        ``folders``: which stand near the file *text*, or near the one that asks, as one digest."""
         if question == "package":
             return self.is_dependency(text, importing)
+        if question == "folders":
+            return [hashlib.blake2b("/".join(sorted(self.folders_near(text or importing))).encode(), digest_size=6).hexdigest()]
         return self.places(text, importing) if question == "places" else self.sources_of(text)
 
     @repo_files.ts_import_lookup
@@ -183,15 +194,15 @@ class ModuleResolver:
     def _statement_loads(self, importing: str) -> str | None:
         """How an import statement loads: as ``import``, or as the ``require`` it is compiled to; None when nothing says it
         (the tsconfig reference, ``module``: node16 and later follow the file's extension and the package's ``type``)."""
-        suffix = posixpath.splitext(importing)[1]
-        if suffix in (".mts", ".mjs", ".cts", ".cjs"):
-            return "import" if suffix.startswith(".m") else "require"
+        ending = suffix(as_file_says(self.root, importing))
+        if ending in (".mts", ".mjs", ".cts", ".cjs"):
+            return "import" if ending.startswith(".m") else "require"
         folder = posixpath.dirname(importing)
         if (self._scope(folder)[1] or {}).get("type") == "module":
             return "import"
         options = next(iter(self._governing(folder)), {})
         resolves = _resolves_like(options)
-        return "import" if resolves == "bundler" else "require" if resolves == "node" and suffix in (".ts", ".tsx") else None
+        return "import" if resolves == "bundler" else "require" if resolves == "node" and ending in (".ts", ".tsx") else None
 
     # -- files -----------------------------------------------------------------------------------------------------
 
@@ -475,8 +486,8 @@ class ModuleResolver:
         return [source for word in words if (source := self.source_named(home, word.strip("'\""))) is not None]
 
     def source_named(self, home: str, written: str) -> str | None:
-        """The source file of a package that a text names by its path with its ending."""
-        path = _join(home, written) if written.endswith(_SOURCE) else None
+        """The source file of a package that a text names by its path with its ending, or by all of its name where it has none."""
+        path = _join(home, written) if written.endswith(_SOURCE) or not posixpath.splitext(written)[1] else None
         return path if path in self.files else None
 
     def _target(self, home: str, targets: list[str], every: list[str], source: Any = None) -> _Hit | None:
@@ -504,7 +515,8 @@ class ModuleResolver:
         # Bundlers name their output folder in a program of their own: here it is a first folder without any source, and
         # folders that differ between the ways of loading are formats (esm, cjs).
         below_output = [
-            [p.split("/")[1:] for p in names if "/" in p and _join(home, p.split("/")[0]) not in self.folders] for names in (built, others)
+            [p.split("/")[1:] for p in names if "/" in p and _join(home, p.split("/")[0]) not in self._of_sources]
+            for names in (built, others)
         ]
         inner = below_output[0]
         shared: list[str] = []
@@ -578,6 +590,14 @@ class ModuleResolver:
         return [posixpath.join(source, inside[len(out) + 1 :]) for out, source in self._layout(home)[0] if inside.startswith(f"{out}/")]
 
     @repo_files.ts_import_lookup
+    def folders_near(self, file: str) -> frozenset[str]:
+        """The names of the folders beside a file, in its package and in the root."""
+        around = frozenset({"", posixpath.dirname(file), self.package_around(file)})
+        if around not in self._near:
+            self._near[around] = frozenset(posixpath.basename(folder) for base in around for folder in self._folders_in.get(base, ()))
+        return self._near[around]
+
+    @repo_files.ts_import_lookup
     def package_around(self, path: str) -> str:
         """The folder of the package that a file belongs to, "" for the root or when it belongs to none."""
         return next((home for home, _ in self._around(posixpath.dirname(path))), "")
@@ -591,11 +611,20 @@ def _agreed(answers: list[_Hit | None]) -> _Hit | None:
     return _Hit(hits[0].path, any(hit.guess for hit in hits))
 
 
+def by_whole_name(importing: str) -> bool:
+    """Whether a relative import finds a program ``bin/shop``, and before ``bin/shop.js``: so does Node (nodejs.org/api/modules.html,
+    LOAD_AS_FILE). TypeScript only adds endings (the reference for modules, "Extensionless relative paths"), and so never finds one.
+    *importing* has the ending of its language."""
+    return suffix(importing) in (".js", ".jsx", ".mjs", ".cjs")
+
+
 def relative_import(specifier: str, importing: str, files: Collection[str]) -> str | None:
-    """The file of *files* that a relative import means, as far as the paths alone say it."""
+    """The file of *files* that a relative import means, as far as the paths alone say it. *importing* has the ending of its language."""
     path = _join(posixpath.dirname(importing), specifier)
     if path is None:
         return None
+    if not suffix(path) and path in files and not _names_folder(specifier) and by_whole_name(importing):
+        return path
     return (None if _names_folder(specifier) else _source_at(path, files)) or _index_of(path, files)
 
 
@@ -605,13 +634,16 @@ def _names_folder(specifier: str) -> bool:
 
 
 def _source_at(path: str, files: Collection[str]) -> str | None:
-    """The source file a path means: a compiled file's source, the file itself, or the one with an extension added."""
+    """The source file a path means: a compiled file's source, the file itself, or the one with an extension added. A program without an
+    ending is none of them, see ``by_whole_name``."""
     for compiled, sources in _COMPILED.items():
         if path.endswith(compiled):
             stem = path[: -len(compiled)]
             if (hit := next((stem + s for s in sources if stem + s in files), None)) is not None:
                 return hit
-    return path if path in files else next((path + s for s in _SOURCE if path + s in files), None)
+    if path in files and suffix(path):
+        return path
+    return next((path + s for s in _SOURCE if path + s in files), None)
 
 
 def _index_of(folder: str, files: Collection[str]) -> str | None:

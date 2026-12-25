@@ -8,15 +8,17 @@ server (including its indexes and any in-flight calls) on a swap.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, GIVES_OUT
 from code_intel.db import GraphStore
 from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
 from code_intel.graph import places_at
+from code_intel.mcp.given_out import Given, names_given_out
 from code_intel.mcp.scope import SCOPE_VALUES, ScopeType
 
 logger = logging.getLogger(__name__)
@@ -197,6 +199,13 @@ class ServingGraph:
     def fields(self, name: str) -> list[str]:
         """The same for the nodes of `ASIDE_KINDS`, which no symbol index has."""
         return [node_id for node_id, kind in self._called(name) if kind in ASIDE_KINDS]
+
+    @functools.cached_property
+    def given_out(self) -> dict[str, list[Given]]:
+        """What the modules of Rust give out, by name; read once, when a path asks for it."""
+        metadata = self.columns[METADATA]
+        files = [metadata[i].as_py() or "" for i, kind in enumerate(self.columns[_KIND].to_pylist()) if kind == "File"]
+        return names_given_out([said for said in files if f'"{GIVES_OUT}"' in said])
 
     def _called(self, name: str) -> list[tuple[str, str]]:
         import pyarrow.compute as pc

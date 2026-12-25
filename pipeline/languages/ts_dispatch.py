@@ -14,7 +14,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
-from pipeline.ts_file_walker import is_ts_path
+from pipeline.ts_file_walker import is_ts
 from pipeline.ts_parser import is_declared
 
 #: A method takes the place of another for sure. That no other can is not known, which a link of 1.0 would say: an object literal fits, too.
@@ -27,7 +27,7 @@ def link_dispatch(graph: KnowledgeGraph) -> None:
     own: dict[str, dict[tuple[str, str | None], str]] = defaultdict(dict)
     for e in graph.get_edges(edge_type=EdgeType.DEFINES):
         node = graph.get_node(e.target_id)
-        if node is not None and node.kind == NodeKind.METHOD and node.metadata is not None and is_ts_path(node.file_path):
+        if node is not None and node.kind == NodeKind.METHOD and node.metadata is not None and is_ts(node):
             node.metadata.pop(DISPATCHES, None)
             if node.name != "constructor" and not node.metadata.get("is_static"):
                 own[e.source_id].setdefault((node.name, node.metadata.get("accessor")), node.id)

@@ -36,7 +36,7 @@ from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, LOADS, MAY_RUN, EdgeT
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
-from pipeline.api_client_mapper import place_requests
+from pipeline.api_client_mapper import ASKED_ANEW, place_requests, put_notes
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
@@ -50,7 +50,7 @@ from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
-from pipeline.ts_parser import is_hook_name
+from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
 from pipeline.ts_parser import unwrap_expression as _unwrap
 from pipeline.ts_recover import POSTFIX, marked, prefixed
 from pipeline.ts_recover import called as _called
@@ -1939,17 +1939,21 @@ class TsCallTracer:
         added += self._link_module_values()
         self._link_constructors()
         link_dispatch(self.graph)
-        self.given.finish()
+        again = self.given.finish()
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
         notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked}
         place_requests(self.graph, files, self.requests.found, notes)
+        for path in again:
+            for node in self.nodes_by_file[path]:
+                if node.kind == NodeKind.FILE:
+                    put_notes(node, {key: notes[key].get(path) for key in ASKED_ANEW})
         return added
 
     @overload
     def of_settings(self, path: str, question: Literal["package"], text: str) -> bool: ...
 
     @overload
-    def of_settings(self, path: str, question: Literal["places", "sources"], text: str) -> list[str]: ...
+    def of_settings(self, path: str, question: Literal["places", "sources", "folders"], text: str) -> list[str]: ...
 
     def of_settings(self, path: str, question: str, text: str) -> bool | list[str]:
         """An answer of the project's settings about a text in the file that is walked: noted, for an update to ask again."""
@@ -1959,18 +1963,27 @@ class TsCallTracer:
 
     def _walk(self, m: Module) -> _Walker:
         self.walked.add(m.path)
+        self.given.walked.add(m.path)
         walker = _Walker(self, m)
         walker.run()
         return walker
+
+    def walk_again(self, path: str) -> None:
+        """A file that this update leaves as it is, for what it gives to functions (:mod:`pipeline.languages.ts_given`). Its links are in
+        the graph already."""
+        m = self.module(path)
+        if m is not None:
+            self.given.exported(self._walk(m))
 
     def _built(self, key: tuple[str, str]) -> list[_Use]:
         """What the value of a module-level name is made with. The graph keeps that for symbols only, so a file that an
         update leaves as it is gets walked for its other names; its own links are in the graph already."""
         m = self.module(key[0]) if key[0] not in self.walked else None
         if m is not None:
-            reads, self.reads = self.reads, defaultdict(list)
+            reads, given = self.reads, self.given
+            self.reads, self.given = defaultdict(list), Given(self)
             self._walk(m)
-            self.reads = reads
+            self.reads, self.given = reads, given
         return self.built.get(key, [])
 
     def _link_module_values(self) -> int:
@@ -3591,12 +3604,16 @@ class _Walker:
             if (c.named_child_count or c.type in _READS) and c.type not in _NO_CALLS:
                 self.walk(c, depth + 1)
 
+    def handed(self, function: Any) -> str | None:
+        """The symbol of a function that a call gets with a text, ``app.get("/x", (c) => ...)``."""
+        return self.m.handed.get((function.start_point.row + 1, function.start_point.column))
+
     def symbol_of(self, function: Any) -> str | None:
         """The graph node of a function: a declaration, a method, the variable or field that holds it, or the call that gets it."""
-        if function.parent is not None and function.parent.type == "arguments":
-            return self.m.handed.get((function.start_point.row + 1, function.start_point.column))
+        if (handed := self.handed(function)) is not None:
+            return handed
         named = function
-        while named is not None and named.type in _UNNAMED:
+        while named is not None and (named.type in _UNNAMED or named.type == "arguments" or handed_back(named) is not None):
             named = named.parent
         if named is None:
             return None
@@ -3605,11 +3622,24 @@ class _Walker:
         name = named.child_by_field_name("name")
         return self.functions_at.get((named.start_point[0] + 1, member_key(name))) if name is not None else None  # also ``"on-save"() {}``
 
+    def computed_name(self, node: Any, depth: int) -> None:
+        """``[key(1)]() {}``: the name of a method is worked out when its class or object is made, so what it calls belongs to that."""
+        name = node.child_by_field_name("name")
+        if name is None or name.type != "computed_property_name":
+            return
+        made = self.cls() if node.parent.type == "class_body" else None
+        holders = [made.node_id] if made is not None and made.node_id is not None else []
+        self.holders += holders
+        self.walk(name, depth + 1)
+        if holders:
+            self.holders.pop()
+
     def function(self, node: Any, depth: int) -> None:
+        self.computed_name(node, depth)
         holder = self.symbol_of(node)
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
-            if in_a_symbol and node.parent.type == "arguments":  # ``app.get("/x", (c) => ...)`` in a function: that hands it on
+            if in_a_symbol and self.handed(node) is not None:  # ``app.get("/x", (c) => ...)`` in a function: that hands it on
                 self.hand_on(node, holder)
             self.holders.append(holder)
         try:
@@ -4265,6 +4295,8 @@ class _Walker:
         fn = self.callee(call)
         if fn is None:
             return None
+        if (function := handed_back(call)) is not None:
+            return self.infer(function, depth + 1)
         args = _arguments(call)
         if fn.type == "import":
             specifier = _fixed_text(args[0]) if args else None
@@ -4563,7 +4595,7 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     finally:
         PARSED.clear()  # trees are only shared within one build
         TsCallTracer.is_shadowed.cache_clear()  # they hold the trees, too
-        for kept in (_parameters, _type_parameter, _type_parameters_in):
+        for kept in (_parameters, _type_parameter, _type_parameters_in, names_from_react):
             kept.cache_clear()
         from pipeline import ts_import_resolver as tsr
 

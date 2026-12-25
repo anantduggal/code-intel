@@ -48,6 +48,10 @@ if TYPE_CHECKING:
 
 P = ParamSpec("P")
 R = TypeVar("R")
+#: Gets a line for who asks.
+Tell = Callable[[str], None]
+#: Gets what a look at the disk found, where nothing moved.
+Saw = Callable[[Seen], None]
 
 #: Marks a command that answers from a graph (:func:`from_the_code_as_it_is`).
 ASKS = "asks_the_code_as_it_is"
@@ -94,8 +98,8 @@ def up_to_date(
     repo: str | Path | None = None,
     *,
     apart: bool = False,
-    tell: Callable[[str], None] = _on_stderr,
-    saw: Callable[[Seen], None] = lambda seen: None,
+    tell: Tell = _on_stderr,
+    saw: Saw = lambda seen: None,
 ) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
@@ -150,7 +154,7 @@ def up_to_date(
             status = worktree_status(root)
 
 
-def _nothing_moved(db: Path, repo: str | Path | None, tell: Callable[[str], None], saw: Callable[[Seen], None]) -> bool:
+def _nothing_moved(db: Path, repo: str | Path | None, tell: Tell, saw: Saw) -> bool:
     """Whether the last answer from the graph fits the code still. Who asks hears again what it lacks."""
     current = RevisionStore(state_of(db)).current()
     seen = as_noted(current.path, repo) if current is not None else None

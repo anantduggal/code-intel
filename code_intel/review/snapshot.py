@@ -43,7 +43,7 @@ from pipeline import checker
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.repo_files import RepoReads, noted, noting_reads
-from pipeline.scan import leads_out
+from pipeline.scan import hidden_among, leads_out
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
@@ -248,6 +248,7 @@ def laid_out(snap: Snapshot) -> Path:
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
     """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
     TS/JS at its real paths, as ``code-intel build --repo`` builds it."""
+    from code_intel.review.link_order import in_order
     from pipeline.api_client_mapper import match_api_calls
     from pipeline.dead_code import detect_dead_code
     from pipeline.entry_points import detect_entry_points
@@ -262,6 +263,7 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     graph = analyze_heritage(graph, symtab, root)
     graph = analyze_types(graph, symtab, root)
     release_build_trees()
+    in_order(graph)  # as an update ends, so that both name the same first users
     graph = detect_dead_code(graph, root)
     return graph
 
@@ -300,7 +302,7 @@ def _plans(
 #: share one cached build of the same tree: a paired comparison of a review change costs no second build.
 _GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/repo_config.py",
                "code_intel/models.py", "code_intel/constants.py", "code_intel/review/snapshot.py",
-               "code_intel/review/refresh.py", "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
+               "code_intel/review/link_order.py", "code_intel/review/refresh.py", "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
 
 
 def _code_version() -> str:
@@ -620,10 +622,12 @@ def hidden_files(repo: Path) -> frozenset[str]:
     """The files whose changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``), as people do with a
     password or a setting of their own in a file of the project. No part of the change, and nobody is shown it: a review of open edits
     takes what git holds of them. Every reader of the working tree asks here."""
-    said = git(repo, "ls-files", "-v", "-z", binary=True)  # as bytes: a name can hold a carriage return
+    # as bytes: a name can hold a carriage return. A folder that belongs to another user, as in a container, git does not read without a
+    # setting, since the repository's own settings could start a program. This reads the index alone, and starts none
+    said = git(repo, "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "ls-files", "-v", "-z", binary=True)
     rows = os.fsdecode(said if isinstance(said, bytes) else said.encode()).split("\0")
-    # S is skip-worktree, a small letter assume unchanged. One that a sparse checkout leaves out is not on the disk
-    return frozenset(row[2:] for row in rows if (row[:1] == "S" or row[:1].islower()) and (repo / row[2:]).is_file())
+    # one that a sparse checkout leaves out is not on the disk
+    return frozenset(name for name in hidden_among(rows) if (repo / name).is_file())
 
 
 def working_files(repo: Path) -> WorkingFiles:

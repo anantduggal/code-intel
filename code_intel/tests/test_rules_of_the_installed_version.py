@@ -122,6 +122,24 @@ def test_who_uses_it_has_one_rule_that_asks_one_tool_once() -> None:
     assert "every other line in the files that names X" in rule and "no second tool" in rule
 
 
+def test_nothing_that_an_agent_reads_orders_a_second_look_at_the_names_of_an_answer(repo: Repo) -> None:
+    """`impact` has followed every name that it lists. A rule or a procedure that has each of them looked up again costs a turn a name."""
+    _run(repo, "setup", "--skills")
+    read = {str(path): path.read_text() for path in repo.path.rglob("*") if path.suffix in (".md", ".mdc")}
+    read |= {name: CliRunner().invoke(cli, ["skill", name]).output for name in skills.INDEX}
+    read["the rules"] = said = rules(["search", "callers", "impact", "context", "sql"])
+    one, look = r"\b(every|each|all)( the)? (level-\d )?(level|caller|user|name)s?\b", r"`(code-intel )?(sites|callers|impact)\b"
+    again = re.compile(rf"{one}[^.]*{look} on|{look}[^.]*on {one}|answer lists callers", re.I)
+    for where, text in read.items():
+        assert not again.search(text), (where, again.search(text))
+        for forbidden in re.findall(r"never look up[^.]*", text, re.I):
+            assert "`impact`" in forbidden, (where, forbidden)  # `sites` and `callers` list direct users: the next step has to be asked for
+    assert all("Never look up the names in an answer of `impact` again" in read[name] for name in skills.INDEX)
+    assert (
+        "`impact` on X, once" in said and "no call and no Grep for those names" in said and '"Whole" means that no user is missing' in said
+    )
+
+
 def test_the_review_rule_starts_from_code_intels_review_context_and_asks_for_citations() -> None:
     review = rules(["search", "callers", "impact", "context", "sql"])
     assert "**Reviewing a change" in review and "`impact` on each changed symbol" in review and "UNVERIFIED" in review

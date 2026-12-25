@@ -15,10 +15,12 @@ from mcp.server.fastmcp import FastMCP
 
 from code_intel.agent.setup import leads_out
 from code_intel.db import GraphStore
+from code_intel.for_others import for_others
 from code_intel.synthesis.assembler import assemble_context
 from code_intel.synthesis.index import FEATURES_DIR, FeatureIndex
 from code_intel.synthesis.store import FeatureStore, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, synthesize_feature
+from pipeline.fingerprint import resolve_repo_root
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,8 @@ def register_synthesize_tool(mcp: FastMCP, adapter: GraphStore) -> None:
         repo_path = Path.cwd()
 
         try:
-            ctx = assemble_context(adapter, intent_store, repo_path, scope)
+            with for_others(resolve_repo_root(adapter.path), adapter.path, "the model is asked") as handed, handed.graph(adapter) as own:
+                ctx = assemble_context(own, intent_store, repo_path, scope)
         except Exception:
             logger.exception("Context assembly failed")
             return f"Error: Failed to assemble context for scope '{scope}'. Check git repository and scope format."

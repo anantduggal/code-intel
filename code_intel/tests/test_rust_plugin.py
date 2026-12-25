@@ -681,7 +681,8 @@ def test_whoever_builds_a_type_or_takes_it_apart_uses_it(tmp_path: Path) -> None
     uses = [e for e in load_graph(db.parent).iter_edges() if e.type == EdgeType.USES_TYPE]
     found = {(line, e.target_id.split(":")[1].split(".")[-1], "built" if line in e.metadata.get("built", ()) else "apart")
              for e in uses for line in (at[0] for at in e.metadata.get("places") or [[e.metadata["source_line"]]])}
-    assert found == {(n, m[1], m[2]) for n, m in marked.items()}
+    twice = {(n, "Leaf#2", m[2]) for n, m in marked.items() if m[1] == "Leaf"}  # it stands under `cfg(more)`, too
+    assert found == {(n, m[1], m[2]) for n, m in marked.items()} | twice
 
 
 @pytest.mark.parametrize("asked", ["matches!(helper::<u16, u8>(x), Some(1))", "matches!(x, n if helper::<u8, u8>(n).is_some())", "matches!((x, helper::<u8, u8>(x)), (1, _))"])

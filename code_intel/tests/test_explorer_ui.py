@@ -199,12 +199,14 @@ def test_changes_overlay_is_the_diff_impact_tools_answer(db, monkeypatch):
     from code_intel.explorer.changes import changes_payload
     from code_intel.mcp.tools.diff_impact import format_diff_impact
 
+    def as_it_is(db: Path, *_: object, **__: object) -> Path:
+        return resolve_graph(db)  # the graph is made by hand, of no code
+
     root = db.parent.parent
-    monkeypatch.setattr("code_intel.mcp.graph_state.up_to_date", lambda db, *_, **__: resolve_graph(db))  # made by hand, of no code
     env = _git_repo_with_a_change(root)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", env["GIT_CONFIG_GLOBAL"])
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+    with TestClient(create_serve_app(db, now=as_it_is), base_url=LOCAL) as client:
         payload = _payload(client, "changes", {"ref": "", "max_depth": 3})
         bad = _payload(client, "changes", {"ref": "--output=/tmp/x"})
     assert payload["status"] == "ok" and payload["files"] == ["shop/orders.py"]
@@ -225,7 +227,7 @@ def test_changes_overlay_is_the_diff_impact_tools_answer(db, monkeypatch):
     # A graph stored outside its repo diffs the repo it is served for, as the MCP tools do (resolve_repo_root).
     elsewhere = db.parent.parent.parent / "graphs"
     shutil.copytree(db.parent, elsewhere / ".code-intel")
-    with TestClient(create_serve_app(elsewhere / ".code-intel" / db.name, repo_path=root), base_url=LOCAL) as client:
+    with TestClient(create_serve_app(elsewhere / ".code-intel" / db.name, repo_path=root, now=as_it_is), base_url=LOCAL) as client:
         moved = _payload(client, "changes", {"ref": "", "max_depth": 3})
     assert moved["files"] == ["shop/orders.py"] and moved["counts"] == payload["counts"]
 

@@ -1,0 +1,1 @@
+A call in the computed name of a method, `[key("open")]() {}`, has a CALLS link: from the class, or from what is around the object.

@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Security
+- **What you hide from git is left out where code-intel hands something on.** You can edit a file and tell git not to see the edit (`git
+  update-index --skip-worktree` or `--assume-unchanged`), a password for example. The graph has that edit, for you and your own agent. These
+  took it from there and handed it on: the pages of `code-intel docs` (docstrings, names of functions, counts of callers), the report of
+  `code-intel pr` (names and lines of functions that call what changed), what `code-intel synthesize` asks a model, the comments and the names
+  of functions that `build --enrich` uploads to Pinecone, the texts of all symbols that a build sends to Google when `GCP_CREDENTIALS_JSON` or
+  `GOOGLE_CREDENTIALS_JSON` is set, and `code-intel serve` for other machines (`--host`, `--allowed-host`). `docs` and `pr` did so in plain
+  use, the others with a key or such an option. Now they work from git's version of the file, on a second graph that is made for that run. A
+  build with `--enrich` also takes back the comments of such an edit that it uploaded before, and `docs` drops an old summary of a page that
+  covers such a file.
+  One way is still open: beside a language whose update takes long (Rust, for example) a question can take a hidden change of a settings file such
+  as `pyproject.toml` into the graph without a note of it, and then the name of a script in it, say, is still handed on.
+  If a password stood in such an edit: change it, run `code-intel docs` again, and look through the pages, reports and summaries that you have
+  already committed or posted. Nothing can take those back for you.
 - **`code-intel review` sends no change that you hide from git in the folders that you name either, or behind a link.** It still read the
   file from the disk where it lies in packages of your project (`--site-packages`, `CODE_INTEL_SITE_PACKAGES`, a `.venv` that is
   tracked), where a link leads to it, one in a `--docs-root` folder or in the project, a new one too, and on a Mac where you type its
@@ -92,6 +105,15 @@
   build again.
 
 ### Added
+- **Python: a call on what a property gives has a link, also without a written type.** `shop.cart.total()` leads to `Cart.total` when the
+  property `cart` returns a `Cart()`, a field that holds one, or what another property gives. Existing graphs are rebuilt once.
+- **Rust: what stands in a macro call is read as the items that it is.** `cfg_fs! { pub mod fs; }`, `cfg_if! { if #[cfg(unix)] { .. } else { .. } }`,
+  `pin_project! { pub struct Take<T> { .. } }` and `lazy_static! { static ref TABLE: T = make(); }` were a bag of words: no symbol, no caller, and the
+  file of such a `mod` stood in no module. In tokio that hid more than half of all calls. A function that only a macro gets is suspected at most,
+  never told dead.
+- **A JavaScript or TypeScript program without a file ending is in the graph.** A command such as `bin/www` that begins with `#!/usr/bin/env node` was left out: nobody
+  called what it calls, and a review that saw a function removed did not say that the command still uses it. Its first line now says how it is read, with `node`, `deno`,
+  `bun`, `tsx`, `ts-node` or `zx`, also behind `npx`, `npm exec`, `pnpm exec`, `yarn` or `bunx`. Existing graphs are rebuilt once.
 - **Python: who reads and who sets `router = APIRouter()`.** Only a name in capitals at the top of a file was known, so `callers router` found
   nothing, though each route of the file is made with it. Every name that a statement at the top of a file sets is there now, with who reads
   it and who sets it, to what, also through an import under another name. As a field, it is found by its name, `router` or
@@ -355,6 +377,45 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The docs say what a review shows.** `docs/review.md` promised the changed symbols by callers and the tests that reach the change below the
+  findings of `code-intel review`. No command printed them. It says now that the issues stand there, worst first.
+- **An update knows the first override of a TypeScript method when it comes, or goes, in another file.** The method that is overridden is marked for it,
+  and its file was not touched, so the mark kept a path that nothing has, or stayed when the override was gone, until the next whole build.
+- **Python: a function that a package gives under another name has its callers.** With `from ._impl import _load as load` in a package,
+  `from pkg import load` and then `load()` had no link: `callers _load` left the caller out, and `_load` could be called dead. The same for a
+  class, as a type and as a base class.
+- **A call in the computed name of a method has its caller.** `class Shop { [key("open")]() {} }` and the same in an object: nobody called `key`.
+  A test found it that puts every kind of TypeScript and JavaScript into every other one, and holds that the build ends and each call has a caller.
+  Existing graphs are rebuilt once.
+- **Python: fewer wrong links under a decorator of your own.** After `@swap def make() -> Cart`, where `swap` returns a function that gives something else, the calls
+  on `make()` went to `Cart` as certain. They are possible links now, unless the text of the decorator shows that it hands on what `make` gives:
+  it returns the function itself, or one that returns `f(...)`.
+- **Python: a call on what a task or `asyncio.gather` gives is linked.** After `user, page = await asyncio.gather(get_user(), get_page())`, calls on `user`
+  and `page` had no link, nor had those on the result of `asyncio.create_task`, `ensure_future`, `shield` and `wait_for`, awaited or by `.result()`.
+- **Python: a parameter that is assigned again has its new type.** After `timeout = Timeout(timeout)` or `if isinstance(url, str): url = URL(url)`,
+  calls on the name went to the type that the function's signature says, or had no link. Now each place takes the assignment that reaches it. Where
+  only some runs come through one, both links are possible. The same holds for `self.url = url` and for what the function returns. Of a list or a dict
+  that is made anew (`items = [*items, Item()]`), what the code puts in it counts, and the written type for the rest.
+- **The first file in a folder that a package loads is in use at once.** With `new Umzug({ migrations: { glob: "migrations/*.ts" } })` written first
+  and `migrations/one.ts` added later, in a new folder, `code-intel build --incremental` called the migration dead until the next whole build.
+  - Your next build builds the graph once in full.
+- **Rust: a method that `unix.rs` and `windows.rs` each write for one type has its callers in both files.** The first file's had all the calls, those from inside the
+  second file, too, and the second file's was told dead. A type that stands twice, once for each system, is
+  one type to who reads and who sets its fields, and a use under a `cfg` leads only to the one that is built with it.
+- **C: a macro that its header takes back again no longer hides a function.** After `#define fetch other`, `#undef fetch` and a function
+  `fetch` in one header, a call of `fetch` led to the macro.
+- **A review names the same first users of a function, whichever way its graph was made.** Of many users a review shows the first ones. After an edit it brings the
+  graph up to date, and there some links stood elsewhere than in a graph that is built whole: in Python the calls into a file that is loaded by its path and those on a
+  value without a type, in TypeScript the bases, the fields and who hands a function on. So it could name other users for the same commit. Both have one order now. No
+  link was missing or wrong.
+- **A file that a package loads by its path is no longer called dead after an edit in another file.** One file says `migrator("migrations/*.ts")`,
+  another one has the function, `migrator(dir)`, that gives the path to a package: `new Umzug({ migrations: { glob: dir } })`. When an edit made
+  that function begin to give it on, `code-intel build --incremental` did not look at who calls it, and the migrations stood there as dead until
+  the next whole build. A function that gives it on through a third file is followed as well.
+  - Your next build builds the graph once in full.
+- **A Rust symbol is found by the path that its crate gives it out under.** `callers` with `axum::Router`, which is written in `axum::routing` and given out by a
+  `pub use`, said "No symbol named", to an agent as in the terminal. The path is followed as the compiler does it: through `pub use inner::total as sum`,
+  `pub use inner as api`, `pub use inner::*`, through other crates of the workspace and a crate that `Cargo.toml` renames. `State::Open` finds its enum.
 - **A long TypeScript or JavaScript file builds in a time that grows with its length.** Five things were gone through anew for each thing in a file:
   its symbols for each value that a function gives back, its declarations for each function that is asked for, its symbols for each call outside
   of a function, a list for each place that fills or reads it, and the names of a long `export { ... }`. A project with a copy of TypeScript's own
@@ -1408,6 +1469,18 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A review reads a file once for a removed name, however many lines have it.** Since programs without a file ending are in the graph, it
+  went through the whole file again for each line that it asked about. The answers are the same.
+- **An edit of something that a Python file lists in `__all__` is quicker to be in the answers.** An update took such an edit for one of every name
+  in the list, so a package with a long list had all its users read again. In pytest one more class in `__all__` read 143 other files again.
+  - Your next build builds the graph once in full.
+- **Your agent asks `impact` once.** The rules and the procedures told it to look up each name of the answer again, with `sites` or `callers`.
+  `impact` has followed these names, and it says what is left to read: lines that no link explains, settings and scripts, and places that hand
+  a function on as a value. The procedure says what to do with each. Where the answer is not whole only because a file outside the graph has the
+  name, though in no line that can use it, it says so and names the file.
+- **A function in React's `useCallback` is a symbol, as the same function without it.** `const save = useCallback(() => …, [])` and
+  `return { get: useCallback(async (url) => …, []) }` had none, so nobody could see who calls `save`, and a page that takes `get` out of a hook had
+  no link to it. Your next build builds the graph once in full.
 - **The second question to a running server is faster than the first.** `callers`, `impact` and `sites` did the same work for each question: they read the
   graph's list of files and words, and took the stamp of every file a second time. A server now keeps what it read from a graph until the next one is
   there, and takes each file's stamp once for a question. `impact` no longer opens a file where the graph has a link for each place of the name. An edit,

@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, AnyStr, NamedTuple, Protocol
 from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
 from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, stands_at
-from pipeline.languages.of_file import is_python_text, suffix
+from pipeline.languages.of_file import as_file_says, as_text_says, is_python_text, suffix
 from pipeline.scan import leads_out
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 
@@ -127,8 +127,8 @@ def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None)
         if source is None:
             out.extend(_in_big_file(root, rel, functools.partial(_first_on_each_line, spelled, pattern)))
         elif any(name in source for name in spelled):  # most files hold none: they are not decoded
-            also = also_in_a_name(rel)
             text = source.decode("utf-8", errors="replace")
+            also = also_in_a_name(as_text_says(rel, text))
             out.extend(_in_text(rel, text, ((at, name) for name in names for at in _words(text, name, also))))
     return out
 
@@ -529,7 +529,7 @@ def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) ->
             view = None
         if view is not None:
             return view
-    ext = os.path.splitext(path)[1]
+    ext = suffix(as_file_says(root, path))
     return LineView(_QUOTES[ext], def_starts, ext in _SLASH_COMMENTS, root / path)
 
 
@@ -612,9 +612,9 @@ class LineView:
         tree = _tree(self.source, self._extension) if self._extension in _TS_EXTENSIONS else None
         return home_of(tree, self.source, first, last, name) if tree is not None else None
 
-    @property
+    @functools.cached_property
     def _extension(self) -> str:
-        return self.file.suffix if self.file is not None else ""
+        return (self.file.suffix or suffix(as_text_says(self.file.name, self.source))) if self.file is not None else ""
 
 
 @dataclass

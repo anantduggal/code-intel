@@ -9,7 +9,8 @@ an overrun body really ends, a header's include guard, or whether an `#if` tests
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from bisect import bisect_right
+from collections.abc import Callable, Iterator
 from itertools import islice, pairwise
 
 # code a scan or a rewrite must not touch: comments, string and character literals, preprocessor lines
@@ -207,3 +208,39 @@ class _CplusplusBranches:
         elif self.skip_at == self.depth:  # #else / #elif of the C++ branch: back to C
             self.skip_at = None
         return False
+
+
+_CONDITIONS = re.compile(rb"(?m)^[ \t]*#[ \t]*(?:(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b|undef[ \t]+(\w+))")
+
+
+def taken_back(src: bytes) -> Callable[[str, int], int | None]:
+    """Asks for the line, from 1, on which a macro defined at a byte of the file is taken back with ``#undef``, None where it stays. An
+    ``#undef`` under a condition that the definition does not stand under may not run, so it takes nothing back."""
+    branches: list[tuple[int, int]] = []  # the open conditions: where each begins, and which branch of it this is
+    at: list[int] = [0]
+    around: list[tuple[tuple[int, int], ...]] = [()]  # the conditions from each byte of ``at`` on
+    # name -> of each ``#undef`` of it the byte, the line, and the conditions around it
+    undone: dict[bytes, list[tuple[int, int, tuple[tuple[int, int], ...]]]] = {}
+    line, counted = 1, 0  # the lines are counted once, from one ``#undef`` to the next
+    for found in _CONDITIONS.finditer(src):
+        word, name = found.group(1), found.group(2)
+        if name is not None:
+            line, counted = line + src.count(b"\n", counted, found.start()), found.start()
+            undone.setdefault(name, []).append((counted, line, tuple(branches)))
+            continue
+        if word.startswith(b"if"):
+            branches.append((found.start(), 0))
+        elif branches and word == b"endif":
+            branches.pop()
+        elif branches:
+            branches[-1] = (branches[-1][0], branches[-1][1] + 1)
+        at.append(found.start())
+        around.append(tuple(branches))
+
+    def line_of(name: str, defined: int) -> int | None:
+        here = around[bisect_right(at, defined) - 1]
+        found = undone.get(name.encode(), [])
+        later = range(bisect_right(found, defined, key=lambda one: one[0]), len(found))
+        return next((found[i][1] for i in later if here[: len(found[i][2])] == found[i][2]), None)
+
+    return line_of

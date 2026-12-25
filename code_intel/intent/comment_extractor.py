@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from tree_sitter import Language, Parser
 from code_intel.db import GraphStore
 from code_intel.intent.models import IntentRecord
 from code_intel.intent.store import IntentStore
+from code_intel.repo_top import has_commit
 from pipeline.scan import read_file
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,32 @@ def extract_comments(
 
     logger.info("Processing %d files for inline comments", len(file_paths))
 
+    records = _records(repo_path, adapter, file_paths)
+    if not records:
+        logger.info("No non-trivial comments to upsert")
+        return 0
+
+    total = store.upsert_batch(records)
+    logger.info("Upserted %d intent records from inline comments", total)
+    return total
+
+
+def take_back_hidden(
+    hidden: Iterable[str], on_disk: tuple[Path, GraphStore], as_git_holds: tuple[Path, GraphStore], store: IntentStore
+) -> None:
+    """Of each of the *hidden* files, which have an edit that the user hides from git, delete the comments that only the edit has: an earlier
+    upload read them from the disk. All projects share the index, and another one can say the same in a file by the same path: its record
+    names a commit that is not here."""
+
+    def of_this_project(commit: str) -> bool:
+        return not commit.strip("0") or has_commit(on_disk[0], commit)  # zeros: git's word for a line that is in no commit
+
+    for file in sorted(f for f in hidden if f.endswith(".py")):
+        now, public = ({record.content for record in _records(*side, [file])} for side in (on_disk, as_git_holds))
+        store.delete_saying(f"comment:{file}:", now - public, of_this_project)
+
+
+def _records(repo_path: Path, adapter: GraphStore, file_paths: Iterable[str]) -> list[IntentRecord]:
     records: list[IntentRecord] = []
     for file_path in file_paths:
         raw_comments = _extract_file_comments(file_path, repo_path)
@@ -117,13 +145,7 @@ def extract_comments(
             )
             records.append(record)
 
-    if not records:
-        logger.info("No non-trivial comments to upsert")
-        return 0
-
-    total = store.upsert_batch(records)
-    logger.info("Upserted %d intent records from inline comments", total)
-    return total
+    return records
 
 
 def _get_python_files_from_graph(adapter: GraphStore) -> list[str]:
