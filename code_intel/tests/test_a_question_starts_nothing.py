@@ -22,8 +22,7 @@ from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.pr.diff import run_git_diff
 from code_intel.review.linemap import git_diff
 from code_intel.review.llm import diff_text
-from code_intel.review.refresh import _changed
-from code_intel.review.snapshot import WORKTREE
+from code_intel.review.snapshot import WORKTREE, differing
 from code_intel.tests.differential import Repo, load
 
 CALLS = "from shop.tax import rate\n\n\ndef total():\n    return rate()\n"
@@ -102,7 +101,7 @@ DIFFS: dict[str, Callable[[Path], object]] = {
     "a report on a pull request": lambda root: run_git_diff(str(root), None),
     "the lines of a review": lambda root: [file.new_path for file in git_diff(root, "HEAD", WORKTREE).files],
     "the text for a model": lambda root: diff_text(root, "HEAD", WORKTREE),
-    "the graph of a review": lambda root: _changed(root, "HEAD", WORKTREE),
+    "the graph of a review": lambda root: differing(root, "HEAD", WORKTREE),
 }
 
 

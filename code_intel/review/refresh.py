@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from copy import copy
 from pathlib import Path
 
@@ -21,7 +21,7 @@ from code_intel.freshness.refresh import (
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from code_intel.review.link_order import in_order, languages_done_whole
-from code_intel.review.snapshot import WORKTREE, _plans, diff_of_open_files, git
+from code_intel.review.snapshot import _plans
 from pipeline.build import POST_CALLS
 from pipeline.build_memory import build_collection_interval
 from pipeline.dead_code import detect_dead_code
@@ -42,15 +42,8 @@ _RULES = {".code-intel.toml", ".gitattributes"}  # what is read, and what git ar
 MAX_CHANGED_FILES = 500  # with more, the head's graph is built from nothing
 
 
-def _changed(repo: Path, before: str, after: str) -> set[str]:
-    # Both sides of a rename matter. Never run Git under the exported scratch tree.
-    args = ("--name-only", "--no-renames", "-z", before)
-    names = diff_of_open_files(repo, *args, "--") if after == WORKTREE else str(git(repo, "diff", *args, after, "--"))
-    return set(names.split("\0")) - {""}
-
-
 def _inputs(
-    root: Path, graph: KnowledgeGraph, notes: RepoReads, paths: set[str], files: list[str], ts: TsSource, disabled: set[str]
+    root: Path, graph: KnowledgeGraph, notes: RepoReads, paths: Set[str], files: list[str], ts: TsSource, disabled: set[str]
 ) -> tuple[ChangedFileSet, ChangedFileSet, bool, bool, DoneWhole] | Fallback:
     """The changed Python files, the changed TypeScript and JavaScript, whether a file changed that says where the imports of
     these lead, or one that the search for routes read, and the other languages that the change makes the update do whole."""
@@ -153,12 +146,10 @@ def _naming(graph: KnowledgeGraph, root: Path, names: frozenset[str]) -> set[str
 @noting_reads
 @with_parse_session
 def update(
-    repo: Path, before: str, after: str, base: KnowledgeGraph, notes: RepoReads, root: Path, files: list[str], log: Callable[[str], None]
+    paths: Set[str], base: KnowledgeGraph, notes: RepoReads, root: Path, files: list[str], log: Callable[[str], None]
 ) -> KnowledgeGraph | Fallback:
-    """Use the CLI's source invalidation, never its storage normalization or search stages."""
-    paths = _changed(repo, before, after)
-    if after == WORKTREE:
-        paths.update(str(git(repo, "ls-files", "--others", "--exclude-standard", "-z")).split("\0"))
+    """The graph of the *files* under *root*, from *base*, of which the *paths* differ. Use the CLI's source invalidation, never its
+    storage normalization or search stages."""
     ts, _ = _plans(root, files, log)
     disabled = disabled_languages(ts.scan, {p.id for p in load_plugins()})
     delta = _inputs(root, base, notes, paths, files, ts, disabled)

@@ -46,7 +46,7 @@ from code_intel.constants import (
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, dispatched_calls, of_its_file, outranks
+from code_intel.graph import KnowledgeGraph, dispatched_calls, each_call, of_its_file, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
@@ -323,10 +323,10 @@ def trace_calls(
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
-    stored = [(edge, own) for edge in graph.get_edges(edge_type=EdgeType.CALLS) if (own := of_its_file(edge)) is not edge]
+    stored = [(edge, own) for edge in graph.get_edges(edge_type=EdgeType.CALLS) if (own := of_its_file(edge)) != [edge]]
     graph.remove_edges([edge for edge, _ in stored])
-    for own in (own for _, own in stored if own is not None):
-        graph.add_edge(own)
+    for call in (call for _, own in stored for call in own):
+        graph.add_edge(call)
     link_loads(graph, repo_path, changed_files, classes.fixture)
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
@@ -899,7 +899,7 @@ def _add_override_dispatch(
         return descendants[class_id]
 
     added: list[Edge] = []
-    direct = [e for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for e in graph.get_edges(edge_type=kind)]
+    direct = [call for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for e in graph.get_edges(edge_type=kind) for call in each_call(e)]
     # with the place: two calls on one line are two, and a call that leads to an override by itself needs no second link to it
     seen_edges: set[tuple[str, str, int, tuple[int, ...]]] = {
         (e.source_id, e.target_id, e.metadata["call_line"], tuple(e.metadata.get("call_at") or ()))
@@ -917,9 +917,9 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges or _is_typing_only(graph, override):
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places", "dispatched")}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target, derived=True)
-            if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
+            if len(places := meta.get("places") or ()) > 1:
                 extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=kind, confidence=MAY_RUN, metadata=extra))
 
@@ -929,7 +929,7 @@ def _add_override_dispatch(
         return (class_id, member) in class_method_index or any(member in (kept.get(key) or ()) for key in ("attr_types", "fields"))
 
     for edge in direct:
-        for call in dispatched_calls(edge.metadata or {}):
+        for call in dispatched_calls(edge):
             reach(edge.source_id, edge.target_id, call["dispatch_from"], dict(call), edge.type)
     for file_node in graph.iter_nodes():
         for caller, target, origin, members, meta in (file_node.metadata or {}).get(_MADE_UNLESS, ()):
@@ -955,7 +955,7 @@ def is_derived_again(edge: Edge) -> bool:
     """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`,
     :func:`link_used_values`), and it stands for no
     link of the file itself, so that the file it starts in need not be read for it."""
-    return of_its_file(edge) is None
+    return not of_its_file(edge)
 
 
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:

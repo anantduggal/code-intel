@@ -3,13 +3,15 @@
 `code-intel review` reviews a change with the code graph. It builds the graph of both sides of the diff in memory
 (cached by git tree) and compares them, so every finding is a fact about the code with `path:line` evidence,
 including the call sites in files the change never touched. It needs no graph database: it reads both commits from
-git. An exact cache hit reuses that tree. For a missing base, review looks for the nearest cached ancestor.
+git. An exact cache hit reuses that tree. For a missing base, review starts from the graph that the fewest files differ
+from, of all that are kept for the repository: those of earlier reviews, and those of `code-intel build` and of the
+questions since, on any branch and with uncommitted edits, too. Only the files that differ are read again.
 For a missing head, it applies the diff to a private copy of the base, even with `--no-cache`.
 
 Run `code-intel review main...HEAD --no-model --verbose` to see which trees were reused or refreshed
 and why a full build was needed. Review can refresh edits in every language: Python and TypeScript by file, any other by
-reading all files of that language again. A missing compatible ancestor, a configuration change or a large edit can still
-require a full build.
+reading all files of that language again. Where no graph of the same version and settings is kept, or after a configuration
+change or a large edit, a full build is still needed.
 `CODE_INTEL_REVIEW_AT_ONCE=1` opts into independent workers for distinct commits. This can use the
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 

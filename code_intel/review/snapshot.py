@@ -13,6 +13,7 @@ has no folder: its lines are read from git, unless git writes a file otherwise t
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -25,8 +26,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Set
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
@@ -370,9 +370,12 @@ class _Kept(NamedTuple):
 
 @dataclass(frozen=True)
 class _Seed:
-    sha: str
+    """A graph to start from."""
+
+    name: str
     graph: KnowledgeGraph
     asked: RepoReads
+    differ: Set[str]  # the files that are not as it read them
 
 
 class Side(NamedTuple):
@@ -407,7 +410,9 @@ class SnapshotBuilder:
         self.close()
 
     def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
-        source = _Seed(seed.sha, seed.graph, seed.asked) if seed is not None and seed.sha != WORKTREE else None
+        source = None
+        if seed is not None and seed.sha != WORKTREE:
+            source = _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, ref if ref == WORKTREE else resolve_ref(self.repo, ref)))
         if ref == WORKTREE:
             files = sorted(set(tracked_worktree(self.repo)))
             hidden = hidden_files(self.repo)
@@ -517,7 +522,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         written = extract(repo, sha, root)
     files = [f for f in held if (root / f).is_file()]  # export-ignore'd files are absent
     if kept is None:
-        source = seed or (_nearest(repo, sha, path.parent, version) if path is not None else None)
+        source = seed or (_nearest(repo, sha, path.parent, version, root, files) if path is not None else None)
         graph, asked = _derive(repo, sha, root, files, source, log)
         as_held = files if all(written.get(f) == held[f] for f in files) else None
         kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
@@ -545,44 +550,51 @@ def _load(path: Path, repo: Path) -> _Kept | None:
     return None
 
 
-def _ancestors(repo: Path, sha: str) -> Iterator[tuple[str, str]]:
-    """Nearest by parent hops, first parent on ties. Commit dates need not follow ancestry."""
-    history = str(git(repo, "log", "--format=%H %T %P", sha, "--"))
-    rows = {key: (tree, parents) for key, tree, *parents in map(str.split, history.splitlines())}
-    pending = deque([sha])
-    seen = {sha}
-    while pending:
-        key = pending.popleft()
-        tree, parents = rows[key]
-        if key != sha:
-            yield key, tree
-        for parent in parents:
-            if parent not in seen and parent in rows:
-                seen.add(parent)
-                pending.append(parent)
+def differing(repo: Path, before: str, after: str) -> set[str]:
+    """The files that differ between two commits or trees, or a commit and the open files. Both sides of a rename matter."""
+    # never run Git under the exported scratch tree
+    args = ("--name-only", "--no-renames", "-z", before)
+    names = diff_of_open_files(repo, *args, "--") if after == WORKTREE else str(git(repo, "diff", *args, after, "--"))
+    new = str(git(repo, "ls-files", "--others", "--exclude-standard", "-z")) if after == WORKTREE else ""
+    return {*names.split("\0"), *new.split("\0")} - {""}
 
 
-def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
-    cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
-    if cached:
-        for commit, tree in _ancestors(repo, sha):
-            if tree in cached and (kept := _load(cached.pop(tree), repo)) is not None:
-                return _Seed(commit, kept.graph, RepoReads.from_json(kept.asked))
+def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str]) -> _Seed | None:
+    """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
+    of: an update goes in any direction."""
+    from code_intel.review.built import kept_builds
+
+    found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads] | None]]] = []
+    for path in sorted(cache.glob(f"*-{version}.pickle")):
+        tree = path.name.split("-", 1)[0]
+        with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
+            found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo)))
+    if _has_a_limit(repo, cache):
+        found += kept_builds(cache.parent, root, files)
+    for name, differ, load in sorted(found, key=lambda each: len(each[1])):
+        if (start := load()) is not None:
+            return _Seed(name, *start, differ)
     return None
+
+
+def _loaded(path: Path, repo: Path) -> tuple[KnowledgeGraph, RepoReads] | None:
+    kept = _load(path, repo)
+    return (kept.graph, RepoReads.from_json(kept.asked)) if kept is not None else None
 
 
 @noting_reads
 def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | None,
             log: Callable[[str], None]) -> _Built:
-    reason = "no compatible cached ancestor"
+    reason = "no graph of this version and these settings is kept"
     if seed is not None:
-        if seed.sha == sha:
+        if not seed.differ and not seed.asked.changed_folders(root):
+            log(f"Review graph taken from {seed.name}")
             return seed.graph, seed.asked
         from code_intel.review.refresh import update
 
-        result = update(repo, seed.sha, sha, seed.graph, seed.asked, root, files, log)
+        result = update(seed.differ, seed.graph, seed.asked, root, files, log)
         if isinstance(result, KnowledgeGraph):
-            log(f"Review graph refreshed from {seed.sha[:12]} to {sha[:12]}")
+            log(f"Review graph refreshed from {seed.name} to {sha[:12]}")
             return result, noted().notes().merge(seed.asked)
         reason = result.reason
     message = f"Full review build for {sha[:12]} ({reason})"

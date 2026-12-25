@@ -21,7 +21,7 @@ from code_intel.explorer.app import create_mcp_server, impact_payload, trace_pay
 from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.drawing import draw
 from code_intel.explorer.project import Project
-from code_intel.graph import KnowledgeGraph, Place, one_for_each_pair, places_of
+from code_intel.graph import KnowledgeGraph, Place, each_call, one_for_each_pair, places_of
 from code_intel.mcp.formatting import format_places
 from code_intel.models import Edge, Node
 from code_intel.pr.markdown import render_markdown
@@ -323,7 +323,13 @@ def test_the_link_that_stays_is_the_surest_and_has_the_places_of_all() -> None:
     graph.normalize_for_storage()
     graph.normalize_for_storage()
     (link,) = graph.iter_edges()
-    assert (link.confidence, link.metadata) == (1.0, {"call_line": 7, "places": [[2, 0, 0.8], [7], [9, 4, 0.8]]})
+    said = {key: value for key, value in link.metadata.items() if key != "calls"}
+    assert (link.confidence, said) == (1.0, {"call_line": 7, "places": [[2, 0, 0.8], [7], [9, 4, 0.8]]})
+    assert [(call.confidence, places_of(call.metadata)) for call in each_call(link)] == [
+        (0.8, [[2, 0]]),
+        (1.0, [[7]]),
+        *[(0.8, [[9, 4]])] * 2,
+    ]
 
 
 def test_the_places_are_written_in_the_order_of_the_text() -> None:
@@ -537,7 +543,7 @@ def test_a_place_that_the_surest_link_has_is_stored_once() -> None:
     edges = [Edge("a", "b", EdgeType.CALLS, 1.0, {"call_at": [9, 4]}), Edge("a", "b", EdgeType.CALLS, 0.6, {"call_at": [9, 4]})]
     for order in permutations(edges):
         (link,) = one_for_each_pair(order, {"a", "b"})[0].values()
-        assert link.metadata == {"call_at": [9, 4]}
+        assert "places" not in link.metadata and places_of(link.metadata) == [[9, 4]]
 
 
 def test_the_lines_of_sites_and_of_the_grep_hook_say_which_calls_are_only_possible(repo: Repo) -> None:

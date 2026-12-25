@@ -45,11 +45,11 @@ def is_derived(edge: Edge) -> bool:
     return bool((edge.metadata or {}).get("derived"))
 
 
-def of_its_file(edge: Edge) -> Edge | None:
-    """What a stored link says without the derived one that it stands for; None: it is nothing but derived."""
-    if (own := (edge.metadata or {}).get("own")) is not None:
-        return replace(edge, confidence=own["confidence"], metadata=own["metadata"])
-    return None if is_derived(edge) else edge
+def of_its_file(edge: Edge) -> list[Edge]:
+    """What a link says without the derived ones that it stands for; empty: it is nothing but derived."""
+    calls = each_call(edge)
+    own = [call for call in calls if not is_derived(call)]
+    return [edge] if len(own) == len(calls) else own
 
 
 #: A call that is less sure than this is only possible, and every answer says so.
@@ -96,6 +96,11 @@ def joined_places(places: Iterable[SurePlace], below: float = CONFIDENT) -> list
     return [[*at, surest[at]] if surest[at] < below else [at[0]] if at[1] is None else [*at] for at in in_text]
 
 
+def nth_base(nth: int) -> dict[str, int]:
+    """What the link of a class to one of its bases says of where that one stands in the head of the class; the first says nothing."""
+    return {"nth_base": nth} if nth else {}
+
+
 def add_places(kept: Edge, other: Edge) -> None:
     """*kept* stands for *other*, too, a link between the same two that is not written: each place as sure as its own link."""
     where = [at for edge in (kept, other) for at in sure_places(edge.confidence, places_of(edge.metadata))]
@@ -107,38 +112,16 @@ def places_at(confidence: float | None, metadata: str | Mapping[str, Any] | None
     return joined_places(sure_places(confidence, places_of(json.loads(metadata) if isinstance(metadata, str) else metadata)))
 
 
-def _dispatched(metadata: Mapping[str, Any]) -> list[Place]:
-    return metadata.get("dispatch_places") or (places_of(metadata) if "dispatch_from" in metadata else [])
-
-
-def dispatched_calls(metadata: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """The calls of a link, new or stored, that can run an override: one for each class (``dispatch_from``) on whose values the method is
-    called, with the places of the others."""
-    return metadata.get("dispatched") or ([metadata] if "dispatch_from" in metadata else [])
-
-
-def _marks(kept: Edge, joined: list[Edge]) -> dict[str, Any]:
-    """The marked calls that one link stands for, if it is not itself the first of them and on the same class as all: a call that is
-    surer and cannot run an override (``super().invoke()``) stands for them, or there are several classes."""
-    of_class: dict[str, list[Mapping[str, Any]]] = {}
-    for call in (call for edge in joined for call in dispatched_calls(edge.metadata)):
-        of_class.setdefault(call["dispatch_from"], []).append(call)
-    first = next(iter(of_class.values()), None)
-    if first is None or (len(of_class) == 1 and first[0] is kept.metadata):
-        return {}
-    held: list[dict[str, Any]] = []
-    for calls in of_class.values():
-        places = in_order(at for call in calls for at in _dispatched(call))
-        held.append({**calls[0], **({"places": places} if len(places) > 1 else {})})
-    return {"dispatched": held}
+def dispatched_calls(edge: Edge) -> list[Mapping[str, Any]]:
+    """The calls of a link, new or stored, that can run an override: those with the class (``dispatch_from``) on whose values the method is
+    called."""
+    return [call.metadata for call in each_call(edge) if "dispatch_from" in (call.metadata or {})]
 
 
 def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[dict[tuple[str, str, EdgeType], Edge], int, int]:
     """The links that are stored, by source, target and type, and how many had an end that is no symbol or stood beside
-    another one. Of several the one that :func:`outranks` stays, with the places of all of them as ``places``. A refresh
-    derives the links to overrides from the stored ones (:func:`dispatched_calls`): ``dispatch_places`` says which of them have the
-    mark, if not all, and ``dispatched`` holds the marked calls where the link that stays does not speak for all of them. ``own`` is the
-    link without a derived one that it stands for (:func:`of_its_file`)."""
+    another one. Of several the one that :func:`outranks` stays, with the places of all of them as ``places``, and with what each of them said
+    as ``calls`` (:func:`each_call`)."""
     best: dict[tuple[str, str, EdgeType], Edge] = {}
     several: dict[tuple[str, str, EdgeType], list[Edge]] = {}
     dangling = duplicates = 0
@@ -157,18 +140,43 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
     for key, joined in several.items():
         kept = best[key]
         each = joined_places((at for e in joined for at in sure_places(e.confidence, places_of(e.metadata))), below=kept.confidence)
-        more: dict[str, Any] = {}
-        if each != places_of(kept.metadata):  # it does not say all of them
-            marked = [e for e in joined if _dispatched(e.metadata)]
-            some = joined_places((at for e in marked for at in sure_places(e.confidence, _dispatched(e.metadata))), below=kept.confidence)
-            more = {"places": each} | ({"dispatch_places": some} if some and some != each else {}) | _marks(kept, joined)
-        own = [e for e in joined if not is_derived(e)]
-        if 0 < len(own) < len(joined):
-            [link] = one_for_each_pair(own, node_ids)[0].values()
-            more["own"] = {"confidence": link.confidence, "metadata": link.metadata}
-        if more:
-            best[key] = replace(kept, metadata={**kept.metadata, **more})
+        more = {"places": each} if each != places_of(kept.metadata) else {}  # it does not say all of them
+        best[key] = replace(kept, metadata={**kept.metadata, **more, "calls": _each_call(kept, joined)})
     return best, dangling, duplicates
+
+
+#: What a stored link says of all the calls that it stands for, and none of them by itself.
+_OF_ALL = ("places", "calls")
+
+
+def _by_place(edge: Edge) -> tuple[int, int, float]:
+    line, column, *_ = (*next(iter(places_of(edge.metadata)), (0,)), 0)
+    return line or 0, column or 0, -(edge.confidence or 0.0)
+
+
+def _each_call(kept: Edge, joined: list[Edge]) -> list[list[Any]]:
+    """Each of the calls that *kept* stands for, in the order of the text: its confidence, what it says other than *kept*, and what it does
+    not say."""
+    said = {key: value for key, value in kept.metadata.items() if key not in _OF_ALL}
+    out: list[list[Any]] = []
+    for call in sorted((call for edge in joined for call in each_call(edge)), key=_by_place):
+        own = {key: value for key, value in call.metadata.items() if key not in said or said[key] != value}
+        lacks = [key for key in said if key not in call.metadata]
+        out.append([call.confidence, own, lacks] if lacks else [call.confidence, own])
+    return out
+
+
+def each_call(edge: Edge) -> list[Edge]:
+    """The calls that a stored link stands for, as they were before :func:`one_for_each_pair` joined them: for who asks what one of
+    them says. Any other link is itself."""
+    if (calls := edge.metadata.get("calls")) is None:
+        return [edge]
+    said = {key: value for key, value in edge.metadata.items() if key not in _OF_ALL}
+    return [
+        replace(edge, confidence=confidence, metadata={key: value for key, value in said.items() if key not in lacks} | own)
+        for confidence, own, *more in calls
+        for lacks in [more[0] if more else ()]
+    ]
 
 
 def _record(table: dict[str, frozenset[str]], file_path: str, sources: Iterable[str]) -> None:
@@ -527,6 +535,10 @@ class KnowledgeGraph:
         for nid in externals:
             del self._nodes[nid]
         return dangling, duplicates, len(externals)
+
+    def open_links(self) -> None:
+        """Each call has a link of its own again, as before :meth:`normalize_for_storage`."""
+        self._edges = [call for link in self._edges for call in each_call(link)]
 
     def remove_edges_of_type(self, edge_type: EdgeType) -> int:
         """Remove every edge of ``edge_type``. Returns the count removed."""

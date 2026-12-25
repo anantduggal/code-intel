@@ -33,7 +33,7 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
 from tree_sitter import Node
 
 from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, LOADS, MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
+from code_intel.graph import KnowledgeGraph, Place, in_order, nth_base, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import ASKED_ANEW, place_requests, put_notes
@@ -3093,7 +3093,7 @@ class _Walker:
             kind = _BASES.get(clause.type)
             if kind is None or node_id is None:
                 continue
-            for base in clause.named_children:
+            for nth, base in enumerate(clause.named_children):
                 if base.type in ("type_arguments", "comment"):
                     continue
                 name = base.child_by_field_name("name") if base.type == "generic_type" else base
@@ -3111,7 +3111,7 @@ class _Walker:
                         outside.append(self.tr.outside_name(self.m, name, is_local=local is not None))
                     continue
                 metadata = {"is_direct": True, "language": "typescript"}
-                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata))
+                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata | nth_base(nth)))
                 for how, mine in sides:
                     theirs = c if how == "class" or c is None else c.itself
                     if mine is None or theirs is None:  # an interface asks nothing of the class itself
