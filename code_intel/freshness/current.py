@@ -328,11 +328,12 @@ def goes_by(
     exclude_file: Path | None,
     config: Path | None,
     no_language: tuple[str, ...],
+    scanner: Scanner,
 ) -> bool:
     """Whether a build would now have these ``names`` from git (:func:`~pipeline.fingerprint.listed`), and the settings and, where a
-    question waits for one, the commit of the build that ``manifest`` is of."""
+    question waits for one, the commit of the build that ``manifest`` is of. ``scanner``: what has listed them for this."""
     scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
-    if digest != manifest.inputs_digest or names != listed(scan.scanner, mounts(scan, repo_path, frontend).values()):
+    if digest != manifest.inputs_digest or names != listed(scanner, mounts(scan, repo_path, frontend).values()):
         return False
     if waited_for(manifest) is not None:
         return True
@@ -350,9 +351,9 @@ def read_of(manifest: BuildManifest, mounted: Mapping[str, Path]) -> dict[Path, 
     return {place(path, mounted): state for path, state in manifest.read_files.items()}
 
 
-def not_read(manifest: BuildManifest, mounted: Mapping[str, Path]) -> list[str]:
+def not_read(manifest: BuildManifest, mounted: Mapping[str, Path], scanner: Scanner) -> list[str]:
     """The files without an ending that no build read: the first line of one can name a language after an edit."""
-    scanner, read = Scanner(), manifest.read_files or {}
+    read = manifest.read_files or {}
     names = ((mount, root, name) for mount, root in mounted.items() for name in scanner.files(root) if not suffix(name))
     return [os.path.join(os.path.abspath(root), name) for mount, root, name in names if mount + name not in read]
 

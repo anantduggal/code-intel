@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
@@ -39,11 +39,12 @@ from code_intel.freshness.revisions import (
 from code_intel.freshness.seen import Look, Seen, as_noted
 from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
-from code_intel.repo_top import CONFIG_FILENAME
-from pipeline.file_state import stamp
+from code_intel.repo_top import CONFIG_FILENAME, as_outside_a_hook
+from pipeline.file_state import FOLDER, MISSING, UNREAD, as_read, stamp
 
 if TYPE_CHECKING:
     from code_intel.freshness.options import BuildOptions
+    from pipeline.scan import Scanner
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -169,12 +170,14 @@ def _look(store: RevisionStore, db: Path, root: Path, options: BuildOptions) -> 
     """At all that decides which files the graph of ``store`` is made of, and at the graph ``db`` that somebody asks for: once a build
     makes one there, it is not answered from another any more."""
     from code_intel.freshness.current import repositories
+    from pipeline.scan import leads_out
 
-    roots = repositories(root, *_given(options)).values()
-    beside = [root / CONFIG_FILENAME, *(Path(path) for path in (options.config, options.exclude_file) if path)]
+    roots, config = repositories(root, *_given(options)).values(), root / CONFIG_FILENAME
+    beside = [config, *(Path(path) for path in (options.config, options.exclude_file) if path)]
     asked = RevisionStore(state_of(db))
     beside += [asked.state_dir / CURRENT_FILE] if asked.state_dir != store.state_dir else []
-    return Look.at(roots, beside, store.own_folder, store.input_dir())
+    shut = {config.absolute()} if config.is_symlink() and leads_out(root, [CONFIG_FILENAME]) else set()
+    return Look.at(roots, beside, store.own_folder, store.input_dir(), shut)
 
 
 def _note(
@@ -197,16 +200,18 @@ def _note(
     from code_intel.skills.words import differences
     from pipeline.fingerprint import BuildManifest
     from pipeline.languages.of_file import is_program
+    from pipeline.scan import Scanner
 
     manifest = BuildManifest.load(graph)
     if look is None or manifest is None or graph.parent != store.graphs or not has_same_inputs(graph, root, *_given(options)):
         return
     given = repo if project_of(graph / DATABASE) is None else None
+    scanner = Scanner()  # one list of git's for all that the note asks; the look says at its end that it still holds
 
     def went_by(certain: bool) -> bool:
         changed = {folder for _language, folder in manifest.looked_for.changed_folders(root)}
         if changed == left.keys() & {folder for _language, folder in manifest.looked_for.folders}:
-            return certain or goes_by(manifest, names or manifest.listed, root, *_given(options))
+            return certain or goes_by(manifest, names or manifest.listed, root, *_given(options), scanner)
         return False
 
     def directory() -> dict[str, tuple[list[str], list[str]]]:
@@ -217,9 +222,39 @@ def _note(
 
     with contextlib.suppress(ConfigError, RuntimeError, subprocess.SubprocessError):  # settings or a branch that broke just now
         mounted = repositories(root, *_given(options))
-        if (read := read_of(manifest, mounted)) is not None:
-            edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted)
+        opened = {path for path, state in (manifest.read_files or {}).items() if as_read(state) not in (MISSING, FOLDER, UNREAD)}
+        if (read := read_of(manifest, mounted)) is not None and not _is_behind_a_link(opened.union(left), mounted, scanner):
+            edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted, scanner)
             look.note(graph, read, manifest.looked_for.folders_on_disk(root), given, went_by, left, edited, others, is_program, directory)
+
+
+def _is_behind_a_link(files: Iterable[str], mounted: Mapping[str, Path], scanner: Scanner) -> bool:
+    """Whether one of these files, by their paths in the graph, stands now behind a link that no build follows. Then it is not opened for a
+    note either. The ``scanner`` knows it of all that git lists."""
+    listed = {mount: set(scanner.files(root)) for mount, root in mounted.items()}
+    for path in files:
+        if not os.path.isabs(path):
+            mount = max((mount for mount in mounted if path.startswith(mount)), key=len)
+            if (name := path.removeprefix(mount)) not in listed[mount] and scanner.leads_out(mounted[mount], name):
+                return True
+    return False
+
+
+@contextlib.contextmanager
+def leaving_a_note(db: Path, root: Path, options: BuildOptions) -> Iterator[None]:
+    """For a build that somebody runs, by hand or from a hook of git: the first question after it finds noted what each later one does
+    (:func:`_note`). By the same rule: the look is taken before the build reads its first file, and has to hold at its end. Where it cannot
+    be taken or written there is none: no build fails for it."""
+    gone = OSError, ValueError, RuntimeError, subprocess.SubprocessError  # a file, a setting, a branch or a repository, as with a question
+    db, look = db.absolute(), None  # a hook gives it from where it stands, and who asks later stands elsewhere
+    store = RevisionStore(state_of(db), ours=db.name != DATABASE)
+    with contextlib.suppress(*gone), as_outside_a_hook():  # the build itself says what is wrong
+        store.make()  # a folder that comes later is a change of the project
+        look = _look(store, db, root, options)
+    yield
+    with contextlib.suppress(*gone), as_outside_a_hook():
+        if (made := store.input_dir()) is not None and as_noted(made, root) is None:
+            _note(look, store, made, root, options, root, _cannot_be_read(made, root, options))
 
 
 def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:

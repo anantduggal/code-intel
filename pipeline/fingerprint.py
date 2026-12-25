@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
+from code_intel.freshness.revisions import STATE_DIR
 from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, stamp, was_read
 from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked
 from pipeline.git_head import damaged_branch
@@ -254,8 +255,12 @@ def _is_ts_source(path: str, language: str = "") -> bool:
 
 
 def listed(scanner: Scanner, roots: Iterable[Path]) -> str:
-    """A digest of the names that git gave for these repositories, and of those that it ignores."""
-    names = {str(root.resolve()): (sorted(scanner.files(root)), sorted(scanner.ignored(root))) for root in roots if root.is_dir()}
+    """A digest of the names that git gave for these repositories, and of those that it ignores, but for what a build itself writes."""
+
+    def ignored(root: Path) -> list[str]:
+        return sorted(name for name in scanner.ignored(root) if f"{STATE_DIR}/" not in name)
+
+    names = {str(root.resolve()): (sorted(scanner.files(root)), ignored(root)) for root in roots if root.is_dir()}
     return hashlib.sha256(json.dumps(names, sort_keys=True).encode()).hexdigest()
 
 

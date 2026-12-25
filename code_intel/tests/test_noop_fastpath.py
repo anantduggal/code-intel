@@ -294,7 +294,7 @@ def test_a_question_reads_the_manifest_once_while_nothing_changes(built, looks: 
     repo, db = built
     for _ in range(3):
         up_to_date(db, repo.path)
-    assert looks == {"manifests": 1, "all files": 1}
+    assert looks["all files"] == 1 and looks["manifests"] <= 1  # the build that is just over has read it for its note
 
 
 def test_the_digest_of_the_sources_differs_where_a_source_does() -> None:

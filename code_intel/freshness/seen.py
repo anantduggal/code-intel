@@ -138,23 +138,26 @@ class Look:
     beside: tuple[Path, ...]
     own: Path
     disk: Mapping[str, Found]
-    indexes: Set[str]  # git's own: ``git status`` writes one again though no name in it changed
+    indexes: Set[str]  # git's own, that change and bring no other place: the index, also by ``git status``, and the branch by each commit
     ignored: Set[str]  # the folders into which git does not look
     begun: int  # when, before the first place was looked at
 
     @classmethod
-    def at(cls, roots: Iterable[Path], beside: Iterable[Path], own: Path, last: Path | None = None) -> Look | None:
+    def at(
+        cls, roots: Iterable[Path], beside: Iterable[Path], own: Path, last: Path | None = None, shut: Collection[Path] = ()
+    ) -> Look | None:
         """Of the repositories at ``roots`` and the files ``beside`` them, without the graph's ``own`` folder, which every build
-        changes. None where git does not say all of it. ``last``: a graph whose note may have all these places already."""
+        changes. None where git does not say all of it. ``last``: a graph whose note may have all these places already. ``shut``: those
+        beside them that no build opens, for a link takes them out of the project: where they lead is all that counts."""
         look = cls(tuple(roots), tuple(beside), own, disk := {}, indexes := set(), ignored := {os.path.realpath(own)}, time.time_ns())
         if last is not None and (again := look._with_the_note_of(last)) is not None:
             return again
         try:
             for path in (*(os.path.abspath(path) for path in look.beside), *_installed()):
-                disk[path] = _found(path)
+                disk[path] = _found(path) if Path(path) not in shut else _kind(path)
             for root in {os.path.realpath(root) for root in look.roots}:
-                index, places, ruled_out = _of_git(root, os.path.realpath(own))
-                indexes.add(index)
+                written_again, places, ruled_out = _of_git(root, os.path.realpath(own))
+                indexes |= written_again
                 disk.update(places)
                 ignored |= ruled_out
             return look
@@ -184,12 +187,19 @@ class Look:
         disk, begun = dict(self.disk), time.time_ns()
         try:
             for path, found in self.disk.items():
-                if _stamp(path) == found:  # noted without its content, for the stamp says enough
+                if isinstance(found, str):  # what no look opens
+                    if not _as_noted(path, found):
+                        return None
                     continue
+                stamp, is_folder = _stamp(path), os.path.join(path, ".gitignore") in disk  # into which git looks
+                if stamp == found:  # noted without its content, for the stamp says enough
+                    continue
+                if stamp != _parts(found)[0] and not (is_folder or path in self.indexes):
+                    return None  # before it is opened: it can be a link by now
                 now = _found(path)  # before it is compared, so what comes in between is seen
                 if _as_noted(path, found) or path in self.indexes:
                     disk[path] = now
-                elif os.path.join(path, ".gitignore") not in disk:  # no folder into which git looks
+                elif not is_folder:
                     return None
                 else:
                     disk[path], folders = _listed(path, stamp) if (stamp := _stamp(path)) is not None else (None, [])
@@ -225,7 +235,8 @@ class Look:
             } | {str(path): _found(str(path)) for path in edited - read.keys()}  # a new one can be mended where it lies
             for folder in folders:
                 files[folder] = _found(folder)
-                files.update((path, _found(path)) for path in map(os.path.abspath, _entries(folder)) if os.path.isfile(path))
+                there = [path for path in map(os.path.abspath, _entries(folder)) if os.path.isfile(path)]
+                files.update((path, _stamp(path) if os.path.islink(path) else _found(path)) for path in there)
             for path in others:
                 files.setdefault(path, _found(path))
                 if (stamp := _stamp(path)) is not None and _is_young(stamp, self.begun) and counts(path):
@@ -302,6 +313,11 @@ def _is_young(stamp: list[int], at: int | None = None) -> bool:
 def _found(path: str) -> Found:
     stamp = _stamp(path)
     return stamp if stamp is None or not (_is_young(stamp) or os.path.isdir(path)) else (stamp, _content(path))
+
+
+def _of_ignores(path: str) -> Found:
+    """Of a ``.gitignore`` in the work tree. One that is a link git does not follow (gitignore(5)), and it can lead to anything."""
+    return _kind(path) if os.path.islink(path) else _found(path)
 
 
 def _settled(path: str, found: Found, begun: int, tells: int | None) -> Found:
@@ -382,16 +398,21 @@ def _as_edited(path: str, state: FileState) -> Found:
     raise _Moves  # it is again, so the graph lacks nothing of it
 
 
+def _parts(found: list[int] | tuple[list[int], str] | None) -> tuple[Any, str | None]:
+    """The stamp, and the content where it was noted. A pair that was read from a note is a list."""
+    return (found[0], str(found[1])) if found is not None and len(found) == 2 else (found, None)
+
+
 def _as_noted(path: str, found: Found) -> bool:
     if isinstance(found, str):
         return (_identity(path) if found.startswith("same ") else _kind(path)) == found
-    stamp, content = found if found is not None and len(found) == 2 else (found, None)
+    stamp, content = _parts(found)
     return _stamp(path) == stamp and (content is None or _content(path) == content)
 
 
-def _of_git(root: str, own: str) -> tuple[str, dict[str, Found], set[str]]:
-    """What git looks at to say which files of the repository at ``root`` there are, with its index and the folders that it ignores. Each
-    place is looked at before it is opened."""
+def _of_git(root: str, own: str) -> tuple[set[str], dict[str, Found], set[str]]:
+    """What git looks at to say which files of the repository at ``root`` there are, with its index and its branch, which it writes itself,
+    and the folders that it ignores. Each place is looked at before it is opened."""
     paths = ("index", "HEAD", "info/exclude", "info/sparse-checkout", "config.worktree", "packed-refs", "reftable/tables.list")
     asked = {
         "paths": ["rev-parse", "--show-toplevel", *(word for path in paths for word in ("--git-path", path))],
@@ -411,7 +432,7 @@ def _of_git(root: str, own: str) -> tuple[str, dict[str, Found], set[str]]:
         branch = f.read().strip().removeprefix("ref: ")
     own_settings = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "git")
     others = [
-        os.path.join(os.path.dirname(inside["packed-refs"]), branch),
+        of_branch := os.path.join(os.path.dirname(inside["packed-refs"]), branch),
         os.path.join(top, ".git"),  # a file in a worktree and in a submodule; a folder changes with every command
         *{name.removeprefix("file:") for name in said["settings"].split("\0") if name.startswith("file:")},
         # and the settings that it would read if they were there
@@ -421,14 +442,15 @@ def _of_git(root: str, own: str) -> tuple[str, dict[str, Found], set[str]]:
         *said["system"].splitlines(),
         os.path.expanduser(said["excludes"].removesuffix("\n")) or os.path.join(own_settings, "ignore"),
     ]
-    above = root
+    above, ignores = root, list[str]()
     while above != top and above != (above := os.path.dirname(above)):
-        others.append(os.path.join(above, ".gitignore"))
+        ignores.append(os.path.join(above, ".gitignore"))
     places |= {path: _found(path) for path in (os.path.join(root, name) for name in others) if not os.path.isdir(path)}
+    places |= {path: _of_ignores(path) for path in ignores}
     places.update(_folders(root, ruled_out | ({own} if own != root else set())))
     if _answers(root, asked) != (said, ruled_out):  # a list or a setting changed after git had read it and before it was looked at
         raise _Moves
-    return inside["index"], places, ruled_out
+    return {inside["index"], os.path.join(root, of_branch)}, places, ruled_out
 
 
 def _answers(root: str, asked: Mapping[str, list[str]]) -> tuple[dict[str, str], set[str]]:
@@ -473,7 +495,7 @@ def _folders(root: str, ruled_out: set[str]) -> Iterator[tuple[str, Found]]:
             raise _Moves
         found, below = _listed(folder, stamp)
         yield folder, found
-        yield (ignore := os.path.join(folder, ".gitignore")), _found(ignore)
+        yield (ignore := os.path.join(folder, ".gitignore")), _of_ignores(ignore)
         if folder == root or not _is_repository(folder):  # another one is a single entry to git, whatever is in it
             left += [path for path in below if path not in ruled_out]
 

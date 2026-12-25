@@ -8,6 +8,7 @@ import os
 import shlex
 import subprocess
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import click
@@ -34,9 +35,22 @@ def top_of(folder: Path) -> Path:
 
 
 def git_env() -> dict[str, str]:
-    """The environment without what git sets for a hook: which repository it runs for, and how to read names."""
+    """The environment without what git sets for a hook: which repository it runs for, how to read names, where git's own programs are, what
+    was typed, and the settings of that one command (``git -c``)."""
     place = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
-    return {k: v for k, v in os.environ.items() if k not in place and not k.endswith("_PATHSPECS")}
+    command = ("GIT_EXEC_PATH", "GIT_REFLOG_ACTION", "GIT_CONFIG_PARAMETERS")
+    return {k: v for k, v in os.environ.items() if k not in place + command and not k.endswith("_PATHSPECS")}
+
+
+@contextlib.contextmanager
+def as_outside_a_hook() -> Iterator[None]:
+    """Until it ends, the environment is that of :func:`git_env`, as for who asks later. For a program that does one thing at a time."""
+    outside = git_env()
+    of_the_hook = {name: os.environ.pop(name) for name in [*os.environ] if name not in outside}
+    try:
+        yield
+    finally:
+        os.environ.update(of_the_hook)
 
 
 def repository_of(folder: Path) -> Path:
