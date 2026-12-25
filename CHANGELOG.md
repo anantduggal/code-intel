@@ -442,6 +442,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel build` of several repositories no longer ends with an `AttributeError` when one with Go code comes before another.** With two entries
+  in `[[repos]]`, the first with an interface in Go, the build stopped in the second one, `'NoneType' object has no attribute 'metadata'`, and there
+  was no graph; a folder with a README was enough for the second. It was so since 24 December 2026 (#722). The reader of Go still knew the
+  interfaces of the first repository. Each repository has readers of its own now.
 - **A Python package that moves into `src/` breaks nobody, and `review`, `diff-impact` and `pr` say so.** With `shop/` moved to `src/shop/`, or `shop.py` to
   `src/shop/__init__.py`, `from shop.tax import rate` finds it as before. `review` called that an error at each import, `diff-impact` "will break" for each
   name that a file passed on. What really goes on the way, and what moves under another name, is told as before.
