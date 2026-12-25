@@ -247,8 +247,9 @@ code-intel build --repo empty --frontend query --db precise/graph.db --scip quer
 uv run python -m eval.oracle.ts_truth --graph precise --truth query.tsv --under packages/query-core/src --under packages/react-query/src
 ```
 
-`TS_DIR` is the folder of the `typescript` 6.0.3 package. `empty` is an empty git repository: TypeScript is parsed
-from the `--frontend` repository.
+`TS_DIR` is the folder of the `typescript` 6.0.3 package. `empty` is a git repository with nothing but an
+empty commit (`git init empty && git -C empty commit --allow-empty -m empty`): TypeScript is parsed from the `--frontend`
+repository.
 
 | function-to-function calls, recall / precision | tree-sitter alone | with `--scip` |
 |---|---|---|

@@ -2,8 +2,8 @@
 
 **A code knowledge graph for coding agents and the people who work with them.** It links functions, classes,
 imports, calls, entry points, tests and dead symbols of a repository, each cited to `path:line`; a call that it cannot place is
-left out, not guessed. Agents query it over MCP; people read it as generated docs. It handles Python in depth, plus TypeScript/JavaScript, Go, Java and more, runs locally, and
-needs no account or API key.
+left out, not guessed. Agents query it over MCP; people read it as generated docs. It reads TypeScript, JavaScript, Python, Go and Rust,
+and Java, C, C++ and Kotlin as well (`code-intel languages` lists how deep each goes). It runs locally and needs no account or API key.
 
 ## Try it in a minute or two
 

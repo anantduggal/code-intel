@@ -36,7 +36,7 @@ as the command: use one of the two.
      `code-intel impact` for it, for the steps that are left.
 4. **Users marked `possible`** are in the list, also under "Whole". Read the def at `where`: keep it if its receiver can be X's type,
    else leave it out.
-5. **"Inside itself"** names the lines in which X uses itself, a class in its own methods. They are no users, and change with X.
+5. **"Inside itself"** names the lines in which X uses itself, a class in its own methods, and the headers of its own methods. They are no users, and change with X.
 6. **Tests to run:** the line "Tests that reach it", and the tests among the lines you decided. Run the narrowest first.
 7. **Answer:** level 1 first, then level 2, each item as `path:Qualified.name` (the def that contains the call; a method defined more than once in its
    file, a Java overload or several Rust trait impls, adds its parameter types: `Counter.add(String)`).

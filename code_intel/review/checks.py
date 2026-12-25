@@ -822,6 +822,15 @@ def _now(ctx: Context, n: Node) -> str | None:
     return found if found in ctx.hix.nodes else None
 
 
+def _around(ctx: Context, now: str, line: int) -> str:
+    """What a line of the head stands in: *now*, or the innermost symbol there if that has only taken the old name over."""
+    node = ctx.hix.nodes[now]
+    inside = [n for n in ctx.hix.by_file.get(node.file_path, []) if n.start_line and span(n)[0] <= line <= span(n)[1]]
+    if node.kind == NodeKind.FILE or node in inside or not inside:
+        return now
+    return max(inside, key=lambda n: (span(n)[0], -span(n)[1])).id
+
+
 def _still_written(ctx: Context, e: Edge, bn: Node, now: str, names_it: _Names) -> tuple[str, int, float] | None:
     """Where the code of a base reference has the name of *bn* today, and how sure it is that this is the same reference: on
     the line that it was, on what that line was edited to, or in the body of *now*, the head node of its source, where
@@ -850,6 +859,9 @@ def _still_written(ctx: Context, e: Edge, bn: Node, now: str, names_it: _Names) 
     same = next((ln for ln in uses if ctx.head.line(path, ln).strip() == was), None)
     if same is not None:
         return path, same, 0.95
+    if bn.kind == NodeKind.METHOD and hpath != path and not path.endswith(".go") and (read := _as_read(bn.name, was)):
+        # another file can have a new function of that name: without types only the same object says that it is the old one
+        uses = [ln for ln in uses if read & _as_read(bn.name, ctx.head.line(path, ln))]
     return (path, uses[0], 0.8) if uses else None
 
 
@@ -861,13 +873,17 @@ def _uses_now(ctx: Context, bn: Node, path: str, user: str, before: str) -> list
         there = [ln for ln, text in enumerate(ctx.head.lines(path), 1) if _word(bn.name).search(text)]
         # a method can be called by a text or taken out of its object, so there :class:`_Names` alone says what is no use of it
         return [ln for ln in there if not in_go or lost_to(ctx, bn, path, ln, user) is not None]
-    as_read = re.compile(rf"(?:[\w$.\])?!]*\.|(?<![\w$.])){re.escape(bn.name)}(?![\w$])")
-    was = set(as_read.findall(before))
+    was = _as_read(bn.name, before)
     return sorted(
         ln
         for ln, can_be in ctx.names.named(path, bn).items()
-        if can_be or (can_be is None and was.intersection(as_read.findall(ctx.head.line(path, ln))))
+        if can_be or (can_be is None and was.intersection(_as_read(bn.name, ctx.head.line(path, ln))))
     )
+
+
+def _as_read(name: str, text: str) -> set[str]:
+    """How a text reads the name: alone, or from which object, ``shop.desk.name``."""
+    return set(re.findall(rf"(?:[\w$.\])?!]*\.|(?<![\w$.])){re.escape(name)}(?![\w$])", text))
 
 
 def _uses_within(snap: Snapshot, n: Node, name: str) -> list[int]:
@@ -1004,6 +1020,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             if written is None:
                 continue
             hpath, hline, conf = written
+            hline_owner = _around(ctx, hline_owner, hline)
             text = ctx.head.line(hpath, hline)
             if (hpath, hline) in found or not names_it.at(hpath, hline):
                 continue

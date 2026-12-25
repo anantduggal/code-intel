@@ -22,7 +22,7 @@ import re
 import textwrap
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Container, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -43,7 +43,7 @@ from pipeline.languages.ts_outside import named_in_pages, offered_to_others
 from pipeline.launchers import launched_modules
 from pipeline.module_effects import ModuleEffects
 from pipeline.overrides import override_roots
-from pipeline.package_names import pyproject, table
+from pipeline.package_names import table, toml
 from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
@@ -616,6 +616,16 @@ def _self_reaches(reader_cls: str | None, target_cls: str | None, family: Callab
     return reader_cls is None or target_cls in family(reader_cls)
 
 
+def _around(spans: Iterable[tuple[int, int, str]], lines: Iterable[int]) -> Iterator[tuple[int, list[tuple[int, str]]]]:
+    """Each of the *lines* with those of the *spans* (first line, last line, id) that it is in: (length, id), the shortest first."""
+    waiting, begun = sorted(spans, reverse=True), list[tuple[int, int, str]]()
+    for line in sorted(lines):
+        while waiting and waiting[-1][0] <= line:
+            begun.append(waiting.pop())
+        begun = [span for span in begun if span[1] >= line]
+        yield line, sorted((end - start, sid) for start, end, sid in begun)
+
+
 def _name_read_demotions(
     graph: KnowledgeGraph,
     symbol_by_id: dict[str, Node],
@@ -672,19 +682,18 @@ def _name_read_demotions(
         if src is not None and dst is not None and src.kind == NodeKind.CLASS and dst.kind == NodeKind.METHOD:
             class_of[edge.target_id] = edge.source_id
 
-    def enclosing(file_path: str, line: int) -> str | None:
-        inside = sorted((e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e)
-        if len(inside) > 1 and inside[0][0] == inside[1][0]:
-            shared.add((file_path, line))
-        if (file_path, line) in shared:
-            return None
-        return inside[0][1] if inside else None
-
     wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
     # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
     prefix_keys = sorted(k for k in reads if k.endswith("*"))
-    owner = {(f, ln): enclosing(f, ln) for name in (wanted & reads.keys()) | set(prefix_keys) for f, ln in reads[name]}
-    owner |= {place: enclosing(*place) for places in in_text.values() for place in places}
+    asked: dict[str, set[int]] = defaultdict(set)
+    for file_path, line in chain(*(reads[name] for name in (wanted & reads.keys()) | set(prefix_keys)), *in_text.values()):
+        asked[file_path].add(line)
+    owner: dict[tuple[str, int], str | None] = {}
+    for file_path, lines in asked.items():
+        for line, inside in _around(spans.get(file_path, ()), lines):
+            if len(inside) > 1 and inside[0][0] == inside[1][0]:
+                shared.add((file_path, line))
+            owner[file_path, line] = inside[0][1] if inside and (file_path, line) not in shared else None
 
     # getattr on self reaches the reader's class, its bases and its subclasses, not a same-prefix method of any class:
     # unscoped, one `getattr(self, "_get_%s_permissions" % x)` kept 29 unrelated `_get_*` methods alive on Django
@@ -1104,49 +1113,55 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
     unparsable file yields no entries.
     """
     targets: dict[str, str] = {}
+    for file, scripts_in in (("pyproject.toml", _scripts_in_pyproject), ("setup.cfg", _scripts_in_setup_cfg)):
+        if (found := repo_files.settings(repo_path, repo_path / file, most=None)) is not None:
+            targets |= found.ask(scripts_in)
+    return targets
 
-    def _add(name: str, value: object) -> None:
+
+def _by_target(scripts: Iterable[tuple[str, object]]) -> dict[str, str]:
+    targets: dict[str, str] = {}
+    for name, value in scripts:
         if isinstance(value, dict):  # poetry: {reference = "...", type = "console"}
             value = value.get("reference") or value.get("callable") or ""
         if isinstance(value, str) and ":" in value:
             ref = value.split("[", 1)[0].strip()  # drop extras: "pkg.mod:main [cli]"
             targets[ref] = name
-
-    pyproject = repo_path / "pyproject.toml"
-    if repo_files.is_file(repo_path, pyproject):
-        try:
-            import tomllib
-
-            data = tomllib.loads(repo_files.read_text(repo_path, pyproject))
-        except (OSError, ValueError) as exc:
-            logger.warning("Could not read %s: %s", pyproject, exc)
-            data = {}
-        project = data.get("project", {})
-        for table in (project.get("scripts", {}), project.get("gui-scripts", {})):
-            for name, value in table.items():
-                _add(name, value)
-        for group in project.get("entry-points", {}).values():
-            for name, value in group.items():
-                _add(name, value)
-        for name, value in data.get("tool", {}).get("poetry", {}).get("scripts", {}).items():
-            _add(name, value)
-
-    setup_cfg = repo_path / "setup.cfg"
-    if repo_files.is_file(repo_path, setup_cfg):
-        import configparser
-
-        cfg = configparser.ConfigParser()
-        try:
-            cfg.read_string(repo_files.read_text(repo_path, setup_cfg))
-        except (OSError, ValueError, configparser.Error) as exc:
-            logger.warning("Could not read %s: %s", setup_cfg, exc)
-        if cfg.has_section("options.entry_points"):
-            for _group, body in cfg.items("options.entry_points"):
-                for line in body.splitlines():
-                    if "=" in line:
-                        name, value = line.split("=", 1)
-                        _add(name.strip(), value.strip())
     return targets
+
+
+def _toml(text: str, file: str) -> dict[str, Any]:
+    try:
+        import tomllib
+
+        return tomllib.loads(text)
+    except ValueError as exc:
+        logger.warning("Could not read %s: %s", file, exc)
+        return {}
+
+
+@repo_files.asks
+def _scripts_in_pyproject(text: str) -> dict[str, str]:
+    data = _toml(text, "pyproject.toml")
+    project = table(data, "project")
+    groups = [table(project, "scripts"), table(project, "gui-scripts")]
+    groups += [table(project, "entry-points", group) for group in table(project, "entry-points")]
+    return _by_target(chain.from_iterable(group.items() for group in (*groups, table(data, "tool", "poetry", "scripts"))))
+
+
+@repo_files.asks
+def _scripts_in_setup_cfg(text: str) -> dict[str, str]:
+    import configparser
+
+    cfg = configparser.ConfigParser()
+    try:
+        cfg.read_string(text)
+    except (ValueError, configparser.Error) as exc:
+        logger.warning("Could not read %s: %s", "setup.cfg", exc)
+    if not cfg.has_section("options.entry_points"):
+        return {}
+    lines = (line.partition("=") for _group, body in cfg.items("options.entry_points") for line in body.splitlines())
+    return _by_target((name.strip(), value.strip()) for name, equals, value in lines if equals)
 
 
 # Methods a stdlib base class calls implicitly: base class name -> (method names, name prefixes).
@@ -1197,21 +1212,17 @@ def _dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
     ``[tool.code-intel.dead-code]`` in pyproject.toml, else ``[tool.vulture]``. A name glob matches the bare name,
     the qualified name, or ``path:qualname`` (``app/plugins/*.py:*``, ``app/tasks.py:send_*``).
     """
-    names, decorators = _pyproject_dead_code_config(repo_path)
-    toml_file = repo_path / ".code-intel.toml"
-    if repo_files.is_file(repo_path, toml_file):
-        try:
-            import tomllib
+    pyproject, own = (repo_files.settings(repo_path, repo_path / name, most=None) for name in ("pyproject.toml", ".code-intel.toml"))
+    names, decorators = pyproject.ask(_kept_by_pyproject) if pyproject is not None else ([], [])
+    more_names, more_decorators = own.ask(_kept_by_our_settings) if own is not None else ([], [])
+    return [*names, *(x for x in more_names if x not in names)], [*decorators, *(x for x in more_decorators if x not in decorators)]
 
-            section = tomllib.loads(repo_files.read_text(repo_path, toml_file)).get("dead_code", {})
-        except (OSError, ValueError) as exc:
-            logger.warning("Could not read %s: %s", toml_file, exc)
-            section = {}
-        if isinstance(section, dict):
-            for key in ("roots", "alive_patterns"):
-                names += [x for x in _as_str_list(section.get(key)) if x not in names]
-            decorators += [x for x in _as_str_list(section.get("alive_decorators")) if x not in decorators]
-    return names, decorators
+
+@repo_files.asks
+def _kept_by_our_settings(text: str) -> tuple[list[str], list[str]]:
+    section = table(_toml(text, ".code-intel.toml"), "dead_code")
+    names = [x for key in ("roots", "alive_patterns") for x in _as_str_list(section.get(key))]
+    return list(dict.fromkeys(names)), list(dict.fromkeys(_as_str_list(section.get("alive_decorators"))))
 
 
 def _as_str_list(value: object) -> list[str]:
@@ -1220,39 +1231,32 @@ def _as_str_list(value: object) -> list[str]:
     return [x for x in (value if isinstance(value, list) else [value]) if isinstance(x, str)]
 
 
-def _pyproject_dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
+@repo_files.asks
+def _kept_by_pyproject(text: str) -> tuple[list[str], list[str]]:
     """(ignore_names, ignore_decorators) globs from ``[tool.code-intel.dead-code]``, else ``[tool.vulture]``."""
-    pyproject = repo_path / "pyproject.toml"
-    if not repo_files.is_file(repo_path, pyproject):
-        return [], []
-    try:
-        import tomllib
-
-        tool = tomllib.loads(repo_files.read_text(repo_path, pyproject)).get("tool", {})
-    except (OSError, ValueError) as exc:
-        logger.warning("Could not read %s: %s", pyproject, exc)
-        return [], []
-    own = tool.get("code-intel", {}).get("dead-code")
+    tool = table(_toml(text, "pyproject.toml"), "tool")
+    own = table(tool, "code-intel").get("dead-code")
     if isinstance(own, dict):
         names, decorators = own.get("ignore-names", []), own.get("ignore-decorators", [])
     else:
-        vulture = tool.get("vulture", {})
+        vulture = table(tool, "vulture")
         names, decorators = vulture.get("ignore_names", []), vulture.get("ignore_decorators", [])
     return _as_str_list(names), _as_str_list(decorators)
 
 
 def _asv_benchmark_dir(repo_path: Path) -> str | None:
     """The asv benchmark directory (repo-relative) when ``asv.conf.json`` exists, else None."""
-    conf = repo_path / "asv.conf.json"
-    if not repo_files.is_file(repo_path, conf):
-        return None
+    conf = repo_files.settings(repo_path, repo_path / "asv.conf.json", most=None)
+    return conf.ask(_benchmark_dir) if conf is not None else None
+
+
+@repo_files.asks
+def _benchmark_dir(text: str) -> str:
     import json
 
     try:
-        text = "\n".join(line for line in repo_files.read_text(repo_path, conf).splitlines()
-                         if not line.lstrip().startswith("//"))
-        data = json.loads(text)
-    except (OSError, ValueError):
+        data = json.loads("\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//")))
+    except ValueError:
         data = {}
     bench = data.get("benchmark_dir", "benchmarks") if isinstance(data, dict) else "benchmarks"
     return str(bench).strip("./") or "benchmarks"
@@ -1567,22 +1571,33 @@ def _library_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
 
 
 def _public_api_setting(repo_path: Path) -> bool | str:
-    setting = table(pyproject(repo_path, repo_path), "tool", "code-intel", "dead-code").get("public-api", "auto")
+    settings = repo_files.settings(repo_path, repo_path / "pyproject.toml")
+    return settings.ask(_public_api_in) if settings is not None else "auto"
+
+
+@repo_files.asks
+def _public_api_in(text: str) -> bool | str:
+    setting = table(toml(text), "tool", "code-intel", "dead-code").get("public-api", "auto")
     return setting if isinstance(setting, bool) else "auto"
+
+
+@repo_files.asks
+def _is_packaged_with_scripts(text: str) -> tuple[bool, bool]:
+    """Whether a pyproject.toml is the metadata of a package, and whether that has a command."""
+    data = toml(text)
+    project, poetry = table(data, "project"), table(data, "tool", "poetry")
+    return bool(project or poetry), bool(project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"))
 
 
 def _is_library(repo_path: Path, project_dir: Path, inits: Iterable[Path]) -> bool:
     """A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg), and declares no console or GUI scripts in any
     of them, or a package of it exports names for others to import: Flask has a command, and is a library. *inits*: the ``__init__.py``
     files of the repository, by their path in it."""
-    data = pyproject(repo_path, project_dir)
-    project, poetry = table(data, "project"), table(data, "tool", "poetry")
-    packaged = bool(project or poetry) or any(
-        repo_files.is_file(repo_path, project_dir / name) for name in ("setup.py", "setup.cfg"))
-    if not packaged:
+    settings = repo_files.settings(repo_path, project_dir / "pyproject.toml")
+    packaged, is_program = settings.ask(_is_packaged_with_scripts) if settings is not None else (False, False)
+    if not packaged and not any(repo_files.is_file(repo_path, project_dir / name) for name in ("setup.py", "setup.cfg")):
         return False
-    is_program = project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts") or _setup_declares_scripts(repo_path, project_dir)
-    return not is_program or _exports_names(repo_path, project_dir, inits)
+    return not (is_program or _setup_declares_scripts(repo_path, project_dir)) or _exports_names(repo_path, project_dir, inits)
 
 
 def _exports_names(repo_path: Path, project_dir: Path, inits: Iterable[Path]) -> bool:
@@ -1609,8 +1624,13 @@ def _exports_names(repo_path: Path, project_dir: Path, inits: Iterable[Path]) ->
 def _setup_declares_scripts(repo_path: Path, project_dir: Path) -> bool:
     # setup.py too: Django declared django-admin there until 2019, then in setup.cfg; checking only setup.cfg
     # made the same project a library at some commits and an app at others (git-history oracle, 3 Django parents)
-    texts = (repo_files.read_small(repo_path, project_dir / name) for name in ("setup.cfg", "setup.py"))
-    return any("console_scripts" in text or "gui_scripts" in text for text in texts)
+    both = (repo_files.settings(repo_path, project_dir / name) for name in ("setup.cfg", "setup.py"))
+    return any(settings.ask(_names_scripts) for settings in both if settings is not None)
+
+
+@repo_files.asks
+def _names_scripts(text: str) -> bool:
+    return "console_scripts" in text or "gui_scripts" in text
 
 
 _VENDORED_DIRS = frozenset({"vendor", "vendored", "third_party", "thirdparty", "site-packages"})

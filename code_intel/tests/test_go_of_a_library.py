@@ -194,6 +194,12 @@ def test_a_line_where_a_librarys_value_can_be_a_function_stays_open(tmp_path: Pa
     assert line in open_lines(answer(tmp_path, name, files=FAR, use=use))
 
 
+def test_a_librarys_field_in_a_method_of_a_type_of_that_name_is_not_the_type(tmp_path: Path) -> None:
+    kit = 'package kit\nimport "example.net/far"\ntype Run struct{}\nfunc (r Run) With() far.Config { return far.Config{Run: nil} }\n'
+    said = answer(tmp_path, "use.go:Run:Function", files={**FAR, "kit/kit.go": kit}, use="package shop\nfunc Run() {}\n")
+    assert open_lines(said) == ["func (r Run) With() far.Config { return far.Config{Run: nil} }"]
+
+
 def test_what_a_call_gives_back_can_be_a_function(tmp_path: Path) -> None:
     """Whatever the line does with it: `if f := c.Later(); f() {` runs what it kept, and who is given `c.Hands` can call it."""
     can = {"Helps": "run(c.Helps())", "Gives": "c.Gives().(func())()", "Serves": "c.Serves().Close()", "Pick": "far.Pick[Hook](run)()"} | {

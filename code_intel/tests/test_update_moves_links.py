@@ -1,8 +1,11 @@
 """An update moves the links of a Python file that nobody edited, as a full build does.
 
 What a call reaches is decided in other files: a star import, a fixture, a base class, what a function gives back. Each story
-below edits only those. All of them share one repository and one replay, each in a package and with names of its own, so that
+below edits only those, but for three that edit the calling file itself. All of them share one repository and one replay, each in a package and with names of its own, so that
 no story makes an update read another one's files again.
+
+Before that, one update reads only the files that call: what they link to stays, and what the later updates need to know of
+them is then what an update wrote down, not a full build.
 """
 
 from __future__ import annotations
@@ -19,8 +22,8 @@ Links = dict[str, float]
 
 @dataclass(frozen=True)
 class Story:
-    """*callers* (``file:name``) stand in files that no edit touches. An edit is the files it writes (None: the file goes) and what
-    each caller links to afterwards, with the confidence."""
+    """*callers* are ``file:name``. An edit is the files it writes (None: the file goes) and what each caller links to afterwards,
+    with the confidence."""
 
     callers: tuple[str, ...]
     files: dict[str, str]
@@ -46,6 +49,8 @@ DEPOTS = ONE_DEPOT | {"depot/stores.py:Small.deposit": 0.6}
 ONE_YARD = {"yard/makers.py:Cooper.fresh": 0.8, "yard/makers.py:Barrel.fill": 0.8}
 ONE_OF_TWO = "try:\n    from picks.two import pick\nexcept ImportError:\n    from picks.one import pick\n"
 ONE_PICK, BOTH_PICKS = {"picks/one.py:pick": MAY_RUN}, {"picks/one.py:pick": MAY_RUN, "picks/two.py:pick": MAY_RUN}
+EITHER_PRONG = "try:\n    from prongs.right import prong\nexcept ImportError:\n    from prongs.left import prong\n"
+GO_PRONG = "\n\ndef go_prong():\n    prong()\n"
 
 STORIES = {
     "a star import": Story(
@@ -110,6 +115,10 @@ STORIES = {
             ({"storage/disk.py": DISK}, {"storage/disk.py:Disk._put": 0.6}),
             ({"storage/cached.py": CACHED}, {"storage/disk.py:Disk._put": 0.6, "storage/cached.py:Cached._put": 0.6}),
             ({"storage/disk.py": DISK.replace("_put", "_other")}, {"storage/cached.py:Cached._put": 0.6}),
+            (  # the class that calls gets the method itself
+                {"storage/base.py": STORAGE + "\n    def _put(self): ...\n"},
+                {"storage/base.py:Storage._put": 0.8, "storage/cached.py:Cached._put": 0.6},
+            ),
         ),
     ),
     "a class that a subclass holds": Story(
@@ -178,6 +187,20 @@ STORIES = {
             (
                 {"catalog/find.py": "from catalog.models import Item, Registry\n\n\ndef find_item() -> 'Item': ...\n"},
                 {"catalog/models.py:Item.persist": 0.8},
+            ),
+        ),
+    ),
+    "a call that the calling file gets": Story(
+        ("parcels/send.py:send_again",),
+        {
+            "parcels/__init__.py": "",
+            "parcels/box.py": "class Parcel:\n    def dispatch(self): ...\n\n\ndef find_parcel() -> Parcel: ...\n",
+            "parcels/send.py": "from parcels.box import find_parcel\n",
+        },
+        (
+            (
+                {"parcels/send.py": "from parcels.box import find_parcel\n\n\ndef send_again():\n    find_parcel().dispatch()\n"},
+                {"parcels/box.py:find_parcel": 1.0, "parcels/box.py:Parcel.dispatch": 0.8},
             ),
         ),
     ),
@@ -263,6 +286,19 @@ STORIES = {
             ({"picks/two.py": "def pick(): ...\n"}, BOTH_PICKS),
         ),
     ),
+    "branches of the calling file itself": Story(
+        ("prongs/own.py:go_prong",),
+        {
+            "prongs/__init__.py": "",
+            "prongs/left.py": "def prong(): ...\n",
+            "prongs/right.py": "def prong(): ...\n",
+            "prongs/own.py": EITHER_PRONG + GO_PRONG,
+        },
+        (
+            ({"prongs/own.py": "from prongs.left import prong\n" + GO_PRONG}, {"prongs/left.py:prong": 1.0}),
+            ({"prongs/own.py": EITHER_PRONG + GO_PRONG}, {"prongs/left.py:prong": MAY_RUN, "prongs/right.py:prong": MAY_RUN}),
+        ),
+    ),
     "a module whose branches go and come": Story(
         ("forks/taken.py:go_fork",),
         {
@@ -304,7 +340,17 @@ def test_an_update_moves_the_links_of_files_that_nobody_edited(tmp_path: Path) -
         return write
 
     files = {path: text for story in STORIES.values() for path, text in story.files.items()}
-    steps = run_replay(tmp_path, [(str(n), edit(n)) for n in range(max(len(s.edits) for s in STORIES.values()))], initial_files=files)
+    files |= {f"aside/m{n}.py": X for n in range(20)}  # with these, the files that call are few enough for an update
+    calling = sorted({caller.split(":")[0] for story in STORIES.values() for caller in story.callers})
+
+    def read_again(repo: Repo) -> None:
+        for path in calling:
+            repo.write(path, files[path] + "# read again\n")
+
+    edits = [(str(n), edit(n)) for n in range(max(len(s.edits) for s in STORIES.values()))]
+    first, *steps = run_replay(tmp_path, [("the calling files", read_again), *edits], initial_files=files)
+    assert first.incremental_path_taken
+    assert first.diff.empty and not first.strict and not first.db_diff, (first.diff.summary(), first.strict[:3], first.db_diff)
     for n, step in enumerate(steps):
         assert step.incremental_path_taken, n
         for name, story in STORIES.items():

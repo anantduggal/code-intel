@@ -275,6 +275,18 @@ def test_a_caller_that_changed_its_name_or_place_still_uses_what_is_gone(git_rep
     assert not _by_rule(review(repo.path, "HEAD~2..HEAD"), "removed-still-referenced")
 
 
+def test_a_line_is_asked_by_the_function_that_it_stands_in_now(git_repo):
+    """``key`` becomes ``_key``, with the function inside of it, and a new one takes the old name."""
+    repo = git_repo("web")
+    repo.write("tsconfig.json", "{}\n")
+    key = "export function key(c: () => number) {\n  function mapped() {\n    return c() + 1\n  }\n\n  return mapped()\n}\n"
+    repo.write("src/key.ts", key)
+    repo.commit("before")
+    repo.write("src/key.ts", key.replace("function key", "function _key") + "\nexport function key(c: () => number) {\n  return _key(c)\n}\n")
+    repo.commit("after")
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+
+
 def test_a_typescript_caller_that_was_renamed_with_its_file(git_repo):
     repo = git_repo("web")
     rates = "export function rate(x: number) {\n  return x * 2\n}\n"
@@ -294,6 +306,27 @@ def test_a_typescript_caller_that_was_renamed_with_its_file(git_repo):
     [found] = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
     assert found.severity == "error"
     assert ("src/invoice.ts", 5) in {(e.path, e.line) for e in found.evidence}
+
+
+@pytest.mark.parametrize(
+    ("call", "told"),
+    [("web.shut(2)", False), ("till.shut(2)", True), ("till.shut(1)", True)],
+    ids=["on another object", "edited", "as it was"],
+)
+def test_a_function_of_the_same_name_in_another_file_is_the_old_one_only_with_the_same_object(git_repo, call, told):
+    repo = git_repo("web")
+    repo.write("tsconfig.json", "{}\n")
+    till = "export class Till {\n  shut(n: number) { return n }\n  open() { return 1 }\n}\n"
+    repo.write("src/till.ts", till)
+    repo.write("src/old.ts", "import { Till } from './till'\nexport function close(till: Till) {\n  return till.shut(1)\n}\n")
+    repo.commit("before")
+    repo.write("src/till.ts", till.replace("  shut(n: number) { return n }\n", ""))
+    repo.remove("src/old.ts")
+    on = call.partition(".")[0]
+    repo.write("src/new.ts", f"export function close({on}: any) {{\n  const more = 1\n  const less = more - 1\n  return less + {call}\n}}\n")
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert [(e.path, e.line) for f in found for e in f.evidence] == ([("src/new.ts", 4)] if told else [])
 
 
 SHOP = {
@@ -3169,6 +3202,41 @@ def test_who_imports_a_default_that_is_no_more_is_told_under_whatever_name(git_r
     findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
     wanted = [("src/front.ts", 1), ("src/use.ts", 1), ("src/use.ts", 3), ("src/use.ts", 4)]
     assert sorted((e.path, e.line or 0) for f in findings for e in f.evidence) == (wanted if told else [])
+
+
+_OPTIONS, _SETUP = "<script lang=\"ts\">\nexport default { name: 'Tile' }\n</script>\n", '<script setup lang="ts">\nconst size = 1\n</script>\n'
+_NAMED = '<script lang="ts">\nconst Tile = { size: 1 }\nexport default Tile\n</script>\n'
+_CLASS = '<script lang="ts">\nexport default class Tile {}\n</script>\n'
+_COMPONENTS = {  # what the file was and is now (None: it is gone), and whether its user breaks: who imports the default, or `rate` (`rate_...`)
+    "setup": ("card.vue", _OPTIONS, _SETUP, False),
+    "two_steps": ("card.vue", _NAMED, _SETUP, False),
+    "class": ("card.vue", _CLASS, _SETUP, False),
+    "back": ("card.vue", _SETUP, _OPTIONS, False),
+    "bare": ("card.vue", _OPTIONS, "<template><p>1</p></template>\n", False),
+    "svelte": ("card.svelte", "<script>\n  export default {}\n</script>\n", "<script>\n  let size = 1\n</script>\n", False),
+    "deleted": ("card.vue", _OPTIONS, None, True),
+    "setup_deleted": ("card.vue", _SETUP, None, True),
+    "svelte_deleted": ("card.svelte", "<script>\n  let size = 1\n</script>\n", None, True),
+    "module": ("card.ts", "export default { size: 1 }\n", "export * as default from './all'\n", False),
+    "other_module": ("card.ts", "export default { size: 1 }\n", "export * as card from './all'\n", True),
+    "rate_module": ("card.ts", "export { rate } from './all'\n", "export * as rate from './all'\n", False),
+}
+
+
+def test_a_component_is_the_default_of_its_file_whatever_its_script_says(git_repo):
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    for name, (file, was, _, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", was)
+        repo.write(f"{name}/all.ts", "export const rate = 1\n")
+        use = "import Shown from './card'\nexport const all = [Shown]\n".replace("./card", f"./{file.removesuffix('.ts')}")
+        repo.write(f"{name}/use.ts", use.replace("import Shown", "import { rate }").replace("[Shown]", "[rate]") if name.startswith("rate") else use)
+    repo.commit("start")
+    for name, (file, _, now, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", now) if now is not None else (repo.path / name / file).unlink()
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    wanted = [(f"{name}/use.ts", line) for name, (*_, breaks) in _COMPONENTS.items() if breaks for line in (1, 2)]
+    assert sorted((e.path, e.line) for f in findings for e in f.evidence) == sorted(wanted)
 
 
 def test_the_default_of_a_file_says_nothing_of_another_function_that_it_lost(git_repo):

@@ -438,6 +438,23 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`callers`, `impact` and `sites` know the lines where a type names itself.** In Go each header of a method names its type, `func (s *Shelf) Put()`, and the answer
+  said of these lines that no link says what is meant there. They stand under "Inside itself" now, as a field of the type that it is in does, `next *Node`, in
+  every language: nobody has to read them to find a user, and a rename has to edit them.
+- **`impact` gives the same answer in every session.** Where TypeScript classes under a decorator of your project use the symbol, their names under
+  "hand one of these on as a value" stood in another order each time the server or the command was started, and in a long answer other names had
+  their lines shown. The order stays the same now for as long as the project does.
+- **A Vue or Svelte component that changes to `<script setup>` is no lost default.** `review` and `diff-impact` said of its file that it "has no default
+  export any more", an error with every file that imports it, though nothing breaks: a component is the default of its file, whatever its script says. The
+  same for a file that says `export * as default from "./all"` now. And a deleted component without an
+  `export default` that others still import is told now, too.
+- The steps in `docs/precise-mode.md` that use an empty repository work as written: that repository needs one commit.
+- **A new function that only has the name of a deleted one is not told as still using its methods.** A file with `createWSContext(ws)` was deleted and
+  another package got a function of that name; its `socket.close()`, on a socket of the browser, was told as a call of the removed `close`.
+- **Python: `if lambda: ...:` at the top level of a file no longer ends the whole build.** A lambda without parentheses as the condition of an `if`, `elif` or `while`, or as what a `for`, a `match` or an
+  `except` takes, was read as a statement of the module and asked for its name, and the project got no graph at all.
+- **A function that you rename to `_key`, with a new `key` in front of it, is not told as broken.** A review said that the helper inside it was
+  removed and still called: it looked for the call in the new function that has the old name. Each line is asked by the function it stands in now.
 - **Rust: a call inside a macro at the top of a file no longer ends the whole build.** `once!(SUM, Price(1).total())`, where two traits
   have a method `total`, stands in no function. Since the change that finds the method which Rust runs, its search asked for that
   function's own trait, and the project got no graph at all. The call has its link now, as one in a function has.
@@ -1669,6 +1686,18 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- The tests of required fields and of a write after a read judge their many small cases in a few reviews: 19 tests in place
+  of 40, each case still judged.
+- **The limits in the review docs are the ones in the code.** `docs/review.md` names 28 of them, such as how many callers of a function are
+  shown. A test compares each sentence with its constant, so the page cannot fall behind.
+- **Beside Rust or C, a new version number, a comment or a workflow step that starts no script makes no question wait.** An edit of a
+  settings file has the graph updated, about 7 seconds in a project of our own size, only where it tells the graph something new.
+  Existing graphs are rebuilt once.
+- For contributors: the test of what an update does to links begins with an update that reads only the calling files, and has two stories in which
+  the calling file itself is edited: its own branches, and a call that it gets.
+- **A file with thousands of functions no longer slows down the search for unused code.** For each line that reads a name, all functions of the file
+  were gone through to find the one around it. Now its lines and functions are gone through once, together.
+- **The README and the docs name every language in their first lines.** They left Rust out, and C, C++ and Kotlin stood there as "and more".
 - **`impact` names every line of a direct user.** It named the first ten and then said "... (23 places)", but whoever changes the function has to edit each of them. A
   file of tests that uses the symbol outside of a named test, as in TypeScript, stood there by its name alone: it has its lines now, too. In a long answer the rows come
   first, then the lines of the program, then those of the tests, and what has no room is told with the command that has it.

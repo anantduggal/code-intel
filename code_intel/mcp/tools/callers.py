@@ -30,6 +30,7 @@ from search.symbols import GROUP_KINDS
 _ROOM_BESIDE_MANY = 4_000  # of each, for the other lines of the text where the answer is of several symbols
 _ROOM_NO_CODE = 1_500  # for the lines that are no code
 _IDS = 60  # symbols of one name in a list to choose from
+INSIDE = "Inside itself: "  # before the lines where a symbol uses or names itself: no user, and they change with it
 MOST_OPEN = 150  # lines of code of one name: an answer about a symbol has 400 characters for them, by file and line
 #: What can be run from where it was handed to; a type is only named there.
 _CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
@@ -109,17 +110,19 @@ def _answer(ids: list[str], adapter: Any, source: Source | None, store: GraphSto
     return lines + text.beside(shown, room) if text.name else lines
 
 
-def beside_the_users(ids: list[str], shown: set[Place], store: GraphStore, source: Source) -> tuple[list[dict[str, Any]], list[str]]:
+def beside_the_users(
+    ids: list[str], shown: set[Place], store: GraphStore, source: Source
+) -> tuple[list[dict[str, Any]], list[Place], list[str]]:
     """What the text has beside the lines where the graph has a user of the symbol, in each version, which are ``shown``, for the command: the
-    lines of code that no link explains, and all of it in the words of the tool."""
+    lines of code that no link explains, those where it names itself, and all of it in the words of the tool."""
     text = _InText.of(ids, [store.find_node(i) for i in ids], source, store) if source.roots else _InText()
     if not text.name:
-        return [], []
+        return [], [], []
     left = [
         {"file_path": path, "line": line, "in": around, "code": cut(code)}
         for (path, line), (around, code) in text.unexplained(shown).items()
     ]
-    return left, text.beside(shown, Room())
+    return left, text.inside(shown), text.beside(shown, Room())
 
 
 class Open(NamedTuple):
@@ -134,6 +137,7 @@ class Open(NamedTuple):
     unjudged: dict[
         str, tuple[int, int]
     ]  # where ``code`` has more than an answer holds: how many further lines have the name, in how many files
+    inside: list[Place]  # where a method or a field of one begins that names it
     one_of_several: dict[str, str]  # for a name that the graph has more than once: the id of the first one asked for
     outside: list[str]  # the files that name one and are not in the graph, where ``code`` has no line of them: none there can use it
     nameless: bool  # one has a name that no search can find
@@ -194,7 +198,8 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     several = store.query(f"SELECT name FROM CodeNode WHERE name {among('names')} GROUP BY name HAVING count(*) > 1", told)
     ids_of = {name: of_name[name][0] for (name,) in several}
     asked = asking_lines(unnamed, source, store, most)
-    return Open(found, beside, only_the_word, by_name, unjudged, ids_of, sorted(outside), nameless, asked)
+    inside = sorted({place for text, by_links in zip(texts, explained, strict=True) for place in text.inside(by_links)})
+    return Open(found, beside, only_the_word, by_name, unjudged, inside, ids_of, sorted(outside), nameless, asked)
 
 
 def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
@@ -211,7 +216,8 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
     # In TypeScript a decorator has no link at all.
     begins = {(node[3], str(node[1]), node[4]): i for i, node in nodes.items()}
     named = dict[str, list[tuple[str, Place]]]()
-    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in ("", *_TS_EXTENSIONS)}).items():
+    may_be = dict.fromkeys(path for path, _, _ in begins if suffix(path) in ("", *_TS_EXTENSIONS))  # each once, in the order of the symbols
+    for path, lines in source.lines_of(may_be).items():
         text = "\n".join(lines)
         if (ending := suffix(as_text_says(path, text))) not in _TS_EXTENSIONS:
             continue
@@ -396,6 +402,7 @@ class _InText:
     code: dict[Place, tuple[str, str]] = field(default_factory=dict)  # a use as code: the function around it, and the line
     other: dict[Place, str] = field(default_factory=dict)  # a link says that this is another symbol of the name: which
     no_use: dict[Place, str] = field(default_factory=dict)  # what else such a line is
+    itself: set[Place] = field(default_factory=set)  # where a method or a field of it begins that names it
     its_imports: set[Place] = field(default_factory=set)  # the imports in files whose links all lead to it
     no_code: set[Place] = field(default_factory=set)  # in a comment, in a longer string, in a file that is no code
     in_settings: set[Place] = field(default_factory=set)  # those in settings, scripts and pages that may use it
@@ -452,6 +459,8 @@ class _InText:
                 self.other[place] = to
             elif hit.cls in OPEN_CLASSES or hit.cls in ("calls-target", "decorator", "calls-other"):
                 self.code[place] = (hit.enclosing, hit.code)
+            elif hit.cls == "itself":
+                self.itself.add(place)
             elif hit.cls == "definition":
                 self.no_use[place] = "other definition"
             elif hit.cls in ("text", "unindexed"):
@@ -478,6 +487,10 @@ class _InText:
         """The lines of code beside those that are ``shown`` where no link says what is meant."""
         return {place: use for place, use in sorted(self.code.items()) if place not in shown and place not in self.its_imports}
 
+    def inside(self, shown: set[Place]) -> list[Place]:
+        """Where it names itself, but for the lines that are told already."""
+        return sorted(self.itself - shown - self.code.keys())
+
     def beside(self, shown: set[Place], room: Room) -> list[str]:
         """What the text has beside the places that are ``shown``: the lines of code that no link explains, the number of those that
         are no use of it, and what can be said of all."""
@@ -502,6 +515,8 @@ class _InText:
                 "sites",
             )
         said = shown | self.code.keys()
+        if inside := self.inside(shown):
+            out.append(f"\n{INSIDE}{Room(by_line=min(room.by_line, _ROOM_NO_CODE)).by_file(inside, 'sites')}")
         namesakes = Counter(symbol for place, symbol in self.other.items() if place not in said)
         not_it = []
         if namesakes:
