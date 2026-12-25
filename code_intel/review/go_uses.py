@@ -98,7 +98,7 @@ def lost_to(ctx: Context, gone: Node, path: str, line: int, user: str = "") -> s
     was = [
         said
         for home, meaning in had.values()
-        if (said := head.spelled(after if home is before else head.package(home.at), meaning)) is not None
+        if (said := head.spelled(after if home is before else head.at(home.at) or home, meaning)) is not None
     ]
     now = [said for home, meaning in has.values() if (said := head.spelled(home, meaning)) is not None]
     # a method is known by its name alone here, so another type's may stand on the line as well: then all of them have to be refused
@@ -169,9 +169,15 @@ def new_signature(ctx: Context, before: Node, after: Node) -> NewSignature | Non
     if had is None or has is None:
         return None
     was, now = head.spelled(own, had[1]), head.spelled(*has)
-    if was is None or now is None or was == now or was.kind != "function" or now.kind != "function":
+    if was is None or now is None or was.kind != "function" or now.kind != "function" or _can_be_one(head, was, now):
         return None
     return NewSignature(now, was, (_written(base, before), _written(head, after)))
+
+
+def _can_be_one(side: Surface, was: Spelled, now: Spelled) -> bool:
+    """Whether a function takes and gives what it did, as far as this machine knows."""
+    pairs = (was.bounds, now.bounds), (was.takes, now.takes), (was.gives, now.gives)
+    return all(len(some) == len(others) and all(map(side.can_be_one, some, others)) for some, others in pairs)
 
 
 def refused(ctx: Context, change: NewSignature, function: Node, path: str, at: list[int]) -> bool:
@@ -491,7 +497,7 @@ class _Calls:
             return False
         if (SIGN, "struct") in (kind[0], made[0]):
             kind, made = (tuple(word for word in some if word[1][:1] != '"') for some in (kind, made))  # the tags do not count
-            return made[0][1] not in ("interface", *_INTERFACES) and _are_identical(kind, made) is False
+            return made[0][1] not in ("interface", *_INTERFACES) and self._are_identical(kind, made) is False
         return kind[0][0] == BASIC and made[0] in ((SIGN, "map"), (SIGN, "("), (SIGN, "chan"), (SIGN, "*"))
 
     def _underlying(self, kind: Written) -> Written:
@@ -564,18 +570,36 @@ class _Calls:
         own = self._underlying(kind)
         if is_interface:  # which other types have what an interface asks for is not told here
             if own[:1] == made[:1] == ((SIGN, "interface"),):
-                return _asks_for_more(made, own)
+                return self._asks_for_more(made, own)
             return False if now == was or len(made) == 3 or made == ((BASIC, "any"),) else None
         if not kind and now == was:
             return False
         if not own or not made:
             return None
         if kind[0][0] in (BASIC, NAMED) and now[0][0] in (BASIC, NAMED):  # one with other arguments is another one, too
-            return None if _are_identical(kind, now) is None else True  # two types with a name are two types (Go spec, "Type identity")
+            # two types with a name are two types (Go spec, "Type identity")
+            return None if self._are_identical(kind, now) is None else True
         if own[0] == (SIGN, "chan") and own[1:2] != ((SIGN, "<-"),) and _is_channel(made):  # to one that sends or receives alone as well
             own, made = own[1:], made[2 if (SIGN, "<-") in made[:2] else 1 :]
-        same = _are_identical(own, made)
+        same = self._are_identical(own, made)
         return None if same is None else not same
+
+    def _are_identical(self, one: Written, other: Written) -> bool | None:
+        """Go spec, "Type identity"; None where the words do not say it, as with an interface that is made of others,
+        or where one is of a package whose source is not on this machine."""
+        if one == other:
+            return True
+        is_unsaid = (SIGN, EMBEDDED) in (*one, *other) or _is_open(one) or _is_open(other)
+        return None if is_unsaid or self.head.can_be_one(one, other) else False
+
+    def _asks_for_more(self, interface: Written, given: Written) -> bool | None:
+        """Whether an interface asks for a method that a value of another one does not surely have (Go spec, "Implementing an interface")."""
+        (wanted, all_wanted), (has, all_had) = _methods(interface), _methods(given)
+        same = [
+            self._are_identical(has[name], signature) if name in has else None if not all_had else False
+            for name, signature in wanted.items()
+        ]
+        return True if False in same else None if None in same or not all_wanted else False
 
     def _type_of(self, given: Tree) -> Written:
         """The type that an expression surely has now, as far as the text says it: the one that is written where its parts are declared.
@@ -995,13 +1019,6 @@ def _lacks_an_argument(kind: Written) -> bool:
     return any(how == SIGN and word[:1] == "$" and word[1:].isdigit() for how, word in kind)
 
 
-def _are_identical(one: Written, other: Written) -> bool | None:
-    """Go spec, "Type identity"; None where the words do not say it, as with an interface that is made of others."""
-    if one == other:
-        return True
-    return None if (SIGN, EMBEDDED) in (*one, *other) or _is_open(one) or _is_open(other) else False
-
-
 def _methods(asks: Written) -> tuple[dict[str, Written], bool]:
     """The methods that an interface names, each with what it takes and gives, and whether these are all."""
     found, i = {}, 2
@@ -1010,13 +1027,6 @@ def _methods(asks: Written) -> tuple[dict[str, Written], bool]:
         found[asks[i][1]] = asks[i + 1 : end]
         i = end
     return found, asks[i:] == ((SIGN, "}"),)
-
-
-def _asks_for_more(interface: Written, given: Written) -> bool | None:
-    """Whether an interface asks for a method that a value of another one does not surely have (Go spec, "Implementing an interface")."""
-    (wanted, all_wanted), (has, all_had) = _methods(interface), _methods(given)
-    same = [_are_identical(has[name], signature) if name in has else None if not all_had else False for name, signature in wanted.items()]
-    return True if False in same else None if None in same or not all_wanted else False
 
 
 def _hands_on_a_list(given: list[Tree]) -> bool:

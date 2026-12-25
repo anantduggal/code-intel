@@ -1489,6 +1489,55 @@ def test_a_call_that_the_change_wrote_anew_is_asked_as_it_stands() -> None:
     assert _broken(before, after)
 
 
+LOGS = {  # what is imported and taken before, and after, who calls it, whether Go refuses that now
+    "one that is not here, an interface": (
+        '"github.com/go-kit/log"',
+        "log.Logger, x int",
+        None,
+        "log.Logger",
+        "func bill() { Price(nil) }",
+        False,
+    ),
+    "one that says its name in a part": (
+        '"github.com/acme/go-log/v3"',
+        "log.Logger, x int",
+        None,
+        "log.Logger",
+        "func bill() { Price(nil) }",
+        False,
+    ),
+    "one that moved and left an alias": (
+        '"github.com/go-kit/kit/log"',
+        "log.Logger",
+        '"github.com/go-kit/log"',
+        "log.Logger",
+        'import "github.com/go-kit/kit/log"\n\nfunc bill(l log.Logger) { Price(l) }',
+        False,
+    ),
+    "Go's own, and then one of the project": (
+        'std "log"',
+        "*std.Logger",
+        '"example.com/shop/log"',
+        "*log.Logger",
+        'import "log"\n\nfunc bill(l *log.Logger) { Price(l) }',
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", LOGS)
+def test_a_package_is_known_by_its_path_not_by_its_name(case: str) -> None:
+    """Go spec, "Type identity": a type with a name is another one than all others, and an alias is none of its own."""
+    at, takes, at_now, takes_now, user, breaks = LOGS[case]
+    before = {
+        "price.go": f"package shop\n\nimport {at}\n\nfunc Price(l {takes}) {{}}\n",
+        "bill.go": f"package shop\n\n{user}\n",
+        "log/log.go": "package log\n\ntype Logger struct{}\n",
+    }
+    after = {"price.go": f"package shop\n\nimport {at_now or at}\n\nfunc Price(l {takes_now}) {{}}\n"}
+    assert bool(_broken(before, after)) == breaks
+
+
 def test_a_new_name_for_a_parameter_breaks_nothing() -> None:
     before = {"price.go": WHOLE, "bill.go": "package shop\n\nfunc bill(x int) int { return Price(x) }\n"}
     assert (
