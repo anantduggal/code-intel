@@ -54,7 +54,7 @@ from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.import_resolver import ModuleFiles, loaders, waits_for
 from pipeline.languages.of_file import is_python
 from pipeline.loads_by_path import link_loads
-from pipeline.module_scope import ModuleScope, read_module_scope, ways_to_bind
+from pipeline.module_scope import Binders, ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import (
@@ -4268,6 +4268,7 @@ class _ClassResolver:
         self._return_types: dict[str, str | None] = {}
         self._star_cache: dict[tuple[str, str], _Kept] = {}
         self._ways_cache: dict[tuple[str, str], _Kept] = {}
+        self._binders: dict[str, Binders | None] = {}  # by file, None for one that cannot be read
 
     @functools.cached_property
     def _module_files(self) -> ModuleFiles:
@@ -5656,12 +5657,16 @@ class _ClassResolver:
         return self._memo(self._ways_cache, (file_path, name), own, self._find_ways_to, file_path, name)
 
     def _find_ways_to(self, file_path: str, name: str) -> list[tuple[str, str] | None]:
-        try:
-            tree = python_tree(self._source(file_path))
-        except (SyntaxError, ValueError):
+        if file_path not in self._binders:
+            try:
+                self._binders[file_path] = Binders(python_tree(self._source(file_path)))
+            except (SyntaxError, ValueError):
+                self._binders[file_path] = None
+        binders = self._binders[file_path]
+        if binders is None:
             return [None]
         found: list[tuple[str, str] | None] = []
-        for source, runs in ways_to_bind(tree, name):
+        for source, runs in binders.ways_to(name):
             way = None
             if source is not None:
                 dots, module, there = source

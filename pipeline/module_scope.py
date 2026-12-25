@@ -10,7 +10,9 @@ import any``, after core.py dropped ``any``, bound to a vendored configobj's ``a
 from __future__ import annotations
 
 import ast
+import bisect
 import logging
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -94,25 +96,36 @@ class Way(NamedTuple):
     runs: bool  # whenever the module does, for it stands in no branch
 
 
-def ways_to_bind(tree: ast.Module, name: str) -> list[Way]:
-    """The statements that may be the last to bind *name*, the last one first, up to one that surely runs. A star import may lack the name, so
-    it ends nothing. What a function sets by ``global`` can come after them all."""
-    ways = [Way(None, False)] if any(isinstance(node, ast.Global) and name in node.names for node in ast.walk(tree)) else []
-    for top in reversed(tree.body):
-        for node in reversed(_Bindings().add_all([top])):
-            found = _Bindings()
-            found.add(node)
-            runs = node is top and not isinstance(node, (ast.For, ast.AsyncFor, ast.Match))
-            ways += [Way((dots, module, "*"), runs) for dots, module in reversed(found.stars)]
-            if name in found.imports:
-                ways.append(Way(found.imports[name], runs))
-            elif name in found.names and not (isinstance(node, ast.AnnAssign) and node.value is None):
-                ways.append(Way((0, "", "") if isinstance(node, ast.Import) else None, runs))
-            else:
-                continue
-            if runs:
-                return ways
-    return ways
+class Binders:
+    """The statements that bind the names of a module, with the place of each: read once, for all the names that are asked for."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self._of: defaultdict[str, list[tuple[int, Way]]] = defaultdict(list)
+        self._stars: list[tuple[int, Way]] = []
+        self._by_global = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
+        place = 0
+        for top in tree.body:
+            for node in _Bindings().add_all([top]):
+                place += 1
+                found = _Bindings()
+                found.add(node)
+                runs = node is top and not isinstance(node, (ast.For, ast.AsyncFor, ast.Match))
+                self._stars += [(place, Way((dots, module, "*"), runs)) for dots, module in found.stars]
+                for name, source in found.imports.items():
+                    self._of[name].append((place, Way(source, runs)))
+                if not (isinstance(node, ast.AnnAssign) and node.value is None):
+                    way = Way((0, "", "") if isinstance(node, ast.Import) else None, runs)
+                    for name in found.names:
+                        self._of[name].append((place, way))
+
+    def ways_to(self, name: str) -> list[Way]:
+        """The statements that may be the last to bind *name*, the last one first, up to one that surely runs. A star import may lack the
+        name, so it ends nothing. What a function sets by ``global`` can come after them all."""
+        own = self._of.get(name, [])
+        since = next((n for n in range(len(own) - 1, -1, -1) if own[n][1].runs), 0)
+        place = own[since][0] if own and own[since][1].runs else 0
+        found = [*own[since:], *self._stars[bisect.bisect_left(self._stars, place, key=lambda star: star[0]) :]]
+        return [Way(None, False)] * (name in self._by_global) + [way for _, way in sorted(found, key=lambda each: each[0], reverse=True)]
 
 
 def _stars_after(tree: ast.Module) -> dict[str, tuple[tuple[int, str], ...]]:
