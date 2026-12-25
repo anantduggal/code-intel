@@ -21,7 +21,7 @@ from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_lang
 from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.languages.ts_sends import take_over_notes
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import SourceFiles, has_source, is_ts, source_files
+from pipeline.ts_file_walker import SourceFiles, is_ts, reads_its_own, source_files
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
 
 if TYPE_CHECKING:
@@ -48,7 +48,7 @@ class TsSource:
         keeps a tracked file of it. A Python repository whose only JS is a committed bundle builds as before."""
         if self.frontend is not None:
             return False
-        return self.typescript is not None and has_source(self.repo, self._tracked)
+        return self.typescript is not None and reads_its_own(self.repo, self.scan)
 
     @cached_property
     def sources(self) -> SourceFiles:
