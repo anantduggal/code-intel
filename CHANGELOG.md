@@ -1596,6 +1596,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **After an edit of something that a TypeScript file exports fewer files are read again.** An update read whoever imports the file, directly or
+  through others, if the file showed anything else than before. Now only those to whom a name of the edited statement leads: another prop type
+  is nothing to who imports a helper from the same file.
+  - Your next build builds the graph once in full.
 - **"Will break" is said only where something breaks, with the reason.** You change the inside of a function, and `diff-impact`, the pull
   request report, the MCP tool and the explorer marked everybody who calls it "will break". They look at what became of the
   declaration now, and read each call as it stands after the change:
