@@ -111,9 +111,6 @@ _FUNC_BOUNDARY_TYPES = frozenset({"arrow_function", "function_declaration", "fun
 # Hook name regex: use followed by uppercase letter (e.g. useAuth, useState)
 _HOOK_NAME_RE = re.compile(r"^use[A-Z]")
 
-# Wrapper functions that wrap inner component functions
-_WRAPPER_FUNCTIONS = frozenset({"memo", "forwardRef"})
-
 # ---------------------------------------------------------------------------
 # Phase 37: Helper functions for Component/Hook classification
 # ---------------------------------------------------------------------------
@@ -191,14 +188,14 @@ def _get_wrapper_name(callee_node: Any) -> str | None:
 
     if callee_node.type == "identifier":
         name = callee_node.text.decode("utf-8", errors="replace")
-        if name in _WRAPPER_FUNCTIONS:
+        if name in ts_shown.WRAPPERS:
             return name
 
     elif callee_node.type == "member_expression":
         prop_node = callee_node.child_by_field_name("property")
         if prop_node:
             name = prop_node.text.decode("utf-8", errors="replace")
-            if name in _WRAPPER_FUNCTIONS:
+            if name in ts_shown.WRAPPERS:
                 return name
 
     return None
@@ -266,7 +263,7 @@ def parse_ts_repo(
         source, tree = parsed.source, parsed.tree
 
         found = found_in(tree)
-        _update_file_metadata(node, tree, source, found)
+        _update_file_metadata(node, tree, source, found, component=parsed.code is not None)
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found)
         _of_a_program(file_path, symbol_nodes)
         own: dict[str, bool] = {}
@@ -337,14 +334,14 @@ def _of_a_program(file_path: str, symbols: Iterable[Node]) -> list[Node]:
     return found
 
 
-def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:
+def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found, *, component: bool) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
     if any(_default_of(child) is not None for child in tree.root_node.children):
         node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
-    node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source)}
+    node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source, component=component)}
     imports = _extract_imports(tree, source, found)
     if imports:
         node.metadata["imports"] = imports
