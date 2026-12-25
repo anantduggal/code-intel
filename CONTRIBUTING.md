@@ -181,6 +181,26 @@ All non-`sql` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`, or
 3. When `scope is None`, partition your output so the caller sees `## Backend` and `## Frontend` sections.
 4. Test what a scope keeps with one case per value, in one test. See `test_scope.py`.
 
+## A new version beside the present one
+
+The tests are small programs. `.github/workflows/gate.yml` holds a candidate beside the present version on real, pinned
+projects (`eval/gate/projects.json`), and on kinds of code that most projects do not have (`eval/gate/made.py`): each
+command ends, an update is what a whole build is, no link and no line of an answer is gone, nothing is newly said to break,
+and seconds and memory stay. The projects are read and never run, and no model is asked. It runs by hand, with two full shas.
+
+What a change takes away on purpose it names itself, in a new file `eval/gate/named/<short-description>.txt`:
+
+```
+# impact leaves out lines that only compare the function
+starlette | answer | impact * | no more under 'handed_on, NoMatchFound'* | 9
+```
+
+That is a row of the run's `all.txt`, with `*` where rows differ, and how many it covers. The number has to be right, so
+that nobody waves through what nobody has looked at. An error is never named away. The run keeps both records, to read
+again: `python eval/gate/judge.py base.json.gz new.json.gz --all all.txt`.
+
+A fault that the gate let through gets its project or its kind of code there, with the cure.
+
 ## Code style
 
 - Python: ruff with 140-char line length, type hints everywhere possible. New files must be `ruff format` clean;
