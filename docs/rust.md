@@ -118,6 +118,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   that it can be is a possible call (0.6), with their number in `metadata.one_of`.
 - **A type that a macro writes** (`seek!(pub enum Seek { .. })`) has no node. Its methods belong to the `Seek` of the module where its own `impl Seek` stands,
   so a value of that type leads to them, also where several files have a `Seek` each.
+- **An impl for a type parameter** (`impl<T: Named> Tag for T`, for `&T` too) gives its methods to each type that meets the bounds, after the type's
+  own methods and those of the traits written for it. The trait must be in scope. A bound of the workspace is met by an impl of the project, one
+  such impl may lead to the next (four steps); one of std or of another crate by the project's own impl or derive. Of a type of another crate
+  nobody here can say it: then the call is possible (0.6), and has no link where it is a type of std, which may have a method of that name.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on

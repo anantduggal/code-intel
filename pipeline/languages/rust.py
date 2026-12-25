@@ -368,10 +368,22 @@ class _Block:
     module: Module
     gates: tuple[str, ...] = ()  # the `cfg`s that it stands under, written on it and around it
     is_test: bool = False
+    head: str = field(default="", compare=False)  # an impl's: the type that it is for, as it is written
+    generics: dict[str, list[str]] = field(default_factory=dict, compare=False)  # an impl's own type parameters -> their bounds
 
     @property
     def asker(self) -> tuple[Crate | None, str, tuple[str, ...]]:
         return self.module.crate if self.is_test else None, self.module.crate.package, self.gates
+
+
+@dataclass(frozen=True)
+class ForAParameter:
+    """`impl<T: Named> Tag for T`, or `for &T`: the trait's path, the bounds of T, and the methods that stand in it."""
+
+    module: Module
+    trait: tuple[str, ...]
+    bounds: list[str]
+    members: dict[str, Item]
 
 
 @dataclass
@@ -383,6 +395,7 @@ class _RepoState:
     # impl members: (node id, the impl, self type name, self type path, trait path or None)
     impl_links: list[tuple[str, _Block, str, tuple[str, ...] | None, tuple[str, ...] | None]] = field(default_factory=list)
     impls: list[tuple[_Block, tuple[str, ...] | None, tuple[str, ...] | None, Borrows]] = field(default_factory=list)  # the last: `for &T`
+    blankets: list[ForAParameter] = field(default_factory=list)  # `impl<T: Named> Tag for T`
     uses: list[Use] = field(default_factory=list)  # every binding, module- and function-level
     bodies: dict[str, list[tuple[str, int, int]]] = field(default_factory=lambda: defaultdict(list))  # path -> callers
     derefs: list[tuple[_Block, tuple[str, ...] | None, str, str]] = field(default_factory=list)
@@ -1715,11 +1728,15 @@ class _Emitter:
             generics, attrs = self._generics(child), self._leading(child)[0]
             # `#[cfg(test)] impl X { .. }`: its members are test code, compiled only in the test build
             is_test = is_test or _any(_CFG_TEST.search, attrs)
-            block = _Block(module, tuple(self._cfgs(attrs, self._around(child))), is_test)
+            block = _Block(module, tuple(self._cfgs(attrs, self._around(child))), is_test, self.t(ty), generics)
             self.st.impls.append((block, *paths, borrows(self.t(ty))))
             self._macro_attributes(child, paths[0] or (), module)
+            before = len(self.st.impl_links)
             self._members(body, block, prefix=prefix, owner=self_type, trait=trait, parent_id=None, is_test=is_test,
                           trait_body=False, paths=paths, generics=generics, self_text=self.t(ty))
+            if paths[1] and (parameter := _ONE_BORROW.sub("", self.t(ty)).strip()) in generics:
+                made = [self.st.items[link[0]] for link in self.st.impl_links[before:] if link[1] is block]
+                self.st.blankets.append(ForAParameter(module, paths[1], generics[parameter], {m.name: m for m in made if m.kind == "method"}))
             if trait is not None and re.search(r"(?:^|\.)Deref$", trait):
                 target = next((m for m in body.named_children if m.type == "type_item"
                                and m.child_by_field_name("name") is not None

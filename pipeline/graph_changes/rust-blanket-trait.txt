@@ -1,0 +1,1 @@
+Rust: a call of a method that a type has through an impl for a type parameter (`impl<T: Named> Tag for T`) has a CALLS link.
