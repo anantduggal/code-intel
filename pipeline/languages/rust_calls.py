@@ -26,7 +26,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from itertools import combinations, groupby
-from typing import ClassVar, Literal, NamedTuple, TypeGuard
+from typing import Any, ClassVar, Literal, NamedTuple, TypeGuard
 
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
@@ -471,6 +471,9 @@ class _BodyType(NamedTuple):
     no_struct: bool  # it stands where only a variant is meant for certain
 
 
+_Unit = tuple[Any, dict[tuple[int, str], set[int]]]  # what is read in one go, a function mostly, and the names it met (`Resolver.met`)
+
+
 class CallTracer:
     def __init__(self, plugin, graph, st, ctx) -> None:
         from tree_sitter import Query, QueryCursor
@@ -481,7 +484,7 @@ class CallTracer:
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
         self.seen: dict[tuple[str, str, int], Edge] = {}
-        self.ty_cache: dict[tuple, Resolved | None] = {}
+        self.places: dict[tuple[str, int, int], set[str]] | None = None  # while a function is read under each `cfg`: a call's place -> where it leads
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
             if item.kind == "macro":
@@ -536,12 +539,41 @@ class CallTracer:
                 spans.setdefault((a, b), node_id)
             self.path = path
             tree = self.p._grammar.parse(src)
-            self.walk(tree.root_node, src, 0, spans, None)
+            units: list[_Unit] = []
+            self.walk(tree.root_node, src, 0, spans, None, units)
+            self._under_other_cfgs(units, src, spans)
+        self.res.ask_for(None, "", ())
         self._link_body_types()
         self._link_type_uses()
         self.stats["field_links"] = self.fields.publish()
 
-    def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None) -> None:
+    def _under_other_cfgs(self, units: list[_Unit], src: bytes, spans) -> None:
+        """Read each function again that uses a name which is something else under another `cfg` (`Resolver`): its calls lead there, too."""
+        for node, met in units:
+            if any(met.values()):
+                self.places = defaultdict(set)
+                self._begin(node, spans)
+                self.walk(node, src, 0, spans, None)
+                self.res.with_other_choices(met, lambda node=node: self.walk(node, src, 0, spans, None))
+                for (caller_id, line, _start), targets in self.places.items():
+                    for target in targets if len(targets) > 1 else ():
+                        edge = self.seen[caller_id, target, line]
+                        edge.metadata = {**(edge.metadata or {}), "cfg_twin": True}
+        self.places = None
+
+    def _begin(self, node, spans) -> dict:
+        """What is read from here on is one function, or one macro outside of any. The names that it meets come into what this gives."""
+        item = self.st.items.get(spans.get((node.start_byte, node.end_byte), "")) if spans else None
+        read = self.graph.get_node(item.node_id) if item is not None else None
+        if item is not None and read is not None:
+            gates = tuple((read.metadata or {}).get("cfg") or ())
+            self.res.ask_for(item.module.crate if read.is_test else None, item.module.crate.package, gates)
+        else:
+            self.res.ask_for(None, "", ())
+        self.res.met = {}
+        return self.res.met
+
+    def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None, units: list[_Unit] | None = None) -> None:
         """Each call, macro and reference of a file, in source order, resolved in the frame of the function holding
         it, with the bindings in scope there: a `let` once its initializer has been walked; an `if let`, `for`, match
         arm or closure binding until its end."""
@@ -552,6 +584,8 @@ class CallTracer:
             self._settle(w, start, src)
             if spans is not None and w.frame is not None:
                 w.frame.enter(start)
+            if units is not None and w.frame is None:  # each with the names that it meets, from here on
+                units.append((node, self._begin(node, spans)))
             caller = spans.get((start, -neg_end)) if spans else None
             if caller is not None and (name == "body" or name == "macro"):
                 w.frame = self.push(caller, -neg_end, w.frame)
@@ -696,7 +730,7 @@ class CallTracer:
     def _self_type(self, item) -> Ty | None:
         """What ``self`` is in a function: its trait as a bound, its impl's type, or the type an impl for a generic
         names (``impl<S: Sink> Sink for &mut S``); None outside an impl or trait."""
-        owner = item.owner_item
+        owner = self.res.owner_of(item)
         if owner is None:
             return self.ty_text(item.self_text, Scope(item.module, item.generics)) if item.self_text else None
         if owner.kind == "trait":
@@ -715,7 +749,7 @@ class CallTracer:
         self.fill_empty(node, src, frame, cache)
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
-            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
+            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra, node.start_byte)
         elif callee is None:
             self._keep_unplaced(_callee_of(node), node.child_by_field_name("arguments"), src, line0, frame, cache)
 
@@ -899,7 +933,7 @@ class CallTracer:
         if target is not None and target.node_id:
             place = (id(frame.module), frame.caller if frame.uses or frame.locals else "")
             self.macro_users[target.node_id].setdefault(place, frame)
-            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True})
+            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, mac.start_byte)
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -998,10 +1032,14 @@ class CallTracer:
         crate. A macro that nobody here calls may build the type that its own module knows by that name."""
         for macro, names in self.body_types.items():
             own, users = self.push(macro, 0, None), self._users_of(macro)
-            for named in names:
-                rooted = named.segs[0] == "crate"
-                for frame in [own] if rooted or not users else users:
-                    self._link_type(macro, named, frame, sure=rooted or bool(users))
+
+            def link(macro=macro, names=names, own=own, users=users) -> None:
+                for named in names:
+                    rooted = named.segs[0] == "crate"
+                    for frame in [own] if rooted or not users else users:
+                        self._link_type(macro, named, frame, sure=rooted or bool(users))
+
+            self.res.with_each_choice(link)
 
 
     def _use_members(self, node, src: bytes, line0: int, frame: Frame, types: list[str], fields: dict[str, str], inside: str, *, built: bool) -> None:
@@ -1304,7 +1342,7 @@ class CallTracer:
     def tier(self, frame: Frame, item) -> str:
         return "same_file" if self.file_of.get(id(item)) == self.path else "import_resolved"
 
-    def edge(self, caller: str, callee, tier: str, line: int, extra: dict) -> None:
+    def edge(self, caller: str, callee, tier: str, line: int, extra: dict, start: int) -> None:
         if self.ref_only:
             self.ref(caller, callee)
             return
@@ -1315,6 +1353,8 @@ class CallTracer:
             confidence = MAY_RUN
         for target in self.twins.get(id(callee), (callee,)):
             key = (caller, target.node_id, line)
+            if target.node_id and self.places is not None:
+                self.places[caller, line, start].add(target.node_id)
             known = self.seen.get(key)
             if not target.node_id or (known is not None and known.confidence >= confidence):
                 continue
@@ -1593,10 +1633,7 @@ class CallTracer:
         found = self._by_uses(segs, scope.uses, scope.module, "type") if scope.uses else None
         if found is not None:
             return found
-        key = (id(scope.module), segs)
-        if key not in self.ty_cache:
-            self.ty_cache[key] = self.res.resolve(scope.module, segs, ns="type")
-        return self.ty_cache[key]
+        return self.res.type_path(scope.module, tuple(segs))
 
     def item_ty(self, item, args, scope: Scope, depth: int) -> Ty | None:
         resolved = tuple(self.resolve_ast(a, scope, depth + 1) for a in args)
@@ -1786,8 +1823,8 @@ class CallTracer:
             return True
         for use in (*frame.uses, *frame.module.uses):
             if not use.glob and use.name != trait.name:  # aliases, including `use Trait as _`
-                target = use.target or self.res.resolve(use.module, use.path, ns="type")
-                if target and target[0] == "item" and target[1] is trait:
+                targets = use.targets or [self.res.resolve(use.module, use.path, ns="type")]
+                if any(target and target[0] == "item" and target[1] is trait for target in targets):
                     return True
         return False
 

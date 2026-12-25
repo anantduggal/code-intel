@@ -97,6 +97,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
+- **So does a call by a name that a `use`, a glob or a `mod` gives to two things, each under a `cfg`** (`#[cfg(unix)] use unix::open;` beside
+  `#[cfg(windows)] use windows::open;`), and what is called on the types behind such a name. A path that names one of the two leads to that one alone.
+  What stands under `cfg(test)` is what the tests of its crate get, and nobody else. What can never be built together with the caller is left out: a function under
+  `cfg(feature = "ai")` does not call what stands under `cfg(not(feature = "ai"))`.
 
 For a macro invoked in a module, trait or impl, `callers` names the file once per macro,
 however many times the file invokes it. A generated function with its own node owns its
