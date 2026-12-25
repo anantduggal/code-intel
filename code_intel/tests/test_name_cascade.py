@@ -33,12 +33,12 @@ CART = (
 
 
 def test_parsed_definitions_are_what_a_build_puts_in_the_graph(tmp_path) -> None:
-    """The parser's own view: a module-level name that is no constant (``items``, ``console``) and a ``def`` line in a
-    docstring are no definitions, and a file the build skips (a parse error, a missing file) has none. A method
-    (``checkout``) binds no name another file can import or call bare, so it is none either."""
+    """The parser's own view: a ``def`` line in a docstring is no definition, and a file the build skips (a parse error, a missing file)
+    has none. A method (``checkout``) binds no name another file can import or call bare, so it is none either."""
     files = {"shop/__init__.py": "", "shop/cart.py": CART, "shop/broken.py": "def total(:\n"}
     graph = build_python_graph(tmp_path, files, dead_code=False)
-    assert parsed_definitions(tmp_path, "shop/cart.py") == {("TAX_RATE", CONST), ("Cart", CLASS), ("total", FUNC)}
+    variables = {("items", NodeKind.VARIABLE), ("console", NodeKind.VARIABLE)}
+    assert parsed_definitions(tmp_path, "shop/cart.py") == {("TAX_RATE", CONST), ("Cart", CLASS), ("total", FUNC), *variables}
     for path in ("shop/cart.py", "shop/broken.py"):
         assert graph_definitions(graph, {path}) == {path: parsed_definitions(tmp_path, path)}
     assert parsed_definitions(tmp_path, "shop/missing.py") == set()
@@ -88,10 +88,12 @@ def test_a_definition_that_changes_kind_changes_its_name(tmp_path) -> None:
 
 
 def test_an_edit_that_leaves_definitions_alone_changes_no_name(tmp_path) -> None:
-    """Though the file binds module-level names that are no symbols: a regex over the source saw ``console`` as new on
-    every edit of such a file, and re-did every file that mentions it."""
+    """Though the file sets module-level names: a regex over the source saw ``console`` as new on every edit of such a file, and re-did
+    every file that mentions it. The graph has it as a variable, so it is new once."""
     (tmp_path / "cart.py").write_text("console = Console()\n\n\ndef total():\n    return 2\n")
-    assert not changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set(), {"cart.py"})
+    old = {"cart.py": {("total", FUNC), ("console", NodeKind.VARIABLE)}}
+    assert not changed_definition_names(old, tmp_path, {"cart.py"}, set(), {"cart.py"})
+    assert changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set(), {"cart.py"}).definitions == {"console"}
 
 
 def test_graph_definitions_are_module_scope_and_no_dunders() -> None:

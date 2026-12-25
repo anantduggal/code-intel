@@ -50,7 +50,8 @@ from pipeline.parser import extract_file_symbols
 from pipeline.py_imports import PyImport, imported_module, module_keys, records
 from pipeline.source import python_tree, read_source_text
 
-_DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT})  # what an import or a bare call binds
+#: What an import or a bare call binds.
+_DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT, NodeKind.VARIABLE})
 
 #: A module-scope definition as another file can bind it: its name and its kind.
 Definition = tuple[str, NodeKind]
@@ -80,8 +81,8 @@ def parsed_definitions(repo_path: Path, file_path: str) -> set[Definition]:
     """Definitions a build would extract from the Python file as it is now: the parser's own view, the graph's too.
 
     Like is compared with like, so a file whose definitions did not change has no changed names. A regex over the
-    source used to stand in here. It also saw module-level assignments (``console = Console()``) and ``def`` lines in
-    docstrings, none of which is a node, so editing such a file re-did every file that mentions those names (59 of
+    source used to stand in here. It also saw what was no node then, module-level assignments (``console = Console()``)
+    and ``def`` lines in docstrings, so editing such a file re-did every file that mentions those names (59 of
     rich's 190 one-file edits; the files re-done beyond the edited one, summed over them all, 689 -> 4,091).
     """
     extracted = extract_file_symbols(repo_path, file_path)

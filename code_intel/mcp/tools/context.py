@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, NodeKind
+from code_intel.constants import ASIDE_EDGES
 from code_intel.db import LINKS, GraphStore, among, by_place, surest_first
 from code_intel.dispatch import called_through
 from code_intel.graph import Place, joined_places, places_at, sure_places
@@ -29,6 +29,7 @@ from code_intel.mcp.tools.impact import (
     places_of_users,
 )
 from code_intel.mcp.tools.users import users_of
+from code_intel.models import is_aside
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +130,7 @@ def format_context(
     may_call, may_run = _through_interfaces(adapter, symbol_id, scope, callers, callees)
     callers, n_callers = [*callers, *({**c} for c in may_call)][:_TOP_N], n_callers + len(may_call)
     callees, n_callees = [*callees, *({**c} for c in may_run)][:_TOP_N], n_callees + len(may_run)
-    if symbol_id.endswith(f":{NodeKind.FIELD}"):  # nothing calls it, and it calls nothing
+    if is_aside(symbol_id):  # nothing calls it, and it calls nothing
         parts += _field_sections(adapter, symbol_id, scope, "callers" in expanded)
     else:
         parts += _calls_section("Callers", callers, n_callers, "callers" in expanded, _ALL_OF_THEM)

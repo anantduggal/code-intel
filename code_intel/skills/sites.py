@@ -26,12 +26,13 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
+from code_intel.models import is_aside
 from code_intel.skills.grammar import THROUGH_ITS_OWNER, Stands
 from code_intel.skills.reach import Reach
 from code_intel.skills.source import (
@@ -662,9 +663,9 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
     res = edges.resolve(m, graph_def, shape, by_line)
     if (
         edges.target and shape is Shape.OTHER and (receiver(m) or len(by_line[m.line]) == 1)
-    ):  # as a field is used: the edge of one stands for it
-        fields = {reached for reached in res.reached if reached.endswith(f":{NodeKind.FIELD}")}
-        res = res._replace(reached=frozenset(fields), exact=True) if fields and edges.target not in res.reached else res
+    ):  # as a field or a variable is used: the edge of one stands for it
+        aside = {reached for reached in res.reached if is_aside(reached)}
+        res = res._replace(reached=frozenset(aside), exact=True) if aside and edges.target not in res.reached else res
     to_target = edges.target in res.reached
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)

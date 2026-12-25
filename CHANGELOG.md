@@ -92,6 +92,12 @@
   build again.
 
 ### Added
+- **Python: who reads and who sets `router = APIRouter()`.** Only a name in capitals at the top of a file was known, so `callers router` found
+  nothing, though each route of the file is made with it. Every name that a statement at the top of a file sets is there now, with who reads
+  it and who sets it, to what, also through an import under another name. As a field, it is found by its name, `router` or
+  `shop/users.py:router`, and stands in no search, group or list of dead code. A name that a function, a class or one field has keeps its
+  answer, with the variables named below it. Existing graphs are rebuilt once.
+  A review that brings the graph up to date names the first of these users in the order of a fresh build; they stood behind all others.
 - **Rust: the graph knows who reads and who sets each field.** `order.paid`, `order.total += 1`, `Order { paid: true }`, `order.lines[0] = line`,
   patterns, tuple and variant fields count, each with its line and with what is put in, also inside `assert!`, `println!` and `matches!`.
   `Order { total, .. } => *total = 1` sets it, too. `&mut order.total`, which others may set, counts as possible. Asked for `Price.rate`, where `rate` is a
@@ -349,6 +355,13 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A project with a `new` between two calls builds again.** One line such as `Array.from(new Set(map(rows, (r) => r.id)))` in a TypeScript or JavaScript
+  file ended the build in an `AttributeError` and left no graph.
+- **A name that a file only passed on is missed when it goes.** `shop/api.py` had `from shop.tax import rate`, and `desk.py` calls `api.rate()`. When a
+  change deletes that import, or moves it into a function, `desk.py` fails, and `code-intel diff-impact` and `code-intel review` said nothing: the
+  definition is still there. Both now name the places that still take the name from there, also as a value, as a base class, as a constant, or when it is
+  a library's name. The same for `export { rate } from "./tax"` in TypeScript. There the function often goes in the same change
+  as the `export` line: who imports it from that file is named too.
 - **A TypeScript or JavaScript call on a value whose type nobody wrote is linked.** Before, these had no link:
   - what a function gives back: after `function open() { const bill = new Bill(); return bill }`, `open().pay()`, and chains such as
     `new Cart().add(1).add(2).total()` where `add` returns `this`, which is what it is called on;
@@ -1349,6 +1362,16 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **After an edit of a Go file, only its own package is read again.** An update read what every Go file of the project declares, and hundreds of
+  files of the modules that it uses, though nothing in them had changed. What reading a package gives is kept now under a key of all that
+  it depends on, as in the build cache of the `go` command, and taken over as long as the key is the same.
+  - Where the modules of a project are not on the machine, code-intel learns the names of their packages from the files that use them. Each
+    file was parsed up to three times for that; now once, and in an update only the files that changed.
+- **After an edit of a Go file, only the calls that it can change are followed again.** `code-intel build --incremental` and a review
+  followed the calls of every Go file after each edit. Now they read again what all Go files declare, compare that with the last build,
+  and follow calls only in the edited files and in those that use a name which means something else now. All other links are taken
+  over. The graph is the one that a full build makes.
+  - After a change of `go.mod` or `go.work`, all Go files are done again, as before.
 - **After an upgrade your agent goes by the rules of the new code-intel; `code-intel setup` need not run again.** The rules and the procedures were copied
   into `CLAUDE.md`, `AGENTS.md` and the skill files on the day of `setup`, and stayed as they were. Now the server says them itself, and that they hold over
   such a copy. The files keep a few lines that point there; `code-intel rules` and `code-intel skill NAME` print the texts of the installed version. A build
