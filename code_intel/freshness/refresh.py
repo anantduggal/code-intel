@@ -248,7 +248,10 @@ def refresh(
     if manifest.inputs_digest != digest:
         for_a_question = False  # it waits for a graph of other settings, which is to have every edit
     left: dict[str, str] | None = {} if for_a_question else None
-    seen = compare(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left)
+    head = history.head if history else None
+    seen = compare(
+        repo_path, db_path, frontend_root, manifest, digest, scan, head, own_typescript=lambda: ts is not None and ts.real_paths, left=left
+    )
     if seen.current:
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
