@@ -120,6 +120,27 @@ def test_a_page_is_no_matter_until_a_name_is_looked_for_in_it(tmp_path: Path, mo
         assert "docs/index.html:2" in str(store.query("SELECT * FROM CodeNode WHERE name = 'up'"))
 
 
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("docs/index.html", "<h1>Our till</h1>\n<script type=module src='../web/price.js'></script>\n"),
+        ("setup.cfg", "[metadata]\nname = till\n"),
+    ],
+)
+def test_the_first_script_beside_settings_that_say_the_same_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, text: str
+) -> None:
+    settings = {"docs/index.html": "<h1>Till</h1>\n", "setup.cfg": "[metadata]\nname = till\nversion = 1\n"}
+    asked = _Asked(tmp_path, monkeypatch, SLOW["c"] | {"shop/tax.py": FILES["shop/tax.py"]} | settings)
+    asked.write(path, text)
+    asked.write("web/price.js", "export function price() {\n  return 1\n}\n")
+    asked.ask()
+    assert asked.differs_from_a_build() == ""
+    with GraphStore(resolve_graph(asked.db)) as store:
+        store.init_db(read_only=True)
+        assert store.query("SELECT file_path FROM CodeNode WHERE name = 'price'") == [("web/price.js",)]
+
+
 def test_settings_of_a_frontend_are_found_however_its_path_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     asked = _Asked(tmp_path, monkeypatch, PROJECT_FILES)
     (tmp_path / "way").symlink_to(asked.repo.path)
