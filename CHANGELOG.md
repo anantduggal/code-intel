@@ -438,6 +438,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`callers`, `impact` and `sites` know the lines where a type names itself.** In Go each header of a method names its type, `func (s *Shelf) Put()`, and the answer
+  said of these lines that no link says what is meant there. They stand under "Inside itself" now, as a field of the type that it is in does, `next *Node`, in
+  every language: nobody has to read them to find a user, and a rename has to edit them.
 - **`impact` gives the same answer in every session.** Where TypeScript classes under a decorator of your project use the symbol, their names under
   "hand one of these on as a value" stood in another order each time the server or the command was started, and in a long answer other names had
   their lines shown. The order stays the same now for as long as the project does.
