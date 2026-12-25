@@ -1551,6 +1551,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **In a project with large settings or translation files the answer after an edit comes sooner.** The search for definitions that a settings file
+  names by path went through every character of each one twice. Now one sign that every such path has is looked for first. In umami, with 3.3 MB
+  of them, 0.21 s became 0.01.
 - Review tests prepare each repeated Git history once and give every case its own copy.
 - For contributors: a test session writes fewer files. It links the programs of a folder once, also when `PATH` names that
   folder more than once, and the repositories that tests make have no example hooks.
