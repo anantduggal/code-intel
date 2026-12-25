@@ -1408,6 +1408,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A function in React's `useCallback` is a symbol, as the same function without it.** `const save = useCallback(() => …, [])` and
+  `return { get: useCallback(async (url) => …, []) }` had none, so nobody could see who calls `save`, and a page that takes `get` out of a hook had
+  no link to it. Your next build builds the graph once in full.
 - **The second question to a running server is faster than the first.** `callers`, `impact` and `sites` did the same work for each question: they read the
   graph's list of files and words, and took the stamp of every file a second time. A server now keeps what it read from a graph until the next one is
   there, and takes each file's stamp once for a question. `impact` no longer opens a file where the graph has a link for each place of the name. An edit,
