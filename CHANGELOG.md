@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Python method that becomes `name = staticmethod(other)` is not gone.** `@staticmethod def default(server)` that is written as
+  `def on_starting(server)` and `default = staticmethod(on_starting)` gives the class the same `default`. `review` said "`default` was renamed" and
+  named whoever uses it. The same holds for `classmethod`. A function that is called in another way is told as before.
 - **`impact` and `callers` say of fewer lines that they hand a function on.** `x === price`, `isinstance(x, Cart)`, `except PriceError:`, `if (price)`,
   and `priceMock.mockReset()` were named as lines from which somebody can run it without naming it, so an agent opened them and the answer was not
   whole. They are uses now, no more; the function around each is among the users as before. `const { price } = shop` is one where the lines below only
