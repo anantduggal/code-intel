@@ -6,6 +6,8 @@ A case says what it needs of the graph as well, so that it cannot be equal by be
 
 A new case: files at the first commit, then what changes in each step (None: the file goes). A settings file, such as
 pyproject.toml, does not belong here: its change makes the update a full build, which would hide every other case.
+Routes are looked for in the whole project or not at all, so a case whose edit has to start that search is alone with it in its
+step: step 0 is OWN_ROUTER's, no other case edits a file there that mounts or declares a route.
 """
 
 from __future__ import annotations
@@ -422,6 +424,7 @@ MOUNTS = Case(
         "flaskapp/app.py": _flask("/api"),
     },
     [
+        {},
         {"webapp/main.py": _main("/goods")},
         {"tests/test_items.py": _asks("/goods/list")},
         {"webapp/main.py": _main("/goods", orders=True)},
@@ -437,7 +440,7 @@ def test_a_route_moves_with_the_place_where_its_router_is_mounted(steps: list[St
         "webapp/routers/orders.py:new_order:Function",
         "flaskapp/views.py:ping:Function",
     )
-    prefix, follows, mount, unmount, blueprint = (step.incremental for step in steps[:5])
+    prefix, follows, mount, unmount, blueprint = (step.incremental for step in steps[1:6])
     assert ("endpoint:GET:/goods/list", items) in _routes(prefix)
     asked = "tests/test_items.py:test_list:Function"  # reaches the handler only at the path that the mount gives
     assert [items in _targets(graph, asked, EdgeType.CALLS) for graph in (prefix, follows)] == [False, True]
@@ -467,6 +470,10 @@ OWN_ROUTER = Case(
 
 
 def test_a_route_follows_the_class_of_its_router_and_the_call_that_gives_an_app(steps: list[StepResult]) -> None:
+    others = [case for case in CASES if case is not OWN_ROUTER and case.steps]
+    edited = [text or "" for case in others for path, text in case.steps[0].items() if text != case.files.get(path)]
+    assert not [text for text in edited if "fastapi" in text or "flask" in text], "another case starts the search for routes in step 0"
+
     def shop(graph: KnowledgeGraph) -> dict[str, bool]:
         """Each address, and whether a part of it is not known"""
         nodes = [n.metadata or {} for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT and n.file_path.startswith("shop/")]
