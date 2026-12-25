@@ -242,6 +242,17 @@ def test_runner_commands_for_go_and_js() -> None:
     assert any(c.startswith("npx vitest run web/cart.test.ts") for c in cmds)
 
 
+def test_a_go_module_in_a_folder_is_entered_and_what_rust_tests_share_is_no_target() -> None:
+    files = {"server/go.mod": "module shop", "Cargo.toml": "[package]", "tests/pay/main.rs": "mod more;"}
+    asked = [("TestTotal", "server/pay/pay_test.go"), ("adds", "tests/common/mod.rs"), ("sums", "tests/pay/more.rs")]
+    hits = [SelectedTest(NodeInfo(name, name, "Function", path, 5, 9, True), 1.0, "calls") for name, path in asked]
+    assert run_commands(hits, read_text=files.get) == [
+        "(cd server && go test ./pay -run '^(TestTotal)$')",
+        "cargo test -- adds",
+        "cargo test --test pay -- sums",
+    ]
+
+
 def test_unknown_target_and_untested_code(shop) -> None:
     adapter, repo, _ = shop
     assert "No symbol matches target `nope`" in format_tests_for(select_for(adapter, "nope", roots={"": repo}))

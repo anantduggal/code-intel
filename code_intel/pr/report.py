@@ -13,6 +13,8 @@ Sections:
 - ``dead_code``: changed symbols the graph finds unreachable (``new`` when the diff added them)
 - ``hubs``: changed symbols with many callers, and the tests that reach them (``tests_for``, any signal)
 - ``tests``: test files to run: tests with a direct path to the change (``tests_for``), then test files the diff edits
+- ``test_commands``: how to run them (``run``), each language by its own runner; ``by_hand``: those of a language that has none here;
+  ``left_out``: how many the commands do not run, since they are more than :data:`TESTS_IN_COMMANDS`
 - ``removed``: definitions the diff deletes that the graph no longer has or that code still uses: where that code breaks
   (``referenced_by``), where another definition of the name answers now (``rebound``; the symbols around both are in the
   tiers too, ``via`` REMOVED), and where the code does not settle it (``unclear``)
@@ -24,12 +26,13 @@ from __future__ import annotations
 
 import json
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from code_intel.advanced.graphview import MemoryView
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.advanced.tests_for import SelectedTest, Selector, is_test_file
+from code_intel.advanced.tests_for import SelectedTest, Selector, commands_for_files, is_test_file
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
@@ -44,11 +47,16 @@ from code_intel.pr.diff import (
     line_in_diff,
     read_diff,
 )
+from code_intel.review.sources import WORKTREE, read_text
+from pipeline.languages import all_extensions
+from pipeline.languages.of_file import suffix
 
 #: A changed symbol with at least this many direct callers is a hub.
 HUB_MIN_CALLERS = 8
 #: Symbols listed per section in rendered output (JSON keeps everything).
 DISPLAY_LIMIT = 15
+#: Test files that the commands run.
+TESTS_IN_COMMANDS = 25
 
 
 def _meta(adapter: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -69,18 +77,18 @@ def _test_files(hits: list[SelectedTest]) -> list[str]:
     return list(dict.fromkeys(h.node.file_path for h in hits))
 
 
-def tests_to_run(selector: Selector, targets: list[NodeInfo], diffs: list[FileDiff]) -> list[str]:
+def tests_to_run(selector: Selector, targets: list[NodeInfo], diffs: list[FileDiff]) -> tuple[list[str], list[SelectedTest]]:
     """Test files to run for ``targets``: those with a direct path to them, closest first, then test files the diff
-    edits.
+    edits; and the tests in them that have such a path, but for the edited files: these run whole, since the edit can be in another test.
 
     The selection is ``tests_for``'s, the same as ``code-intel tests-for``. Only direct paths are kept (no hop
     through an object of a class, no name match): on click 8.3.2 → 8.3.3 they list 16 of the 17 test files that run
     the change, at precision 0.89. Every signal would list about half of click's suite. The selector reads
     fixtures' source from the repository, as ``code-intel tests-for`` does.
     """
-    hits = selector.select(targets) if targets else []
-    listed = _test_files([h for h in hits if h.depth is not None and not h.may])
-    return listed + [f for f in _edited_tests(diffs) if f not in listed]
+    hits = [h for h in (selector.select(targets) if targets else []) if h.depth is not None and not h.may]
+    listed, edited = _test_files(hits), _edited_tests(diffs)
+    return listed + [f for f in edited if f not in listed], [h for h in hits if h.node.file_path not in edited]
 
 
 def tests_reaching(selector: Selector, target: NodeInfo) -> list[str]:
@@ -88,9 +96,22 @@ def tests_reaching(selector: Selector, target: NodeInfo) -> list[str]:
     return _test_files(selector.select([target]))
 
 
+def _test_commands(tests: list[str], hits: list[SelectedTest], repo: Path, head: str) -> dict[str, Any]:
+    """The report's ``test_commands``. What tells how a project runs its tests is read where the diff ends, at the commit *head* or in the
+    working tree."""
+    given = tests[:TESTS_IN_COMMANDS]
+    if head == WORKTREE:
+        run, by_hand = commands_for_files(given, hits, roots={"": repo})
+    else:
+        run, by_hand = commands_for_files(given, hits, read_text=partial(read_text, repo, head))
+    return {"run": run, "by_hand": by_hand, "left_out": len(tests) - len(given)}
+
+
 def _edited_tests(diffs: list[FileDiff]) -> list[str]:
-    """Test files the diff adds or edits, sorted."""
-    return sorted({d.path for d in diffs if d.path and d.status != "deleted" and _is_test_path(d.path)})
+    """Test files the diff adds or edits, sorted: code, and not what a test reads (``tests/data/orders.json``)."""
+    code = all_extensions()
+    paths = {d.path for d in diffs if d.path and d.status != "deleted" and suffix(d.path) in code}
+    return sorted(path for path in paths if _is_test_path(path) or is_test_file(path))
 
 
 def _selection_graph(adapter: Any) -> Any:
@@ -119,7 +140,7 @@ def build_report(
     # One selection for the tests to run and every hub: each source file and test fact is read once, not per hub.
     selector = Selector(_selection_graph(adapter), roots={"": Path(repo)})  # graph paths are relative to the repo
     # Tests, though, may read a docstring: click prints it as help.
-    tests = tests_to_run(selector, [infos[c["id"]] for c in changed] + [infos[user] for user in read_by], diffs)
+    tests, hits = tests_to_run(selector, [infos[c["id"]] for c in changed] + [infos[user] for user in read_by], diffs)
     # A test without a name of its own (``test("base", () => ...)``) is its file to the graph.
     reading = [ref["file_path"] for f in change.fields if not f["class"] for ref in (*(f["read_at"] or ()), *(f["set_at"] or ()))]
     tests = list(dict.fromkeys([*tests, *(path for path in reading if is_test_file(path))]))
@@ -136,6 +157,7 @@ def build_report(
         "dead_code": dead,
         "hubs": hubs,
         "tests": tests,
+        "test_commands": _test_commands(tests, hits, Path(repo), change.head),
         "removed": removed.listed,
         "fields": change.fields,
         "notes": change.notes,
