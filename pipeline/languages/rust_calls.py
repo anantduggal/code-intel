@@ -338,9 +338,20 @@ class _TypeParser:
             return read(self, depth)
         if tok == "<":  # <T as Trait>::Assoc: an associated type, not followed
             return None
-        if tok in ("fn", "unsafe", "extern", "for", "_", "!", ""):
+        if tok in ("for", "_", "!", ""):
             return None
         return self.path(depth + 1)
+
+    def _function_pointer(self, depth: int):
+        """`fn(A) -> R`, `unsafe extern "C" fn()`: one type, and not followed."""
+        while self.peek() not in ("fn", "") and self.peek(1):
+            self.take()
+        self.take()
+        if self.peek() == "(":
+            self._tuple(depth + 1)
+        if self.peek() == "->":
+            self.take()
+            self.type(depth + 1)
 
     def _reference(self, depth: int):
         """`&'a mut T`: T."""
@@ -413,6 +424,7 @@ class _TypeParser:
         "[": _slice,
         "dyn": _bound,
         "impl": _bound,
+        **dict.fromkeys(("fn", "unsafe", "extern"), _function_pointer),
     }
 
     def path(self, depth: int):
@@ -1797,8 +1809,9 @@ class CallTracer:
             return
         name, line = _t(field, src), line0 + field.start_point[0] + 1
         value = self.infer(node.child_by_field_name("value"), src, frame, cache)
-        likely = value is not None and value.likely
-        types = [owner.item.node_id for owner in self.field_owners(value, name) if owner.item is not None and owner.item.node_id]
+        owners = self.field_owners(value, name)
+        likely = any(owner.likely for owner in owners) or (value is not None and value.likely)
+        types = [owner.item.node_id for owner in owners if owner.item is not None and owner.item.node_id]
         if not types:
             return
         place, behind = self._changed_with(node, src, frame, cache)
@@ -2052,10 +2065,13 @@ class CallTracer:
         if found is None or found.by_trait:
             return found
         methods = [found.method, *found.beside]
-        if found.beside:
+        if found.beside or found.likely:
             arguments = call.child_by_field_name("arguments")
             given = sum(not a.is_extra and a.type != "attribute_item" for a in arguments.named_children) if arguments is not None else 0
-            methods = [m for m in methods if sum(name != "self" for name, _type in m.params) == given] or methods
+            fitting = [m for m in methods if sum(name != "self" for name, _type in m.params) == given]
+            if found.likely and not fitting:
+                return None  # `jobs.send(job)` of a `Sender<Job>` is no `Job::send(&self)`
+            methods = fitting or methods
         likely = False
         if any(map(self.trait_arg, methods)) and all(m.trait == methods[0].trait for m in methods):  # `impl PartialOrd`, `impl PartialOrd<i32>`
             fitting, likely = self._that_fit(methods, call, src, frame, cache)
@@ -2576,7 +2592,22 @@ class CallTracer:
         if owner is None or owner.item is None:
             return owner.arg(int(name)) if owner is not None else None
         out = self.ty_text(owner.item.fields[name], Scope(owner.item.module, owner.item.generics, owner.as_borrowed(()), self.subst_of(owner)))
+        out = out.as_likely() if out is not None and owner.likely else out
         return _of_several(out, name in owner.item.either or said_twice((one.definition.module, one.definition.fields[name]) for one in owners))
+
+    @staticmethod
+    def behind(ty: Ty | None, method: str = "") -> Ty | None:
+        """What Rust looks at next where a value of this type has no such field, or no such ``method``, itself: the T of a smart pointer of std. A type
+        of another crate, `web::Data<T>`, nobody here reads: it likely derefs to its T, for a type parameter is used in the type (rustc, E0392).
+        Of several arguments that is the first, where the others are functions: `Lazy<T, fn() -> T>`. What this module knows by its name, a
+        `Mutex` of tokio, has its own methods."""
+        if ty is None or ty.kind != "ext" or not ty.args or ty.args[0] is None:
+            return None
+        if ty.last in _DEREF:
+            return ty.args[0] if method not in _WRAPPER_OWN else None
+        if _std_type(ty) or ty.last in _STD_RET or any(other is not None for other in ty.args[1:]):
+            return None
+        return ty.args[0].as_likely()
 
     def field_owners(self, ty: Ty | None, name: str, depth: int = 0) -> list[Ty]:
         """The type that has field ``name`` in `x.name`, ``ty`` being the type of x: its own, else what its ``Deref`` or a smart pointer
@@ -2586,8 +2617,10 @@ class CallTracer:
             return []
         if ty.kind == "tuple" and name.isdigit():
             return [ty]
-        if ty.kind == "ext" and ty.last in _DEREF and ty.args:
-            return self.field_owners(ty.args[0], name, depth + 1)
+        if (behind := self.behind(ty)) is not None:
+            if name == "0" and ty.last not in _DEREF:
+                return [Ty("tuple", args=(behind,), likely=True)]  # `State(app)` is taken apart in the same way
+            return self.field_owners(behind, name, depth + 1)
         found: dict[int, Ty] = {}
         for version in self._alike(ty.item) if ty.kind == "item" and ty.item is not None else ():
             its = ty if version is ty.item else ty.as_version(version)
@@ -2866,10 +2899,12 @@ class CallTracer:
         return None
 
     def _ext_method(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
-        """A std type's method the plug-in follows: a smart pointer's pointee's, or a workspace trait's impl for it."""
-        if ty.last in _DEREF and ty.args and name not in _WRAPPER_OWN:
-            return self._on_the_pointer(ty, name, frame) or self._for_the_pointer(ty, name, depth, frame)
-        return self._ext_impl_method(ty, name, frame)
+        """The method of a type outside of the project that the plug-in follows: what stands behind it has it, or a workspace trait's impl for it."""
+        if self.behind(ty, name) is None:
+            return self._ext_impl_method(ty, name, frame)
+        if ty.last not in _DEREF:
+            return self._ext_impl_method(ty, name, frame) or self._pointee_method(ty, name, depth, frame)
+        return self._on_the_pointer(ty, name, frame) or self._for_the_pointer(ty, name, depth, frame)
 
     def _on_the_pointer(self, ty: Ty, name: str, frame: Frame | None) -> _Found | None:
         """A method that takes the pointer itself, `self: Box<Self>`: Rust comes to it before it looks behind the pointer."""
@@ -3009,20 +3044,39 @@ class CallTracer:
     def _pointee_method(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
         """`Box<T>`, `Arc<T>`, a guard: T's method, unless it is a std trait's the wrapper implements itself (its own
         `Display`, say)."""
-        found = self.find_method(ty.args[0], name, depth + 1, frame)
+        inner = self.behind(ty, name)
+        found = self.find_method(inner, name, depth + 1, frame)
+        if found is not None and ty.last not in _DEREF:
+            lent = [m for m in (found.method, *found.beside) if not self._takes_the_value(m)]
+            found = found._replace(method=lent[0], beside=tuple(lent[1:])) if lent else None
+        if found is not None and inner is not None and inner.likely:
+            found = found._replace(likely=True)
         if found is not None and found[0].trait and found[0].trait in _FORWARDS.get(ty.last, {"Display", "Debug"}):
             owner = found[0].owner_item
             if owner is None or all(tr.name != found[0].trait for tr in owner.traits):
                 return None  # the wrapper's own impl of a std trait
         return found
 
+    def _takes_the_value(self, method: Item) -> bool:
+        """Whether a call moves the value into the method, `fn close(self)`, `self: Arc<Self>`. What a type of another crate derefs to cannot be moved
+        out of it (rustc, E0507; std's `Box` alone gives it away), but for a type that is copied."""
+        if method.receiver is None:
+            written = next((text for name, text in method.params if name == "self"), None)
+            return bool(written) and not borrows(written)
+        if method.receiver or borrows(method.self_text):  # `&self`; `impl Sum for &Cart { fn total(self) }`
+            return False
+        asked = self._asked_of(method.owner_item) if method.owner_item is not None and method.owner_item.kind != "trait" else None
+        return asked is not None and not asked.written("Copy")
+
     def _holder(self, ty: Ty | None, callee, depth: int = 0) -> Ty | None:
         """The type that has the method ``callee``, from ``ty`` on along the pointers and `Deref` targets that `find_method` follows. Its
         arguments are the ones that count: the T of a `Handle<T>` that derefs to a `Reg<User>` is not the T of `Reg<T>`."""
         if ty is None or depth > 4:
             return ty
-        if ty.kind == "ext" and ty.last in _DEREF and ty.args and callee.name not in _WRAPPER_OWN:
-            return self._holder(ty.args[0], callee, depth + 1) or ty
+        if (behind := self.behind(ty, callee.name)) is not None:
+            found = self._pointee_method(ty, callee.name, depth, None) if ty.last not in _DEREF else None
+            if ty.last in _DEREF or (found is not None and callee in (found.method, *found.beside)):  # else it is of an impl for the type itself
+                return self._holder(behind, callee, depth + 1) or ty
         it = ty.item if ty.kind == "item" else None
         if it is None or it.deref is None or _own_method(it, callee.name) or self._trait_method(it.traits, callee.name):
             return ty
@@ -3060,8 +3114,10 @@ class CallTracer:
         last = recv.last
         if last in ("MutexGuard", "RwLockReadGuard", "RwLockWriteGuard") and name in _UNWRAP:
             return recv  # LockResult<Guard>.unwrap(): the guard
-        if last in _DEREF and name not in _WRAPPER_OWN and recv.args:
-            return self._through_pointer(recv.args[0], name, depth)
+        if (behind := self.behind(recv, name)) is not None and (last in _DEREF or name not in _SAME):
+            if last not in _DEREF and self.find_method(behind, name) is not None:
+                return None  # the call is not of this one, or it would have its link
+            return self._through_pointer(behind, name, depth)
         if name in ("as_ref", "as_mut") and last in ("NonNull", *_GUARDS):
             return recv.arg(0) if last == "NonNull" else self._through_pointer(recv.arg(0), name, depth)
         if last in _GIVES_A_REFERENCE.get(name, ()) and (inner := recv.arg(0)) is not None:
@@ -3175,8 +3231,8 @@ class CallTracer:
             self.on_an_either = True  # `-x` and `!x` give the `Output` of an impl, which can be another type
         if inner is not None and inner.borrowed and node.children[0].type == "*":
             return inner.as_borrowed(inner.borrowed[1:])
-        if inner is not None and inner.kind == "ext" and inner.last in _DEREF:
-            return inner.arg(0)
+        if (behind := self.behind(inner)) is not None:
+            return behind
         if inner is not None and inner.kind == "item" and inner.item is not None and inner.item.deref is not None:
             return self.deref_target(inner)
         return inner
@@ -3340,6 +3396,8 @@ class CallTracer:
         if callee is not None and callee.kind in ("fn", "method"):
             if fn.type == "scoped_identifier":
                 recv = self._path_receiver(fn, src, frame)
+            elif (holder := self._holder(recv, callee)) is not None and holder.likely:
+                self.on_a_likely = True
             result = self.ret(callee, recv)
             definition = self.graph.get_node(callee.node_id)
             return Ty("future", args=(result,)) if definition is not None and definition.is_async else result
@@ -3801,8 +3859,8 @@ class CallTracer:
         receiver's std family (`_CLOSURE_PARAMS`); through a smart pointer, the pointee's."""
         if recv.kind != "ext":
             return None
-        if recv.last in _DEREF and recv.args and recv.args[0] is not None and name not in _WRAPPER_OWN:
-            return self.closure_params(recv.args[0], name)
+        if (behind := self.behind(recv, name)) is not None:
+            return self.closure_params(behind, name)
         family = _CLOSURE_PARAMS.get(recv.last)
         return family(recv, name) if family is not None else None
 
@@ -3854,8 +3912,8 @@ class CallTracer:
     def combinator_ret(self, recv: Ty, name: str, closure, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         """What a std combinator given a closure returns (`map`, `filter_map`, `and_then`, ...), from the closure's own
         return type (`_COMBINATORS`, by the receiver's family); any other method by `std_ret`."""
-        if recv.last in _DEREF and recv.args and recv.args[0] is not None and name not in _WRAPPER_OWN:
-            return self.combinator_ret(recv.args[0], name, closure, src, frame, cache, depth)
+        if (behind := self.behind(recv, name)) is not None:
+            return self.combinator_ret(behind, name, closure, src, frame, cache, depth)
         params = self.closure_params(recv, name)
         if params is not None:
             cache.setdefault(("hint", closure.id), params)

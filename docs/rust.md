@@ -113,6 +113,11 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use i
   `State(app): State<App>`. Where `State` is a type of another crate, its field is not known. One with one type argument, taken apart
   into one part, most likely holds that argument, so a call on `app`, and on what comes from it, is possible (0.6), with
   `metadata.receiver = "likely"`.
+- **The same holds where it is not taken apart:** with `app: web::Data<App>`, `&State<Arc<App>>` or a static `Lazy<App>`, a call `app.db()`, a field
+  `app.paid`, `app.0` and what comes from them are possible (0.6), for the other crate can have a method of that name itself. The number of
+  arguments has to fit, a method that takes the value itself, `fn close(self)`, is out unless the type is `Copy` (rustc, E0507), and a trait
+  that the project implements for the wrapper comes first. A type of another crate with several type
+  arguments is followed where the others are functions, `Lazy<App, fn() -> App>`.
 - **An empty container takes its types from what is put in it:** after `let mut v = vec![]` (or `Vec::new()`,
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
