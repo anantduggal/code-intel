@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A change that takes an import out is looked at in seconds, not minutes.** When a file no longer imports `json`, others may have taken it from there, and
+  `diff-impact` and `review` look for them. They went on through every file that has a `json`, also through those with an `import json` of their own: one
+  line that went led to 1,150 modules. They go on only through files that import the name from the one that lost it.
 - **A page keeps its request whatever other files the project has.** With `next = (path) => fetch("/api/v1" + path)`, `next("/orders")` in a page was a
   request or none, by whether another file with such a function came before it in the alphabet. It is a request in every case now, also where no route
   of the project answers it. Existing graphs are rebuilt once.
