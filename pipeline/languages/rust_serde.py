@@ -71,7 +71,7 @@ def _derives(st: _RepoState, macros: AttributeMacros, module: Module, attributes
     for name, args in _paths(attributes):
         for written in _args(args) if name == ("derive",) else ():
             path = tuple(part.strip() for part in written.split("::"))
-            target = st.resolver.resolve(module, path, macro=True)
+            target = st.resolver.resolve(module, path, macro="!")
             parts = [part for part in target[1] if part] if target is not None and target[0] == "external" else []
             derive = parts[-1] if parts else path[-1]
             if derive not in _CALLS:

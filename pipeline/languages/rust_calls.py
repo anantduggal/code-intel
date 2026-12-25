@@ -33,7 +33,18 @@ from typing import Any, ClassVar, Literal, NamedTuple, TypeGuard
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import KnowledgeGraph, in_order, joined_places
 from code_intel.models import Edge
-from pipeline.languages.rust import _EXTERN_PRELUDE, _TYPE_KINDS, Crate, Item, Module, Resolved, Use, _flatten_use, _RepoState
+from pipeline.languages.rust import (
+    _EXTERN_PRELUDE,
+    _TYPE_KINDS,
+    Crate,
+    Item,
+    MacroAttribute,
+    Module,
+    Resolved,
+    Use,
+    _flatten_use,
+    _RepoState,
+)
 from pipeline.languages.rust_cfg import Gates
 from pipeline.languages.rust_fields import (
     FieldLinks,
@@ -506,6 +517,7 @@ class CallTracer:
         self.function_impls = self._function_impls()
         # the names by which a function can be handed on: its own, and those that a `use` gives it
         self.function_names = {item.name for item in st.items.values() if item.kind in ("fn", "method")} | {u.name for u in st.uses}
+        self.attribute_macros = self._names_of_attribute_macros()
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
         self.twins = _twins(st, graph, self.res.fits)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
@@ -543,7 +555,7 @@ class CallTracer:
 
     # -- driver ------------------------------------------------------------------------------------------------------
     def run(self) -> None:
-        macro_files = {p for p, _b in self.macro_at} | {p for p, _b in self.st.item_macros}
+        macro_files = {p for p, _b in self.macro_at} | {p for p, _b in self.st.item_macros} | (self.st.macro_attributes.keys() if self.attribute_macros else set())
         for path in sorted(macro_files - self.st.bodies.keys()):
             self.st.bodies[path] = []  # a file of macros only: its macro bodies are walked too
         for path, bodies in self.st.bodies.items():
@@ -566,6 +578,9 @@ class CallTracer:
             self._under_other_cfgs(units, src, spans)
             for at, macro in {call.at: call.macro for call in rf.in_calls}.items():
                 self._macro_edge(macro, at, src.count(b"\n", 0, at) + 1, self._of_the_file(*self.st.item_macros[path, at][:2]))
+            for use in self.st.macro_attributes.get(path, ()):
+                if use.path.rsplit("::", 1)[-1] in self.attribute_macros:
+                    self._attribute_edge(use)
         self._ask_as((None, "", ()))
         self._link_body_types()
         self._link_type_uses()
@@ -1112,7 +1127,29 @@ class CallTracer:
         if target is not None and target.node_id:
             place = (id(frame.module), frame.caller if frame.uses or frame.locals else "")
             self.macro_users[target.node_id].setdefault(place, frame)
+            in_a_body, self.ref_only = self.ref_only, self.ref_only and not target.is_macro  # a macro whose rule calls one is its user
             self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, at)
+            self.ref_only = in_a_body
+
+    def _names_of_attribute_macros(self) -> set[str]:
+        """The names by which an attribute or a derive can mean a macro of the workspace: its own, and those that a `use` gives it."""
+        names = {name[:-1] for module in self.st.modules.values() for name in module.items if name.endswith("#")}
+        while more := {use.name for use in self.st.uses if use.path and use.path[-1] in names} - names if names else set():
+            names |= more
+        return names
+
+    def _attribute_edge(self, use: MacroAttribute) -> None:
+        """`#[traced]` and `#[derive(Show)]`: the item that they stand on uses the macro, of an `impl` its type."""
+        segs = tuple(use.path.removeprefix("::").split("::"))
+        target = _macro_of(self.res.resolve(use.module, ("", *segs) if use.path.startswith("::") else segs, macro="#"))
+        if target is None:
+            return
+        user = use.on if isinstance(use.on, str) else None
+        if user is None:
+            of = self.res.resolve(use.module, use.on, ns="type") if use.on else None
+            user = of[1].node_id if of is not None and of[0] == "item" else ""
+        file_id = f"{self.path}:{self.path.rsplit('/', 1)[-1]}:File"
+        self.edge(user or file_id, target, "import_resolved", use.line, {"macro": True}, use.at)
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -1607,10 +1644,10 @@ class CallTracer:
     def via_uses(self, name: str, frame: Frame, ns: str) -> tuple | None:
         return self._by_uses((name,), frame.uses, frame.module, ns)
 
-    def _by_uses(self, segs, uses: list[Use], module: Module, ns: str) -> tuple | None:
+    def _by_uses(self, segs, uses: list[Use], module: Module, ns: str, macro: str = "") -> tuple | None:
         """What the `use`s in force in a function say of a path: those of the innermost block first, and all of them before the module's own
         names (Rust Reference, scopes of names)."""
-        blocks = (self.res.by_uses(list(group), tuple(segs), module, ns) for _block, group in groupby(uses, key=lambda use: use.block))
+        blocks = (self.res.by_uses(list(group), tuple(segs), module, ns, macro) for _block, group in groupby(uses, key=lambda use: use.block))
         return next((found for found in blocks if found is not None), None)
 
     def segments(self, node, src: bytes) -> tuple[list[str], object]:
@@ -1710,13 +1747,12 @@ class CallTracer:
         return None
 
     def resolve_macro(self, text: str, frame: Frame):
-        """The `macro_rules!` a macro invocation names: by its path; else in textual scope, through a `use`, from a
+        """The macro a macro invocation names, a `macro_rules!` or a function of a crate of macros: by its path; else in textual scope, through a `use`, from a
         `#[macro_use]` module, or a dependency's `#[macro_export]`, in that order."""
         text = text.strip()
         if "::" in text:
             segs = tuple(s.strip() for s in text.split("::"))
-            t = self.res.resolve(frame.module, segs, macro=True)
-            return t[1] if t is not None and t[0] == "item" and t[1].kind == "macro" else None
+            return _macro_of(self._by_uses(segs, frame.uses, frame.module, "any", "!") or self.res.resolve(frame.module, segs, macro="!"))
         for find in (self._macro_in_scope, self._macro_by_use, self._macro_use_mod, self._macro_of_dep):
             found = find(text, frame)
             if found is not None:
@@ -1727,15 +1763,14 @@ class CallTracer:
         """Textual scope: the module, then its parents (macro_rules defined before use)."""
         m = frame.module
         while m is not None:
-            items = m.items.get(text + "!")
-            if items:
-                return items[0]
+            item = next((item for item in m.items.get(text + "!", ()) if item.kind == "macro"), None)
+            if item is not None:
+                return item
             m = m.parent
         return None
 
     def _macro_by_use(self, text: str, frame: Frame):
-        t = self.via_uses(text, frame, "any") or self.res.in_module(frame.module, text, macro=True)
-        return t[1] if t is not None and t[0] == "item" and t[1].kind == "macro" else None
+        return _macro_of(self._by_uses((text,), frame.uses, frame.module, "any", "!") or self.res.in_module(frame.module, text, macro="!"))
 
     def _macro_use_mod(self, text: str, frame: Frame):
         """`#[macro_use] mod m;` keeps m's macros visible in the declaring module's scope."""
@@ -3178,6 +3213,10 @@ def _first_named(invocation, name: str, src: bytes) -> int | None:
             return node.start_byte
         todo.extend(reversed(node.children))
     return None
+
+
+def _macro_of(target: tuple | None) -> Item | None:
+    return target[1] if target is not None and target[0] == "item" and (target[1].kind == "macro" or target[1].is_macro) else None
 
 
 def _is_called(name) -> bool:
