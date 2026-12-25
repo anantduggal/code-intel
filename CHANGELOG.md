@@ -1469,6 +1469,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- For contributors: the 470 cases of `test_go_uses.py` are reviewed from two folders in place of two commits, in about a quarter of the time.
+  Nothing changes in how code-intel behaves.
 - **A review reads a file once for a removed name, however many lines have it.** Since programs without a file ending are in the graph, it
   went through the whole file again for each line that it asked about. The answers are the same.
 - **An edit of something that a Python file lists in `__all__` is quicker to be in the answers.** An update took such an edit for one of every name
