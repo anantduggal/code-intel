@@ -1469,6 +1469,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of our own measuring programs for Go, Rust and TypeScript stand in files of their own**, apart from the tests of what
+  code-intel does. Nothing changes in how code-intel behaves.
 - For contributors: the 470 cases of `test_go_uses.py` are reviewed from two folders in place of two commits, in about a quarter of the time.
   Nothing changes in how code-intel behaves.
 - **A review reads a file once for a removed name, however many lines have it.** Since programs without a file ending are in the graph, it
