@@ -1043,9 +1043,9 @@ class TsCallTracer:
         how = "elem" if name in builtin.ITERABLES else "promise" if name in builtin.PROMISES else "awaited" if name == "Awaited" else ""
         return how, args[0]
 
-    def declared_inside(self, m: Module, ann: Any, name: str | None, position: int = 0) -> tuple[Module, Any] | None:
-        """The type that is written for a member of an object with this type, by its name or for all of them, or (without a name) for the
-        element of a list in this position."""
+    def declared_inside(self, m: Module, ann: Any, name: str | None, element: Any = None) -> tuple[Module, Any] | None:
+        """The type that is written for a member of an object with this type, by its name or for all of them, or (without a name) for this
+        *element* of a list. Only a tuple asks where it stands: a list may have ten thousand, and each would look through all before it."""
         ends = _Ends(self, [(m, ann, None)]).found
         if len(ends) != 1 or ends[0][1] is None:
             return None  # of several types, which one it is can hang on another member
@@ -1053,8 +1053,8 @@ class TsCallTracer:
         how, inner = self.holds(at, end)
         if name is None:
             if end.type == "tuple_type":
-                parts = [c for c in end.named_children if c.type != "comment"]
-                part = parts[position] if position < len(parts) else None
+                parts, position = [c for c in end.named_children if c.type != "comment"], _position(element)
+                part = parts[position] if position is not None and position < len(parts) else None
                 return (at, part.child_by_field_name("type") or part) if part is not None and part.type != "rest_type" else None
             return (at, inner) if how == "elem" else None
         if how == "map":
@@ -2511,6 +2511,18 @@ def _arguments(call: Any) -> list[Any]:
     return [a for a in args.named_children if a.type != "comment"] if args is not None else []
 
 
+def _position(element: Any) -> int | None:
+    """The place of an element in the list that is written around it, ``[, second]``. None behind a spread one: it stands for any number."""
+    place = 0
+    for other in element.parent.children:
+        if other == element:
+            return place
+        if other.type == "spread_element":
+            return None
+        place += other.type == ","
+    return None
+
+
 def _declaration(value: Any) -> Any:
     """The declaration a class or function is given its name by: its own, or its variable's."""
     holder = value.parent
@@ -3827,10 +3839,7 @@ class _Walker:
             inside = (self.tr.declared_inside(m, ann, member_key(key)) for m, ann in self.expected(holder, depth + 1))
             return [found for found in inside if found is not None]
         if t == "array":
-            before = [c for c in p.named_children[: p.named_children.index(node)] if c.type != "comment"]
-            if any(c.type == "spread_element" for c in before):
-                return []
-            inside = (self.tr.declared_inside(m, ann, None, len(before)) for m, ann in self.expected(p, depth + 1))
+            inside = (self.tr.declared_inside(m, ann, None, node) for m, ann in self.expected(p, depth + 1))
             return [found for found in inside if found is not None]
         if t in _ASSIGNS and p.child_by_field_name("right") == node:
             return self.written_for(p.child_by_field_name("left"))
