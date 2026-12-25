@@ -1,0 +1,2 @@
+A call of a function that sends a request is an APICall also where no route answers it and the function itself says a part of the address. Before, that
+hung on which file with such a function was read first.

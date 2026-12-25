@@ -215,10 +215,7 @@ class _Project:
     def requests(self) -> Iterator[OwnRequest]:
         for path, held in sorted(self._notes.items()):
             for sent in held["requests"]:
-                says_it = any(_way("", text).address.strip(ANY) for text in self._read(sent["address"], None))
-                for own in self._follow(path, sent, sent["of"], [], is_sure=True):
-                    if not says_it or self._leads(own.way).routes:  # else the request in the middle says all that is known of it
-                        yield own
+                yield from self._follow(path, sent, sent["of"], [], is_sure=True)
 
     def _callers(self, function: str) -> list[_Caller]:
         """The calls of a function, and those of what it takes the place of in a base class or an interface."""
