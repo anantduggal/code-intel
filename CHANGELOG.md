@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`AppError.code` means the field in your program again, not also the one of a class that a test declares.** In TypeScript, JavaScript and Go
+  `callers` and `impact` asked which of the two you meant, and `context` gave no answer.
 - **Rust: a function that only a macro call outside of any function uses is no longer told "confirmed dead".** A helper of
   `fuzz_target!(|data: &[u8]| { parse(data); });`, `criterion_group!(benches, sort)` or `proptest! { .. }` stood under dead code, though it runs.
   Such a call is read as one in a function is, and `callers` names the calls in it. What only the macro calls of a test module use is told as
