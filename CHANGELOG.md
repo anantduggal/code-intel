@@ -438,6 +438,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`build --scip` says which indexers run the project's own code.** The help and the precise mode page named
+  rust-analyzer and scip-java without a word that the first starts build scripts and macros, and the second the
+  project's Maven or Gradle build. `code-intel` itself never starts an indexer.
 - **The tests to run come with a command that can run them, in Go, Rust, JavaScript and TypeScript, too.** The comment on a pull request,
   `diff-impact` and `prepush` said `python -m pytest pay/pay_test.go`, whatever the language. They say `go test ./pay -run '^(TestPrice)$'` now,
   `cargo test --test pay -- prices`, or the project's own test script with the file, as `tests-for` does. Python is as before.
