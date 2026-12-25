@@ -77,6 +77,7 @@ from pipeline.py_fixtures import FIXTURE, Fixtures, may_ask
 from pipeline.py_imports import (
     OWN_IMPORTS,
     ImportChoice,
+    PyImport,
     bound_by_record,
     import_bindings,
     imported_as,
@@ -3928,6 +3929,8 @@ class _ClassResolver:
         self._exact_cache: dict[tuple[str, str | None, _Exact], _Kept] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
         self._import_names: dict[str, frozenset[str]] = {}
+        self._naming: dict[str, dict[str, list[tuple[PyImport, str]]]] = {}  # file -> what its imports call something, see ``_naming_it``
+        self._typing_names: dict[tuple[str, str], str | None] = {}
         self._return_types: dict[str, str | None] = {}
         self._star_cache: dict[tuple[str, str], _Kept] = {}
 
@@ -4131,7 +4134,10 @@ class _ClassResolver:
 
     def typing_name(self, file_path: str, written: str) -> str | None:
         """``typing_name`` by the file's imports."""
-        return typing_name(records(self.graph.get_node(_file_id(file_path))), written)
+        key = (file_path, written)
+        if key not in self._typing_names:
+            self._typing_names[key] = typing_name(records(self.graph.get_node(_file_id(file_path))), written)
+        return self._typing_names[key]
 
     def imported_as(self, file_path: str, written: str) -> Iterator[tuple[str, str]]:
         """``imported_as`` by the file's imports."""
@@ -4322,28 +4328,36 @@ class _ClassResolver:
 
     def _imported_from(self, file_path: str, name: str) -> tuple[str, str] | None:
         """(module file, name there) of ``from m import x`` binding ``name`` in ``file_path``, else None."""
-        node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
-        imports = ((node.metadata or {}).get("py_imports") if node is not None else None) or ()
         chosen = self.imports.choice((file_path, name))
-        for imp in imports:
+        for imp, original in self._naming_it(file_path, name):
             if chosen is None and imp.get("deferred"):
                 continue  # another function's own
-            if (chosen is None or chosen["module"] == _taken_from(imp)) and (origin := self._origin_of(file_path, imp, name)) is not None:
-                return origin
+            if (chosen is None or chosen["module"] == _taken_from(imp)) and (module := self._import_target(file_path, imp)) is not None:
+                return module, original
         source = self._star_source(file_path, name)
         return (source, name) if source is not None else None
 
-    def _origin_of(self, file_path: str, imp: Mapping[str, Any], name: str) -> tuple[str, str] | None:
-        """(module file, name there) of what one import of the file binds the name to."""
-        original = imported_name(imp, name)
-        module = self._import_target(file_path, imp) if original is not None else None
-        return (module, original) if module is not None and original is not None else None
+    def _naming_it(self, file_path: str, name: str) -> Sequence[tuple[PyImport, str]]:
+        """The imports of a file that call something ``name``, in source order, each with its name in the module, as
+        ``imported_name`` says it. Sorted by name once a file: a file has a hundred imports, and thousands of names are asked for."""
+        if file_path not in self._naming:
+            naming = self._naming[file_path] = {}
+            for imp in records(self.graph.get_node(_file_id(file_path))):
+                own: dict[str, str] = {}
+                for there, alias in imp.get("names") or ():
+                    if there is not None:
+                        own.setdefault(alias or there, there)
+                for here, there in own.items():
+                    naming.setdefault(here, []).append((imp, there))
+        return self._naming[file_path].get(name, ())
 
     def _origin_when_asked(self, module_file: str, name: str) -> tuple[str, str] | None:
         """(module file, name there) of a value that the module gives for a name that it lacks (``_given_when_asked``)."""
         modules = {choice["module"] for choice in self._asked_for(module_file, name)}
-        late = [imp for imp in records(self.graph.get_node(f"{module_file}:{PurePosixPath(module_file).name}:File")) if imp.get("deferred")]
-        given = [origin for imp in late if _taken_from(imp) in modules and (origin := self._origin_of(module_file, imp, name)) is not None]
+        given = [
+            (module, original) for imp, original in self._naming_it(module_file, name) if imp.get("deferred") and _taken_from(imp) in modules
+            and (module := self._import_target(module_file, imp)) is not None
+        ]
         return self.ways.take([*dict.fromkeys(given), None], unsure=True) if given else None
 
     def _import_target(self, file_path: str, imp: Mapping[str, Any]) -> str | None:
