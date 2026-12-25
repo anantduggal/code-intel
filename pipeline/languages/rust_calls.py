@@ -173,6 +173,10 @@ class Ty:
     def __init__(self, kind: str, item=None, path: tuple = (), args: tuple = (), traits: tuple = (), likely: bool = False) -> None:
         self.kind, self.item, self.path, self.args, self.traits, self.likely = kind, item, path, args, traits, likely
 
+    def as_version(self, item: Item) -> Ty:
+        """The same type as it stands under another `cfg`."""
+        return Ty(self.kind, item, self.path, self.args, self.traits, self.likely)
+
     def as_likely(self) -> Ty:
         """The same type, and each of its arguments, as no more than likely."""
         if self.likely:
@@ -1043,6 +1047,7 @@ class CallTracer:
         linked = self._link_type(frame.caller, named, frame, sure=True)
         if linked is not None:
             item, variant, types = linked
+            item = self._alike(item)[0]
             self._use_members(node, src, line0, frame, types, item.variants.get(variant, {}) if variant else item.fields, f"{variant}." if variant else "", built=built)
 
     def _link_type(self, user: str, named: _BodyType, frame: Frame, *, sure: bool) -> tuple[Item, str, list[str]] | None:
@@ -1132,10 +1137,10 @@ class CallTracer:
             return
         name, line = _t(field, src), line0 + field.start_point[0] + 1
         value = self.infer(node.child_by_field_name("value"), src, frame, cache)
-        owner, likely = self.field_owner(value, name), value is not None and value.likely
-        if owner is None or owner.item is None:
+        likely = value is not None and value.likely
+        types = [owner.item.node_id for owner in self.field_owners(value, name) if owner.item is not None and owner.item.node_id]
+        if not types:
             return
-        types = [target.node_id for target in self._alike(owner.item) if target.node_id]
         place, behind = self._changed_with(node, src, frame, cache)
         setting, lent = assignment(place), place.parent
         while lent.type == "parenthesized_expression":
@@ -1756,25 +1761,30 @@ class CallTracer:
 
     def field(self, ty: Ty | None, name: str) -> Ty | None:
         """The type of field ``name`` of a value of type ``ty``: a tuple's numbered element, or a workspace type's field."""
-        owner = self.field_owner(ty, name)
+        owner = next(iter(self.field_owners(ty, name)), None)
         if owner is None or owner.item is None:
             return owner.arg(int(name)) if owner is not None else None
         return self.ty_text(owner.item.fields[name], Scope(owner.item.module, owner.item.generics, owner, self.subst_of(owner)))
 
-    def field_owner(self, ty: Ty | None, name: str, depth: int = 0) -> Ty | None:
-        """The type that has field ``name`` in `x.name`, ``ty`` being the type of x: its own, else what its ``Deref`` or a smart
-        pointer leads to."""
+    def field_owners(self, ty: Ty | None, name: str, depth: int = 0) -> list[Ty]:
+        """The type that has field ``name`` in `x.name`, ``ty`` being the type of x: its own, else what its ``Deref`` or a smart pointer
+        leads to. A type that stands twice under two `cfg`s is asked in each version that is built with the place, and each answers by its
+        own way: `raw` can be a field of the one for Windows alone."""
         if ty is None or depth > 4:
-            return None
+            return []
         if ty.kind == "tuple" and name.isdigit():
-            return ty
-        if ty.kind == "item" and ty.item is not None:
-            if name in ty.item.fields:
-                return ty
-            return self.field_owner(self.deref_target(ty), name, depth + 1) if ty.item.deref is not None else None
+            return [ty]
         if ty.kind == "ext" and ty.last in _DEREF and ty.args:
-            return self.field_owner(ty.args[0], name, depth + 1)
-        return None
+            return self.field_owners(ty.args[0], name, depth + 1)
+        found: dict[int, Ty] = {}
+        for version in self._alike(ty.item) if ty.kind == "item" and ty.item is not None else ():
+            its = ty if version is ty.item else ty.as_version(version)
+            if name in version.fields:
+                found.setdefault(id(version), its)
+            elif version.deref is not None:
+                for owner in self.field_owners(self.deref_target(its), name, depth + 1):
+                    found.setdefault(id(owner.item), owner)
+        return list(found.values())
 
     def deref_target(self, ty: Ty) -> Ty | None:
         module, text = ty.item.deref
@@ -2485,9 +2495,9 @@ class CallTracer:
         fields, owner = self.pattern_fields(head, ty, src, frame)
         self.in_a_likely = self.in_a_likely and fields is None  # a pattern that names our own type fits no other: its fields are sure
         for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
-            text = fields.get(str(i)) if fields else None
-            self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
-            self._name_a_field(c, owner, name, str(i), text, src, frame)
+            text, its = self._field_in_a_pattern(fields, owner, name, str(i))
+            self.bind(c, self.member_ty(text, its), src, frame, depth + 1, saved)
+            self._name_a_field(c, its, name, str(i), text, src, frame)
 
     def _bind_wrapped(self, kids, inner: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`Some(x)`: x is the wrapped type; of several sub-patterns, none is typed."""
@@ -2530,19 +2540,29 @@ class CallTracer:
         head = pat.child_by_field_name("type")
         fields, owner = self.pattern_fields(head, ty, src, frame)
         self.in_a_likely = self.in_a_likely and fields is None  # a pattern that names our own type fits no other: its fields are sure
+        named = _t(head, src).rsplit("::", 1)[-1].strip() if head is not None else ""
         for fp in pat.named_children:
             if fp.type != "field_pattern":
                 continue
             name = fp.child_by_field_name("name")
             sub = fp.child_by_field_name("pattern")
-            fty = self.member_ty(fields.get(_t(name, src)) if fields and name is not None else None, owner)
+            text, its = self._field_in_a_pattern(fields, owner, named, _t(name, src)) if name is not None else (None, owner)
+            fty = self.member_ty(text, its)
             if sub is not None:
                 self.bind(sub, fty, src, frame, depth + 1, saved)
             elif name is not None:
                 self.set(frame, _t(name, src), fty, saved)
             if name is not None and head is not None:
-                key = _t(name, src)
-                self._name_a_field(sub or fp, owner, _t(head, src).rsplit("::", 1)[-1].strip(), key, fields.get(key) if fields else None, src, frame)
+                self._name_a_field(sub or fp, its, named, _t(name, src), text, src, frame)
+
+    def _field_in_a_pattern(self, fields: dict | None, owner: Ty | None, name: str, key: str) -> tuple[str | None, Ty | None]:
+        """The type text of the field ``key`` that a pattern `name { key }` takes out, and the version of the type that has it: under two
+        `cfg`s one can have fields that the other has not."""
+        for version in self._alike(owner.item) if owner is not None and owner.item is not None else ():
+            its = version.variants.get(name, {}) if version.kind == "enum" else version.fields
+            if owner is not None and key in its:
+                return its[key], owner if version is owner.item else owner.as_version(version)
+        return fields.get(key) if fields else None, owner
 
     def _name_a_field(self, pattern, owner: Ty | None, head: str, key: str, text: str | None, src: bytes, frame: Frame) -> None:
         """Keep which field a name in a pattern stands for: matched through a `&mut`, the name is one (Rust Reference, binding modes)."""
