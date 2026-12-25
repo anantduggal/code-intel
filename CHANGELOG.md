@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel review --run-tests` called a failing test that the change itself adds a proven regression that "passes at the
+  base". It never ran there. It is no longer called proven (`major` in place of `blocker`), and the reason says why.
 - **Python: a comment behind a decorator is no part of it.** `@property  # type: ignore` was no property: `callers` named nobody who reads it.
   The same held for `@cached_property`, `@classmethod` and every other decorator that is told by its name. Existing graphs are rebuilt once.
 - A function that returns the words "do not edit", or a decorator named `@generated`, made a review treat the whole file as
