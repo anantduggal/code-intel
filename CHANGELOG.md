@@ -1404,6 +1404,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` names the lines that ask for a route by its path, and for an event by its text.** `app.get("/orders/:id", (req, res) => …)` has no name
+  that another line could say. The lines with `/orders/` in a request that is put together, on a page, in YAML or in the settings of a proxy are told
+  now, and those with `emit("done")` for `socket.on("done", …)`. Anybody outside of the project can ask, too: the answer says that it is whole of
+  the functions with a name, and no longer of an event. `impact --json` has the lines as `asked_by_text`, and `whole` can be true there beside
+  them: it speaks of the functions with a name.
 - **`graph.db` has no table `Facts` any more.** It was always empty. Your next build builds the graph once in full.
 - **After an edit in a Python file you wait about half as long.** The files that use the edited one are read again only if they can see what
   changed. Before, every one of them was. One function more in pytest's `pathlib.py` read 23 other files again, and now none.
