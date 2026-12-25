@@ -34,7 +34,7 @@ from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
-from code_intel.review.replies import plain_escapes
+from code_intel.review.replies import object_of, plain_escapes
 from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import as_lines, read_listed, read_text
 from code_intel.review.whole import Whole, fence_for, lines_in, room, split
@@ -535,12 +535,7 @@ def _answer_object(text: str) -> dict[str, Any]:
     object that decodes from a "{", the first with an answer's key (a verdict, issues, ...) or else the first one."""
     text = plain_escapes(text)
     for said in (text, _OLD_LINE.sub(r'\1"\2"', text)):  # the second: no JSON has a bare b12
-        m = re.search(r"\{.*\}", said, re.DOTALL)
-        try:
-            data = json.loads(m.group(0)) if m else None
-        except json.JSONDecodeError:
-            data = None
-        if isinstance(data, dict):
+        if (data := object_of(said)) is not None:
             return data
     decoder, first = json.JSONDecoder(), None
     for start in (m.start() for m in re.finditer(r"\{", text)):

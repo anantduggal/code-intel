@@ -6,6 +6,9 @@ import json
 
 import pytest
 
+from code_intel.review.accepted import _rows
+from code_intel.review.after import _object
+from code_intel.review.backend import UnreadAnswer
 from code_intel.review.crosscheck import _verdicts
 from code_intel.review.design import parse_design
 from code_intel.review.llm import parse_findings, parse_issues, parse_walk
@@ -34,6 +37,42 @@ def test_the_code_is_read_as_the_model_wrote_it():
         "`\\x1b[31m\tb` and `\\d+`, a real \\ and é"
     )
     assert parse_issues(f'```json\n[{{"what": "{HALF}"}}]\n```')[0]["what"] == "`s[:1]` is `\\ud83d`, `\\uDE00` alone, whole \U0001f600"
+
+
+ROW = '{"issues":[{"path":"a.py","line":3,"what":"a \\"b\\" ]","evidence":["x"]}'
+
+
+@pytest.mark.parametrize(
+    ("answer", "many"),
+    [
+        (f"{ROW}]}}", 1),
+        (ROW, 1),  # two of sixteen real answers ended one bracket too early
+        (f"{ROW}]", 1),
+        (f"Here: {ROW}]}} done", 1),
+        (f"{ROW},{ROW[11:]}", 2),
+        ('{"issues":[]}', 0),
+        ('{"issues":[', 0),
+        (ROW[:20], 0),
+        (f'{ROW},{{"what":"cut', 0),
+        (f"{ROW},", 0),
+        ('{"issues":[{"what":"a","line":12', 0),  # of 123, say
+        ("", 0),
+        ("no", 0),
+    ],
+)
+def test_an_answer_that_lacks_only_its_last_brackets_is_read(answer, many):
+    """One that breaks off inside of a sentence or behind a comma lacks more than that: nobody knows how much."""
+    assert len(parse_issues(answer)) == many
+
+
+def test_every_reader_of_an_answer_takes_one_without_its_last_bracket_and_with_a_bad_escape():
+    assert _rows(r'{"answers": [{"id": 1, "named": "yes", "words": "it is \d"}]') == {1: ("yes", r"it is \d")}
+    assert _object(r'{"problems": [{"id": 1, "how": "by \d"}]') == {"problems": [{"id": 1, "how": r"by \d"}]}
+    assert _verdicts(r'{"verdicts": [{"id": 1, "real": "no", "proof": "\d"}]')[1].real == "no"
+    assert parse_design(r'{"design": [{"choice": "\d"}]') == [{"choice": r"\d"}]
+    for read in (_rows, _object):
+        with pytest.raises(UnreadAnswer):
+            read('{"answers": [{"id": 1')
 
 
 @pytest.mark.parametrize("quoted", [r"DIGITS = re.compile(r'\d+')", HALF])
