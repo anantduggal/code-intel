@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The page that `explore` opens says at which lines a field is only possibly read or set.** Of a function that surely reads `price.amount` in line 4 and
+  perhaps in line 5, where `either` is a `Price` or a `Cost`, it said "reads it in lines 4, 5". It says "4, 5 (uncertain)" now, as `callers` does.
 - **A line where a field is only possibly read or set says so, in every answer.** `const a = price.amount` and `either.amount`, with `either: Price | Cost`,
   in one function are one link, which is as sure as its surest line. For TypeScript, `callers`, `impact` and `diff-impact` showed both lines as sure, and for
   Python `diff-impact` did. The second line is marked as uncertain now. Existing graphs are rebuilt once.
