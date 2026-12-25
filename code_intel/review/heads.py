@@ -9,8 +9,9 @@ Nothing is on a list of things that may differ, so what nobody thought of is nev
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterator, Sequence
+from dataclasses import dataclass, replace
+from itertools import zip_longest
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -33,6 +34,7 @@ _PARTS = {
 }
 _HERITAGE = frozenset({"class_heritage", "extends_type_clause"})  # TypeScript: what stands behind the name of a class, or of an interface
 _PARAMETERS, RENAMED, DECLARES, SIGNATURES = "parameters", "names of its parameters", "what it declares", "other signatures"
+_TYPE = "type"  # of a field, and what an alias stands for: told with the declaration that it is a part of
 #: Of a Rust tuple struct: what everybody sees of its parts, and what its own module sees
 OUTSIDE, WITHIN = "what it declares to others", "what it declares to its module"
 _HIDDEN = "a part that nobody else sees"
@@ -60,7 +62,8 @@ class Head:
     parts: dict[str, tuple[str, ...]]  # by what they are called in words; "declaration" is what has no name of its own
     is_generator: bool
     parameters: tuple[Parameter, ...] | None  # one by one, where a call gives them by their place
-    bases: tuple[str, ...] = ()  # of a type in Python, TypeScript or JavaScript: the names of those that it takes its members from
+    bases: tuple[str, ...]  # of a type in Python, TypeScript or JavaScript: the names of those that it takes its members from
+    nodes: dict[str, list[Any]]  # where the parts stand
 
 
 @dataclass(frozen=True)
@@ -79,8 +82,14 @@ class Differs:
     bases_gone: tuple[str, ...] = ()
     bases_new: tuple[str, ...] = ()
     bases_were: tuple[str, ...] = ()  # all of them, in their order, where one went, came or has another place
+    moved: str = ""  # in words, among ``what``: names of parameters that stand in another place, where the types say nothing of it
     has_no_constructor: bool = False
     is_retyped: bool = False  # Python: a parameter that it had, and has, is of another type
+
+    @property
+    def is_of_names(self) -> bool:
+        """Whether nothing but names of parameters is another."""
+        return bool(self.what) and {*self.what} <= {RENAMED, self.moved}
 
 
 NEW = Differs((IS_NEW,), is_new=True)
@@ -101,6 +110,7 @@ def head_of(
     is_function = _is_function(holder)
     bodies = {body.id for one in (_functions(node) if is_function else [holder]) for body in _bodies(one)}
     parts: dict[str, tuple[str, ...]] = {}
+    nodes: dict[str, list[Any]] = {}
     apart = set(bodies)
     listed = parameters_of(path, holder) if is_function else None
     said_at = (declarator(holder) if PurePosixPath(path).suffix in C and is_function else None) or holder
@@ -112,10 +122,15 @@ def head_of(
             if field == "receiver":  # Go: what it is called is its own matter
                 part = next((kind for one in part.named_children if (kind := one.child_by_field_name("type")) is not None), part)
             if field == "result" and part.type == "parameter_list":  # and so is what a result is called: ``(total int)`` is ``int``
-                kinds = [(*each.type, ",") for one in part.named_children if one.type not in COMMENTS for each in _each(one)]
-                parts[called] = tuple(word for kind in kinds for word in kind)[:-1]
+                results = [each for one in part.named_children if one.type not in COMMENTS for each in _each(one)]
+                parts[called] = tuple(word for each in results for word in (*each.type, ","))[:-1]
+                nodes[called] = [each.kind for each in results]
             elif called != _PARAMETERS or listed is None:
                 parts[called] = (*parts.get(called, ()), *says(part, bodies))
+                nodes.setdefault(called, []).append(part)
+    if not is_function and not bodies and (kind := holder.child_by_field_name("type")) is not None:
+        apart.add(kind.id)
+        parts[_TYPE], nodes[_TYPE] = says(kind), [kind]
     for part in holder.children:
         if part.type in _HERITAGE and not is_function:
             apart.add(part.id)
@@ -137,27 +152,34 @@ def head_of(
     for beside in (around.prev_sibling, around.next_sibling):  # nobody knows whether that belongs to it: ``SHOP_API int price(int n)`` in C
         if beside is not None and beside.type == "ERROR":
             parts["declaration"] += says(beside)
-    if signatures := [word for one in _signatures(around, node, name) for word in says(one)]:
-        parts[SIGNATURES] = tuple(signatures)
+    if beside_it := _signatures(around, node, name):
+        parts[SIGNATURES], nodes[SIGNATURES] = tuple(word for one in beside_it for word in says(one)), beside_it
     has_bases = () if is_function else tuple(bases_of(holder))
-    return Head(parts, any(_yields(body) for body in _bodies(holder)), tuple(listed) if listed is not None else None, has_bases)
+    return Head(parts, any(_yields(body) for body in _bodies(holder)), tuple(listed) if listed is not None else None, has_bases, nodes)
 
 
-def differs(before: Head, after: Head, *, is_exported_apart: bool) -> Differs:
-    """*is_exported_apart*: the file gives it to others in another line (``export { price }``)."""
+def differs(
+    before: Head, after: Head, *, is_exported_apart: bool, is_one: Callable[..., bool] | None = None, by_place: bool = False
+) -> Differs:
+    """*is_exported_apart*: the file gives it to others in another line (``export { price }``). *is_one*: whether two types that are written in
+    other words are one, *is_taken* where a parameter has them. *by_place*: a call can not say the name of a parameter, and nobody else does."""
+    if is_one is not None and (before.parts, before.parameters) != (after.parts, after.parameters):  # the same line says nothing new
+        after = _in_the_words_of(before, after, is_one)
     what = [
         called
         for called in {**before.parts, **after.parts}
-        if called != "declaration" and before.parts.get(called) != after.parts.get(called)
+        if called not in ("declaration", _TYPE) and before.parts.get(called) != after.parts.get(called)
     ]
     if OUTSIDE in what and before.parts.get(OUTSIDE) and _shows_what_it_did(before.parts[OUTSIDE], after.parts.get(OUTSIDE, ())):
         what.remove(OUTSIDE)
-    has_other = _PARAMETERS in what or SIGNATURES in what
+    has_other, moved = _PARAMETERS in what or SIGNATURES in what, ""
     if before.parameters is not None and after.parameters is not None and before.parameters != after.parameters:
-        has_other = True
         is_renamed = [(p.type, p.rest) for p in before.parameters] == [(p.type, p.rest) for p in after.parameters]
-        what.insert(0, RENAMED if is_renamed else _PARAMETERS)
-    was, now = before.parts["declaration"], after.parts["declaration"]
+        moved = _moved(before.parameters, after.parameters) if is_renamed and by_place else ""
+        if moved or not (is_renamed and by_place):
+            has_other = True
+            what.insert(0, moved or (RENAMED if is_renamed else _PARAMETERS))
+    was, now = ((*one.parts["declaration"], *one.parts.get(_TYPE, ())) for one in (before, after))
     gone, new = [w for w in was if w not in now], [w for w in now if w not in was]
     closed_to = CLASS if _HIDES.intersection(new) else ""
     if not closed_to and _SHOWS.intersection(gone) and not is_exported_apart:
@@ -181,7 +203,46 @@ def differs(before: Head, after: Head, *, is_exported_apart: bool) -> Differs:
         bases_gone=gone_bases,
         bases_new=new_bases,
         bases_were=before.bases if before.bases != after.bases else (),
+        moved=moved,
     )
+
+
+def _moved(before: Sequence[Parameter], after: Sequence[Parameter]) -> str:
+    """In words, which names stand in another place among the same types: ``(from, to string)`` that becomes ``(to, from string)``. Names say what is
+    meant, and here they say that a call gives one for the other, while the compiler takes it."""
+    at = {p.name: i for i, p in enumerate(before) if p.name.strip("_")}
+    names = [p.name for i, p in enumerate(after) if at.get(p.name, i) != i]
+    if not names:
+        return ""
+    listed = " and ".join(filter(None, (", ".join(f"`{name}`" for name in names[:-1]), f"`{names[-1]}`")))
+    kinds = {before[at[name]].type for name in names}
+    if len(names) == 2 and {at[name] for name in names} == {i for i, p in enumerate(after) if p.name in names}:
+        both = f", both are `{_text(before[at[names[0]]].kind)}`" if len(kinds) == 1 else ""
+        return f"{' and '.join(f'`{name}`' for name in sorted(names, key=at.__getitem__))} have changed places{both}: the compiler does not see it"
+    return f"{listed} {'stands' if len(names) == 1 else 'stand'} in another place now: the compiler does not see it"
+
+
+def _in_the_words_of(before: Head, after: Head, is_one: Callable[..., bool]) -> Head:
+    """*after*, where a type that is the same one is written as it was *before*, and one that is another in the same words is not."""
+    parts = dict(after.parts)
+    for called, nodes in after.nodes.items():
+        had = before.nodes.get(called, ())
+        if called in before.parts and len(had) == len(nodes):
+            parts[called] = _said(before.parts[called], parts[called], all(map(is_one, had, nodes)))
+    listed = after.parameters
+    if before.parameters is not None and listed is not None:
+        pairs = zip_longest(before.parameters[: len(listed)], listed)
+        listed = tuple(
+            replace(now, type=_said(was.type, now.type, is_one(was.kind, now.kind, is_taken=True)))
+            if was is not None and None not in (was.kind, now.kind)
+            else now
+            for was, now in pairs
+        )
+    return replace(after, parts=parts, parameters=listed)
+
+
+def _said(was: tuple[str, ...], now: tuple[str, ...], is_one: bool) -> tuple[str, ...]:
+    return was if is_one else now if now != was else (*now, "<another type of that name>")
 
 
 def _is_opened(was: Collection[str], now: Collection[str], gone: Collection[str], new: Collection[str]) -> bool:

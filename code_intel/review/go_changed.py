@@ -194,6 +194,11 @@ class Compared:
                 out.append(word)
         return tuple(out)
 
+    def same(self, old: Written, new: Written) -> bool:
+        """Whether a type of before is one with a type of now, by what its names mean now: also to who uses it in its own package, and sees what a
+        type without export is made of."""
+        return self._today(old) == new
+
     def _same(self, old: Written, new: Written) -> bool:
         """Whether two types are one to others, or can be. A type without export has another name now where the old one is gone: nobody could write it."""
 
