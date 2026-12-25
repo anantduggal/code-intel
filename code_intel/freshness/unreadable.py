@@ -70,21 +70,27 @@ def place(path: str, mounted: Mapping[str, Path]) -> Path:
 def without_what_cannot_be_read(
     manifest: BuildManifest, graph: Path, now: Mapping[str, FileState], mounted: Mapping[str, Path], left: dict[str, str]
 ) -> dict[str, FileState]:
-    """``now`` with every edited file that cannot be read as the build of ``graph`` read it, or not at all where none could. ``left`` gets
-    them with what the answer says of each."""
+    """``now`` with every edited file that cannot be read as the build of ``graph`` read it. One that none could read is an edit like any
+    other: no older text answers for it, and an update takes from it what a build of the whole graph does, the names that stand in it.
+    ``left`` gets them with what the answer says of each."""
     stored = manifest.read_files or {}
     result, changed = dict(now), changed_sources(stored, now)
     for path in (*changed.added, *changed.modified):
-        before = stored.get(path)
         if not is_source(now[path]) or (line := _unreadable_at(path, manifest, graph, mounted)) is None:
             continue
+        before = _as_a_build_read_it(stored, path)
         left[path] = _said(path, line, before)
-        if before is None:
-            del result[path]
-        else:
+        if before is not None:
             result[path] = before
     left |= _never_read({path: state for path, state in result.items() if path not in left}, mounted)
     return result
+
+
+def _as_a_build_read_it(states: Mapping[str, FileState], path: str) -> FileState | None:
+    """The file as it was when it could be read as source. None where no build could: it is new, had a syntax error then, too, or git did
+    not hold it, and what a build notes of such a one is no text that an answer has."""
+    state = states.get(path)
+    return state if state is not None and is_source(state) and not is_unparsed(state) else None
 
 
 def _unreadable_at(path: str, manifest: BuildManifest, graph: Path, mounted: Mapping[str, Path]) -> int | None:
@@ -99,7 +105,7 @@ def _unreadable_at(path: str, manifest: BuildManifest, graph: Path, mounted: Map
         return syntax_error(place(path, mounted))
     from code_intel.freshness.half_written import first_line_of_loss  # tree-sitter: only an edited file needs it before an answer
 
-    state = (manifest.read_files or {}).get(path)
+    state = _as_a_build_read_it(manifest.read_files or {}, path)
     if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
         return None
     tree = plugin.tree(path, source)
@@ -114,7 +120,7 @@ def named(manifest: BuildManifest, graph: Path, mounted: Mapping[str, Path]) -> 
     """What an answer from the ``graph`` that was just made says of the files that its build could not read."""
     states = manifest.read_files or {}
     lines = {path: line for path in manifest.as_before if (line := _unreadable_at(path, manifest, graph, mounted)) is not None}
-    return _never_read(states, mounted) | {path: _said(path, line, states.get(path)) for path, line in lines.items()}
+    return _never_read(states, mounted) | {path: _said(path, line, _as_a_build_read_it(states, path)) for path, line in lines.items()}
 
 
 def _never_read(states: Mapping[str, FileState], mounted: Mapping[str, Path]) -> dict[str, str]:
@@ -126,7 +132,7 @@ def _never_read(states: Mapping[str, FileState], mounted: Mapping[str, Path]) ->
 
 
 def _said(path: str, line: int, before: FileState | None) -> str:
-    if before is None or is_unparsed(before):
+    if before is None:
         return f"{path} cannot be read, line {line} has a syntax error: nothing of it is in the answer, nor what it calls."
     as_it_was = "the answer has it as it was before that, with the line numbers of then."
     return f"{path} cannot be read now, line {line} has a syntax error: {as_it_was}"
@@ -140,12 +146,8 @@ def read_as_before(graph: Path, scanner: Scanner, mounted: Mapping[str, Path]) -
         return {}
     left = not_readable_now(manifest, graph, (mount + name for mount, root in mounted.items() for name in scanner.files(root)), mounted)
     for path in left:
-        state = manifest.read_files.get(path)
-        if state is None:
-            noted().as_before[path] = None
-        elif is_unparsed(state):
-            noted().as_before[path] = state
-        elif (text := last_text(graph, place(path, mounted), manifest, state)) is not None:
+        state = _as_a_build_read_it(manifest.read_files, path)
+        if state is not None and (text := last_text(graph, place(path, mounted), manifest, state)) is not None:
             read_instead(place(path, mounted), text)
             noted().as_before[path] = state
     return left
@@ -180,8 +182,11 @@ def not_readable_now(manifest: BuildManifest, graph: Path, files: Iterable[str],
     left, now, stored = dict[str, str](), dict[str, FileState](), manifest.read_files or {}
     for path in files:
         before, file = stored.get(path), place(path, mounted)
+        before = (
+            before if before is not None and is_source(before) else None
+        )  # what is noted of one that git did not hold names no language
         language = "" if suffix(path) else language_of(file.parent, load_plugins())(file.name) or ""
-        if not (_is_python_source(path, language) if before is None else is_source(before) and before.language == language):
+        if not (_is_python_source(path, language) if before is None else before.language == language):
             continue
         if (state := file_state(file, as_read(before))) is not None:
             now[path] = as_known(state._replace(language=language), before)
@@ -215,8 +220,7 @@ def as_noted(states: dict[str, FileState], mounted: Mapping[str, Path]) -> dict[
 
 def as_read_here(states: Mapping[str, FileState]) -> dict[str, FileState]:
     """``states`` with the files that this build reads as an earlier one did (:func:`read_as_before`)."""
-    before = noted().as_before
-    return {path: state for path, state in states.items() if path not in before} | {path: s for path, s in before.items() if s is not None}
+    return {**states, **noted().as_before}
 
 
 def read_hidden(

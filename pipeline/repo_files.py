@@ -107,9 +107,7 @@ class RepoReads:
     folders: dict[tuple[str, str], str] = field(default_factory=dict)
     root: Path | None = None  # of the repository that is built; None where there are several
     unparsed: set[Path] = field(default_factory=set)  # the Python files that have a syntax error
-    as_before: dict[str, FileState | None] = field(
-        default_factory=dict
-    )  # by graph path, those read as an earlier build read them, if any did
+    as_before: dict[str, FileState] = field(default_factory=dict)  # by graph path, those read as an earlier build read them
     python_tests: dict[str, frozenset[str]] = field(default_factory=dict)
     routes: LookedFor = field(default_factory=LookedFor)
     # by the path of a file, and by the kind of stage: what it took from the text, each by its question with a digest (:class:`Settings`)

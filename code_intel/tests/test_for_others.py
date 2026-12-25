@@ -508,6 +508,23 @@ def test_a_file_in_the_middle_of_an_edit_is_told_to_others_as_it_was(shop, monke
     assert "The sum." in amid and "Begins." in amid and "MINE" not in amid
 
 
+def test_nor_is_told_whom_a_hidden_edit_names_in_a_file_that_cannot_be_read(shop):
+    """A build takes the names in such a file for uses: here, for the user alone, the only one of ``begin``."""
+    old = "import asyncio\n\n\ndef go(loop):\n    return asyncio.async(loop)\n"
+    shop.write("shop/old.py", old)
+    shop.commit("for an older Python")
+    shop.git("update-index", FLAGS[0], "shop/old.py")
+    shop.write("shop/old.py", old + "\n\ndef more():\n    from shop.app import begin\n\n    return begin()\n")
+    _run("build")
+    db = shop.path / ".code-intel/graph.db"
+
+    def said(graph: Path) -> str:
+        return str(next(node.metadata for node in load_graph(graph).iter_nodes() if node.name == "begin"))
+
+    with for_others.for_others(shop.path, db, "it is tried") as handed:
+        assert "shop/old.py" in said(db) and "shop/old.py" not in said(handed.db)
+
+
 def _in_the_middle_of_taking_it_out(repo, flag: str) -> None:
     """git sees the file again, and the password is gone from it, but a line is half written."""
     repo.git("update-index", flag.replace("--", "--no-"), "shop/login.py")
