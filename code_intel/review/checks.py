@@ -753,8 +753,8 @@ def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
 
 
 def _now(ctx: Context, n: Node) -> str | None:
-    """The head node that a base node is: itself, what it was renamed or moved to, or the member of its name in what its
-    class became. None: it is gone."""
+    """The head node that a base node is: itself, what it was renamed or moved to, or what has its name in what the class or
+    the function around it became. None: it is gone."""
     if n.id in ctx.hix.nodes:
         return n.id
     if n.kind == NodeKind.FILE:
@@ -762,8 +762,8 @@ def _now(ctx: Context, n: Node) -> str | None:
         found = f"{new_path}:{PurePosixPath(new_path).name}:{NodeKind.FILE}" if new_path else None
     else:
         found = ctx.moved.get(n.id) or ctx.renamed.get(n.id)
-        owner = class_id_of(n) if found is None else None
-        if owner is not None and (became := ctx.moved.get(owner) or ctx.renamed.get(owner)):
+        around = _defined_in(ctx.bix, n) if found is None else None
+        if around is not None and (became := _now(ctx, ctx.bix.nodes[around])) is not None:
             found = f"{became.rsplit(':', 1)[0]}.{qual_of(n.id).rsplit('.', 1)[1]}:{n.kind}"
     return found if found in ctx.hix.nodes else None
 
@@ -1131,9 +1131,13 @@ def _left_inside(ctx: Context, bn: Node, around: str, seen: set[tuple[str, int]]
 
 def _function_around(ix: Index, n: Node) -> str | None:
     """The function or method that *n* is defined in: its name stands for it only there."""
-    path, qual = n.file_path, qual_of(n.id)
-    around = qual.rpartition(".")[0]
-    return next((i for kind in (NodeKind.FUNCTION, NodeKind.METHOD) if (i := f"{path}:{around}:{kind}") in ix.nodes), None)
+    return _defined_in(ix, n, (NodeKind.FUNCTION, NodeKind.METHOD))
+
+
+def _defined_in(ix: Index, n: Node, kinds: Iterable[NodeKind] = (NodeKind.CLASS, NodeKind.FUNCTION, NodeKind.METHOD)) -> str | None:
+    """The symbol around *n*, where it is one of these *kinds*."""
+    around = qual_of(n.id).rpartition(".")[0]
+    return next((i for kind in kinds if (i := f"{n.file_path}:{around}:{kind}") in ix.nodes), None)
 
 
 #: The beginning of a line that defines something, up to its name; a Go method has its receiver before that.

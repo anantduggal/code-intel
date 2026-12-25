@@ -244,10 +244,24 @@ def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
 def _bound_again(head: _Head, gone: Node) -> list[Use]:
     home = head.moved.get(gone.file_path, gone.file_path)
     module = head.module(home) if is_python(gone) and home in head.files else None
-    if module is None:
-        return []
-    lines = lines_bound_again(module, qual_of(gone.id).rpartition(".")[0], gone.name, lambda by, name: head.is_no_function(home, by, name))
-    return [Use(home, line, Verdict.FOUND) for line in sorted(lines)]
+    return [Use(home, line, Verdict.FOUND) for line in sorted(_lines_bound_again(head, module, gone))] if module is not None else []
+
+
+def _lines_bound_again(head: _Head, module: Module, gone: Node) -> set[int]:
+    """:func:`lines_bound_again` for each function of the file that uses the bare name: the one around *gone* can have another name now, and
+    can be in another file."""
+    depth = qual_of(gone.id).count(".") - 1
+    around = {_function_at(ref.at, depth) for ref in module.references(gone.name) if ref.bare == gone.name}
+    asked = (lines_bound_again(module, f, gone.name, lambda by, name: head.is_no_function(module.path, by, name)) for f in around if f)
+    return set[int]().union(*asked)
+
+
+def _function_at(at: Place, depth: int) -> str:
+    """The qualified name of the function around a place that is inside so many others, or else of the innermost; "" where none is."""
+    around = [
+        qualified(Place(at.scopes[:i]), s.name) for i, s in enumerate(at.scopes) if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    return next((name for name in around if name.count(".") == depth), around[-1] if around else "")
 
 
 def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
@@ -605,7 +619,7 @@ class _Head:
     def _names_inside(self, module: Module, gone: Node) -> dict[int, bool | None]:
         """The same for what was defined in a function: only its bare name can mean it, and not where that surely stands for something else
         now (bound_again.py)."""
-        found = {use.line for use in _bound_again(self, gone)}
+        found = _lines_bound_again(self, module, gone)
         return {ref.line: ref.line not in found for ref in module.references(gone.name) if ref.bare == gone.name}
 
     def _may_be_left(self, module: Module, ref: Ref, gone: Node) -> bool | None:
