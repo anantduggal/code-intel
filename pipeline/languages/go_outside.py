@@ -89,7 +89,7 @@ class Outline:
         for i, places in by_file.items():
             clause, imports, dot = self._heads[i]
             used = dot or any(b"." in self._read[i][each.start_byte : each.end_byte] for each in places)
-            ranges = [*clause, *(imports if used else ()), *places]
+            ranges = sorted([*clause, *(imports if used else ()), *places], key=lambda each: each.start_byte)  # as they stand in the file
             yield self._items[i], Parser(self._grammar.language, included_ranges=ranges).parse(self._read[i])
 
 
