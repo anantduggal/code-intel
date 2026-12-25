@@ -438,6 +438,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review no longer names a line that uses another definition of the same name.** A class lost its method `createMiddleware`, and each call of the
+  function `createMiddleware` beside it was told as a use that will fail. A line that the graph of the old side already leads to another definition
+  is no lost use.
 - **Rust: a type, a function or a method that one file has twice, for two systems, is answered with both.** With `#[cfg(unix)] fn pick()` beside
   `#[cfg(windows)] fn pick()`, `impact crate::pick` named the users of the first alone and said that this was all. `callers`, `impact` and
   `context` now show each version with its own file, line and users, and `pick#2` means the second alone.
