@@ -96,8 +96,8 @@ def stands_at(source: bytes, extension: str, line: int, column: int, name: str) 
 
 
 def under_a_decorator(source: bytes, extension: str) -> Iterator[tuple[str, int, str, int]]:
-    """TypeScript: each class and each member under a decorator, by its name and the line where it begins without that, with the name and the
-    line of the decorator."""
+    """TypeScript: each class and each member under a decorator, by its name and the line where its own node begins, which is what the graph
+    has, with the name and the line of the decorator."""
     tree = _tree(source, extension) if extension in _TS_EXTENSIONS and b"@" in source else None
     for at in re.finditer(rb"@(?:[\w$]+\s*\.\s*)*([\w$]+)", source) if tree is not None else ():
         node = tree.descendant_for_byte_range(at.start(), at.start() + 1) if tree is not None else None
@@ -105,13 +105,15 @@ def under_a_decorator(source: bytes, extension: str) -> Iterator[tuple[str, int,
             node = node.parent
         if node is None or node.start_byte != at.start() or (around := node.parent) is None:  # in a text, or an address
             continue
-        beside = [part for part in around.children if part.start_byte > node.start_byte and part.type not in ("decorator", "comment")]
-        if not beside:
-            continue
-        of = beside[0] if around.type == "class_body" else next((part for part in beside if "class" in part.type and part.is_named), around)
-        name = of.child_by_field_name("name")
-        if name is not None:
-            yield (name.text or b"").decode(), beside[0].start_point.row + 1, at[1].decode(), node.start_point.row + 1
+        if around.type == "class_body":  # a method stands behind its decorators
+            of = next(
+                (part for part in around.children if part.start_byte > node.start_byte and part.type not in ("decorator", "comment")), None
+            )
+        else:  # a class and a field hold theirs, but for those that stand before ``export``
+            of = around.child_by_field_name("declaration") or around
+        name = of.child_by_field_name("name") if of is not None else None
+        if of is not None and name is not None:
+            yield (name.text or b"").decode(), of.start_point.row + 1, at[1].decode(), node.start_point.row + 1
 
 
 def _words(source: bytes, within: Node, word: bytes) -> Iterator[Node]:
