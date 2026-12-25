@@ -13,9 +13,9 @@ stand the symbols of the project with it that can be behind it (:func:`with_what
 - "interface": a method of a library's interface, or of `error`: the methods of the project with its signature, and what "value" has but
   for other methods and types: `h.ServeHTTP(w, r)` runs the function `ServeHTTP` where `h` is `http.HandlerFunc(ServeHTTP)`;
 - "value": a library's field or variable that can hold a function (`req.GetBody()`, `flag.Usage()`, `srv.Handler.ServeHTTP(w, r)`), a
-  method of a library's function type, and a function that gives one back (`cmd.HelpFunc()(cmd, args)`): each symbol of the project that can
-  be a function or hold one. It can come there in too many ways to tell that none is taken: through an interface, a list, an `any`. Only
-  what holds none itself, a field `Body string`, cannot be behind `resp.Body`.
+  method of a library's function type, and a function that can give one back (`cmd.HelpFunc()(cmd, args)`), whatever the line does with it:
+  each symbol of the project that can be a function or hold one. It can come there in too many ways to tell that none is taken: through an
+  interface, a list, an `any`. Only what holds none itself, a field `Body string`, cannot be behind `resp.Body`.
 
 A word whose type is not known is not noted, nor where it is not known that the package is a library's.
 """
@@ -41,13 +41,6 @@ NOTES = "of_a_library"
 NOTED_IN = ".go"  # the files that can have them
 Notes = dict[str, list[list[Any]]]
 _HELD = {NodeKind.FUNCTION, NodeKind.FIELD, NodeKind.CONSTANT}  # what is a function by its name alone, or can hold one
-_AROUND = ("index_expression", "type_instantiation_expression", "generic_type", "parenthesized_expression")  # `far.Get[func()]`, `(x.Get)`
-_CALLS = {"call_expression": "function", "type_conversion_expression": "type"}  # the grammar takes `far.Get[Hook](x)` for a conversion
-#: The statements that do nothing with the result of a call but to keep it, hand it back or drop it (Go spec, "Statements")
-_LEAVES_IT = {
-    *("expression_statement", "go_statement", "defer_statement", "return_statement"),
-    *("short_var_declaration", "assignment_statement", "var_spec"),
-}
 _LAST = {"selector_expression": ("operand", "field"), "qualified_type": ("package", "name")}
 
 
@@ -69,8 +62,8 @@ class OfALibrary:
         package, _name = self.w._qualified(n)
         if package:
             if self._is_outside(package):
-                self._note(package, name, "fixed" if self._is_fixed(package, name, n) else "value", last)
-        elif n.type == "selector_expression" and (whose := self._whose(self.w.infer(on), name, n)) is not None:
+                self._note(package, name, "fixed" if self._is_fixed(package, name) else "value", last)
+        elif n.type == "selector_expression" and (whose := self._whose(self.w.infer(on), name)) is not None:
             self._note(*whose, last)
 
     def key(self, t: GoType | None, key: Node) -> None:
@@ -86,7 +79,7 @@ class OfALibrary:
             for name, found in sorted(self._found.items())
         }
 
-    def _is_fixed(self, path: str, name: str, at: Node) -> bool:
+    def _is_fixed(self, path: str, name: str) -> bool:
         """Whether nothing can be behind `package.Name` but the library's own, in each package that the import can mean and in each build."""
         for package in path.split("|"):
             known = self.p.package(package, name)
@@ -94,31 +87,21 @@ class OfALibrary:
                 name in known.types or name in known.func_types or name in known.var_types or name in known.var_values
             ):
                 return False
-            if name in known.func_types and self._gives_one(at, known.func_types[name]):
+            if name in known.func_types and self._gives_one(known.func_types[name]):
                 return False
             if (name in known.var_types or name in known.var_values) and can_hold_a_function(self.p, self.p.var_type(package, name)):
                 return False
         return True
 
-    def _gives_one(self, called: Node, t: GoType | None) -> bool:
-        """Whether `x.name`, a function of a library, is called, and something is done at the same place with a result that can be a function:
-        `cmd.HelpFunc()(cmd, args)`, `srv.Handler().ServeHTTP(w, r)`, `for range all.Values()`. Not for an `error`."""
-        call = called.parent
-        while call is not None and call.type in _AROUND and call.named_children[0] == called:  # `far.Get[func()]()`
-            called, call = call, call.parent
-        if call is None or call.type not in _CALLS or call.child_by_field_name(_CALLS[call.type]) != called:
-            return False
-        up = call.parent
-        if up is not None and up.type == "expression_list":
-            up = up.parent
-        if up is None or up.type in _LEAVES_IT:
-            return False
+    def _gives_one(self, t: GoType | None) -> bool:
+        """Whether a function of a library, of the type ``t``, can give back a function: `cmd.HelpFunc()(cmd, args)`,
+        `srv.Handler().ServeHTTP(w, r)`, `for range all.Values()`. Not whether it gives an `error`."""
         return not isinstance(t, FuncOf) or any(can_hold_a_function(self.p, r, r is None and t.plain, errors=False) for r in t.results)
 
     def _is_outside(self, package: str) -> bool:
         return package not in ("", TYPE_PARAMETER) and all(map(self.p.is_of_a_library, package.split("|")))
 
-    def _whose(self, t: GoType | None, name: str, at: Node) -> tuple[str, str, str] | None:
+    def _whose(self, t: GoType | None, name: str) -> tuple[str, str, str] | None:
         """The type that has the name, the name, and how, for `x.name` with an x of the type ``t``; None where that can be the project's own, or is not known."""
         whose: set[tuple[str, str]] = set()
         for found in self.p.select(t, name, self.w.gf) if t is not None else ():
@@ -133,7 +116,7 @@ class OfALibrary:
             if len(ways) > 1 or self.p.may_bring(of, name):
                 return None
             for interface in ways:  # its own, or what a struct has from one that it embeds
-                how = "value" if self._gives_one(at, found.type) else "interface"
+                how = "value" if self._gives_one(found.type) else "interface"
                 whose.add((interface.name if interface == ERROR else f"{interface.pkg}.{interface.name}", how))
             if not ways:
                 if not found.found:
@@ -141,7 +124,7 @@ class OfALibrary:
                 if found.is_field:
                     can = can_hold_a_function(self.p, found.type, found.plain)
                 else:
-                    can = can_hold_a_function(self.p, of) or self._gives_one(at, found.type)
+                    can = can_hold_a_function(self.p, of) or self._gives_one(found.type)
                 whose.add((f"{of.pkg}.{of.name}", "value" if can else "fixed"))
         if len(whose) != 1:
             return None
@@ -173,7 +156,9 @@ def can_hold_a_function(plugin: GoPlugin, t: GoType | None, plain: bool = False,
         if plain or (t == ERROR and not errors):
             continue
         if isinstance(t, StructOf):
-            todo += [(each, False) for each in t.embedded]  # its methods and its call need no other name
+            todo += (
+                [(None, False)] if t.embeds_unknown else [(each, False) for each in t.embedded]
+            )  # what it has from there needs no other name
         elif isinstance(t, EitherOf):
             todo += [(each, False) for each in t.types]
         elif isinstance(t, ListOf):

@@ -1773,7 +1773,7 @@ class GoPlugin(BaseLanguagePlugin):
     ) -> list[tuple[Way, Selected]]:
         """The methods of a name that a type declares, in one build or another. ``conditions``: of its own declarations."""
         if t == ERROR and name in ERROR_METHODS:
-            return [(at.way, Selected(at.of, None, FuncOf((None,)), key=ERROR_METHODS[name]))]
+            return [(at.way, Selected(at.of, None, FuncOf((None,), plain=True), key=ERROR_METHODS[name]))]
         pkg = self.package(t.pkg, t.name) if isinstance(t, TypeRef) and info is not None else None
         if pkg is None or info is None or not isinstance(t, TypeRef):
             return []
@@ -1838,9 +1838,14 @@ class GoPlugin(BaseLanguagePlugin):
                 self._called.setdefault(node_id.rpartition(":")[0].rpartition(".")[2], []).append(node_id)
         asked = self.method_set(interface).get(name) if not self._differs_by_build(interface) else None
         called = self._called.get(name, ())
-        if any(isinstance(self.underlying(self._receiver_of(n)), FuncOf) for n in called):
-            asked = None  # `type hook func(string)` with this method can hand the call on to a method of any signature
+        if any(self._hands_on(self._receiver_of(n)) for n in called):
+            asked = None  # `type hook func(string)` with this method, or a list of such, can hand the call on to one of any signature
         return [n for n in called if asked is None or self._may_be_one(asked, self._sigs[n])]  # None: any will do
+
+    def _hands_on(self, t: TypeRef) -> bool:
+        """Whether a value of the type is a function, or a list or a map of some, that its own method can call without another name. A struct
+        has one in a field: that is a name."""
+        return not isinstance(self.underlying(t), StructOf) and can_hold_a_function(self, t)
 
     def _receiver_of(self, method: str) -> TypeRef:
         """The type on which a method of the project is declared, by its node."""

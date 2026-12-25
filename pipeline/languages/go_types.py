@@ -78,6 +78,7 @@ class StructOf:
     fields: tuple[tuple[str, GoType | None], ...] = ()  # an embedded type is a field of its own name too
     embedded: tuple[TypeRef, ...] = ()
     plain: frozenset[str] = field(default=frozenset(), compare=False)  # the fields of a type of Go itself, see ListOf
+    embeds_unknown: bool = field(default=False, compare=False)  # beside ``embedded``: a type of a package that nobody can name
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ def substitute(t: GoType | None, args: Sequence[GoType | None], keys: Sequence[s
         return EitherOf(tuple(x for x in each(t.types) if x is not None))
     if isinstance(t, StructOf):
         embedded = tuple(e for e in each(t.embedded) if isinstance(e, TypeRef))
-        return StructOf(tuple((name, substitute(x, args, keys)) for name, x in t.fields), embedded, t.plain)
+        return StructOf(tuple((name, substitute(x, args, keys)) for name, x in t.fields), embedded, t.plain, t.embeds_unknown)
     if isinstance(t, InterfaceOf):
         methods = tuple((name, replace(m, results=each(m.results), params=each(m.params)), key) for name, m, key in t.methods)
         return InterfaceOf(methods, tuple(e for e in each(t.embedded) if isinstance(e, TypeRef)), t.node_ids)
@@ -166,7 +167,8 @@ def agreed(a: GoType | None, b: GoType | None) -> GoType | None:
     if isinstance(a, StructOf) and isinstance(b, StructOf):
         fields = dict(b.fields) | {name: agreed(t, dict(b.fields).get(name, t)) for name, t in a.fields}
         plain = frozenset(name for name in fields if all(name in x.plain or name not in dict(x.fields) for x in (a, b)))
-        return StructOf(tuple(fields.items()), tuple(dict.fromkeys((*a.embedded, *b.embedded))), plain)
+        embedded = tuple(dict.fromkeys((*a.embedded, *b.embedded)))
+        return StructOf(tuple(fields.items()), embedded, plain, a.embeds_unknown or b.embeds_unknown)
     if isinstance(a, FuncOf) and isinstance(b, FuncOf) and len(a.results) == len(b.results) and a.type_params == b.type_params:
         params = tuple(map(agreed, a.params, b.params)) if len(a.params) == len(b.params) else ()
         results, plain = tuple(map(agreed, a.results, b.results)), a.plain and b.plain and a.results == b.results
@@ -573,6 +575,7 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
         fields: list[tuple[str, GoType | None]] = []
         embedded: list[TypeRef] = []
         plain: set[str] = set()
+        unknown = False
         for body in n.named_children:
             for decl in body.named_children if body.type == "field_declaration_list" else ():
                 if decl.type != "field_declaration":
@@ -584,7 +587,9 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
                     fields.append((embedded_name(decl.child_by_field_name("type"), source), t))
                     if isinstance(t, TypeRef):
                         embedded.append(t)
-        return StructOf(tuple(fields), tuple(embedded), frozenset(plain))
+                    elif not is_plain(decl.child_by_field_name("type"), source, gf, local, positions):
+                        unknown = True
+        return StructOf(tuple(fields), tuple(embedded), frozenset(plain), unknown)
 
     return read(node)
 

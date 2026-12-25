@@ -128,6 +128,7 @@ FAR = {
     "vendor/modules.txt": "# example.net/far v1.0.0\n## explicit\nexample.net/far\n",
     "vendor/example.net/far/far.go": """
         package far
+        import "example.net/go-hooks"  // package hooks, which is not on this machine
         type Hook func()
         type Level int
         type Header map[string][]string
@@ -154,6 +155,7 @@ FAR = {
             Weight Mass
             Fail error
             Embeds struct{ Hook }
+            Odd struct{ hooks.Handler }
             Keeps struct{ Run func() }
         }
         func (Config) Helps() func() { return nil }
@@ -162,6 +164,7 @@ FAR = {
         func (Config) Each() func(yield func() bool) { return nil }
         func (Config) Many() []func() { return nil }
         func (Config) Later() func() { return nil }
+        func (Config) Hands() func() { return nil }
         func (Config) Counts() (int, string) { return 0, "" }
         func (Config) Fails() error { return nil }
         func Pick[T any](x T) T { return x }
@@ -192,11 +195,14 @@ def test_a_line_where_a_librarys_value_can_be_a_function_stays_open(tmp_path: Pa
 
 
 def test_what_a_call_gives_back_can_be_a_function(tmp_path: Path) -> None:
+    """Whatever the line does with it: `if f := c.Later(); f() {` runs what it kept, and who is given `c.Hands` can call it."""
     can = {"Helps": "run(c.Helps())", "Gives": "c.Gives().(func())()", "Serves": "c.Serves().Close()", "Pick": "far.Pick[Hook](run)()"} | {
         "Each": "for range c.Each() { show() }",
         "Many": "all(c.Many()...)",
+        "Later": "f := c.Later()",
+        "Hands": "pull(c.Hands)",
     }
-    cannot = {"Later": "f := c.Later()", "Counts": "show(c.Counts())", "Fails": "show(c.Fails().Error())"}
+    cannot = {"Counts": "show(c.Counts())", "Fails": "show(c.Fails().Error())"}
     names = can | cannot
     use = f"""
         package shop
@@ -226,18 +232,39 @@ def test_a_librarys_name_that_is_another_thing_in_another_build(tmp_path: Path) 
     }
 
 
-def test_an_own_function_type_hands_a_call_on_to_a_method_of_any_signature(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("hook", "body"),
+    [
+        ("func(s string)", "h(s)"),
+        ("[]func(s string)", "for _, f := range h { f(s) }"),
+        ("map[string]func(s string)", "h[s](s)"),
+    ],
+)
+def test_an_own_type_of_functions_hands_a_call_on_to_a_method_of_any_signature(tmp_path: Path, hook: str, body: str) -> None:
+    use = f"""
+        package shop
+        import "example.net/far"
+        type hook {hook}
+        func (h hook) Load(n int, s string) {{ {body} }}
+        type Shelf struct{{}}
+        func (Shelf) Load(s string) {{}}
+        func Use(l far.Loader) {{ l.Load(1, "") }}
+        """
+    ((_whose, how, _places, ids),) = notes(tmp_path, use, FAR)["Load"]
+    assert (how, ids) == ("interface", ["use.go:Shelf.Load:Method", "use.go:hook.Load:Method"])
+
+
+def test_but_a_struct_around_the_interface_does_not(tmp_path: Path) -> None:
     use = """
         package shop
         import "example.net/far"
-        type hook func(s string)
-        func (h hook) Load(n int, s string) { h(s) }
+        type outer struct{ far.Loader }
+        func (o outer) Load(n int, s string) { o.Loader.Load(n+1, s) }
         type Shelf struct{}
         func (Shelf) Load(s string) {}
         func Use(l far.Loader) { l.Load(1, "") }
         """
-    ((_whose, how, _places, ids),) = notes(tmp_path, use, FAR)["Load"]
-    assert (how, ids) == ("interface", ["use.go:Shelf.Load:Method", "use.go:hook.Load:Method"])
+    assert [note[3:] for note in notes(tmp_path, use, FAR)["Load"]] == [[["use.go:outer.Load:Method"]]]
 
 
 def test_a_handler_made_of_a_function_runs_where_it_is_served(tmp_path: Path) -> None:
@@ -284,7 +311,7 @@ def test_a_field_that_can_hold_no_function_is_not_behind_a_librarys_value(tmp_pa
 
 def test_which_types_can_be_a_function_or_have_one_in_them(tmp_path: Path) -> None:
     """Of the library's values: the kind of each note. Of the project's fields: which of them stand with it."""
-    can = "Run ByName Hooks Any Bag Port Mix Alike Rows Weight Fail Embeds OnExit Held".split()
+    can = "Run ByName Hooks Any Bag Port Mix Alike Rows Weight Fail Embeds Odd OnExit Held".split()
     cannot = "Code Size Names Head At Wood Keeps Known".split()
     on = {"OnExit": "far", "Known": "far", "Held": "b"}
     said = "; ".join(f"_ = {on.get(name, 'c')}.{name}" for name in can + cannot)

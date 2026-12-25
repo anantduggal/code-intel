@@ -85,7 +85,7 @@ class _Types:
         if isinstance(t, FuncOf):
             return ("F", self.all(t.results), self.all(t.params), t.variadic, self.all(t.type_params), t.plain)
         if isinstance(t, StructOf):
-            return ("S", tuple([(name, self(x)) for name, x in t.fields]), self.all(t.embedded), tuple(sorted(t.plain)))
+            return ("S", tuple([(name, self(x)) for name, x in t.fields]), self.all(t.embedded), tuple(sorted(t.plain)), t.embeds_unknown)
         if isinstance(t, InterfaceOf):
             return ("I", tuple([(name, self(f), key) for name, f, key in t.methods]), self.all(t.embedded), t.node_ids)
         return ("E", self.all(t.types))
@@ -115,7 +115,7 @@ def _types_of(said: list[list]) -> Callable[[int], Any]:
             results, params, variadic, own, plain = made
             done.append(FuncOf(each(results), each(params), variadic, each(own), plain))
         elif kind == "S":
-            done.append(StructOf(tuple([(name, of(i)) for name, i in made[0]]), each(made[1]), frozenset(made[2])))
+            done.append(StructOf(tuple([(name, of(i)) for name, i in made[0]]), each(made[1]), frozenset(made[2]), made[3]))
         elif kind == "I":
             methods = tuple([(name, of(i), (key[0], key[1])) for name, i, key in made[0]])
             done.append(InterfaceOf(methods, each(made[1]), tuple(made[2])))
