@@ -18,8 +18,9 @@ from typing import Any, NamedTuple
 
 from code_intel.advanced.graphview import as_view
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import LINKS
-from code_intel.graph import KnowledgeGraph, Place, SurePlace
+from code_intel.db import LINKS, GraphStore
+from code_intel.graph import KnowledgeGraph, Place, SurePlace, each_call, places_of, sure_places
+from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import (
     _TIER_MAY_NOT_FIT,
     _TIER_ORDER,
@@ -55,6 +56,19 @@ _INHERITS = (EdgeType.EXTENDS, EdgeType.IMPLEMENTS)
 _CALLED = (EdgeType.CALLS, EdgeType.USES_HOOK)  # ``usePrice(3)`` is a call that has a link of its own
 _CAN_BE_VOID = re.compile(r"[=|]\s*void\b")
 _NOWHERE = Path("/nowhere")  # the folder of a side whose files are read from git
+
+
+def _places_that_name(adapter: GraphStore | ServingGraph, targets: Collection[str]) -> dict[tuple[str, str, str], list[SurePlace]]:
+    """:func:`places_between`, but of a link that names its target anywhere only the places that do. What is called where a value that is made
+    with the target is read (``by_another``) is that value: ``log("x")`` gives ``createLogger`` nothing."""
+    at = {}
+    for source, target, via, confidence, metadata in _stored_into(adapter, targets):
+        link = Edge(source, target, EdgeType(via), confidence, json.loads(metadata))
+        calls = each_call(link)
+        named = [call for call in calls if "by_another" not in call.metadata]
+        speak = named if 0 < len(named) < len(calls) else [link]
+        at[source, target, via] = [place for each in speak for place in sure_places(each.confidence, places_of(each.metadata))]
+    return at
 
 
 class Verdict(NamedTuple):
@@ -107,7 +121,7 @@ class Judge:
         """The same rows, those that use it directly each in the tier of its verdict, with ``because``: why, by the changed symbol, and ``unread``
         where it is open."""
         used = {target for tiers in per_seed.values() for row in tiers[_TIER_USES_IT] for target in row.get("uses", ())}
-        self._at = places_between(self.adapter, used)
+        self._at = _places_that_name(self.adapter, used)
         out = {}
         for seed, tiers in per_seed.items():
             new: dict[str, list[dict[str, Any]]] = {**tiers, _TIER_WILL_BREAK: [], _TIER_MAY_NOT_FIT: [], _TIER_USES_IT: []}
