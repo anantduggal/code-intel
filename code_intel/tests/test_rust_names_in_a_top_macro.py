@@ -58,8 +58,8 @@ NO_USE = {
 PLACES = ("top", "in a function")
 
 
-def _built(tmp_path: Path, code: str, place: str = "top", path: str = "src/lib.rs") -> tuple[KnowledgeGraph, str, str]:
-    code = code if place == "top" else f"pub fn user() {{\n{code}\n}}"
+def _built(tmp_path: Path, code: str, place: str = "top", path: str = "src/lib.rs", beside: str = "") -> tuple[KnowledgeGraph, str, str]:
+    code = beside + (code if place == "top" else f"pub fn user() {{\n{code}\n}}")
     files = {
         "Cargo.toml": MANIFEST,
         "src/lib.rs": "pub fn nothing() {}\n",
@@ -137,6 +137,51 @@ def test_an_impl_for_each_type_is_found_whatever_the_argument_is(tmp_path: Path,
     assert [source for _, source, _ in _links(graph, "src/lib.rs:<Path as FromParts<S>>.from_parts:Method")] == [
         f"src/lib.rs:{user}:Function"
     ]
+
+
+DEEP = """mod deep {
+    pub struct Reader;
+    impl Reader { pub fn helper(n: usize) -> usize { n } }
+    pub fn helper(n: usize) -> usize { n }
+}
+"""
+OUTER, INNER, OF_A_TYPE = "helper", "deep.helper", "deep.Reader.helper"
+BROUGHT_IN = {  # which of the functions called `helper` a call leads to
+    "use crate::deep::helper; helper(1);": {INNER},
+    "helper(1); use crate::deep::helper;": {INNER},
+    "use crate::deep::helper as h; h(1);": {INNER},
+    "use crate::deep::*; helper(1);": {INNER},
+    "use crate::deep; deep::helper(1);": {INNER},
+    "use crate::deep::{Reader as R}; R::helper(1);": {OF_A_TYPE},
+    "{ use crate::deep::helper; helper(1); } helper(2);": {INNER, OUTER},
+    "{ use crate::deep::helper; } helper(2);": {OUTER},
+    "{ { use crate::deep::helper; } helper(2); }": {OUTER},
+    "use crate::deep::helper; { use crate::deep::Reader; Reader::helper(1); } helper(1);": {INNER, OF_A_TYPE},
+    "use crate::deep::helper; { run!(helper(1)); }": {INNER},
+    "run!(use crate::deep::helper;); helper(1);": {OUTER},
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("words", BROUGHT_IN)
+def test_a_use_in_its_words_holds_in_its_block(tmp_path: Path, words: str, place: str) -> None:
+    graph, _, user = _built(tmp_path, f"run!({words});", place, beside=DEEP)
+    called = {e.target_id.split(":")[1] for e in graph.iter_edges() if e.source_id == user and e.type == EdgeType.CALLS}
+    assert called == {"run!", *BROUGHT_IN[words]}
+    if place == "top":
+        told = {
+            name: _said(graph, f"src/lib.rs:{name}:{kind}")
+            for name, kind in ((OUTER, "Function"), (INNER, "Function"), (OF_A_TYPE, "Method"))
+        }
+        assert {name for name, said in told.items() if said == "alive"} == BROUGHT_IN[words]
+
+
+@pytest.mark.parametrize(
+    "words", ["use crate::deep::helper; helper(1);", "use crate::deep::*; helper(1);", "use crate::deep::helper as h; h(1);"]
+)
+def test_a_use_in_a_form_of_the_macro_s_own_keeps_the_function(tmp_path: Path, words: str) -> None:
+    graph, _, _ = _built(tmp_path, f"run!(go x: {{ {words} }});", beside=DEEP)
+    assert _said(graph, "src/lib.rs:deep.helper:Function") == "alive"
 
 
 def test_what_only_test_modules_use_is_told_so(tmp_path: Path) -> None:

@@ -140,7 +140,8 @@ CALLS edges.
 
 **Macro calls outside of any function.** `fuzz_target!(|data: &[u8]| { parse(data); });`, `criterion_group!(benches, sort)` or `proptest! { .. }` is
 read as one in a function is, with its file as the user. What only such calls in test code use (`mod tests { proptest! { .. } }`) is reachable
-through tests only: it is in `metadata.used_by_tests` of the file. A local in a macro's words, `run!(let parse = 1; ..)`, hides the function of its name.
+through tests only: it is in `metadata.used_by_tests` of the file. A local in a macro's words, `run!(let parse = 1; ..)`, hides the function of its name,
+and a `use` in them, `run!(use crate::deep::parse; parse(1))`, holds in the block that it stands in.
 
 **Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
 dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.
