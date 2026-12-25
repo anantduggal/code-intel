@@ -31,7 +31,7 @@ from code_intel.explorer.looked_at import looked_at
 from code_intel.explorer.project import ENTRIES, GROUPS_OF, NO_GROUP, SURE, USES, Mark, Project, Source, Symbol, Touch
 from code_intel.gitref import BadRef, check_ref
 from code_intel.graph import Place
-from code_intel.mcp.formatting import format_places
+from code_intel.mcp.formatting import because, format_places
 from code_intel.mcp.tools.detect_changes import _is_graph_file as is_graph_file
 from code_intel.mcp.tools.impact import _batch_bfs, _public_api_note, name_places
 from code_intel.mcp.tools.impact_answer import UNSEEN
@@ -611,8 +611,9 @@ def _changes(project: Project, ref: str) -> Mark:
     for row in _without_imports(project, said["affected"], changed):
         if row["id"] not in changed:
             roots = ", ".join(project.thing(i).name for i in row["roots"] if project.knows(i))
-            why = " ".join([row["tier"].lower() + (f", uses {roots}" if roots else ""), *in_lines(row.get("called_at", ()))])
-            (mark.hits if row["path_confidence"] >= SURE else mark.perhaps)[row["id"]] = (row["depth"], why)
+            said = because(row) or (f", uses {roots}" if roots else "")
+            why = " ".join([row["tier"].lower() + said, *in_lines(row.get("called_at", ()))])
+            (mark.hits if row["tier"] == "WILL BREAK" else mark.perhaps)[row["id"]] = (row["depth"], why)
     if read:
         project.diff = read, mark
     return mark

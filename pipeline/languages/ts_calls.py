@@ -1988,6 +1988,7 @@ class TsCallTracer:
                 if user != symbol and here:
                     each = in_order(at for place in here for at in places_of(place)) if len(here) > 1 else []
                     metadata = {"language": "typescript", **here[0], **more, **({"places": each} if len(each) > 1 else {})}
+                    metadata |= {"by_another": True} if by_another else {}
                     confidence = 0.5 if self.is_guess(user, symbol) else sure
                     found.append(Edge(user, symbol, EdgeType.REFERENCES, confidence=confidence, metadata=metadata))
 

@@ -58,7 +58,7 @@ that alone has a method of that name with as many arguments, is implemented for 
 while no type of the project has such a method of its own.
 
 `impact` on a trait method lists both its callers and the impls a signature change breaks, through the IMPLEMENTS
-edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will break: the 9 impls and
+edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use it directly: the 9 impls and
 `Core.sink_matched`.
 
 - **Types come from the code around the call:** `self`, parameter and `let` types, struct literals, return types

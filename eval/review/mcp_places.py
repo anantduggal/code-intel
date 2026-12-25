@@ -56,7 +56,7 @@ _BRACKET = re.compile(rf"\[(?P<path>{_FILE}):(?P<line>\d+)(?:-(?P<end>\d+))?\]")
 _PAREN = re.compile(rf"\((?P<path>{_FILE}):(?P<line>\d+)(?:-(?P<end>\d+))?\)")
 _BARE = re.compile(rf"(?<![\w/.\[(:`])(?P<path>{_FILE}):(?P<line>\d+)(?:-(?P<end>\d+))?")
 _FILE_ALONE = re.compile(rf"^\s*(?:[-*]\s+)?(?P<path>{_FILE})\s*$")
-#: an impact row under a file heading: - `name`:line -- will break (direct caller)
+#: an impact row under a file heading: - `name`:line -- calls it directly
 _TICKED = re.compile(r"^\s*[-*]\s+`(?P<name>[^`]+)`:(?P<line>\d+)\s*(?:--\s*(?P<rest>.*))?$")
 #: the review's graph tools: an id, two spaces, (path:line); a row may start with its depth and "test"
 _RELAY_ROW = re.compile(rf"^\s*(?:(?P<depth>\d+)\s+)?(?P<test>test\s+)?(?P<id>\S+)\s+\((?P<path>{_FILE})(?::(?P<line>\d+))?\)(?P<tail>.*)$")
@@ -176,7 +176,8 @@ def _fact(tool: str, section: str, subject: str, who: str, row: str) -> str:
         return f"{who} uses {s} as a type."
     if section == "dependents":
         hops = _HOPS.search(row)
-        how = hops[1] if hops else (f"{depth[1]} step(s) away" if depth else "")
+        direct = "direct caller" if "calls it directly" in row else "uses it directly" if "uses it directly" in row else ""
+        how = hops[1] if hops else (f"{depth[1]} step(s) away" if depth else direct)
         tier = next((t for t in ("will break", "likely affected", "may need testing") if t in row), "")
         text = f"{who} depends on {s}" + (f" ({how})" if how else "")
         return text + (f"; a change to {s} {'' if tier == 'will break' else 'is '}{tier} it." if tier else ".").replace(

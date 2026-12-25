@@ -69,13 +69,14 @@ def impact_hints(total_affected: int, tier_counts: dict[str, int]) -> str:
     Args:
         total_affected: Total number of symbols affected across all tiers.
         tier_counts: Mapping of tier name to number of affected symbols
-                     (e.g. ``{"WILL BREAK": 5, "LIKELY AFFECTED": 12}``).
+                     (e.g. ``{"USE IT DIRECTLY": 5, "LIKELY AFFECTED": 12}``).
     """
     lines = ["\n## Next Steps\n"]
 
-    will_break = tier_counts.get("WILL BREAK", 0)
-    if will_break > 0:
-        lines.append(f"- Review the {will_break} WILL BREAK symbol(s) first -- these are direct dependents")
+    if direct := tier_counts.get("USE IT DIRECTLY", 0):
+        lines.append(
+            f"- Look at the {direct} symbol(s) that use it directly first -- another name or other parameters break them, another body may not"
+        )
     if total_affected > 0:
         lines.append("- Run context on any affected symbol to understand its own dependencies")
         lines.append("- Check coupling for co-change risks -- files that historically change together")
@@ -153,19 +154,22 @@ def coupling_hints(pair_count: int, top_score: float | None) -> str:
     return "\n".join(lines)
 
 
-def diff_impact_hints(total_affected: int, will_break: int, notes: bool = False) -> str:
+def diff_impact_hints(total_affected: int, will_break: int, may_not_fit: int = 0, notes: bool = False) -> str:
     """Generate next-step hints for the diff_impact tool.
 
     Args:
         total_affected: Affected symbols across all tiers, and places that still use what the diff removed.
         will_break: Number of symbols in the WILL BREAK tier.
+        may_not_fit: Number of symbols in the MAY NOT FIT tier.
         notes: Whether part of the diff is not covered, as the notes above the hints say.
     """
     lines = ["\n## Next Steps\n"]
 
     if total_affected > 0:
         if will_break:
-            lines.append("- Review WILL BREAK symbols first -- these are direct dependents of changed code")
+            lines.append("- Put the WILL BREAK symbols right first -- they use what is gone, or what they give does not fit any more")
+        if may_not_fit:
+            lines.append("- Look at each MAY NOT FIT symbol -- what it relies on has changed, and nothing here says whether it still fits")
         lines.append("- Run context on any affected symbol to see its full relationship map")
         lines.append("- Run impact on a specific changed symbol for detailed per-symbol analysis")
     elif notes:

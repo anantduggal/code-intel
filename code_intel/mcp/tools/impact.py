@@ -2,7 +2,8 @@
 
 Performs blast-radius analysis via Python-side BFS over reverse dependent edges
 (``DEPENDENT_EDGE_WEIGHTS``), classifying affected symbols
-into three confidence tiers: WILL BREAK, LIKELY AFFECTED, and MAY NEED TESTING.
+into confidence tiers: USE IT DIRECTLY, LIKELY AFFECTED, and MAY NEED TESTING. Who of the direct ones will break, or may not fit any more,
+only a change can tell (``code_intel.pr.verdict``).
 A class, interface, enum or file is reached through its members too. Downstream callees are a
 separate ranked tier after the callers (for a test seed: what the test exercises).
 
@@ -33,12 +34,14 @@ logger = logging.getLogger(__name__)
 
 # Tier names in display order.
 _TIER_WILL_BREAK = "WILL BREAK"
+_TIER_MAY_NOT_FIT = "MAY NOT FIT"
+_TIER_USES_IT = "USE IT DIRECTLY"
 _TIER_LIKELY_AFFECTED = "LIKELY AFFECTED"
 _TIER_MAY_NEED_TESTING = "MAY NEED TESTING"
-_TIER_ORDER = [_TIER_WILL_BREAK, _TIER_LIKELY_AFFECTED, _TIER_MAY_NEED_TESTING]
+_TIER_ORDER = [_TIER_WILL_BREAK, _TIER_MAY_NOT_FIT, _TIER_USES_IT, _TIER_LIKELY_AFFECTED, _TIER_MAY_NEED_TESTING]
 
 # Cumulative confidence thresholds for tier classification.
-_CUMULATIVE_WILL_BREAK_THRESHOLD = 0.7
+_CUMULATIVE_USES_IT_THRESHOLD = 0.7
 _CUMULATIVE_LIKELY_AFFECTED_THRESHOLD = 0.3
 
 # Maximum symbols displayed per tier before truncation.
@@ -118,8 +121,8 @@ def format_impact(
         staleness_header: Pre-formatted staleness warning (may be empty).
         include_hints: Include the Next Steps hint section (default True).
         include: Sections to expand. None = compact summary with counts only.
-            ``["all"]`` = full output. ``["will_break"]`` = expand only that tier.
-            Valid tags: will_break, likely_affected, may_need_testing, processes, all.
+            ``["all"]`` = full output. ``["uses_it"]`` = expand only that tier (``will_break``, its name before, does the same).
+            Valid tags: uses_it, likely_affected, may_need_testing, processes, all.
         scope: Repo filter applied to BFS output (traversal crosses repos, display filters).
 
     Returns:
@@ -171,7 +174,8 @@ def format_impact(
 
     # Tag mapping: include tag -> tier display name
     _TAG_TO_TIER = {
-        "will_break": _TIER_WILL_BREAK,
+        "uses_it": _TIER_USES_IT,
+        "will_break": _TIER_USES_IT,
         "likely_affected": _TIER_LIKELY_AFFECTED,
         "may_need_testing": _TIER_MAY_NEED_TESTING,
     }
@@ -221,11 +225,11 @@ def format_impact(
     parts.append("")
 
     # Tier sections (only expanded when requested)
-    limits = dict(zip(_TIER_ORDER, tier_limits(_MAX_PER_TIER, tier_counts[_TIER_WILL_BREAK]), strict=True))
+    limits = dict(zip(_TIER_ORDER, tier_limits(_MAX_PER_TIER, tier_counts[_TIER_USES_IT]), strict=True))
     for tier_name in _TIER_ORDER:
         # Find matching tag for this tier
-        tier_tag = next((tag for tag, tn in _TAG_TO_TIER.items() if tn == tier_name), None)
-        should_expand_tier = expand_all or (tier_tag is not None and tier_tag in expand)
+        tags = {tag for tag, tn in _TAG_TO_TIER.items() if tn == tier_name}
+        should_expand_tier = bool(tags) and (expand_all or not tags.isdisjoint(expand))
 
         if not should_expand_tier:
             continue
@@ -882,7 +886,7 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
     """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
     last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
     ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
-    never names the interface, and breaks only when that method changes: a direct use, not one that will break. Who calls a class that runs
+    never names the interface, and breaks only when that method changes: a use that is one step further away. Who calls a class that runs
     a seed as its constructor uses the seed directly: that class is no step of its own.
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
     needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest."""
@@ -931,7 +935,7 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
 
 
 def _label(rows: Iterable[dict[str, Any]], uses: dict[str, Dependent], linked: dict[str, dict[str, float]]) -> dict[str, list[dict[str, Any]]]:
-    """The rows under their tiers: only a sure direct use of a seed is in WILL BREAK. The surest rows come first in every tier. A direct
+    """The rows under their tiers: only a sure direct use of a seed is in USE IT DIRECTLY. The surest rows come first in every tier. A direct
     one has what it ``uses``, for ``name_places``."""
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
     for sym in sorted(rows, key=lambda s: _TIER_ORDER.index(_certainty(s["path_confidence"]))):
@@ -998,10 +1002,10 @@ def _batch_process_lookup(
 
 def _classify_tier(path_confidence: float, use_confidence: float) -> str:
     """The one rule for a dependent's tier. ``path_confidence``: the surest path to the change, of any length.
-    ``use_confidence``: its surest direct use of what changed, 0 without one. Only a direct use can break: code
-    further away still finds the names and signatures it uses."""
-    if use_confidence >= _CUMULATIVE_WILL_BREAK_THRESHOLD:
-        return _TIER_WILL_BREAK
+    ``use_confidence``: its surest direct use of what changed, 0 without one. Only a direct use can break, and whether it does
+    depends on the change: code further away still finds the names and signatures it uses."""
+    if use_confidence >= _CUMULATIVE_USES_IT_THRESHOLD:
+        return _TIER_USES_IT
     if path_confidence >= _CUMULATIVE_LIKELY_AFFECTED_THRESHOLD:
         return _TIER_LIKELY_AFFECTED
     return _TIER_MAY_NEED_TESTING
@@ -1017,10 +1021,10 @@ def surest_first(sym: dict[str, Any]) -> tuple:
     return (_TIER_ORDER.index(_certainty(sym["path_confidence"])), *stable_key(sym))
 
 
-def tier_limits(limit: int, will_break: int) -> tuple[int, int, int]:
-    """How many rows to print of each tier, in tier order. LIKELY AFFECTED gets the room WILL BREAK leaves: the sure
+def tier_limits(limit: int, direct: int) -> tuple[int, ...]:
+    """How many rows to print of each tier, in tier order. LIKELY AFFECTED gets the room that the *direct* ones leave: the sure
     but indirect rows are listed there."""
-    return limit, limit + max(0, limit - will_break), limit
+    return tuple(limit + max(0, limit - direct) if tier == _TIER_LIKELY_AFFECTED else limit for tier in _TIER_ORDER)
 
 
 def _filter_tiers_by_scope(

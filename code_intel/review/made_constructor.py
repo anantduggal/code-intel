@@ -79,6 +79,15 @@ def changed_constructors(adapter: Queryable, repo: Path, diff: Diff, classes: li
     return Constructors(head, out)
 
 
+def given_to_post_init(adapter: Queryable, repo: Path, diff: Diff, cid: str) -> set[int | None]:
+    """How many values ``__post_init__`` gets from the ``__init__`` that ``dataclass`` makes for *cid*, and for each class below: the ``InitVar``
+    fields, in their order (https://docs.python.org/3/library/dataclasses.html#init-only-variables). None where the text does not settle it."""
+    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    side = _Side(head, old=False)
+    fields = [getattr(side.copy_of(each), "__dataclass_fields__", None) for each in (cid, *head._below(cid))]
+    return {None if of is None else sum(isinstance(field.type, InitVar) for field in of.values()) for of in fields}
+
+
 def _signatures(made: type) -> list[inspect.Signature | None]:
     """What building an object of the class takes; None for a way that is not made from fields."""
     ways = [getattr(made, how) for how in ("__init__", "__new__")]

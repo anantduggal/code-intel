@@ -119,6 +119,14 @@ def field_places(entry: Mapping[str, Any], *kinds: str) -> list[str]:
     return [f"{ref['file_path']}:{line}{' (possible)' if ref.get('possible') else ''}" for ref in refs for line in ref["lines"]]
 
 
+def because(row: Mapping[str, Any], names: Mapping[str, str] | None = None) -> str:
+    """Why a direct user of what changed breaks, or may not fit: ``: `price`: its return type changed``. The same reason once."""
+    said: dict[str, list[str]] = {}
+    for changed, why in row.get("because", {}).items():
+        said.setdefault(why, []).append(f"`{(names or {}).get(changed) or qualified_name_of(changed)}`")
+    return "".join(f"; {', '.join(sorted(of))}: {why}" for why, of in said.items()).replace("; ", ": ", 1)
+
+
 def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:
     """One changed field in words, with the first *most* places of each kind (None: every one)."""
 

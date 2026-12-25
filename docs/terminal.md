@@ -111,17 +111,17 @@ no more. A use under another name is not in the text.
 ```
 
 `impact` follows dependents to the end: who calls a caller, and who calls that one. `--depth` stops it earlier. The
-package's `__init__.py` imports `quick_buy`, so it is two hops away, at 0.80 × 0.9 for the import. The two direct callers
-**will break**; the import is only **likely affected**. "Whole" stands there only when nobody can be missing. Else the answer
+package's `__init__.py` imports `quick_buy`, so it is two hops away, at 0.80 × 0.9 for the import. The two callers
+**use it directly**; the import is only **likely affected**. "Whole" stands there only when nobody can be missing. Else the answer
 names what is left to read, by file and line: a line of code that no link explains, a line in settings or scripts, and a
 line that hands the symbol on as a value:
 
 ```console
 $ code-intel impact Cart.add_item
 Impact of Method shop.cart:Cart.add_item  shop/cart.py:8
-3 dependents: 2 will break  1 likely affected
+3 dependents: 2 use it directly  1 likely affected
 
-WILL BREAK (2)
+USE IT DIRECTLY (2)
 symbol       ┃ kind     ┃ where                ┃ at ┃ depth ┃ via   ┃ conf
 ━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━╇━━━━━━━╇━━━━━
 quick_buy    │ Function │ shop/checkout.py:4   │ 6  │ 1     │ CALLS │ 0.80
@@ -180,14 +180,27 @@ weight for its type (calls, subclassing and implementations 1.0, imports 0.9, ty
 def to the def that holds it, which returns or registers it). A dependent's
 confidence is the product along its best path from what changed:
 
-- **will break**: a direct use at 0.7 or more: a resolved call, a subclass, an implementation, an import, code that
-  builds the object when its `__init__` changed, or code that still uses a removed name;
+- **use it directly**: a direct use at 0.7 or more: a resolved call, a subclass, an implementation, an import, or code that
+  builds the object when its `__init__` changed;
 - **likely affected**: any other path at 0.3 or more: a caller of a caller, or an unsure direct call;
 - **may need testing**: below 0.3, usually several weak hops away.
 
 A caller of a caller does not break when a signature changes: the code it calls still has the same one. So a chain of
 certain calls is **likely affected** from the second hop on, however certain it is. Within a tier, production
 code comes before tests, and the surest first.
+
+`impact` does not know what you are going to change, so it says of nobody that they break. `diff-impact` does know, and looks at
+what became of each declaration. Who uses it directly is then in one of three tiers, with the reason beside it:
+
+- **will break**: it uses a name that is gone, or one that it cannot see any more (`export`, `pub`, `private`); its call, read as it
+  stands after the change, is refused now in Python, Go, TypeScript, Rust or Java (`it takes 2 arguments now, and this gives 1`); it
+  calls what became a property, or sets one that has no setter now. A call outside every function, in a script or a test, is told with its file;
+- **may not fit**: something else that it relies on is another now, or its call cannot be read (`price(*row)`, a function that is
+  handed on), or only the types say which of several signatures it means: a type, the result, a decorator, a receiver, an `async`, a generator;
+- **use it directly**: only the body changed, or the call fits as before. It may behave differently, and it does not break.
+
+"Only the body" is found by exclusion: everything else in the declaration has to say what it said
+([0171](decisions/0171-red-needs-a-reason-in-the-change.md)).
 [Concepts](concepts.md) explains the edges and resolution tiers behind these.
 
 ## `diff-impact`: what a diff can break
@@ -237,8 +250,8 @@ separator:
 
 ```console
 $ code-intel diff-impact
-Diff impact HEAD (working tree): 1 changed symbols in 1 files; 3 dependents (1 will break, 2 likely, 0 may need
-testing); 1 callers outside the diff
+Diff impact HEAD (working tree): 1 changed symbols in 1 files; 3 dependents (0 will break, 0 may not fit, 1 use it
+directly, 2 likely, 0 may need testing); 1 callers outside the diff
 
 Changed symbols (1)
 symbol       ┃ kind     ┃ where             ┃ change   ┃ lines ┃ callers
@@ -246,9 +259,9 @@ symbol       ┃ kind     ┃ where             ┃ change   ┃ lines ┃ calle
 format_price │ Function │ shop/pricing.py:1 │ modified │ 1     │ 1
 
 Callers outside the diff (1): check these
-caller       ┃ where           ┃ at ┃ tier       ┃ calls        ┃ via
-━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━
-Cart.receipt │ shop/cart.py:14 │ 15 │ WILL BREAK │ format_price │ CALLS
+caller       ┃ where           ┃ at ┃ tier            ┃ calls        ┃ via
+━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━
+Cart.receipt │ shop/cart.py:14 │ 15 │ USE IT DIRECTLY │ format_price │ CALLS
 
 LIKELY AFFECTED, indirect (2)
 symbol       ┃ where                ┃ at ┃ depth ┃ reaches

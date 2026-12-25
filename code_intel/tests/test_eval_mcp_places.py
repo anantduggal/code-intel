@@ -58,7 +58,7 @@ def test_each_server_tools_places_carry_the_facts_its_reply_states_in_neutral_wo
             "dependents",
             "shop/checkout.py",
             3,
-            "checkout (shop/checkout.py:3) depends on `apply_discount` (direct caller); a change to `apply_discount` will break it.",
+            "checkout (shop/checkout.py:3) depends on `apply_discount` (direct caller).",
         ),
         (
             "dependents",

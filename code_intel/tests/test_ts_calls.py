@@ -1552,7 +1552,7 @@ def test_impact_reaches_the_users_of_a_built_value_and_callers_does_not_name_the
         return {k: {row["name"] for row in v} for k, v in groups.items() if isinstance(v, list)}
 
     impact, callers = rows("impact"), rows("callers")
-    assert impact["will_break"] == {"store.ts", "api"} and "apply" in impact["likely_affected"]
+    assert impact["uses_it"] == {"store.ts", "api"} and "apply" in impact["likely_affected"]
     assert "store.ts" in callers["callers"] and "apply" not in callers["callers"]
 
 

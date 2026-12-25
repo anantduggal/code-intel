@@ -203,7 +203,7 @@ def test_a_name_of_several_symbols_has_all_of_them_in_one_answer(shop: Path, mon
 def test_impact_of_a_name_of_several_symbols_is_of_all_of_them(shop: Path) -> None:
     said = _told(shop, "price", "impact")
     assert said.startswith("`price` names 2 symbols, each under a heading of its own.\n\n## Changing `price` [lib.py:1] affects ")
-    assert "\n\n## Changing `price` [other.py:1] affects " in said and "- `sum_up`:5 -- will break (direct caller at 6)" in said
+    assert "\n\n## Changing `price` [other.py:1] affects " in said and "- `sum_up`:5 -- calls it directly at 6" in said
 
 
 def test_impact_of_more_symbols_than_have_room_searches_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -243,7 +243,7 @@ def test_who_runs_a_method_and_who_needs_its_shape_are_told_apart(shop: Path) ->
 Whole up to 3 steps, tests among it, 3 of them only possible: no other line of code, settings or scripts names one of these, but for imports in these files. Each row beyond the first step names whom it uses on the way (via).
 
 store.go
-- `direct`:17 -- will break (direct caller at 17)
+- `direct`:17 -- calls it directly at 17
 - `top`:19 -- likely affected (2 hops via `direct` [store.go:17] at 19 (2 times))
 - `read`:13 -- likely affected (direct caller at 13 (uncertain), through Store.Fetch, possible)
 - `start`:15 -- likely affected (2 hops via `read` [store.go:13] at 15, possible)
@@ -256,7 +256,11 @@ store.go
 - `pass`:21 at 21"""
     )
     typescript = _told(shop, "depot.ts:Depot.take:Method", "impact")  # who calls the class that implements it does not run the interface
-    assert "- `empty`:9 -- will break" in typescript and typescript.endswith(":\ndepot.ts\n- `Yard.take`:6") and "visit" not in typescript
+    assert (
+        "- `empty`:9 -- calls it directly" in typescript
+        and typescript.endswith(":\ndepot.ts\n- `Yard.take`:6")
+        and "visit" not in typescript
+    )
     assert "- open [store.go:11] (Function), needs its shape alone, a value is taken as an interface there\n   11 | " in _said(
         shop, "store.go:Disk.Fetch:Method"
     )
@@ -611,9 +615,7 @@ def test_who_makes_one_is_a_step_from_its_constructor_and_who_calls_that_two(hol
     assert steps == {"Cart": (1, False), "makes": (1, False), "makes_user": (2, False)} and data["whole"]
     assert "- `makes_user`:13 -- likely affected (2 hops via `makes` [lib.py:9] at 14)" in _told(holes, asked, "impact", max_depth=2)
     [one] = [
-        row
-        for row in json.loads(_printed(holes, "impact", asked, "--depth", "1", "--json"))["tiers"]["will_break"]
-        if row["name"] == "makes"
+        row for row in json.loads(_printed(holes, "impact", asked, "--depth", "1", "--json"))["tiers"]["uses_it"] if row["name"] == "makes"
     ]
     assert one["depth"] == 1
 

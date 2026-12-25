@@ -70,7 +70,7 @@ FOUND = [
 
 ANSWERS: dict[str, tuple[Callable[..., Any], str]] = {
     "context": (lambda shop, **how: format_context(TARGET, shop, "", **how), "Found 1 caller(s)"),
-    "impact": (lambda shop, **how: format_impact(TARGET, shop, 3, "", **how), "WILL BREAK symbol(s) first"),
+    "impact": (lambda shop, **how: format_impact(TARGET, shop, 3, "", **how), "symbol(s) that use it directly first"),
     "query": (lambda shop, **how: format_query_results(FOUND, None, "", **how), "Pick a symbol"),
     "query, nothing found": (lambda shop, **how: format_query_results([], None, "", **how), "Try a broader search term"),
     "dead_code": (lambda shop, **how: format_dead_code(shop, None, "", **how), "1 confirmed dead symbol(s)"),
@@ -112,7 +112,7 @@ def test_context_opens_the_sections_that_are_asked_for_and_counts_the_others(sho
 
 
 IMPACT = {
-    "will_break": "- near [",
+    "uses_it": "- near [",
     "likely_affected": "- far [",
     "may_need_testing": "- farther [",
     "callees": "- save [",
@@ -120,13 +120,14 @@ IMPACT = {
 }
 
 
-@pytest.mark.parametrize("include", [None, *([tag] for tag in IMPACT), ["will_break", "processes"], ["all"]])
+@pytest.mark.parametrize("include", [None, *([tag] for tag in IMPACT), ["will_break", "processes"], ["uses_it", "processes"], ["all"]])
 def test_impact_opens_the_tiers_that_are_asked_for(shop: GraphStore, include: list[str] | None) -> None:
     answer = format_impact(TARGET, shop, 3, "", include=include)
     assert answer.startswith("# Impact Analysis: handle\n")
-    assert "**4 symbols affected** -- 2 WILL BREAK -- 1 LIKELY AFFECTED -- 1 MAY NEED TESTING -- 1 processes impacted" in answer
-    assert ("(WILL BREAK):** refund" if include == ["processes"] else "refund") in answer
-    assert opened(answer, IMPACT) == set(IMPACT if include == ["all"] else include or ())
+    assert "**4 symbols affected** -- 2 USE IT DIRECTLY -- 1 LIKELY AFFECTED -- 1 MAY NEED TESTING -- 1 processes impacted" in answer
+    assert ("(USE IT DIRECTLY):** refund" if include == ["processes"] else "refund") in answer
+    asked = {"uses_it" if tag == "will_break" else tag for tag in include or ()}  # its name before, which agents may still ask for
+    assert opened(answer, IMPACT) == (set(IMPACT) if include == ["all"] else asked)
 
 
 @pytest.mark.parametrize("include", [None, ["confirmed"], ["possibly_dead"], ["all"]])
