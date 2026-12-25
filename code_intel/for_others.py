@@ -37,10 +37,10 @@ from code_intel.freshness.unreadable import last_text, not_readable_now, place
 from code_intel.repo_config import CONFIG_FILENAME, find_config
 from code_intel.repo_top import git_env, top_of
 from code_intel.review.scratch import ScratchDir
-from code_intel.review.snapshot import hidden_files, lay_out
+from code_intel.review.snapshot import OWN_DIR, git, hidden_files, lay_out
 from code_intel.review.sources import stored
 from code_intel.workspace import Workspace
-from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, file_state, is_unparsed
+from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, file_state, is_unparsed, stamp
 from pipeline.fingerprint import BuildManifest
 
 #: Keys with which a build sends text of the project to somebody. The build of the second graph has none of them.
@@ -160,14 +160,18 @@ def _still_told(db: Path, mounts: Mapping[str, Path]) -> frozenset[str]:
 def _while_nothing_is_hidden(mounts: Mapping[str, Path]) -> Now:
     """For a server that began on the project itself: it reads the files there, so it cannot go on once an edit in them is hidden."""
 
-    def now(
-        db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
-    ) -> Path:
+    def look() -> None:
         if hidden := _hidden_in(mounts):
             raise UpdateFailed(
                 f"{min(hidden)} has changes that are hidden from git since this server began. Start it again: it then leaves them out."
             )
+
+    def now(
+        db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
+    ) -> Path:
+        look()
         graph = up_to_date(db, repo, apart=apart, tell=tell, saw=saw)
+        look()  # an update takes its time, and one can be hidden meanwhile
         if told := _still_told(graph, mounts):
             raise UpdateFailed(
                 f"{min(told)} was hidden from git when it was read last, and the graph still has it so. Start the server again: it then "
@@ -197,7 +201,7 @@ class _Second:
         self.files, self.gits = scratch / "files", scratch / "git"
         self.db = scratch / "graph" / DATABASE
         self.frontend = self.of(mounts[FRONTEND_MOUNT]) if FRONTEND_MOUNT in mounts else None
-        self._made_from: tuple[Path, frozenset[str]] | None = None
+        self._made_from: object = None
 
     def of(self, folder: Path) -> Path:
         return self.files / folder.resolve().relative_to(folder.resolve().anchor)
@@ -206,20 +210,27 @@ class _Second:
         self, db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
     ) -> Path:
         """This graph as the code is now: the user's own is brought up to date, as for any question, and this one made again where that
-        one or what is hidden changed. Who asks names this one, and means the user's. ``saw`` gets nothing: a look at the
+        one, any file or what is hidden changed. Who asks names this one, and means the user's. ``saw`` gets nothing: a look at the
         user's own folder says nothing of this one."""
         del db, repo, saw
         latest = state_dir_of(self.stored) / DATABASE  # a revision that the user names by its own path stays that one
         self.stored = up_to_date(latest if resolve_graph(latest) == self.stored else self.stored, self.repo, apart=apart, tell=tell)
-        if (self.stored, self._hidden()) != self._made_from:
+        if (self.stored, self._hidden(), self._files()) != self._made_from:
             self.make()
         return resolve_graph(self.db)
 
     def _hidden(self) -> frozenset[str]:
         return _hidden_in(self.mounts) | (_still_told(self.stored, self.mounts) if self.asked is None else frozenset())
 
+    def _files(self) -> frozenset[tuple[str, object]]:
+        """The user's own files as they lie there: an answer names a place in a text, too, of which no graph knows. Asked at every question,
+        so git lists them once and each is looked at once."""
+        listed = ((root, str(git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))) for root in self.mounts.values())
+        names = (f"{root}/{name}" for root, said in listed for name in said.split("\0") if name and not name.startswith(OWN_DIR))
+        return frozenset((name, stamp(name)) for name in names)
+
     def make(self) -> None:
-        beside, hidden = graph_dir(self.stored), self._hidden()
+        beside, hidden, files = graph_dir(self.stored), self._hidden(), self._files()
         shutil.rmtree(self.files, ignore_errors=True)
         shutil.rmtree(self.gits, ignore_errors=True)
         for root in self.mounts.values():
@@ -234,7 +245,7 @@ class _Second:
         if store.input_dir() is None:
             store.publish(store.stage(seed_from=beside, seed_db=True))  # so that only the hidden files are read again
         self._build(asked)
-        self._made_from = self.stored, hidden
+        self._made_from = self.stored, hidden, files
 
     def _as_the_answers_have_them(self, beside: Path, hidden: frozenset[str]) -> None:
         """A file in the middle of an edit cannot be read: here it lies as the stored graph read it last, and as the answers from that one

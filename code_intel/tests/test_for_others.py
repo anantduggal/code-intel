@@ -399,6 +399,27 @@ def test_a_server_for_others_answers_from_the_code_as_it_is_but_for_what_is_hidd
     assert "added_later" in back and not any("MINE" in said for said in (before, open_one, hidden_one, back))
 
 
+def test_a_server_for_others_sees_an_edit_of_a_file_that_no_graph_holds(shop, monkeypatch):
+    _hide(shop, FLAGS[0])
+    _run("build")
+    before, after = _answers(
+        monkeypatch, lambda: None, lambda: shop.write("guide.html", "<p>See total</p>\n"), ask=("callers", {"symbol": "total"})
+    )
+    assert "guide.html" not in before and "guide.html: 1" in after and "MINE" not in after
+
+
+def test_an_edit_that_is_hidden_while_a_question_is_worked_out_is_not_told(shop, monkeypatch):
+    _run("build")
+    update = for_others.up_to_date
+
+    def slow(*args, **kwargs):
+        _hide(shop, FLAGS[0])
+        return update(*args, **kwargs)
+
+    (said,) = _answers(monkeypatch, lambda: monkeypatch.setattr(for_others, "up_to_date", slow))
+    assert "hidden from git since this server began" in said and "MINE" not in said
+
+
 def test_a_file_in_the_middle_of_an_edit_is_told_to_others_as_it_was(shop, monkeypatch):
     _hide(shop, FLAGS[0])
     _run("build")
