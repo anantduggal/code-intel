@@ -28,6 +28,7 @@ from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import OWN_IMPORTS, ImportChoice, PyImport, import_bindings, records
+from pipeline.py_variables import variable_id
 from pipeline.scan import leads_out
 from pipeline.source import read_source, written_at
 from pipeline.symbol_table import SymbolTable
@@ -198,6 +199,9 @@ def resolve_imports(
                 module_scope_pairs.setdefault(pair, edge)
             graph.add_edge(edge)
             leads = {key: value for key, value in edge.metadata.items() if key not in ("call_at", "places")}  # where it leads, not where it stands
+            named = edge.metadata.get("name_without_node")
+            if named and graph.get_node(variable_id(edge.target_id.rsplit(":", 2)[0], named)) is not None:
+                bound[imp.source_file].append(named)  # no link leads to a variable, but who reads this import finds it
             bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(leads.items()))))
             way = {key: value for key, value in leads.items() if key != "name_without_node"}
             if "name_without_node" not in edge.metadata and way not in (known := ways.setdefault(pair[:2], [])):

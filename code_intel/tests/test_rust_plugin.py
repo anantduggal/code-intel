@@ -1356,7 +1356,7 @@ def test_dead_code_keeps_rust_types_macros_and_orphans_out(built) -> None:
     of a file outside every module tree (docs/decisions/0012)."""
     _repo, _db, g = built
     rust = [n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "rust"
-            and n.kind not in (NodeKind.FILE, NodeKind.EXTERNAL_MODULE)]
+            and n.kind not in (NodeKind.FILE, NodeKind.EXTERNAL_MODULE, NodeKind.FIELD)]
     fns = [n for n in rust if n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and not n.metadata.get("macro")
            and not n.metadata.get("orphan")]
     assert fns and not [n.id for n in fns if "dead_code_roots" in n.metadata]

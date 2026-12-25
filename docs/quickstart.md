@@ -53,8 +53,9 @@ goes on from there: what breaks if you change it, and which tests to run. [Termi
 code-intel setup --repo click
 ```
 
-This registers the MCP server for Claude Code, Codex and Cursor in the folder `click`, and adds short rules on when to use which
-tool (`--dry-run` shows the changes first, `--remove` takes them out). Start your agent in `click`, approve the server `codeintel`
+This registers the MCP server for Claude Code, Codex and Cursor in the folder `click`, and adds a few lines that point the agent to it
+(`--dry-run` shows the changes first, `--remove` takes them out). Which tool answers what, the server says itself, so after an upgrade the
+agent goes by the new rules without another `setup`. Start your agent in `click`, approve the server `codeintel`
 when it asks, and say "who calls `Context.invoke`?".
 
 The agent now has the six core tools: `search`, `explain`, `callers`, `context`, `impact` and `sql`. Set

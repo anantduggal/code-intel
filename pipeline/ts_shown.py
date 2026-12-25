@@ -3,8 +3,8 @@
 When a file changes, those that import it have to be read again only if it shows them something else now. What it shows is its text,
 layout and comments included, without the function bodies that nobody outside looks into (:func:`_hidden`). They are most of the code
 and most of the edits. An importer learns what a call gives from the written return type, and looks into the body only where that is
-missing and the function returns an object (:func:`shows_its_body`), or where the body gives a variable of the file, or a field of
-its class, a value.
+missing and the function returns something with a type (:func:`shows_its_body`), or where the body gives a variable of the file, or a
+field of its class, a value, or puts one into a list of the file.
 
 **Nothing may read more of a file on behalf of another one.** ``test_the_tracer_sees_no_more_of_another_file_than_it_shows`` holds the
 call tracer to it: with every other file :func:`masked` it has to find the same links.
@@ -20,10 +20,13 @@ from dataclasses import dataclass
 
 from tree_sitter import Language, Node, Query, QueryCursor, Tree
 
-from pipeline.languages.ts_builtins import WRITES_FIRST_ARGUMENT
+from pipeline.languages.ts_builtins import ARRAY_ADDS, WRITES_FIRST_ARGUMENT
 from pipeline.ts_scopes import CLASSES, FUNCTIONS
 
-_CASTS = frozenset({"as_expression", "satisfies_expression", "type_assertion", "non_null_expression"})
+_WITHOUT_A_TYPE = frozenset(
+    {"string", "template_string", "number", "regex", "true", "false", "null", "undefined", "unary_expression", "update_expression"}
+    | {"jsx_element", "jsx_fragment", "jsx_self_closing_element"}
+)  # that names a class or a function of the project
 _NAMED = FUNCTIONS | CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration", "function_signature"}
 _VARIABLES = frozenset({"lexical_declaration", "variable_declaration"})
 
@@ -44,22 +47,22 @@ def returned_by(function: Node) -> list[Node]:
 
 
 def shows_its_body(function: Node) -> bool:
-    """Whether its callers learn from a function's body what they get: it has no written return type, and it returns an object,
-    whose members are functions of the body, or a cast."""
-    if function.child_by_field_name("return_type") is not None:
+    """Whether its callers learn from a function's body what they get: it has no written return type, and it returns something that can have
+    one, ``new Cart()``, ``load()`` or an object whose members are functions of the body. A text, a number and markup have none."""
+    return function.child_by_field_name("return_type") is None and any(map(_may_have_a_type, returned_by(function)))
+
+
+def _may_have_a_type(value: Node | None) -> bool:
+    if value is None or value.type in _WITHOUT_A_TYPE or value.text == b"undefined":
         return False
-    values: list[Node | None] = [*returned_by(function)]
-    while values:
-        value = values.pop()
-        while value is not None and value.type == "parenthesized_expression":
-            value = next((c for c in value.named_children if c.type != "comment"), None)
-        if value is None:
-            continue
-        if value.type == "object" or value.type in _CASTS:
-            return True
-        if value.type == "ternary_expression":
-            values += [value.child_by_field_name("consequence"), value.child_by_field_name("alternative")]
-    return False
+    if value.type in ("parenthesized_expression", "non_null_expression", "await_expression"):
+        return any(_may_have_a_type(c) for c in value.named_children if c.type != "comment")
+    if value.type == "ternary_expression":
+        return any(_may_have_a_type(value.child_by_field_name(end)) for end in ("consequence", "alternative"))
+    if value.type == "binary_expression":
+        chooses = any(c.type in ("??", "||", "&&") for c in value.children)
+        return chooses and any(_may_have_a_type(value.child_by_field_name(side)) for side in ("left", "right"))
+    return True
 
 
 @dataclass(frozen=True)
@@ -150,7 +153,8 @@ def _hidden(tree: Tree) -> list[tuple[int, int]]:
     whole = [(value.start_byte, value.end_byte) for value in _made_at_once(root)]
     functions = sorted(parts.get("function", ()), key=lambda node: (node.start_byte, -node.end_byte))
     own = _own_names(root)
-    written = [*parts.get("written", ()), *(node for node in parts.get("handed", ()) if _is_written_to(node))]
+    handed = parts.get("handed", ())
+    written = [*parts.get("written", ()), *(node for node in handed if _is_written_to(node)), *filter(None, map(_list_filled_by, handed))]
     writes = sorted(node.start_byte for node in written if not own.isdisjoint(_identifiers(node)) or _gives_a_field(node))
     hidden: list[tuple[int, int]] = []
     for function in functions:
@@ -165,6 +169,14 @@ def _hidden(tree: Tree) -> list[tuple[int, int]]:
             continue
         hidden.append((start, end))
     return hidden
+
+
+def _list_filled_by(handed: Node) -> Node | None:
+    """The list that the call to which this is the first argument puts something into: ``shops`` of ``shops.push(new Shop())``."""
+    call = handed.parent.parent if handed.parent is not None else None
+    called = call.child_by_field_name("function") if call is not None else None
+    name = called.child_by_field_name("property") if called is not None else None
+    return called.child_by_field_name("object") if called is not None and name is not None and _text(name) in ARRAY_ADDS else None
 
 
 def _is_written_to(handed: Node) -> bool:

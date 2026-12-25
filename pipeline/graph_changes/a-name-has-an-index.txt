@@ -1,0 +1,2 @@
+The graph's database has an index on the names of the symbols, and one on their names in any letters. A database without them cannot be
+read or updated, so it is built new once.

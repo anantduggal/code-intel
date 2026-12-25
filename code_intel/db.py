@@ -79,6 +79,8 @@ _TABLES = (
 _INDEXES = (
     "CREATE UNIQUE INDEX symbol_id ON CodeNode (id)",
     "CREATE INDEX symbols_in_file ON CodeNode (file_path)",
+    "CREATE INDEX symbols_of_a_name ON CodeNode (name)",
+    "CREATE INDEX symbols_of_a_name_in_any_letters ON CodeNode (name COLLATE NOCASE)",
     "CREATE INDEX links_into ON Link (target, type)",
 )
 
@@ -142,6 +144,12 @@ def _room_to_sort() -> tuple[dict[str, str], int]:
 def among(parameter: str) -> str:
     """``IN`` the list that is given as ``:parameter``, however long it is (SQLite takes no list, but it reads JSON)."""
     return f"IN (SELECT value FROM json_each(:{parameter}))"
+
+
+def in_any_letters(parameter: str, name: str) -> str:
+    """The condition for the symbols of the *name* that is given as ``:parameter`` in small letters, however they write it. SQLite finds those
+    of A to Z in an index. It knows no other small letters, and an index may not call a function of ours, so other names are all compared."""
+    return f"name = :{parameter} COLLATE NOCASE" if name.isascii() else f"lower(name) = :{parameter}"
 
 
 def by_place(symbol: str = "") -> str:
