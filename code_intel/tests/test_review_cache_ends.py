@@ -7,7 +7,6 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -117,14 +116,14 @@ def test_what_a_killed_writer_left_goes_and_what_another_writes_now_stays(shop: 
 def test_a_graph_that_goes_while_it_is_looked_for_ends_no_review(shop: Shop, monkeypatch: pytest.MonkeyPatch) -> None:
     repo, commits = shop
     _look_at(repo, commits[0])
-    ancestors = snapshot._ancestors
+    differing = snapshot.differing
 
-    def and_all_go(folder: Path, sha: str) -> Iterator[tuple[str, str]]:
+    def and_all_go(folder: Path, before: str, after: str) -> set[str]:
         for graph in review_cache(repo.path).glob("*.pickle"):
             graph.unlink()
-        return ancestors(folder, sha)
+        return differing(folder, before, after)
 
-    monkeypatch.setattr(snapshot, "_ancestors", and_all_go)
+    monkeypatch.setattr(snapshot, "differing", and_all_go)
     found = _look_at(repo, commits[1])
     assert "shop/cart.py:total:Function" in {node.id for node in found.graph.iter_nodes()}
 

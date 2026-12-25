@@ -13,7 +13,8 @@ The comment shows:
 - **removed but still referenced**: a deleted definition that code still uses, and, listed apart, uses that another
   definition answers now and uses that the code does not settle;
 - dead code the diff adds, and hubs (8+ callers) it touches, with the tests that reach them;
-- the tests to run, as a `pytest` command. Every location links to the head commit.
+- the tests to run, as commands to copy: `pytest`, `go test`, `cargo test`, or in JavaScript and TypeScript the project's own test script. Tests in
+  another language are named as files. Every location links to the head commit.
 
 ## What changed since the last push
 

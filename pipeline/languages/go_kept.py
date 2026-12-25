@@ -81,11 +81,11 @@ class _Types:
         if isinstance(t, ParamOf):
             return ("P", t.index)
         if isinstance(t, ListOf):
-            return ("L", self(t.elem), self(t.key))
+            return ("L", self(t.elem), self(t.key), t.plain)
         if isinstance(t, FuncOf):
-            return ("F", self.all(t.results), self.all(t.params), t.variadic, self.all(t.type_params))
+            return ("F", self.all(t.results), self.all(t.params), t.variadic, self.all(t.type_params), t.plain)
         if isinstance(t, StructOf):
-            return ("S", tuple([(name, self(x)) for name, x in t.fields]), self.all(t.embedded))
+            return ("S", tuple([(name, self(x)) for name, x in t.fields]), self.all(t.embedded), tuple(sorted(t.plain)), t.embeds_unknown)
         if isinstance(t, InterfaceOf):
             return ("I", tuple([(name, self(f), key) for name, f, key in t.methods]), self.all(t.embedded), t.node_ids)
         return ("E", self.all(t.types))
@@ -110,12 +110,12 @@ def _types_of(said: list[list]) -> Callable[[int], Any]:
         elif kind == "P":
             done.append(ParamOf(made[0]))
         elif kind == "L":
-            done.append(ListOf(of(made[0]), of(made[1])))
+            done.append(ListOf(of(made[0]), of(made[1]), made[2]))
         elif kind == "F":
-            results, params, variadic, own = made
-            done.append(FuncOf(each(results), each(params), variadic, each(own)))
+            results, params, variadic, own, plain = made
+            done.append(FuncOf(each(results), each(params), variadic, each(own), plain))
         elif kind == "S":
-            done.append(StructOf(tuple([(name, of(i)) for name, i in made[0]]), each(made[1])))
+            done.append(StructOf(tuple([(name, of(i)) for name, i in made[0]]), each(made[1]), frozenset(made[2]), made[3]))
         elif kind == "I":
             methods = tuple([(name, of(i), (key[0], key[1])) for name, i, key in made[0]])
             done.append(InterfaceOf(methods, each(made[1]), tuple(made[2])))
@@ -252,7 +252,7 @@ def _of_package(package: GoPackage, at: Mapping[int, int], t: _Types, n: _Nodes,
 
 def _of_info(name: str, info: TypeInfo, t: _Types, n: _Nodes, once: Container[str]) -> list:
     methods = {method: n[node_id] for method, node_id in info.methods.items() if f"{name}.{method}" not in once}
-    return [n[info.node_id], info.kind, methods, t(info.underlying), t.all(info.embedded), t.all(info.bounds)]
+    return [n[info.node_id], info.kind, methods, t(info.underlying), t.all(info.embedded), t.all(info.bounds), info.plain]
 
 
 def _of_value(given: Given) -> tuple[int, ...]:
@@ -347,9 +347,9 @@ def of_text(said: str, items: Mapping[str, Item], still: Callable[..., bool], no
         package.tagged_funcs = {name: n[i] for name, i in tagged.items()}
         package.declared = {name: [(n[i], condition) for i, condition in found] for name, found in declared.items()}
         package.func_types = {name: t(i) for name, i in func_types.items()}
-        for name, (at, kind, methods, underlying, embedded, bounds) in infos.items():
+        for name, (at, kind, methods, underlying, embedded, bounds, plain) in infos.items():
             own = {method: n[i] for method, i in methods.items()}
-            package.types[name] = TypeInfo(n[at], NodeKind(kind), own, t(underlying), tuple(map(t, embedded)), tuple(map(t, bounds)))
+            package.types[name] = TypeInfo(n[at], NodeKind(kind), own, t(underlying), tuple(map(t, embedded)), tuple(map(t, bounds)), plain)
         package.aliased = {name: [(rank, condition, t(i)) for rank, condition, i in found] for name, found in aliased.items()}
         package.shapes = {name: [(file_of[at], t(i), is_alias) for at, i, is_alias in found] for name, found in shapes.items()}
         package.given = {name: [given_by(*each) for each in found] for name, found in given.items()}

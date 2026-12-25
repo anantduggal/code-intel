@@ -15,6 +15,7 @@ they may be in use, and no more. Nothing is handed over by
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import posixpath
 import re
@@ -25,7 +26,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import cached_property
 from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 
@@ -67,7 +68,7 @@ _OF_NPM = frozenset(
 
 def config_paths(roots: Sequence[tuple[str, Path]], files: Iterable[str]) -> list[Handed]:
     """What the configurations under *roots* hand over: (what the graph puts before the paths of a repository, its folder). *files* are
-    the modules of JavaScript and TypeScript as the graph names them."""
+    the modules of JavaScript and TypeScript as the graph names them, each one of git's list."""
     known = list(files)
     handed: list[Handed] = []
     for mount, root in sorted(roots, reverse=True):  # "" is the start of every path: it takes what the others leave
@@ -77,9 +78,9 @@ def config_paths(roots: Sequence[tuple[str, Path]], files: Iterable[str]) -> lis
             continue
         resolver = ModuleResolver(root, own)
         sources, output = _Sources(own), _Output(root, resolver)
-        for path, text in repo_files.texts_ending_with(root, *_ENDINGS, most=_MOST_BYTES):
+        for path, file in repo_files.settings_ending_with(root, *_ENDINGS, most=_MOST_BYTES):
             if not is_test_path(path) and not _WRITTEN.search(posixpath.basename(path)):
-                handed += _of_file(path, text, output, sources, mount)
+                handed += _of_file(path, file, output, sources, mount)
     return handed
 
 
@@ -106,13 +107,7 @@ class _Sources:
 
     def named_in(self, text: str) -> bool:
         """Whether a text of several words has one that may mean a file or a folder, from whatever folder: most are sentences."""
-        for piece in _PIECE.findall(text) if "/" in text or "." in text else ():
-            last = piece.rstrip("/").rpartition("/")[2]
-            if ("/" in piece or "." in piece) and (
-                last in self._names or posixpath.splitext(last)[0] in self._names or fixed_start(piece) != piece
-            ):
-                return True
-        return False
+        return _has_piece(text, lambda name: name in self._names or posixpath.splitext(name)[0] in self._names)
 
     def holders(self, name: str) -> set[str]:
         """The folders with a file or folder of this name, which may have an ending."""
@@ -166,23 +161,88 @@ class _Output:
         return self._resolver.sources_of(path) if is_built else []
 
 
-def _of_file(path: str, text: str, output: _Output, sources: _Sources, mount: str) -> Iterator[Handed]:
-    folder, name = posixpath.split(path)
-    data = _read(name, text)
+def _has_piece(text: str, is_name: Callable[[str], bool]) -> bool:
+    pieces = (piece for piece in (_PIECE.findall(text) if "/" in text or "." in text else ()) if "/" in piece or "." in piece)
+    return any(is_name(piece.rstrip("/").rpartition("/")[2]) or fixed_start(piece) != piece for piece in pieces)
+
+
+class _Said(NamedTuple):
+    """What a configuration says that can mean a file or folder of the project."""
+
+    values: list[tuple[str, tuple[str, ...], str]]  # see `_values`: those of one word
+    commands: list[list[str]]
+    folders: list[str]  # what may name a folder that a command runs in
+
+
+@repo_files.asks_with_names
+def _said(text: str, names: frozenset[str], file: str) -> _Said | None:
+    """Of a configuration with the name *file*; None for one that has no say. *names*: those of the project's files and folders, each up to
+    its first dot, so that what is built from a file has its name: a version, a sentence or a command on no file is not told."""
+    return _all_said(text, names, file)
+
+
+@functools.lru_cache(maxsize=1)
+def _all_said(text: str, names: frozenset[str], file: str) -> _Said | None:
+    data = _read(file, text)
     if (
         not isinstance(data, dict | list)
         or (isinstance(data, dict) and "compilerOptions" in data)
-        or name.startswith(("tsconfig", "jsconfig"))
+        or file.startswith(("tsconfig", "jsconfig"))
     ):
-        return
+        return None
     commands: list[list[str]] = []
-    if name == "package.json" and isinstance(data, dict):
+    if file == "package.json" and isinstance(data, dict):
         scripts = data.pop("scripts", None)
         commands += [[command] for command in scripts.values() if isinstance(command, str)] if isinstance(scripts, dict) else []
         data = {key: value for key, value in data.items() if key not in _OF_NPM}
-    values = list(_values(data))
+    values: list[tuple[str, tuple[str, ...], str]] = []
 
-    def handed(value: str, written: list[str], names: tuple[str, ...], bases: Iterable[str]) -> Iterator[Handed]:
+    def is_name(name: str) -> bool:
+        return repo_files.up_to_a_dot(name) in names  # that of "." and ".." is "", and they mean a folder
+
+    known = names | {""}
+
+    def ends_in_a_name(value: str) -> bool:
+        return repo_files.up_to_a_dot(posixpath.basename(value.rstrip("/"))) in known
+
+    all_values = list(_values(data))
+    for value, keys, top in all_values:
+        if isinstance(value, list) or _SPACE.search(value):
+            command = value if isinstance(value, list) else [value]
+            is_command = any("/" in one or "." in one for one in command) and any(map(_COMMAND.search, command))
+            commands += [command] if is_command else []
+        elif ("/" in value or "." in value) and (  # else it is no path: a file of translations has thousands
+            ends_in_a_name(value) or _has_piece(value, lambda name: repo_files.up_to_a_dot(name) in known)
+        ):
+            values.append((value, keys, top))
+    commands = [command for command in commands if any(_has_piece(one, is_name) for one in command)]
+    folders = [value for value, _, _ in all_values if isinstance(value, str) and ends_in_a_name(value)] if commands else []
+    return _Said(values, commands, folders)
+
+
+@repo_files.asks_with_names
+def _line_of_value(text: str, names: frozenset[str], file: str, number: int) -> int:
+    """The line of one of the values that :func:`_said` tells: by its number, for what is asked is kept beside the graph."""
+    said = _all_said(text, names, file)
+    return _line_of(said.values[number][0], text) if said is not None and number < len(said.values) else 0
+
+
+@repo_files.asks_with_names
+def _line_of_command(text: str, names: frozenset[str], file: str, number: int, part: int, start: int, end: int) -> int:
+    """The line of one of the commands, or of a word of it where the command stands on none, as one of several lines."""
+    said = _all_said(text, names, file)
+    if said is None or number >= len(said.commands) or part >= len(said.commands[number]):
+        return 0
+    command = said.commands[number]
+    return _line_of(command[0], text) or _line_of(command[part][start:end], text)
+
+
+def _of_file(path: str, file: repo_files.Settings, output: _Output, sources: _Sources, mount: str) -> Iterator[Handed]:
+    folder, name = posixpath.split(path)
+    if (said := file.ask_with_names(_said, name)) is None:
+        return
+
+    def handed(value: str, line_of: Callable[[], int], names: tuple[str, ...], bases: Iterable[str]) -> Iterator[Handed]:
         if not ("/" in value or "." in value):
             return
         found = _ROOT.sub("", value)
@@ -193,36 +253,40 @@ def _of_file(path: str, text: str, output: _Output, sources: _Sources, mount: st
         meant = [(found, those)] if (those := [base for base in bases if sources.may_be(base, found)]) else []
         meant += [(one, [""]) for one in compiled if sources.may_be("", one)]  # `dist/migrations/*.js` of a build means its sources
         if meant:
-            line = next((line for each in written if (line := _line_of(each, text))), 1)
+            line = line_of() or 1
             alias = () if any(map(sources.is_file, paths)) else names  # an alias of one file is a use of it
             for one, where in meant:
                 by = tuple(mount + base for base in where)
                 yield Handed(one, by, f"is named in {mount}{path}:{line}", mount + path, alias, is_setting=True)
 
-    for value, names, top in values:
-        if isinstance(value, list) or _SPACE.search(value):
-            command = value if isinstance(value, list) else [value]
-            is_command = any("/" in one or "." in one for one in command) and any(map(_COMMAND.search, command))
-            commands += [command] if is_command else []
-        else:
-            bases = (posixpath.normpath(posixpath.join(folder, top)) if top else folder, folder, "")
-            yield from handed(value, [value], names, dict.fromkeys(bases))
-    commands = [command for command in commands if any(map(sources.named_in, command))]
+    def line_of_value(number: int) -> int:
+        return file.ask_with_names(_line_of_value, name, number)
+
+    def line_of_word(word: str, number: int) -> int:
+        pieces = ((part, piece.find(word)) for part, piece in enumerate(said.commands[number]))
+        # a word with a quote inside it stands nowhere as it is
+        place = next(((part, start, start + len(word)) for part, start in pieces if start >= 0), (0, 0, 0))
+        return file.ask_with_names(_line_of_command, name, number, *place)
+
+    for number, (value, names, top) in enumerate(said.values):
+        bases = (posixpath.normpath(posixpath.join(folder, top)) if top else folder, folder, "")
+        yield from handed(value, functools.partial(line_of_value, number), names, dict.fromkeys(bases))
+    commands = [(number, command) for number, command in enumerate(said.commands) if any(map(sources.named_in, command))]
     # ``working-directory: packages/api``, ``build: ./api``: a command may run in any folder that its file names
-    texts = [value for value, _, _ in values if isinstance(value, str)] if commands else []
-    named = {posixpath.normpath(posixpath.join(base, value)) for value in texts for base in (folder, "")}
+    named = {posixpath.normpath(posixpath.join(base, value)) for value in (said.folders if commands else ()) for base in (folder, "")}
     places = _Places({place for place in named if place != "." and sources.is_folder(place)}, sources, output)
     asked = set[str]()
-    for command in commands:
+    for number, command in commands:
         for word, went in _words(command, sources.is_module):
             if not ("/" in word or "." in word) or posixpath.normpath(word) == ".":  # a command on the whole folder names nothing in it
                 continue
-            yield from handed(word, [*command[:1], word], (), dict.fromkeys((folder, "")))
+            line_of = functools.partial(line_of_word, word, number)
+            yield from handed(word, line_of, (), dict.fromkeys((folder, "")))
             beside = [posixpath.normpath(posixpath.join(base, place)) for place in went for base in (folder, "")]
             beside += places.of(word) if word not in asked else []
             asked.add(word)
             for place in dict.fromkeys(beside):  # not only the first of them where the path means a file
-                yield from handed(word, [*command[:1], word], (), (place,))
+                yield from handed(word, line_of, (), (place,))
 
 
 def _line_of(value: str, text: str) -> int:

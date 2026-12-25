@@ -1,0 +1,2 @@
+What a File node notes of the functions that send (sends) says "either" where a name or a member can have several values, and, in "read", the
+objects that each of these texts is read from, with who writes into them. So a call of such a function has a request for each of its addresses.

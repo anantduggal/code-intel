@@ -7,6 +7,7 @@ import pytest
 
 from code_intel.review.engine import review
 from code_intel.review.unit_review import review_units
+from code_intel.tests.conftest import GitRepo
 
 LIB = "def keep():\n    return 0\n\n\ndef gone():\n    return keep() + 1\n"
 USES = (
@@ -22,9 +23,10 @@ USES = (
 OTHER = "from pkg.lib import gone\n\n\ndef other():\n    return gone()\n"
 
 
-@pytest.fixture
-def gone_repo(git_repo):
-    repo = git_repo("gone")
+@pytest.fixture(scope="module")
+def units(tmp_path_factory):
+    """The units of one change that takes ``gone`` away: the tests read them, none changes them."""
+    repo = GitRepo(tmp_path_factory.mktemp("callers") / "gone")
     for path, text in {"pkg/__init__.py": "", "pkg/lib.py": LIB, "pkg/uses.py": USES, "pkg/other.py": OTHER}.items():
         repo.write(path, text)
     repo.commit("base")
@@ -32,16 +34,19 @@ def gone_repo(git_repo):
     # The change drops gone's import line (user moves up one line and still calls gone) and updates fixed.
     repo.write("pkg/uses.py", USES.replace("from pkg.lib import gone, keep\n", "").replace("gone() + keep()", "again()"))
     repo.commit("head")
-    return repo
+    return _units(repo)
 
 
-def _removed(repo):
-    units = review_units(review(repo.path, "HEAD~1..HEAD", checks=()))
-    return next(u for u in units if u.kind == "removed" and u.symbol == "gone"), units
+def _units(repo):
+    return review_units(review(repo.path, "HEAD~1..HEAD", checks=()))
 
 
-def test_a_removed_units_callers_are_the_ones_still_calling_it_at_the_head(gone_repo):
-    gone, units = _removed(gone_repo)
+def _removed(units):
+    return next(u for u in units if u.kind == "removed" and u.symbol == "gone")
+
+
+def test_a_removed_units_callers_are_the_ones_still_calling_it_at_the_head(units):
+    gone = _removed(units)
     callers = [i for i in gone.items if i["kind"] == "caller"]
     assert [(i["path"], i["line"], i["side"]) for i in callers] == [("pkg/other.py", 5, "head"), ("pkg/uses.py", 5, "head")]
     assert gone.fields()["callers"].splitlines() == [
@@ -50,14 +55,14 @@ def test_a_removed_units_callers_are_the_ones_still_calling_it_at_the_head(gone_
     ]
 
 
-def test_a_caller_the_change_updated_is_a_linked_unit_not_a_caller(gone_repo):
-    gone, units = _removed(gone_repo)
+def test_a_caller_the_change_updated_is_a_linked_unit_not_a_caller(units):
+    gone = _removed(units)
     fixed = next(u for u in units if u.symbol == "fixed")
     assert fixed.id in gone.linked and "fixed" not in (gone.fields()["callers"] or "")
 
 
-def test_a_removed_units_own_callees_stay_base_lines(gone_repo):
-    gone, _ = _removed(gone_repo)
+def test_a_removed_units_own_callees_stay_base_lines(units):
+    gone = _removed(units)
     callees = [i for i in gone.items if i["kind"] == "callee"]
     assert [(i["path"], i["side"]) for i in callees] == [("pkg/lib.py", "base")]  # keep, which gone called
     assert ("pkg/uses.py", 5, 5, "caller") in gone.spans()  # a head span: no "base-" prefix
@@ -84,7 +89,7 @@ def shifted_repo(git_repo):
 
 
 def test_a_caller_is_placed_by_the_diff_not_by_its_def(shifted_repo):
-    gone, _ = _removed(shifted_repo)
+    gone = _removed(_units(shifted_repo))
     assert gone.fields()["callers"].splitlines() == [
         "pkg/new.py:5 in user:  return gone()",
         "pkg/note.py:6 in noted:  return gone()",

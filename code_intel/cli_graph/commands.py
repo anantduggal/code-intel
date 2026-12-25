@@ -60,20 +60,30 @@ def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool)
     return res.node_id
 
 
-def _with_its_field(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> tuple[str, list[str]]:
-    """The symbol, and the fields that the name means as well: `Price.rate` beside the method of that name."""
-    res = _resolved_or_exit(adapter, symbol, pick, as_json)
+def _with_its_field(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> tuple[list[str], list[str]]:
+    """The symbol, in Rust in each version that its file has of it, and the fields that the name means as well: `Price.rate` beside the
+    method of that name."""
+    from code_intel.mcp.resolve import are_versions, fields_beside
+
+    res = _resolved_or_exit(adapter, symbol, pick, as_json, each_version=True)
+    if res.node_id is None:
+        versions = [each["id"] for each in sorted(res.candidates, key=lambda each: each["start_line"] or 0)]
+        fields = [] if res.how == "field" else fields_beside(symbol.strip().strip("`"), adapter)
+        assert are_versions(versions)
+        return versions, fields
     if res.message and not res.beside:
         click.echo(res.message.rstrip(), err=True)
-    return res.node_id, res.beside
+    return [res.node_id], res.beside
 
 
-def _resolved_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> Any:
+def _resolved_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool, each_version: bool = False) -> Any:
+    """``each_version``: who asks takes all versions of one definition, and does not have to be told to choose."""
     from code_intel.cli_graph.render import Out, render_candidates
     from code_intel.cli_graph.resolve import resolve
+    from code_intel.mcp.resolve import are_versions
 
     res = resolve(adapter, symbol, pick=pick)
-    if res.node_id:
+    if res.node_id or (each_version and pick is None and are_versions([each["id"] or "" for each in res.candidates])):
         return res
     if as_json:
         _emit_json({"error": res.message, "candidates": res.candidates})
@@ -82,6 +92,16 @@ def _resolved_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool
     else:
         click.echo(res.message, err=True)
     sys.exit(EXIT_AMBIGUOUS if res.candidates else 1)
+
+
+def _beside(versions: list[Any], fields: list[Any]) -> dict[str, list[Any]]:
+    """What the answer in JSON has beside the first symbol: its other versions, and the fields of its name."""
+    return ({"versions": versions} if versions else {}) | ({"fields": fields} if fields else {})
+
+
+def _say_versions(out: Any, symbol: str, ids: list[str]) -> None:
+    if len(ids) > 1:
+        out.line(f"`{symbol}` has {len(ids)} versions in its file, each under a heading of its own.")
 
 
 def _common(f: Any) -> Any:
@@ -107,14 +127,16 @@ def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str
     from code_intel.cli_graph.render import Out, render_impact
 
     adapter = open_graph(db)
-    node_id, beside = _with_its_field(adapter, symbol, pick, as_json)
+    ids, beside = _with_its_field(adapter, symbol, pick, as_json)
     source = _files_of(db, repo)
-    data, *fields = [impact_data(adapter, each, depth=depth, source=source) for each in (node_id, *beside)]
+    (data, *versions), fields = ([impact_data(adapter, each, depth=depth, source=source) for each in some] for some in (ids, beside))
     if as_json:
-        _emit_json(data | ({"fields": fields} if fields else {}))
+        _emit_json(data | _beside(versions, fields))
         return
-    for each in (data, *fields):
-        render_impact(Out(), each, limit)
+    out = Out()
+    _say_versions(out, symbol, ids)
+    for each in (data, *versions, *fields):
+        render_impact(out, each, limit)
 
 
 @click.command()
@@ -130,16 +152,18 @@ def callers(symbol: str, limit: int, pick: int | None, db: str, repo: str, as_js
     from code_intel.mcp.tools.callers import beside_the_users
 
     adapter = open_graph(db)
-    node_id, beside = _with_its_field(adapter, symbol, pick, as_json)
-    data, fields = callers_data(adapter, node_id), [callers_data(adapter, field) for field in beside]
-    users = [row for each in (data, *fields) for row in (*each["callers"], *each["references"])]
+    ids, beside = _with_its_field(adapter, symbol, pick, as_json)
+    (data, *versions), fields = ([callers_data(adapter, each) for each in some] for some in (ids, beside))
+    users = [row for each in (data, *versions, *fields) for row in (*each["callers"], *each["references"])]
     shown = {(row["file_path"], line) for row in users for line, *_ in row["called_at"]}
-    data["lines_without_a_link"], told = beside_the_users(node_id, shown, adapter, _files_of(db, repo))
+    data["lines_without_a_link"], data["inside_itself"], told = beside_the_users(ids, shown, adapter, _files_of(db, repo))
     if as_json:
-        _emit_json(data | ({"fields": fields} if fields else {}))
+        _emit_json(data | _beside(versions, fields))
         return
     out = Out()
-    render_callers(out, data, limit)
+    _say_versions(out, symbol, ids)
+    for each in (data, *versions):
+        render_callers(out, each, limit)
     out.line("\n".join(told).strip("\n"))
     for field in fields:
         render_callers(out, field, limit)

@@ -23,8 +23,8 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
 from pipeline.languages.of_file import LANGUAGE, language_of, suffix
-from pipeline.scan import tracked_files
-from pipeline.source import read_source
+from pipeline.scan import ScanContext, tracked_files
+from pipeline.source import is_left, read_source, was_there
 from pipeline.ts_components import COMPONENT_EXTENSIONS
 
 logger = logging.getLogger(__name__)
@@ -134,6 +134,13 @@ def has_source(root: Path, tracked: list[str]) -> bool:
     return any("node_modules" not in PurePosixPath(f).parts and not _is_minified(root / f) for f in ts_programs(root, tracked))
 
 
+def reads_its_own(repo: Path, scan: ScanContext) -> bool:
+    """Whether a build reads TS/JS of the repository itself: a file of it that the repository's patterns keep. A question asks this, too, so
+    it stands here and not beside the build."""
+    keep = scan.source_predicate("be", lambda _path: True)
+    return has_source(repo, [f for f in scan.scanner.files(repo) if keep(f)])
+
+
 def _measured(path: Path) -> tuple[int, int]:
     """Size and number of lines of a file, 0 for what cannot be read."""
     size = lines = 0
@@ -181,7 +188,9 @@ def walk_ts_repo(
     # 2. Leave out what is no source
     matched_files = source_files(frontend_root, all_tracked, known=counted or ()).kept
 
-    # 3. Build pruned folder set (only folders containing matched files)
+    # 3. Build pruned folder set (only folders containing matched files that are there, as `pipeline.file_walker.walk_repo` does)
+    paths = ((f, frontend_root / f) for f in matched_files)
+    matched_files = [f for f, path in paths if f in (counted or ()) or (was_there(path) if is_left(path) else path.is_file())]
     folders: set[str] = set()
     for file_path in matched_files:
         for parent in Path(file_path).parents:

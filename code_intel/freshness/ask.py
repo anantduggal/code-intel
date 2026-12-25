@@ -36,11 +36,11 @@ from code_intel.freshness.revisions import (
     state_dir_of,
     state_of,
 )
-from code_intel.freshness.seen import Look, Seen, as_noted
+from code_intel.freshness.seen import Look, Seen, as_noted, of_the_same
 from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.repo_top import CONFIG_FILENAME, as_outside_a_hook
-from pipeline.file_state import FOLDER, MISSING, UNREAD, as_read, stamp
+from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, stamp
 
 if TYPE_CHECKING:
     from code_intel.freshness.options import BuildOptions
@@ -133,6 +133,7 @@ def up_to_date(
             return resolve_graph(own / DATABASE)
     from code_intel.freshness.current import git_answers, matching_revision
     from pipeline.git_head import worktree_status
+    from pipeline.scan import Scanner
 
     before = RevisionStore(state_of(db)).input_dir()  # looked at before its options are: these are of no later one
     root, options = _origin(db, repo, first)
@@ -145,18 +146,17 @@ def up_to_date(
         store, names = RevisionStore(state_of(home)), list[str]()
         if home != db and _nothing_moved(home, repo, tell, saw):
             return resolve_graph(home)
-        current, look = store.input_dir(), _look(store, db, root, options)
-        if current is not None and matching_revision(root, [current], *_given(options), status, left=left, names=names):
-            if left:
-                tell(_as_of_the_last_build(left))
+        current, look, files = store.input_dir(), _look(store, db, root, options), Scanner()
+        if current is not None and matching_revision(root, [current], *_given(options), status, left=left, names=names, scanner=files):
+            _tell_what_is_left(left, tell)
             _note(look, store, current, root, options, repo, left, *names)
             return resolve_graph(home)
         if home == db and not ((there or store.current() is not None) and _may_write(store.state_dir)):  # a torn one was asked for here too
             home = _private(db, root)
-        elif not store.wait() and _update(home, root, options, before if home == db else current, apart=apart):
+        elif not store.wait() and _update(home, root, options, before if home == db else current, files, apart=apart):
             made = store.input_dir()
-            if left := _still_left(left, current, made) | _cannot_be_read(made, root, options):
-                tell(_as_of_the_last_build(left))
+            left = _still_left(left, current, made) | _cannot_be_read(made, root, options)
+            _tell_what_is_left(left, tell)
             if made is not None:
                 _note(look, store, made, root, options, repo, left)
             return resolve_graph(home)
@@ -170,8 +170,7 @@ def _nothing_moved(db: Path, repo: str | Path | None, tell: Tell, saw: Saw) -> b
     seen = as_noted(current.path, repo) if current is not None else None
     if seen is None:
         return False
-    if seen.left:
-        tell(_as_of_the_last_build(dict(seen.left)))
+    _tell_what_is_left(seen.left, tell)
     saw(seen)
     return True
 
@@ -234,7 +233,10 @@ def _note(
         mounted = repositories(root, *_given(options))
         opened = {path for path, state in (manifest.read_files or {}).items() if as_read(state) not in (MISSING, FOLDER, UNREAD)}
         if (read := read_of(manifest, mounted)) is not None and not _is_behind_a_link(opened.union(left), mounted, scanner):
-            edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted, scanner)
+            # as they were when they were compared: an edit since then is one that nobody has looked at
+            same = {place(path, mounted): FileState(0, 0, 0, 0, digest) for path, why in left.items() if (digest := of_the_same(why))}
+            read, edited = {**read, **same}, {place(path, mounted) for path in left} - same.keys()
+            others = not_read(manifest, mounted, scanner)
             look.note(graph, read, manifest.looked_for.folders_on_disk(root), given, went_by, left, edited, others, is_program, directory)
 
 
@@ -432,6 +434,11 @@ def _cannot_be_read(graph: Path | None, root: Path, options: BuildOptions) -> di
     return named(manifest, graph, repositories(root, *_given(options))) if graph is not None and manifest is not None else {}
 
 
+def _tell_what_is_left(left: Mapping[str, str], tell: Tell) -> None:
+    if missing := {path: why for path, why in left.items() if not of_the_same(why)}:
+        tell(_as_of_the_last_build(missing))
+
+
 def _as_of_the_last_build(left: dict[str, str]) -> str:
     """What the answer lacks: a Python file that cannot be read now, and the edits of a language whose update takes longer than a question
     should wait."""
@@ -470,10 +477,11 @@ def bring_in(db: Path, repo: Path, tell: Callable[[str], object]) -> None:
             raise UpdateFailed(said.getvalue().strip() or str(exc)) from exc
 
 
-def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *, apart: bool) -> bool:
+def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, files: Scanner, *, apart: bool) -> bool:
     """``code-intel build --incremental``, as a user would run it, and why. What it prints is not the answer: a build of the
     whole graph shows its steps on stderr, an update after a change of the code only what went wrong. ``last``: the folder of
-    the graph that is there. False, and nothing is built, where another build has published one since."""
+    the graph that is there. ``files``: as the question has just seen them, so that the build need not look again. False, and nothing is
+    built, where another build has published one since."""
     from code_intel.freshness.current import has_same_inputs
 
     whole = last is None or not has_same_inputs(last, root, *_given(options))
@@ -500,7 +508,7 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *,
     said = sys.stderr if whole else io.StringIO()
     try:
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), with_variables(NO_NET):
-            build.main([*arguments, "--verbose"] if whole else arguments, standalone_mode=False)
+            build.main([*arguments, "--verbose"] if whole else arguments, standalone_mode=False, obj=files)
     except BaseException as ended:
         if isinstance(ended, SystemExit) and ended.code == OVERTAKEN:
             return False

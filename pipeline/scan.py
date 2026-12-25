@@ -411,6 +411,10 @@ class Scanner:
             self._cache[key] = [f for f in names if f not in led or not led[f][1]]
         return self._cache[key]
 
+    def holds(self, root: Path, files: list[str]) -> None:
+        """*root* is no checkout, where git would be asked, but the *files* of a commit."""
+        self._cache[root.resolve()], self._ignored[root.resolve()] = list(files), set()
+
     def led_out(self, root: Path) -> list[str]:
         """The files under *root* that a link takes out: not among :meth:`files`."""
         self.files(root)
@@ -521,11 +525,13 @@ def build_scan_context(
     exclude: Iterable[str] = (),
     exclude_file: Path | None = None,
     config: Path | None = None,
+    scanner: Scanner | None = None,
 ) -> ScanContext:
     """Patterns from ``.code-intel.toml`` (or ``--config``), ``--exclude`` and ``--exclude-file``.
 
     Global ``[exclude]`` / ``[include]`` patterns apply to every repository; a repo's own ``exclude`` /
-    ``include`` (in ``[[repos]]``) apply to that repository (here: the ``--repo`` one).
+    ``include`` (in ``[[repos]]``) apply to that repository (here: the ``--repo`` one). ``scanner``: with the files as somebody has just
+    listed them.
     """
     from code_intel.repo_config import load_repo_config
 
@@ -537,6 +543,7 @@ def build_scan_context(
     return ScanContext(
         be=PathFilter(cfg.exclude + first.exclude, cfg.include + first.include),
         fe=PathFilter(cfg.exclude, cfg.include),
+        scanner=scanner or Scanner(),
         config=cfg,
     )
 

@@ -23,6 +23,7 @@ from code_intel.constants import (
     INSIDE,
     LOADED_BY_TESTS,
     LOADS,
+    OBJECTS_READ,
     SENDS,
     SET_BASES,
     UNLISTED_CLIENTS,
@@ -42,7 +43,8 @@ logger = logging.getLogger(__name__)
 TIER = "request"  # of the CALLS links drawn here
 THROUGH = "through"  # the function of the project that sends a request for the call that is noted
 
-_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, BASES_GIVEN, UNREAD_REQUESTS)
+_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, BASES_GIVEN, UNREAD_REQUESTS, OBJECTS_READ)
+OF_REQUESTS = (OBJECTS_READ, UNREAD_REQUESTS)  # those that go with the requests of a file, which such an edit can change as well
 ASKED_ANEW = (GIVEN, ASKED_OF_SETTINGS)  # those that an edit in another file can change (`ts_given.Given.finish`)
 _FRONTEND = "frontend/"  # where the TS stages put a frontend beside the repository
 _COMPUTED = ":param"  # a computed part of an address, as url_path shows it
@@ -118,13 +120,18 @@ def place_requests(
 ) -> None:
     """Make the APICall nodes of *files* (None: of all) exactly *requests*. *notes* is what each File node has to say of its
     file, by the keys in ``_NOTES``: file -> value."""
+    put_requests(graph, files, requests)
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE and (files is None or node.file_path in files):
+            _put_notes(node, {key: notes[key][node.file_path] for key in _NOTES if node.file_path in notes.get(key, ())})
+
+
+def put_requests(graph: KnowledgeGraph, files: Collection[str] | None, requests: Iterable[Request]) -> None:
+    """The nodes alone: what else the files have to say stays."""
     graph.remove_nodes({n.id for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and (files is None or n.file_path in files)})
     for request in requests:
         if files is None or request.file in files:
             graph.add_node(_node(request))
-    for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and (files is None or node.file_path in files):
-            _put_notes(node, {key: notes[key][node.file_path] for key in _NOTES if node.file_path in notes.get(key, ())})
 
 
 def put_notes(node: Node, notes: Mapping[str, object]) -> None:
@@ -205,9 +212,11 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
     servers = _Servers(graph)
     paths = {route.id: route.parts for route in _endpoints(graph.iter_nodes())}
     own = own_requests(graph, servers.leads)
+    changed = set[str]()
     for request in own.found:
         if may_be_address(request.way.address):
-            graph.add_node(_own_node(request))
+            graph.add_node(node := _own_node(request))
+            changed |= {node.id} if request.changed or "address" in request.sent["unsure"] else set()
     calls = [n for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and "host" not in (n.metadata or {})]
     if not calls:
         return 0
@@ -226,7 +235,7 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
         # ``fetch(`/api/${path}`)`` in a function whose callers say the path: each of them is a request, and this is none by itself
         is_passed_on = THROUGH not in call and (node.file_path, node.start_line, int(node.id.rpartition(":")[2])) in own.passed_on
         found = servers.answer(node.file_path, call, address) if address.host is None and not is_passed_on else []
-        if THROUGH in call and "address" in call.get("unsure", ()) and len({paths[endpoint] for endpoint, *_ in found}) > 1:
+        if node.id in changed and len({paths[endpoint] for endpoint, *_ in found}) > 1:
             found = []  # a function of the project does something unknown to the address
         node.metadata = {**call, "matched": bool(found)} if address.host is None else call
         for endpoint, sure, handlers in found:

@@ -459,6 +459,12 @@ class GraphStore:
     def read(self) -> KnowledgeGraph:
         """The graph as a build left it: every symbol and link with all its values, the symbols by id and the links by the ids
         of their ends and their type. After it, :meth:`update` changes only the rows that differ."""
+        try:
+            return self._read()
+        except (ValueError, KeyError, TypeError) as exc:  # damage that SQLite does not see: a text that is no JSON, a link to no symbol
+            raise UnreadableDatabase(self._path) from exc
+
+    def _read(self) -> KnowledgeGraph:
         conn = self._connection()
         with self._unless_damaged(), _without_the_collector():
             rows = conn.execute(f"SELECT num, {SYMBOL_COLUMNS} FROM CodeNode ORDER BY id").fetchall()

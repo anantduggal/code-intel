@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -26,8 +27,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -49,6 +49,7 @@ from pipeline.scan import hidden_among, leads_out
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
+    from pipeline.scan import ScanContext
     from pipeline.ts_real_paths import TsSource
 
 logger = logging.getLogger(__name__)
@@ -345,6 +346,17 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     return graph
 
 
+def _scan_of(root: Path, files: list[str] | None) -> ScanContext:
+    """What the stages read *root* with, and what they note goes by it."""
+    from pipeline.scan import build_scan_context
+
+    scan = build_scan_context(root)
+    if files is not None:
+        scan.scanner._cache[root.resolve()] = list(files)
+    noted().scanner, noted().root = scan.scanner, root
+    return scan
+
+
 def parsed_languages(snap: Snapshot) -> frozenset[str]:
     """The language plug-ins that parsed *snap*: installed, enabled, and run where its files are. Planned the way
     :func:`build_graph` plans, without parsing anything."""
@@ -361,13 +373,10 @@ def _plans(
     """Where the build reads TS/JS, and every language's plan: the one choice build_graph and parsed_languages share."""
     from pipeline.build import legacy_plans
     from pipeline.languages import load_plugins
-    from pipeline.scan import build_scan_context, disabled_languages
+    from pipeline.scan import disabled_languages
     from pipeline.ts_real_paths import ts_source
 
-    scan = build_scan_context(root)
-    if files is not None:
-        scan.scanner._cache[root.resolve()] = list(files)
-    noted().scanner, noted().root = scan.scanner, root
+    scan = _scan_of(root, files)
     plugins = load_plugins()
     disabled = disabled_languages(scan, {p.id for p in plugins})
     ts, scan = ts_source(root, None, plugins, disabled, scan)
@@ -379,7 +388,8 @@ def _plans(
 #: share one cached build of the same tree: a paired comparison of a review change costs no second build.
 _GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/repo_config.py",
                "code_intel/models.py", "code_intel/constants.py", "code_intel/review/snapshot.py",
-               "code_intel/review/link_order.py", "code_intel/review/refresh.py", "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
+               "code_intel/review/link_order.py", "code_intel/review/built.py", "code_intel/review/refresh.py", "code_intel/db.py",
+               "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
 
 
 def _code_version() -> str:
@@ -407,6 +417,14 @@ _OLD_WRITER = re.compile(r"tmp[a-z0-9_]{8}")  # the folder of a writer before it
 def review_cache(repo: Path) -> Path:
     """The folder in a project that its reviews keep graphs in. This one has a limit; one that a caller names is the caller's."""
     return repo / STATE_DIR / "review-cache"
+
+
+def _comes_with_the_code(repo: Path) -> bool:
+    """Whether git holds anything of the folder that the graphs are kept in, or the folder itself as a link or another repository. Then who
+    wrote the code under review can have written the graphs, and one without a link would hide what the change breaks. By the name alone, not
+    by where it leads, and in any letters: a disk can take ``.Code-Intel`` for the same folder."""
+    held = str(git(repo, "ls-files", "-z", check=False)).split("\0")
+    return any(name.partition("/")[0].casefold() == STATE_DIR for name in held)
 
 
 def _has_a_limit(repo: Path, cache: Path) -> bool:
@@ -447,9 +465,13 @@ class _Kept(NamedTuple):
 
 @dataclass(frozen=True)
 class _Seed:
-    sha: str
+    """A graph to start from."""
+
+    name: str
     graph: KnowledgeGraph
     asked: RepoReads
+    differ: Set[str]  # the files that are not as it read them
+    judged: bool = True  # what runs and what does not is found out, as in the graph of a review; that of a build found it on joined links
 
 
 class Side(NamedTuple):
@@ -469,8 +491,11 @@ class SnapshotBuilder:
 
     def __init__(self, repo: Path, cache_dir: Path | None = None, log: Callable[[str], None] = lambda _m: None):
         self.repo = repo.resolve()
-        self.cache_dir = cache_dir
         self.log = log
+        if cache_dir is not None and _comes_with_the_code(self.repo):
+            log(f"No graph kept in {OWN_DIR} is used: git holds files of that folder")
+            cache_dir = None
+        self.cache_dir = cache_dir
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
         self._used: set[str] = set()  # graphs in the cache
         self._version = _code_version()
@@ -485,18 +510,25 @@ class SnapshotBuilder:
         self.close()
 
     def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
-        source = _Seed(seed.sha, seed.graph, seed.asked) if seed is not None and seed.sha != WORKTREE else None
         if ref == WORKTREE:
             files = sorted(set(tracked_worktree(self.repo)))
             hidden = hidden_files(self.repo)
             root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
-            graph, asked = _derive(self.repo, WORKTREE, root, files, source, self.log)
+            # what differs is asked last: what somebody saves meanwhile differs, too
+            starts = _starts(self._start(seed, WORKTREE), self.repo, WORKTREE, self.cache_dir, self._version, root, files)
+            graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log)
             return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
-        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
+        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha))
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
+
+    def _start(self, seed: Snapshot | None, sha: str) -> _Seed | None:
+        """The graph of another side, for that of *sha* to start from; none of open files, which change."""
+        if seed is None or seed.sha == WORKTREE:
+            return None
+        return _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, sha))
 
     def _end_old_graphs(self, *sides: Side) -> None:
         self._used |= {side.kept_as for side in sides}
@@ -595,8 +627,7 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         written = extract(repo, sha, root)
     files = [f for f in held if (root / f).is_file()]  # no link, and no commit of another repository
     if kept is None:
-        source = seed or (_nearest(repo, sha, path.parent, version) if path is not None else None)
-        graph, asked = _derive(repo, sha, root, files, source, log)
+        graph, asked = _derive(repo, sha, root, files, _starts(seed, repo, sha, cache_dir, version, root, files), log)
         as_held = files if all(written.get(f) == held[f] for f in files) else None
         kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
         if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
@@ -626,44 +657,70 @@ def _load(path: Path, repo: Path) -> _Kept | None:
     return None
 
 
-def _ancestors(repo: Path, sha: str) -> Iterator[tuple[str, str]]:
-    """Nearest by parent hops, first parent on ties. Commit dates need not follow ancestry."""
-    history = str(git(repo, "log", "--format=%H %T %P", sha, "--"))
-    rows = {key: (tree, parents) for key, tree, *parents in map(str.split, history.splitlines())}
-    pending = deque([sha])
-    seen = {sha}
-    while pending:
-        key = pending.popleft()
-        tree, parents = rows[key]
-        if key != sha:
-            yield key, tree
-        for parent in parents:
-            if parent not in seen and parent in rows:
-                seen.add(parent)
-                pending.append(parent)
+def differing(repo: Path, before: str, after: str) -> set[str]:
+    """The files that differ between two commits or trees, or a commit and the open files. Both sides of a rename matter."""
+    # never run Git under the exported scratch tree
+    args = ("--name-only", "--no-renames", "-z", before)
+    names = diff_of_open_files(repo, *args, "--") if after == WORKTREE else str(git(repo, "diff", *args, after, "--"))
+    new = str(git(repo, "ls-files", "--others", "--exclude-standard", "-z")) if after == WORKTREE else ""
+    return {*names.split("\0"), *new.split("\0")} - {""}
 
 
-def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
-    cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
-    if cached:
-        for commit, tree in _ancestors(repo, sha):
-            if tree in cached and (kept := _load(cached.pop(tree), repo)) is not None:
-                return _Seed(commit, kept.graph, RepoReads.from_json(kept.asked))
+def _last_used(graph: Path) -> float:
+    with contextlib.suppress(OSError):  # it can go at any time
+        return graph.stat().st_mtime
+    return 0.0
+
+
+def _starts(seed: _Seed | None, repo: Path, sha: str, cache: Path | None, version: str, root: Path, files: list[str]) -> Iterator[_Seed]:
+    """What the graph can start from: the other side of the review, and where no update leads from that, the nearest that is kept."""
+    if seed is not None:
+        yield seed
+    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files)) is not None:
+        yield near
+
+
+def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str]) -> _Seed | None:
+    """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
+    of: an update goes in any direction."""
+    from code_intel.review.built import kept_builds
+
+    found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads] | None], bool]] = []
+    for path in sorted(cache.glob(f"*-{version}.pickle"), key=_last_used, reverse=True):  # of two that are as near, the one used last
+        tree = path.name.split("-", 1)[0]
+        with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
+            found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo), True))
+    if _has_a_limit(repo, cache):
+        found += ((*each, False) for each in kept_builds(cache.parent, root, files))
+    for name, differ, load, judged in sorted(found, key=lambda each: len(each[1])):
+        if (start := load()) is not None:
+            return _Seed(name, *start, differ, judged)
     return None
 
 
+def _loaded(path: Path, repo: Path) -> tuple[KnowledgeGraph, RepoReads] | None:
+    kept = _load(path, repo)
+    return (kept.graph, RepoReads.from_json(kept.asked)) if kept is not None else None
+
+
 @noting_reads
-def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | None,
+def _derive(repo: Path, sha: str, root: Path, files: list[str], seeds: Iterable[_Seed],
             log: Callable[[str], None]) -> _Built:
-    reason = "no compatible cached ancestor"
-    if seed is not None:
-        if seed.sha == sha:
-            return seed.graph, seed.asked
+    reason = "no kept graph to start from"
+    for seed in seeds:
+        if not seed.differ and not seed.asked.changed_folders(root):
+            log(f"Review graph taken from {seed.name}")
+            if seed.judged:
+                return seed.graph, seed.asked
+            from pipeline.dead_code import detect_dead_code
+
+            _scan_of(root, files)
+            return detect_dead_code(seed.graph, root), seed.asked
         from code_intel.review.refresh import update
 
-        result = update(repo, seed.sha, sha, seed.graph, seed.asked, root, files, log)
+        result = update(seed.differ, seed.graph, seed.asked, root, files, log)
         if isinstance(result, KnowledgeGraph):
-            log(f"Review graph refreshed from {seed.sha[:12]} to {sha[:12]}")
+            log(f"Review graph refreshed from {seed.name} to {sha[:12]}")
             return result, noted().notes().merge(seed.asked)
         reason = result.reason
     message = f"Full review build for {sha[:12]} ({reason})"

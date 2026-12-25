@@ -529,6 +529,26 @@ def test_who_has_a_value_that_is_made_with_it_sees_nothing_of_its_parameters(tmp
         assert len(_red(report)) == len(told), name
 
 
+@pytest.mark.parametrize("value_first", [True, False], ids=["value first", "name first"])
+@pytest.mark.parametrize(
+    ("reads", "names", "told"),
+    [("log('x');", "xs.map(createLogger);", "will_break"), ("const all = [...table];", "out.push(createLogger);", "may_not_fit")],
+    ids=["what it gives", "a list that holds it"],
+)
+def test_who_names_it_is_told_wherever_a_value_that_is_made_with_it_is_read(
+    tmp_path: Path, reads: str, names: str, told: str, value_first: bool
+) -> None:
+    """One link stands for both lines, and it has to speak for the one that says ``createLogger``."""
+    lines = (reads, names) if value_first else (names, reads)
+    files = {
+        "log.ts": "export function createLogger(name: string) {\n  return (text: string) => console.log(name, text);\n}\n",
+        "use.ts": 'import { createLogger } from "./log";\n\nconst { log } = { log: createLogger("a") };\nconst table = [createLogger];\n\n'
+        "export function tells(xs: string[], out: unknown[]) {\n  " + "\n  ".join(lines) + "\n}\n",
+    }
+    _, report = _changed(tmp_path, files, "log.ts", ("(name: string)", "(name: string, level: number)"))
+    assert _users(report)["tells"][0] == told
+
+
 @pytest.mark.parametrize(
     ("language", "path", "use"),
     [

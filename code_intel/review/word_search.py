@@ -25,6 +25,8 @@ from code_intel.review.sources import WORKTREE
 #: The most characters of one pattern. PCRE2 compiles at most 64K units for one ("pcre2limits"), and a name takes a few more than it
 #: has characters.
 _PATTERN_CHARS = 16_000
+#: How deep the choices of one pattern stand in each other. PCRE2 takes 250 ("pcre2limits"), and deeper than this no search was quicker.
+_DEEPEST = 4
 #: A word is made of ASCII letters, digits and the underscore, as for ``git grep -w``, whatever the user's language is.
 _ASCII_WORDS = {"LC_ALL": "C"}
 
@@ -179,8 +181,22 @@ def _knows_perl() -> bool:
 
 
 def _perl(names: list[str]) -> Iterator[str]:
-    for group in _fitting(map(re.escape, names)):
-        yield from ("-P", "-e", rf"(?<!\w)(?:{'|'.join(group)})(?!\w)")
+    for group in _fitting(names):
+        yield from ("-P", "-e", rf"(?<!\w)(?:{_joined(group, _DEEPEST)})(?!\w)")
+
+
+def _joined(names: list[str], deeper: int) -> str:
+    """One choice of the sorted *names*, with what several begin with written once, as long as it may go *deeper*: ``test_(?:add|read)``. A git that
+    does not compile Perl's patterns, as Apple's, tries each way of a choice at each word of the project."""
+    ways = list[str]()
+    for _, alike in groupby(names, key=lambda name: name[:1]):
+        group = list(alike)
+        if deeper and len(group) > 1:
+            start = os.path.commonprefix([group[0], group[-1]])
+            ways.append(f"{re.escape(start)}(?:{_joined([name[len(start) :] for name in group], deeper - 1)})")
+        else:
+            ways += map(re.escape, group)
+    return "|".join(ways)
 
 
 def _extended(names: list[str]) -> Iterator[str]:

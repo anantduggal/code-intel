@@ -29,9 +29,9 @@ from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.git_settings import for_reading
 from code_intel.skills import sites
-from code_intel.tests.differential import Repo, build
+from code_intel.tests.differential import Repo, build, stored_db_diff
 from code_intel.tests.hermetic_git import own_settings
-from pipeline import file_state
+from pipeline import file_state, scan
 from pipeline.git_head import worktree_status
 
 
@@ -543,6 +543,42 @@ def test_an_update_that_a_question_starts_looks_at_the_disk_once(repo: Repo, mon
     monkeypatch.setattr(seen.Look, "at", counted)
     up_to_date(db)
     assert looks["taken"] == 1
+
+
+def test_the_update_of_a_question_works_with_the_files_as_the_question_saw_them(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    """git was asked for the list three times, and each file for its state: to compare, to look for an older graph, to update."""
+    db, lists, states = repo.path / ".code-intel/graph.db", Counter[str](), Counter[str]()
+    build(repo.path, db, incremental=False)
+    repo.write("shop/tax.py", "def rate():\n    return 3\n")
+    listed, state_of = scan._listed, scan.file_state
+
+    def state(path: Path, *stored: Any) -> Any:
+        states[os.path.relpath(path, repo.path)] += 1
+        return state_of(path, *stored)
+
+    monkeypatch.setattr(scan, "_listed", lambda root: lists.update([str(root)]) or listed(root))
+    monkeypatch.setattr(scan, "file_state", state)
+    up_to_date(db)
+    assert set(lists.values()) == {2}  # the second is of the note that is left for the next question
+    assert states["shop/tax.py"] == 1 and max(states.values()) == 1
+
+
+def test_an_edit_between_the_look_of_a_question_and_its_update_is_in_the_next_answer(told: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, stores = told.path / ".code-intel/graph.db", cli_module._build_into
+    build(told.path, db, incremental=False)
+    told.write("shop/tax.py", "def rate():\n    return 3\n")
+
+    def edited_before(*args: Any, **kwargs: Any) -> Any:
+        told.write("shop/tax.py", "def rate():\n    return 4\n\n\ndef twice():\n    return 2 * rate()\n")
+        told.write("shop/gift.py", "from shop.tax import rate\n\n\ndef gift():\n    return rate()\n")
+        return stores(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli_module, "_build_into", edited_before)
+        up_to_date(db)
+    assert "shop/gift.py" in _asks(told, "the command")()
+    build(told.path, fresh := told.path.parent / "fresh/graph.db", incremental=False)
+    assert not stored_db_diff(resolve_graph(db), fresh)
 
 
 class _Work:

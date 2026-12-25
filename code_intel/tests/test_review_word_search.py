@@ -78,6 +78,44 @@ def test_one_search_finds_the_lines_that_git_finds_for_each_name(project, monkey
     assert set(by_name) == {"a", "ab", "a_b", "abc", "$x", "b"} and by_name["$x"]["src/one.py"] == {5: LINES[4]}
 
 
+@pytest.mark.parametrize("perl", [True, False], ids=["perl", "no perl"])
+def test_what_many_names_begin_with_is_tried_once(project, monkeypatch, perl):
+    """Apple's git does not compile a pattern of Perl's. It tried each of 1,150 names at each word of a project: one search took 100 seconds."""
+    monkeypatch.setattr(word_search, "_knows_perl", lambda: perl)
+    steps = ["z" * n for n in range(1, 300)]  # each begins the next: PCRE2 takes 250 brackets inside of each other
+    longest = "l" * 2000
+    text = [
+        "Cart.add_all()",
+        "Cart.add(1)",
+        "Cart",
+        "Carts",
+        "caf\u00e9s",
+        "caf\u00e9",
+        "$xy",
+        "$x",
+        "zz",
+        "z" * 299,
+        "z" * 300,
+        longest,
+        longest + "l",
+    ]
+    (project / "all.txt").write_text("\n".join(text) + "\n")
+    asked, real = [], word_search.git
+    monkeypatch.setattr(word_search, "git", lambda folder, *args, **kw: asked.append(args) or real(folder, *args, **kw))
+    found = lines_with(project, WORKTREE, ["Cart", "Cart.add", "Cart.add_all", "caf\u00e9", "$x", *steps, longest, *MANY], "*.txt")
+    assert [text[line - 1] for _, line, _ in found] == [
+        "Cart.add_all()",
+        "Cart.add(1)",
+        "Cart",
+        "caf\u00e9",
+        "$x",
+        "zz",
+        "z" * 299,
+        longest,
+    ]
+    assert not perl or " ".join(asked[0]).count("name_") < 10  # of 3,000
+
+
 @pytest.mark.parametrize(
     ("where", "whose"),
     [

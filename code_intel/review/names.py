@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.constants import ASIDE_KINDS, DEFINITION_KINDS, GIVES_OUT, SCOPE_KINDS, VARIANTS, NodeKind
 from code_intel.mcp.given_out import Given, names_given_out
-from code_intel.mcp.resolve import _defined, elsewhere, resolve_symbol
+from code_intel.mcp.resolve import _defined, elsewhere, resolve_symbol, without_number
 from code_intel.mcp.serving import METADATA, QUALIFIED_NAME, ServingGraph
 from code_intel.review.checks import qual_of, span
 from search.symbols import normalize_name_query
@@ -41,7 +41,7 @@ class _Held(ServingGraph):
     def find_node(self, node_id: str) -> list[Any] | None:
         if (node := self._ix.nodes.get(node_id)) is None:
             return None
-        row: list[Any] = [None] * (METADATA + 1)
+        row: list[Any] = [node.id, node.name, *[None] * (METADATA - 1)]
         row[QUALIFIED_NAME] = node.qualified_name
         row[METADATA] = json.dumps(node.metadata) if node.metadata and VARIANTS in node.metadata else None  # all that is asked of it
         return row
@@ -97,14 +97,14 @@ class Names:
 
     def _just_this(self, asked: str, ids: list[str]) -> list[str]:
         """``cart.py:total`` is the function of that file, and not a method ``total`` beside it: an id says it so. File by file, so that no file
-        takes another's place."""
+        takes another's place. In Rust it is each version that the file has of it, whose number nobody asks for."""
         path, _, name = asked.partition(":")
         if not path or not name:
             return ids
         by_file: defaultdict[str, list[str]] = defaultdict(list)
         for i in ids:
             by_file[self._ix.file_of(i)].append(i)
-        return [i for some in by_file.values() for i in ([one for one in some if qual_of(one) == name] or some)]
+        return [i for some in by_file.values() for i in ([one for one in some if name in (qual_of(one), without_number(one))] or some)]
 
     def _package_of(self, path: str) -> str:
         """In Go a file says of which package it is, and that name can be another one than its folder's."""
