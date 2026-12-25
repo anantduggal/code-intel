@@ -234,6 +234,10 @@ class RevisionStore:
         self.graphs = self.state_dir / GRAPHS_DIR
         self._name = self.state_dir.name.removesuffix(STATE_DIR) if self.state_dir.name.endswith(STATE_DIR) else ""
 
+    def make(self) -> None:
+        """The folder, for who writes the first thing in it."""
+        make_state_dir(self.state_dir, self._ours)
+
     # -- reading ------------------------------------------------------------
 
     def current(self) -> Revision | None:
@@ -379,7 +383,7 @@ class RevisionStore:
     def lock(self, wait: bool = False) -> Iterator[None]:
         """Hold the build lock; where another build has it, ``wait`` for its end or raise BuildLocked. LinkedState
         (:func:`refuse_links`) before anything is written."""
-        make_state_dir(self.state_dir, self._ours)
+        self.make()
         f = open(self.state_dir / LOCK_FILE, "a+")
         try:
             (_wait_for_lock if wait else _try_lock)(f)

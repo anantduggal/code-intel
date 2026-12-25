@@ -30,6 +30,7 @@ from code_intel.explorer import app
 from code_intel.explorer.app import create_mcp_server, create_serve_app
 from code_intel.freshness.ask import ASKS, up_to_date
 from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
+from code_intel.freshness.seen import NOTE
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
 from code_intel.mcp.stdio_server import cli as stdio
 from code_intel.tests.differential import Repo, as_it_was, build, load, load_search, stored_db_diff
@@ -962,7 +963,7 @@ def test_of_a_folder_only_what_a_build_wrote_is_read_over(repo: Repo, tmp_path: 
         (served / "sketches.json").write_text("changed")
     [folder] = graphs.iterdir()
     [revision] = RevisionStore(folder).revisions()
-    there = {str(path.relative_to(export)) for path in export.rglob("*")}
+    there = {str(path.relative_to(export)) for path in export.rglob("*") if path.name != NOTE}  # it is of the very folder where it lies
     assert {str(path.relative_to(folder / "graphs" / revision)) for path in (folder / "graphs" / revision).rglob("*")} == there
 
 

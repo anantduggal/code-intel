@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
@@ -39,8 +39,8 @@ from code_intel.freshness.revisions import (
 from code_intel.freshness.seen import Look, Seen, as_noted
 from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
-from code_intel.repo_top import CONFIG_FILENAME
-from pipeline.file_state import stamp
+from code_intel.repo_top import CONFIG_FILENAME, as_outside_a_hook
+from pipeline.file_state import FOLDER, MISSING, UNREAD, as_read, stamp
 
 if TYPE_CHECKING:
     from code_intel.freshness.options import BuildOptions
@@ -213,9 +213,40 @@ def _note(
 
     with contextlib.suppress(ConfigError, RuntimeError, subprocess.SubprocessError):  # settings or a branch that broke just now
         mounted = repositories(root, *_given(options))
-        if (read := read_of(manifest, mounted)) is not None:
+        opened = {path for path, state in (manifest.read_files or {}).items() if as_read(state) not in (MISSING, FOLDER, UNREAD)}
+        if (read := read_of(manifest, mounted)) is not None and not _is_behind_a_link(opened.union(left), mounted):
             edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted)
             look.note(graph, read, manifest.looked_for.folders_on_disk(root), given, went_by, left, edited, others, is_program, directory)
+
+
+def _is_behind_a_link(files: Iterable[str], mounted: Mapping[str, Path]) -> bool:
+    """Whether one of these files, by their paths in the graph, stands now behind a link that no build follows. Then it is not opened for a
+    note either."""
+    from pipeline.scan import leads_out
+
+    names: dict[str, list[str]] = {mount: [] for mount in mounted}
+    for path in files:
+        if not os.path.isabs(path):
+            mount = max((mount for mount in mounted if path.startswith(mount)), key=len)
+            names[mount].append(path.removeprefix(mount))
+    return any(leads_out(mounted[mount], inside) for mount, inside in names.items() if inside)
+
+
+@contextlib.contextmanager
+def leaving_a_note(db: Path, root: Path, options: BuildOptions) -> Iterator[None]:
+    """For a build that somebody runs, by hand or from a hook of git: the first question after it finds noted what each later one does
+    (:func:`_note`). By the same rule: the look is taken before the build reads its first file, and has to hold at its end. Where it cannot
+    be taken or written there is none: no build fails for it."""
+    gone = OSError, ValueError, RuntimeError, subprocess.SubprocessError  # a file, a setting, a branch or a repository, as with a question
+    db, look = db.absolute(), None  # a hook gives it from where it stands, and who asks later stands elsewhere
+    store = RevisionStore(state_of(db), ours=db.name != DATABASE)
+    with contextlib.suppress(*gone), as_outside_a_hook():  # the build itself says what is wrong
+        store.make()  # a folder that comes later is a change of the project
+        look = _look(store, db, root, options)
+    yield
+    with contextlib.suppress(*gone), as_outside_a_hook():
+        if (made := store.input_dir()) is not None and as_noted(made, root) is None:
+            _note(look, store, made, root, options, root, _cannot_be_read(made, root, options))
 
 
 def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:

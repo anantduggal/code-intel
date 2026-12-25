@@ -35,6 +35,12 @@ graph with the files. Nothing differs: it answers. Something does, a saved
 edit, another branch, a new commit: it updates the graph as `build --incremental` does, with the options of the last build, and
 then answers. On the command line a line on stderr says so.
 
+**Where nothing moved it does not even compare.** A build and a question note beside the graph what lay on the disk when it was made: git's
+index, branch and settings, the folders with their names, the stamp of every file (`graphs/<rev>/seen.json`). While all of it stands as
+noted, a question starts no git and opens no file for this, the first one after `code-intel build` neither. That holds for a build in a hook
+of git, too, such as `code-intel build --incremental` in `post-commit` or `post-merge`. The note costs a build 0.05 to 0.2 s. A file that
+changes while the build runs leaves no note, and the next question compares.
+
 **It waits for edits in Go, Python, TypeScript and JavaScript.** In Rust, Java, Kotlin, C and C++ an update still takes long, so after
 an edit there it answers from the last build as before, and names the changed file on stderr. `code-intel build --incremental` brings
 it in. In a project that has such files, it also leaves everything else that needs a build of the whole graph to the next build: a
@@ -62,7 +68,7 @@ change of `go.mod` or `pyproject.toml`, a commit in which no Go, Python, TypeScr
 - **uncommitted edits**: files that differ from HEAD now, and files that differed when the stored graph was built, because the graph holds those edits. A full build reads the working tree, and so does an incremental one;
 - the files that depend on them (importers, callers, subclasses, type users).
 
-The result equals a full build of the same tree, column for column. `code-intel check --db INC --baseline FULL --strict` checks that, and so do the differential test and the real-history replays. When nothing changed (same commit, same tool version and configuration, and every file as the last build read it, committed or not), the build returns at once and touches nothing.
+The result equals a full build of the same tree, column for column. `code-intel check --db INC --baseline FULL --strict` checks that, and so do the differential test and the real-history replays. When nothing changed (same commit, same tool version and configuration, and every file as the last build read it, committed or not), the build returns at once and leaves the graph as it is.
 
 Why the contract covers every stored column, Layer 2 and uncommitted edits: [decision 0041](decisions/0041-incremental-equals-full-on-every-stored-column.md).
 
