@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import joined_places, without_the_name
 from code_intel.models import Edge
-from pipeline.ts_fields import is_static, one_line
+from pipeline.ts_fields import alias_of, is_static, one_line
 from pipeline.ts_scopes import member_key
 
 if TYPE_CHECKING:
@@ -34,6 +34,13 @@ class _Uses:
     values: list[tuple[int, str]] = field(default_factory=list)
 
 
+#: Beside the type that a type parameter extends, where a value of it can be more than that, and declare a name itself.
+MORE = ("unknown", "more")
+OWN = (
+    "own"  # with the names that a value may have of its own, whatever the type that is asked for says of them, or with all that it has not
+)
+
+
 class FieldUses:
     """The uses of fields in one file, noted while it is walked."""
 
@@ -49,31 +56,46 @@ class FieldUses:
         return self.of_any([ty], name)
 
     def of_any(self, types: list[Any], name: str) -> dict[str, float]:
-        """The fields of a name that a value has where one of these types is asked for, as by the overloads of a function. Certain is only the
-        one that nothing else can be meant instead of: no type that cannot be read, and none that is written in place, ``{ count: number }``,
+        """The fields of a name that a value has where one of these types is asked for, as by the overloads of a function. Certain is only one
+        that nothing else can be meant instead of: no type that cannot be read, and none that is written in place, ``{ count: number }``,
         and is no symbol."""
-        meant = {field for ty in types for field in self._meant(ty, name)}
-        sure = 1.0 if len(meant) == 1 else MAY_RUN
-        return dict.fromkeys(sorted(filter(None, meant)), sure)
+        each = [meant for ty in types if (meant := self._meant(ty, name)) is not None]
+        sure = set.intersection(*(always for always, _ in each)) if each else set()
+        return {field: 1.0 if field in sure else MAY_RUN for field in sorted({field for _, found in each for field in found})}
 
-    def _meant(self, ty: Any, name: str) -> list[str | None]:
-        """Each declaration of a name in a type, None for one that is no symbol or not known: several in ``A & (B | C)``."""
+    def _meant(self, ty: Any, name: str, *, or_more: bool = False) -> tuple[set[str], set[str]] | None:
+        """The fields that a name means in each value of a type, both of ``A & B`` where both have it, and all that it can mean, as in ``A | B``.
+        None where the type surely has no such name. *or_more*: a value of it can be more than that, see `MORE`."""
         if ty is None or ty[0] in ("unknown", "package"):
-            return [None]
+            return set(), set()
+        if ty[0] == OWN:
+            return (set(), set()) if (name in ty[1]) == (len(ty) == 2) else None
         if ty[0] == "one of":  # one of them without the name keeps it from being certain
-            return [field for option in ty[1] for field in self._meant(option, name) or [None]]
+            each = [self._meant(option, name, or_more=MORE in ty[1]) or (set(), set()) for option in ty[1] if option != MORE]
+            return set.intersection(*(always for always, _ in each)), {field for _, found in each for field in found}
         if ty[0] == "obj" and len(ty) > 3:  # ``form = { count: 1 }`` where the first value has said what ``form`` is
             return self._meant(ty[3], name)
-        ways = self.walker.tr._ways(ty[1].side(ty[0]), name) if ty[0] in ("class", "static") else []
+        if ty[0] not in ("class", "static"):
+            return None
+        tr, info, static = self.walker.tr, ty[1].side(ty[0]), ty[0] == "static"
+        ways = tr._ways(info, name)
         if ways is None:  # a part of it cannot be read, and may have the name
-            return [None]
-        # A part without a name of its own, ``type Seat = Readonly<{ no: number }> & ...``, has the fields of the type that it is part of.
-        holders = [way[-1] if way[-1].name else ty[1] for way in ways]
-        return [self._declared(holder, name, static=ty[0] == "static") for holder in holders]
+            return set(), set()
+        if not ways:
+            return None
+        found = {self._declared(way[-1], name, static=static) for way in ways}
+        # The only one there is can be no other, also where it is that of ``A`` in ``Base & (A | B)``: code reads it of an ``A``.
+        # Not so where the value can be more than its type says, and declare the name itself.
+        always = (
+            found if len(found) == 1 and not or_more else {self._declared(holder, name, static=static) for holder in tr.in_each(info, name)}
+        )
+        return {field for field in always if field is not None}, {field for field in found if field is not None}
 
     def _declared(self, info: ClassInfo, name: str, *, static: bool = False) -> str | None:
-        path = info.node_id.rsplit(":", 1)[0] if info.node_id is not None else f"{info.module.path}:{info.name}"
-        field = _field(self.graph, path, name, static=static) if info.name else None
+        # A part without a name of its own, ``type Seat = Readonly<{ no: number }> & ...``, has the fields of the type that it is written in.
+        owner = info.name or (alias_of(info.typed[name]) if name in info.typed else "")
+        path = info.node_id.rsplit(":", 1)[0] if info.node_id is not None else f"{info.module.path}:{owner}"
+        field = _field(self.graph, path, name, static=static) if owner else None
         return field.id if field is not None else None
 
     def _of_an_enum(self, obj: Any, name: str) -> dict[str, float]:

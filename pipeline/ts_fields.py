@@ -166,6 +166,26 @@ def _of_a_type(value: SyntaxNode) -> Iterator[Declared]:
             yield from _of_a_type(part)
 
 
+def alias_of(member: SyntaxNode) -> str:
+    """The name of the type whose field a member of an object type is, the way back of :func:`_of_a_type`; "" for one that is written anywhere
+    else, ``(item: { id: string })``, and for a type that stands in a function and is no symbol."""
+    node = member.parent
+    while node is not None and node.type != "type_alias_declaration":
+        around = node.parent
+        if around is not None and around.type == "type_arguments":
+            of, first = around.parent, next((c for c in around.named_children if c.type != "comment"), None)
+            if first != node or of is None or one_line(of.child_by_field_name("name")) not in SAME_MEMBERS:
+                return ""
+            around = of
+        elif node.type not in ("object_type", "intersection_type", "parenthesized_type", "generic_type"):
+            return ""
+        node = around
+    around = node.parent if node is not None else None
+    if around is not None and around.type == "export_statement":
+        around = around.parent
+    return one_line(node.child_by_field_name("name")) if node is not None and around is not None and around.type == "program" else ""
+
+
 def _property(member: SyntaxNode) -> Iterator[Declared]:
     name = member.child_by_field_name("name")
     if name is None or name.type == "computed_property_name":
