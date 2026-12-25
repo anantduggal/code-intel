@@ -14,13 +14,13 @@ from __future__ import annotations
 import re
 from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any
 
 from code_intel.constants import NodeKind
 from pipeline.frameworks import pynotes, routes
-from pipeline.frameworks.base import AliveBase, BaseFrameworkPlugin, EndpointHit
+from pipeline.frameworks.base import AliveBase, BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import py_index
 
@@ -191,44 +191,43 @@ class DjangoPlugin(BaseFrameworkPlugin):
         if mf is not None:
             conf.includes.append((pieces, mf))
 
-    def _prefixes(self, ctx: FrameworkCtx) -> dict[str, list[Pieces]]:
-        """URLconf file -> the prefixes it is served under; a URLconf nobody includes is a root (prefix ())."""
+    def _prefixes(self, ctx: FrameworkCtx) -> dict[str, dict[Pieces, tuple[str, ...]]]:
+        """URLconf file -> the prefixes it is served under, each with the files of the tests that alone serve it there; a URLconf nobody
+        includes is a root (prefix ()). A root of a test (``tests/urls.py``) serves tests alone, with all that it includes."""
         confs = self._urlconfs(ctx)
         included: set[str] = set()
         for fp, conf in confs.items():
             included.update(target for _pre, target in conf.includes if target != fp)
-        # Breadth-first from the root URLconfs: shortest mount chains first, at most _MAX_PREFIXES per URLconf, so
-        # include cycles (a URLconf reachable from itself) stay bounded. Roots are the URLconfs settings name as
-        # ROOT_URLCONF (Django serves those at / even when something else includes them) and those nobody includes.
-        out: dict[str, list[Pieces]] = {fp: [] for fp in confs}
+        # Breadth-first from the root URLconfs: the application's before those of tests, shortest mount chains first, at most
+        # _MAX_PREFIXES per URLconf, so include cycles (a URLconf reachable from itself) stay bounded. Roots are the URLconfs settings
+        # name as ROOT_URLCONF (Django serves those at / even when something else includes them) and those nobody includes.
+        out: dict[str, Ways[Pieces]] = {fp: Ways() for fp in confs}
         named = self._root_urlconfs(ctx, confs)
         roots = [fp for fp in confs if fp in named or fp not in included]
-        queue: deque[tuple[str, Pieces]] = deque((fp, ()) for fp in roots)
-        for fp in roots:
-            out[fp].append(())
+        queue: deque[tuple[str, Pieces, str]] = deque()
+        of_tests: deque[tuple[str, Pieces, str]] = deque()
         while True:
-            while queue:
-                fp, pre = queue.popleft()
+            for fp in roots:
+                test = "" if fp in named else ctx.test(fp)
+                (of_tests if test else queue).append((fp, (), test))
+            while queue or of_tests:
+                fp, pre, test = (queue or of_tests).popleft()
+                if not out[fp].add(pre, test, _MAX_PREFIXES):
+                    continue
                 for ipre, target in confs[fp].includes:
-                    if target not in out or target == fp:
-                        continue
-                    item = pre + ipre
-                    if len(out[target]) < _MAX_PREFIXES and item not in out[target]:
-                        out[target].append(item)
-                        queue.append((target, item))
-            unreached = [fp for fp in confs if not out[fp]]
-            if not unreached:
-                break
+                    if target in out and target != fp:
+                        (of_tests if test else queue).append((target, pre + ipre, test))
             # A cycle that no root reaches and no settings name. Serve one member at /, preferring the likeliest
             # project URLconf: a urls.py, then the shallowest path (alphabetical order picked a nested include).
-            entry = min(unreached, key=lambda f: (PurePosixPath(f).name != "urls.py", f.count("/"), f))
-            out[entry].append(())
-            queue.append((entry, ()))
-        return out
+            unreached = [fp for fp in confs if not out[fp].places()]
+            if not unreached:
+                return {fp: ways.places() for fp, ways in out.items()}
+            roots = [min(unreached, key=lambda f: (PurePosixPath(f).name != "urls.py", f.count("/"), f))]
 
     def _root_urlconfs(self, ctx: FrameworkCtx, confs: dict[str, _UrlConf]) -> set[str]:
-        """URLconf files named by ``ROOT_URLCONF = "pkg.urls"`` anywhere in the repo (settings modules vary)."""
-        named = ((fp, module) for fp in ctx.files("python") for module in py_index(ctx).web(fp, self.id).get("roots", ()))
+        """URLconf files that settings of the application name, ``ROOT_URLCONF = "pkg.urls"`` anywhere in the repo (settings modules vary)."""
+        settings = (fp for fp in ctx.files("python") if not ctx.test(fp))
+        named = ((fp, module) for fp in settings for module in py_index(ctx).web(fp, self.id).get("roots", ()))
         return {target for fp, module in named if (target := ctx.py_module_file(module, near=fp)) in confs}
 
     # -- DRF routers ---------------------------------------------------------------------------------------
@@ -289,7 +288,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
         regs = self._router_regs(ctx)
         for fp, conf in confs.items():
             namespace = py_index(ctx).web(fp, self.id).get("app_name")
-            for pre in prefixes.get(fp, [()]):
+            for pre, tests in prefixes[fp].items():
                 for e in conf.entries:
                     pieces = pre + e.route
                     paths, meta = _paths(pieces)
@@ -298,7 +297,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
                     for method, handler in self._view_methods(ctx, fp, e.view):
                         for path in paths:
                             yield EndpointHit(method, path, handler.id if handler else None, fp, e.line, self.id,
-                                              dict(info))
+                                              dict(info), tests=tests)
                 for rpre, router in conf.router_includes:
                     base = pre + rpre
                     if ctx.__dict__.get("_django_router_kinds", {}).get(router) == "DefaultRouter":
@@ -306,9 +305,10 @@ class DjangoPlugin(BaseFrameworkPlugin):
                         for path in root_paths:
                             yield EndpointHit("GET", path, None, router[0], 1, self.id,
                                               {"raw_path": _raw(base) or "/", "view": "api-root", "router": "drf",
-                                               **meta})
+                                               **meta}, tests=tests)
                     for reg in regs.get(router, ()):
-                        yield from self._viewset_hits(ctx, base, reg, fp)
+                        for hit in self._viewset_hits(ctx, base, reg, fp):
+                            yield replace(hit, tests=tests)
 
     def _view_methods(self, ctx: FrameworkCtx, fp: str, view: dict[str, Any]) -> list[tuple[str, Any]]:
         idx, ref = py_index(ctx), view.get("of_class")

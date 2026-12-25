@@ -20,6 +20,7 @@ from code_intel.models import Node
 from pipeline import repo_files
 from pipeline.frameworks.pynotes import PyFile
 from pipeline.languages.of_file import LANGUAGE, as_text_says
+from pipeline.of_tests import FilesOfTests
 from pipeline.source import read_source
 from pipeline.ts_components import code_of
 
@@ -164,6 +165,19 @@ class FrameworkCtx:
                 n.file_path for n in self.graph.iter_nodes() if n.kind == NodeKind.FILE and language_of_node(n) == language
             )
         return out
+
+    @cached_property
+    def _of_tests(self) -> FilesOfTests:
+        return FilesOfTests(self.graph)
+
+    def test(self, path: str) -> str:
+        """The file, if it is a test's; "" for one of the application."""
+        return path if path in self._of_tests.tests else ""
+
+    def loaded_by_tests(self, path: str) -> str:
+        """The file, if it is a test's or tests alone load it; "" for one of the application. For an app that code makes: what a framework finds
+        by its place or name, a page of Next.js, URLs of Django, no file has to load."""
+        return path if path in self._of_tests.loaded_by_tests_alone else self.test(path)
 
     @staticmethod
     def language_of(path: str) -> str | None:

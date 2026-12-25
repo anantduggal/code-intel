@@ -4,8 +4,9 @@
 ``framework_alive_roots`` and ``framework_decorator_rules`` run inside dead-code detection.
 
 Endpoint ids stay ``endpoint:<METHOD>:<path>`` (the API-surface matcher and older graphs rely on it). Two handlers
-of the same method and path share the node, which keeps the first declaration (sorted by file, then line) and
-gets one ROUTES_TO edge per handler.
+of the same method and path share the node, which keeps the first declaration (sorted by file, then line; what the
+application serves before what tests alone load, and there what is certain before what is possible) and gets one ROUTES_TO
+edge per handler.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from collections.abc import Mapping, Sequence, Set
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import MAY_RUN, PATH_TEXTS, EdgeType, NodeKind
+from code_intel.constants import LOADED_BY_TESTS, MAY_RUN, PATH_TEXTS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -80,9 +81,16 @@ def repo_sections(repo_path: Path | None) -> Mapping[str, Mapping[str, Any]]:
         return {}
 
 
+_Said = tuple[dict[str, Any], float]  # what a link from a route to its handler says, and how sure it is
+
+
+def endpoint_id(hit: EndpointHit) -> str:
+    return f"endpoint:{hit.method}:{hit.path}"
+
+
 def endpoint_node(hit: EndpointHit) -> Node:
     return Node(
-        id=f"endpoint:{hit.method}:{hit.path}",
+        id=endpoint_id(hit),
         name=f"{hit.method} {hit.path}",
         kind=NodeKind.ENDPOINT,
         file_path=hit.file_path,
@@ -174,38 +182,42 @@ def _place_routes(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> None:
     for nid, node in nodes.items():
         if nid in ours or graph.get_node(nid) is None:
             graph.add_node(node)
-    for (nid, handler), (framework, sure) in routes.items():
+    for (nid, handler), (metadata, sure) in routes.items():
         if (nid, handler) not in holding:
-            metadata = {"framework": framework}
             graph.add_edge(Edge(source_id=nid, target_id=handler, type=EdgeType.ROUTES_TO, confidence=sure, metadata=metadata))
 
 
 def _routes_of(
     graph: KnowledgeGraph, hits: Sequence[EndpointHit]
-) -> tuple[dict[str, Node], dict[tuple[str, str], tuple[str, float]]]:
-    """The endpoint node of each route (its first declaration's), and (endpoint, handler) -> (framework, how sure) for
-    each handler the graph has, in declaration order."""
+) -> tuple[dict[str, Node], dict[tuple[str, str], _Said]]:
+    """The endpoint node of each route (its first declaration's), and (endpoint, handler) -> what its link says, the framework and what
+    serves it where tests alone load that, with how sure it is, for each handler the graph has, in declaration order."""
     nodes: dict[str, Node] = {}
-    routes: dict[tuple[str, str], tuple[str, float]] = {}
+    routes: dict[tuple[str, str], _Said] = {}
+    tests: dict[tuple[str, str | None], set[str]] = defaultdict(set)  # of the endpoint alone, and with each handler
     for hit in hits:
+        for one in ((endpoint_id(hit), None), (endpoint_id(hit), hit.handler_id)):
+            tests[one].update(hit.tests or ("",))  # the application comes before all tests
+    def noted(nid: str, handler: str | None) -> dict[str, Any]:
+        return {} if "" in tests[nid, handler] else {LOADED_BY_TESTS: sorted(tests[nid, handler])}
+
+    for hit in sorted(hits, key=lambda hit: (bool(hit.tests), bool(hit.metadata.get("prefix_dynamic")))):
         node = endpoint_node(hit)
+        node.metadata = {**(node.metadata or {}), **noted(node.id, None)}
         node = nodes.setdefault(node.id, node)
         if hit.handler_id is not None and graph.get_node(hit.handler_id) is not None:
-            routes.setdefault((node.id, hit.handler_id), (hit.framework, 1.0 if hit.sure else MAY_RUN))
+            said = {"framework": hit.framework, **noted(node.id, hit.handler_id)}
+            routes.setdefault((node.id, hit.handler_id), (said, 1.0 if hit.sure else MAY_RUN))
     return nodes, routes
 
 
 def _keep_holding_routes(
-    graph: KnowledgeGraph, ours: set[str], nodes: Mapping[str, Node], routes: Mapping[tuple[str, str], tuple[str, float]]
+    graph: KnowledgeGraph, ours: set[str], nodes: Mapping[str, Node], routes: Mapping[tuple[str, str], _Said]
 ) -> set[tuple[str, str]]:
     """Remove the stored ROUTES_TO edges of framework endpoints that no route draws any more; returns the
     (endpoint, handler) pairs whose stored edge still holds."""
     stored = [e for e in graph.get_edges(EdgeType.ROUTES_TO) if e.source_id in nodes]
-    holding = {
-        (e.source_id, e.target_id)
-        for e in stored
-        if routes.get((e.source_id, e.target_id)) == ((e.metadata or {}).get("framework"), e.confidence)
-    }
+    holding = {(e.source_id, e.target_id) for e in stored if routes.get((e.source_id, e.target_id)) == (e.metadata or {}, e.confidence)}
     graph.remove_edges([e for e in stored if e.source_id in ours and (e.source_id, e.target_id) not in holding])
     return holding
 
