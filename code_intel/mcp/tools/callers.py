@@ -204,8 +204,8 @@ def _handed_on(
     source: Source,
 ) -> dict[str, set[Place]]:
     """By name, the lines from which somebody can run one of these symbols who need not name it. ``as_a_value``: who has which one in another way
-    than by a call. A line that proves to hand nothing on is left out; one that only runs something made with the symbol, where another line stays."""
-    shape, found, run_there = only_shape(adapter, as_a_value), dict[str, set[Place]](), dict[str, set[Place]]()
+    than by a call. A line that proves to hand nothing on is left out, for what it says itself."""
+    shape, found = only_shape(adapter, as_a_value), dict[str, set[Place]]()
     rows = sorted((row["file_path"], i, user) for user, on in as_a_value.items() for i, row in on.items() if (user, i) not in shape)
     text = {path: ("\n".join(lines).encode(), lines) for path, lines in source.lines_of({path for path, _, _ in rows}).items()}
     named = dict[tuple[str, int, str], bool | None]()  # one line can have a name, and links, thousands of times
@@ -223,12 +223,10 @@ def _handed_on(
                 if (path, line, i) not in named:
                     named[path, line, i] = names_go_on(whole, ending, line, row.encode(), called)
                 on, how = named[path, line, i], word_goes(whole, ending, line, column, called)
-            if on or how in (Goes.ON, Goes.A_PART, Goes.TAKEN):
+            if on or how is not Goes.NOT:
                 found.setdefault(i, set()).add((path, line))
-            elif how is not Goes.NOT:
-                run_there.setdefault(i, set()).add((path, line))
     by_name = dict[str, set[Place]]()
-    for i, there in {**run_there, **found}.items():
+    for i, there in found.items():
         by_name.setdefault(nodes[i][1], set()).update(there)
     return by_name
 
