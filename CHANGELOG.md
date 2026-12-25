@@ -442,6 +442,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact` and the pull request comment count a call that stands at the top of a file.** When a parameter of `price` or of the constructor
+  of `Cart` changes, `price(1)`, `cart = Cart(1)` and a test in `it("...", () => { ... })` are told with their file and line under "may not fit".
+  Before, such a file was left out as one that only imports the function, unless its call surely breaks, so the answer could be "0 affected".
+  A file that only imports it, or only hands it on (`export default price`), is still no user, and `export const three = price(3)` is one user,
+  not two. A function whose decorator or default value no longer fits, `@retry(3)`, is told by its name under "will break", with the reason.
 - **NestJS: a prefix that is set after the app may be started already is not certain.** With `if (process.env.JOBS) { await app.listen(1); return }`
   above `app.setGlobalPrefix("api")` a route stood at `/api/guests/me` alone, though in that case Nest serves it at `/guests/me`. An `exclude` that
   is cut out of a text with `ROUTE.substring(7, 1)`, the larger number first, is read as JavaScript reads it. Existing graphs are rebuilt once.
@@ -539,7 +544,7 @@
   A project that commits `.code-intel/` gets the quick start from its own graphs again.
   With the GitHub Action at `@main` each run is a whole build until the next push to the default branch, and pays for embeddings again if the workflow sets a key for
   a paid service. **If your workflow names the Action by a commit**
-  (`code-intel-pr@<sha>`), change it to a newer commit or to `@main`, and if a CI job of your own carries `.code-intel/` between runs, let it carry
+  (`code-intel-pr@<sha>`) and installs the newest program, as it does by default, change it to a newer commit or to `@main`, and if a CI job of your own carries `.code-intel/` between runs, let it carry
   `.git/code-intel/`, too: else each run is a whole build.
 - For contributors: the test of an agent that runs out of time no longer waits for the limit, and the tests of the docs pull
   request and of a review with cut findings no longer prepare the same repository twice.
