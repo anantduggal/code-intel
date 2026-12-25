@@ -209,6 +209,30 @@ def test_a_counter_in_an_object_leads_to_the_route_of_any(tmp_path: Path) -> Non
     assert _paths_asked(tmp_path, "", page) == {"/api/orders/:param"}
 
 
+@pytest.mark.parametrize(
+    ("top", "own", "last"),
+    [
+        ("let page = 0", "", "0"),
+        ("let page = 0", "let page = 3\n  page++", ":param"),  # its own: what it is counted to is any
+        ("let page = 0\nexport function next() { page++ }", "", ":param"),
+        ("let page = 0", "page++", ":param"),
+        ("let page = 0\nexport function back() { --page }", "", ":param"),
+        ("const FIRST = 0\nlet page = FIRST\nexport function next() { page++ }", "", ":param"),
+        ("let page = '1'\nexport function next() { page++ }", "", ":param"),
+        ("let page = 0\nexport function next() { let page = 3; page++; return page }", "", "0"),  # another one
+    ],
+)
+def test_a_counter_of_the_file(tmp_path: Path, top: str, own: str, last: str) -> None:
+    page = f"{top}\nexport function load() {{\n  {own}\n  return fetch(`/api/orders/${{page}}`)\n}}"
+    assert _paths_asked(tmp_path, "", page) == {f"/api/orders/{last}"}
+
+
+def test_a_counter_of_another_file(tmp_path: Path) -> None:
+    own = "export let page = 0\nexport function next() { page++ }"
+    page = "import { page } from './api'\nexport const load = () => fetch(`/api/orders/${page}`)"
+    assert _paths_asked(tmp_path, own, page) == {"/api/orders/:param"}
+
+
 def test_an_object_that_is_changed_before_the_call(tmp_path: Path) -> None:
     page = "import { send } from './api'\nexport function page() {\n  const init: RequestInit = {}\n  init.method = 'POST'\n  return send('/api/orders', init)\n}\n"
     _, db = _shop(tmp_path, {"web/api.ts": "export const send = (url, init) => fetch(url, init)\n", "web/page.ts": page})

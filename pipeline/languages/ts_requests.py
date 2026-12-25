@@ -79,6 +79,7 @@ class Requests:
         self.inside: dict[str, str] = {}  # file -> its path inside its package
         self._foreign: dict[tuple[str, str], bool] = {}  # (file, specifier) -> whether it means a package
         self._constants: dict[tuple[str, int, int], dict[str, Node]] = {}  # a block -> what each ``const`` in it is given
+        self._counted: dict[tuple[str, str], bool] = {}  # (file, name at its top) -> whether something counts it on
         self.changes = Changes(_NamesOfTheTracer(self))
         self._unsure: set[str] = set()  # of the call that is read now: "address", "method", where an object that says it may change
 
@@ -255,7 +256,7 @@ class Requests:
         if bound is not None and bound[0] == "local":
             _, at, name = bound
             value = _unwrap(at.variables.get(name, (None, None))[1])
-            return (at, value) if value is not None and name not in at.assigned else None
+            return (at, value) if value is not None and name not in at.assigned and not self._is_counted(at, name) else None
         if node.type != "member_expression":
             return None
         held = self.declared(m, _unwrap(node.child_by_field_name("object")))
@@ -264,6 +265,15 @@ class Requests:
         if held is None or value is None or (value.type == "number" and self.changes.may_differ(*held, name)):  # ``o.page++``
             return None
         return (held[0], value)
+
+    def _is_counted(self, m: Module, name: str) -> bool:
+        """Whether something in a file counts on a variable at its top: ``page++``."""
+        if (key := (m.path, name)) not in self._counted:
+            words = self.tr.marks(m).words(name, m.tree.root_node)
+            self._counted[key] = any(
+                word.parent is not None and word.parent.type == "update_expression" and self.tr.scope_of(m, word) is None for word in words
+            )
+        return self._counted[key]
 
     def text(self, m: Module, node: Node | None, steps: int = 0, beyond: Beyond | None = None) -> str:
         """The text an expression gives, with ANY for each part that is computed when the code runs. *beyond*: what else can be read."""
