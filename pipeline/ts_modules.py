@@ -548,6 +548,12 @@ class ModuleResolver:
         """The folders that the tsconfig files in *home* write to, relative to it."""
         return list(dict.fromkeys(folder for folder, _ in self._layout(home)[0]))
 
+    def source_of(self, home: str, compiled: str) -> str | None:
+        """The source of a compiled file that something else than an import names (a handler in ``serverless.yml``): *compiled* is
+        relative to *home*, where the tsconfig files that wrote it are looked for."""
+        hit = self._source_of(home, [compiled], [compiled])
+        return hit.path if hit is not None else None
+
     def _layout(self, home: str) -> tuple[list[tuple[str, str]], list[str]]:
         """What the tsconfig files of a package say: (output folder, source folder) pairs, and the source folders."""
         if home not in self._layouts:

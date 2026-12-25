@@ -107,6 +107,7 @@ WHY = {
     "pipeline/fingerprint.py:reads_it": IS_ASKED,
     "pipeline/frameworks/context.py:_EXT_LANG": OF_A_LANGUAGE,
     "pipeline/frameworks/context.py:uses_package": BY_NAME,
+    "pipeline/frameworks/settings_paths.py:_module": BY_NAME,
     "pipeline/import_resolver.py:_file_to_module": MODULE,
     "pipeline/import_resolver.py:_package_holders": MODULE,
     "pipeline/import_resolver.py:_resolve_relative_import": MODULE,

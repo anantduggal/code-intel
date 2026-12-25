@@ -96,7 +96,7 @@ def endpoint_node(hit: EndpointHit) -> Node:
     )
 
 
-@repo_files.whole_graph_stage
+@repo_files.route_stage
 def detect_framework_endpoints(
     graph: KnowledgeGraph,
     roots: Sequence[tuple[str, Path]],
@@ -139,7 +139,7 @@ def detect_framework_endpoints(
     return len(hits)
 
 
-@repo_files.whole_graph_stage
+@repo_files.route_stage
 def finds_routes_in(languages: Set[str], repo_path: Path) -> bool:
     """Whether a plug-in looks for routes in files of one of these languages."""
     plugins = load_frameworks(repo_sections(repo_path))

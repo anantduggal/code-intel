@@ -66,6 +66,7 @@ def _builtins() -> list[FrameworkPlugin]:
     )
     from pipeline.frameworks.python_starlette import StarlettePlugin
     from pipeline.frameworks.python_web import FastAPIPlugin, FlaskPlugin
+    from pipeline.frameworks.settings_paths import SettingsPathsPlugin
     from pipeline.frameworks.ts_express import ExpressPlugin
     from pipeline.frameworks.ts_nest import NestPlugin
     from pipeline.frameworks.ts_next import NextPlugin
@@ -89,6 +90,7 @@ def _builtins() -> list[FrameworkPlugin]:
         NestPlugin(),
         NextPlugin(),
         StorybookPlugin(),
+        SettingsPathsPlugin(),
     ]
 
 
