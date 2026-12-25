@@ -105,6 +105,9 @@
   build again.
 
 ### Added
+- **Python: a function that a function gives back is followed.** A test that calls `make().total()`, with a pytest fixture that ends in `return _make`, had no link
+  to `_make` nor to `Cart.total`, so "which tests cover it" left it out. The same in plain code: `outer()()`, `f = outer(); f()`, a lambda or a class that is
+  given back, one that is kept in an attribute, and one of two.
 - **`code-intel review` tells a released Go name that stays and is something else now.** A function takes or gives other types, a field has another
   type, an interface asks for one more method: whoever uses your module no longer compiles, and the review said nothing. It says so once, with
   the text of the release beside the new one, as a warning where a call as it stands breaks (also `Load(nil)` or `Count(1)` for a function that
