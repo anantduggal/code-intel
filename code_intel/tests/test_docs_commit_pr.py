@@ -73,7 +73,7 @@ def _bin(tmp: Path) -> Path:
     """`code-intel` (this interpreter) and a `gh` that records its calls; `pr list` answers from a file."""
     b = tmp / "bin"
     b.mkdir()
-    (b / "code-intel").write_text(f'#!/bin/sh\nexec "{sys.executable}" -m code_intel.cli "$@"\n')
+    (b / "code-intel").write_text(f'#!/bin/sh\nexec "{sys.executable}" -c "from code_intel.commands import cli; cli()" "$@"\n')
     (b / "gh").write_text('#!/bin/sh\necho "$@" >> "$GH_LOG"\nif [ "$1 $2" = "pr list" ]; then cat "$GH_OPEN_PRS" 2>/dev/null; fi\n')
     for f in b.iterdir():
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
@@ -128,45 +128,38 @@ def shop(tmp_path: Path):
     return repo, origin
 
 
-def test_docs_go_to_their_own_branch_and_one_pull_request_and_merging_them_starts_no_other(shop, tmp_path):
+def test_docs_have_one_branch_and_one_pull_request_until_it_is_merged(shop, tmp_path):
     repo, origin = shop
-    bindir = _bin(tmp_path)
+    bindir, log = _bin(tmp_path), tmp_path / "gh.log"
     main_sha = _git(repo, "rev-parse", "HEAD")
 
     first = _run_step(repo, tmp_path, bindir)
     assert first.returncode == 0, first.stdout + first.stderr
-    branch_sha = _git(origin, "rev-parse", "code-intel/docs")
     assert _git(origin, "rev-parse", "main") == main_sha  # the default branch is untouched
     assert _git(origin, "rev-parse", "code-intel/docs^") == main_sha  # one commit on top of it
     changed = _git(origin, "diff", "--name-only", "main", "code-intel/docs").splitlines()
     assert changed and all(p.startswith("docs/code-intel/") for p in changed)
-    calls = (tmp_path / "gh.log").read_text().splitlines()
-    assert any(c.startswith("pr create --head code-intel/docs --base main") for c in calls)
+    assert any(c.startswith("pr create --head code-intel/docs --base main") for c in log.read_text().splitlines())
 
-    # The docs pull request is merged (a fast-forward, a day later); the Action runs again on that push.
-    _git(repo, "switch", "-q", "main")
-    _git(repo, "merge", "-q", "--ff-only", "code-intel/docs")
-    _build(repo)
-    (tmp_path / "gh.log").unlink()
-    again = _run_step(repo, tmp_path, bindir)
-    assert again.returncode == 0, again.stdout + again.stderr
-    assert "is up to date" in again.stdout  # no page depends on the merge commit itself: no loop
-    assert not (tmp_path / "gh.log").exists() and _git(origin, "rev-parse", "code-intel/docs") == branch_sha
-
-
-def test_a_later_change_updates_the_same_pull_request(shop, tmp_path):
-    repo, origin = shop
-    bindir = _bin(tmp_path)
-    assert _run_step(repo, tmp_path, bindir).returncode == 0
-    (tmp_path / "open-prs").write_text("12\n")  # the docs pull request from that run is open
-
+    # That pull request is still open when the code changes: it is brought up to date, and there is no second one.
+    (tmp_path / "open-prs").write_text("12\n")
     _git(repo, "switch", "-q", "main")
     (repo / "shop" / "cart.py").write_text((repo / "shop" / "cart.py").read_text() + "\n\ndef refund(x):\n    return -x\n")
     _git(repo, "commit", "-q", "-am", "refunds")
     _build(repo)
-    (tmp_path / "gh.log").unlink()
-    res = _run_step(repo, tmp_path, bindir)
-    assert res.returncode == 0, res.stdout + res.stderr
+    log.unlink()
+    second = _run_step(repo, tmp_path, bindir)
+    assert second.returncode == 0, second.stdout + second.stderr
+    branch_sha = _git(origin, "rev-parse", "code-intel/docs")
     assert _git(origin, "rev-parse", "code-intel/docs^") == _git(repo, "rev-parse", "main")  # rebuilt on the new main
-    calls = (tmp_path / "gh.log").read_text().splitlines()
-    assert [c.split()[:2] for c in calls] == [["pr", "list"]]  # found the open one: no second pull request
+    assert [c.split()[:2] for c in log.read_text().splitlines()] == [["pr", "list"]]
+
+    # It is merged (a fast-forward, a day later); the Action runs again on that push.
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", "--ff-only", "code-intel/docs")
+    _build(repo)
+    log.unlink()
+    again = _run_step(repo, tmp_path, bindir)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "is up to date" in again.stdout  # no page depends on the merge commit itself: no loop
+    assert not log.exists() and _git(origin, "rev-parse", "code-intel/docs") == branch_sha

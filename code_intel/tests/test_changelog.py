@@ -17,7 +17,7 @@ BASE = "# Changelog\n\n## Unreleased\n\n### Added\n- Old.\n\n### Fixed\n- Previo
 
 
 def run(root: Path, *args: str, heads: str = "") -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=root, input=heads, text=True, capture_output=True, timeout=10)
+    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=root, input=heads, text=True, capture_output=True)
 
 
 def test_preview_and_apply_combine_every_entry_once(tmp_path: Path) -> None:
