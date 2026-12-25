@@ -2,7 +2,7 @@
 
 Hermetic git: tests that shell out to git must not depend on the developer's
 global or system git config (signing, hooks, includes, an unreadable
-``~/.gitconfig``). Every test runs with an empty global config, no system
+``~/.gitconfig``). Every test runs with the global config ``gitconfig`` beside this file, no system
 config and a fixed neutral identity.
 
 No runner's settings: on GitHub, ``GITHUB_*`` describes the run of these tests, and
@@ -38,9 +38,10 @@ from pathlib import Path
 import pytest
 
 from code_intel.mcp.graph_state import GraphFollower
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 HERMETIC_GIT_ENV = {
-    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_AUTHOR_NAME": "Test User",
     "GIT_AUTHOR_EMAIL": "test@example.com",

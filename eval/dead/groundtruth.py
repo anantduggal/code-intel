@@ -779,6 +779,8 @@ def git_snapshot(repo_dir: Path, gitdir: Path, sha: str) -> None:
             "user.email=eval@localhost",
             "-c",
             "commit.gpgsign=false",
+            "-c",
+            "maintenance.auto=false",
             "commit",
             "-q",
             "--no-verify",

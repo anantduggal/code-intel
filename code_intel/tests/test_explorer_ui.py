@@ -18,6 +18,7 @@ from code_intel.explorer.app import create_serve_app
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 LOCAL = "http://127.0.0.1:8000"
 STATIC = Path(__file__).resolve().parents[1] / "explorer" / "static"
@@ -172,7 +173,7 @@ def _git_repo_with_a_change(root: Path) -> dict[str, str]:
 
     env = {
         **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "shop",
         "GIT_AUTHOR_EMAIL": "shop@example.invalid",

@@ -22,6 +22,7 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_python_graph, write_repo
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 from pipeline.file_walker import walk_repo
 from pipeline.import_resolver import ModuleFiles, _build_reexport_map
 from pipeline.parser import parse_repo
@@ -30,7 +31,7 @@ CHAIN = 6  # packages; the old visit order got the whole chain in 1 of 720 order
 
 
 def _reexports(root: Path, files: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, str]]:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", GIT_SETTINGS)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     write_repo(root, files)
     graph, symbols = parse_repo(walk_repo(root), root)

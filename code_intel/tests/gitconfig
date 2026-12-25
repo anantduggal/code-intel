@@ -1,0 +1,5 @@
+# The global git settings of the tests, in place of the developer's own. Without these two, git starts itself once more behind each commit.
+[maintenance]
+	auto = false
+[gc]
+	auto = 0
