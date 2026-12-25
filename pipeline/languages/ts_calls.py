@@ -3622,7 +3622,20 @@ class _Walker:
         name = named.child_by_field_name("name")
         return self.functions_at.get((named.start_point[0] + 1, member_key(name))) if name is not None else None  # also ``"on-save"() {}``
 
+    def computed_name(self, node: Any, depth: int) -> None:
+        """``[key(1)]() {}``: the name of a method is worked out when its class or object is made, so what it calls belongs to that."""
+        name = node.child_by_field_name("name")
+        if name is None or name.type != "computed_property_name":
+            return
+        made = self.cls() if node.parent.type == "class_body" else None
+        holders = [made.node_id] if made is not None and made.node_id is not None else []
+        self.holders += holders
+        self.walk(name, depth + 1)
+        if holders:
+            self.holders.pop()
+
     def function(self, node: Any, depth: int) -> None:
+        self.computed_name(node, depth)
         holder = self.symbol_of(node)
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
