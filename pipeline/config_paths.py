@@ -20,7 +20,6 @@ import json
 import posixpath
 import re
 import shlex
-from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import cached_property
@@ -31,8 +30,8 @@ from typing import Any, NamedTuple
 import yaml
 
 from pipeline import repo_files
-from pipeline.globs import fixed_start
-from pipeline.handed_over import Handed, _compiled, _each_matching
+from pipeline.globs import Paths, fixed_start
+from pipeline.handed_over import Handed, _compiled
 from pipeline.languages.of_file import suffix
 from pipeline.test_paths import is_test_path
 from pipeline.ts_modules import ModuleResolver
@@ -89,7 +88,7 @@ class _Sources:
     names, and what a path means is a question to every file."""
 
     def __init__(self, files: list[str]) -> None:
-        self._files = sorted(files)
+        self._paths = Paths(files)
         self._programs = [f"/{file}" for file in files if not suffix(file)]  # bin/www, whose first line names node
         self._globs: dict[str, bool] = {}  # each package of a project may have the same ones
         self._folders = {""}
@@ -127,14 +126,9 @@ class _Sources:
         start = fixed_start(path)
         if start != path and not self.is_file(path):  # ``src/[id]/setup.ts`` is a file of that name
             if path not in self._globs:
-                self._globs[path] = posixpath.dirname(start) in self._folders and any(_each_matching(_compiled(path), self._under(start)))
+                self._globs[path] = posixpath.dirname(start) in self._folders and any(self._paths.matching(_compiled(path)))
             return self._globs[path]
         return path in self._folders or self.is_file(path)
-
-    def _under(self, start: str) -> list[str]:
-        """The files whose paths begin so."""
-        first = bisect_left(self._files, start)
-        return self._files[first : bisect_right(self._files, start, lo=first, key=lambda file: file[: len(start)])]
 
     def is_file(self, path: str) -> bool:
         return path not in self._folders and (path in self._stems or posixpath.splitext(path)[0] in self._stems)

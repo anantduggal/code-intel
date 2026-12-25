@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterable, Iterator
 
 
 def literal(text: str) -> str:
@@ -113,6 +114,24 @@ class Glob:
                 if isinstance(step, list):
                     steps += step
         return frozenset(found)
+
+
+class Paths:
+    """The paths of a project's files in order: what a text means is asked of those alone that begin as it does."""
+
+    def __init__(self, paths: Iterable[str]) -> None:
+        self._ordered = sorted(paths)
+
+    def beginning_with(self, start: str) -> list[str]:
+        first = bisect_left(self._ordered, start)
+        return self._ordered[first : bisect_right(self._ordered, start, lo=first, key=lambda path: path[: len(start)])]
+
+    def matching(self, globs: Iterable[str]) -> Iterator[str]:
+        """Those that the globs mean, one glob after the other."""
+        for glob in globs:
+            if near := self.beginning_with(fixed_start(glob)):
+                test = Glob(glob)
+                yield from (path for path in near if test.matches(path))
 
 
 def _one_of(body: str) -> Callable[[str], bool]:
