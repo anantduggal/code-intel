@@ -34,7 +34,7 @@ from code_intel.pr.bases import Bases, Built
 from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, named_at
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_uses import new_signature, refuses, signature
-from code_intel.review.heads import CLASS, CONSTRUCTOR_GONE, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, RENAMED, SIGNATURES, WITHIN
+from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, RENAMED, SIGNATURES, WITHIN
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import given_to_post_init
 from code_intel.review.parameters import JS, TS
@@ -111,7 +111,8 @@ class Judge:
         self._at = places_between(self.adapter, used)
         out = {}
         for seed, tiers in per_seed.items():
-            is_built = (one := self.touched.get(seed)) is not None and one.differs is not None and one.differs.what == (CONSTRUCTOR_GONE,)
+            differs = one.differs if (one := self.touched.get(seed)) is not None else None
+            is_built = one is not None and differs is not None and differs.has_no_constructor and not differs.what and not one.only_fields
             others = {tier: [] for tier in tiers} if is_built else tiers
             new: dict[str, list[dict[str, Any]]] = {**others, _TIER_WILL_BREAK: [], _TIER_MAY_NOT_FIT: [], _TIER_USES_IT: []}
             for row in tiers[_TIER_USES_IT]:
@@ -129,7 +130,7 @@ class Judge:
         if one is None or one.differs is None:
             return Verdict(_TIER_MAY_NOT_FIT, "what changed in its declaration is not known", True)
         if not one.differs.what:
-            return USES_IT
+            return self._of_type(one, row) if one.differs.has_no_constructor else USES_IT
         if row["via"] == EdgeType.REFERENCES and is_unnamed(seed, one.node.name):
             return USES_IT  # nothing else can say it, so this is where it is written, and the diff wrote that
         if row["id"].endswith(f":{NodeKind.CLASS}") and (row["via"] == EdgeType.CALLS or row["id"].rpartition(":")[0] == _type_of(seed)):
@@ -155,8 +156,6 @@ class Judge:
             # what a base brought, a field, ``len(cart)``, may be used from here or further on
             if one.differs.bases_gone and not self.bases.keeps_all(one):
                 return Verdict(_TIER_MAY_NOT_FIT, _in_words(one.differs.what), True)
-            if one.differs.what == (CONSTRUCTOR_GONE,):  # who builds one is asked by now
-                return USES_IT
         if is_python(one.node):
             return self._of_python(one, row)
         if one.differs.what in ((OUTSIDE,), (WITHIN,)) and still_sees != (one.differs.what == (WITHIN,)):
@@ -271,11 +270,13 @@ class Judge:
 
     def builders_below(self, seeds: Collection[str]) -> Iterator[tuple[dict[str, Any], str, Verdict]]:
         """Who builds a class below one of *seeds* whose constructor is another now, with the id of that one: ``Big(1)`` runs the one of ``Cart``, and
-        so does ``super().__init__(1)`` in one that has its own."""
+        so does ``super().__init__(1)`` in one that has its own. Of a class of which only fields changed beside it, who builds that one, too."""
         for one in (self.touched[seed] for seed in seeds if seed in self.touched):
             if one.node.kind != NodeKind.CLASS or one.differs is None or one.differs.is_new or (by := self.bases.built(one)).is_as_before:
                 continue
             built, begun = self.bases.below(one)
+            if one.only_fields and one.differs.has_no_constructor:  # who uses it is not asked for the class, but for each of the fields
+                built = [*built, one.node.id]
             at = places_between(self.adapter, built)
             for user in _batch_query_callers(self.adapter, built):
                 places = at.get((user["id"], user["target_id"], EdgeType.CALLS), ()) if user["via"] == EdgeType.CALLS else ()

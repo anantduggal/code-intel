@@ -805,7 +805,7 @@ def test_a_base_of_typescript_that_goes_does_not_pass_the_check(tmp_path: Path, 
     assert _users(report)["use"] == why and _red(report)
 
 
-CART = "export class Log {{\n  constructor(n?: number) {{}}\n}}\n\nexport class Cart{base} {{\n  constructor(n: number = 1) {{{body}}}\n\n  total() {{\n    return 1;\n  }}\n}}\n"
+CART = "export class Log {{\n  constructor(n?: number) {{}}\n}}\n\nexport class Cart{base} {{\n{field}  constructor(n: number = 1) {{{body}}}\n\n  total() {{\n    return 1;\n  }}\n}}\n"
 BUILDS_A_CART = """import { Cart } from "./lib";
 
 export function gives() {
@@ -877,16 +877,24 @@ export class Shop {
 """
 
 
-@pytest.mark.parametrize("base", ["", " extends Log"], ids=["none is left", "the one of the base takes the same"])
-def test_a_constructor_of_typescript_that_goes_is_told_to_who_gives_it_something_and_to_nobody_else(tmp_path: Path, base: str) -> None:
+@pytest.mark.parametrize(
+    ("base", "field", "instead"),
+    [("", "", ""), ("", "  private n = 1;\n", ""), ("", "  n: number;\n", "  n: number = 1;\n"), (" extends Log", "", "")],
+    ids=["none is left", "a field goes with it", "a field gets its value", "the one of the base takes the same"],
+)
+def test_a_constructor_of_typescript_that_goes_is_told_to_who_gives_it_something_and_to_nobody_else(
+    tmp_path: Path, base: str, field: str, instead: str
+) -> None:
     body = " super(n); " if base else ""
-    lib = CART.format(base=base, body=body)
-    files = {"lib.ts": lib, "use.ts": BUILDS_A_CART}
-    _, report = _changed(tmp_path, files, "lib.ts", (f"  constructor(n: number = 1) {{{body}}}\n\n", ""))
+    files = {"lib.ts": CART.format(base=base, body=body, field=field), "use.ts": BUILDS_A_CART}
+    _, report = _changed(tmp_path, files, "lib.ts", (f"{field}  constructor(n: number = 1) {{{body}}}\n\n", instead))
     gone = ("will_break", "`Cart`: it has no constructor any more")
     told = ["gives", "gives_to_one_below", "constructor", "gives_by_another_name", "gives_by_its_type"]
     told += ["gives_to_one_that_is_loaded_here", "gives_to_one_in_brackets"]
-    assert _users(report) == ({} if base else dict.fromkeys(told, gone))
+    users = _users(report)
+    likely = {name for name, (tier, _) in users.items() if tier == "likely_affected"}  # who uses a class with another field, as before
+    assert bool(likely) is bool(field)
+    assert {name: said for name, said in users.items() if name not in likely} == ({} if base else dict.fromkeys(told, gone))
     assert bool(_red(report)) is (not base) and report["removed"] == []
 
 

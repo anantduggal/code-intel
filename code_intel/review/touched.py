@@ -23,7 +23,7 @@ from code_intel.review.class_fields import ChangedField, Field, FieldLines, chan
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
 from code_intel.review.file_values import VALUE_KINDS, file_values
-from code_intel.review.heads import ASKED, CONSTRUCTOR_GONE, LESS_TO_SET, NEW, Differs, Head, differs, exported_apart, head_of, is_asked_for
+from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, Differs, Head, differs, exported_apart, head_of, is_asked_for
 from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, dropped_attributes, module_level_lines, python_code, quiet_lines
 from code_intel.review.parameters import TS
@@ -198,7 +198,7 @@ def _compare(was: _File, now: _File, was_unread: bool, out: Touched, came: list[
         if modified or added or removed or implicit:
             dropped = dropped_attributes(was.defined(before), now.defined(n)) if modified and before is not None else frozenset()
             fields, only = _fields_of(was, before, removed, now, n, added) if modified and before is not None else ((), False)
-            only = only and not implicit
+            only = only and implicit <= {"constructor"}  # who builds one is asked by itself
             text = only and not fields and code is None  # a comment in a language that is judged by line
             change = "modified" if (modified and not text) or implicit else "text"
             out.symbols.append(
@@ -248,10 +248,11 @@ def _differs(was: _File, before: Node, now: _File, n: Node, implicit: Collection
     if old is None or new is None or now.root is None:
         return None
     found = differs(old, new, is_exported_apart=exported_apart(now.root, n.name))
-    more = [CONSTRUCTOR_GONE if "constructor" in implicit else "a method that Python calls by itself is gone"] if implicit else []
+    has_no_constructor = "constructor" in implicit
+    more = ["a method that Python calls by itself is gone"] if implicit and not has_no_constructor else []
     if len(was.defined(before)) > len(now.defined(n)) and _is_property(n):
         more.append(LESS_TO_SET)
-    return replace(found, what=(*found.what, *more))
+    return replace(found, what=(*found.what, *more), has_no_constructor=has_no_constructor)
 
 
 def _fields_differ(was: _File, before: Node, now: _File, n: Node, fields: tuple[ChangedField, ...]) -> dict[str, Differs]:
