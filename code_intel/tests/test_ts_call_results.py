@@ -290,7 +290,10 @@ def test_an_object_that_a_call_gets_is_what_its_type_parameter_extends(
     """``copy = register({ name: "copy", perform() {} })`` with ``T extends Action``: who asks for ``Action.name`` or ``perform`` is told of ``copy.name``."""
     code = f"{ACTION}{register}\nexport function use(a: Action) {{ const copy = register({handed}); copy.perform(1); copy.keyTest(1); return copy.name }}\n"
     links = [e for e in build_graph(tmp_path, {"a.ts": code}).iter_edges() if e.source_id == "a.ts:use:Function"]
-    assert {e.target_id.split(":")[1]: e.confidence for e in links if "." in e.target_id.split(":")[1]} == used
+    of_a_type = [
+        (name, e) for e in links if (name := e.target_id.split(":")[1]).startswith(("Action.", "Copy."))
+    ]  # not what ``use`` writes itself
+    assert {name: e.confidence for name, e in of_a_type} == used
 
 
 MAKERS = """export class Box { open() { return 1 } }
