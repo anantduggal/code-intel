@@ -131,6 +131,7 @@ WHY = {
     "pipeline/languages/python_checker.py:file": BY_NAME,
     "pipeline/package_names.py:read_named": MODULE,
     "code_intel/freshness/refresh.py:python_settings_changed": BY_NAME,
+    "code_intel/freshness/current.py:settings_that_move": BY_NAME,
     "pipeline/parser.py:_file_to_module": MODULE,
     "pipeline/unseen_uses.py:_python_files": BY_NAME,
     "pipeline/unused_imports.py:_python_files": IS_ASKED,

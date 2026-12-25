@@ -42,7 +42,7 @@ from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
 from pipeline.module_effects import ModuleEffects
 from pipeline.overrides import override_roots
-from pipeline.package_names import pyproject, read_small, table
+from pipeline.package_names import pyproject, table
 from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
@@ -1211,8 +1211,8 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
 
         cfg = configparser.ConfigParser()
         try:
-            cfg.read(setup_cfg, encoding="utf-8")
-        except (OSError, configparser.Error) as exc:
+            cfg.read_string(repo_files.read_text(repo_path, setup_cfg))
+        except (OSError, ValueError, configparser.Error) as exc:
             logger.warning("Could not read %s: %s", setup_cfg, exc)
         if cfg.has_section("options.entry_points"):
             for _group, body in cfg.items("options.entry_points"):
@@ -1683,7 +1683,7 @@ def _exports_names(repo_path: Path, project_dir: Path, inits: Iterable[Path]) ->
 def _setup_declares_scripts(repo_path: Path, project_dir: Path) -> bool:
     # setup.py too: Django declared django-admin there until 2019, then in setup.cfg; checking only setup.cfg
     # made the same project a library at some commits and an app at others (git-history oracle, 3 Django parents)
-    texts = (read_small(repo_path, project_dir / name) for name in ("setup.cfg", "setup.py"))
+    texts = (repo_files.read_small(repo_path, project_dir / name) for name in ("setup.cfg", "setup.py"))
     return any("console_scripts" in text or "gui_scripts" in text for text in texts)
 
 
