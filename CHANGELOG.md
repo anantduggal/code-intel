@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A field with the name of its type is not taken for an embedded one.** With `class Page: Item: Item`, `callers`, `impact` and `context` of
+  `Page.id` answered with the users of `Item.id` and said that `Page` has it from there. Only Go embeds, and there only a field without a name
+  of its own. Existing graphs are rebuilt once.
 - **A Python method that becomes `name = staticmethod(other)` is not gone.** `@staticmethod def default(server)` that is written as
   `def on_starting(server)` and `default = staticmethod(on_starting)` gives the class the same `default`. `review` said "`default` was renamed" and
   named whoever uses it. The same holds for `classmethod`. A function that is called in another way is told as before.
