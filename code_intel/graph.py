@@ -149,9 +149,10 @@ def _by_place(edge: Edge) -> tuple[int, int, float]:
     return line or 0, column or 0, -(edge.confidence or 0.0)
 
 
-def _by_pass(edge: Edge) -> tuple[bool, bool]:
-    """In the order in which a build finds them: what the file says, what is used on a value, what a call may run besides."""
-    return is_derived(edge), edge.metadata.get("resolution_tier") != USED_ON_VALUE
+def _by_pass(edge: Edge) -> tuple[bool, bool, bool]:
+    """In the order in which a build finds them: what the file says, what is used on a value, what a call may run besides. Of what the file says
+    a place that names the symbol goes first: one that reads a value made with it (``by_another``) says nothing of how the symbol is used."""
+    return is_derived(edge), edge.metadata.get("resolution_tier") != USED_ON_VALUE, "by_another" in edge.metadata
 
 
 def _each_call(kept: Edge, joined: list[Edge]) -> list[list[Any]]:
