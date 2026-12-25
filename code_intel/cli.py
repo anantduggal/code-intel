@@ -40,9 +40,20 @@ from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.for_others import for_others
 from code_intel.freshness.ask import OVERTAKEN, leaving_a_note, up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
+from code_intel.freshness.made_here import MadeHere, digests_of
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
-from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
+from code_intel.freshness.revisions import (
+    DATABASE,
+    BuildLocked,
+    LinkedState,
+    Revision,
+    RevisionStore,
+    clone_or_copy,
+    graph_dir,
+    resolve_graph,
+    state_of,
+)
 from code_intel.freshness.status import record_update
 from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before, read_hidden
 from code_intel.graph import KnowledgeGraph
@@ -354,28 +365,40 @@ def _publish_build(
             if _is_another(before, in_place_of):
                 sys.exit(OVERTAKEN)
             queryable = BuildManifest.load(before) if before else None
+            # A graph can have come with a branch, and `code-intel pr` would say what that branch wants. Or somebody made it who may not write in
+            # the git folder, as a program in a sandbox: then the last one that is noted lies beside it. Else nothing of it is taken.
+            made_here, start = MadeHere(repo_path), before
+            of_our_own = made_here.files_of(before) if before is not None else []
+            if of_our_own is None and made_here.can_note():
+                start = made_here.newest_of(store.reuse_order())
+                of_our_own = made_here.files_of(start) if start is not None else []
+                if verbose:
+                    click.echo("  The stored graph was not made here")
             # An incremental build patches a private copy of the current database (GraphStore.update).
-            staging = store.stage(seed_from=before, seed_db=incremental)
+            staging = store.stage(seed_from=start, seed_db=incremental, only=of_our_own)
             try:
+                if before is not None and start is not before:  # it is not of our own, and these say nothing of the code
+                    _hand_on_what_costs(before, staging)
                 texts_before = _written_at(staging / TEXTS_FILE)
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language, for_a_question,
                     files if before == looked_at else None,  # else another build was waited for
-                    made_from=before,
                 )
                 sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
                 options.save(staging)
                 if _written_at(staging / TEXTS_FILE) != texts_before:
                     _send_texts(repo_path, staging, verbose)
+                written = digests_of(staging) if of_our_own is not None else {}
                 revision = store.publish(staging, sha)
+                made_here.note_build(revision.rev, written)
             except BaseException:
                 store.discard(staging)
                 raise
             record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
                           incremental=went_incremental, update=before is not None, committed=history.committed if history else None,
                           new_commit=queryable is None or queryable.be_commit_sha != revision.sha)
-            store.gc()
+            store.gc(spare=None if written else made_here.newest_of(store.reuse_order()))
     except BuildLocked as exc:
         _fail(f"{exc}.", "try again when it finishes", code=3)
     except LinkedState as exc:
@@ -384,14 +407,15 @@ def _publish_build(
     return ("incremental" if went_incremental else "full"), revision
 
 
-def _is_in_git(graph: Path | None, repo_path: Path, scan: ScanContext) -> bool:
-    """Whether git holds a file of the stored graph that an update started from. What the update makes of it git does not hold, and a review
-    would take that for a graph of this user's own (``review/snapshot.py``, ``_comes_with_the_code``)."""
-    if graph is None:
-        return False
-    names = {place.relative_to(top).as_posix().casefold() for place in (graph.absolute(), graph.resolve())
-             for top in (repo_path.absolute(), repo_path.resolve()) if place.is_relative_to(top)}
-    return any(name.casefold().startswith(f"{folder}/") for name in scan.scanner.files(repo_path) for folder in names)
+def _hand_on_what_costs(graph: Path, staging: Path) -> None:
+    """The vectors and the answers of services that a build kept, by the names that it gives them: a service is paid for each again. A search
+    can rank otherwise by them; no link of the code comes from them."""
+    from code_intel.intent.models import ENRICHMENT_STATE_FILE  # both only where they are needed: a question waits for each import
+    from search.local_embed import CACHE_FILE
+
+    for name in (*embeddings.CACHE_FILES, CACHE_FILE, ENRICHMENT_STATE_FILE):
+        if (graph / name).is_file() and not (graph / name).is_symlink() and not (staging / name).exists():
+            clone_or_copy(graph / name, staging / name)
 
 
 def _is_another(graph: Path | None, in_place_of: str | None) -> bool:
@@ -478,10 +502,8 @@ def _build_into(
     no_language: tuple[str, ...] = (),
     for_a_question: bool = False,
     files: Scanner | None = None,
-    made_from: Path | None = None,
 ) -> tuple[bool, BuildHistory | None]:
-    """Build in staging, of which the files are a copy of those of the graph ``made_from``. Return whether the build was incremental and the
-    history it observed."""
+    """Build in staging. Return whether the build was incremental and the history it observed."""
     repo_path = Path(repo).resolve()
     from code_intel.repo_config import ConfigError
     from pipeline.languages import load_plugins
@@ -547,9 +569,6 @@ def _build_into(
                 _log_inc(f"{fallback.reason} -- falling back to full build")
                 said = fallback.said
             incremental_succeeded = fallback is None
-            if incremental_succeeded and _is_in_git(made_from, repo_path, scan):
-                _log_inc("Git holds the stored graph, so whoever wrote the branch can have changed it -- falling back to full build")
-                incremental_succeeded = False
         except Exception as exc:
             click.echo(printable(f"  Incremental build failed ({exc}), falling back to full build"))
 

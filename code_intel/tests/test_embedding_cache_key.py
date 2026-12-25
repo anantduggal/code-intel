@@ -51,5 +51,36 @@ def test_a_cache_from_before_keys_counts_as_the_old_default(tmp_path, embedded):
     assert embedded == [len(TEXTS)] * 2
 
 
+@pytest.mark.parametrize("name", embeddings.CACHE_FILES)
+@pytest.mark.parametrize("content", [b"", b"[1, 2", b"3"], ids=["empty", "cut off", "something else"])
+def test_a_damaged_cache_is_none(tmp_path, embedded, monkeypatch, name: str, content: bytes) -> None:
+    """Else no later build has an index until somebody finds the file."""
+    monkeypatch.setattr(embeddings, "_init_genai_client", object)
+    build_embedding_index(TEXTS, cache_dir=tmp_path)
+    (tmp_path / name).write_bytes(content)
+    for _ in range(2):  # the first leaves a good one
+        build_embedding_index(TEXTS, cache_dir=tmp_path)
+    assert embedded == [len(TEXTS)] * 2
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        np.zeros((len(TEXTS), 3), np.float32),
+        np.zeros(embeddings.EMBEDDING_DIM, np.float32),
+        np.zeros((1, embeddings.EMBEDDING_DIM), np.float32),
+        np.full((len(TEXTS), embeddings.EMBEDDING_DIM), "no number"),
+        np.full((len(TEXTS), embeddings.EMBEDDING_DIM), np.nan, np.float32),
+    ],
+    ids=["another width", "one row of numbers", "rows are missing", "words", "no numbers"],
+)
+def test_a_cache_that_holds_something_else_is_none(tmp_path, embedded, monkeypatch, matrix: np.ndarray) -> None:
+    monkeypatch.setattr(embeddings, "_init_genai_client", object)
+    build_embedding_index(TEXTS, cache_dir=tmp_path)
+    np.save(tmp_path / "embedding_cache_matrix.npy", matrix)
+    index = [build_embedding_index(TEXTS, cache_dir=tmp_path) for _ in range(2)][-1]  # the first leaves a good one
+    assert embedded == [len(TEXTS)] * 2 and index.matrix.shape == (len(TEXTS), embeddings.EMBEDDING_DIM)
+
+
 def test_default_key_names_model_and_dimension():
     assert default_cache_key() == f"{embeddings.MODEL}:{embeddings.EMBEDDING_DIM}"

@@ -7,6 +7,7 @@ and it counts every text it is asked to embed.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sys
 from pathlib import Path
@@ -102,6 +103,56 @@ def test_another_model_or_dimension_embeds_everything_again(shop):
     assert len(other._model.embedded) == len(embeddable_ids(graph))
     with np.load(index_dir / CACHE_FILE) as data:
         assert str(data["key"]) == other.key
+
+
+def _zipped(**arrays: object) -> bytes:
+    file = io.BytesIO()
+    np.savez(file, **{name: np.array(array) for name, array in arrays.items()})
+    return file.getvalue()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"PK\x03\x04 and no more",
+        b"vectors",
+        _zipped(key=_embedder().key),
+        _zipped(key=_embedder().key, ids=["a", "b"], hashes=["1"], vectors=np.zeros((1, DIM), np.float32)),
+        _zipped(key=_embedder().key, ids=["a"], hashes=["1"], vectors=np.zeros((1, 3), np.float32)),
+    ],
+    ids=["empty", "a broken zip", "no zip", "a part is missing", "rows are missing", "another width"],
+)
+def test_a_damaged_cache_is_none(shop, content: bytes) -> None:
+    """It only saves work: the build goes on, and leaves a good one."""
+    root, index_dir, graph = shop
+    first, again, last = _embedder(), _embedder(), _embedder()
+    _index(root, graph, index_dir, first)
+    (index_dir / CACHE_FILE).write_bytes(content)
+    _index(root, graph, index_dir, again)
+    assert again._model.embedded == first._model.embedded != []
+    _index(root, graph, index_dir, last)
+    assert last._model.embedded == []
+
+
+@pytest.mark.parametrize(
+    "spoiled",
+    [lambda v: np.full(v.shape, "no number"), lambda v: np.full_like(v, np.nan), lambda v: v[:, :3], lambda v: v[:1], lambda v: v[0]],
+    ids=["words", "no numbers", "another width", "rows are missing", "one row of numbers"],
+)
+def test_a_cache_of_the_same_symbols_that_holds_something_else_is_none(shop, spoiled) -> None:
+    root, index_dir, graph = shop
+    first, again, last = _embedder(), _embedder(), _embedder()
+    _index(root, graph, index_dir, first)
+    with np.load(index_dir / CACHE_FILE) as data:
+        good = {name: data[name] for name in data.files}
+    (index_dir / CACHE_FILE).write_bytes(_zipped(**{**good, "vectors": spoiled(good["vectors"])}))
+    _index(root, graph, index_dir, again)
+    assert again._model.embedded == first._model.embedded != []
+    _index(root, graph, index_dir, last)
+    assert last._model.embedded == []
+    with np.load(index_dir / CACHE_FILE) as data:
+        assert np.array_equal(data["vectors"], good["vectors"])
 
 
 def test_semantic_search_uses_the_index_model_only(shop):

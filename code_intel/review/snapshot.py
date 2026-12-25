@@ -33,6 +33,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple, Self
 
+from code_intel.freshness.made_here import MadeHere, digest_of
 from code_intel.freshness.revisions import STATE_DIR, LinkedState, make_state_dir
 from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
@@ -414,17 +415,22 @@ _KEPT_GRAPH = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{12}\.pickle")
 _OLD_WRITER = re.compile(r"tmp[a-z0-9_]{8}")  # the folder of a writer before it had the lock of a :class:`ScratchDir`
 
 
+REVIEW_CACHE = "review-cache"
+
+
 def review_cache(repo: Path) -> Path:
     """The folder in a project that its reviews keep graphs in. This one has a limit; one that a caller names is the caller's."""
-    return repo / STATE_DIR / "review-cache"
+    return repo / STATE_DIR / REVIEW_CACHE
 
 
-def _comes_with_the_code(repo: Path) -> bool:
-    """Whether git holds anything of the folder that the graphs are kept in, or the folder itself as a link or another repository. Then who
-    wrote the code under review can have written the graphs, and one without a link would hide what the change breaks. By the name alone, not
-    by where it leads, and in any letters: a disk can take ``.Code-Intel`` for the same folder."""
-    held = str(git(repo, "ls-files", "-z", check=False)).split("\0")
-    return any(name.partition("/")[0].casefold() == STATE_DIR for name in held)
+def _notes_for(repo: Path, cache: Path | None) -> MadeHere | None:
+    """What says which graphs in *cache* were made here. None for a folder that the caller names: what lies there is the caller's word. By how
+    the folder is called, not by where it leads: a branch can bring a link."""
+    if cache is None:
+        return None
+    place = Path(os.path.abspath(cache))
+    in_the_project = place.name == REVIEW_CACHE and place.parent.name == STATE_DIR and place.parent.parent.resolve() == repo.resolve()
+    return MadeHere(repo) if in_the_project or _has_a_limit(repo, cache) else None
 
 
 def _has_a_limit(repo: Path, cache: Path) -> bool:
@@ -492,9 +498,6 @@ class SnapshotBuilder:
     def __init__(self, repo: Path, cache_dir: Path | None = None, log: Callable[[str], None] = lambda _m: None):
         self.repo = repo.resolve()
         self.log = log
-        if cache_dir is not None and _comes_with_the_code(self.repo):
-            log(f"No graph kept in {OWN_DIR} is used: git holds files of that folder")
-            cache_dir = None
         self.cache_dir = cache_dir
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
         self._used: set[str] = set()  # graphs in the cache
@@ -515,7 +518,8 @@ class SnapshotBuilder:
             hidden = hidden_files(self.repo)
             root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
             # what differs is asked last: what somebody saves meanwhile differs, too
-            starts = _starts(self._start(seed, WORKTREE), self.repo, WORKTREE, self.cache_dir, self._version, root, files)
+            starts = _starts(self._start(seed, WORKTREE), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
+                             _notes_for(self.repo, self.cache_dir), _refusing(self.log))
             graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log)
             return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
@@ -609,13 +613,18 @@ def _quiet(_message: str) -> None:
     pass
 
 
+def _refusing(log: Callable[[str], None]) -> Callable[[str], None]:
+    return lambda name: log(f"Not used, for it was not made here: {name}")
+
+
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
                 log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> Side:
     """One commit of *repo*: its files, its graph (read from *cache_dir*, or built from its files, which are extracted into *root*
     then) and the seconds that took. A module function, so a worker process can run it for one side of a review."""
     t = time.perf_counter()
     path = cache_dir / f"{tree_id(repo, sha)}-{version}.pickle" if cache_dir is not None else None
-    kept, held = _load(path, repo) if path is not None else None, _held(repo, sha)
+    notes, refuse = _notes_for(repo, cache_dir), _refusing(log)
+    kept, held = _load(path, repo, notes, refuse) if path is not None else None, _held(repo, sha)
     if kept is not None:
         log(f"Review graph cache hit for {sha[:12]}")
         if kept.files is not None:
@@ -627,20 +636,26 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         written = extract(repo, sha, root)
     files = [f for f in held if (root / f).is_file()]  # no link, and no commit of another repository
     if kept is None:
-        graph, asked = _derive(repo, sha, root, files, _starts(seed, repo, sha, cache_dir, version, root, files), log)
+        graph, asked = _derive(repo, sha, root, files, _starts(seed, repo, sha, cache_dir, version, root, files, notes, refuse), log)
         as_held = files if all(written.get(f) == held[f] for f in files) else None
         kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
         if path is not None and not graph.unanswered and all(written.values()):  # else the next review asks again
-            _keep(kept, path)
+            _keep(kept, path, notes)
     refused = [path for path, content in written.items() if not content]
     return Side(
         kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "", refused
     )
 
 
-def _load(path: Path, repo: Path) -> _Kept | None:
+def _load(path: Path, repo: Path, notes: MadeHere | None = None, refuse: Callable[[str], None] = _quiet) -> _Kept | None:
+    """The graph that is kept at *path*. One that ``notes`` do not hold is not opened, and ``refuse`` hears its name."""
     try:
         with path.open("rb") as f:
+            if notes is not None:
+                if not notes.holds(path.name, digest_of(f)):
+                    refuse(path.name)
+                    return None
+                f.seek(0)
             kept = _Kept(*GraphReader(f).load())
         # one of another form ends here; notes that do not come back as they are would say that nothing was asked for
         as_we_write_them = RepoReads.from_json(kept.asked).to_json() == kept.asked
@@ -672,15 +687,17 @@ def _last_used(graph: Path) -> float:
     return 0.0
 
 
-def _starts(seed: _Seed | None, repo: Path, sha: str, cache: Path | None, version: str, root: Path, files: list[str]) -> Iterator[_Seed]:
+def _starts(seed: _Seed | None, repo: Path, sha: str, cache: Path | None, version: str, root: Path, files: list[str],
+            notes: MadeHere | None, refuse: Callable[[str], None]) -> Iterator[_Seed]:
     """What the graph can start from: the other side of the review, and where no update leads from that, the nearest that is kept."""
     if seed is not None:
         yield seed
-    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files)) is not None:
+    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files, notes, refuse)) is not None:
         yield near
 
 
-def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str]) -> _Seed | None:
+def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str], notes: MadeHere | None,
+             refuse: Callable[[str], None]) -> _Seed | None:
     """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
     of: an update goes in any direction."""
     from code_intel.review.built import kept_builds
@@ -689,17 +706,17 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files:
     for path in sorted(cache.glob(f"*-{version}.pickle"), key=_last_used, reverse=True):  # of two that are as near, the one used last
         tree = path.name.split("-", 1)[0]
         with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
-            found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo), True))
-    if _has_a_limit(repo, cache):
-        found += ((*each, False) for each in kept_builds(cache.parent, root, files))
+            found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo, notes, refuse), True))
+    if notes is not None and _has_a_limit(repo, cache):
+        found += ((*each, False) for each in kept_builds(cache.parent, root, files, notes, refuse))
     for name, differ, load, judged in sorted(found, key=lambda each: len(each[1])):
         if (start := load()) is not None:
             return _Seed(name, *start, differ, judged)
     return None
 
 
-def _loaded(path: Path, repo: Path) -> tuple[KnowledgeGraph, RepoReads] | None:
-    kept = _load(path, repo)
+def _loaded(path: Path, repo: Path, notes: MadeHere | None, refuse: Callable[[str], None]) -> tuple[KnowledgeGraph, RepoReads] | None:
+    kept = _load(path, repo, notes, refuse)
     return (kept.graph, RepoReads.from_json(kept.asked)) if kept is not None else None
 
 
@@ -729,7 +746,7 @@ def _derive(repo: Path, sha: str, root: Path, files: list[str], seeds: Iterable[
     return build_graph(root, files, log), noted().notes()
 
 
-def _keep(kept: _Kept, path: Path) -> None:
+def _keep(kept: _Kept, path: Path, notes: MadeHere | None = None) -> None:
     try:
         make_state_dir(path.parent.parent)
         path.parent.mkdir(exist_ok=True)
@@ -739,6 +756,8 @@ def _keep(kept: _Kept, path: Path) -> None:
             tmp = scratch.path / "graph"
             with tmp.open("wb") as f:
                 pickle.dump(tuple(kept), f, protocol=5)
+            if notes is not None:
+                notes.note(path.name, digest_of(tmp))
             tmp.replace(path)
         finally:
             scratch.remove()

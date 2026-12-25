@@ -41,7 +41,7 @@ import stat
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -299,15 +299,20 @@ class RevisionStore:
 
     # -- writing ------------------------------------------------------------
 
-    def stage(self, seed_from: Path | None = None, seed_db: bool = False) -> Path:
-        """Create a staging directory, seeded with the previous state's files.
+    def stage(self, seed_from: Path | None = None, seed_db: bool = False, only: Iterable[str] | None = None) -> Path:
+        """Create a staging directory, seeded with the previous state's files: all, or ``only`` these, by their names in the folder.
 
         The database is copied only with ``seed_db`` (incremental builds patch it; a full build writes a new one).
         """
         make_state_dir(self.graphs, ours=not _keeps_itself_out(self.state_dir, self._ours))  # a build reads what git does not ignore
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
-        if seed_from is not None and seed_from.is_dir():
+        if seed_from is not None and only is not None:
+            for name in only:
+                if seed_db or name != DATABASE:
+                    (staging / name).parent.mkdir(parents=True, exist_ok=True)
+                    clone_or_copy(seed_from / name, staging / name)
+        elif seed_from is not None and seed_from.is_dir():
             _seed(seed_from, staging, seed_db)
         return staging
 
@@ -337,8 +342,8 @@ class RevisionStore:
     def discard(staging: Path) -> None:
         shutil.rmtree(staging, ignore_errors=True)
 
-    def gc(self, keep: int = DEFAULT_KEEP) -> list[str]:
-        """Delete all but the newest ``keep`` revisions (never CURRENT) and leftover staging dirs, and nothing else.
+    def gc(self, keep: int = DEFAULT_KEEP, spare: Path | None = None) -> list[str]:
+        """Delete all but the newest ``keep`` revisions (never CURRENT, nor ``spare``) and leftover staging dirs, and nothing else.
 
         Call it while holding the build lock, so any staging directory is from a
         crashed build. A revision that cannot be deleted (e.g. a reader has it open
@@ -347,7 +352,8 @@ class RevisionStore:
         removed: list[str] = []
         cur = self.current()
         names = self.revisions()
-        doomed = [n for n in names[: max(0, len(names) - keep)] if not (cur and n == cur.rev) and not _waits_for_its_own(self.graphs / n)]
+        stay = {cur.rev if cur else "", spare.name if spare is not None else ""}
+        doomed = [n for n in names[: max(0, len(names) - keep)] if n not in stay and not _waits_for_its_own(self.graphs / n)]
         if self.graphs.is_dir():
             doomed += [p.name for p in self.graphs.iterdir() if _STAGING_NAME.fullmatch(p.name)]
         folders = [self.graphs / name for name in doomed]
