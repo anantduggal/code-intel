@@ -729,6 +729,46 @@ FROM_A_BASE = {
         "from lib import Cart\n\n\ndef reads():\n    return Cart().log()\n",
         {},
     ),
+    "the first of the bases has another name in the text": (
+        "class A:\n    def log(self): ...\n\n\nclass C:\n    def log(self, n): ...\n\n\nFirst = A\n\n\nclass Cart({}):\n    {}\n".format(
+            "First, C", "def log(self): ..."
+        ),
+        ("class Cart(First, C):\n    def log(self): ...\n", "class Cart(First, C): ...\n"),
+        "from lib import Cart\n\n\ndef reads():\n    return Cart().log()\n",
+        {},
+    ),
+    "another base comes before the first": (
+        "class A:\n    def log(self): ...\n\n\nclass C:\n    def log(self, n): ...\n\n\nFirst = A\n\n\nclass Cart({}):\n    {}\n".format(
+            "First", "def own(self): ..."
+        ),
+        ("Cart(First)", "Cart(C, First)"),
+        "from lib import Cart\n\n\ndef reads():\n    return Cart().log()\n",
+        {"reads": ("will_break", "`Cart.log`: `C.log` answers now: missing required argument 'n'")},
+    ),
+    "another base comes behind the first": (
+        "class A:\n    def log(self): ...\n\n\nclass C:\n    def log(self, n): ...\n\n\nFirst = A\n\n\nclass Cart({}):\n    {}\n".format(
+            "First", "def own(self): ..."
+        ),
+        ("Cart(First)", "Cart(First, C)"),
+        "from lib import Cart\n\n\ndef reads():\n    return Cart().log()\n",
+        {"reads": ("may_not_fit", "`Cart`: its base classes changed")},
+    ),
+    "two bases change places": (
+        "class A:\n    def log(self): ...\n\n\nclass C:\n    def log(self, n): ...\n\n\nFirst = A\n\n\nclass Cart({}):\n    {}\n".format(
+            "A, C", "def own(self): ..."
+        ),
+        ("Cart(A, C)", "Cart(C, A)"),
+        "from lib import Cart\n\n\ndef reads():\n    return Cart().log()\n",
+        {"reads": ("will_break", "`Cart.log`: `C.log` answers now: missing required argument 'n'")},
+    ),
+    "two bases change places, and it has one of its own": (
+        "class A:\n    def log(self): ...\n\n\nclass C:\n    def log(self, n): ...\n\n\nFirst = A\n\n\nclass Cart({}):\n    {}\n".format(
+            "A, C", "def log(self): ..."
+        ),
+        ("Cart(A, C)", "Cart(C, A)"),
+        "from lib import Cart\n\n\ndef reads():\n    return Cart().log()\n",
+        {"reads": ("may_not_fit", "`Cart`: its base classes changed")},
+    ),
     "a method goes, and the one of the base takes the same": (
         "class Log:\n    def total(self): ...\n\n\nclass Cart(Log):\n    def total(self): ...\n",
         ("class Cart(Log):\n    def total(self): ...\n", "class Cart(Log): ...\n"),

@@ -15,7 +15,7 @@ from typing import Any, NamedTuple
 
 from code_intel.advanced.graphview import as_view
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import among
+from code_intel.db import LINKS, among
 from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Node
 from code_intel.review.heads import DECORATORS, _declaration, bases_of
@@ -63,29 +63,32 @@ class Bases:
         self._built: dict[str, Built] = {}
 
     def lost(self, one: TouchedSymbol) -> dict[str, tuple[Node, str]]:
-        """The names that the type had from a base that is none of it any more, where nothing answers to them now, or a method that takes something
-        else: each as a member of the type itself, with the name of that base. Its constructor is not among them (:meth:`built`)."""
+        """The names that the type had from above, where nothing answers to them now, or a method that takes something else, since a base went, came
+        or has another place: each as a member of the type itself, with the name of the base if that is none of it any more. Its constructor is not
+        among them (:meth:`built`)."""
         if one.node.id not in self._lost:
             self._lost[one.node.id] = dict(self._lost_by(one))
         return self._lost[one.node.id]
 
     def _lost_by(self, one: TouchedSymbol) -> Iterator[tuple[str, tuple[Node, str]]]:
-        if one.differs is None or not one.differs.bases_gone:
+        if one.differs is None or not one.differs.bases_were:
             return
-        now, seen = self._members(self._line(one.node.id)), set[str]()
-        prefix = one.node.id.rpartition(":")[0]
-        for base in one.differs.bases_gone:
-            for name, (id_, kind) in self._members(self._above(one, [base])).items():
-                if name in seen or is_dunder(name) or name in constructors_of(one.node):
-                    continue
-                seen.add(name)
-                was = self._node(id_)
-                there = self._node(now[name][0]) if name in now else None
-                if was is None or (there is not None and (there.kind != NodeKind.METHOD or there.parameters == was.parameters)):
-                    continue
-                line = (one.before or one.node).start_line
-                more = {"decorators": was.decorators, "parameters": was.parameters, "metadata": one.node.metadata}
-                yield name, (Node(f"{prefix}.{name}:{kind}", name, NodeKind(kind), one.node.file_path, line, **more), base)
+        now, own = self._members(self._line(one.node.id)), self._members([one.node.id])
+        prefix, before = (n.id.rpartition(":")[0] for n in (one.node, one.before or one.node))
+        gone = {n.id.rpartition(":")[0] for n in self.gone}
+        above = {base: self._above(one, [base]) for base in one.differs.bases_gone}
+        for name, (id_, kind) in self._members(self._above_before(one)).items():
+            if is_dunder(name) or name in constructors_of(one.node) or name in own or f"{before}.{name}" in gone:
+                continue  # it had one of its own, or has one now, which is told by itself
+            was = self._node(id_)
+            there = self._node(now[name][0]) if name in now else None
+            if was is None or (there is not None and (there.kind != NodeKind.METHOD or there.parameters == was.parameters)):
+                continue
+            of = f"{id_.rpartition(':')[0].rpartition('.')[0]}:"
+            base = next((base for base, types in above.items() if any(each.startswith(of) for each in types)), "")
+            line = (one.before or one.node).start_line
+            more = {"decorators": was.decorators, "parameters": was.parameters, "metadata": one.node.metadata}
+            yield name, (Node(f"{prefix}.{name}:{kind}", name, NodeKind(kind), one.node.file_path, line, **more), base)
 
     def answers(self, type_: str, names: list[str] | tuple[str, ...]) -> Node | None:
         """What the first of these names that a type has, itself or from above, finds there now."""
@@ -108,10 +111,9 @@ class Bases:
         before = (one.before or one.node).id.rpartition(":")[0]
         gone = {n.id: n for n in self.gone}
         own = next((gone[id_] for name in names if (id_ := f"{before}.{name}:{NodeKind.METHOD}") in gone), None)
-        if own is None and not (one.differs.is_new or one.differs.bases_gone or one.differs.bases_new or DECORATORS in one.differs.what):
+        if own is None and not (one.differs.is_new or one.differs.bases_were or DECORATORS in one.differs.what):
             return Built(now, now, True, True)
-        came = set(self._above(one, one.differs.bases_new))
-        above = [*self._above(one, one.differs.bases_gone), *(each for each in self._line(one.node.id) if each not in came)]
+        above = self._above_before(one)
         was = own or self._first(above, names)
         if not is_python(one.node):
             is_found = all(self._named(one, base) for base in one.differs.bases_gone)
@@ -130,6 +132,19 @@ class Bases:
     def _above(self, one: TouchedSymbol, bases: Iterable[str]) -> list[str]:
         """The types of these names, and all above them."""
         return [above for base in bases for each in self._named(one, base) for above in self._line(each)]
+
+    def _above_before(self, one: TouchedSymbol) -> list[str]:
+        """The types that were above it, in the order in which a name was looked up. A base that the text calls otherwise is known by its place, where
+        it is one still."""
+        if one.differs is None or not one.differs.bases_were:
+            return self._line(one.node.id)[1:]
+        written = [name.partition("[")[0].strip().rpartition(".")[2] for name in (one.node.metadata or {}).get("base_classes", ())]
+        now: dict[str, list[str]] = {}
+        for base, place in self._bases_of(one.node.id).items():
+            if place < len(written):
+                now.setdefault(written[place], []).append(base)
+        were = [each for name in one.differs.bases_were for each in now.get(name) or self._named(one, name)]
+        return _merged(one.node.id, were, [self._line(each) for each in were])[0][1:] if were else []
 
     def _is_known(self, type_: str) -> bool:
         """Whether each base of the type is one of the project, and no decorator can write a constructor for it."""
@@ -167,13 +182,14 @@ class Bases:
         """The type and those above it, in the order in which a name is looked up (https://docs.python.org/3/howto/mro.html)."""
         if type_ not in self._lines:
             self._lines[type_] = [type_]  # where the bases lead back to it
-            bases = list(dict.fromkeys(base for _, base in as_view(self.adapter).bases([type_])))
-            if len(bases) > 1:
-                said = self._said_by(type_)
-                bases.sort(key=lambda base: said.index(name) if (name := _called(base)) in said else len(said))
-            if bases:
+            if bases := list(self._bases_of(type_)):
                 self._lines[type_] = _merged(type_, bases, [self._line(base) for base in bases])[0]
         return self._lines[type_]
+
+    def _bases_of(self, type_: str) -> dict[str, int]:
+        """The bases of a type that the graph has, in their order, each with its place in the declaration."""
+        rows = self.adapter.query(f"SELECT b.id, r.metadata FROM {LINKS} WHERE a.id = :id AND r.type = 'EXTENDS'", {"id": type_})
+        return dict(sorted(((base, json.loads(more or "{}").get("place", 0)) for base, more in rows), key=lambda one: one[1]))
 
     def _said_by(self, type_: str) -> list[str]:
         """The bases that stand in the declaration of a type, in their order."""
@@ -265,8 +281,8 @@ def _module(path: str) -> str:
 
 
 class Lost(NamedTuple):
-    """The members that types of Python lost with a base, each as one of the type itself, and the name of that base by the member's id. Who still
-    uses them the search for what a diff removed finds (``review/removed_uses.py``)."""
+    """The members that types of Python lost with a base, each as one of the type itself, and the name of that base by the member's id, or "" where
+    another base answers and none is gone. Who still uses them the search for what a diff removed finds (``review/removed_uses.py``)."""
 
     nodes: list[Node]
     base_of: dict[str, str]

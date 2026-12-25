@@ -77,6 +77,7 @@ class Differs:
     is_asked: bool = False
     bases_gone: tuple[str, ...] = ()
     bases_new: tuple[str, ...] = ()
+    bases_were: tuple[str, ...] = ()  # all of them, in their order, where one went, came or has another place
 
 
 NEW = Differs((IS_NEW,), is_new=True)
@@ -167,7 +168,15 @@ def differs(before: Head, after: Head, *, is_exported_apart: bool) -> Differs:
     if before.is_generator != after.is_generator:
         what.append("it is a generator now" if after.is_generator else "it is no generator any more")
     gone_bases, new_bases = (tuple(b for b in one.bases if b not in other.bases) for one, other in ((before, after), (after, before)))
-    return Differs(tuple(what), has_other, closed_to, is_only_closed, bases_gone=gone_bases, bases_new=new_bases)
+    return Differs(
+        tuple(what),
+        has_other,
+        closed_to,
+        is_only_closed,
+        bases_gone=gone_bases,
+        bases_new=new_bases,
+        bases_were=before.bases if before.bases != after.bases else (),
+    )
 
 
 def _is_opened(was: Collection[str], now: Collection[str], gone: Collection[str], new: Collection[str]) -> bool:

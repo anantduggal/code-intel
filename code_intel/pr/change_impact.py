@@ -117,7 +117,9 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
         row = {k: v for k, v in user.items() if k != "uses"}
         for gone, sure in sorted(user["uses"].items()):
             base = change.from_base.get(gone)
-            why = f"it came from `{base}`, which is no base of it any more" if base is not None else "it is gone"
+            why = "it is gone" if base is None else "another of its bases answers now"
+            if base:
+                why = f"it came from `{base}`, which is no base of it any more"
             tier, is_open = _classify_tier(sure, sure), False
             if tier == _TIER_USES_IT:
                 tier = _TIER_WILL_BREAK
