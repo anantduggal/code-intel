@@ -1957,7 +1957,8 @@ class TsCallTracer:
         update leaves as it is gets walked for its other names; its own links are in the graph already."""
         m = self.module(key[0]) if key[0] not in self.walked else None
         if m is not None:
-            (reads, self.reads), (given, self.given) = (self.reads, defaultdict(list)), (self.given, Given(self))
+            reads, given = self.reads, self.given
+            self.reads, self.given = defaultdict(list), Given(self)
             self._walk(m)
             self.reads, self.given = reads, given
         return self.built.get(key, [])

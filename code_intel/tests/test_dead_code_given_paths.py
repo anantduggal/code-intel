@@ -1,6 +1,7 @@
 """What a package loads from a path that the project gives it is used, though no code of the project calls it (pipeline/handed_over.py)."""
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -369,7 +370,7 @@ BEGINS = {
 MIGRATION = "export function up() { return 1 }\n"
 
 
-def _in_use(tmp_path: Path, files: dict[str, str], *edits: dict[str, str | None]) -> list[str]:
+def _in_use(tmp_path: Path, files: dict[str, str], *edits: Mapping[str, str | None]) -> list[str]:
     """Why the migration is in use at first and after each edit (None: the file goes), by an update that leaves what a whole build does."""
     repo, updated = Repo(tmp_path / "repo"), tmp_path / "updated" / "graph.db"
     rest = {
