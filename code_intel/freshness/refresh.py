@@ -33,7 +33,7 @@ from code_intel.profiling import no_op, stage
 from code_intel.skills.words import Directory, renew
 from pipeline import checker, ts_shown
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
-from pipeline.build import language_phases, legacy_plans
+from pipeline.build import RepoPlan, language_phases, legacy_plans
 from pipeline.call_tracer import is_derived_again, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
@@ -133,12 +133,13 @@ class _Work(SourceState):
 @dataclass(frozen=True)
 class DoneWhole:
     """The languages whose phases an update runs again as a build does, by id, and all their files, before and now; of these,
-    the ``changed`` ones. ``told``: another file changed that their phases asked for (``go.mod``)."""
+    the ``changed`` ones. ``told``: those of them that get nothing of the last build, for another file changed that their phases asked
+    for (``Cargo.toml``), and nothing says that they ask it again (``asks_settings_again``)."""
 
     languages: frozenset[str] = frozenset()
     files: frozenset[str] = frozenset()
     changed: ChangedFileSet = field(default_factory=ChangedFileSet)
-    told: bool = False
+    told: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -330,7 +331,7 @@ def _update_sources(
         moved = _moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
         typescript = _ts_importers(work.graph, changes, moved, ts_root if ts_real_paths else None)
         changes = replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *(moved - changes.fe_paths)})))
-    before = _stored_part(work.graph, changes.whole) if changes.whole.files and not changes.whole.told else None
+    before = _stored_part(work.graph, changes.whole) if changes.whole.files and changes.whole.told != changes.whole.languages else None
     cascade = _invalidate(work, changes, typescript, repo_path, log)
     _reparse(work, changes, before, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
@@ -509,12 +510,14 @@ def done_whole(
     told = {p.id for p in plugins if any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))}
     hit = told | {p.id for p in plugins if any(is_of(p, path) for path in paths)}
     again = [p for p in plugins if p.id in hit or not hit.isdisjoint(p.shares_code_with)]
+    unasked = told - {p.id for p in plugins if p.asks_settings_again}
+    over = frozenset(p.id for p in again if p.id in unasked or not unasked.isdisjoint(p.shares_code_with))
 
     def theirs(some: Iterable[str]) -> list[str]:
         return [path for path in some if any(is_of(p, path) for p in again)]
 
     ones = ChangedFileSet(added=theirs(changed.added), modified=theirs(changed.modified), removed=theirs(changed.removed))
-    return DoneWhole(frozenset(p.id for p in again), frozenset(theirs(files | paths)), ones, bool(told))
+    return DoneWhole(frozenset(p.id for p in again), frozenset(theirs(files | paths)), ones, over)
 
 
 def by_language(changed: ChangedFileSet, programs: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet]:
@@ -883,8 +886,10 @@ def _redo_whole(
     [plan] = legacy_plans(
         repo_path, None, load_plugins(), disabled=set(disabled), scan=scan, log=log, root_languages=sorted(whole.languages)
     )
-    plan.ctx.changed, plan.ctx.before = None if whole.told else whole.changed, before
-    built = language_phases([plan], walk_root=lambda _plan: walk)
+    anew = replace(plan, plugins=[p for p in plan.plugins if p.id in whole.told])  # its walk is that of both
+    others = [p for p in plan.plugins if p.id not in whole.told]
+    carried = RepoPlan(replace(plan.ctx, changed=whole.changed, before=before), others, full_walk=False)
+    built = language_phases([anew, carried], walk_root=lambda _plan: walk)
     for node in built.graph.iter_nodes():
         if node.file_path in whole.files or work.graph.get_node(node.id) is None:  # the second: a package from outside
             work.graph.add_node(node)
