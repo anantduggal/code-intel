@@ -102,11 +102,11 @@ def _unreadable_at(path: str, manifest: BuildManifest, graph: Path, mounted: Map
     state = (manifest.read_files or {}).get(path)
     if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
         return None
-    tree = plugin.tree(path, source)
-    if tree is None or not tree.root_node.has_error or (text := last_text(graph, place(path, mounted), manifest, state)) is None:
+    read = plugin.tree(path, source)
+    if read is None or not read[0].root_node.has_error or (text := last_text(graph, place(path, mounted), manifest, state)) is None:
         return None
     before = plugin.tree(path, text)
-    line = first_line_of_loss((before, text), (tree, source)) if before is not None else None
+    line = first_line_of_loss(before, read) if before is not None else None
     return line if line is not None and path in _edited(mounted, [path]) else None
 
 

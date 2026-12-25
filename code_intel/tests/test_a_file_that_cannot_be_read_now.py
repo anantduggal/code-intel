@@ -209,6 +209,95 @@ def test_an_error_that_was_there_before_is_nothing_half_written(web: Repo) -> No
     assert found == {"near"} and "cannot be read" not in said
 
 
+SVELTE = """<script lang="ts">
+  import { far } from "./b"
+  let n = $state(0)
+  function first() {
+    return far(1)
+  }
+  function second() {
+    return first()
+  }
+</script>
+
+<h1>Shop {n}</h1>
+{#if n > 1}
+  <p>{second()}</p>
+{/if}
+<button onclick={() => far(n)}>Far</button>
+<button on:click={() => first()}>First</button>
+"""
+VUE = """<template>
+  <h1>Shop {{ n }}</h1>
+  <p v-if="n > 1">{{ second() }}</p>
+  <button @click="far(2)">Far</button>
+  <button @click="() => first()">First</button>
+</template>
+
+<script setup lang="ts">
+import { far } from "./b"
+const n = 1
+function first() {
+  return far(1)
+}
+function second() {
+  return first()
+}
+</script>
+"""
+# a page, an edit of its markup that is fine, and one of a button that is still being typed
+PAGES = {
+    "svelte": (
+        SVELTE,
+        ("<button on:click={() => first()}>First</button>\n", ""),
+        ("<button on:click", "<button onclick={() => second(}>Second</button>\n<button on:click"),
+    ),
+    "vue": (
+        VUE,
+        ("  <h1>", '  <img src="a.png">\n  <h1>'),
+        ('  <button @click="() =>', '  <button @click="second(">Second</button>\n  <button @click="() =>'),
+    ),
+}
+
+
+@pytest.fixture(params=PAGES)
+def page(web: Repo, request: pytest.FixtureRequest) -> tuple[Repo, str, str, tuple[str, str], tuple[str, str]]:
+    """A page with a script, built: the project, its path, its text, and two edits."""
+    text, fine, typed = PAGES[request.param]
+    web.write(f"web/page.{request.param}", text)
+    web.commit("page")
+    build(web.path, _db(web), incremental=False)
+    return web, f"web/page.{request.param}", text, fine, typed
+
+
+_Page = tuple[Repo, str, str, tuple[str, str], tuple[str, str]]
+
+
+def test_a_page_with_a_script_is_read_as_the_build_reads_it(page: _Page, tmp_path: Path) -> None:
+    """Its markup is no code that a parser of TypeScript could read, and nothing of it is half written."""
+    web, path, text, fine, _ = page
+    assert text.count(fine[0]) == 1
+    web.write(path, text.replace(*fine))
+    found, said = _callers(f"{path}:second:Function")
+    assert found == {"page"} and "cannot be read" not in said
+    _equals_a_fresh_build(web, tmp_path)
+
+
+def test_a_half_written_page_is_told(page: _Page) -> None:
+    web, path, text, *_ = page
+    web.write(path, text.replace("function first() {", "function third() {\n  if (far(3)) {\n\nfunction first() {"))
+    found, said = _callers(f"{path}:first:Function")
+    assert {"second"} <= found and f"{path} cannot be read now, line" in said
+
+
+def test_a_button_that_is_being_typed_takes_no_other_one_away(page: _Page) -> None:
+    web, path, text, _, typed = page
+    assert text.count(typed[0]) == 1
+    web.write(path, text.replace(*typed))
+    found, said = _callers(f"{path}:first:Function")
+    assert found == {"page", "second"} and "cannot be read" not in said
+
+
 def test_a_build_by_hand_that_starts_from_a_graph_does_so_too(repo: Repo) -> None:
     """The way of a language whose edits no question waits for."""
     repo.write("go.mod", "module example.com/shop\n\ngo 1.22\n")

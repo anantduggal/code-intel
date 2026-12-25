@@ -643,8 +643,8 @@ class _Head:
             return self.ts.named(path, gone, self.moved.get(gone.file_path, gone.file_path), before or "")
         if not is_python_text(path, source):
             plugin = next((p for p in load_plugins() if p.owns(path)), None)
-            tree = plugin.tree(path, source.encode()) if isinstance(plugin, BaseLanguagePlugin) else None
-            there = lines_with_name(tree.root_node, name) if tree is not None else code_uses(as_lines(source), name, python=False)
+            read = plugin.tree(path, source.encode()) if isinstance(plugin, BaseLanguagePlugin) else None
+            there = lines_with_name(read[0].root_node, name) if read is not None else code_uses(as_lines(source), name, python=False)
             return dict.fromkeys(there, True)
         module = self.module(path)
         if module is not None and (gone.metadata or {}).get("nested_in"):
