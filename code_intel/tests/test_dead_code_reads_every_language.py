@@ -210,7 +210,7 @@ NAMED = {  # these say what they take
     "loaded_into_a_variable": "const all = await import('./x')\nconsole.log(all.quote(), all.Cart)\n",
     "loaded_into_a_variable_that_is_there": "let all: any\nall = await import('./x')\nconsole.log(all.quote(), all.Cart)\n",
     "loaded_into_variables_that_are_there": "let quote, other\n;({ quote, Cart: other } = await import('./x'))\nconsole.log(quote, other)\n",
-    "named_in_a_type": "let quote: typeof import('./x').quote\nlet cart: import('./x').Cart\nconsole.log(quote, cart)\n",
+    "named_in_a_type": "import { quote } from './x'\nlet cart: import('./x').Cart\nconsole.log(quote(), cart)\n",
     "loaded_then": "import('./x').then((all) => console.log(all.quote(), all.Cart))\n",
     "loaded_then_taken_apart": "import('./x').then(({ quote, Cart }) => console.log(quote, Cart))\n",
     "required": "const all = require('./x')\nconsole.log(all.quote(), all.Cart)\n",
@@ -225,6 +225,22 @@ def test_a_module_of_which_only_some_is_used(tmp_path: Path, name: str, text: st
     if "index" in NAMED[name]:
         files["src/index.ts"] = "export * from './x'\n"
     assert _dead(tmp_path, files) == {"spare": "confirmed", "LIMIT": "confirmed"}
+
+
+NAMED_IN_TYPES_ALONE = {
+    "imported": "import type { quote, Cart } from './x'\nlet one: typeof quote\nlet cart: Cart\nconsole.log(one, cart)\n",
+    "imported_as_a_whole": "import type * as all from './x'\nlet one: typeof all.quote\nlet cart: all.Cart\nconsole.log(one, cart)\n",
+    "with_its_module": "let one: typeof import('./x').quote\nlet cart: import('./x').Cart\nconsole.log(one, cart)\n",
+}
+
+
+@pytest.mark.parametrize("text", MODULE)
+@pytest.mark.parametrize("name", NAMED_IN_TYPES_ALONE)
+def test_a_module_that_only_types_name_is_loaded_by_nobody_here(tmp_path: Path, name: str, text: str) -> None:
+    """The compiler takes types out: the program has no load of ``./x``, in whichever of the three ways it is written. If its code runs, something
+    that is not seen here loads it, and that can read ``LIMIT``, too, which is exported. ``spare`` is not."""
+    files = {"package.json": '{"name": "shop", "type": "module"}\n', "src/x.ts": MODULE[text], "src/use.ts": NAMED_IN_TYPES_ALONE[name]}
+    assert _dead(tmp_path, files) == {"spare": "confirmed"}
 
 
 def test_an_index_names_what_it_passes_on(tmp_path: Path) -> None:
