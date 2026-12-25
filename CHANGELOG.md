@@ -1782,6 +1782,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- For contributors: `docs/review.md` and record 0181 say that an update starts from the last graph kept where it writes, and that a search ranks
+  by the stored vectors alone.
 - For contributors: `docs/review.md` and record 0181 say exactly from which graph a build and a review start, and the test of an update whose last
   build did not record its languages comes to that check again. Since graphs are noted, it had passed without it.
 - The tests of a review say what becomes of one failure that is found twice and judged twice: it is confirmed when either verdict confirms
