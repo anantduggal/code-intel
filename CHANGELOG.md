@@ -442,6 +442,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The first answer after an edit can come sooner in a TypeScript project that hands paths to packages.** A package can load code by a path: a folder of
+  migrations, the file of a job. To find such code, each text that a project hands to a package or writes in its settings was held against every source
+  file, though most mean none. In ghostfolio, a service of 1,847 files, that took a sixth of the answer. Such a text is looked up in the ordered list of the
+  files now.
 - **Rust: a glob brings in what can be seen from where it stands.** With `mod m { pub use crate::a::*; pub use crate::b::*; }` a call `m::go()` led to a
   `fn go` of `a` that is private there, though Rust runs the `pub fn go` of `b`. The same for what `a` itself brings in by a private `use`.
   - A project with a module that brings in hundreds of others is built faster once more. Behind 200 lines like `pub use message::*;` a name was looked
