@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, a constant that the file exports in a statement of its own is a symbol, and so is one that a call or a member of something made
+(`cva(..)`, `Primitive.Root`), where the file calls it, makes something with `new` or uses it as a tag. Calls of it are linked.

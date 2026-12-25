@@ -4727,9 +4727,9 @@ class _Walker:
             self.tr.requests.new(self, node, _arguments(node))
             self.tr.given.outside(self, node, _arguments(node))
             target, tier = self._resolved(made) if made is not None else (None, "")
-            component = self.tr.graph.get_node(target) if target is not None else None
-            if component is not None and component.kind == NodeKind.COMPONENT:
-                self.edge(node, made, target, tier, "new")  # ``new App({ target })``, as a Svelte app is started
+            held = self.tr.graph.get_node(target) if target is not None else None
+            if held is not None and held.kind in (NodeKind.COMPONENT, NodeKind.CONSTANT):
+                self.edge(node, made, target, tier, "new")  # ``new App({ target })``, as a Svelte app is started; ``const User = model("User")``
 
     def own_class(self, made: Any) -> ClassInfo | None:
         """The class that ``new this(..)`` in a static member and ``new x.constructor(..)`` build: that of the object, which can

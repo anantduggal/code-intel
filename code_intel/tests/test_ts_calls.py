@@ -1476,7 +1476,8 @@ export function d(x = passed) { return x }
 """,
     }
     taken = {("make.ts", "make.set", False), ("make.ts", "make.reset", False)}  # the file takes both out of what ``make`` gives
-    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")} | taken | _GIVEN_BACK
+    exported = {(user, "passed", False) for user in ("make.ts", "c", "d")}  # it is a symbol, and depends on ``make`` itself
+    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "passed")} | exported | taken | _GIVEN_BACK
 
 
 def test_members_of_joined_types_and_of_several_bases(tmp_path: Path) -> None:
@@ -2935,3 +2936,108 @@ export const Page = () => <Dialog />
         ("Page", EdgeType.RENDERS, "Dialog"),
         ("Page", EdgeType.RENDERS, "wrap.Inner"),
     }
+
+
+def test_a_value_exported_apart_from_its_declaration_is_a_symbol(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": """function make() { return () => 4 }
+const split = make()
+const named = make(), kept = make()
+const last = make()
+export { split, named as other }
+export default last
+""",
+        "use.ts": """import last, { other, split } from "./lib"
+export function one() { return split() }
+export function two() { return other() }
+export function three() { return last() }
+""",
+    }
+    calls = _calls(tmp_path / "calls", files, "lib.ts")
+    assert calls == {"lib.ts": {"make"}, "one": {"split"}, "two": {"named"}, "three": {"last"}}
+    exported = {n.name: (n.metadata or {}).get("exported") for n in build_graph(tmp_path / "nodes", files).iter_nodes()}
+    assert {name for name, is_exported in exported.items() if is_exported} >= {"split", "named", "last"} and "kept" not in exported
+
+
+def test_the_parts_of_a_component_library_are_symbols(tmp_path: Path) -> None:
+    """As shadcn/ui writes a component: made by a library, exported in a list at the end."""
+    files = {
+        "ui/menu.tsx": """import * as Primitive from "@radix-ui/react-menu"
+import { cva } from "class-variance-authority"
+const Menu = Primitive.Root
+const variants = cva("base")
+const inner = cva("inner")
+const Portal = Primitive.Portal
+const spare = cva("spare")
+function Item() { return <Portal><li className={variants() + inner()} /></Portal> }
+export { Menu, Item, variants }
+""",
+        "page.tsx": """import { Item, Menu, variants } from "./ui/menu"
+export function Page() { return <Menu><Item /></Menu> }
+export function Link() { return <a className={variants()} /> }
+""",
+    }
+    edges = [e for e in build_graph(tmp_path, files).iter_edges() if e.type in (EdgeType.CALLS, EdgeType.RENDERS) and e.confidence >= 0.7]
+    found = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in edges if e.target_id.startswith("ui/menu.tsx:")}
+    assert found == {("Page", "Menu"), ("Page", "Item"), ("Link", "variants"), ("Item", "variants"), ("Item", "inner"), ("Item", "Portal")}
+
+
+def test_a_const_that_only_its_own_file_calls_is_a_symbol(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """import { create, define } from "far"
+const provider = create()
+const Model = define()
+const settings = create()
+export function use() { provider("a"); return settings }
+export function made() { return new Model() }
+""",
+    }
+    graph = build_graph(tmp_path / "nodes", files)
+    assert {n.name for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT} == {"provider", "Model"}
+    assert {
+        (e.source_id.split(":")[1], e.target_id.split(":")[1], e.confidence) for e in graph.iter_edges() if e.type == EdgeType.CALLS
+    } == {
+        ("use", "provider", 1.0),
+        ("made", "Model", 1.0),
+    }
+
+
+def test_new_on_a_constant_that_holds_a_class_leads_to_it(tmp_path: Path) -> None:
+    files = {
+        "user.ts": 'import { model } from "mongoose"\nexport const User = model("User")\nconst Post = model("Post")\nexport { Post }\n',
+        "use.ts": """import { Post, User } from "./user"
+import { Client } from "pg"
+export function save() { return new User() }
+export function post() { return new Post() }
+export function far() { return new Client() }
+export function given(User: any) { return new User() }
+""",
+    }
+    assert _calls(tmp_path, files, "user.ts") == {"save": {"User"}, "post": {"Post"}}
+
+
+def test_another_name_of_a_function_is_no_symbol_beside_it(tmp_path: Path) -> None:
+    """``const run = quick ? a : b`` is called: that can enter a or b, as before."""
+    files = {
+        "a.ts": "export function a() {}\nexport function b() {}\nconst run = Math.random() > 1 ? a : b\nexport function use() { run() }\n",
+        "make.js": "module.exports = function make() {}\n",
+        "own.js": "const make = require('./make')\nfunction use() { make() }\nmodule.exports = { use }\n",
+    }
+    graph = build_graph(tmp_path, files)
+    assert {n.name for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT} == set()
+    calls = {(e.source_id, e.target_id, e.confidence) for e in graph.iter_edges() if e.type == EdgeType.CALLS and e.source_id.startswith("a.ts")}
+    assert calls == {("a.ts:use:Function", "a.ts:a:Function", 0.6), ("a.ts:use:Function", "a.ts:b:Function", 0.6)}
+
+
+def test_a_constant_lives_as_long_as_who_reads_it(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """const table = Object.keys({})
+const spare = Object.keys({})
+export function look() { return table }
+export function unused() { return spare }
+export { table, spare }
+""",
+        "b.ts": "import { look } from './a'\nlook()\n",
+    }
+    status = {n.name: (n.metadata or {}).get("dead_status") for n in build_graph(tmp_path, files).iter_nodes()}
+    assert (status["table"], status["unused"], status["spare"]) == ("alive", "dead", "dead")

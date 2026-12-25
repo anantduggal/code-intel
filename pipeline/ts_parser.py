@@ -306,7 +306,8 @@ def found_in(tree: Tree) -> _Found:
 
 @functools.cache
 def _file_query(language: Language) -> Query:
-    return Query(language, " ".join((_NESTED, _LOADS, *NAMED)))
+    has_tags = language.id_for_node_kind("jsx_opening_element", True) is not None  # the grammar for ``.ts`` has none
+    return Query(language, " ".join((_NESTED, _LOADS, _CALLED, *((_TAGS,) if has_tags else ()), *NAMED)))
 
 
 def _component(file_path: str, code: Code) -> Node:
@@ -386,6 +387,10 @@ def _extract_ts_symbols(
     edges: list[Edge] = []
     file_name = Path(file_path).name
     file_node_id = f"{file_path}:{file_name}:File"
+    found = found or found_in(tree)
+    named = _exported_by_name(tree.root_node)
+    defaults = {_node_text(one) for one in map(_default_of, tree.root_node.children) if one is not None and one.type == "identifier"}
+    called = {_node_text(name) for name in found.get("called", ())}
 
     for child in tree.root_node.children:
         if child.type == "ERROR":
@@ -451,20 +456,18 @@ def _extract_ts_symbols(
             if not is_const:
                 continue
             lexical_nodes, lexical_edges = _handle_lexical_declaration(
-                actual, source, file_path, file_node_id, meta_base
+                actual, source, file_path, file_node_id, meta_base, named | defaults, called
             )
             nodes.extend(lexical_nodes)
             edges.extend(lexical_edges)
 
-    named = _exported_by_name(tree.root_node)
-    defaults = {_node_text(one) for one in map(_default_of, tree.root_node.children) if one is not None and one.type == "identifier"}
     for node in nodes:
         if node.name in named | defaults and node.kind != NodeKind.METHOD:
             marks = node.metadata or {}
             by_name = node.name in named or (marks["exported"] and not marks["default_export"])
             is_default = node.name in defaults or marks["default_export"]
             node.metadata = {**marks, "exported": True, "default_export": is_default, **({NAMED_TOO: True} if by_name and is_default else {})}
-    _add_nested_symbols((found or found_in(tree)).get("definition", ()), source, file_path, file_node_id, nodes, edges)
+    _add_nested_symbols(found.get("definition", ()), source, file_path, file_node_id, nodes, edges)
     return nodes, edges
 
 
@@ -476,6 +479,9 @@ def _exported_by_name(root: Any) -> set[str]:
     return {_node_text(s.child_by_field_name("name")) for s in specs if (a := s.child_by_field_name("alias")) is None or a.text != b"default"}
 
 
+# The names that a file calls, makes with ``new`` or uses as a tag.
+_CALLED = "(call_expression function: (identifier) @called) (new_expression constructor: (identifier) @called)"
+_TAGS = "(jsx_opening_element name: (identifier) @called) (jsx_self_closing_element name: (identifier) @called)"
 _NESTED = """[
   (function_declaration) @definition (generator_function_declaration) @definition
   (class_declaration) @definition (abstract_class_declaration) @definition
@@ -1231,14 +1237,28 @@ def _build_enum_node(
     )
 
 
+def _is_made_by_a_call(value: Any) -> bool:
+    """Whether a value is what a call gives, ``cva(...)``, or a member of something, ``Primitive.Root``; not what ``require`` loads, which is an import."""
+    whole = value
+    while whole is not None and whole.type == "member_expression":
+        whole = whole.child_by_field_name("object")
+    if whole is not None and whole.type == "call_expression" and _node_text(whole.child_by_field_name("function")) == "require":
+        return False
+    return value.type in ("call_expression", "new_expression", "member_expression", "await_expression", "tagged_template_expression")
+
+
 def _handle_lexical_declaration(
     lexical_node: Any,
     source: bytes,
     file_path: str,
     file_node_id: str,
     meta_base: dict[str, Any],
+    exported_later: set[str],
+    called: set[str],
 ) -> tuple[list[Node], list[Edge]]:
-    """Handle a const declaration: arrow functions, call_expression wrappers, and ALL_CAPS constants."""
+    """Handle a const declaration: arrow functions, call_expression wrappers, and constants. *exported_later*: the names that the file exports in
+    another statement. *called*: those that it calls, makes with ``new`` or uses as a tag; what a call has made is a symbol then, while
+    ``const run = quick ? a : b`` is only another name for two functions."""
     nodes: list[Node] = []
     edges: list[Edge] = []
 
@@ -1358,8 +1378,17 @@ def _handle_lexical_declaration(
                     )
                 )
 
-        elif name_node and name_node.type == "identifier" and (_CONSTANT_RE.match(name) or meta_base.get("exported")):
-            # ALL_CAPS or exported const -> Constant node
+        elif (
+            name_node
+            and name_node.type == "identifier"
+            and (
+                _CONSTANT_RE.match(name)
+                or meta_base.get("exported")
+                or name in exported_later
+                or (name in called and value_node is not None and _is_made_by_a_call(value_node))
+            )
+        ):
+            # ALL_CAPS or exported const, or one that holds what the file calls -> Constant node
             start_line = lexical_node.start_point[0] + 1
             end_line = lexical_node.end_point[0] + 1
             src = source[lexical_node.start_byte : lexical_node.end_byte].decode("utf-8", errors="replace")
