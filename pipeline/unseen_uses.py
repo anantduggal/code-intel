@@ -23,7 +23,7 @@ import re
 import sys
 import sysconfig
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
@@ -378,6 +378,11 @@ def _read_in(package: str, name: str) -> str | None:
     return None
 
 
+@functools.cache
+def _calls_one_of(packages: frozenset[str], names: frozenset[str]) -> bool:
+    return any(_read_in(package, name) is not None for name in names for package in packages)
+
+
 def _called_by_python(graph: KnowledgeGraph, methods: Mapping[str, Node], files: _Files) -> dict[str, str]:
     of_class: dict[str, list[tuple[str, str]]] = {}
     for nid in methods:
@@ -406,7 +411,8 @@ def _called_by_python(graph: KnowledgeGraph, methods: Mapping[str, Node], files:
             found[nid] = f"{node.file_path} cannot be read whole, so nothing says who gets its objects"
     for file_path, names in sorted(wanted.items()):
         if _reads(files.packages(file_path), names):
-            for cls_id, callee, line in _handed_out(files, file_path):
+            every = frozenset(name for asked in of_class.values() for nid, name in asked if nid not in found)
+            for cls_id, callee, line in _handed_out(files, file_path, every):
                 name = cls_id.rsplit(":", 2)[1]
                 take(files.family(cls_id), files.packages(file_path, callee), f"{name} is handed to {callee} at {file_path}:{line}")
     return found
@@ -435,29 +441,38 @@ def _outside_by_birth(graph: KnowledgeGraph, files: _Files, cls_id: str) -> Iter
 
 @dataclass
 class _Scope:
-    """A function, or the file, while its calls are read."""
+    """A function, a class or the file, while its calls are read."""
 
+    files: _Files
     file_path: str
     qualified: str  # as in the symbol's id
     of_class: str | None
-    names: dict[str, set[str]]  # a name -> the classes of the repository that it may be an object of
+    known: Callable[[], dict[str, set[str]]]  # what its names may be where it begins
+    own: list[ast.AST] = field(default_factory=list)  # its nodes, see `_own_nodes`
+
+    @functools.cached_property
+    def names(self) -> dict[str, set[str]]:
+        """A name -> the classes of the repository that it may be an object of. Worked out only where a call asks: most hand nothing on."""
+        return _settled(self.known(), [bound for node in self.own for bound in _bindings(node)], self)
 
 
-def _handed_out(files: _Files, file_path: str) -> Iterator[tuple[str, str, int]]:
-    """(the class of an object, the call that gets it, the line) for each call of a file that does not lead into the repository."""
-    todo: list[tuple[ast.AST, _Scope]] = [(files.tree(file_path), _Scope(file_path, PurePosixPath(file_path).name, None, {}))]
+def _handed_out(files: _Files, file_path: str, asked: frozenset[str]) -> Iterator[tuple[str, str, int]]:
+    """(the class of an object, the call that gets it, the line) for each call of a file that does not lead into the repository, but into a
+    package of Python that calls a method of one of the names ``asked``: what any other gets makes no difference."""
+    calls_one = functools.cache(lambda callee: _calls_one_of(frozenset(files.packages(file_path, callee)), asked))
+    todo: list[tuple[ast.AST, _Scope]] = [(files.tree(file_path), _Scope(files, file_path, PurePosixPath(file_path).name, None, dict))]
     while todo:
         body, scope = todo.pop()
-        own = list(_own_nodes(body))
-        _settle([bound for node in own for bound in _bindings(node)], scope, files)
-        for node in own:
+        scope.own = list(_own_nodes(body))
+        for node in scope.own:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                todo.append((node, _inside(node, body, scope, files)))
+                todo.append((node, _inside(node, body, scope)))
             elif isinstance(node, ast.Call) and (callee := _dotted(node.func)) is not None:
                 if callee in vars(builtins) or (f"{file_path}:{scope.qualified}", callee.rpartition(".")[2]) in files.calls_of_ours:
                     continue
-                for value in [*node.args, *(k.value for k in node.keywords)]:
-                    for cls_id in sorted(_classes_of(value, scope, files)):
+                values = [value for value in (*node.args, *(k.value for k in node.keywords)) if any(True for _ in _parts(value))]
+                for value in values if values and calls_one(callee) else ():
+                    for cls_id in sorted(_classes_of(value, scope.names, scope)):
                         yield cls_id, callee, node.lineno
 
 
@@ -488,26 +503,35 @@ def _bindings(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
         yield node.optional_vars.id, node.context_expr
 
 
-def _inside(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, around: ast.AST, scope: _Scope, files: _Files) -> _Scope:
+def _inside(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, around: ast.AST, scope: _Scope) -> _Scope:
     qualified = node.name if isinstance(around, ast.Module) else f"{scope.qualified}.{node.name}"
-    names = {name: set(classes) for name, classes in scope.names.items()}
+
+    def of_around() -> dict[str, set[str]]:
+        return {name: set(classes) for name, classes in scope.names.items()}
+
     if isinstance(node, ast.ClassDef):
-        return _Scope(scope.file_path, qualified, f"{scope.file_path}:{qualified}:{NodeKind.CLASS}", names)
-    arguments = [*node.args.posonlyargs, *node.args.args]
-    for argument in [*arguments, *node.args.kwonlyargs]:
-        cls = files.classes.class_ref(_written(argument.annotation), scope.file_path) if argument.annotation is not None else None
-        names[argument.arg] = {cls} if cls is not None else set()
-    if (
-        isinstance(around, ast.ClassDef)
-        and arguments
-        and scope.of_class is not None
-        and "staticmethod" not in map(_dotted, node.decorator_list)
-    ):
-        names[arguments[0].arg] = {scope.of_class}
-    return _Scope(scope.file_path, qualified, scope.of_class, names)
+        return _Scope(scope.files, scope.file_path, qualified, f"{scope.file_path}:{qualified}:{NodeKind.CLASS}", of_around)
+
+    def with_arguments() -> dict[str, set[str]]:
+        names = of_around()
+        arguments = [*node.args.posonlyargs, *node.args.args]
+        for argument in [*arguments, *node.args.kwonlyargs]:
+            written = _written(argument.annotation) if argument.annotation is not None else None
+            cls = scope.files.classes.class_ref(written, scope.file_path) if written is not None else None
+            names[argument.arg] = {cls} if cls is not None else set()
+        if (
+            isinstance(around, ast.ClassDef)
+            and arguments
+            and scope.of_class is not None
+            and "staticmethod" not in map(_dotted, node.decorator_list)
+        ):
+            names[arguments[0].arg] = {scope.of_class}
+        return names
+
+    return _Scope(scope.files, scope.file_path, qualified, scope.of_class, with_arguments)
 
 
-def _settle(bindings: list[tuple[str, ast.expr]], scope: _Scope, files: _Files) -> None:
+def _settled(names: dict[str, set[str]], bindings: list[tuple[str, ast.expr]], scope: _Scope) -> dict[str, set[str]]:
     """What each name of a scope may be an object of. A binding is looked at again only when a name in it has got a class more, so
     ``node = node.parent`` ends: there are only so many classes."""
     waits_for: dict[str, list[tuple[str, ast.expr]]] = {}
@@ -518,24 +542,26 @@ def _settle(bindings: list[tuple[str, ast.expr]], scope: _Scope, files: _Files) 
     todo = bindings[::-1]
     while todo:
         name, value = todo.pop()
-        new = _classes_of(value, scope, files) - scope.names.setdefault(name, set())
+        new = _classes_of(value, names, scope) - names.setdefault(name, set())
         if new:
-            scope.names[name] |= new
+            names[name] |= new
             todo += waits_for.get(name, ())
+    return names
 
 
-def _classes_of(value: ast.expr, scope: _Scope, files: _Files) -> set[str]:
+def _classes_of(value: ast.expr, names: Mapping[str, set[str]], scope: _Scope) -> set[str]:
     """The classes of the repository that a value may be an object of: those of a name, of what a call makes, of a field of either."""
     found: set[str] = set()
+    classes_of = scope.files.classes
     for part, fields in _parts(value):
         if isinstance(part, ast.Name):
-            classes = scope.names.get(part.id, set())
+            classes = names.get(part.id, set())
         else:
             name = _dotted(part.func)
-            made = files.classes.from_hint(("constructor", name), scope.file_path, scope.of_class) if name is not None else None
+            made = classes_of.from_hint(("constructor", name), scope.file_path, scope.of_class) if name is not None else None
             classes = {made} if made is not None else set()
-        for field in fields:
-            classes = {held for cls in classes if (held := files.classes.attr_type(cls, field)) is not None}
+        for each in fields:
+            classes = {held for cls in classes if (held := classes_of.attr_type(cls, each)) is not None}
         found |= classes
     return found
 

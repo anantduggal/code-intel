@@ -1,0 +1,1 @@
+Rust types named in a function are looked up in the function's own uses first, globs too, each use in the block it is written in.

@@ -12,7 +12,7 @@ from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 
 # Language plug-ins write these during tracing (decision 0060). They are inputs to global analysis.
-_DEAD_CODE_INPUTS = frozenset({"dead_code_root", "dead_code_roots", "dead_code_refs", "dead_code_unsure", "dead_code_uses"})
+_DEAD_CODE_INPUTS = frozenset({"dead_code_root", "dead_code_roots", "dead_code_refs", "dead_code_unsure", "dead_code_unplaced", "dead_code_uses"})
 
 
 def _clear_dead_code_results(node: Node) -> None:
@@ -36,6 +36,19 @@ def outranks(edge: Edge, kept: Edge) -> bool:
     if edge.confidence != kept.confidence:
         return edge.confidence > kept.confidence
     return "dispatch_from" in edge.metadata and "dispatch_from" not in kept.metadata
+
+
+def is_derived(edge: Edge) -> bool:
+    """Whether every update of Python drops the link and derives it again for the whole graph (``call_tracer._add_override_dispatch``,
+    ``used_values.link_used_values``), which marks it. One of the same tier that another language made is made again with its calls."""
+    return bool((edge.metadata or {}).get("derived"))
+
+
+def of_its_file(edge: Edge) -> Edge | None:
+    """What a stored link says without the derived one that it stands for; None: it is nothing but derived."""
+    if (own := (edge.metadata or {}).get("own")) is not None:
+        return replace(edge, confidence=own["confidence"], metadata=own["metadata"])
+    return None if is_derived(edge) else edge
 
 
 #: A call that is less sure than this is only possible, and every answer says so.
@@ -123,7 +136,8 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
     """The links that are stored, by source, target and type, and how many had an end that is no symbol or stood beside
     another one. Of several the one that :func:`outranks` stays, with the places of all of them as ``places``. A refresh
     derives the links to overrides from the stored ones (:func:`dispatched_calls`): ``dispatch_places`` says which of them have the
-    mark, if not all, and ``dispatched`` holds the marked calls where the link that stays does not speak for all of them."""
+    mark, if not all, and ``dispatched`` holds the marked calls where the link that stays does not speak for all of them. ``own`` is the
+    link without a derived one that it stands for (:func:`of_its_file`)."""
     best: dict[tuple[str, str, EdgeType], Edge] = {}
     several: dict[tuple[str, str, EdgeType], list[Edge]] = {}
     dangling = duplicates = 0
@@ -142,10 +156,16 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
     for key, joined in several.items():
         kept = best[key]
         each = joined_places((at for e in joined for at in sure_places(e.confidence, places_of(e.metadata))), below=kept.confidence)
+        more: dict[str, Any] = {}
         if each != places_of(kept.metadata):  # it does not say all of them
             marked = [e for e in joined if _dispatched(e.metadata)]
             some = joined_places((at for e in marked for at in sure_places(e.confidence, _dispatched(e.metadata))), below=kept.confidence)
             more = {"places": each} | ({"dispatch_places": some} if some and some != each else {}) | _marks(kept, joined)
+        own = [e for e in joined if not is_derived(e)]
+        if 0 < len(own) < len(joined):
+            [link] = one_for_each_pair(own, node_ids)[0].values()
+            more["own"] = {"confidence": link.confidence, "metadata": link.metadata}
+        if more:
             best[key] = replace(kept, metadata={**kept.metadata, **more})
     return best, dangling, duplicates
 

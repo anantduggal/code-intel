@@ -44,6 +44,14 @@ A symbol is confirmed dead only when every gate came back empty:
     the file's name (`**/*.entity.ts`), by an import of that package in the file, or by a name that the files have in
     common and the project itself takes from fewer than half of them (`default` in a folder of routes). All sources, which
     a tool only reads, as Tailwind does, change no verdict, and neither does an alias (`"@": "./src"`);
+  - by a configuration that names its path: a value of a JSON or YAML file (`"globalSetup": "./config/setup.ts"`,
+    `<rootDir>` too) or a word of a command: a script in `package.json` (`kysely migrate --folder src/migrations`), `run:`
+    of a workflow, `command:` of a container. A text of several words is a command where it has an option, `&&`, `||` or
+    `cd`. Its paths count from the folder of the file, from the root, from where a `cd` in it goes, and from each folder
+    that the file names (`working-directory: packages/api`, `build: ./api`). It is "possibly
+    dead", as in the settings that a file exports, and the reason names the line. A key names nothing, and neither does a
+    tsconfig, what stands under `files`, `include`, `exclude` or `ignore`, a file that a script runs (`node
+    scripts/seed.mjs`), npm's own fields and lock files;
 - no use of it in live code, in Go, Rust, C and C++: there each use is resolved to the definition that it means, so a
   name is not only compared;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
@@ -88,7 +96,8 @@ A function's own unused import is listed even when the module imports the same n
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
 have a single low-confidence caller, that are deprecated, that only a load by an unknown path or a
-package may mean (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, or that may have a
+package may mean (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, that a Rust call on a value of unknown type
+may mean (`unplaced_call`), or that may have a
 use which the repository does not show
 ([ADR 0166](decisions/0166-dead-is-said-only-where-no-use-can-be-hidden.md)). The reason says which: "not seen in use, but handed to
 @nox.session, whose code is not in this repository", "handed to @task (shop/jobs.py:12), which may do more than

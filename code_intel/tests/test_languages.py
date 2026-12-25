@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import sys
+import time
+import zipfile
+from importlib import metadata
 from pathlib import Path
 from typing import ClassVar
 
@@ -15,6 +21,8 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
+from code_intel.tests.differential import Repo
+from pipeline import frameworks, plug_ins
 from pipeline.build import RepoPlan, build_languages, legacy_plans, select_plugins
 from pipeline.languages import BaseLanguagePlugin, RepoCtx, all_extensions, discover, load_plugins
 from pipeline.symbol_table import SymbolTable
@@ -50,24 +58,42 @@ class CartLangPlugin(BaseLanguagePlugin):
         return graph
 
 
-class _EP:
-    def __init__(self, name: str, target: object, dist: str = "cartlang-plugin") -> None:
-        self.name = name
-        self._target = target
-        self.dist = type("D", (), {"name": dist})()
+HERE = "code_intel.tests.test_languages"
+NOT_A_PLUGIN = object()
 
-    def load(self) -> object:
-        if isinstance(self._target, Exception):
-            raise self._target
-        return self._target
+
+class PackedPlugin(CartLangPlugin):
+    id = "packed"
+
+
+class _Site:
+    """A folder of ``sys.path`` that packages are installed into, as an installer does it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.mkdir()
+
+    def install(self, group: str = languages.ENTRY_POINT_GROUP, **plugins: str) -> None:
+        for name, target in plugins.items():
+            package = self.path / f"{name}_plugin-1.0.dist-info"
+            package.mkdir()
+            (package / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}-plugin\nVersion: 1.0\n")
+            (package / "entry_points.txt").write_text(f"[{group}]\n{name} = {target}\n")
+
+    def remove(self, name: str) -> None:
+        shutil.rmtree(self.path / f"{name}_plugin-1.0.dist-info")
+
+    def settle(self, seconds_ago: int) -> None:
+        """As if the last change was so long ago."""
+        then = time.time() - seconds_ago
+        os.utime(self.path, (then, then))
 
 
 @pytest.fixture
-def fake_entry_points(monkeypatch: pytest.MonkeyPatch):
-    def install(*eps: _EP) -> None:
-        monkeypatch.setattr(languages.metadata, "entry_points", lambda group: list(eps) if group == languages.ENTRY_POINT_GROUP else [])
-
-    return install
+def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Site:
+    site = _Site(tmp_path / "site-packages")
+    monkeypatch.setattr(sys, "path", [*sys.path, str(site.path)])
+    return site
 
 
 def test_builtins_registered() -> None:
@@ -80,19 +106,82 @@ def test_builtins_registered() -> None:
     assert ts.owns("src/cart.test.js")  # test files are walked, marked is_test
 
 
-def test_entry_point_plugin_loaded_and_bad_ones_reported(fake_entry_points) -> None:
-    fake_entry_points(
-        _EP("cartlang", CartLangPlugin),
-        _EP("broken", ImportError("no module named cartlang_grammar")),
-        _EP("dupe", type("Dupe", (BaseLanguagePlugin,), {"id": "python"})),
-        _EP("notaplugin", object()),
+def test_entry_point_plugin_loaded_and_bad_ones_reported(site: _Site) -> None:
+    site.install(
+        cartlang=f"{HERE}:CartLangPlugin",
+        broken="cartlang_grammar:Plugin",
+        dupe="pipeline.languages.python:PythonPlugin",
+        notaplugin=f"{HERE}:NOT_A_PLUGIN",
     )
     infos = {i.id: i for i in discover()}
     assert infos["cartlang"].plugin is not None and infos["cartlang"].source == "entry point cartlang (cartlang-plugin)"
-    assert infos["broken"].plugin is None and "ImportError" in infos["broken"].error
+    assert infos["broken"].plugin is None and "No module named 'cartlang_grammar'" in (infos["broken"].error or "")
     assert infos["notaplugin"].plugin is None and "missing" in infos["notaplugin"].error
     assert [p.id for p in load_plugins()] == ["python", "typescript", "go", "java", "kotlin", "rust", "c", "cpp", "cartlang"]
     assert ".cart" in all_extensions()
+
+
+def test_a_running_process_sees_what_is_installed_and_removed(site: _Site, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def ours() -> list[str]:
+        return [p.id for p in load_plugins()][8:]
+
+    site.settle(seconds_ago=90)
+    assert ours() == []
+    site.install(cartlang=f"{HERE}:CartLangPlugin")
+    assert ours() == ["cartlang"]
+    site.settle(seconds_ago=60)
+    first, second = (languages.get_plugin("cartlang") for _ in range(2))
+    assert first is not None and first is not second  # what a build found stays in its own plug-ins
+    site.remove("cartlang")
+    assert ours() == []
+
+    other = _Site(tmp_path / "another folder")
+    other.install(cartlang=f"{HERE}:CartLangPlugin")
+    other.settle(seconds_ago=60)
+    packed = tmp_path / "packed.zip"
+    with zipfile.ZipFile(packed, "w") as z:
+        z.writestr("packed-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: packed\nVersion: 1.0\n")
+        z.writestr("packed-1.0.dist-info/entry_points.txt", f"[{languages.ENTRY_POINT_GROUP}]\npacked = {HERE}:PackedPlugin\n")
+    monkeypatch.setattr(sys, "path", [*sys.path, str(other.path), str(packed), str(tmp_path / "not there")])
+    assert ours() == ["cartlang", "packed"]
+
+
+def test_a_package_that_is_still_being_installed_is_seen_when_it_is_there(site: _Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An installer makes the folder of the package, and then writes the files in it: the second does not change ``sys.path``'s folder."""
+    package = site.path / "cartlang_plugin-1.0.dist-info"
+    package.mkdir()
+    assert languages.get_plugin("cartlang") is None
+    (package / "METADATA").write_text("Metadata-Version: 2.1\nName: cartlang-plugin\nVersion: 1.0\n")
+    (package / "entry_points.txt").write_text(f"[{languages.ENTRY_POINT_GROUP}]\ncartlang = {HERE}:CartLangPlugin\n")
+    monkeypatch.setattr(plug_ins, "CLOCK_TICK_NS", 0)  # the two seconds are over
+    assert languages.get_plugin("cartlang") is not None
+
+
+def test_a_build_a_review_an_update_and_a_question_ask_once_what_is_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ask, asked = metadata.entry_points, []
+    monkeypatch.setattr(metadata, "entry_points", lambda **group: (asked.append(group), ask(**group))[1])
+    repo = Repo(tmp_path / "shop")
+
+    def asks(*command: str, folder_changed: int = 1) -> int:
+        asked.clear()
+        monkeypatch.setattr(plug_ins, "_folders", lambda: ((" ".join(command), 1, folder_changed),))  # others may write into the real ones now
+        monkeypatch.setattr(frameworks, "_DISCOVERED", None)
+        result = CliRunner().invoke(cli, [*command, "--repo", str(repo.path)])
+        assert result.exit_code == 0, result.output
+        return len(asked)
+
+    repo.write("shop.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n")
+    repo.commit("a shop")
+    assert asks("build") == 1
+    repo.write("shop.py", "def price():\n    return None\n\n\ndef total():\n    return price()\n")
+    repo.commit("no price")
+    assert asks("review", "HEAD~1..HEAD", "--no-model", "--format", "json") == 1
+    assert asks("build", "--incremental") == 1
+    repo.write("desk.py", "from shop import total\n\n\ndef pay():\n    return total()\n")
+    assert asks("callers", "total") == 1  # it brings the graph up to date first
+    repo.write("desk.py", "from shop import total\n\n\ndef pay():\n    return total() + 1\n")
+    a_day_on = time.time_ns() + 86_400 * 10**9
+    assert asks("callers", "total", folder_changed=a_day_on) == 1  # a server has the project's own folder on its path: it changed just now
 
 
 def test_select_plugins_rules() -> None:
@@ -125,8 +214,8 @@ def test_phases_run_language_by_language_across_repos(tmp_path: Path) -> None:
     assert [r[2] for r in result.ran] == ["parse", "parse", "resolve_imports", "resolve_imports", "trace_calls", "trace_calls"]
 
 
-def test_out_of_tree_plugin_builds_its_files(tmp_path: Path, fake_entry_points, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_entry_points(_EP("cartlang", CartLangPlugin))
+def test_out_of_tree_plugin_builds_its_files(tmp_path: Path, site: _Site) -> None:
+    site.install(cartlang=f"{HERE}:CartLangPlugin")
     repo = tmp_path / "shop"
     (repo / "orders").mkdir(parents=True)
     (repo / "orders" / "checkout.cart").write_text("checkout\n")
@@ -171,8 +260,8 @@ def test_config_languages_enabled_switches_off_the_rest(tmp_path: Path) -> None:
     assert not any(n.kind == NodeKind.FUNCTION for n in load_graph(db.parent).iter_nodes())
 
 
-def test_languages_command(fake_entry_points) -> None:
-    fake_entry_points(_EP("cartlang", CartLangPlugin), _EP("broken", ImportError("nope")))
+def test_languages_command(site: _Site) -> None:
+    site.install(cartlang=f"{HERE}:CartLangPlugin", broken="nope:Plugin")
     res = CliRunner().invoke(cli, ["languages", "--json"])
     assert res.exit_code == 0, res.output
     rows = {r["id"]: r for r in json.loads(res.output)}

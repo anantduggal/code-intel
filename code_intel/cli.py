@@ -566,7 +566,7 @@ def _build_into(
 
     _log("Detecting dead code...")
     stage("dead_code")
-    graph = detect_dead_code(graph, repo_path)
+    graph = detect_dead_code(graph, repo_path, frontend_root=frontend_root)
 
     _log("Analyzing change coupling...")
     stage("coupling")

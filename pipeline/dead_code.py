@@ -34,6 +34,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.agent_guides import folder_purposes
+from pipeline.config_paths import config_paths
 from pipeline.handed_over import handed_over
 from pipeline.languages.of_file import is_python
 from pipeline.languages.ts_given import given_paths
@@ -623,20 +624,20 @@ def _detect_dead_sccs(
 
 
 def _framework_roots(
-    graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node]
+    graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node], roots: Sequence[tuple[str, Path]]
 ) -> tuple[dict[str, str], frozenset[str]]:
     """The framework plug-ins' roots among the symbols, and the classes they claim by a base or a route. A user's
     ``[dead_code] alive_patterns`` (the config plug-in) keeps a class without saying which of its methods run, so it
     claims none."""
     from pipeline.frameworks.stage import framework_alive_roots
 
-    roots = {nid: r for nid, r in framework_alive_roots(graph, repo_path).items() if nid in symbol_by_id}
+    alive = {nid: r for nid, r in framework_alive_roots(graph, repo_path, roots).items() if nid in symbol_by_id}
     claimed = frozenset(
         nid
-        for nid, reason in roots.items()
+        for nid, reason in alive.items()
         if symbol_by_id[nid].kind == NodeKind.CLASS and not reason.startswith("alive_framework: config:")
     )
-    return roots, claimed
+    return alive, claimed
 
 
 #: Stands for a symbol's whole path in a string, among the names that are read.
@@ -1968,6 +1969,7 @@ def detect_dead_code(
     graph: KnowledgeGraph,
     repo_path: Path,
     classifiers: list[Classifier] | None = None,
+    frontend_root: Path | None = None,
 ) -> KnowledgeGraph:
     """Detect dead, suspected, and deprecated symbols.
 
@@ -1976,11 +1978,13 @@ def detect_dead_code(
         repo_path: Absolute path to the repository root.
         classifiers: Optional list of alive classifiers. Defaults to
             DEFAULT_CLASSIFIERS if not provided.
+        frontend_root: The ``--frontend`` repository, whose files the graph holds under ``frontend/``.
 
     Returns:
         The same KnowledgeGraph with dead_status metadata on every symbol node.
     """
     active_classifiers = classifiers if classifiers is not None else DEFAULT_CLASSIFIERS
+    roots = [("", repo_path)] + ([("frontend/", frontend_root)] if frontend_root is not None else [])
 
     # 1. Collect symbol nodes
     symbol_by_id: dict[str, Node] = {}
@@ -2032,7 +2036,8 @@ def detect_dead_code(
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
     loaded, perhaps_loaded = loaded_exports(graph)
-    given, perhaps_given = handed_over(graph, given_paths(graph))
+    sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE]
+    given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
     perhaps_loaded = perhaps_given | perhaps_loaded
     for loader, targets in loaded.items():
         for target in targets:
@@ -2114,7 +2119,7 @@ def detect_dead_code(
         alive_reasons.setdefault(nid, reason)
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks). Computed
     # first: a class a plug-in claims is left to it by the override rule, but overrides keep their place as reasons.
-    framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
+    framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id, roots)
     overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
     for nid, reason in overrides.items():
         if is_python(symbol_by_id[nid]):
@@ -2186,7 +2191,9 @@ def detect_dead_code(
     # it: at most suspected
     perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
     others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
-    unseen = unseen_uses(graph, others, repo_path)
+    # a Rust call on a value of unknown type (rust_unplaced.py)
+    unplaced = {nid: reason for nid, node in others.items() if isinstance(reason := (node.metadata or {}).get("dead_code_unplaced"), str)}
+    unseen = unseen_uses(graph, others, repo_path) | unplaced
     if in_doubt := perhaps_loaded | unseen:
         before, found = found.candidates, dead_without(alive_reasons | unsure | in_doubt)
         for nid in sorted(before - found.candidates - in_doubt.keys()):
@@ -2241,7 +2248,7 @@ def detect_dead_code(
             node.metadata["dead_status"] = "suspected"
             node.metadata["dead_confidence"] = 0.7
             node.metadata["dead_reason"] = f"not seen in use, but {unseen[nid]}"
-            node.metadata["dead_detail"] = "unseen_use"
+            node.metadata["dead_detail"] = "unplaced_call" if nid in unplaced else "unseen_use"
         elif nid in name_read_gaps:
             node.metadata["dead_status"] = "alive"
             node.metadata["alive_reason"] = f"kept alive: {name_read_gaps[nid]}"

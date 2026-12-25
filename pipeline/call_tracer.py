@@ -42,17 +42,16 @@ from code_intel.constants import (
     MAY_RUN,
     PYTHON_EXTENSIONS,
     TYPING_ONLY,
-    USED_ON_VALUE,
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, dispatched_calls, outranks
+from code_intel.graph import KnowledgeGraph, dispatched_calls, of_its_file, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
 from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.import_resolver import ModuleFiles, loaders, waits_for
-from pipeline.languages.of_file import is_python, is_written_in
+from pipeline.languages.of_file import is_python
 from pipeline.loads_by_path import link_loads
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
@@ -316,7 +315,10 @@ def trace_calls(
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
-    graph.remove_edges([e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") in _DERIVED_TIERS])
+    stored = [(edge, own) for edge in graph.get_edges(edge_type=EdgeType.CALLS) if (own := of_its_file(edge)) is not edge]
+    graph.remove_edges([edge for edge, _ in stored])
+    for own in (own for _, own in stored if own is not None):
+        graph.add_edge(own)
     link_loads(graph, repo_path, changed_files, classes.fixture)
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
@@ -569,8 +571,6 @@ def _has_option(arguments: SyntaxNode | None, name: str, value: str) -> bool:
 
 
 _DISPATCH_TIER = "override_dispatch"
-#: Links that every run derives again for the whole graph, from what the files keep.
-_DERIVED_TIERS = (_DISPATCH_TIER, USED_ON_VALUE)
 _INIT_TIER = CONSTRUCTOR_INIT
 _FUZZY_TIER = "global_fuzzy"
 #: On a link until it goes into the graph: [class, [[class, member], ...]], see ``_MADE_UNLESS``.
@@ -829,7 +829,7 @@ def _add_override_dispatch(
                 continue
             seen_edges.add(key)
             extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places", "dispatched")}
-            extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
+            extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target, derived=True)
             if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
                 extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))
@@ -855,20 +855,18 @@ def _add_override_dispatch(
                     continue
                 seen_edges.add(key)
                 added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata={
-                    "call_line": line, "resolution_tier": _DISPATCH_TIER, "call_type": "self_method", "arg_count": args,
+                    "call_line": line, "resolution_tier": _DISPATCH_TIER, "derived": True, "call_type": "self_method", "arg_count": args,
                     "is_method": True, "source_line": line, **({"call_at": list(at)} if at else {})}))
     for edge in added:
         graph.add_edge(edge)
     return len(added)
 
 
-def is_derived_again(edge: Edge, source: Node) -> bool:
+def is_derived_again(edge: Edge) -> bool:
     """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`,
-    :func:`link_used_values`), so that the file of its ``source`` need not be read for it. Only a link to a method: a function can also name a
-    class or a function bare (:func:`_resolve_tier4`), storage keeps the stronger of the two links, and only reading the file brings the
-    weaker one back."""
-    ours = is_written_in(source, "python", PYTHON_EXTENSIONS)
-    return ours and (edge.metadata or {}).get("resolution_tier") in _DERIVED_TIERS and edge.target_id.endswith(f":{NodeKind.METHOD}")
+    :func:`link_used_values`), and it stands for no
+    link of the file itself, so that the file it starts in need not be read for it."""
+    return of_its_file(edge) is None
 
 
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:
@@ -921,6 +919,7 @@ class _Ways:
         self._path: list[int] = []  # the option taken at each question of this run
         self._sizes: list[int] = []
         self._names: dict[tuple[str, ...], int] = {}  # a name keeps its choice for a whole run
+        self._first: tuple[object, Any] | None = None  # what ``once`` was asked for in this run, and the answer
         self._running = False
 
     def answers(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
@@ -931,12 +930,12 @@ class _Ways:
     def each(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
         """The different values of ``work()``, and whether it may be something else, too: a name with several choices had a part in them, or
         nobody knows one of them. Without that it surely is one of these: ``x: Cart | Box``."""
-        outer = self.unsure, self._path, self._sizes, self._names, self._running
+        outer = self.unsure, self._path, self._sizes, self._names, self._first, self._running
         found: list[_T] = []
         unsure, path = False, []
         try:
             while True:
-                self.unsure, self._path, self._sizes, self._names, self._running = False, path, [], {}, True
+                self.unsure, self._path, self._sizes, self._names, self._first, self._running = False, path, [], {}, None, True
                 value = work()
                 if value not in found:
                     found.append(value)
@@ -947,7 +946,7 @@ class _Ways:
                     return found, unsure
                 path[-1] += 1
         finally:
-            self.unsure, self._path, self._sizes, self._names, self._running = outer
+            self.unsure, self._path, self._sizes, self._names, self._first, self._running = outer
 
     def take(self, options: Sequence[_T], unsure: bool) -> _T:
         """One of the options, in the end each of them; the first outside ``answers``."""
@@ -959,6 +958,15 @@ class _Ways:
         if at == len(self._path):
             self._path.append(0)
         return options[self._path[at]]
+
+    def once(self, asked: object, work: Callable[[], _T]) -> _T:
+        """What ``work()`` gives for *asked*, handed on to who asks the same right after it in this run: worked out again it would be a
+        question of its own, and all that the first answer may be would meet all that the second may."""
+        if not self._running:
+            return work()
+        if self._first is None or self._first[0] is not asked:
+            self._first = asked, work()
+        return self._first[1]
 
     def choice(self, key: tuple[str, ...], options: Sequence[ImportChoice]) -> ImportChoice:
         """The choice for a name, the same one all through a run."""
@@ -6747,7 +6755,7 @@ def _resolve_tier3(
                 )
 
     # x.method() where x has a known type: from the caller's scope, or from the module an imported x comes from
-    typed = _receiver_type(call, classes) if call.call_type == "attribute" else None
+    typed = classes.ways.once(call, lambda: _receiver_type(call, classes)) if call.call_type == "attribute" else None
     method_id = classes.lookup(typed[0], call.call_name) if typed is not None else None
     if typed is None or method_id is None:
         return None
@@ -6808,7 +6816,7 @@ def _owner_of_called(call: RawCall, classes: _ClassResolver) -> tuple[str, _Exac
     if call.call_type == "self_attr_method" and call.enclosing_class_id and call.attr_chain:
         cls = classes.attr_type(call.enclosing_class_id, call.attr_chain[0])
         return (cls, classes.exact_attr(call.enclosing_class_id, call.attr_chain[0], None)) if cls is not None else None
-    return _receiver_type(call, classes) if call.call_type == "attribute" else None
+    return classes.ways.once(call, lambda: _receiver_type(call, classes)) if call.call_type == "attribute" else None
 
 
 def _by_default(call: RawCall, classes: _ClassResolver, given: tuple[str, str]) -> tuple[str, _Exact] | None:

@@ -339,6 +339,34 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` reads the commands in your configurations, too:** `npx vitest --reporter ./scripts/test-reporter.ts` in a workflow, `node -r
+  ./src/tracing.ts dist/main.js` in `docker-compose.yml`, a target of Nx, `lint-staged`, a Taskfile. A file that only such a command names was
+  confirmed dead. It is possibly dead now, and the reason names the file and the line. `cd packages/x &&`, `working-directory:` and `build: ./api`
+  are followed.
+- **A build asks once what a Python call is made on.** For each call without a target it was worked out a second time, and where a name is set from
+  itself many times (`x = x.next()` in loop after loop) the second look doubled the time.
+- **Rust: the functions that `#[serde(with = "module")]` names are in use.** serde's derive calls `serialize` and `deserialize` of that module, and both were
+  told dead. They are alive now, with the field's place as the reason, and each only where the type derives its trait.
+- **Rust: a method is told dead only where no call can mean it.** In `unsafe { node.as_ref().unlink() }` the type of `node` is often not known, so the call has
+  no link, and `unlink` was told dead though it runs. It is `suspected` now, with the place of the call as the reason. Values in `LazyLock`, `LazyCell` and
+  `NonNull` have their type, so calls on them have their link.
+- **Rust: a type written in a function belongs to that function.** Where two functions each write a `struct Wr;` with an impl, as tests do, the second one's
+  methods were told dead, and a trait that it implements was credited to the first one's `Wr`. Names of types and traits written in a function, in an impl, a
+  signature or a field, are now looked up in the function, in those around it, then in the module.
+- **Rust: a type that a glob inside a function brings in is the one Rust means.** In `fn total() { use model::*; let p: Pt = load(); p.show() }`
+  the call of `show` had no link, and where the module has a `Pt` of its own, it led to that one's `show`, which never runs there. A `use` in a
+  function now holds in the block it is written in.
+- **A Go project whose type names stand for each other on two systems can be built.** With `type Shop Rate` in a file for Linux and
+  `type Rate Shop` in one for Windows, `code-intel build` ended with "maximum recursion depth exceeded" and wrote no graph.
+- **`code-intel dead` no longer calls what only a configuration names confirmed dead:** the `globalSetup` of Jest in `package.json` or a JSON
+  file, the `require` of `.mocharc.json` or `.mocharc.yml`, the `migrations` of `ormconfig.json`, the folder in a script such as `kysely
+  migrate --folder src/migrations`. It is possibly dead, and the reason names the file and the line, so you see at once which tool has it.
+- **After an edit in Python every line of a call is still there.** A function that makes an `Item` itself, and may make one through a
+  subclass (`self.item()`), has one link for both. After an edit elsewhere that link lost the first line, or kept the second when the
+  subclass no longer held an `Item`. It is what a fresh build says now.
+- **In a project with C++ and Python, the callers of a C++ override stay after an edit in Python.** Until now any edit of a Python file took
+  them out of the graph, until the next full build: `code-intel callers` said that nobody calls the override.
+  - Your next build builds the graph once in full, so what is missing today comes back.
 - **`callers` and `impact` name the line `self.price = getattr(shop, "price")` for the function `price` again.** The line where a field begins was left out whole,
   as another definition of the name, though it can have the name a second time.
 - `code-intel review` lost every issue of a model's answer that quotes a pattern such as `\d` or `\x1b` with a single
@@ -1266,6 +1294,13 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Commands and reviews do not look through all installed packages again and again.** A small review asked 11 to 15 times which language
+  plug-ins are installed. The list is kept now until a package comes or goes; a server that is running still finds a plug-in that is
+  installed beside it.
+- **A review looks for the callers of a symbol once.** It goes back from each changed symbol to the tests that run it, and symbols that
+  changed together have many callers in common: the links into each were read anew every time. The report is the same.
+- **Dead code in a Python project takes a little less time.** Whether something outside may call a method was worked out for every object that a
+  file hands on. Now only for calls into a library that calls a method of that name. The answers are the same.
 - **`impact` of a name with very many symbols answers at once.** The answer is the list of these symbols, for all of them have no room in one. Before that was
   known, the files were searched for the lines that no link explains, for one symbol after the other, and what was found was thrown away: 1.5 seconds
   for a name of 15 methods in a Go project.

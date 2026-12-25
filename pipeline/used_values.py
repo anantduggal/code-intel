@@ -339,7 +339,9 @@ def link_used_values(graph: KnowledgeGraph, classes: _ClassResolver) -> int:
         why = f"nothing says what the value is; this class has all that is used on it: {used}"
         for caller, method, line, at, *_ in calls:
             for target in sorted({found for cls in able if (found := classes.lookup(cls, method)) is not None} - {caller}):
-                meta = {"call_line": line, "resolution_tier": TIER, "call_type": "attribute", "why": why} | ({"call_at": at} if at else {})
+                meta = {"call_line": line, "resolution_tier": TIER, "derived": True, "call_type": "attribute", "why": why} | (
+                    {"call_at": at} if at else {}
+                )
                 added.append(Edge(caller, target, EdgeType.CALLS, MAY_RUN, meta))
     python.keep()
     pairs = {(e.source_id, e.target_id) for e in added}

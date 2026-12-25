@@ -12,6 +12,7 @@ import pytest
 
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.graph_fixture import build_python_graph
+from pipeline import unseen_uses as unseen
 from pipeline.unseen_uses import unseen_uses
 
 APP = {
@@ -455,3 +456,14 @@ def test_a_name_that_leads_back_to_itself_ends_no_build(tmp_path: Path, body: st
     tracemalloc.stop()
     assert found.keys() == {"shop/cli.py:Node._decref_socketios:Method"}
     assert seconds < 20 and most < 200 << 20
+
+
+def test_only_where_an_object_may_get_to_who_calls_it_is_asked_what_a_name_holds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """json calls no method of the name, so nobody has to know what these thirty give it: in pytest 1,210 scopes were worked out for 156."""
+    looked_into: list[str] = []
+    settled = unseen._settled
+    monkeypatch.setattr(unseen, "_settled", lambda names, bound, scope: looked_into.append(scope.qualified) or settled(names, bound, scope))
+    code = HANDED.format(line="t = Tunnel()\n    socket.SocketIO(t, 'r')").replace("import socket\n", "import json\nimport socket\n")
+    tells = "".join(f"\n\ndef tell{i}():\n    t = Tunnel()\n    return json.dumps(t), socket.gethostbyname('shop')\n" for i in range(30))
+    meta = _meta(build_python_graph(tmp_path, APP | {"shop/cli.py": code + tells}), BY_SOCKET[0])
+    assert meta["dead_detail"] == "unseen_use" and sorted(looked_into) == ["cli.py", "main"]

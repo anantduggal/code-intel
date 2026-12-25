@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 import pytest
 
+from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.graph_fixture import build_python_graph
+from pipeline import call_tracer
 
 LIB = """from typing import Callable, ClassVar
 
@@ -281,3 +285,33 @@ def test_a_flag_of_the_file_decides_nothing(tmp_path):
     graph = build_python_graph(tmp_path / "repo", {"app.py": source}, dead_code=False)
     called = {e.target_id.split(":")[1] for e in graph.iter_edges() if e.type.value == "CALLS" and e.source_id == "app.py:use:Function"}
     assert called == {"Leaf.__call__", "Leaf.go"}
+
+
+def test_what_a_call_is_made_on_is_worked_out_once(tmp_path, monkeypatch):
+    """``x.missing()`` has no target, and then the class of x was asked again, to see whether x holds an object that can be called so."""
+    asked = Counter[str]()
+    work = call_tracer._receiver_type
+    monkeypatch.setattr(call_tracer, "_receiver_type", lambda call, classes: (asked.update([call.call_name]), work(call, classes))[1])
+    build_python_graph(tmp_path, {"lib.py": LIB, "app.py": HEAD + "def use(x: Tools):\n    x.missing(), x.go(), x.kind()\n"})
+    assert (asked["missing"], asked["go"], asked["kind"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("body", "sure"),
+    [
+        ("def use(x: Tools): x.kind()", True),
+        ("def use(c, y):\n    x = Tools() if c else y\n    x.kind()", False),
+        ("def use(c):\n    x = tools() if c else Plain()\n    x.kind()", False),
+        ("TOOLS = Tools()\n\n\ndef use(x=TOOLS): x.kind()", False),
+    ],
+    ids=["one type", "or a value that nobody can type", "of two classes", "only by its default"],
+)
+def test_the_doubt_goes_with_the_answer_that_is_kept(tmp_path, body, sure):
+    """The second look takes what the first found out, and so whether that was certain."""
+    graph = build_python_graph(tmp_path, {"lib.py": LIB, "app.py": HEAD + body + "\n"})
+    (built,) = [
+        e
+        for e in graph.get_edges(edge_type=EdgeType.CALLS)
+        if e.source_id == "app.py:use:Function" and e.target_id == "lib.py:Plain:Class" and e.confidence < 1
+    ]
+    assert (built.confidence > MAY_RUN) is sure

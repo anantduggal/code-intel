@@ -16,6 +16,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -92,6 +93,11 @@ class ModuleResolver:
         self._found: dict[tuple[str, str, str | None], Resolved | None] = {}
         self._outside: dict[tuple[str, str], bool] = {}  # (specifier, folder) -> whether it is a package
         self._layouts: dict[str, tuple[list[tuple[str, str]], list[str]]] = {}
+
+    @cached_property
+    def _in_order(self) -> list[str]:
+        """The files sorted once: each package with a tsconfig asks for them."""
+        return sorted(self.files)
 
     @repo_files.ts_import_lookup
     def resolve(self, specifier: str, importing: str, loaded_by: str | None = None) -> Resolved | None:
@@ -538,6 +544,10 @@ class ModuleResolver:
             return None
         return next((hit for name in (inside, f"{inside}/index") if (hit := self._source_of(home, [name], [name])) is not None), None)
 
+    def output_folders(self, home: str) -> list[str]:
+        """The folders that the tsconfig files in *home* write to, relative to it."""
+        return list(dict.fromkeys(folder for folder, _ in self._layout(home)[0]))
+
     def _layout(self, home: str) -> tuple[list[tuple[str, str]], list[str]]:
         """What the tsconfig files of a package say: (output folder, source folder) pairs, and the source folders."""
         if home not in self._layouts:
@@ -545,7 +555,7 @@ class ModuleResolver:
             for mount in ("", "frontend/"):  # a build may read this repository beside another one
                 repo_files.look_for_module(mount + (f"{home}/tsconfig" if home else "tsconfig"))
             for path in sorted((self.root / home).glob("tsconfig.*json")):
-                pairs, common = source_layout(self.root, path.relative_to(self.root).as_posix(), sorted(self.files))
+                pairs, common = source_layout(self.root, path.relative_to(self.root).as_posix(), self._in_order)
                 sources |= {inside for inside in [self._inside(common) if common is not None else None] if inside is not None}
                 for out, source in pairs:
                     folder, inside = self._inside(out), self._inside(source)
