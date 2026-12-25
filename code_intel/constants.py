@@ -89,6 +89,8 @@ UNREAD_REQUESTS = "unread_requests"
 #: On an Endpoint, and on its link to a handler: the files that serve it, where tests alone load them. A test itself, or a server that only
 #: tests are seen to load (pipeline/of_tests.py).
 LOADED_BY_TESTS = "loaded_by_tests"
+#: The requests that the file sends with a parameter in them, and its calls of functions that do (pipeline/languages/ts_sends.py).
+SENDS = "sends"
 
 
 class EdgeType(_Stored):
