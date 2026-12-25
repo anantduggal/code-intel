@@ -79,6 +79,9 @@ export const f = () => ready
 SHOP["src/shop.ts"] = SHOP["src/shop.ts"].replace("let current", "export let current")
 
 
+CLASSES = "export class Cart { total() { return 1 } }\n\nexport class Bag { total() { return 2 } }\n\n"
+
+
 def _build(repo: Repo, db: Path, *mode: str) -> str:
     done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose", *mode], catch_exceptions=False)
     assert done.exit_code == 0 and (not mode or "falling back" not in done.output), done.output
@@ -112,6 +115,11 @@ UNSEEN = {
         "export function swap() { log() }",
         "export function swap() { inner(); return `${current}` }",
     ),
+    "a line in a body with a shown result that does not lead there": (
+        "desk() { log(); return",
+        "desk() { const trial = inner(); log(trial); if (trial > 1) { log() } /* twice */ return",
+    ),
+    "lines above all of it": ('import { log } from "./log"', '\n\n\nimport { log } from "./log"'),
     "a comment, and lines above": ("export class Cart {", "// carts\n\n\nexport class Cart {"),
     "a new function that nobody names": ("function inner() {", "export function other() { return new Bag() }\n\nfunction inner() {"),
     "a variable of the file that a body only reads": (
@@ -260,6 +268,23 @@ def test_all_of_a_half_written_file_counts(half: str) -> None:
     assert _new_names("export function open(): Cart { return 1 }\n", half) is None
 
 
+@pytest.mark.parametrize(
+    ("inside", "use"),
+    [
+        ("const all = []; k.forEach(() => { all.push(new Cart()) }); return all", "gather([1])[0].total()"),
+        ("let made; const make = () => { made = new Cart() }; make(); return made", "gather([1]).total()"),
+        ("const made: any = {}; function fill() { made.cart = new Cart() } fill(); return made", "gather([1]).cart.total()"),
+    ],
+)
+def test_what_a_function_of_a_body_gives_its_result_is_seen(tmp_path: Path, inside: str, use: str) -> None:
+    files = {
+        "src/shop.ts": f"{CLASSES}export function gather(k: any) {{ {inside} }}\n",
+        "src/use.ts": f'import {{ gather }} from "./shop"\n\nexport function a() {{ return {use} }}\n',
+        **{f"src/other{n}.ts": "export function other() { return 1 }\n" for n in range(3)},  # one of two files would be a build of all
+    }
+    assert _read_again(tmp_path, "src/shop.ts", "new Cart()", "new Bag()", files) == 1
+
+
 #: What a function's body can tell about, and what another file does with it.
 FORMS = {
     "a field that a method sets": ("export class Till { held; init() { this.held = new Cart() } }", "const t = new Till(); t.held.total()"),
@@ -284,6 +309,95 @@ FORMS = {
     "one by a call": (
         "function one() {}\nexport const Till: any = {}\nexport function put() { Object.assign(Till, { go: one }) }",
         "Till.go()",
+    ),
+    "what a branch gives a local": ("export function Till(k) { let c = null; if (k) { c = new Cart() } return c }", "Till(1).total()"),
+    "what a loop gives a local": ("export function Till() { let c; for (const x of [new Cart()]) { c = x } return c }", "Till().total()"),
+    "what a try gives a local": ("export function Till() { let c; try { c = new Cart() } catch { c = null } return c }", "Till().total()"),
+    "a local taken apart": ("export function Till() { const { c } = { c: new Cart() }; const d = c; return d }", "Till().total()"),
+    "a local list that is filled": (
+        "export function Till() { const all = []; const c = new Cart(); all.push(c); return all }",
+        "Till()[0].total()",
+    ),
+    "an object that is filled": ("export function Till() { const r: any = {}; function one() {} ; r.go = one; return r }", "Till().go()"),
+    "an object that a call fills": (
+        "export function Till() { const r: any = {}; function one() {} ; Object.assign(r, { go: one }); return r }",
+        "Till().go()",
+    ),
+    "a class of the body": (
+        "export function Till() { class In { total() { return new Cart() } } ; return new In() }",
+        "Till().total().total()",
+    ),
+    "a function of the body": (
+        "export function Till() { function made() { return new Cart() } ; const c = made(); return c }",
+        "Till().total()",
+    ),
+    "a list that a callback fills": (
+        """export function Till(k: any) { const all = []; k.forEach(() => { all.push(new Cart()) }); return all }""",
+        """Till([1])[0].total()""",
+    ),
+    "what a callback gives a local": (
+        """export function Till(k: any) { let c = null; k.forEach(() => { c = new Cart() }); return c }""",
+        """Till([1]).total()""",
+    ),
+    "a list that is filled beside another variable": (
+        """export function Till(k: any) { const all = []; const n = all.push(new Cart()); return all }""",
+        """Till(1)[0].total()""",
+    ),
+    "a list that a kept callback fills": (
+        """export function Till(k: any) { const all = []; const done = k.map((x) => { all.push(new Cart()); return x }); return all }""",
+        """Till([1])[0].total()""",
+    ),
+    "a list that a function of the body fills": (
+        """export function Till(k: any) { const all = []; function fill() { all.push(new Cart()) } ; fill(); return all }""",
+        """Till(1)[0].total()""",
+    ),
+    "a list that a constant function fills": (
+        """export function Till(k: any) { const all = []; const fill = () => { all.push(new Cart()) }; fill(); return all }""",
+        """Till(1)[0].total()""",
+    ),
+    "a member that a callback gives": (
+        """export function Till(k: any) { const r: any = {}; function one() {} ; k.forEach(() => { r.go = one }); return r }""",
+        """Till([1]).go()""",
+    ),
+    "an object that a call fills beside another variable": (
+        """export function Till(k: any) { const r: any = {}; function one() {} ; const x = Object.assign(r, { go: one }); return r }""",
+        """Till(1).go()""",
+    ),
+    "a local that is set beside another variable": (
+        """export function Till(k: any) { let c; const d = (c = new Cart()); return c }""",
+        """Till(1).total()""",
+    ),
+    "a list that is filled behind an await": (
+        """export async function Till(k: any) { const all = []; await Promise.all(k.map(async () => { all.push(new Cart()) })); return all }""",
+        """(await Till([1]))[0].total()""",
+    ),
+    "what another function may change behind a test": (
+        """export function Till(k: any) { if (!(k instanceof Cart)) { throw 1 } ; [1].forEach(() => { k = k.other }); return k }""",
+        """Till(1).total()""",
+    ),
+    "a member that a method of the body gives": (
+        """export function Till(k: any) { class In { init() { api.go = other } } ; function one() {} ; function other() {} ; const api = { go: one }; return api }""",
+        """Till(1).go()""",
+    ),
+    "a call that may run what changes it": (
+        "export function Till(k: any) { let c: any; const set = () => { c = new Cart() }; k(); return { go: c } }",
+        "Till(1).go.total()",
+    ),
+    "a call that may run another function of the file": (
+        "let held: any\nexport function set() { held = new Cart() }\nexport function Till(k: any) { let c = held; k(); c = held; return { go: c } }",
+        "Till(1).go.total()",
+    ),
+    "a call that may run the same function again": (
+        "class Bag { total() {} }\nlet held: any\nexport function Till(k: any) { held = new Bag(); held = new Cart(); k(); return { go: held } }",
+        "Till(1).go.total()",
+    ),
+    "an assertion": (
+        """export function Till(k: any) { if (!(k instanceof Cart)) { throw 1 } ; return k }""",
+        """Till(1).total()""",
+    ),
+    "a type that a test says": (
+        "export function Till(k: Cart | string) { if (typeof k === 'string') { return new Cart() } ; const c = k; return c }",
+        "Till('a').total()",
     ),
     "a prototype": ("export class Till {}\nexport function put() { Till.prototype.go = function () {} }", "new Till().go()"),
     "a variable of the file": ("export let Till = new Cart()\nexport function put() { Till = null }", "Till.total()"),

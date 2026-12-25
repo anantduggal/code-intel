@@ -4,7 +4,8 @@ When a file changes, those that import it have to be read again only if it shows
 layout and comments included, without the function bodies that nobody outside looks into (:func:`_hidden`). They are most of the code
 and most of the edits. An importer learns what a call gives from the written return type, and looks into the body only where that is
 missing and the function returns something with a type (:func:`shows_its_body`), or where the body gives a variable of the file, or a
-field of its class, a value, or puts one into a list of the file.
+field of its class, a value, or puts one into a list of the file. Then it is what leads there that shows (:func:`_kept`), and no other
+statement of the body.
 
 **Nothing may read more of a file on behalf of another one.** ``test_the_tracer_sees_no_more_of_another_file_than_it_shows`` holds the
 call tracer to it: with every other file :func:`masked` it has to find the same links.
@@ -12,17 +13,23 @@ call tracer to it: with every other file :func:`masked` it has to find the same 
 
 from __future__ import annotations
 
+import bisect
 import functools
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from tree_sitter import Language, Node, Query, QueryCursor, Tree
 
 from pipeline.languages.ts_builtins import ARRAY_ADDS, WRITES_FIRST_ARGUMENT
 from pipeline.ts_scopes import CLASSES, FUNCTIONS
 
+_WORD = re.compile(r"[^\W\d][\w$]*|\$[\w$]*")
+_WRITERS = frozenset(name.rpartition(".")[2].encode() for name in (*ARRAY_ADDS, *WRITES_FIRST_ARGUMENT))
+_ANY_CALL = 0
+_MAY_CALL = re.compile(rb"[(`]|\b(?:await|new|yield)\b")
 _WITHOUT_A_TYPE = frozenset(
     {"string", "template_string", "number", "regex", "true", "false", "null", "undefined", "unary_expression", "update_expression"}
     | {"jsx_element", "jsx_fragment", "jsx_self_closing_element"}
@@ -107,6 +114,10 @@ def new_names(before: str, tree: Tree, source: bytes) -> frozenset[str] | None:
     return frozenset(name for statement in new if statement.offers for name in statement.names)
 
 
+def words(text: str) -> frozenset[str]:
+    return frozenset(_WORD.findall(text))
+
+
 def says(text: bytes, name: str) -> bool:
     """Whether a text has this name as a word."""
     return re.search(rb"(?<![\w$])" + re.escape(name.encode()) + rb"(?![\w$])", text) is not None
@@ -117,7 +128,7 @@ def masked(tree: Tree, source: bytes) -> bytes:
     character keeps its place."""
     text = bytearray(source)
     between = [(node.start_byte, node.end_byte) for node in tree.root_node.named_children if node.type == "comment"]
-    for start, end in [*((start + 1, end - 1) for start, end in _hidden(tree)), *between]:
+    for start, end in [*((start, end) for start, end, _ in _hidden(tree)), *between]:
         text[start:end] = re.sub(rb"[^\n]", b" ", source[start:end])
     return bytes(text)
 
@@ -138,37 +149,129 @@ def _statements(tree: Tree, source: bytes) -> list[_Statement]:
         start, behind, end = node.start_byte, end, node.end_byte
         pieces = [b"" if behind and b"\n" not in source[behind:start] else b"\n"]
         while at < len(hidden) and hidden[at][0] < end:
-            body, start_again = hidden[at]
-            pieces += [source[start:body], b"{\n}" if b"\n" in source[body:start_again] else b"{}"]
-            start = start_again
+            pieces += [source[start : hidden[at][0]], hidden[at][2]]
+            start = hidden[at][1]
             at += 1
         found.append(_Statement(_names(node), node.type != "import_statement", b"".join((*pieces, source[start:end]))))
     return found
 
 
-def _hidden(tree: Tree) -> list[tuple[int, int]]:
-    """Where the bodies stand that nobody outside looks into, in the order of the file, none inside another."""
-    root = tree.root_node
-    parts = QueryCursor(_query(tree.language)).captures(root)
-    whole = [(value.start_byte, value.end_byte) for value in _made_at_once(root)]
-    functions = sorted(parts.get("function", ()), key=lambda node: (node.start_byte, -node.end_byte))
-    own = _own_names(root)
-    handed = parts.get("handed", ())
-    written = [*parts.get("written", ()), *(node for node in handed if _is_written_to(node)), *filter(None, map(_list_filled_by, handed))]
-    writes = sorted(node.start_byte for node in written if not own.isdisjoint(_identifiers(node)) or _gives_a_field(node))
-    hidden: list[tuple[int, int]] = []
+def _hidden(tree: Tree) -> list[tuple[int, int, bytes]]:
+    """Where that stands in the bodies which nobody outside looks into, in the order of the file, none inside another, and what a digest
+    has in its place: all of a body, or of one that shows something the statements that do not lead there (:func:`_kept`)."""
+    functions, writes = _functions_and_writes(tree)
+    places, whole = [write.at for write in writes], [(value.start_byte, value.end_byte) for value in _made_at_once(tree.root_node)]
+    values = [start for start, _ in whole]  # none of them in another
+    writers: dict[str, set[int]] = {}  # name -> who gives it another value or member (:class:`_Write`)
+    for write in writes:
+        if write.by is not None:
+            for name in write.names:
+                writers.setdefault(name, set()).add(write.by)
+    hidden: list[tuple[int, int, bytes]] = []
+    around_it = 0  # where the functions end that began before
     for function in functions:
+        is_inside, around_it = function.start_byte < around_it, max(around_it, function.end_byte)
         body = function.child_by_field_name("body")
-        if body is None or body.type != "statement_block" or (hidden and body.start_byte < hidden[-1][1]):
+        if body is None or body.type != "statement_block":
             continue
         start, end = body.start_byte, body.end_byte
-        if any(a <= start and end <= b for a, b in whole) or any(start < at < end for at in writes):
+        around, value = bisect.bisect(hidden, (start, end, b"")), bisect.bisect(values, start)
+        if (around and start < hidden[around - 1][1]) or (value and end <= whole[value - 1][1]):
             continue
         name = function.child_by_field_name("name")
-        if (name is not None and name.text == b"constructor") or shows_its_body(function):  # a constructor gives the fields
+        if name is not None and name.text == b"constructor":  # it gives the fields
             continue
-        hidden.append((start, end))
+        inside = writes[bisect.bisect(places, start) : bisect.bisect_left(places, end)]
+        gives = [r.start_byte for r in returned_by(function)] if shows_its_body(function) else []
+        # one in another function may give a value to a name of that one, which returns it
+        gives += [write.at for write in inside if write.outside or (is_inside and write.names)]
+        if not gives:
+            bisect.insort(hidden, (start + 1, end - 1, b"\n" if body.start_point.row < body.end_point.row else b""))
+            continue
+        kept, behind = _kept(function, body, gives, inside, writers), start + 1
+        for part in body.named_children:
+            if part.id not in kept:  # with the space before it, so that a line more is a line less again
+                bisect.insort(hidden, (behind, part.end_byte, b""))
+            behind = part.end_byte
     return hidden
+
+
+def _kept(function: Node, body: Node, gives: list[int], writes: list[_Write], writers: Mapping[str, set[int]]) -> set[int]:
+    """The statements of a body that others can learn from: those in which one of the places stands where it *gives* something, a returned
+    value or one that is written outside, and what gives a value to a name that one of these says, to the end. Of the *writes* in the body
+    many stand further inside, in a callback or a function of it. Where not this run alone writes to such a name, any call may do it
+    (:mod:`pipeline.ts_flow`)."""
+    parts = [part for part in body.named_children if part.type != "comment"]
+    starts = [part.start_byte for part in parts]
+    giving: dict[str, list[int]] = {}  # name -> the statements that can give it a value or a member
+    for at, part in enumerate(parts):
+        for name in _bound_by(part):
+            giving.setdefault(name, []).append(at)
+    for write in writes:
+        for name in write.names:
+            giving.setdefault(name, []).append(bisect.bisect(starts, write.at) - 1)
+    todo, kept, needed, by_calls = [bisect.bisect(starts, at) - 1 for at in gives], set[int](), set[str](), False
+    while todo:
+        if (at := todo.pop()) in kept:
+            continue
+        kept.add(at)
+        new = words(_text(parts[at])) - needed
+        needed |= new
+        for name in new:
+            todo += giving.get(name, ())
+            by = writers.get(name, ())
+            if not by_calls and by and (len(by) > 1 or function.id not in by):
+                by_calls = True
+                todo += [i for i, part in enumerate(parts) if _MAY_CALL.search(part.text or b"")]
+    return {parts[at].id for at in kept}
+
+
+def _bound_by(statement: Node) -> frozenset[str]:
+    """The names that a statement of a body can give a value or a member to. Of ``if``, ``for`` and all else that has parts of its own every
+    word: what it asks can say what a name is behind it."""
+    inner = next((c for c in statement.named_children if c.type != "comment"), None) if statement.type == "expression_statement" else None
+    if inner is not None and inner.type == "await_expression":
+        inner = next((c for c in inner.named_children if c.type != "comment"), None)
+    if inner is not None and inner.type == "call_expression":
+        called, given = inner.child_by_field_name("function"), inner.child_by_field_name("arguments")
+        name = called.child_by_field_name("property") if called is not None else None
+        writes = name is None or name.text in _WRITERS
+        return words(" ".join(_text(part) for part in (called, given if writes and name is not None else None) if part is not None))
+    if statement.type in _VARIABLES:
+        parts = [part.child_by_field_name("name") for part in statement.named_children if part.type == "variable_declarator"]
+        return frozenset(name for part in parts if part is not None for name in _identifiers(part))
+    own = statement.child_by_field_name("name") if statement.type in _NAMED else None
+    return words(_text(own or statement))
+
+
+class _Write(NamedTuple):
+    """Where something gets another value or member."""
+
+    at: int
+    names: frozenset[str]  # in what is written to
+    outside: bool  # others can see it
+    by: (
+        int | None
+    )  # the function that does it to a name of its own, ``_ANY_CALL`` for one that another run can do, or None where the file does
+
+
+def _functions_and_writes(tree: Tree) -> tuple[list[Node], list[_Write]]:
+    """The functions of a file and what is written in it, each in its order."""
+    parts, own = QueryCursor(_query(tree.language)).captures(tree.root_node), _own_names(tree.root_node)
+    functions, handed = sorted(parts.get("function", ()), key=lambda node: (node.start_byte, -node.end_byte)), parts.get("handed", ())
+    written = [*parts.get("written", ()), *(node for node in handed if _is_written_to(node)), *filter(None, map(_list_filled_by, handed))]
+    writes, around, begun = list[_Write](), list[Node](), 0
+    for node in sorted(written, key=lambda node: node.start_byte):
+        at, names = node.start_byte, frozenset(_identifiers(node))
+        while begun < len(functions) and functions[begun].start_byte <= at:
+            around.append(functions[begun])
+            begun += 1
+        while around and around[-1].end_byte <= at:
+            around.pop()
+        outside = not own.isdisjoint(names) or _gives_a_field(node)
+        by = None if not around else _ANY_CALL if outside or len(around) > 1 else around[-1].id
+        writes.append(_Write(at, names, outside, by))
+    return functions, writes
 
 
 def _list_filled_by(handed: Node) -> Node | None:

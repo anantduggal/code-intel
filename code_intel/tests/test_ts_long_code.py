@@ -51,6 +51,21 @@ LONG = {
     "cases of a switch": ("function f(x) {}\nexport function g(a) { switch (a) {", "  case {i}: f({i}); break", "} }"),
     "children of a tag": ("function B() { return 1 }\nexport function C() { return <div>", "  <B a={{{i}}} />", "</div> }"),
     "names that a file exports": ("const b = 1", "const a{i} = {i}\nexport {{ a{i} as b{i} }}", ""),
+    "a list that a body fills": (ROW + "export function f() { const a = []", "  a.push(new A())", "  return a }"),
+    "a list that callbacks fill": (ROW + "export function f(x) { const a = []", "  x.forEach(() => {{ a.push(new A()) }})", "  return a }"),
+    "names of its own in a body": (
+        ROW + "function f(x) { return x }\nexport function g() { let b = new A()",
+        "  const a{i} = f({i})",
+        "  return b }",
+    ),
+    "values that lead to the next": (
+        ROW + "export function f() { const a0 = new A()",
+        "  const b{i} = a{i}, a{i}b = b{i}",
+        "  return a0b }",
+    ),
+    "returns": (ROW + "export function f(k) {", "  if (k === {i}) return new A()", "  return null }"),
+    "functions beside values": (ROW, "export const a{i} = new A()\nexport function f{i}() {{ return 1 }}", ""),
+    "functions that set one name": (ROW + "let a = new A()", "export function f{i}() {{ a = new A(); return a }}", ""),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
     "callbacks": (
         "import { useCallback } from 'react'",
