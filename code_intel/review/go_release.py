@@ -4,6 +4,9 @@ A module is released by a tag (go.dev/ref/mod, "Mapping versions to commits"), a
 version is 0 or it has a pre-release suffix. Unstable versions are not subject to compatibility requirements" ("Versions"). Nobody
 outside can import a package `main` or one below an `internal` folder, nor fetch a module whose path begins with no domain
 (`module shop`), and nobody was promised what no release has.
+
+The releases of a program are for those who run it. Its packages can be imported, too, but nobody was told so: a module that has a `main` and
+nowhere offers itself as a library promises only the packages that it shows by their import path.
 """
 
 from __future__ import annotations
@@ -15,7 +18,8 @@ from functools import cached_property
 from pathlib import Path, PurePosixPath
 
 from code_intel.review.snapshot import WORKTREE, git, read_blob, resolve_ref
-from pipeline.languages.go_build import head_of
+from code_intel.review.word_search import lines_matching
+from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_modules import is_unlisted, module_path, version_order
 from pipeline.languages.go_surface import Place, Surface
 
@@ -23,6 +27,24 @@ _GIT_ERRORS = (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError, Ind
 _MAJOR = re.compile(r"(?:/|^gopkg\.in/.*\.)v(\d+)$")  # `example.com/shop/v2`, `gopkg.in/yaml.v3`
 _FETCHED = re.compile(r"(?!-)[a-z\d-]*\.[a-z\d.-]*(?:/|$)")  # "it must contain at least one dot" ("Module paths and versions")
 _RELEASE = re.compile(r"v(\d+)\.\d+\.\d+")  # neither a pre-release nor anything after a `+`
+_SAMPLES = ("example", "examples", "_example", "_examples", "tutorials")
+_LISTS = (
+    ":(exclude)go.mod",
+    ":(exclude)*/go.mod",
+    ":(exclude)*go.sum",
+    ":(exclude)*go.work",
+    ":(exclude)*go.work.sum",
+)  # what a module takes
+
+
+def _first_path(module: str) -> str:
+    """The path of a module without its version: `example.com/shop` of `example.com/shop/v2`, and of `gopkg.in/yaml.v3` the `gopkg.in/yaml`."""
+    return re.sub(r"[/.]v\d+$", "", module) if _MAJOR.search(module) else module
+
+
+def _as_written(module: str) -> str:
+    """What finds the path of a module in a text, in any of its versions."""
+    return rf"{re.escape(_first_path(module))}(?:[/.]v\d+)?"
 
 
 def in_words(names: Iterable[str]) -> str:
@@ -49,6 +71,8 @@ class GoReleases:
         self._modules: dict[str, tuple[str, str]] = {}
         self._releases: dict[tuple[str, str], list[str]] = {}
         self._importable: dict[str, bool] = {}
+        self._shown: dict[tuple[str, str], frozenset[str] | None] = {}  # module -> see _shown_by
+        self._heads: dict[str, int] = {}  # see _lines_before_the_package
         self._surfaces: dict[str, Surface] = {}
         self._unreadable = False
         self._why = ""  # why the source of a release does not answer the last question
@@ -69,6 +93,8 @@ class GoReleases:
             return None
         if not releases:
             return None if self._cut_off or not self._has_tags else False
+        if not self._is_offered(folder):
+            return False
         self._why, inside = "", "" if folder == "." else folder
         for release in releases:
             if self._had(release, inside, name):
@@ -156,6 +182,71 @@ class GoReleases:
     @cached_property
     def _has_tags(self) -> bool:
         return bool(self._tags) or bool(str(git(self.repo, "tag", "--list")).strip())
+
+    def _is_offered(self, folder: str) -> bool:
+        """Whether its module tells others to import the package of a folder."""
+        module, above = at = self._module_of(folder)
+        if at not in self._shown:
+            self._shown[at] = self._shown_by(module, above) if self._is_run(module, above) else None
+        shown = self._shown[at]
+        return shown is None or "/".join(filter(None, (module, f"{folder}/".removeprefix(above).strip("./")))) in shown
+
+    def _is_run(self, module: str, above: str) -> bool:
+        """Whether a module has a program for those who fetch it: in its first folder, below `cmd` (go.dev/doc/modules/layout), or in another one that
+        a text says how to install. Any other is there for its own work, as is one that only `go run` compiles, and an example."""
+        beside = set[str]()
+        for path, _line, _text in lines_matching(
+            self.repo, self.commit, ("-E", "-e", "^package main([^a-zA-Z0-9_]|$)"), f":(glob){above}**/*.go"
+        ):
+            at = PurePosixPath(path)
+            if {"internal", "vendor", *_SAMPLES} & set(at.parts[:-1]) or at.name.endswith("_test.go") or is_unlisted(str(at.parent)):
+                continue
+            first, _called, cgo = head_of(self._at(path))
+            if self._module_of(str(at.parent)) == (module, above) and build_rank(build_condition(path, first, cgo)):
+                folder = path.removeprefix(above).rpartition("/")[0]
+                if not folder or "cmd" in folder.split("/"):
+                    return True
+                beside.add(folder)
+        named = [re.compile(rf"\bgo (?:install|run|get)\b.*{_as_written(module)}/{re.escape(folder)}(?![\w/-])") for folder in beside]
+        return any(each.search(said) for _path, said in self._texts(module) for each in named) if named else False
+
+    def _texts(self, module: str) -> list[tuple[str, str]]:
+        """The lines that name a module and are no code: each with its file, any but one of Go or one that lists what a module takes."""
+        found = lines_matching(self.repo, self.commit, ("-F", "-e", _first_path(module)), ".", ":(exclude)*.go", *_LISTS)
+        return [(path, said) for path, _line, said in found]
+
+    def _shown_by(self, module: str, above: str) -> frozenset[str] | None:
+        """The packages of a module that its texts, the comments of its code and its examples tell others to import; None where it offers itself as a
+        whole: by how to fetch it, by its page of documentation, or by the import of its first package. It may do so under the path that it had before
+        its second version."""
+        own, end = _as_written(module), r"(?![\w-]|/[\w.-]*\w|\.\w)"
+        page = rf"(?:pkg\.go\.dev|godoc\.org)/(?:badge/)?{own}"
+        offers = re.compile(
+            rf"{page}(?:\.svg)?{end}|\bgo get\b.*[\s\"'`]{own}(?:/\.\.\.|{end})|(?:^\W*|\brequire\W+){own}\s+v\d+\.\d", re.MULTILINE
+        )
+        # `import "a/b"`, or a line of a longer one: `b "a/b"`, in a comment as well
+        imports = re.compile(rf'(?:\bimport\b[^"]*|^[\s/*>#|`]*(?:[\w.]+\s+)?)"{own}(/[^"\s]*)?"')
+        pages, quoted = re.compile(rf"{page}(/[\w./-]*\w)"), re.compile(rf'"{own}(/[^"\s]*)?"')
+        shown = set[str]()
+        for _path, said in self._texts(module):
+            if offers.search(said):
+                return None
+            shown.update(imports.findall(said), pages.findall(said))
+        examples = {path for path, _line, _text in lines_matching(self.repo, self.commit, ("-e", "^func Example"), "*_test.go")}
+        for path, line, said in lines_matching(self.repo, self.commit, ("-F", "-e", _first_path(module)), "*.go"):
+            at = PurePosixPath(path)
+            if self._module_of(str(at.parent)) == (module, above) and (
+                {*_SAMPLES} & set(at.parts) or at.name.startswith("example") or path in examples
+            ):
+                shown.update(quoted.findall(said))
+            elif imports.search(said) and (said.lstrip().startswith(("//", "*")) or line <= self._lines_before_the_package(path)):
+                shown.update(imports.findall(said))
+        return None if "" in shown else frozenset(f"{module}{package.rstrip('/')}" for package in shown)
+
+    def _lines_before_the_package(self, path: str) -> int:
+        if path not in self._heads:
+            self._heads[path] = head_of(self._at(path))[0].count("\n")
+        return self._heads[path]
 
     def _can_be_imported(self, file_path: str) -> bool:
         if file_path not in self._importable:
