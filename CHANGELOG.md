@@ -358,6 +358,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The first file in a folder that a package loads is in use at once.** With `new Umzug({ migrations: { glob: "migrations/*.ts" } })` written first
+  and `migrations/one.ts` added later, in a new folder, `code-intel build --incremental` called the migration dead until the next whole build.
+  - Your next build builds the graph once in full.
 - **Rust: a method that `unix.rs` and `windows.rs` each write for one type has its callers in both files.** The first file's had all the calls, those from inside the
   second file, too, and the second file's was told dead. A type that stands twice, once for each system, is
   one type to who reads and who sets its fields, and a use under a `cfg` leads only to the one that is built with it.
