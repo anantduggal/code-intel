@@ -1737,6 +1737,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of what still uses a removed name share two reports.** 81 cases that each built a repository and its report lie side
+  by side in two, and one Python runs the code of all 41 that are held against Python. Nothing changes in how code-intel behaves.
 - **The tests that an update equals a full build share one history.** Seventeen cases that each built a small repository several
   times lie side by side in one, and each step compares every stored column. Nothing changes in how code-intel behaves.
 - **The test of how a description's named tests are looked for reviews one repository once.** 31 cases that differed only in the
