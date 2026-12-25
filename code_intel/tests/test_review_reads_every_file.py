@@ -39,16 +39,16 @@ def test_a_caller_in_a_folder_that_the_releases_leave_out_is_named(git_repo):
 
 @pytest.mark.parametrize("folder", ["scripts", "shop"], ids=["kept from the releases", "in them"])
 def test_files_whose_name_the_disk_refuses_are_left_out_alone_and_named(git_repo, tmp_path, folder):
-    """A Mac holds no name that is no UTF-8, and git's own checkout leaves such a file out. Linux holds it, and there it is read."""
+    """A Mac holds no name that is no UTF-8, and git's own checkout leaves such a file out. Linux holds it. The change edits both."""
     said = _said(git_repo, "shop", "scripts/ export-ignore\n")
     repo, commits, name = tmp_path / "shop", list[str](), f"{folder}/caf\udce9/%s.toml"
 
     def git(*command: str, given: bytes = b"") -> str:
         return subprocess.run(["git", *command], cwd=repo, input=given, capture_output=True, check=True).stdout.decode().strip()
 
-    blob = git("hash-object", "-w", "--stdin", given=b"[rate]\n")
     for side in ("HEAD~1", "HEAD"):
         git("read-tree", side)
+        blob = git("hash-object", "-w", "--stdin", given=f"side = '{side}'\n".encode())
         git(
             "update-index",
             "--add",
@@ -64,6 +64,7 @@ def test_files_whose_name_the_disk_refuses_are_left_out_alone_and_named(git_repo
         holds_it = False
     report = review(repo, f"{commits[0]}..{commits[1]}")
     assert _rows(report.findings) == said
+    assert {file["path"] for file in report.files} == {"shop/tax.py", *(f"{folder}/caf\\xe9/{n}.toml" for n in (1, 2))}
     assert [all(f"{folder}/caf\\xe9/{n}.toml" in note for n in (1, 2)) for note in report.notes if "this disk" in note] == (
         [] if holds_it else [True]
     )
