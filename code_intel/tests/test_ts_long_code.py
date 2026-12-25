@@ -9,10 +9,13 @@ from types import FrameType
 from typing import Any
 
 import pytest
+from tree_sitter import Parser, QueryCursor
 
 import pipeline
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_graph
+from pipeline import ts_fields, ts_parser, ts_recover, ts_shown
+from pipeline.ts_parser import TSX_LANGUAGE
 
 OURS = str(Path(pipeline.__file__).parent)
 LENGTH = 80
@@ -22,7 +25,32 @@ LONG = {
     "a list with a type": (ROW + "export const a: Row[] = [", "  {{ id: {i} }},", "]"),
     "a list of functions": ("export const a = [", "  (x) => x.go{i}(),", "]"),
     "a list of lists": (ROW + "export const a: Row[][] = [", "  [{{ id: {i} }}],", "]"),
+    "a tuple with an open end": (ROW + "export const a: [A, ...Row[]] = [new A(),", "  {{ id: {i} }},", "]"),
     "a list of names": ("function f() {}\nexport const a = [", "  f,", "]"),
+    "functions, each asked for what it gives": (ROW, "export function f{i}() {{ return new A() }}\nf{i}().go()", ""),
+    "a list that is filled": (ROW + "const a = []", "a.push(new A())", "export function f() { a[0].go() }"),
+    "a list that is filled with objects": (
+        "const a = []",
+        "a.push({{ go: (x) => x.go{i}() }})",
+        "export function f() { for (const b of a) b.go() }",
+    ),
+    "a list of objects, then read": (
+        "const a = [",
+        "  {{ go: (x) => x.go{i}() }},",
+        "]\nexport function f() { for (const b of a) b.go() }",
+    ),
+    "a call with many arguments": ("function f(...x) {}\nf(", "  {{ id: {i} }},", ")"),
+    "calls in a file": ("function f(x) { return x }", "f({i})\nexport const a{i} = f({i})", ""),
+    "statements in a function": ("function f(x) { return x }\nexport function g() {", "  const a{i} = f({i})", "}"),
+    "a variable that is set again": (
+        ROW.replace("go() {}", "go() { return this }") + "export function f() { let a = new A()",
+        "  a = a.go()",
+        "}",
+    ),
+    "fields of a class": ("export class C {", "  a{i} = {i}", "  b() { return this.a1 } }"),
+    "cases of a switch": ("function f(x) {}\nexport function g(a) { switch (a) {", "  case {i}: f({i}); break", "} }"),
+    "children of a tag": ("function B() { return 1 }\nexport function C() { return <div>", "  <B a={{{i}}} />", "</div> }"),
+    "names that a file exports": ("const b = 1", "const a{i} = {i}\nexport {{ a{i} as b{i} }}", ""),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
 }
 
@@ -39,7 +67,7 @@ def _times_run(folder: Path, code: str) -> Counter[tuple[str, int]]:
     before = sys.gettrace()
     sys.settrace(lambda frame, event, _: line if frame.f_code.co_filename.startswith(OURS) else None)
     try:
-        build_graph(folder, {"a.ts": code})
+        build_graph(folder, {"a.tsx": code})
     finally:
         sys.settrace(before)
     return times
@@ -52,6 +80,27 @@ def test_no_line_runs_four_times_as_often_for_twice_the_code(tmp_path: Path, kin
         _times_run(tmp_path / str(n), "\n".join([first, *(each.format(i=i) for i in range(n)), last, ""])) for n in (LENGTH, 2 * LENGTH)
     )
     assert {at: (short[at], times) for at, times in long.items() if short[at] > LENGTH and times > 2.6 * short[at]} == {}
+
+
+NAMES = "\n".join(f"  a{i}," for i in range(1000))
+
+
+SEARCHED = {kind: "\n".join([first, *(each.format(i=i) for i in range(1000)), last]) for kind, (first, each, last) in LONG.items()} | {
+    "an export of many": f"export {{\n{NAMES}\n}}",
+    "an export of many from a file": f"export {{\n{NAMES}\n}} from './b'",
+    "an import of many": f"import {{\n{NAMES}\n}} from './b'",
+}
+
+
+@pytest.mark.parametrize("kind", SEARCHED)
+def test_a_search_keeps_no_match_open_for_each_line(kind: str) -> None:
+    """A pattern whose end is told by what stands behind a long list, ``export { a, b, ... } from``, keeps one match open for each of its names,
+    and goes through all of them at each step."""
+    root = Parser(TSX_LANGUAGE).parse(SEARCHED[kind].encode()).root_node
+    for query in (ts_parser._file_query, ts_shown._query, ts_fields._query, ts_recover._marked_query):
+        cursor = QueryCursor(query(TSX_LANGUAGE), match_limit=200)
+        cursor.captures(root)
+        assert not cursor.did_exceed_match_limit, query.__module__
 
 
 @pytest.mark.parametrize(

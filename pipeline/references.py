@@ -750,7 +750,7 @@ NAMED = (
     "(subscript_expression index: (binary_expression left: (binary_expression left: (string) @start)))",
     "(import_specifier name: (_) @name)",
     "(import_clause (identifier) @name)",  # often the name of the default export, and all that is known of a path that is not resolved
-    "(export_statement (export_clause (export_specifier name: (_) @name)) source: (_))",
+    "(export_statement source: (_)) @given_on",  # ``export { quote } from "./b"``: with its names in the pattern, each would stay open to the end
     "(export_specifier name: (_) @name alias: (_))",  # ``export { quote }`` alone uses nothing: who takes it has to name it
 )
 _BARE = frozenset({"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern", "type_identifier"})
@@ -772,6 +772,10 @@ def names_read(tree: Tree, source: bytes, own: Mapping[str, bool], named: Mappin
     lines: dict[str, set[int]] = {}
     for node in named.get("name", ()):
         lines.setdefault((node.text or b"").decode("utf-8", errors="replace"), set()).add(node.start_point[0] + 1)
+    for clause in (c for statement in named.get("given_on", ()) for c in statement.named_children if c.type == "export_clause"):
+        for name in (one.child_by_field_name("name") for one in clause.named_children):
+            if name is not None:
+                lines.setdefault((name.text or b"").decode("utf-8", errors="replace"), set()).add(name.start_point[0] + 1)
     for node in chain(named.get("text", ()), named.get("start", ())):
         name = tsast.string_value(node) if node.parent is not None and node.parent.type == "subscript_expression" else None
         if name is None and (start := tsast.string_start(node)):  # stored as Python's computed names are: ``on*``, ``self.on*`` for its own class
