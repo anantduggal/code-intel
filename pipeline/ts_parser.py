@@ -306,8 +306,7 @@ def found_in(tree: Tree) -> _Found:
 
 @functools.cache
 def _file_query(language: Language) -> Query:
-    has_tags = language.id_for_node_kind("jsx_opening_element", True) is not None  # the grammar for ``.ts`` has none
-    return Query(language, " ".join((_NESTED, _LOADS, _CALLED, *((_TAGS,) if has_tags else ()), *NAMED)))
+    return Query(language, " ".join((_NESTED, _LOADS, ts_shown.called_names(language), *NAMED)))
 
 
 def _component(file_path: str, code: Code) -> Node:
@@ -479,9 +478,6 @@ def _exported_by_name(root: Any) -> set[str]:
     return {_node_text(s.child_by_field_name("name")) for s in specs if (a := s.child_by_field_name("alias")) is None or a.text != b"default"}
 
 
-# The names that a file calls, makes with ``new`` or uses as a tag.
-_CALLED = "(call_expression function: (identifier) @called) (new_expression constructor: (identifier) @called)"
-_TAGS = "(jsx_opening_element name: (identifier) @called) (jsx_self_closing_element name: (identifier) @called)"
 _NESTED = """[
   (function_declaration) @definition (generator_function_declaration) @definition
   (class_declaration) @definition (abstract_class_declaration) @definition

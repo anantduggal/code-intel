@@ -327,9 +327,14 @@ LEADS: dict[str, tuple[dict[str, str], str, str, str, set[str]]] = {
     ),
     "what a function of a package is given, for a name that is exported later": (
         {"a.ts": "export function open() { return 1 }\n",
-         "made.ts": 'import { make } from "shop"\nimport { open } from "./a"\n\nconst till = make(open)\n\nexport { till }\n',
+         "made.ts": 'import { make } from "shop"\nimport { open } from "./a"\n\nlet till = make(open)\n\nexport { till }\n',
          "far.ts": 'import { till } from "./made"\n\nexport function use() { return till.total() }\n'},
         "a.ts", "function open()", "function unlock()", {"made.ts", "far.ts"},
+    ),
+    "a constant that a call in a function makes a symbol": (
+        {"a.js": 'const { make } = require("shop")\nconst till = make(1)\nfunction open() {\n  return 1\n}\nmodule.exports = { till, open }\n',
+         "far.js": 'const a = require("./a")\nfunction use() { return a.till() }\nmodule.exports = { use }\n'},
+        "a.js", "  return 1\n", "  till()\n  return 1\n", {"far.js"},
     ),
     "what a function of a package is given, for a part of it": (
         {"a.ts": "export function open() { return 1 }\n",
