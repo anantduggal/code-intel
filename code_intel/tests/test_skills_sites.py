@@ -627,11 +627,12 @@ def test_a_submodule_is_searched_with_the_repository(tmp_path: Path) -> None:
     assert [m.path for m in search(tmp_path, ["total"])] == ["vendor/sums/a.py"]
 
 
-def test_a_file_too_big_to_hold_gives_each_line_with_the_text_around(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_file_too_big_to_hold_gives_each_place_with_the_text_around(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(source, "MAX_FILE_BYTES", 100)
     (tmp_path / "data.js").write_text("é = 1\n" + "x" * 5_000 + " total(1) total(2)" + "y" * 5_000 + "\n\nsubtotal\ntotal")
-    first, last = search(tmp_path, ["total"])
-    assert (first.line, first.text[first.col :][:8], last.line, last.text) == (2, "total(1)", 5, "total") and len(first.text) < 2_000
+    *both, last = search(tmp_path, ["total"])  # all of the file can be one line
+    assert [(m.line, m.text[m.col :][:8]) for m in both] == [(2, "total(1)"), (2, "total(2)")] and (last.line, last.text) == (5, "total")
+    assert len(both[0].text) < 2_000
 
 
 def test_a_piece_of_a_word_is_found_in_any_case_and_in_a_file_too_big_to_hold_as_in_a_small_one(

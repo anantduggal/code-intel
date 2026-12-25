@@ -46,6 +46,10 @@ gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `i
 where the type has a method of that name, with the callers of the method as well. Of a type that stands twice under two `cfg`s each version is
 asked that can be built with the place, and `Handle.raw` finds the field in each version that has it. Search and dead code leave fields out.
 
+A file can define one path twice, mostly under two `cfg`s. `callers`, `impact` and `context` of `crate::pick`, `Handle::new` or `src/lib.rs:pick` then
+answer with each version under a heading of its own, in JSON under `versions`; `pick#2` or an id asks for one alone. The methods of both versions of
+a type are listed at the first one.
+
 ## How the crate and module structure is found
 
 - **Crates come from `Cargo.toml`.** That covers workspace members, the lib, bins (`src/main.rs`, `src/bin/*`,
@@ -111,6 +115,17 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use i
   trait and from traits that extend those implementations. The receiver must resolve to a function
   and the argument count must match. A unique visible candidate stays possible (0.5) because
   other bounds and the return type may still rule it out.
+- **Of several methods with one name** a call leads to the one that Rust runs (Rust Reference, method-call expressions): the value's type, then a reference to
+  it, then a mutable one, then the same behind each `*`; at each of these the type's own method before a trait's. Of traits those in scope count, also by a glob
+  or `as _`; of impls those whose arguments fit: `impl Cache<u8>` is not for a `Cache<u16>`; of one trait in several impls, `impl Put<u8>` and `impl Put<u16>`,
+  the one that takes what is given, or gives what a `let` asks for. Where the code does not say how a value is borrowed, or for which argument, each method
+  that it can be is a possible call (0.6), with their number in `metadata.one_of`.
+- **A type that a macro writes** (`seek!(pub enum Seek { .. })`) has no node. Its methods belong to the `Seek` of the module where its own `impl Seek` stands,
+  so a value of that type leads to them, also where several files have a `Seek` each.
+- **An impl for a type parameter** (`impl<T: Named> Tag for T`, for `&T` too) gives its methods to each type that meets the bounds, after the type's
+  own methods and those of the traits written for it. The trait must be in scope. A bound of the workspace is met by an impl of the project, one
+  such impl may lead to the next (four steps); one of std or of another crate by the project's own impl or derive. Of a type of another crate
+  nobody here can say it: then the call is possible (0.6), and has no link where it is a type of std, which may have a method of that name.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on

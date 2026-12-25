@@ -5,7 +5,7 @@ edit in a module the handler imports leaves the graph as a full build of the sam
 from collections.abc import Callable
 from pathlib import Path
 
-from code_intel.constants import EdgeType
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.tests.differential import Repo, run_replay
 
 WEB = {
@@ -41,3 +41,41 @@ def test_a_route_whose_handler_imports_the_edited_module_survives_the_refresh(tm
     for step in steps:
         lost = {k for k in step.diff.missing_edges | step.diff.stale_edges if k[2] == "ROUTES_TO"}
         assert not lost, (step.name, lost)
+
+
+ADMIN = {
+    "shop/__init__.py": "",
+    "shop/routers.py": (
+        "from fastapi import APIRouter\n\n\nclass Admin(APIRouter):\n"
+        "    def __init__(self, prefix: str = '/admin') -> None:\n        super().__init__(prefix=prefix)\n"
+    ),
+    "shop/debug.py": "from shop.routers import Admin\n\nrouter = Admin()\n\n\n@router.get('/log')\ndef log() -> list[str]:\n    return []\n",
+    "shop/views.py": "def add_health(app) -> None:\n    @app.get('/health')\n    def health() -> str:\n        return 'ok'\n",
+    "shop/main.py": (
+        "from fastapi import FastAPI\n\nfrom shop import debug\nfrom shop.views import add_health\n\n"
+        "app = FastAPI()\napp.include_router(debug.router)\nadd_health(app)\n"
+    ),
+}
+
+
+def test_a_route_follows_the_class_of_its_router_and_the_call_that_gives_an_app(tmp_path: Path) -> None:
+    """Both stand in another file than the route, and the update reads only what changed."""
+    steps = run_replay(
+        tmp_path,
+        [
+            ("routes", _writer(ADMIN)),
+            ("the class", _writer({"shop/routers.py": ADMIN["shop/routers.py"].replace("'/admin'", "'/staff'")})),
+            ("the call", _writer({"shop/main.py": ADMIN["shop/main.py"].replace("add_health(app)", "add_health(object())")})),
+        ],
+    )
+    found = [
+        {
+            (n.metadata or {})["route_path"]: bool((n.metadata or {}).get("prefix_dynamic"))
+            for n in s.incremental.iter_nodes()
+            if n.kind == NodeKind.ENDPOINT
+        }
+        for s in steps[1:]
+    ]
+    assert found == [{"/staff/log": False, "/health": False}, {"/staff/log": False, "/health": True}]
+    for step in steps:
+        assert not {k for k in step.diff.missing_edges | step.diff.stale_edges if k[2] == "ROUTES_TO"}, step.name

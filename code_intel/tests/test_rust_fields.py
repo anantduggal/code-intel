@@ -300,12 +300,13 @@ def test_a_field_is_asked_for_without_the_number_of_a_version(tmp_path: Path) ->
         raw, size = f"{owner}raw", f"{owner}size"
         for command in ("callers", "impact"):
             assert said(command, raw)["symbol"]["id"] == "src/main.rs:Handle#2.raw:Field", (command, raw)
-            assert {c["id"] for c in said(command, size)["candidates"]} == {one, other}, (command, size)
+            both = said(command, size)
+            assert [each["symbol"]["id"] for each in (both, *both["versions"])] == [one, other], (command, size)
             told = _tool(repo, size, command)
             assert "on_unix" in told and "on_windows" in told and "Not it" not in told, (command, told)
             assert "on_windows" in _tool(repo, raw, command), (command, raw)
         assert "pub raw: i64" in _tool(repo, raw, "context")
-        assert one in (told := _tool(repo, size, "context")) and other in told
+        assert "on_unix" in (told := _tool(repo, size, "context")) and "on_windows" in told
     for name, user in ((one, "on_unix"), (other, "on_windows"), ("Handle#2.size", "on_windows")):  # each can still be asked for alone
         assert [c["name"] for c in said("callers", name)["callers"]] == [user]
     whole = said("callers", "Handle.age")  # a method, and the field of its name in each version

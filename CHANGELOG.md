@@ -105,6 +105,9 @@
   build again.
 
 ### Added
+- **Rust: a method that a type has only through `impl<T: Named> Tag for T` has its callers.** `orange.tag()` had no link, so `callers tag` said that
+  nobody calls it. Now it leads to that impl where the trait is in scope and the type meets the bounds, by the project's own impls and derives;
+  where nobody here can say that (a type of another crate as a `Future`), the call is a possible one.
 - **A handler that stands in an object is a function of its own.** `app.route({ method: "GET", url: "/orders", handler: async (req) => load(req.id) })`
   is how Fastify's documentation declares a route, and `callers load` named the file. It names the handler now, and the route leads to it: also for
   `handler(req) { ... }`, `{ handler }`, `app.get("/orders", { handler })` and `const route = { ... }; app.route(route)`. So does
@@ -435,6 +438,40 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a call inside a macro at the top of a file no longer ends the whole build.** `once!(SUM, Price(1).total())`, where two traits
+  have a method `total`, stands in no function. Since the change that finds the method which Rust runs, its search asked for that
+  function's own trait, and the project got no graph at all. The call has its link now, as one in a function has.
+- **A review by the `claude` program says when its answer was cut.** An answer that reached the model's limit just behind an issue was read as a whole
+  one, with the issues that came by then and no word of the rest. It ends with "the review reached its output token limit" now, as with an API key.
+- **The first TypeScript of a project is in the graph before you commit it.** In a project without any, a new `price.ts`, `price.js`, `Price.vue` or program of
+  Node.js was left out of every answer, and `build --incremental` said that nothing had changed, until the file was committed or something else was edited.
+- **`impact` in Go no longer names the address of a package, or a comment of an assembler file, as a line that may use your function.** For a method `sort`
+  the text `"example.com/kit/sort"` counted, and so did each comment in a `.s` file that has the word, so an answer that had every user was not whole.
+- **A model's answer that lacks only its last bracket is read.** A review ended with "the model's answer cannot be read" and lost all that it said. The same
+  reader takes the answers about a fix, about what the author accepts and of the model that checks: a backslash that JSON does not know cost the first
+  two their whole answer.
+- **A review no longer names a line that uses another definition of the same name.** A class lost its method `createMiddleware`, and each call of the
+  function `createMiddleware` beside it was told as a use that will fail. A line that the graph of the old side already leads to another definition
+  is no lost use.
+- **Rust: a type, a function or a method that one file has twice, for two systems, is answered with both.** With `#[cfg(unix)] fn pick()` beside
+  `#[cfg(windows)] fn pick()`, `impact crate::pick` named the users of the first alone and said that this was all. `callers`, `impact` and
+  `context` now show each version with its own file, line and users, and `pick#2` means the second alone.
+- **Rust: of several methods with one name, a call leads to the one that Rust runs.** It went to the first in the file: `Boxed::make()` to a trait's `make` beside
+  the type's own, `b.mark()` to `mark(&mut self)` where a trait's `mark(&self)` runs, a `Cache<u16>` to the method of `impl Cache<u8>`, `bag.put(at, key)` to
+  the first `impl Put<..>` whatever `key` is, and a call to a trait that is not in scope, as `waker.wake()` to a project's trait for `Waker`. Where the code does
+  not say which one it is, each is a possible call.
+- A FastAPI or Flask route on a router class of your own (`class AdminRouter(APIRouter)`) has its whole address now, with the prefix that the
+  class hands on; so has one on an app that a function is given. Where the beginning cannot be known, the route says so. Before, such a route
+  stood in the graph at an address that no client asks for, and the pages that call it had no link to it.
+- **A default export that a change takes away is told, with every file that imports it.** `export default function Card` became `export function Card`: each
+  `import Card from './Card'` failed, and `review` and `diff-impact` said nothing, for the function was still there. Whatever name a file gives to the default
+  that it imports, its lines are named now, and `export { default as Card } from './Card'` too.
+- **A React component that you wrap is not told as gone.** After `const Card = observer(...)` with the same `export default Card`, a review
+  said that each file with `import Card from "./card"` will fail. A default import is followed to what is the default of that file now, also where
+  that has another name, none, or comes from another file. Where nothing is the default any more, each use is told as before.
+- **A method that a class still gives by a field is not told as gone.** After `createMiddleware = this.defineMiddleware`, the old name kept for its callers,
+  a review said that each call of `factory.createMiddleware()` will fail. The same in Python for `create = define`. The other
+  method has to be declared as the old one was, and the field may not be more private.
 - **A review no longer ends at a file whose name is no UTF-8.** An old test file can have such a name. On a Mac, whose disk cannot hold it,
   the review stopped with "Illegal byte sequence"; where the change itself touched the file, it stopped on every system. On a Mac that file
   alone is left out now, as by git's own checkout, and is named; what the change says of it is reviewed.
@@ -1632,6 +1669,22 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` names every line of a direct user.** It named the first ten and then said "... (23 places)", but whoever changes the function has to edit each of them. A
+  file of tests that uses the symbol outside of a named test, as in TypeScript, stood there by its name alone: it has its lines now, too. In a long answer the rows come
+  first, then the lines of the program, then those of the tests, and what has no room is told with the command that has it.
+- **The first answer after an edit comes a little sooner.** Such a question asked git three times for the list of all files, and looked at each
+  file as often: to compare the graph with them, to look for an older graph that fits, and to update. Now it hands on what it has seen.
+- Tests only: the forms that a Rust macro can have in front of an arrow (`hashmap! { helper(1) => 2 }`) are tested at the
+  top of a file alone, no longer in a function as well, and the ten that were right before the cure they came with are gone.
+- **`impact` answers sooner for a name that is a common word in a large data file.** For `url` and `search`, which stand 97,000 and 48,000 times in one file,
+  a fifth and two fifths of the time of the processor went into three questions asked of each place at more than they cost.
+- **`impact` names a line of settings, a script or a page only where it may use the symbol, and counts the others.** For a function `set` it named each
+  `set -e` of the shell, and for `test` each job `test:` of a workflow, so the answer was never whole. Now a line is counted, not named, where its form
+  shows another meaning: a command of its own, a key, a comment, a part of a path, of an option or of a longer word. The answer says how many there are and
+  gives the command that lists them, for whoever renames or deletes the symbol: `code-intel sites --name set --beside`. Every other form is named:
+  `lib:duty`, `on_pay: add_item`, `uv run invoke lint`, `gulp styles`, `<hook>add_item</hook>`. And every file that has a name is looked at: the answer
+  stopped after 200 files, and could not be whole for a name that stands in more. Only a name with more than 150 open lines of code, for which no answer
+  is whole, has the lines of further files counted, with the command that judges them. In a file over 2 MB each place of a name on a line counts, not the first.
 - **After an edit of something that a TypeScript file exports fewer files are read again.** An update read whoever imports the file, directly or
   through others, if the file showed anything else than before. Now only those to whom a name of the edited statement leads: another prop type
   is nothing to who imports a helper from the same file.

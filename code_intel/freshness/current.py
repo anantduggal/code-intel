@@ -4,10 +4,11 @@ undone) only needs CURRENT pointed at it again. Every question asks this first, 
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,7 +32,8 @@ from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.languages import load_plugins
 from pipeline.languages.of_file import suffix, with_ending
 from pipeline.repo_files import RepoReads
-from pipeline.scan import ScanContext, Scanner, build_scan_context, repo_scan_context
+from pipeline.scan import ScanContext, Scanner, build_scan_context, disabled_languages, repo_scan_context
+from pipeline.ts_file_walker import reads_its_own
 
 
 def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = ()) -> str:
@@ -158,6 +160,7 @@ def compare(
     scan: ScanContext,
     head: str | None = None,
     *,
+    own_typescript: Callable[[], bool],
     left: dict[str, str] | None = None,
 ) -> Compared:
     """Whether the stored graph already is what a build would produce: same commit(s), same inputs, same files.
@@ -167,6 +170,8 @@ def compare(
 
     Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
     whether the edits are committed makes no difference. The commit counts for the history: what changed together.
+    ``own_typescript``: whether a build would read TypeScript of the repository itself now. Where the stored one read none, nothing else
+    says that the first file of it came: a repository can hold some that no build reads, such as a minified bundle.
     """
     other = Compared(current=False)
     if not digest or manifest.inputs_digest != digest:
@@ -192,6 +197,8 @@ def compare(
         counts = without_what_cannot_be_read(manifest, db_path.parent, counts, mounts(scan, repo_path, frontend_root), left)
     if not changed_sources(manifest.read_files, counts).is_empty or not changed_beside(manifest.read_files, counts).is_empty:
         return Compared(current=False, now=now)
+    if not manifest.ts_at_real_paths and own_typescript():  # asked last: git's list is to be as young as the files that are compared
+        return other
     # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
     return Compared(head is None or waits is not None or _git_rev_parse(repo_path) == head, now)
 
@@ -322,10 +329,16 @@ def git_answers(
 
 
 def _inputs(
-    repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None, config: Path | None, no_language: tuple[str, ...]
+    repo_path: Path,
+    frontend: str,
+    exclude: tuple[str, ...],
+    exclude_file: Path | None,
+    config: Path | None,
+    no_language: tuple[str, ...],
+    scanner: Scanner | None = None,
 ) -> tuple[ScanContext, str]:
     """How a build with these options reads the project, and the digest of what it reads beside the code."""
-    scan = build_scan_context(repo_path, exclude, exclude_file, config)
+    scan = build_scan_context(repo_path, exclude, exclude_file, config, scanner)
     return scan, inputs_digest(scan, Path(frontend) if frontend and not _lists_several(scan) else None, no_language)
 
 
@@ -400,10 +413,12 @@ def matching_revision(
     *,
     left: dict[str, str] | None = None,
     names: list[str] | None = None,
+    scanner: Scanner | None = None,
 ) -> Path | None:
     """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
     ``left``: see :func:`compare`; for the first of them, the published one. An older one has to fit as a whole.
     ``names`` gets what git listed for the comparison (:func:`~pipeline.fingerprint.listed`), when one of them fits.
+    ``scanner`` lists the files and looks at each, once however many ask it: a question hands it on to the build that it starts.
 
     It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
     only after staging, and the build would then publish an identical copy.
@@ -412,7 +427,7 @@ def matching_revision(
     if not candidates:  # nothing built yet
         return None
     try:
-        scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
+        scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language, scanner)
         if _lists_several(scan):
             found = _matching_workspace(repo_path, scan, candidates, digest, left)
             if found is not None and names is not None:
@@ -424,6 +439,12 @@ def matching_revision(
         return None
     frontend_root = Path(frontend) if frontend else None
     sources: str | None = None
+
+    @functools.cache
+    def own_typescript() -> bool:  # as the build asks (:class:`~pipeline.ts_real_paths.TsSource`)
+        off = disabled_languages(scan, {plugin.id for plugin in load_plugins()}, no_language)
+        return frontend_root is None and "typescript" not in off and reads_its_own(repo_path, scan)
+
     for path in candidates:
         if sources is not None and not BuildManifest.can_be_of(path, sources):
             continue
@@ -431,7 +452,17 @@ def matching_revision(
         if manifest is None or manifest.path_filter != scan.fingerprint():
             continue
         for_a_question = left if path == candidates[0] else None
-        seen = compare(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head, left=for_a_question)
+        seen = compare(
+            repo_path,
+            path / DATABASE,
+            frontend_root,
+            manifest,
+            digest,
+            scan,
+            status.head,
+            own_typescript=own_typescript,
+            left=for_a_question,
+        )
         if seen.current:
             if names is not None:
                 names.append(listed(scan.scanner, mounts(scan, repo_path, frontend).values()))

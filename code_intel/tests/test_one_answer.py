@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import shutil
 import sqlite3
 from pathlib import Path
@@ -22,6 +23,7 @@ from code_intel.mcp import room
 from code_intel.mcp.code import Source
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools import callers, unexplained
+from code_intel.skills import sites
 from code_intel.skills.grammar import under_a_decorator
 from code_intel.tests.differential import Repo, build
 from pipeline.ts_parser import read_symbols
@@ -398,22 +400,109 @@ def test_what_nobody_uses_by_the_graph_may_be_used_all_the_same(tmp_path: Path) 
     assert "No line of code, settings or scripts in the project names it, but for imports." in said and "grep" not in said
 
 
-@pytest.mark.parametrize("limit", ["_MOST_FILES", "_MOST_SYMBOLS"])
-def test_impact_names_what_it_did_not_look_at_and_is_not_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
-    """A name that stands in very many files would make the question take seconds. What was asked for comes first."""
+def test_impact_names_what_it_did_not_look_at_and_is_not_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What was asked for comes first."""
     repo = Repo(tmp_path / "repo")
     repo.write("lib.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n")
     repo.write("use.py", "from lib import total\n\n\ndef pay():\n    return total()\n")
     repo.commit("shop")
     build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
     assert "Whole to the end" in _told(repo.path, "price", "impact")
-    monkeypatch.setattr(unexplained, limit, 1)
+    monkeypatch.setattr(unexplained, "_MOST_SYMBOLS", 1)
     said = _told(repo.path, "price", "impact")
     assert "\nNot looked at for lines without a link: `total`, `pay`. `callers` has them for each." in said and "Whole" not in said
     monkeypatch.setattr(unexplained, "_ROOM_OF_NAMES", 9)
     assert "without a link: `total` and 1 more (`code-intel impact --json` has them all). `callers` has" in _told(
         repo.path, "price", "impact"
     )
+
+
+def test_a_name_that_stands_in_very_many_files_is_looked_at_in_each(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With 200 files for all names of an answer, one in five of a Go project and two in five of a Python project left names out. A file where a
+    link stands at each place of the name, to this symbol or to another one, is not opened."""
+    repo, opened, view_of = Repo(tmp_path / "repo"), list[str](), sites.view_of
+    repo.write("lib.py", "def price():\n    return 1\n")
+    repo.write("other.py", "def price():\n    return 2\n")
+    for n in range(210):
+        repo.write(
+            f"of_other/use_{n}.py",
+            "import other\n\n\ndef pay():\n    return other.price()\n" if n % 2 else "from other import price\n\nprice()\n",
+        )
+    repo.write("z/last.py", "def show(box):\n    return box.price\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    monkeypatch.setattr(sites, "view_of", lambda root, path, starts: opened.append(path) or view_of(root, path, starts))
+    said = _told(repo.path, "lib.py:price:Function", "impact")
+    assert "names one of these, and no link says what is meant there:\n- `price`: z/last.py: 2" in said and "Not looked at" not in said
+    assert "z/last.py" in opened and not [path for path in opened if path.startswith("of_other/")]
+
+
+def test_the_lines_that_no_answer_can_hold_are_counted_and_their_files_are_not_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With that many open lines an answer is not whole, whatever the others say: a common name took two seconds of parsing for a number."""
+    repo, opened, view_of = Repo(tmp_path / "repo"), list[str](), sites.view_of
+    repo.write("lib.py", "def price():\n    return 1\n")
+    for n in range(40):
+        repo.write(f"open/use_{n:02}.py", "def show(box):\n" + "    box.price\n" * 10)
+    repo.write("z.yml", "hook: lib:price\n")
+    repo.write("zz/made.py", "# the price of it\n")
+    repo.commit("shop")
+    db = str(repo.path / ".code-intel" / "graph.db")
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", db, "--exclude", "zz/"]).exit_code == 0
+    monkeypatch.setattr(sites, "view_of", lambda root, path, starts: opened.append(path) or view_of(root, path, starts))
+    said = _told(repo.path, "price", "impact")
+    assert (
+        "zz/made.py" in opened and "in no line that can use it: `zz/made.py`" in said
+    )  # the graph does not have it, so no link says anything
+    assert "160 lines of code name one of these, and no link says what is meant there:\n- `price`: open/use_00.py: 2, 3, 4, " in said
+    assert (
+        "`code-intel sites price --json` has them all); and 240 lines in 24 further files with the name, which that command judges, too"
+        in said
+    )
+    assert len([path for path in opened if path.startswith("open/")]) == 16 and "Whole" not in said and "- `price`: z.yml: 1" in said
+    hits = json.loads(_printed(repo.path, "sites", "price", "--json"))["hits"]
+    assert len({(hit["path"], hit["line"]) for hit in hits if hit["path"].startswith("open/")}) == 400
+
+
+def test_the_command_for_the_lines_without_room_is_of_one_symbol_and_takes_no_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Typed as it stands, for a name of two symbols it was refused; and a long command took the lines of the next name out of the answer."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("the shop/lib.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n\n\ndef pay():\n    return total()\n")
+    repo.write("other.py", "def price():\n    return 2\n")
+    for n in range(40):
+        repo.write(f"open/use_{n:02}.py", "def show(box):\n" + "    box.price, box.total\n" * 10)
+    repo.write("z.py", "def show(box):\n    return box.pay\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    one = "the shop/lib.py:price:Function"
+    lines = _told(repo.path, one, "impact").split("no link says what is meant there:\n")[1].splitlines()
+    assert lines[0].startswith("- `price`: open/use_00.py: 2, 3, ") and lines[1].startswith("- `total`: open/use_00.py: 2, 3, ")
+    assert lines[2] == "- `pay`: z.py: 2"
+    commands = [re.findall(r"`code-intel (.*?)`", line) for line in lines[:2]]
+    assert commands == [[f"sites '{one}' --json"], ["sites total --json"]]
+    for (command,) in commands:
+        hits = json.loads(_printed(repo.path, *shlex.split(command)))["hits"]
+        assert len({(hit["path"], hit["line"]) for hit in hits if hit["path"].startswith("open/")}) == 400
+
+    further = "; and 241 lines in 25 further files with the name, which that command judges, too"  # the other definition, too
+    assert lines[0].endswith(further) and lines[1].endswith(further.replace("241", "240").replace("25", "24"))
+    of_price = len(lines[0].removesuffix(further).replace(f"'{one}'", "price"))
+    monkeypatch.setattr(unexplained, "_ROOM_OPEN", of_price + 1)  # as if the name were short and all files read: the next one has its lines
+    assert "\n- `total`: open/use_00.py: 2, 3, " in _told(repo.path, one, "impact")
+    monkeypatch.setattr(unexplained, "_ROOM_OPEN", of_price)
+    said = _told(repo.path, one, "impact")
+    assert "\n321 lines of code name one of these" in said
+    assert "\n- and 161 lines for 2 more names, and 240 in further files, `callers` has them: `total`, `pay`" in said
+
+
+def test_the_lines_of_one_file_without_room_are_of_one_file(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("lib.py", "def price():\n    return 1\n")
+    repo.write("use.py", "def show(box):\n" + "    box.price\n" * 120)
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    assert "- `price`: 120 more lines in 1 file (`code-intel sites price --json` has them all)" in _told(repo.path, "price", "impact")
 
 
 def test_the_names_whose_lines_have_no_room_are_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

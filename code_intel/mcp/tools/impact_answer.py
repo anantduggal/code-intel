@@ -11,6 +11,7 @@ The traversal is ``impact._batch_bfs`` (reverse CALLS, confidence tiers); this m
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, called_through
 from code_intel.mcp.code import Source
-from code_intel.mcp.formatting import counted, format_places, qualified_name_of, stable_key
+from code_intel.mcp.formatting import ROOM_OF_LINES, EveryLine, counted, format_places, lines_left, qualified_name_of, stable_key
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
 from code_intel.mcp.tools.impact import (
@@ -29,7 +30,7 @@ from code_intel.mcp.tools.impact import (
     through_text,
     who_reaches,
 )
-from code_intel.mcp.tools.unexplained import unexplained, whole
+from code_intel.mcp.tools.unexplained import OF_SETTINGS, unexplained, whole
 from code_intel.models import is_aside
 from pipeline.languages.of_file import suffix
 from search.symbols import looks_like_test_path
@@ -81,25 +82,26 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
     return any(r[0] not in seen for r in rows)
 
 
-def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> list[tuple[str, list[Place]]]:
+def _by_file(symbols: list[dict[str, Any]], at: dict[str, str], cases: set[str] | None = None) -> list[tuple[str, list[Place]]]:
     """The symbols, each with its line and how sure it is affected, in the order given: a text for each, and its place. The first of a
-    file stands under the file's name. Of test code, with the tests in it (*cases*), what is no test says so, and a file is only that
-    name."""
+    file stands under the file's name. *at*: the lines of the direct users, :class:`EveryLine`. Of test code, with the tests in it (*cases*), what
+    is no test says so, and a file whose own lines are not in *at* is only that name."""
     blocks: list[tuple[str, list[Place]]] = []
     under = None
     for s in symbols:
         path = s["file_path"]
         lines = [path] if path != under else []
         under = path
-        if cases is None or s["kind"] != "File":
+        if cases is None or s["kind"] != "File" or at.get(s["id"]):
             is_sure = s["tier"] not in _TIER_WORDS
-            direct = ("calls it directly" if is_sure else "direct caller") if s["via"] == "CALLS" else "uses it directly"
+            calls = s["via"] == "CALLS" and s["kind"] != "File"  # a file has the line of its import, too
+            direct = ("calls it directly" if is_sure else "direct caller") if calls else "uses it directly"
             how = direct if s["depth"] == 1 else f"{s['depth']} hops{_via(s)}"
-            how += f" at {places}" if (places := format_places(s.get("called_at", []))) else ""
+            how += f" at {places}" if (places := at.get(s["id"]) or format_places(s.get("called_at", []))) else ""
             how += f", {through_text(s['through'])}" if "through" in s else ""
             line = f":{s['start_line']}" if s["start_line"] is not None else ""
             how += ", possible" if s.get("possible") else ""
-            helper = ", no test itself" if cases is not None and s["id"] not in cases else ""
+            helper = ", no test itself" if cases is not None and s["id"] not in cases and s["kind"] != "File" else ""
             said = f"{how}{helper}" if is_sure else f"{_TIER_WORDS[s['tier']]} ({how}{helper})"
             lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {said}")
         if lines:
@@ -163,7 +165,7 @@ def format_impact_answer(
         users = "nobody found that sets or reads it" if is_aside(node_id) else "no callers found"
         parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
         parts += beside.told()
-        checked = "No line of code, settings or scripts in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
+        checked = f"No line of code{'' if beside.only_have_its_name else OF_SETTINGS} in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
         rest = (beside.lines_without_a_link, beside.lines_beside_the_code, beside.handed_on, beside.not_looked_at, beside.not_in_the_graph)
         is_told = any(rest) or beside.asked_by_text
         parts.append(f"{UNSEEN}{'' if is_told else f' {checked}'}")
@@ -177,29 +179,61 @@ def format_impact_answer(
     parts.append(f"## Changing `{target}` [{loc}] affects {counted(len(prod), 'symbol')} in {counted(len(files), 'file')}{doubt}, and {held}\n")
 
     tested = sorted(tests, key=lambda s: (order[s["file_path"]], stable_key(s)))
-    of_prod, of_tests = _by_file(_together(prod)), _by_file(tested, {s["id"] for s in cases})
-    everything = (include is not None and "all" in include) or sum(len(block) + 1 for block, _ in [*of_prod, *of_tests]) <= Room().left
-    last = [*_only_its_shape(shape), *beside.told(), *_beyond(node_id, adapter, max_depth, affected)]
+    are_cases = {s["id"] for s in cases}
+    of_prod, of_tests = _by_file(_together(prod), {}), _by_file(tested, {}, are_cases)
+    left = Room().left - _size(of_prod) - _size(of_tests)
+    everything = (include is not None and "all" in include) or left >= 0
+    if left < 0:  # with or without them it is not whole, or is to have everything
+        left = 2 * ROOM_OF_LINES
+    its = EveryLine.of((s for s in prod if s["depth"] == 1), min(left, ROOM_OF_LINES))
+    if everything:  # the lines of the program have what its rows leave, and those of the tests what these leave: they push nothing out
+        left += _size(of_prod) - _size(of_prod := _by_file(_together(prod), its.at))
+    of_its_tests = _lines_of_tests(tested, min(left, ROOM_OF_LINES) if everything else 0)
+    of_tests = _by_file(tested, of_its_tests.at, are_cases)
+    shapes, of_shapes = _only_its_shape(shape)
+    last = [*shapes, *lines_left(its.left + of_its_tests.left + of_shapes, node_id), *beside.told(), *_beyond(node_id, adapter, max_depth, affected)]
     if everything and affected:
         far = "to the end" if max_depth is None else f"up to {counted(max_depth, 'step')}"
-        head = whole(f" {far}, tests among it", affected, beside.asked_by_text) if beside.whole else f"All that the graph has {far}, tests among it"
+        only_the_word = bool(beside.only_have_its_name or beside.only_have_a_users_name)
+        head = whole(f" {far}, tests among it", affected, beside.asked_by_text, only_the_word) if beside.whole else f"All that the graph has {far}, tests among it"
         parts.append(f"{head}. Each row beyond the first step names whom it uses on the way (via).\n")
     if not everything:  # as much as an answer holds, the surest and nearest first, and the rest by file and line
-        return "\n".join([*parts, *_in_room(_by_file(prod), of_tests, test_files), *last])
+        return "\n".join([*parts, *_in_room(_by_file(prod, its.at), of_tests, test_files), *last])
     parts += [block for block, _ in of_prod]
     if test_files:
         parts += [f"\nTests to run ({counted(len(test_files), 'file')}): {', '.join(test_files)}", *(block for block, _ in of_tests)]
     return "\n".join(parts + last)
 
 
-def _only_its_shape(rows: list[dict[str, Any]]) -> list[str]:
-    """Those that need the signature alone, by file."""
+def _size(blocks: list[tuple[str, list[Place]]]) -> int:
+    return sum(len(block) + 1 for block, _ in blocks)
+
+
+def _lines_of_tests(tested: list[dict[str, Any]], room: int) -> EveryLine:
+    """The lines of the direct users in test code. A file that uses the symbol outside of any test, or in one without a name as in TypeScript, has
+    a row for them, while there is ``room`` for it."""
+    direct, left, its_row = list[dict[str, Any]](), Counter[str](), 80  # the characters of a row beside its name and its lines
+    for s in tested:
+        if s["depth"] != 1 or not s.get("called_at"):
+            continue
+        if s["kind"] == "File":
+            if (row := its_row + len(s["name"]) + len(format_places(s["called_at"]))) > room:
+                left[s["file_path"]] += len({place[0] for place in s["called_at"]})
+                continue
+            room -= row
+        direct.append(s)
+    its = EveryLine.of(direct, room)
+    return EveryLine(its.at, its.left + left)
+
+
+def _only_its_shape(rows: list[dict[str, Any]]) -> tuple[list[str], Counter[str]]:
+    """Those that need the signature alone, by file, and how many of their lines had no room."""
     if not rows:
-        return []
+        return [], Counter()
     blocks: list[tuple[str, list[Place]]] = []
-    under = None
+    under, lines = None, EveryLine.of({**row, "called_at": [place[:2] for place in row["called_at"]]} for row in rows)
     for row in rows:
-        at = format_places([place[:2] for place in row["called_at"]])
+        at = lines.at[row["id"]]
         path, line = row["file_path"], f":{row['start_line']}" if row["start_line"] is not None else ""
         heading = f"{path}\n" if path != under else ""
         under = path
@@ -208,7 +242,7 @@ def _only_its_shape(rows: list[dict[str, Any]]) -> list[str]:
         f"\n{counted(len(rows), 'place')} only need{'s' if len(rows) == 1 else ''} its shape and run{'s' if len(rows) == 1 else ''} nothing: a value is "
         "taken as an interface there, or a type implements one. A changed signature breaks it:"
     )
-    return [head, *Room().show(blocks, "impact")]
+    return [head, *Room().show(blocks, "impact")], lines.left
 
 
 def impact_of_each(

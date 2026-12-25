@@ -23,7 +23,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
 from pipeline.languages.of_file import LANGUAGE, language_of, suffix
-from pipeline.scan import tracked_files
+from pipeline.scan import ScanContext, tracked_files
 from pipeline.source import is_left, read_source, was_there
 from pipeline.ts_components import COMPONENT_EXTENSIONS
 
@@ -132,6 +132,13 @@ def has_source(root: Path, tracked: list[str]) -> bool:
     if any(not f.endswith(_MINIFIED_SUFFIXES) for f in paths) or any(not _is_minified(root / f) for f in paths):
         return True
     return any("node_modules" not in PurePosixPath(f).parts and not _is_minified(root / f) for f in ts_programs(root, tracked))
+
+
+def reads_its_own(repo: Path, scan: ScanContext) -> bool:
+    """Whether a build reads TS/JS of the repository itself: a file of it that the repository's patterns keep. A question asks this, too, so
+    it stands here and not beside the build."""
+    keep = scan.source_predicate("be", lambda _path: True)
+    return has_source(repo, [f for f in scan.scanner.files(repo) if keep(f)])
 
 
 def _measured(path: Path) -> tuple[int, int]:

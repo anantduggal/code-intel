@@ -11,11 +11,13 @@ from code_intel.cli_graph.queries import TIER_KEYS
 from code_intel.constants import ASIDE_KINDS
 from code_intel.mcp.formatting import (
     MAY_BE_LOADED,
+    EveryLine,
     by_title,
     field_label,
     field_places,
     files_not_imported_heading,
     format_places,
+    lines_left,
     users_of_values,
     with_values,
 )
@@ -124,28 +126,32 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     within = "" if d["depth"] is None else f" within {d['depth']} hop{'' if d['depth'] == 1 else 's'}"
     out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
     if d["whole"]:
-        out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows], d['asked_by_text'])}.")
+        out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows], d['asked_by_text'], bool(d['only_have_its_name'] or d['only_have_a_users_name']))}.")
     if total == 0 and not s.get("is_test"):
         note = "No dependents in the graph. Dynamic dispatch, string lookups and callers outside this repo are not tracked."
         if "public_api" in (s.get("alive_reason") or "") or "exported" in (s.get("alive_reason") or ""):
             note += " It is public API: outside callers are likely."
         out.line(note, style="dim")
     out.line()
-    for (key, rows), most in zip(d["tiers"].items(), tier_limits(limit, c["uses_it"]), strict=True):
+    most_of = tier_limits(limit, c["uses_it"])
+    direct = [r for rows, most in zip(d["tiers"].values(), most_of, strict=True) for r in rows[:most] if r["depth"] == 1]
+    its = EveryLine.of(sorted(direct, key=lambda r: r["is_test"]))  # the lines of tests have what is left
+    of_shape = EveryLine.of(d["needs_only_its_shape"][:limit])
+    for (key, rows), most in zip(d["tiers"].items(), most_of, strict=True):
         if not rows:
             continue
         shown = rows[:most]
         out.table(
             f"{TIER_LABEL[key]} ({len(rows)})", ["symbol", "kind", "where", "at", "depth", "via", "conf"],
-            [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
+            [[label(r), r["kind"], loc(r), its.at.get(r["id"]) or format_places(r.get("called_at", [])), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
             styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown),
         )
     if d["needs_only_its_shape"]:
         shown = d["needs_only_its_shape"][:limit]
         out.table(f"Needs only its shape, runs nothing ({len(d['needs_only_its_shape'])})", ["symbol", "kind", "where", "at", "via"],
-                  [[label(r), r["kind"], loc(r), format_places(r["called_at"]), _via(r)] for r in shown],
+                  [[label(r), r["kind"], loc(r), of_shape.at[r["id"]], _via(r)] for r in shown],
                   more=len(d["needs_only_its_shape"]) - len(shown))
-    if told := Unexplained(*(d[part] for part in Unexplained._fields)).told():
+    if told := lines_left(its.left + of_shape.left, s["id"]) + Unexplained(*(d[part] for part in Unexplained._fields)).told():
         out.line("\n".join(told).lstrip("\n"))
         out.line()
     if d["callees"]:
