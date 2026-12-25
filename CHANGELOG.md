@@ -362,6 +362,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a function that a package gives under another name has its callers.** With `from ._impl import _load as load` in a package,
+  `from pkg import load` and then `load()` had no link: `callers _load` left the caller out, and `_load` could be called dead. The same for a
+  class, as a type and as a base class.
 - **A call in the computed name of a method has its caller.** `class Shop { [key("open")]() {} }` and the same in an object: nobody called `key`.
   A test found it that puts every kind of TypeScript and JavaScript into every other one, and holds that the build ends and each call has a caller.
   Existing graphs are rebuilt once.
