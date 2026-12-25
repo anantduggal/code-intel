@@ -10,7 +10,7 @@ from code_intel.cli import cli
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.snapshot import build_graph
-from code_intel.tests.differential import Repo, load
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
 
 STEPS = "export async function up(db: any) {\n  await db.go()\n}\nexport async function down(db: any) {\n  await db.back()\n}\n"
 JOB = "export default async function send(job: any) {\n  return job\n}\n"
@@ -337,3 +337,111 @@ def test_an_update_sees_a_migration_that_is_added(tmp_path: Path) -> None:
         done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *more])
         assert done.exit_code == 0 and "falling back" not in done.output, done.output
         assert _said(load(tmp_path / "out" / "graph.db")) == {}
+
+
+MIGRATOR = 'import path from "path"\nimport { Umzug } from "umzug"\n\nexport function migrator(dir: string): void { %s }\n'
+BETWEEN = 'import { migrator } from "./make"\n\nexport function begin(folder: string): void { %s }\n'
+START = 'import { %s } from "./%s"\n\nexport function start(): void { %s("%s") }\n'
+GIVES, GLOB = "new Umzug({ migrations: { glob: dir } })", "migrations/*.ts"
+#: Edits of a body in another file than the call that gives it a path: the body before and after, and what the call gives.
+BEGINS = {
+    "the parameter itself": ("dir.length", GIVES, GLOB),
+    "it ends": (GIVES, "dir.length", GLOB),
+    "a text with it": (
+        "const glob = `${dir}/*.ts`; log(glob)",
+        "const glob = `${dir}/*.ts`; new Umzug({ migrations: { glob } })",
+        "migrations",
+    ),
+    "a path made with it": (
+        'const glob = path.join(dir, "*.ts"); log(glob)',
+        'const glob = path.join(dir, "*.ts"); new Umzug({ migrations: { glob } })',
+        "migrations",
+    ),
+    "options that hold it": (
+        "const options = { migrations: { glob: dir } }; log(options)",
+        "const options = { migrations: { glob: dir } }; new Umzug(options)",
+        GLOB,
+    ),
+    "a function that is given back": ("log(dir)", f"return () => {GIVES}", GLOB),
+}
+
+
+MIGRATION = "export function up() { return 1 }\n"
+
+
+def _in_use(tmp_path: Path, files: dict[str, str], *edits: dict[str, str | None]) -> list[str]:
+    """Why the migration is in use at first and after each edit (None: the file goes), by an update that leaves what a whole build does."""
+    repo, updated = Repo(tmp_path / "repo"), tmp_path / "updated" / "graph.db"
+    rest = {
+        "package.json": '{"name": "shop", "dependencies": {"umzug": "3.0.0"}}\n',
+        "src/main.ts": 'import { start } from "./start"\n\nstart()\n',
+    }
+    for file, text in (rest | files | {f"src/pad{n}.ts": f"export const pad{n} = {n}\n" for n in range(9)}).items():
+        repo.write(file, text)
+    repo.commit("shop")
+    build(repo.path, updated, incremental=False)
+    said = [_why_in_use(updated)]
+    for number, edit in enumerate(edits):
+        for file, text in edit.items():
+            if text is None:
+                (repo.path / file).unlink()
+            else:
+                repo.write(file, text)
+        repo.git("add", "-A")
+        assert "Incremental build complete" in build(repo.path, updated, incremental=True)
+        fresh = tmp_path / f"fresh{number}" / "graph.db"
+        build(repo.path, fresh, incremental=False)
+        assert stored_db_diff(updated, fresh) == ""
+        said.append(_why_in_use(updated))
+    return said
+
+
+def _why_in_use(db: Path) -> str:
+    graph = load(db)
+    found = (graph.get_node(f"{folder}migrations/one.ts:up:Function") for folder in ("", "db/", "app/"))
+    return next((str((up.metadata or {}).get("alive_reason", "")) for up in found if up is not None), "")
+
+
+@pytest.mark.parametrize("over", ["", "over a file between"], ids=["next to it", "over a file between"])
+@pytest.mark.parametrize("name", BEGINS)
+def test_an_edit_of_the_body_that_gives_a_path_to_a_package(tmp_path: Path, name: str, over: str) -> None:
+    """The call stands in a file that the edit does not read again. What it gives is noted there, whatever becomes of it."""
+    before, after, given = BEGINS[name]
+    start = START % (("begin", "between", "begin", given) if over else ("migrator", "make", "migrator", given))
+    files = {"src/make.ts": MIGRATOR % before, "src/start.ts": start} | ({"src/between.ts": BETWEEN % "migrator(folder)"} if over else {})
+    was, now = _in_use(tmp_path, files | {"migrations/one.ts": MIGRATION}, {"src/make.ts": MIGRATOR % after})
+    assert ("is given to umzug" in was, "is given to umzug" in now) == (GIVES in before, GIVES not in before)
+
+
+def test_a_file_between_that_begins_to_give_on(tmp_path: Path) -> None:
+    files = {
+        "src/make.ts": MIGRATOR % GIVES,
+        "src/between.ts": BETWEEN % "folder.length",
+        "src/start.ts": START % ("begin", "between", "begin", GLOB),
+    }
+    was, now = _in_use(tmp_path, files | {"migrations/one.ts": MIGRATION}, {"src/between.ts": BETWEEN % "migrator(folder)"})
+    assert "is given to umzug" not in was and "is given to umzug in src/make.ts" in now
+
+
+VALUED = {
+    "taken apart": 'export const { go } = migrator("migrations/*.ts")',
+    "a constant": 'export const go = migrator("migrations/*.ts")',
+    "a constant of it": 'const all = migrator("migrations/*.ts")\nexport const go = all.go',
+}
+
+
+@pytest.mark.parametrize("reads", [False, True], ids=["the body alone", "the body and a reader"])
+@pytest.mark.parametrize("name", VALUED)
+def test_a_call_whose_file_the_update_looks_into_for_its_value(tmp_path: Path, name: str, reads: bool) -> None:
+    """Who reads ``go`` depends on what it is made with, so its file is walked for that alone: its notes are not made by this."""
+    make = 'import { Umzug } from "umzug"\n\nexport function migrator(dir: string): { go: number } { %s; return { go: 1 } }\n'
+    use = 'import { go } from "./start"\n\nexport function use() { return %s }\n'
+    files = {
+        "src/make.ts": make % "log(dir)",
+        "src/start.ts": f'import {{ migrator }} from "./make"\n\n{VALUED[name]}\n',
+        "src/use.ts": use % "1",
+        "src/main.ts": 'import { use } from "./use"\n\nuse()\n',
+        "migrations/one.ts": MIGRATION,
+    }
+    was, now = _in_use(tmp_path, files, {"src/make.ts": make % GIVES} | ({"src/use.ts": use % "go"} if reads else {}))
+    assert "is given to umzug" not in was and "is given to umzug" in now
