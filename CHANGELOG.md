@@ -1732,6 +1732,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The test of how a description's named tests are looked for reviews one repository once.** 31 cases that differed only in the
+  name are one table now. Nothing changes in how code-intel behaves.
 - **The tests of two review rules, for recent fixes and for tests that break, look at one change with all cases in it.** Before,
   each case had a repository and a review of its own. Nothing changes in how code-intel behaves.
 - **The tests of removed names and of calls that reach another definition share two reviews.** 93 cases that each made a
