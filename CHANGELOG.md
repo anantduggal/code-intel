@@ -442,6 +442,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Go declaration that says the same in other words is no change for who calls the function.** `func Add(x interface{})` that becomes
+  `func Add(x any)`, `[]byte` for `[]uint8`, `os.FileMode` for `fs.FileMode`, another name for a parameter, results that lose their
+  names: `diff-impact` and `pr` listed every caller under "may not fit" for that. The types are read now, each as its own side of the diff
+  declares the names in it, in a parameter, a result, a bound, a field and an alias. Parameters that change places among the same types are
+  told in words, because the compiler takes the old call: "`from` and `to` have changed places, both are `string`: the compiler does not see it".
 - **A review says "No code reads `KEY` any more" only where the word is gone from all code.** It knew a few ways to read a setting, `settings.key`
   or `os.environ["KEY"]`, and took every other one for none: a project with twelve readers of `cfg.keepalive` that lost one was told that no code
   reads it. The word is looked up in every file of code now, in any language, and in `${KEY}` of a compose file; tests count on neither side.
