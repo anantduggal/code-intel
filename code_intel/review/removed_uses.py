@@ -870,21 +870,15 @@ class _Head:
 
     def files_of(self, path: str, written: str) -> list[str]:
         """The files an import in *path* can mean (``..pkg.mod``, ``pkg.mod``), and "" for a library's where it can be that one: a single
-        file is certain. Python passes over what is not there, so one that is gone is meant only where no other surely is, nor can be the
-        same one in its new place: ``shop/rate.py`` in ``src/shop/rate.py``."""
+        file is certain. Python passes over what is not there, so one that is gone is meant only where no other surely is."""
         now = self._files_by(self._modules_now, path, written)
-        if not self._deleted or len(now) == 1 or not self._new_places.isdisjoint(now):
-            return now
-        return self._files_by(self._modules_by_name, path, written)
+        return now if len(now) == 1 or not self._deleted else self._files_by(self._modules_by_name, path, written)
 
-    def found_now_at(self, path: str) -> str:
-        """Where the module that was at *path* is, if the same import finds it there: in ``src/shop`` what was in ``shop``."""
+    def found_now_at(self, path: str, importer: str) -> str:
+        """Where the module that was at *path* is, if the *importer* finds it there by the same import: in ``src/shop`` what was in ``shop``."""
         new = self.moved.get(path) or next((new for new, old in self._came_from.items() if old == path), path)
-        return new if _finds_both(path, new) else path
-
-    @cached_property
-    def _new_places(self) -> set[str]:
-        return {*self.moved.values(), *self._came_from}
+        module = ".".join(min(_as_module(path), _as_module(new), key=len))
+        return new if _finds_both(path, new) and self.files_of(importer, module) == [new] else path
 
     def _files_by(self, modules: ModuleFiles, path: str, written: str) -> list[str]:
         module = written.lstrip(".")

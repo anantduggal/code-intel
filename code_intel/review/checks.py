@@ -681,7 +681,7 @@ def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -
     source = import_source(ctx, src_path, home.name)
     if source is not None:
         return tgt.file_path == source or _file_binds(ctx, source, home.name)
-    if tgt.file_path in (home.file_path, ctx.names.found_now_at(home.file_path), src_path):
+    if tgt.file_path in (home.file_path, ctx.names.found_now_at(home.file_path, src_path), src_path):
         return True
     path = PurePosixPath(tgt.file_path)
     module = path.parent.name if path.stem == "__init__" else path.stem

@@ -184,6 +184,32 @@ def test_a_module_that_becomes_a_package_in_src_is_still_found(tmp_path):
     assert _told(tmp_path, base, {"pyproject.toml": SRC, "cart.py": None, "src/cart/__init__.py": GIVES}) == (set(), set())
 
 
+_HELPER = {"utils.py": TAX, "run.py": "from utils import rate\n\nrate('eu')\n"}
+_SERVICE = {"shop/tax.py": TAX, "shop/__init__.py": "", "run.py": "from shop.tax import rate\n\nrate('eu')\n"}
+ELSEWHERE = {
+    "into lib": (_HELPER, {"utils.py": None, "lib/utils.py": TAX}),
+    "into a package": ({**_HELPER, "app/__init__.py": ""}, {"utils.py": None, "app/utils.py": TAX}),
+    "it goes, and another of its name comes": (
+        _HELPER,
+        {"utils.py": None, "lib/utils.py": "import os\n\n\ndef home():\n    return os.getcwd()\n"},
+    ),
+    "a package into a folder of services": (
+        _SERVICE,
+        {"shop/tax.py": None, "shop/__init__.py": None, "services/shop/tax.py": TAX, "services/shop/__init__.py": ""},
+    ),
+}
+
+
+@pytest.mark.parametrize(("before", "after"), ELSEWHERE.values(), ids=ELSEWHERE)
+@pytest.mark.parametrize(
+    "settings", [{}, {"pyproject.toml": '[project]\nname = "shop"\n'}], ids=["no settings", "settings that name no folder"]
+)
+def test_what_moves_to_where_python_does_not_look_is_gone(tmp_path, before, after, settings):
+    """Only the folder of ``run.py`` is searched, and none in it."""
+    _, reviewed = _told(tmp_path, {**before, **settings}, after)
+    assert reviewed == {("run.py", 1), ("run.py", 3)}
+
+
 def test_a_module_with_the_name_of_its_function_moves_into_src(tmp_path):
     """``from shop import rate`` is the module, and ``rate.rate`` the function in it, as it was; and a word in a list is no use."""
     files = {
