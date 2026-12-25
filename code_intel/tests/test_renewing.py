@@ -1,5 +1,5 @@
-"""An agent's window that is open while code-intel is upgraded. The upgrades are real ones: pip installs a small code-intel, whose server is a
-stand-in that says which one it is, over another of the same version."""
+"""An agent's window that is open while code-intel is upgraded: a small code-intel, whose server is a stand-in that says which one it is, is
+installed over another of the same version. Where the test is about an installation pip does it, else the files are put there as pip does."""
 
 from __future__ import annotations
 
@@ -60,6 +60,7 @@ def answer(m):
     if HOW == "ends at its first question": os._exit(9)
     if HOW == "ends when told": wait_for("told"); os._exit(9)
     name = params["name"]
+    if name in ("never", "answer when told", "end when told"): here.with_name("open").touch()
     if name == "never": return
     given = params["arguments"]
     if name == "answer when told" or (name == "end when told" and given.get("who", WHO) == WHO): wait_for("told")
@@ -85,10 +86,10 @@ def _wheel(folder: Path, who: str, how: str = "", tools: tuple[str, ...] = ("who
     folder.mkdir(parents=True)
     wheel, own = folder / "code_intel-0.1.0-py3-none-any.whl", Path(code_intel.mcp.__file__).parent
     files = {
-        "code_intel/__init__.py": "",
+        "code_intel/__init__.py": "import sys\nsys.dont_write_bytecode = True  # else what is written within one second with one length runs as it was\n",
         "code_intel/mcp/__init__.py": "",
         "code_intel/mcp/server.py": (own / "server.py").read_text(),
-        "code_intel/mcp/renewing.py": (own / "renewing.py").read_text().replace("_S = 20.0", "_S = 2.0").replace("_S = 5.0", "_S = 1.0"),
+        "code_intel/mcp/renewing.py": (own / "renewing.py").read_text().replace("_S = 5.0", "_S = 1.0"),
         "code_intel/mcp/stdio_server.py": SERVER.format(who=who, how=how, tools=tools),
         "code_intel-0.1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: code-intel\nVersion: 0.1.0\n",
         "code_intel-0.1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
@@ -119,19 +120,43 @@ class Installation:
         self.last: list[str] = []
         venv.create(folder / "env", with_pip=True)
 
-    def install(self, who: str, how: str = "", tools: tuple[str, ...] = ("who",), *, index: bool = False) -> None:
-        self.count += 1
-        wheel = _wheel(self.folder / str(self.count), who, how, tools)
+    def install(self, who: str, how: str = "", tools: tuple[str, ...] = ("who",)) -> None:
+        """As pip does it, without the time that it needs: the old files go, the new ones come, and the list of them is there at once and last."""
+        packages = next(self.folder.glob("env/lib/*/site-packages"))
+        for record in packages.glob("code_intel-*/RECORD"):
+            files = [line.split(",")[0] for line in record.read_text().splitlines() if line]
+            record.unlink()
+            for name in files:
+                (packages / name).unlink(missing_ok=True)
+        with zipfile.ZipFile(self._next(who, how, tools)) as packed:
+            *names, record_name = packed.namelist()
+            packed.extractall(packages, names)
+            (packages / "RECORD.new").write_bytes(packed.read(record_name))
+        (packages / "RECORD.new").replace(packages / record_name)
+        (packages / "~ode_intel").mkdir()  # pip has set the old ones aside in such a folder, and takes it away last
+        (packages / "~ode_intel").rmdir()
+
+    def install_by_pip(self, who: str, how: str = "", *, index: bool = False) -> None:
+        wheel = self._next(who, how)
         self.last = ["--find-links", str(wheel.parent), "code-intel"] if index else [str(wheel)]
         self.again()
 
+    def _next(self, who: str, how: str, tools: tuple[str, ...] = ("who",)) -> Path:
+        self.count += 1
+        return _wheel(self.folder / str(self.count), who, how, tools)
+
     def again(self) -> None:
+        """What pip installed last."""
         command = [self.python, "-m", "pip", "install", "-q", "--no-index", "--no-deps", "--force-reinstall", "--disable-pip-version-check"]
         subprocess.run([*command, *self.last], check=True, env=_alone())
 
     @property
     def record(self) -> Path:
         return next(self.folder.glob("env/lib/*/site-packages/code_intel-0.1.0.dist-info/RECORD"))
+
+    def wait_for_the_question(self) -> None:
+        """Until a server has the one that stays open: who installs before that lets the new program get it."""
+        _until(self.beside("open").exists)
 
     def tell(self) -> None:
         """The servers that wait for it."""
@@ -246,13 +271,14 @@ def place(tmp_path_factory: pytest.TempPathFactory) -> Installation:
 @pytest.fixture
 def installation(place: Installation) -> Installation:
     place.install("A")
-    for name in ("told", "heard", "looks count"):  # by the test before
+    for name in ("told", "heard", "open", "looks count"):  # by the test before
         place.beside(name).unlink(missing_ok=True)
     return place
 
 
 @pytest.fixture
-def window(installation: Installation) -> Iterator[Window]:
+def window(installation: Installation, request: pytest.FixtureRequest) -> Iterator[Window]:
+    installation.takes(**getattr(request, "param", {}))
     before = len(installation.started())
     window = Window(installation.python)
     yield window
@@ -262,32 +288,40 @@ def window(installation: Installation) -> Iterator[Window]:
     _until(lambda: not any(map(_is_there, installation.started()[before:])))  # each test leaves the machine as it was
 
 
+#: For a window that waits until the limit is over, and whose next program has to start within it. The others keep the real limit, so that a
+#: slow machine changes nothing.
+two_seconds = pytest.mark.parametrize("window", [{"HANDSHAKE_S": 2}], indirect=True, ids=["2 s"])
+
+
 @pytest.mark.parametrize("index", [False, True], ids=["from a file or from git", "from an index"])
 def test_an_open_window_goes_on_with_the_new_program(installation: Installation, index: bool) -> None:
-    installation.install("A", index=index)
+    installation.install_by_pip("A", index=index)
     window = Window(installation.python)
     before = window.answer(window.call())
     assert before["who"] == "A" and window.who() == "A"
-    installation.install("B", index=index)
+    installation.install_by_pip("B", index=index)
     asked = [window.call(), window.call()]  # at once
     after = [window.answer(each) for each in asked]
     assert [each["who"] for each in after] == ["B", "B"] and after[0]["pid"] == after[1]["pid"]
     _until(lambda: not _is_there(before["pid"]))
-    installation.install("C", index=index)
+    installation.install_by_pip("C", index=index)
     assert window.who() == "C"
     assert window.close() == 0
 
 
-def test_the_same_program_installed_again_changes_nothing(installation: Installation, window: Window) -> None:
+def test_the_same_program_installed_again_changes_nothing(installation: Installation) -> None:
+    installation.install_by_pip("A")
+    window = Window(installation.python)
     before = window.answer(window.call())
     installation.again()
     assert window.answer(window.call()) == before
-    assert not window.told
+    assert not window.told and window.close() == 0
 
 
 def test_a_question_that_is_open_is_answered_by_who_has_it(installation: Installation, window: Window) -> None:
     before = window.answer(window.call())
     slow = window.call("answer when told")
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B" and slow not in window.answers
     installation.tell()
@@ -298,6 +332,7 @@ def test_a_question_that_is_open_is_answered_by_who_has_it(installation: Install
 def test_a_cancelled_question_holds_nothing_up(installation: Installation, window: Window) -> None:
     before = window.answer(window.call())
     never = window.call("never")
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B" and _is_there(before["pid"])
     window.send(method="notifications/cancelled", params={"requestId": never})
@@ -306,12 +341,15 @@ def test_a_cancelled_question_holds_nothing_up(installation: Installation, windo
 
 
 def test_a_question_that_is_cancelled_while_the_new_one_starts_is_not_asked(installation: Installation, window: Window) -> None:
-    installation.install("B", "hangs")
+    installation.install("B", "starts when told")
     asked = window.call("end")  # would end whoever gets it
     window.send(method="notifications/cancelled", params={"requestId": asked})
-    assert window.who() == "A"
+    window.answer(window.ask("ping"))  # so it has read that
+    installation.tell()
+    assert window.who() == "B"
 
 
+@two_seconds
 @pytest.mark.parametrize("how", ["ends", "hangs", "refuses", "is deaf", "ends after its handshake", "ends at its first question"])
 def test_a_new_program_that_does_not_start_leaves_the_old_one(installation: Installation, window: Window, how: str) -> None:
     installation.install("B", how)
@@ -384,6 +422,7 @@ def test_a_new_program_that_dies_at_each_start_is_started_once(installation: Ins
 
 
 def test_an_installation_that_does_not_come_to_its_end_is_told(installation: Installation, tmp_path: Path) -> None:
+    installation.takes(HANDSHAKE_S=0.5)
     with (tmp_path / "said").open("wb") as said:
         window = Window(installation.python, stderr=said)
     old = window.answer(window.call())["pid"]
@@ -393,6 +432,7 @@ def test_an_installation_that_does_not_come_to_its_end_is_told(installation: Ins
     assert "during an installation" in (tmp_path / "said").read_text()
 
 
+@two_seconds
 def test_what_is_installed_while_the_new_one_hangs_gets_the_questions_of_a_server_that_died(
     installation: Installation, window: Window
 ) -> None:
@@ -417,7 +457,9 @@ def test_who_closes_the_pipe_does_not_wait_for_an_installation(installation: Ins
         assert window.close() == 128 + signal.SIGKILL
 
 
-@pytest.mark.parametrize("how", ["starts when told", "hangs"])
+@pytest.mark.parametrize(
+    ("window", "how"), [({}, "starts when told"), ({"HANDSHAKE_S": 0.5}, "hangs")], indirect=["window"], ids=["starts", "hangs"]
+)
 def test_the_old_server_dies_while_the_new_one_starts(installation: Installation, window: Window, how: str) -> None:
     before = len(installation.started())
     asked = [window.call("end when told", who="A")]
@@ -437,13 +479,14 @@ def test_the_old_server_dies_while_the_new_one_starts(installation: Installation
 
 
 def test_a_program_that_is_installed_in_two_parts_gets_its_questions_when_it_is_whole(installation: Installation, window: Window) -> None:
-    installation.install("B", "comes in two parts")
+    installation.install_by_pip("B", "comes in two parts")
     assert [window.who(), window.who()] == ["A", "B"]
 
 
 @pytest.mark.parametrize("half", [False, True], ids=["before it answers", "in the middle of its answer"])
 def test_a_question_whose_server_dies_after_an_upgrade_goes_to_the_new_one(installation: Installation, window: Window, half: bool) -> None:
     asked = window.call("end when told", who="A", half=half)
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B" and asked not in window.answers
     installation.tell()
@@ -517,11 +560,12 @@ def test_a_second_signal_reaches_a_server_that_did_not_hear_the_first(installati
 
 
 def test_a_ping_waits_for_no_new_server(installation: Installation, window: Window) -> None:
-    installation.install("B", "hangs")
+    installation.install("B", "starts when told")
     held = window.call()
     window.answer(window.ask("ping"))
     assert held not in window.answers
-    assert window.answer(held)["who"] == "A"
+    installation.tell()
+    assert window.answer(held)["who"] == "B"
 
 
 def test_who_only_closes_the_pipe_still_gets_the_answer(installation: Installation) -> None:
@@ -540,6 +584,7 @@ def test_an_answer_of_the_old_server_comes_also_after_the_pipe_was_closed(instal
     installation.install("A", "one by one")
     window = Window(installation.python)
     asked = window.call("answer when told")
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B"
     window.close_the_pipe()
@@ -558,6 +603,7 @@ def test_long_lines_both_ways_hold_nothing_up(installation: Installation) -> Non
 
 def test_what_is_no_proper_cancelling_cancels_nothing(installation: Installation, window: Window) -> None:
     slow = window.call("answer when told")
+    installation.wait_for_the_question()
     installation.install("B")
     held = window.call()
     for params in ([slow], {"requestId": str(slow)}, {"requestId": str(held)}, None):
