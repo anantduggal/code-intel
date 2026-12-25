@@ -362,6 +362,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An update knows the first override of a TypeScript method when it comes, or goes, in another file.** The method that is overridden is marked for it,
+  and its file was not touched, so the mark kept a path that nothing has, or stayed when the override was gone, until the next whole build.
 - **Python: a function that a package gives under another name has its callers.** With `from ._impl import _load as load` in a package,
   `from pkg import load` and then `load()` had no link: `callers _load` left the caller out, and `_load` could be called dead. The same for a
   class, as a type and as a base class.
