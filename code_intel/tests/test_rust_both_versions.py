@@ -162,6 +162,26 @@ def test_the_versions_of_the_best_one_are_told_where_another_has_the_name(tmp_pa
     assert all(each in about for each in ("{ self.age }", "{ self.age + 1 }", "pub age: u8")), about
 
 
+def test_a_pick_counts_the_list_that_is_shown(tmp_path: Path) -> None:
+    """The version of the tests ranks behind a method of the name, which is not in the list."""
+    lib = """\
+#[cfg(not(test))] pub fn now() {}
+#[cfg(test)] pub fn now() {}
+pub struct Clock;
+impl Clock { pub fn now(&self) {} }
+pub fn ask(c: &Clock) { now(); c.now() }
+"""
+    repo = Repo(tmp_path / "repo")
+    for path, text in {"Cargo.toml": FILES["Cargo.toml"], "src/lib.rs": lib}.items():
+        repo.write(path, text)
+    repo.commit("a test version")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    text = _printed(repo.path, "sites", "now")
+    assert "names 2 symbols" in text and "Clock.now" not in text, text
+    picked = [json.loads(_printed(repo.path, "callers", "now", "--json", "--pick", str(n)))["symbol"]["id"] for n in (1, 2, 3)]
+    assert picked == ["src/lib.rs:now:Function", "src/lib.rs:now#2:Function", "src/lib.rs:Clock.now:Method"]
+
+
 def test_types_of_two_modules_are_still_two_symbols(shop: Path) -> None:
     for asked, kind in (("Handle", "Class"), ("Handle::new", "Method")):
         said = json.loads(_printed(shop, "callers", asked, "--json"))

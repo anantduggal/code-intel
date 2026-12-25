@@ -250,21 +250,21 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
         unknown = f"No symbol named `{q}` in the graph. Try `code-intel where {q}` or a search."
         return Resolution(None, message=elsewhere(q, adapter) or unknown)
     ranked = rank_candidates(adapter, cands, caller_counts(adapter, [c["id"] for c in cands], ASIDE_EDGES) if how == "field" else None)
+    best = ranked[0]
+    versions = [each for each in ranked if each is best or are_versions((best["id"], each["id"]))]
+    others = [each for each in ranked if each not in versions]
+    clear = bool(others) and not best["is_test"] and (others[0]["is_test"] or _kind_rank(best) < _kind_rank(others[0]))
+    if clear:
+        ranked = versions + others  # the versions are told, or listed: `--pick` counts in the same order
     if pick is not None:
         if 1 <= pick <= len(ranked):
             return Resolution(ranked[pick - 1]["id"], ranked, how=how, message=beside)
         return Resolution(None, ranked, how=how, message=f"--pick {pick} is out of range (1-{len(ranked)}).")
     if len(ranked) == 1:
-        return Resolution(ranked[0]["id"], ranked, how=how, message=beside, beside=fields_beside(q, adapter) if how != "field" else [])
-    best = ranked[0]
-    versions = [each for each in ranked if each is best or are_versions((best["id"], each["id"]))]
-    second = next((each for each in ranked if each not in versions), None)
-    clear = second is not None and not best["is_test"] and (
-        second["is_test"] or _kind_rank(best) < _kind_rank(second)
-    )
+        return Resolution(best["id"], ranked, how=how, message=beside, beside=fields_beside(q, adapter) if how != "field" else [])
     if clear and len(versions) == 1:
         return Resolution(best["id"], ranked, how=how, message=beside)
-    left = versions if clear else ranked  # the versions of the best one come first, and `--pick` counts them as it counts all
+    left = versions if clear else ranked
     return Resolution(
         None, left, how=how,
         message=f"`{q}` names {len(left)} symbols. Re-run with one of the ids below, or --pick N.",
