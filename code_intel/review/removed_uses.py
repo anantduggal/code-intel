@@ -249,11 +249,13 @@ def _bound_again(head: _Head, gone: Node) -> list[Use]:
 
 def _lines_bound_again(head: _Head, module: Module, gone: Node) -> set[int]:
     """:func:`lines_bound_again` for each function of the file that uses the bare name: the one around *gone* can have another name now, and
-    can be in another file."""
+    can be in another file. Kept, for a file can lose many of one name: `wrapper` in each of its decorators."""
     depth = qual_of(gone.id).count(".") - 1
-    around = {_function_at(ref.at, depth) for ref in module.references(gone.name) if ref.bare == gone.name}
-    asked = (lines_bound_again(module, f, gone.name, lambda by, name: head.is_no_function(module.path, by, name)) for f in around if f)
-    return set[int]().union(*asked)
+    if (module.path, gone.name, depth) not in head.bound_again:
+        around = {_function_at(ref.at, depth) for ref in module.references(gone.name) if ref.bare == gone.name}
+        asked = (lines_bound_again(module, f, gone.name, lambda by, name: head.is_no_function(module.path, by, name)) for f in around if f)
+        head.bound_again[module.path, gone.name, depth] = set[int]().union(*asked)
+    return head.bound_again[module.path, gone.name, depth]
 
 
 def _function_at(at: Place, depth: int) -> str:
@@ -518,6 +520,7 @@ class _Head:
     gone: set[str]  # the ids of everything the diff removed
     _modules: dict[str, Module | None] = field(default_factory=dict)
     _named: dict[tuple[str, str], dict[int, bool | None]] = field(default_factory=dict)
+    bound_again: dict[tuple[str, str, int], set[int]] = field(default_factory=dict)  # by file, name and depth, see _lines_bound_again
     _old: dict[str, Module | None] = field(default_factory=dict)
     _lines: dict[str, dict[str, dict[int, str]]] = field(default_factory=dict)
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in

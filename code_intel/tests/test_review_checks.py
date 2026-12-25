@@ -13,6 +13,8 @@ from collections import Counter
 import pytest
 from click.testing import CliRunner
 
+from code_intel.review import removed_uses
+from code_intel.review.bound_again import lines_bound_again
 from code_intel.review.engine import parse_range, review, review_snapshots
 from code_intel.review.linemap import diff_texts, parse_unified
 from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
@@ -552,6 +554,22 @@ def test_a_function_inside_another_is_gone_only_where_nothing_new_gives_its_name
 def test_so_it_is_where_the_function_around_it_goes_elsewhere(git_repo, what, name, to):
     told, lost = _lost_inside(git_repo, what, "rate(total)", name=name, to=to)
     assert told == lost
+
+
+@pytest.mark.parametrize("many", [3, 6])
+def test_what_gives_the_name_now_is_asked_once_for_each_function(git_repo, monkeypatch, many):
+    """Each of the functions of a file loses a helper of the same name: as many questions as functions, and not its square."""
+    asked = []
+    monkeypatch.setattr(removed_uses, "lines_bound_again", lambda module, around, *more: asked.append(around) or lines_bound_again(module, around, *more))
+    before = "".join(f"def deco{n}(f):\n    def wrapper(*a):\n        return f(*a)\n\n    return wrapper\n\n\n" for n in range(many))
+    repo = git_repo("many")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/deco.py", before)
+    repo.commit("before")
+    repo.write("app/deco.py", before.replace("    def wrapper(*a):\n        return f(*a)\n\n", "    wrapper = partial(f)\n").replace("def deco0", "from functools import partial\n\n\ndef deco0"))
+    repo.commit("after")
+    assert _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced") == []
+    assert sorted(asked) == [f"deco{n}" for n in range(many)]
 
 
 DEEP = {  # GONE: what only `inner` can use, which is in what is renamed
