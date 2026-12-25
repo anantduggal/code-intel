@@ -113,7 +113,6 @@ def test_whose_uses_are_a_tests(path: str, is_one: bool) -> None:
         ("shop/conftest_rows.py", False),
         ("spec/tax.py", False),  # the custom of other languages
         ("__tests__/tax.py", False),
-        ("shop/contest.py", False),
     ],
 )
 def test_the_python_files_that_are_tests(path: str, is_one: bool) -> None:

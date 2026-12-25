@@ -1,4 +1,5 @@
 Fixed
 
-- **Dead code: a helper in a `conftest.py` that the tests use is not called suspected any more.** Where the file lies in the root of the repository, or in `testing/` as
-  pytest's own, `price()` was "only reachable through test files" as soon as a test called it. What nobody uses there is dead, as before.
+- **Dead code: a `conftest.py` counts as a test's file wherever it lies**, in the root of the repository or in `testing/`, too. Code that only such a file uses is told as
+  "possibly dead: only reachable through test files"; it was taken for used. And a helper in it that a test calls is not suspected any more (`dead --possibly --tests`); what
+  nobody uses there is dead, as before.
