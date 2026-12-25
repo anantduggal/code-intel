@@ -355,6 +355,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A file that a package loads by its path is no longer called dead after an edit in another file.** One file says `migrator("migrations/*.ts")`,
+  another one has the function, `migrator(dir)`, that gives the path to a package: `new Umzug({ migrations: { glob: dir } })`. When an edit made
+  that function begin to give it on, `code-intel build --incremental` did not look at who calls it, and the migrations stood there as dead until
+  the next whole build. A function that gives it on through a third file is followed as well.
+  - Your next build builds the graph once in full.
 - **A Rust symbol is found by the path that its crate gives it out under.** `callers` with `axum::Router`, which is written in `axum::routing` and given out by a
   `pub use`, said "No symbol named", to an agent as in the terminal. The path is followed as the compiler does it: through `pub use inner::total as sum`,
   `pub use inner as api`, `pub use inner::*`, through other crates of the workspace and a crate that `Cargo.toml` renames. `State::Open` finds its enum.
