@@ -111,3 +111,37 @@ def test_rustc_takes_the_program_with_these_features(tmp_path: Path, features: t
     ]
     done = subprocess.run([*command, str(tmp_path / "src/main.rs")], capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stderr
+
+
+FIELDS = """\
+#![allow(dead_code)]
+#[cfg(feature = "one")]
+pub struct Price { pub cost: u8 }
+#[cfg(not(feature = "one"))]
+pub struct Price { pub cost: u8 }
+fn both(p: &Price) -> u8 { p.cost }  // READS 3 5
+#[cfg(feature = "one")]
+fn first(p: &Price) -> u8 { p.cost }  // READS 3
+#[cfg(not(feature = "one"))]
+fn second(p: &Price) -> u8 { p.cost }  // READS 5
+fn a_statement(p: &mut Price) { #[cfg(feature = "one")] { p.cost = 1; } }  // WRITES 3
+fn made() -> Price { #[cfg(feature = "one")] return Price { cost: 1 }; #[cfg(not(feature = "one"))] return Price { cost: 2 }; }  // WRITES 3 5
+#[cfg(feature = "one")]
+fn by_a_pattern(p: &mut Price) { let Price { cost } = p; *cost = 2; }  // READS 3 WRITES 3
+fn main() {}
+"""
+
+
+def test_a_field_of_a_type_that_can_be_built_with_the_place(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, {"Cargo.toml": FILES["Cargo.toml"], "src/main.rs": FIELDS})
+    line_of = {n.id: n.start_line for n in graph.iter_nodes()}
+    found: dict[str, set[tuple[str, int]]] = {}
+    for kind in (EdgeType.READS, EdgeType.WRITES):
+        for e in graph.get_edges(edge_type=kind):
+            found.setdefault(e.source_id.split(":")[1], set()).add((kind.value, line_of[e.target_id] or 0))
+    want: dict[str, set[tuple[str, int]]] = {}
+    for m in re.finditer(r"^fn (\w+)\(.*  // (.*)$", FIELDS, re.M):
+        for part in re.findall(r"[A-Z]+(?: \d+)+", m[2]):
+            kind, *lines = part.split()
+            want.setdefault(m[1], set()).update((kind, int(line)) for line in lines)
+    assert found == want

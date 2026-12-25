@@ -29,9 +29,10 @@ from itertools import combinations, groupby
 from typing import Any, ClassVar, Literal, NamedTuple, TypeGuard
 
 from code_intel.constants import MAY_RUN, EdgeType
-from code_intel.graph import in_order
+from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge
-from pipeline.languages.rust import _EXTERN_PRELUDE, Crate, Item, Module, Resolved, Use
+from pipeline.languages.rust import _EXTERN_PRELUDE, _TYPE_KINDS, Crate, Item, Module, Resolved, Use, _RepoState
+from pipeline.languages.rust_cfg import Gates
 from pipeline.languages.rust_fields import (
     FieldLinks,
     arguments,
@@ -159,6 +160,7 @@ _ERR_ONE = frozenset({"map_err", "or_else", "unwrap_or_else", "inspect_err", "is
 
 
 _TWIN_SUFFIX = re.compile(r"#\d+(?=:[A-Za-z]+$)")
+_PATH_BEFORE_A_NAME = re.compile(r"(?:\w+\s*(?:::|\.)\s*)+")
 
 
 class Ty:
@@ -496,7 +498,7 @@ class CallTracer:
         # the names by which a function can be handed on: its own, and those that a `use` gives it
         self.function_names = {item.name for item in st.items.values() if item.kind in ("fn", "method")} | {u.name for u in st.uses}
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
-        self.twins = _twins(st)
+        self.twins = _twins(st, graph, self.res.fits)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
         # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs)
         self.refs: dict[str, set[str]] = defaultdict(set)
@@ -1133,7 +1135,7 @@ class CallTracer:
         owner, likely = self.field_owner(value, name), value is not None and value.likely
         if owner is None or owner.item is None:
             return
-        types = [target.node_id for target in self.twins.get(id(owner.item), (owner.item,)) if target.node_id]
+        types = [target.node_id for target in self._alike(owner.item) if target.node_id]
         place, behind = self._changed_with(node, src, frame, cache)
         setting, lent = assignment(place), place.parent
         while lent.type == "parenthesized_expression":
@@ -1157,7 +1159,7 @@ class CallTracer:
         if place == node or (setting is None and not (lent.type == "reference_expression" and any(c.type == "mutable_specifier" for c in lent.children))):
             return
         for part in parts:
-            types = [target.node_id for target in self.twins.get(id(part.owner), (part.owner,)) if target.node_id]
+            types = [target.node_id for target in self._alike(part.owner) if target.node_id]
             value = lent if setting is None else setting.child_by_field_name("right")
             possible = setting is None or _POINTS_ELSEWHERE.match(part.type) is not None
             self.fields.add(frame.caller, types, part.field, line0 + node.start_point[0] + 1, value=_t(value, src), possible=possible)
@@ -2947,15 +2949,44 @@ def _scope_end(let_condition) -> int:
     return let_condition.end_byte
 
 
-def _twins(st) -> dict[int, list]:
+def _twins(st: _RepoState, graph: KnowledgeGraph, fits: Callable[[Gates, Gates], bool]) -> dict[int, list[Item]]:
     """cfg twins (`#[cfg(unix)] fn f` + `#[cfg(windows)] fn f`), by item id: a call may reach any of them, so each
     gets the edge. Twins share a symbol, and the plug-in suffixes later ones `#2`, `#3`, etc. A trait's arguments are in
-    the id, so `From<u32>` and `From<String>` impls are not twins."""
-    groups: dict[tuple, list] = defaultdict(list)
+    the id, so `From<u32>` and `From<String>` impls are not twins.
+
+    The methods that `mod unix;` and `mod windows;` each write for one type are twins, too: rustc takes no two of one name in one build where
+    both are the type's own or both are of one trait (E0592, E0119), so with other `cfg`s they are one. Arguments are read by their text,
+    `From<Step>`, and a trait of another crate by its last name: there only two that no build has together are one. Only methods with the
+    same head are compared, and of those with the same `cfg`s one: an error type can have thousands of `impl From<X>`."""
+    groups: dict[tuple, list[Item]] = defaultdict(list)
+    methods: dict[tuple, dict[Gates, list[Item]]] = defaultdict(lambda: defaultdict(list))
     for nid, item in st.items.items():
-        if item.kind in _CALLABLE:
+        if item.kind in _CALLABLE or item.kind in _TYPE_KINDS:
             groups[(_TWIN_SUFFIX.sub("", nid), item.self_text)].append(item)
-    return {id(i): g for g in groups.values() if len(g) > 1 for i in g}
+        if item.kind == "method" and item.owner_item is not None and item.owner_item.kind != "trait":
+            meta = _metadata(item, graph)
+            head = item.trait, _arguments_of(item.self_text), _arguments_of(meta.get("trait"))
+            methods[id(item.owner_item), item.name, *head][item.module.crate.package, tuple(meta.get("cfg") or ())].append(item)
+    of = {id(item): group for group in groups.values() for item in group}
+    for (_owner, _name, trait, *written), by_gates in methods.items():
+        for (gates, ones), (others_gates, others) in combinations(by_gates.items(), 2):
+            one, other = ones[0], others[0]
+            # what a word means in an argument, and a trait of another crate, can be another thing in each file
+            may_differ = any(written) or (trait and (one.impl_trait is None or one.impl_trait is not other.impl_trait))
+            if not may_differ or not fits(gates, others_gates):
+                joined = list({id(item): item for method in (*ones, *others) for item in of[id(method)]}.values())
+                of.update((id(item), joined) for item in joined)
+    return {item: group for item, group in of.items() if len(group) > 1}
+
+
+def _metadata(item: Item, graph: KnowledgeGraph) -> dict:
+    node = graph.get_node(item.node_id)
+    return (node.metadata if node is not None else None) or {}
+
+
+def _arguments_of(head: str | None) -> str:
+    """What the head of an impl says beside a name: `<u8>` for `crate::Slot<u8>`, `&` for `&Handle`."""
+    return re.sub(r"\w+", "", _PATH_BEFORE_A_NAME.sub("", head or ""), count=1).replace(" ", "")
 
 
 # the field that names what a callee shape calls: a chain's method, a path's last segment, a turbofish's function
