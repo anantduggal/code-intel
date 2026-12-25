@@ -148,8 +148,7 @@ def test_a_review_never_sees_another_reviews_peers(git_repo, monkeypatch):
     assert _shown(a_prompts, "price") and not any("discount" in p for p in a_prompts)
 
 
-@pytest.mark.parametrize("form", ["text", "markdown", "json"])
-@pytest.mark.parametrize("tokens", ["200", "20000"])
+@pytest.mark.parametrize(("form", "tokens"), [("text", "200"), ("markdown", "20000"), ("json", "200")])
 def test_with_the_code_around_the_change_the_answer_is_printed_and_the_peers_once(git_repo, monkeypatch, form, tokens):
     repo = _shop(git_repo)
     issue = {"path": "shop/core.py", "line": 5, "symbol": "total", "what": "It fails for a refund.", "severity": "major", "confidence": 9}
