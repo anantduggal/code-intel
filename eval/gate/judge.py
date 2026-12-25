@@ -1,0 +1,459 @@
+"""Holds what a new version of code-intel does with a real project beside what the present one does::
+
+    python eval/gate/judge.py BASE.json.gz NEW.json.gz [--named FILE ...] [--again BASE.json.gz NEW.json.gz]
+
+Both files are of :mod:`side`. It ends with 1 where something that worked is gone, less sure, slower or ends in an error, and where the new version says
+for certain what the present one does not: a link, a caller that will break. It ends with 3 where nothing but seconds or memory speaks against the new
+version, which a second run of both on one machine settles (*--again*), and with 0 otherwise.
+
+A change that means it names it: a line ``project | what | where | why | how many`` in a FILE, as ``tokio | link | CALLS * => src/lib.rs:Bus.* | * | 12`` or
+``nebula | answer | impact * | no more under 'lines_without_a_link* | 5067``. The number has to be right, and some of what a line covers is printed, for
+whoever reads the change. A command that did not end, and a side without its answers, are never named away."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import random
+import re
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Any, NamedTuple
+
+#: What two runs of one version differ by at most, and what nobody notices
+SLOWER, SECONDS = 1.3, 2.0
+LARGER, MIB = 1.25, 100
+#: From here on a link is shown as certain (code_intel.graph.CONFIDENT)
+CERTAIN = 0.8
+TIERS = ("will_break", "may_not_fit", "uses_it", "likely_affected", "may_need_testing")
+SAID_TO_BREAK = TIERS[:2]
+#: The update that only the new side makes, see :mod:`side`
+OVER = "over the graph of the present version"
+NONE = "the present version makes no graph"
+#: What stands there is told to be wrong
+SAYS_IT_FAILS = ("findings", "removed", "dead_code", "removed, referenced_by", "confirmed", "unreachable")
+#: What stands in the place of an answer
+NO_ANSWER = ("crash", "none")
+#: Of those, what has to agree with the rows beside it
+COUNTED = ("counts", "count", "summary", "symbol", "test_commands")
+#: What an answer for an agent names: a line of a file, and a name in the text
+IN_TEXT = re.compile(r"[\w./\[\]@-][\w./\[\]()@-]*\.[a-z]{1,5}:\d+|`[^`\\]{1,120}`(?::\d+)?")
+#: Fields of a finding and of a row that somebody acts on: another value is told, as what is gone is
+OF_A_FINDING = ("severity", "title", "message", "line", "path", "evidence", "suggestion")
+#: Of an answer: how it was reached, and sums of what stands in it anyway
+ASIDE = (
+    "counts",
+    "count",
+    "elapsed_ms",
+    "spec",
+    "symbol",
+    "test_commands",
+    "files",
+    "depth",
+    "footer",
+    "top_files",
+    "stats",
+    "issues",
+    "units",
+    "base",
+    "head",
+    "summary",
+)
+
+
+class Fault(NamedTuple):
+    what: str
+    where: str
+    said: str
+
+    @property
+    def is_measured(self) -> bool:
+        return self.what in ("seconds", "memory")
+
+
+class Notes:
+    """What speaks against nothing and is for whoever reads the change: how many of each, and some of them, drawn."""
+
+    def __init__(self) -> None:
+        self.many: Counter[str] = Counter()
+        self.seen: dict[str, list[str]] = defaultdict(list)
+
+    def lines(self) -> Iterator[str]:
+        for word, many in sorted(self.many.items()):
+            if many:
+                yield f"{word}: {many}"
+        for word, found in sorted(self.seen.items()):
+            yield f"{word}: {len(found)}, some of them"
+            for each in _drawn(found):
+                yield f"   {each}"
+
+
+def endings(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[Fault]:
+    """How the commands ended, before anything that they said: a side that crashed has no users, and that is no answer. What failed and ends well now is
+    good news, and what the new side alone could be asked has to end well by itself."""
+    for name in {**base["ran"], **new["ran"]}:
+        was, now = base["ran"].get(name), new["ran"].get(name)
+        if now is None:
+            yield Fault("ended", name, "it did not run on the new side")
+        elif now["end"] == "ok":
+            notes.many["commands that failed and end well now"] += was is not None and was["end"] != "ok"
+        elif was is None or was["end"] == "ok":
+            yield Fault("ended", name, f"{now['end']} after {now['wall']} s: {now.get('why', '')[-400:]}")
+        else:
+            notes.many["commands that fail on both sides"] += 1
+    if not new.get("graph"):
+        yield Fault("ended", "build", "the new side has no graph")
+
+
+def costs(base: dict[str, Any], new: dict[str, Any]) -> Iterator[Fault]:
+    for name, was in base["ran"].items():
+        now = new["ran"].get(name, {})
+        if was["end"] != "ok" or now.get("end") != "ok":
+            continue
+        if now["cpu"] > was["cpu"] * SLOWER + SECONDS:
+            yield Fault("seconds", name, f"{was['cpu']} -> {now['cpu']} s of the processor")
+        if now["mib"] > was["mib"] * LARGER + MIB:
+            yield Fault("memory", name, f"{was['mib']} -> {now['mib']} MiB")
+
+
+def complaints(base: dict[str, Any], new: dict[str, Any]) -> Iterator[Fault]:
+    """What a command that ended well said of an error on the way."""
+    for name, now in new["ran"].items():
+        known = set(base["ran"].get(name, {}).get("complaints", ()))
+        for each in now.get("complaints", ()):
+            if each not in known and now["end"] == "ok":
+                yield Fault("complaint", name, each)
+
+
+def _file(symbol: str) -> str:
+    return symbol.split(":", 1)[0]
+
+
+def _shown(link: str) -> str:
+    kind, user, target = link.split("\t")
+    return f"{kind} {user} => {target}"
+
+
+def _drawn(found: list[Any], many: int = 10) -> list[Any]:
+    return random.Random(0).sample(found, min(many, len(found)))
+
+
+def links(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[Fault]:
+    """Each link that is gone or less sure. One is not gone where the same line leads to the same symbol still, from another user or by another kind of
+    link: a function in a function that is a symbol now takes over the calls in it."""
+    was, now = base["graph"]["links"], new["graph"]["links"]
+    at: dict[tuple[str, int, str], float] = defaultdict(float)
+    for link, (sure, lines, _) in now.items():
+        _, user, target = link.split("\t")
+        for line in lines:
+            at[_file(user), line, target] = max(at[_file(user), line, target], sure)
+    before: dict[tuple[str, int, str], float] = defaultdict(float)
+    for link, (sure, lines, _) in was.items():
+        _, user, target = link.split("\t")
+        for line in lines:
+            before[_file(user), line, target] = max(before[_file(user), line, target], sure)
+    for link, (sure, lines, _) in now.items():
+        if sure < CERTAIN or was.get(link, [0.0])[0] >= CERTAIN:
+            if link not in was:
+                notes.seen["uncertain links that are new"].append(f"{_shown(link)} | {sure}, lines {lines[:8]}")
+            continue
+        _, user, target = link.split("\t")
+        if link in was:
+            yield Fault("surer", _shown(link), f"{was[link][0]} -> {sure}, lines {lines[:8]}")
+        elif not lines or any(before.get((_file(user), line, target), 0.0) < CERTAIN for line in lines):
+            yield Fault("new link", _shown(link), f"{sure}, lines {lines[:8]}")
+    for link, (sure, lines, _) in was.items():
+        if link in now:
+            if now[link][2] != base["graph"]["links"][link][2]:
+                notes.seen["links that say something else besides"].append(_shown(link))
+            if now[link][0] < sure:
+                yield Fault("less sure", _shown(link), f"{sure} -> {now[link][0]}")
+            for line in sorted({*lines} - {*now[link][1]}):
+                yield Fault("line of a link", _shown(link), f"line {line}")
+            continue
+        _, user, target = link.split("\t")
+        if lines and all(at.get((_file(user), line, target), 0.0) >= sure for line in lines):
+            notes.many["links with another user in the same line"] += 1
+            continue
+        yield Fault("link", _shown(link), f"{sure}, lines {lines[:8]}")
+
+
+def symbols(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[Fault]:
+    was, now = base["graph"]["nodes"], new["graph"]["nodes"]
+    for symbol, (*said, dead) in was.items():
+        if symbol not in now:
+            yield Fault("symbol", symbol, "it is in the graph no more")
+            continue
+        *said_now, dead_now = now[symbol]
+        if _is_acted_on("", "dead_status", str(dead or "alive"), str(dead_now or "alive"), None):
+            yield Fault("said otherwise", symbol, f"it was {dead or 'alive'}, and is {dead_now}")
+        for word, a, b in zip(("kind", "first line", "last line", "note"), said, said_now, strict=True):
+            if a != b:
+                notes.seen[f"{word} of a symbol that is another"].append(f"{symbol} | {a} -> {b}")
+    for note in sorted(set(new["graph"]["nowhere"]) - set(base["graph"]["nowhere"])):
+        yield Fault("a note names no symbol", note.replace("\t", " "), "")
+
+
+def updates(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[Fault]:
+    for name in {**base["updates"], **new["updates"]}:
+        was, now = base["updates"].get(name, {}), new["updates"].get(name)
+        if name == OVER and now is not None and now["mode"] == NONE:
+            notes.many["left out, as the present version makes no graph: its update"] += 1
+            continue
+        if now is None or "gone" not in now:
+            yield Fault("ended", f"update, {name}", "nothing to compare")
+            continue
+        if now["mode"] != "incremental" and name != OVER:  # another version may have to begin anew
+            yield Fault("update", name, f"it was no update but a build: {now['mode']}")
+        for word in ("gone", "new", "says something else", "symbols"):
+            known = set(was.get(word, ()))
+            notes.many[f"updates of the present side, {word}"] += len(known)
+            for each in now[word]:
+                if each not in known:
+                    yield Fault("update", f"{name}, {word}", each.replace("\t", " "))
+
+
+class Told:
+    """What an answer says: the ``tiers`` of the symbols, each thing that it ``named`` with its heading, a symbol and a line of a file, the ``fields`` of each
+    row, and the ``counts`` that stand beside the rows."""
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self.tiers: dict[str, str] = {}
+        self.named: set[tuple[str, str]] = set()
+        self.fields: dict[tuple[str, str, str], str] = {}
+        self.many: Counter[tuple[str, str]] = Counter()
+        self.counts: dict[str, int] = {}
+        for word, found in answer.items():
+            if word == "tiers":
+                for tier, rows in found.items():
+                    for row in rows:
+                        self.tiers[row["id"]] = tier
+                        self.read("tiers", row)
+                    self.counts[f"rows of {tier}"] = len(rows)
+            elif word not in ASIDE:
+                self.read(word, found)
+            elif word in COUNTED:
+                self.count(word, found)
+            if isinstance(found, list):
+                self.counts[f"rows of {word}"] = len(found)
+
+    def count(self, word: str, found: Any) -> None:
+        if isinstance(found, bool | int):
+            self.counts[word] = int(found)
+        elif isinstance(found, dict):
+            for each, said in found.items():
+                self.count(f"{word}, {each}", said)
+        elif isinstance(found, list):
+            self.named.update((word, str(each)) for each in found)
+        elif isinstance(found, str) and "dead" in word:
+            self.fields["symbol", "it", "dead_status"] = found
+
+    def places(self, heading: str, found: Any, file: str) -> None:
+        for each in found:
+            line = each[0] if isinstance(each, list) and each else each
+            if isinstance(line, int):
+                self.named.add((heading, f"{file}:{line}"))
+
+    def read(self, heading: str, found: Any) -> None:
+        if isinstance(found, list) and len(found) > 1 and isinstance(found[0], str) and isinstance(found[1], int):
+            self.named.add((heading, f"{found[0]}:{found[1]}"))  # a line without a row of its own: its file, and where
+        elif isinstance(found, list):
+            for each in found:
+                self.read(heading, each)
+        elif isinstance(found, dict):
+            file = found.get("file_path") or found.get("path")
+            if file is None:
+                for word, each in found.items():
+                    under = f"{heading}, {word}" if heading else word
+                    if word not in ASIDE:
+                        self.read(under, each)
+                    elif word in COUNTED:
+                        self.count(under, each)
+                return
+            self.row(heading, found, file)
+        elif heading == "text":
+            self.named.update((heading, each) for each in IN_TEXT.findall(found))
+        elif isinstance(found, str) and heading:
+            self.named.add((heading, found))
+        elif isinstance(found, bool | int):
+            self.counts[heading] = int(found)
+
+    def row(self, heading: str, row: dict[str, Any], file: str) -> None:
+        line = row.get("line")
+        by_line = f"{file}:{line}" if isinstance(line, int) else file
+        who = str(f"{row['rule']} {row.get('symbol')}" if "rule" in row else row.get("id") or row.get("name") or by_line)
+        self.many[heading, who] += 1
+        if (nth := self.many[heading, who]) > 1:  # two findings of one rule at one symbol
+            who = f"{who} ({nth})"
+        self.named.add((heading, who))
+        for word in ("called_at", "lines", "places"):
+            self.places(heading, row.get(word) or (), file)
+        for milder in (row.get("also_at") or {}).values():
+            self.places(heading, milder, file)
+        if isinstance(line, int):
+            self.named.add((heading, by_line))
+        for word, said in row.items():
+            self.fields[heading, who, word] = json.dumps(said, sort_keys=True)
+
+
+def _is_acted_on(heading: str, field: str, before: str, after: str, tier: str | None) -> bool:
+    if field == "dead_status":
+        return before in ('"alive"', "alive", "null") and after not in ('"alive"', "alive", "null")
+    if heading == "tiers":
+        return field in ("why", "unread") and tier in SAID_TO_BREAK
+    return "findings" in heading and field in OF_A_FINDING
+
+
+def fields(name: str, before: Told, after: Told, notes: Notes) -> Iterator[Fault]:
+    rows = {(heading, who) for heading, who, _ in before.fields} & {(heading, who) for heading, who, _ in after.fields}
+    for heading, who, field in sorted(before.fields.keys() | after.fields.keys()):
+        said, now = (side.fields.get((heading, who, field), "nothing") for side in (before, after))
+        if now == said or (heading, who) not in rows:
+            continue
+        if _is_acted_on(heading, field, said, now, after.tiers.get(who)):
+            yield Fault("said otherwise", f"{name}: {who}", f"{field}: {said[:160]} -> {now[:160]}")
+        else:
+            notes.seen[f"{field} of a row that says something else"].append(f"{name}: {who} | {said[:80]} -> {now[:80]}")
+    rows_are_the_same = before.tiers == after.tiers and before.named == after.named
+    for word, many in before.counts.items():
+        now = after.counts.get(word)
+        beside = f"rows of {word.rpartition(', ')[2]}"
+        off, off_now = (many - before.counts[beside], (now or 0) - after.counts.get(beside, 0)) if beside in before.counts else (0, 0)
+        if now != many and (rows_are_the_same or off != off_now):
+            yield Fault("count", f"{name}: {word}", f"{many} -> {now}, and the rows beside it do not say so")
+
+
+def answers(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[Fault]:
+    def each(side: dict[str, Any]) -> dict[str, Any]:
+        whole = side["answers"].get("the whole project") or {}
+        return whole | {name: said for name, said in side["answers"].items() if name != "the whole project"}
+
+    was, now = each(base), each(new)
+    for name in {**was, **now}:
+        before, after = was.get(name) or {}, now.get(name) or {}
+        if "crash" in after and "crash" not in before:
+            yield Fault("ended", name, after["crash"][-400:])
+        if not before or not before.keys().isdisjoint(NO_ANSWER) or "crash" in after:
+            continue
+        if new["ran"].get(name, new["ran"].get("impact and callers", {})).get("end") != "ok":
+            continue  # told above, as what it is
+        if not after or "none" in after:
+            yield Fault("answer", name, f"no answer any more: {after.get('none', '')[-200:]}")
+            continue
+        notes.many["answers"] += 1
+        old, young = Told(before), Told(after)
+        for who, tier in old.tiers.items():
+            if (other := young.tiers.get(who)) is not None and TIERS.index(other) > TIERS.index(tier):
+                yield Fault("tier", f"{name}: {who}", f"{tier} -> {other}")
+        for who, tier in young.tiers.items():
+            if tier in SAID_TO_BREAK and old.tiers.get(who) not in TIERS[: TIERS.index(tier) + 1]:
+                yield Fault("harsher", f"{name}: {who}", f"{old.tiers.get(who, 'not told')} -> {tier}")
+        for heading, what in sorted(young.named - old.named):
+            if heading in SAYS_IT_FAILS:
+                yield Fault("harsher", f"{name}: {what}", f"new under {heading!r}")
+        still = {what for _, what in young.named}
+        for heading, what in sorted(old.named - young.named):
+            other = ", under another heading still" if what in still else ""
+            yield Fault("answer", f"{name}: {what}", f"no more under {heading!r}{other}")
+        yield from fields(name, old, young, notes)
+
+
+def judged(base: dict[str, Any], new: dict[str, Any]) -> tuple[list[Fault], Notes]:
+    notes = Notes()
+    found = [*endings(base, new, notes), *costs(base, new), *complaints(base, new)]
+    if new.get("graph"):
+        found += [*updates(base, new, notes), *answers(base, new, notes)]
+        if base.get("graph"):  # it can be the new version that repairs the build
+            found += [*links(base, new, notes), *symbols(base, new, notes)]
+            if not notes.many["answers"]:
+                found.append(Fault("ended", "the answers", "not one was compared"))
+    return found, notes
+
+
+class Named(NamedTuple):
+    """A line with which a change says what it means to do: ``project | what | where | why | how many``, where and why as patterns. The number has to be
+    right: one more or less is something that nobody has looked at."""
+
+    project: str
+    what: str
+    where: str
+    why: str
+    many: int
+
+    def covers(self, project: str, fault: Fault) -> bool:
+        return (
+            fault.what != "ended"
+            and (project, fault.what) == self[:2]
+            and fnmatchcase(fault.where, self.where)
+            and fnmatchcase(fault.said, self.why)
+        )
+
+    @classmethod
+    def read(cls, line: str) -> Named:
+        """A line that would cover all of a project, or of all projects, says nothing."""
+        parts = [each.strip() for each in line.split("|")]
+        if len(parts) != 5 or not parts[4].isdigit():
+            raise SystemExit(f"project | what | where | why | how many: {line!r}")
+        said = cls(*parts[:4], int(parts[4]))
+        words = re.findall(r"[\w-]{3,}", f"{said.where} {said.why}")
+        if "*" in said.project + said.what or not words or (said.where, said.why) == ("*", "*"):
+            raise SystemExit(f"it has to name one project, one thing, and a place or a reason: {line!r}")
+        return said
+
+
+def _first(fault: Fault) -> int:
+    """What a reader has to see first: what ends in an error, then what has no answer any more, then what is said to break."""
+    return 0 if fault.what == "ended" else 1 if fault.said.startswith("no answer") else 2 if fault.what in ("harsher", "tier") else 3
+
+
+def _read(path: Path) -> dict[str, Any]:
+    return json.loads(gzip.decompress(path.read_bytes()))
+
+
+def main() -> int:
+    asked = argparse.ArgumentParser()
+    asked.add_argument("base", type=Path)
+    asked.add_argument("new", type=Path)
+    asked.add_argument("--named", type=Path, nargs="*", default=[])
+    asked.add_argument("--again", type=Path, nargs=2)
+    asked.add_argument("--shown", type=int, default=25)
+    asked.add_argument("--all", type=Path)
+    args = asked.parse_args()
+    base, new = _read(args.base), _read(args.new)
+    found, notes = judged(base, new)
+    if args.again:  # what is slow in one of two runs only was the machine
+        slow = {(f.what, f.where) for f in costs(*map(_read, args.again))}
+        found = [f for f in found if not f.is_measured or (f.what, f.where) in slow]
+    lines = [line for path in args.named for line in path.read_text().splitlines() if "|" in line and not line.startswith("#")]
+    names = [Named.read(line) for line in lines]
+    project = base["project"]
+    names = [name for name in names if name.project == project]
+    left = sorted((fault for fault in found if not any(name.covers(project, fault) for name in names)), key=_first)
+    print(f"== {project}: {len(left)} against it, {len(found) - len(left)} named by the change")
+    for line in notes.lines():
+        print(f"   {line}")
+    for name in names:
+        covered = [fault for fault in found if name.covers(project, fault)]
+        print(f"-- named by the change, {name.what} | {name.where} | {name.why}: {len(covered)}, some of them")
+        for fault in _drawn(covered):
+            print(f"   {fault.where} | {fault.said}")
+        if len(covered) != name.many:
+            left.insert(
+                0, Fault("named", f"{name.what} | {name.where} | {name.why}", f"the change says {name.many}, and it is {len(covered)}")
+            )
+    if args.all:
+        args.all.write_text("".join(f"{fault.what} | {fault.where} | {fault.said}\n" for fault in left))
+    kinds = Counter(fault.what for fault in left)
+    for what, many in ((what, kinds[what]) for what in dict.fromkeys(fault.what for fault in left)):
+        print(f"-- {what}: {many}")
+        for fault in [fault for fault in left if fault.what == what][: args.shown]:
+            print(f"   {fault.where} | {fault.said}")
+    return 0 if not left else 3 if all(fault.is_measured for fault in left) and not args.again else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
