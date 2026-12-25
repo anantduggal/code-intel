@@ -69,8 +69,6 @@ _TABLES = (
     # Which files hold a word (:mod:`code_intel.skills.words`): no symbol and no link hangs on it.
     "CREATE TABLE FileWords (path TEXT PRIMARY KEY, cut TEXT NOT NULL, stamp TEXT, words BLOB) WITHOUT ROWID",
     "CREATE TABLE Kept (name TEXT PRIMARY KEY, value TEXT NOT NULL)",  # what the next update needs beside the graph
-    # the same, but far too much to read it all
-    "CREATE TABLE Facts (key BLOB PRIMARY KEY, value BLOB NOT NULL, CHECK (typeof(key) = 'blob' AND typeof(value) = 'blob')) WITHOUT ROWID",
 )
 #: Made after the rows are in, which is faster than keeping them up to date row by row.
 _INDEXES = (
@@ -414,8 +412,7 @@ class GraphStore:
             raise
 
     def bulk_load(self, graph: KnowledgeGraph) -> None:
-        """Store the whole graph in place of what is there, facts included (:meth:`keep_facts`). An edge without both its
-        symbols is left out."""
+        """Store the whole graph in place of what is there. An edge without both its symbols is left out."""
         with self._transaction(check_links=False) as conn:
             for kind, name in (
                 ("VIEW", "CodeRelation"),
@@ -423,7 +420,6 @@ class GraphStore:
                 ("TABLE", "CodeNode"),
                 ("TABLE", "FileWords"),
                 ("TABLE", "Kept"),
-                ("TABLE", "Facts"),
             ):
                 conn.execute(f"DROP {kind} IF EXISTS {name}")
             for table in _TABLES:
@@ -440,23 +436,6 @@ class GraphStore:
         with self._transaction(check_links=False) as conn:
             conn.executemany("DELETE FROM FileWords WHERE path = ?", ((path,) for path in gone))
             conn.executemany("REPLACE INTO FileWords VALUES (?, ?, ?, ?)", rows)
-
-    def keep_facts(self, changed: Mapping[bytes, bytes], gone: Iterable[bytes] = (), *, anew: bool = False) -> None:
-        """Store what a stage of the build worked out beside the graph and wants back piece by piece at the next update:
-        the *changed* values by their keys, without those *gone*, or in place of all that was there (``anew``). They stay
-        when rows of the graph change, so the stage has to bring them up to date after every update."""
-        with self._transaction(check_links=False) as conn:
-            if anew:
-                conn.execute("DELETE FROM Facts")
-            conn.executemany("DELETE FROM Facts WHERE key = ?", ((key,) for key in gone))
-            conn.executemany("INSERT OR REPLACE INTO Facts VALUES (?, ?)", sorted(changed.items()))  # each page is filled once
-
-    def facts(self, keys: Iterable[bytes]) -> dict[bytes, bytes]:
-        """The values that :meth:`keep_facts` stored under *keys*. A key that has none is left out."""
-        conn = self._connection()
-        with self._unless_damaged():
-            found = {key: conn.execute("SELECT value FROM Facts WHERE key = ?", (key,)).fetchone() for key in keys}
-        return {key: row[0] for key, row in found.items() if row is not None}
 
     def read(self) -> KnowledgeGraph:
         """The graph as a build left it: every symbol and link with all its values, the symbols by id and the links by the ids

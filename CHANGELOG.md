@@ -355,6 +355,43 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer names a function that a settings file names by its path.** The handlers of Serverless and AWS SAM
+  (`handler: src/orders.create`), the graphs in `langgraph.json`, the factory in `uvicorn shop.web:create_app`, tasks, plug-ins and classes in
+  packaging or logging settings, a handler named by its compiled file (`dist/orders.create`), and the commands in a `setup.py` or in the `pyproject.toml` of a project in a subfolder were listed as confirmed
+  dead, since no code calls them. In the public `serverless/examples` that was so for 113 functions. The verdict now names the file and
+  the line. A path in a comment, in a sentence or in a test's data keeps nothing.
+- **Rust: a call that is compiled on Unix alone is not linked to the Windows function.** With two functions `open()`, one under `#[cfg(unix)]` and one under
+  `#[cfg(windows)]`, the statement `#[cfg(unix)] open();` had a certain link to both, and so had a whole function under `cfg(unix)`.
+- **Python: `Box(1)` runs the `__post_init__` of a dataclass, and a `__new__`.** Only `__init__` was linked to the class that it makes, so after a
+  change of one of the others `impact`, `callers` and `diff-impact` named nobody. Now each method that Python runs to make the object is
+  linked, inherited ones too. The `__init__` of a base that a dataclass hides with its own is linked no more, nor are those of an `Enum`:
+  `Color(1)` finds a member and makes none. Existing graphs are rebuilt once.
+- **Rust: a call by a name that means one thing on Unix and another on Windows leads to both.** With `#[cfg(unix)] use unix::open;` beside
+  `#[cfg(windows)] use windows::open;` one of the two had all the calls, and the other was told dead with everything it calls. The same holds for two globs, two
+  `mod`s of one name, a definition beside a `use` or a glob, and the methods of a type behind such a name.
+- **A TypeScript or JavaScript project with a long list builds fast again.** For each object in a list the whole list before it was read, so
+  a file of seeds or translations with twice as many rows took four times as long. The place of an element is asked for only where a tuple's type
+  needs it.
+  An element behind a spread one, `const rows: Row[] = [...old, { run: (x) => x.go() }]`, has the type of the list now, and one behind a hole,
+  `[, second]`, its own place in a tuple. Existing graphs are rebuilt once.
+- **`code-intel sites --name price` prints the lines that call or decorate with a `price`.** It said "3 lines in <module>, sum_up" without file or number,
+  and then "every hit is listed above". Each line stands under the symbol that it reaches now. Where a section is cut, the last line says how many
+  hits are not listed and which `--limit` lists them.
+- **`code-intel impact` called the answer for a decorated TypeScript class whole, though a decorator of the project gets the class.** `@register class Orders {}`
+  without `export` was told as "Whole: no other line of code ...", where the same class with `export` had the line of the decorator under what is handed on.
+  Now both have it, and so have a class in a function and a field that holds a function, `@bound run = () => ...`.
+- **`code-intel dead` no longer names a Rust function that is handed on as a value.** `Some(done::<u8>)`, `callback as *const ()`, the last
+  expression of a function, a match arm, `const F: fn() = start;`, `S { callback }`, `vec![callback]`: in these forms, most of them callbacks
+  for C, the function was listed as confirmed dead. Now a function is in use wherever the language has an expression, in the tokens of a
+  macro, and by a path in an attribute (`value_parser = super::port`). A local variable of the same name keeps nothing.
+  - **`code-intel dead` asks each language what a test is.** In Rust that is `#[cfg(test)]`, `#[test]` and the `tests` folder beside `src`, in Go a
+    file `*_test.go`. Before, a Rust file `src/test_seeder.rs` or a folder `src/spec/` or `test/` with ordinary code counted as tests: what only
+    it uses was "only reachable through test files", and what nobody uses in it was missing from the list.
+- **A Go file of another module that has a declaration above its imports does not end the build.** Go refuses such a file, but it can lie in
+  `vendor`. The project around it is built.
+- **The routes of a Fastify server with a type provider are found.** `app.withTypeProvider<Zod>().get("/orders", …)`, also where the app gets it when
+  it is made, a chain behind `register` or another route, and a plug-in that is declared as `FastifyPluginAsync` had no route: `callers` and `impact`
+  of a handler did not name it, and no request led there.
 - **Python: a build looks up what a file imports, it no longer goes through all its imports for each name in a call.** The same for the fixtures of
   each test. The answers are the same.
 - **A project with a class in a function that looks for its own kind builds again.** `function make() { class Own { constructor(it) { while (it instanceof
@@ -1367,6 +1404,16 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` names the lines that ask for a route by its path, and for an event by its text.** `app.get("/orders/:id", (req, res) => …)` has no name
+  that another line could say. The lines with `/orders/` in a request that is put together, on a page, in YAML or in the settings of a proxy are told
+  now, and those with `emit("done")` for `socket.on("done", …)`. Anybody outside of the project can ask, too: the answer says that it is whole of
+  the functions with a name, and no longer of an event. `impact --json` has the lines as `asked_by_text`, and `whole` can be true there beside
+  them: it speaks of the functions with a name.
+- **`graph.db` has no table `Facts` any more.** It was always empty. Your next build builds the graph once in full.
+- **After an edit in a Python file you wait about half as long.** The files that use the edited one are read again only if they can see what
+  changed. Before, every one of them was. One function more in pytest's `pathlib.py` read 23 other files again, and now none.
+  - A whole build takes 3 to 4 % longer: each file keeps a digest of what it shows to others.
+  - Your next build builds the graph once in full.
 - **An edit in a Python project with routes or many tests is answered sooner.** After every edit code-intel read each Python file again to find
   its routes and the tests that request them. What a file says of that is kept with it now, and only the changed file is read again.
   - Your next build builds the graph once in full.

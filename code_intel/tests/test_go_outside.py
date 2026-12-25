@@ -197,3 +197,18 @@ def test_an_update_that_asks_for_another_name_reads_that_one_too(tmp_path: Path,
     assert {"New", "Table", "Open", "Page"} <= {name for name, number in kept.numbers.items() if number >= 0}
     assert "Never" not in kept.numbers and len(set(kept.texts)) == len(kept.texts)
     edit(root, graph, {"z.go": files["z.go"]})
+
+
+@pytest.mark.parametrize(
+    "more", ["", "\nfunc Count() int { return len(strings.Fields(`a`)) }\n"], ids=["alone", "beside another that uses the import"]
+)
+def test_a_declaration_that_stands_above_an_import(tmp_path: Path, more: str) -> None:
+    """Go refuses such a file, but it may be on disk, and the build of the project goes on."""
+    table = 'package table\n\nvar Name = strings.NewReader("a")\n\nimport "strings"\n\ntype Row struct{}\n\nfunc (Row) Add() {}\n' + more
+    use = 'package shop\n\nimport "example.com/table"\n\nfunc use() { name := table.Name; name.Len(); pay() }\n\nfunc pay() {}\n'
+    files = {
+        "vendor/modules.txt": "# example.com/table v1.2.0\n## explicit\nexample.com/table\n",
+        "vendor/example.com/table/table.go": table,
+    }
+    graph = link_module(tmp_path, files | {"shop.go": use}, needs=NEEDS)
+    assert graph.calls("shop.go:use") == ["shop.go:pay"]

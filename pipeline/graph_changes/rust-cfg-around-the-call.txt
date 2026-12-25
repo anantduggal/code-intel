@@ -1,0 +1,1 @@
+A Rust call under a cfg leads only to the cfg twins that can be built with it.

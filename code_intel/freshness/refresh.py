@@ -12,6 +12,7 @@ Whether a stored graph already is what a build would produce is asked first, in 
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
@@ -31,10 +32,10 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.profiling import no_op, stage
 from code_intel.skills.words import Directory, renew
-from pipeline import checker, ts_shown
+from pipeline import checker, py_shown, ts_shown
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
 from pipeline.build import RepoPlan, language_phases, legacy_plans
-from pipeline.call_tracer import is_derived_again, trace_calls
+from pipeline.call_tracer import is_derived_again, is_fuzzy, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -71,10 +72,11 @@ from pipeline.name_cascade import (
 )
 from pipeline.package_names import says_the_same, tests_say_the_same
 from pipeline.parse_cache import release_build_trees
-from pipeline.parser import parse_repo, parse_tree
+from pipeline.parser import extract_file_symbols, parse_repo, parse_tree
 from pipeline.process_detector import detect_processes
 from pipeline.py_field_links import names_declared
 from pipeline.py_fields import add_fields
+from pipeline.py_imports import records
 from pipeline.references import collect_name_reads
 from pipeline.repo_files import LookedFor, RepoReads, noted, noting_reads
 from pipeline.scan import ScanContext
@@ -155,6 +157,7 @@ class _Changes:
     fe: ChangedFileSet
     be_head: str
     whole_graph: bool = False  # another file changed that only the stages over the whole graph read
+    routes: bool = False  # another file changed that the search for routes read
     ts_settings: bool = False  # another file changed that says where TypeScript imports lead
     whole: DoneWhole = field(default_factory=DoneWhole)
     waits: frozenset[str] | None = None  # for a question that does not wait for all (``waited_for``)
@@ -294,7 +297,7 @@ def refresh_sources(
     python: ChangedFileSet,
     typescript: ChangedFileSet,
     ts_settings: bool,
-    whole_graph: bool,
+    routes: bool,
     whole: DoneWhole,
     root: Path,
     ts: TsSource,
@@ -306,7 +309,7 @@ def refresh_sources(
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(python, typescript, be_head="", whole_graph=whole_graph, ts_settings=ts_settings, whole=whole)
+    changes = _Changes(python, typescript, be_head="", routes=routes, ts_settings=ts_settings, whole=whole)
     done = _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
     return done if isinstance(done, Fallback) else None
 
@@ -426,9 +429,6 @@ def _find_changes(
         return Fallback(f"{decides} changed, which decides links in files that did not")
     if (decides := python_settings_changed(repo_path, work.graph, looked_for, changed, beside)) is not None:
         return Fallback(f"{decides} changed what a Python project installs or tests, which decides links in files that did not")
-    moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
-    if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
-        return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
     programs = {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language}
     be, fe = by_language(changed, programs)
     looked_in = {language for language, _folder in folders if is_waited(language, waits)}
@@ -440,6 +440,7 @@ def _find_changes(
         fe,
         be_head,
         whole_graph=any(asked(files, looked_for.whole_graph) for files in (changed, beside)),
+        routes=any(asked(files, looked_for.routes) for files in (changed, beside)),
         ts_settings=any(asked(files, looked_for.ts_imports) for files in (changed, beside)),
         whole=whole,
         waits=waits,
@@ -579,6 +580,7 @@ class _Cascade:
 
     resolve: set[str]
     reparse: set[str]
+    said: frozenset[str] = frozenset()  # edited files whose readers are known by the names that the edit changed
 
 
 def _tracked_files(graph: KnowledgeGraph) -> tuple[set[str], set[str]]:
@@ -699,23 +701,26 @@ def _invalidate(work: SourceState, changes: _Changes, typescript: _TypeScript, r
     old_defs = graph_definitions(graph, changes.be_paths)
     old_fields = {node.name for node in graph.iter_nodes() if node.kind == NodeKind.FIELD}
     tracked, tracked_py = _tracked_files(graph)
+    edits = _python_edits(graph, changes, repo_path)
     removed_ids = graph.remove_nodes_for_files(changes.paths)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
-    cascade = cascade_files(graph, {i for i in removed if i.partition(":")[0] not in typescript.quiet})
+    quiet = typescript.quiet.keys() | edits.names.keys()
+    cascade = cascade_files(graph, {i for i in removed if i.partition(":")[0] not in quiet} | edits.gone)
+    cascade |= edits.seen_by & (tracked_py - changes.paths)
     cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, work.words, log)
     cascade |= _field_cascade(changes, old_fields, tracked_py - cascade, repo_path, work.words)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
-    changed = changes.paths | changes.packages
+    changed = (changes.paths | changes.packages) - edits.names.keys()
     readers = graph.files_reading(changed)
     cascade |= typescript.importers
     # Reuse only when every dependent has a known Python parse. An edit of Python and TS/JS keeps the old budget.
     reuse = changes.fe.is_empty and cascade | readers <= tracked_py
     # With reuse, readers of a redone file's imports wait until those are resolved: most still bind what they bound.
     if reuse:
-        readers = graph.files_importing_through(changed) | graph.files_typed_by(changes.paths)
+        readers = graph.files_importing_through(changed) | graph.files_typed_by(changes.paths - edits.names.keys())
     cascade |= readers
     reparse = set() if reuse else cascade
     if cascade:
@@ -725,7 +730,63 @@ def _invalidate(work: SourceState, changes: _Changes, typescript: _TypeScript, r
         removed.update(node.id for node in graph.iter_nodes() if node.file_path in reparse)
     graph.remove_edges_for_sources(removed, recheck_files=cascade if reuse else None)
     work.symbols.remove_for_files(changes.paths | reparse)
-    return _Cascade(cascade, reparse)
+    return _Cascade(cascade, reparse, frozenset(edits.names))
+
+
+@dataclass(frozen=True)
+class _PythonEdits:
+    """The edited Python files that say by name what others can see of the edit (:mod:`pipeline.py_shown`)."""
+
+    names: dict[str, set[str]]  # file -> the names that stand for something else now
+    gone: set[str]  # the ids of symbols that are no more: whoever has a link to one is read again
+    seen_by: set[str]  # the files that can see one of them
+
+
+def _python_edits(graph: KnowledgeGraph, changes: _Changes, root: Path) -> _PythonEdits:
+    before: dict[str, list[str]] = {}
+    ids: dict[str, set[str]] = {path: set() for path in changes.be.modified}
+    for node in graph.iter_nodes():
+        if node.file_path in ids:
+            if node.kind != NodeKind.FIELD:  # found again after the file is parsed
+                ids[node.file_path].add(node.id)
+            if node.kind == NodeKind.FILE:
+                before[node.file_path] = (node.metadata or {}).get("shown") or []
+    names, gone = dict[str, set[str]](), set[str]()
+    for path, held in ids.items():
+        now = extract_file_symbols(root, path)
+        if now is None or py_shown.EVERYBODY in (found := py_shown.changed(before.get(path, []), now[2])):
+            continue
+        names[path] = found
+        gone |= {i for i in held - {node.id for node in now[0]} if not i.endswith(":File")}
+    return _PythonEdits(names, gone, _who_can_see(graph, names, root) if any(names.values()) else set())
+
+
+def _who_can_see(graph: KnowledgeGraph, edits: Mapping[str, AbstractSet[str]], root: Path) -> set[str]:
+    """The Python files that come by a name to something that is another thing after these *edits*. Of each edit only those that the
+    graph has as a reader of the edited file: whatever the call tracer looked into for a file is noted there, over all the files between
+    them. The names say which of these readers the edit is nothing to."""
+    files = {node.file_path: node for node in graph.iter_nodes() if node.kind == NodeKind.FILE and is_python(node)}
+    alone: dict[str, dict[str, set[str]]] = {}  # file -> those that call a name of it which no import brings
+    for edge in graph.get_edges(EdgeType.CALLS):
+        if is_fuzzy(edge):
+            user, (used, qualified, _) = edge.source_id.partition(":")[0], edge.target_id.rsplit(":", 2)
+            alone.setdefault(used, {}).setdefault(user, set()).add(qualified.partition(".")[0])
+    reading = {path: {reader for reader in readers if reader in files} for path, readers in graph.read_by().items()}
+
+    @functools.cache
+    def text(path: str) -> bytes:
+        with suppress(OSError):
+            return read_source(root / path)
+        return b""  # it went with this edit
+
+    readers = py_shown.Readers(
+        reading,
+        alone,
+        lambda path: py_shown.imported_names(records(files.get(path))),
+        text,
+        lambda path: py_shown.statements(parse_tree(text(path))),
+    )
+    return set().union(*(readers.of(path, names) for path, names in edits.items()))
 
 
 def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[str]) -> set[str]:
@@ -1006,18 +1067,21 @@ def _redo_own_typescript(
     put_ts_back(work.graph, work.symbols, graph, symbols, files)
 
 
-def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log) -> set[str]:
+def _resolve_python_imports(
+    work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log, said: AbstractSet[str] = frozenset()
+) -> set[str]:
     """Resolve the imports of ``files`` and of each file that reads an import which now binds something else: to look up its
     own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls; and of each that waits
     for a module which one of ``files`` loads now. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
-    its own (0018). ``held``: the files git holds."""
+    its own (0018). ``held``: the files git holds. ``said``: files whose imports only move by their own text, so that who can see it is
+    known already (:func:`_who_can_see`)."""
     before: dict[str, str | None] = {}
     readers = files
     while True:
         before.update(work.graph.import_digests(readers))
         work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
         after = work.graph.import_digests(files)
-        moved = {f for f in files if before[f] is None or before[f] != after[f]}
+        moved = {f for f in files - said if before[f] is None or before[f] != after[f]}
         loaded = {waits_for(module) for module in loaders(work.graph, files)}  # a file asked for it when nothing loaded it yet
         readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)) - files
         if not readers:
@@ -1047,7 +1111,8 @@ def _reresolve(
         python = (changes.be_paths | _python_among(cascade, work.graph)) - changes.be_gone
         stage("resolve_imports")
         held = scan.walk_kwargs("be", repo_path)["files"]
-        python = _resolve_python_imports(work, python, repo_path, held, log)
+        alone = not (changes.be.added or changes.be_gone or changes.packages)
+        python = _resolve_python_imports(work, python, repo_path, held, log, invalid.said if alone else frozenset())
         answers = None
         if checker.wanted() and "python" not in work.graph.unanswered:  # else it was asked about all of them just now
             stage("checker")
@@ -1083,7 +1148,7 @@ def _reanalyze_changed(
     log: Log,
 ) -> None:
     """Scoped analysis stages: only over the changed and cascade files. Routes are found again in every file, also when only
-    a file that is no source changed and a stage over the whole graph read it (``package.json`` tells a Next app)."""
+    a file that is no source changed and the search for them read it (``package.json`` tells a Next app)."""
     stage("entry_points")
     routes_can_move = _routes_can_move(work, changes, repo_path)
     if routes_can_move:
@@ -1108,7 +1173,7 @@ def _reanalyze_changed(
 
 def _routes_can_move(work: SourceState, changes: _Changes, repo_path: Path) -> bool:
     """Routes are in Python and TypeScript, or where a plug-in for a framework looks for them, and in files that the search asked for."""
-    if changes.be_paths or changes.fe_paths or changes.whole_graph or work.route_files:
+    if changes.be_paths or changes.fe_paths or changes.routes or work.route_files:
         return True
     return bool(changes.whole.languages) and finds_routes_in(changes.whole.languages, repo_path)
 
@@ -1140,7 +1205,7 @@ def _recompute_global(
     # Layer 2 (communities, processes, dead code) is recomputed from the final Layer-1 graph whenever anything
     # changed. A smart skip (edge delta <= 100) kept communities whose members had moved, lost memberships of
     # re-parsed symbols, and left dead-code marks stale until a full build. It costs about 3 s on a 50k-node graph.
-    if changes.count > 0 or changes.whole_graph or changes.ts_settings:
+    if changes.count > 0 or changes.whole_graph or changes.routes or changes.ts_settings:
         log("Recomputing graph-global stages (communities, processes, dead code)...")
         stage("layer2_prep")
         work.graph.clear_layer2()

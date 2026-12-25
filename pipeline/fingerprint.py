@@ -304,7 +304,8 @@ def source_states(
             rel for p, state in stored.items() if p.startswith(mount) and not (owned(rel := p.removeprefix(mount)) and is_source(state))
         }
         # git lists no empty folder, and Python takes one for a package
-        asked = {path.removeprefix(mount) for path in looked_for.links.modules | looked_for.whole_graph.modules if path.startswith(mount)}
+        modules = looked_for.links.modules | looked_for.whole_graph.modules | looked_for.routes.modules
+        asked = {path.removeprefix(mount) for path in modules if path.startswith(mount)}
         untracked |= {rel for rel in asked - folders if os.path.isdir(root / rel)}
         linked = set(leads_out(root, [rel for rel in untracked - tracked if looked_for.includes(rel)]))
         for rel in tracked | untracked:

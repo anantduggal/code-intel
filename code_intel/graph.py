@@ -8,7 +8,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 
@@ -382,6 +382,19 @@ class KnowledgeGraph:
         were typed there or through the imports of a file redone."""
         imports = self.files_importing_through(file_paths)
         return imports | self.files_typed_by(file_paths | imports)
+
+    def read_by(self) -> dict[str, set[str]]:
+        """Each file with those that read it: that import, call or name something of it, whose imports were looked up there, or whose calls
+        were typed there."""
+        found: dict[str, set[str]] = {}
+        for edge in self._edges:
+            if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES):
+                found.setdefault(edge.target_id.partition(":")[0], set()).add(edge.source_id.partition(":")[0])
+        for kept in (self._import_sources, self._type_sources):
+            for reader, sources in kept.items():
+                for source in sources:
+                    found.setdefault(source, set()).add(reader)
+        return found
 
     def files_importing_through(self, file_paths: set[str]) -> set[str]:
         """The files whose imports were looked up in ``file_paths``."""

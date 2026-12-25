@@ -244,7 +244,7 @@ def trace_calls(
                     target = classes.behind(edge.target_id)
                     sure = edge.confidence if target is None or not target.endswith(f":{NodeKind.METHOD}") else min(edge.confidence, 0.8)
                     edge = replace(edge, target_id=target, confidence=sure) if target not in (None, edge.target_id, edge.source_id) else None
-                if not call.as_value and (edge is None or _is_fuzzy(edge)):
+                if not call.as_value and (edge is None or is_fuzzy(edge)):
                     edge = _call_of_a_value(call, classes) or edge
                 if edge is not None and call.one_of:
                     edge = replace(edge, confidence=min(edge.confidence, MAY_RUN))
@@ -487,7 +487,7 @@ class _FieldUses:
         """The parameters of a class's constructor, each with whether it can be given by its place, and the fields that it is kept in."""
         if class_id not in self._made:
             classes, lineage = self._classes, self._classes._lineage(class_id)
-            own = classes.lookup(class_id, "__init__")
+            own = classes.runs_to_make(class_id, "__init__")
             if own is not None:
                 self._made[class_id] = self._kept_by(own)
             elif classes.lookup(class_id, "__new__") is not None:
@@ -551,16 +551,10 @@ class _FieldUses:
 
     def _is_by_place(self, class_id: str) -> bool:
         """Whether it is a dataclass or a named tuple, by the imports of its file."""
+        if (options := self._classes.dataclass_options(class_id)) is not None:
+            return options.get("kw_only") is not True
         written, path = self._written(class_id)
-        if written is None:
-            return False
-        around, bases = written.parent, written.child_by_field_name("superclasses")
-        for each in around.named_children if around is not None and around.type == "decorated_definition" else ():
-            called = each.named_children[0] if each.type == "decorator" else None
-            options = called.child_by_field_name("arguments") if called is not None and called.type == "call" else None
-            name = name_text(called.child_by_field_name("function") if called is not None and options is not None else called) if called is not None else ""
-            if ("dataclasses", "dataclass") in self._classes.imported_as(path, name):
-                return not _has_option(options, "kw_only", "true")
+        bases = written.child_by_field_name("superclasses") if written is not None else None
         return any(self._classes.typing_name(path, name_text(base)) == "NamedTuple" for base in (bases.named_children if bases is not None else ()))
 
     def _fields_in(self, class_id: str, by_place: bool) -> dict[str, bool]:
@@ -632,6 +626,8 @@ def _has_option(arguments: SyntaxNode | None, name: str, value: str) -> bool:
 
 _DISPATCH_TIER = "override_dispatch"
 _INIT_TIER = CONSTRUCTOR_INIT
+#: What Python may run to make an object, in its order (``_ClassResolver.runs_to_make``).
+_MAKERS = ("__new__", "__init__", "__post_init__")
 _FUZZY_TIER = "global_fuzzy"
 #: On a link until it goes into the graph: [class, [[class, member], ...]], see ``_MADE_UNLESS``.
 _DISPATCH_IF = "dispatch_if"
@@ -724,7 +720,7 @@ def _is_typing_only(graph: KnowledgeGraph, method: str) -> bool:
     return node is not None and TYPING_ONLY in (node.metadata or {})
 
 
-def _is_fuzzy(edge: Edge) -> bool:
+def is_fuzzy(edge: Edge) -> bool:
     return (edge.metadata or {}).get("resolution_tier") == _FUZZY_TIER
 
 
@@ -754,7 +750,7 @@ def _as_reference(
     other. *only_sets*: what a module holds (``lib.LIMIT = 9``), or the property that such a write runs, its setter or deleter, or the error that it has none. *as_base*, no class: ``EXTENDS`` says that. Never by a fuzzy match on the name alone (``global_fuzzy``), and never to the scope
     itself."""
     meta = edge.metadata or {}
-    if _is_fuzzy(edge) or edge.source_id == edge.target_id:
+    if is_fuzzy(edge) or edge.source_id == edge.target_id:
         return None
     if meta.get("call_type") in ("path", "named"):
         return edge
@@ -823,10 +819,10 @@ def _keeps_what_is_set(prop: Node | None) -> bool:
 
 
 def _add_constructor_inits(graph: KnowledgeGraph, classes: _ClassResolver) -> int:
-    """A class that is called (a CALLS edge into it: something constructs it) runs its ``__init__``, the class's own or
-    the nearest base's: one ``constructor_init`` CALLS edge from the class to it. A caller keeps its one edge to the
-    class, so what it calls is counted as before, and a walk along CALLS goes on from the class into the ``__init__``
-    that runs, an inherited one too.
+    """A class that is called (a CALLS edge into it: something constructs it) runs its ``__new__`` and ``__init__``, the
+    class's own or the nearest base's, and a dataclass its ``__post_init__``: one ``constructor_init`` CALLS edge from the
+    class to each. A caller keeps its one edge to the class, so what it calls is counted as before, and a walk along CALLS
+    goes on from the class into what runs, an inherited one too.
 
     Whole-graph and idempotent, like override dispatch: old edges are dropped and derived again, so a base's
     ``__init__`` added in a file the constructing file never references is found by an incremental build too.
@@ -838,11 +834,12 @@ def _add_constructor_inits(graph: KnowledgeGraph, classes: _ClassResolver) -> in
     constructed = sorted({e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS)
                           if e.target_id.endswith(f":{NodeKind.CLASS}")})
     added = 0
-    for class_id in constructed:
-        def link(class_id: str = class_id) -> Edge | None:
-            init = classes.lookup(class_id, "__init__")
-            return None if init is None else Edge(
-                source_id=class_id, target_id=init, type=EdgeType.CALLS,
+    written = {name for _, name in classes.methods}
+    for class_id, name in itertools.product(constructed, [name for name in _MAKERS if name in written]):
+        def link(class_id: str = class_id, name: str = name) -> Edge | None:
+            method = classes.runs_to_make(class_id, name)
+            return None if method is None else Edge(
+                source_id=class_id, target_id=method, type=EdgeType.CALLS,
                 metadata={"resolution_tier": _INIT_TIER, "call_type": "constructor"})
 
         for edge in _links(*classes.ways.answers(link)):
@@ -1231,14 +1228,20 @@ _TRUTH = re.compile(rb"__(?:bool|len)__")  # what Python asks an object for when
 _TRUTH_GIVEN = re.compile(rb"(?<!def )__(?:bool|len)__")
 
 
-def _has_method(type_name: str, method: str) -> bool:
-    """Whether an object of a type that is no project class can have the method: asked of the class itself for the builtins and
-    the types of ``typing`` and ``collections.abc``; of any other type nobody here knows it."""
+def _library_type(type_name: str) -> type | None:
+    """The class itself of a builtin and of a type of ``abc``, ``collections.abc``, ``enum`` or ``typing``."""
     module, _, name = type_name.rpartition(".")
     known = {"": builtins, "abc": abc, "collections.abc": collections.abc, "enum": enum, "typing": typing}.get(module)
     found = getattr(known, name, None)
     kind = typing.get_origin(found) or found
-    if not isinstance(kind, type) or kind in (object, typing.Any):
+    return kind if isinstance(kind, type) else None
+
+
+def _has_method(type_name: str, method: str) -> bool:
+    """Whether an object of a type that is no project class can have the method: asked of the class itself (``_library_type``); of any
+    other type nobody here knows it."""
+    kind = _library_type(type_name)
+    if kind is None or kind in (object, typing.Any):
         return True
     return any(method in vars(cls) for cls in kind.__mro__)  # of its objects: an ``Enum`` class has a length, a member has none
 
@@ -5913,6 +5916,48 @@ class _ClassResolver:
     def lookup(self, class_id: str, method_name: str) -> str | None:
         """Method ``method_name`` on ``class_id`` or its bases, in the order Python searches them."""
         return self._memo(self._method_cache, (class_id, method_name), None, self._lookup, class_id, method_name)
+
+    def runs_to_make(self, class_id: str, name: str) -> str | None:
+        """The ``__new__``, ``__init__`` or ``__post_init__`` that Python runs when the class is called. The ``__init__`` that ``dataclass`` makes
+        hides those of the bases, and it alone calls ``__post_init__`` (docs.python.org/3/library/dataclasses.html, "Post-init processing")."""
+        method = self.lookup(class_id, name)
+        if method is None or self._takes_calls_itself(class_id):
+            return None
+        if name != "__new__" and bool(self._nearest(class_id, self._has_init_of_dataclass)) is not (name == "__post_init__"):
+            return None
+        return method
+
+    def _has_init_of_dataclass(self, class_id: str) -> bool | None:
+        """Whether ``dataclass`` makes the ``__init__`` of the class itself, or its body has one; None for a class with neither."""
+        if self._there(self.methods.get((class_id, "__init__"))) is not None:
+            return False
+        options = self.dataclass_options(class_id)
+        return True if options is not None and options.get("init") is not False else None
+
+    def dataclass_options(self, class_id: str) -> dict[str | None, object] | None:
+        """What ``@dataclass(init=False)`` over a class sets, ``dataclass`` by the imports of its file; None for a class without it."""
+        node = self.graph.get_node(class_id)
+        if node is None:
+            return None
+        for written in node.decorators or ():
+            try:
+                decorator = ast.parse(written.removeprefix("@").strip(), mode="eval").body
+            except SyntaxError:  # of another language, or a file that Python does not read either
+                continue
+            called = decorator if isinstance(decorator, ast.Call) else None
+            if ("dataclasses", "dataclass") in self.imported_as(node.file_path, ast.unparse(called.func if called is not None else decorator)):
+                given = called.keywords if called is not None else ()
+                return {option.arg: option.value.value for option in given if isinstance(option.value, ast.Constant)}
+        return None
+
+    def _takes_calls_itself(self, class_id: str) -> bool:
+        """Whether the type of a library's class above has a ``__call__`` of its own: ``Color(1)`` of an ``Enum`` finds a member and makes none."""
+        for node in filter(None, map(self.graph.get_node, self._lineage(class_id))):
+            for base in (node.metadata or {}).get("base_classes") or ():
+                library = _library_type(self.outside_name(node.file_path, base.split("[", 1)[0].strip()) or "")
+                if library is not None and type(library).__call__ is not type.__call__:
+                    return True
+        return False
 
     def _lookup(self, class_id: str, method_name: str) -> str | None:
         if method_name.startswith(_FIELD):

@@ -75,10 +75,9 @@ def _calls(graph: KnowledgeGraph, caller: str) -> set[str]:
 def test_readers_of_a_package_wait_for_its_imports_to_change(tmp_path: Path, traced: list[set[str]]) -> None:
     edits = [{"stock/a.py": A.format(total=2)}, {"stock/a.py": A.format(total=3) + "\n\ndef more():\n    return 1\n"}]
     _replay(tmp_path, BASE, *edits)
-    assert len(traced) >= len(edits)
-    for files in traced[-len(edits) :]:
-        assert {"stock/a.py", "stock/__init__.py"} <= files
-        assert "use.py" not in files
+    assert traced[-len(edits) :] == [{"stock/a.py"}] * 2  # nobody else can see either (pipeline.py_shown)
+    _replay(tmp_path / "helper", BASE, {"stock/a.py": A.format(total=1).replace("import helper", "import helper as helper")})
+    assert traced[-1] == {"stock/a.py", "stock/__init__.py"}  # which still binds what it did, so its readers have nothing new to see
 
 
 def test_readers_of_a_package_follow_an_import_that_moved(tmp_path: Path, traced: list[set[str]]) -> None:
@@ -109,19 +108,12 @@ def test_readers_follow_an_import_that_binds_only_after_the_edit(tmp_path: Path)
     assert _calls(last.incremental, "use.py:run:Function") == {"stock/a.py:Cart.total:Method"}
 
 
-def test_imports_without_a_kept_digest_count_as_moved(tmp_path: Path, traced: list[set[str]], monkeypatch: pytest.MonkeyPatch) -> None:
-    """A graph stored before digests were kept: every reader of a redone file's imports is traced, as it used to be."""
-    monkeypatch.setattr(KnowledgeGraph, "import_digests", lambda _self, files: dict.fromkeys(files))
-    run_replay(tmp_path, [("base", _writer(BASE)), ("edit", _writer({"stock/a.py": A.format(total=2)}))])
-    assert "use.py" in traced[-1]
-
-
 def test_two_names_from_one_module_are_told_apart(tmp_path: Path, traced: list[set[str]]) -> None:
     """Storage keeps one edge per (file, target), so the stored edges of ``from stock.a import LOW, HIGH`` are fewer than
     the resolved ones. That is no move."""
     base = {**BASE, "stock/__init__.py": BASE["stock/__init__.py"] + "from stock.a import LOW, HIGH\n"}
     base["stock/a.py"] += "\nif True:\n    LOW = 1\n    HIGH = 2\n"
-    _replay(tmp_path, base, {"stock/a.py": base["stock/a.py"].replace("return 1", "return 2")})
+    _replay(tmp_path, base, {"stock/a.py": base["stock/a.py"].replace("LOW = 1", "LOW = None")})
     assert "stock/__init__.py" in traced[-1]
     assert "use.py" not in traced[-1]
 

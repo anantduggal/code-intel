@@ -22,7 +22,9 @@ from code_intel.mcp import room
 from code_intel.mcp.code import Source
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools import callers, unexplained
+from code_intel.skills.grammar import under_a_decorator
 from code_intel.tests.differential import Repo, build
+from pipeline.ts_parser import read_symbols
 
 FILES = {
     "lib.py": "def price(x):\n    return x\n",
@@ -323,7 +325,7 @@ def test_a_route_and_an_event_are_named_as_they_are_written(tmp_path: Path) -> N
     repo.write(
         "routes.ts",
         "import { close, load } from './store'\n\nexport function routes(app: any) {\n  app.get('/orders/:id', (req: any) => load(req.id))\n"
-        "  app.on('end', () => close())\n  app.route('/box').get(() => load('box'))\n}\n"
+        "  app.on('end', () => close())\n  app.route('/box').get(() => load('5'))\n}\n"
         "\ndeclare const app: any\napp.put('/parcels', (req: any) => load(req.id))\n",
     )
     repo.commit("shop")
@@ -336,9 +338,9 @@ def test_a_route_and_an_event_are_named_as_they_are_written(tmp_path: Path) -> N
     assert "## app.put('/parcels')" in _printed(repo.path, "explain", "parcels")  # the others stand in ``routes`` and are shown with it
     for name in routes:  # taken as a question, too
         assert "`routes`:3" in _told(repo.path, name, "impact") and "routes.ts:3" in _printed(repo.path, "impact", name)
-    # no line can mean the function of an event; that of a route is asked for by its path, and nobody has looked for that
-    for name, is_whole in (("close", True), ("load", False)):
-        assert ("Whole" in _told(repo.path, name, "impact")) is ("Whole" in _printed(repo.path, "impact", name)) is is_whole
+    for name in ("close", "load"):  # who asks for the route or the event can be anywhere, and nobody is missing of the others
+        for said in (_told(repo.path, name, "impact"), _printed(repo.path, "impact", name)):
+            assert "Whole" in said and ", but for who asks for a route or an event by its text: no other line" in said
 
 
 def test_who_only_may_use_it_is_in_a_whole_answer_and_counted(tmp_path: Path) -> None:
@@ -680,6 +682,77 @@ def test_impact_names_each_line_that_may_use_it_and_is_whole_without_any(
         n = "1 line" if len(beside) == 1 else f"{len(beside)} lines"
         head = f"\n{n} in settings, scripts or pages name{'s' if len(beside) == 1 else ''} one of these, and only reading tells whether"
         assert head in said and head in printed
+
+
+#: A class under a decorator that keeps what it gets, in each form that TypeScript has for it.
+DECORATED = {
+    "one": "@keep\nclass {name} {{}}\n",
+    "one on its line": "@keep class {name} {{}}\n",
+    "two": "@seal\n@keep\nclass {name} {{}}\n",
+    "two on one line": "@seal @keep\nclass {name} {{}}\n",
+    "one over lines": "@keepAs({{\n  name: 'x',\n}})\nclass {name} {{}}\n",
+    "with a comment": "@keep\n// what it is\nclass {name} {{}}\n",
+    "with a class above it": "@keep\nclass {name} extends Base {{}}\n",
+    "abstract": "@keep\nabstract class {name} {{}}\n",
+    "exported": "@keep\nexport class {name} {{}}\n",
+    "exported, two": "@seal\n@keep\nexport class {name} {{}}\n",
+    "exported over lines": "@keepAs({{\n  name: 'x',\n}})\nexport class {name} {{}}\n",
+    "exported, abstract": "@keep\nexport abstract class {name} {{}}\n",
+    "exported before it": "export @keep class {name} {{}}\n",
+    "the default": "@keep\nexport default class {name} {{}}\n",
+    "its export on a line of its own": "@keep\nexport\nclass {name} {{}}\n",
+}
+
+
+@pytest.fixture(scope="module")
+def decorated(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    repo = Repo(tmp_path_factory.mktemp("decorated") / "repo")
+    keep = "const kept: unknown[] = [];\nexport function keep(of: unknown) {\n  kept.push(of);\n}\n"
+    keep += "export function keepAs(how: object) {\n  return keep;\n}\nexport function seal(of: unknown) {}\nexport class Base {}\n"
+    repo.write("keep.ts", keep)
+    for n, form in enumerate(DECORATED.values()):
+        text = "import { Base, keep, keepAs, seal } from './keep';\n\n" + form.format(name=f"Row{n}")
+        repo.write(f"row{n}.ts", f"{text}\nclass Plain{n} {{}}\n")
+    repo.commit("one")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    return repo.path
+
+
+@pytest.mark.parametrize("form", DECORATED)
+def test_a_class_that_a_decorator_gets_is_not_whole_exported_or_not(decorated: Path, form: str) -> None:
+    n = [*DECORATED].index(form)
+    lines = (decorated / f"row{n}.ts").read_text().splitlines()
+    data = json.loads(_printed(decorated, "impact", f"row{n}.ts:Row{n}:Class", "--json"))
+    handed_to = {line for _, line in data["handed_on"].get(f"Row{n}", [])}
+    assert not data["whole"] and handed_to
+    assert handed_to == {at for at, text in enumerate(lines, 1) if re.search(r"@\w+", text)}
+    assert json.loads(_printed(decorated, "impact", f"row{n}.ts:Plain{n}:Class", "--json"))["whole"]
+
+
+def test_what_a_decorator_gets_begins_where_the_graph_has_it() -> None:
+    source = b"""@keep
+class A {
+  @keep
+  run = () => 1
+  @keep // why
+  go() {}
+  @seal
+  @keep
+  async two() {}
+  @keep
+  private five = function () {}
+}
+@keep
+export class B { @keep x() {} }
+function f() {
+  @keep
+  class In {}
+  return In
+}
+"""
+    graph = {(node.name, node.start_line) for node in read_symbols("a.ts", source)[1]}
+    found = [(name, line) for name, line, _, _ in under_a_decorator(source, ".ts")]
+    assert {name for name, _ in found} == {"A", "run", "go", "two", "five", "B", "x", "In"} and set(found) <= graph
 
 
 @pytest.mark.parametrize(
