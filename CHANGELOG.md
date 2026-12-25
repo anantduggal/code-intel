@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An address that is written later is found through the project's own function, too.** With `get(API.orders)`, where `get` sends the request, and
+  `API.orders = "/api/v2/orders"` in some file, nobody was found to ask for `/api/v2/orders`, and `let url = "/a"; if (beta) url = "/b"` before
+  `get(url)` gave no request at all. Each value counts now, as it does for `fetch(API.orders)`. Existing graphs are rebuilt once.
 - **A lost default export is told wherever it is imported.** Left out were files that take it through an index file which passes it on, under whatever
   name, files that import an index file as `'.'` or `'./index'`, and `import('./Card').then((m) => m.default)`,
   `const { default: Card } = await import('./Card')` and `require('./Card').default`. The files that import it are asked of the graph now. Where the
