@@ -1137,7 +1137,7 @@ class TsCallTracer:
         if end is None or isinstance(end, _Known):
             return end.ty if end is not None else None
         if end.type in ("object_type", "intersection_type"):
-            return ("class", self.shape_in_place(m, end, given))
+            return self._with_the_object(self.shape_in_place(m, end, given))
         if end.type == "type_query":
             if (ref := self.queried_here(m, end)) is not None:
                 return _like(self.worked_out((m.path, end.start_byte, "typeof"), lambda: _Walker(self, m).infer_there(ref)))
@@ -1179,6 +1179,12 @@ class TsCallTracer:
         while name is not None and name.type in ("member_expression", "instantiation_expression"):
             name = name.child_by_field_name("object" if name.type == "member_expression" else "function")
         return ref if name is not None and name.type == "identifier" and self.scope_of(m, name) is not None else None
+
+    def _with_the_object(self, shape: ClassInfo) -> Any:
+        """The type ``T & { more: 1 }``, where the call hands in an object that is written there: its own functions are what runs."""
+        handed = (self.ty_inside(shape, shape.module, part) for part in shape.parts) if shape.joined and shape.stands else ()
+        own = next((ty for ty in handed if ty is not None and ty[0] == "obj"), None)
+        return ("obj", *own[1:3], ("class", shape)) if own is not None else ("class", shape)
 
     def queried(self, m: Module, query: Any) -> tuple | None:
         """The module-level declaration that ``typeof x`` names."""
@@ -1426,7 +1432,7 @@ class TsCallTracer:
             if (is_out := self.leaves_out(c.module, part, name)) is True:
                 continue
             ways: list[list[ClassInfo]] | None = []
-            for ty in _options(self.ty_inside(c, c.module, part)):  # several for the ends of a conditional type
+            for ty in _options(_said_to_be(self.ty_inside(c, c.module, part))):  # several for the ends of a conditional type
                 more = self._ways(ty[1], name, seen, known) if ty[0] == "class" else [] if known else None
                 if more is None:
                     return None
@@ -2793,6 +2799,11 @@ def _agreed(types: list[Any]) -> Any:
     return options[0] if len(options) == 1 else ("one of", options)
 
 
+def _said_to_be(ty: Any) -> Any:
+    """Of an object that is written where a type is asked for, that type; any other as it is."""
+    return ty[3] if ty is not None and ty[0] == "obj" and len(ty) > 3 else ty
+
+
 def _awaited(ty: Any) -> list[Any]:
     """What ``Awaited`` makes of a type: also the result of a promise of a promise, and of each member of ``A | B``."""
     if ty and ty[0] == "one of":
@@ -3922,7 +3933,11 @@ class _Walker:
             ty = _agreed([said for said in found if said is not _TAKES_IT])
         else:
             ty = self.tr.ty_from_annotation(m, otherwise.named_children[0]) if otherwise is not None else None
-        return ty if ty not in (None, _UNKNOWN) else self.at_least(m, parameter)
+        if ty in (None, _UNKNOWN):
+            return self.at_least(m, parameter)
+        constraint = parameter.child_by_field_name("constraint") if ty[0] == "obj" and len(ty) == 3 else None
+        bound = self.tr.ty_from_annotation(m, constraint.named_children[0]) if constraint is not None else None
+        return (*ty, bound) if bound is not None else ty  # ``register({ name: "copy" })`` of an Action: the name is that of the Action
 
     def at_least(self, m: Module, parameter: Any) -> Any:
         return self.tr.at_least(m, parameter)
@@ -4718,6 +4733,8 @@ class _Walker:
         self.tr.loads.call(self, node, arguments)
         self.tr.given.outside(self, node, arguments)
         found: list[str | None] = []
+        if ot is not None and ot[0] == "obj" and ot[2].get(prop) is None:
+            ot = _said_to_be(ot)
         options = _options(self.infer(called)) if taken is None or called != fn else []
         if any(option[0] == "held" for option in options):
             found = [option[1] if option[0] == "held" else None for option in options]

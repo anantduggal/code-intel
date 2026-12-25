@@ -252,3 +252,42 @@ def test_a_result_that_is_written_as_the_type_of_a_parameter(tmp_path: Path, mad
         e for e in build_graph(tmp_path, {"a.ts": code}).iter_edges() if e.type == EdgeType.CALLS and e.source_id.endswith(":use:Function")
     ]
     assert {e.target_id.split(":")[1]: e.confidence for e in links if e.target_id.split(":")[1].endswith(".go")} == called
+
+
+ACTION = """export interface Action { name: string; perform(x: number): void; keyTest?(e: any): boolean }
+export class Copy implements Action { name = "copy"; perform(x: number) {} }
+"""
+MORE = "const register = <T extends Action>(action: T) => action as T & { keyTest?: unknown extends T['keyTest'] ? never : T['keyTest'] }"
+WRITTEN = "{ name: 'copy', perform: (x) => {}, keyTest: (e) => !e }"
+
+
+@pytest.mark.parametrize(
+    ("register", "handed", "used"),
+    [
+        (MORE, WRITTEN, {"Action.perform": 0.8, "Action.keyTest": 0.6, "Action.name": 1.0}),
+        (
+            "const register = <T extends Action>(action: T) => action",
+            WRITTEN,
+            {"Action.perform": 0.8, "Action.keyTest": 0.8, "Action.name": 1.0},
+        ),
+        (
+            "function register<T extends Action>(action: T): T { return action }",
+            WRITTEN,
+            {"Action.perform": 0.8, "Action.keyTest": 0.8, "Action.name": 1.0},
+        ),
+        (MORE, "a", {"Action.perform": 0.8, "Action.keyTest": 0.6, "Action.name": 1.0}),
+        (
+            MORE.replace("T extends Action", "T extends Action | Copy"),
+            WRITTEN,
+            {"Action.perform": 0.6, "Copy.perform": 0.6, "Action.keyTest": 0.6, "Action.name": 0.6, "Copy.name": 0.6},
+        ),
+        (MORE, "new Copy()", {"Copy.perform": 0.8, "Copy.name": 1.0}),
+    ],
+)
+def test_an_object_that_a_call_gets_is_what_its_type_parameter_extends(
+    tmp_path: Path, register: str, handed: str, used: dict[str, float]
+) -> None:
+    """``copy = register({ name: "copy", perform() {} })`` with ``T extends Action``: who asks for ``Action.name`` or ``perform`` is told of ``copy.name``."""
+    code = f"{ACTION}{register}\nexport function use(a: Action) {{ const copy = register({handed}); copy.perform(1); copy.keyTest(1); return copy.name }}\n"
+    links = [e for e in build_graph(tmp_path, {"a.ts": code}).iter_edges() if e.source_id == "a.ts:use:Function"]
+    assert {e.target_id.split(":")[1]: e.confidence for e in links if "." in e.target_id.split(":")[1]} == used
