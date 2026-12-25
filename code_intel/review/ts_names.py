@@ -18,6 +18,7 @@ from code_intel.constants import NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import qual_of
 from pipeline.languages.of_file import as_text_says, suffix
+from pipeline.ts_components import COMPONENT_EXTENSIONS
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_modules import relative_import
 from pipeline.ts_parser import parse_file
@@ -385,6 +386,10 @@ def _read_file(path: str, source: bytes) -> _File:
             todo.append(
                 (child, (holds and part not in ("value", "right", "type", "body", "key")) or (kind == "pair_pattern" and part == "value"))
             )
+    if PurePosixPath(path).suffix in COMPONENT_EXTENSIONS:  # it is the default of its file, whatever its script says
+        out.exports.pop(DEFAULT, None)
+        out.given.add(DEFAULT)
+        out.default = None
     return out
 
 
@@ -512,6 +517,8 @@ def _read_export(node: Any, specifier: str, out: _File) -> None:
     for part in node.children:
         if part.type == "*":
             out.stars.append(specifier)
+        elif part.type == "namespace_export":  # ``export * as shop from "./shop"``: the module under one name
+            out.given.add(_text(part.named_children[-1]))
         elif part.type == "export_clause":
             for spec in (s for s in part.children if s.type == "export_specifier"):
                 name = _text(spec.child_by_field_name("name"))

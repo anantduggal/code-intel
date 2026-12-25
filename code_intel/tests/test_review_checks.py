@@ -3204,6 +3204,41 @@ def test_who_imports_a_default_that_is_no_more_is_told_under_whatever_name(git_r
     assert sorted((e.path, e.line or 0) for f in findings for e in f.evidence) == (wanted if told else [])
 
 
+_OPTIONS, _SETUP = "<script lang=\"ts\">\nexport default { name: 'Tile' }\n</script>\n", '<script setup lang="ts">\nconst size = 1\n</script>\n'
+_NAMED = '<script lang="ts">\nconst Tile = { size: 1 }\nexport default Tile\n</script>\n'
+_CLASS = '<script lang="ts">\nexport default class Tile {}\n</script>\n'
+_COMPONENTS = {  # what the file was and is now (None: it is gone), and whether its user breaks: who imports the default, or `rate` (`rate_...`)
+    "setup": ("card.vue", _OPTIONS, _SETUP, False),
+    "two_steps": ("card.vue", _NAMED, _SETUP, False),
+    "class": ("card.vue", _CLASS, _SETUP, False),
+    "back": ("card.vue", _SETUP, _OPTIONS, False),
+    "bare": ("card.vue", _OPTIONS, "<template><p>1</p></template>\n", False),
+    "svelte": ("card.svelte", "<script>\n  export default {}\n</script>\n", "<script>\n  let size = 1\n</script>\n", False),
+    "deleted": ("card.vue", _OPTIONS, None, True),
+    "setup_deleted": ("card.vue", _SETUP, None, True),
+    "svelte_deleted": ("card.svelte", "<script>\n  let size = 1\n</script>\n", None, True),
+    "module": ("card.ts", "export default { size: 1 }\n", "export * as default from './all'\n", False),
+    "other_module": ("card.ts", "export default { size: 1 }\n", "export * as card from './all'\n", True),
+    "rate_module": ("card.ts", "export { rate } from './all'\n", "export * as rate from './all'\n", False),
+}
+
+
+def test_a_component_is_the_default_of_its_file_whatever_its_script_says(git_repo):
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    for name, (file, was, _, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", was)
+        repo.write(f"{name}/all.ts", "export const rate = 1\n")
+        use = "import Shown from './card'\nexport const all = [Shown]\n".replace("./card", f"./{file.removesuffix('.ts')}")
+        repo.write(f"{name}/use.ts", use.replace("import Shown", "import { rate }").replace("[Shown]", "[rate]") if name.startswith("rate") else use)
+    repo.commit("start")
+    for name, (file, _, now, _) in _COMPONENTS.items():
+        repo.write(f"{name}/{file}", now) if now is not None else (repo.path / name / file).unlink()
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    wanted = [(f"{name}/use.ts", line) for name, (*_, breaks) in _COMPONENTS.items() if breaks for line in (1, 2)]
+    assert sorted((e.path, e.line) for f in findings for e in f.evidence) == sorted(wanted)
+
+
 def test_the_default_of_a_file_says_nothing_of_another_function_that_it_lost(git_repo):
     """``helper`` was never the default, and ``Page(helper(1))`` breaks."""
     repo = git_repo("shop")
