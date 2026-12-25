@@ -13,6 +13,7 @@ import ast
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from pipeline.source import python_tree, read_source
 
@@ -82,6 +83,36 @@ def module_scope(tree: ast.Module) -> ModuleScope:
     names = frozenset(found.names - found.imports.keys())
     after = _stars_after(tree) if found.stars else {}
     return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree), branched, _replaced(tree), after)
+
+
+class Way(NamedTuple):
+    """A statement that binds a name of a module."""
+
+    source: (
+        tuple[int, str, str] | None
+    )  # of an import: the dots, the module and the name there, ``*`` for all of them; None: a value set here
+    runs: bool  # whenever the module does, for it stands in no branch
+
+
+def ways_to_bind(tree: ast.Module, name: str) -> list[Way]:
+    """The statements that may be the last to bind *name*, the last one first, up to one that surely runs. A star import may lack the name, so
+    it ends nothing. What a function sets by ``global`` can come after them all."""
+    ways = [Way(None, False)] if any(isinstance(node, ast.Global) and name in node.names for node in ast.walk(tree)) else []
+    for top in reversed(tree.body):
+        for node in reversed(_Bindings().add_all([top])):
+            found = _Bindings()
+            found.add(node)
+            runs = node is top and not isinstance(node, (ast.For, ast.AsyncFor, ast.Match))
+            ways += [Way((dots, module, "*"), runs) for dots, module in reversed(found.stars)]
+            if name in found.imports:
+                ways.append(Way(found.imports[name], runs))
+            elif name in found.names and not (isinstance(node, ast.AnnAssign) and node.value is None):
+                ways.append(Way((0, "", "") if isinstance(node, ast.Import) else None, runs))
+            else:
+                continue
+            if runs:
+                return ways
+    return ways
 
 
 def _stars_after(tree: ast.Module) -> dict[str, tuple[tuple[int, str], ...]]:

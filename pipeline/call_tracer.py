@@ -24,6 +24,7 @@ import itertools
 import logging
 import re
 import sys
+import sysconfig
 import typing
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -53,7 +54,7 @@ from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.import_resolver import ModuleFiles, loaders, waits_for
 from pipeline.languages.of_file import is_python
 from pipeline.loads_by_path import link_loads
-from pipeline.module_scope import ModuleScope, read_module_scope
+from pipeline.module_scope import ModuleScope, read_module_scope, ways_to_bind
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import (
@@ -88,7 +89,7 @@ from pipeline.py_imports import (
 from pipeline.py_reaching import Reach, reaching
 from pipeline.py_variables import variable_id
 from pipeline.py_wrappers import hands_on
-from pipeline.source import Places, read_source
+from pipeline.source import Places, python_tree, read_source
 from pipeline.symbol_table import SymbolTable
 from pipeline.used_values import OPEN_VALUES, link_used_values, open_values
 
@@ -369,30 +370,42 @@ class _VariableUses:
             return False
         if call.unread or call.postponed or dotted.partition(".")[0] in call.local_names:
             return False
-        key = (call.caller_node_id, call.read_in, dotted)
-        if key not in self._found:
-            self._found[key] = self._classes.ways.answers(lambda: self._variable(call.caller_file, dotted))
-        found, unsure = self._found[key]
-        targets = [each for each in found if each]
-        for target in targets:
-            sure = not unsure and not call.one_of
-            if not call.only_sets:
-                self.links.add(call.caller_node_id, target, EdgeType.READS, _place_of_use(call), sure=sure)
-            if call.sets is not None and not (call.caller_node_id.endswith(f":{NodeKind.FILE}") and call.call_line == self._lines[target]):
-                self.links.add(call.caller_node_id, target, EdgeType.WRITES, _place_of_use(call), call.sets, sure)
-        return bool(targets) and not unsure
+        surely = False
+        for does in ([EdgeType.WRITES] if call.only_sets or call.sets is not None else []) + ([] if call.only_sets else [EdgeType.READS]):
+            key = (call.caller_node_id, call.read_in, dotted, does)
+            if key not in self._found:
+                self._found[key] = self._classes.ways.answers(lambda does=does: self._variable(call.caller_file, dotted, reads=does == EdgeType.READS))
+            found, unsure = self._found[key]
+            targets = [each for each in found if each]
+            surely = bool(targets) and not unsure
+            for target in targets:
+                sure = surely and not call.one_of
+                if does == EdgeType.READS:
+                    self.links.add(call.caller_node_id, target, does, _place_of_use(call), sure=sure)
+                elif call.sets is not None and not (call.caller_node_id.endswith(f":{NodeKind.FILE}") and call.call_line == self._lines[target]):
+                    self.links.add(call.caller_node_id, target, does, _place_of_use(call), call.sets, sure)
+        return surely
 
-    def _variable(self, path: str, dotted: str) -> str:
-        """The variable that a name of the file, or ``lib.router``, is: of the file itself, or of the one that it is imported from."""
-        classes = self._classes
+    def _variable(self, path: str, dotted: str, *, reads: bool) -> str:
+        """The variable that a name of the file, or ``lib.router``, is: of the file itself, or of the one that it is imported from. Who sets it
+        sets that one; who *reads* it gets what bound the name last there, which can be an import (``ways_to``)."""
         own = () if "." in dotted else ((path, dotted),)
-        for each in itertools.chain(own, classes._origins(classes._value_origin(path, dotted))):
-            classes._note(each[0])
-            if (found := variable_id(*each)) in self._lines:
-                if classes.imports.get(each) is not None:  # ``try: from m import Fast``, ``except ImportError: Fast = None``
-                    classes.ways.unsure = True
-                return found
-        return ""
+        at = self._first(itertools.chain(own, self._classes._origins(self._classes._value_origin(path, dotted))))
+        seen = set[tuple[str, str]]()
+        while reads and at is not None and at not in seen:
+            seen.add(at)
+            if (way := self._classes.ways.take(self._classes.ways_to(*at), False)) is None:
+                break
+            at = self._first(self._classes._origins(way)) if way[0] else None
+        return variable_id(*at) if at is not None else ""
+
+    def _first(self, origins: Iterable[tuple[str, str]]) -> tuple[str, str] | None:
+        """The first of these files and names that has a variable."""
+        for each in origins:
+            self._classes._note(each[0])
+            if variable_id(*each) in self._lines:
+                return each
+        return None
 
 
 #: Before a name that is asked for as a field of a class, not as a method: no name in Python begins so.
@@ -1252,6 +1265,17 @@ def _links(answers: Sequence[Edge | None], unsure: bool) -> list[Edge]:
             found[edge.target_id] = edge
     unsure = unsure or len(found) > 1 or None in answers
     return [replace(edge, confidence=min(edge.confidence, MAY_RUN)) if unsure else edge for edge in found.values()]
+
+
+def _library_may_give(module: str, name: str) -> bool:
+    """Whether ``from module import *`` can bring the name, of a module that the project does not have. One of Python's own library is asked by
+    its text: what a process has loaded differs from a build to a server. Of any other nobody knows it."""
+    if module.partition(".")[0] not in sys.stdlib_module_names:
+        return True
+    at = Path(sysconfig.get_path("stdlib"), *module.split("."))
+    text = next((path for path in (at.with_suffix(".py"), at / "__init__.py") if path.is_file()), None)
+    scope = read_module_scope(text) if text is not None else None  # none: it is written in C
+    return scope is None or scope.dynamic or bool(scope.stars) or (scope.gives(name) and (name in scope.names or name in scope.imports))
 
 
 def _fixture_call(at: Node) -> dict[str, Any]:
@@ -4243,6 +4267,7 @@ class _ClassResolver:
         self._typing_names: dict[tuple[str, str], str | None] = {}
         self._return_types: dict[str, str | None] = {}
         self._star_cache: dict[tuple[str, str], _Kept] = {}
+        self._ways_cache: dict[tuple[str, str], _Kept] = {}
 
     @functools.cached_property
     def _module_files(self) -> ModuleFiles:
@@ -5621,6 +5646,40 @@ class _ClassResolver:
         if file_path not in self._module_files.with_stars:
             return None
         return self._memo(self._star_cache, (file_path, name), None, self._find_star_source, file_path, name)
+
+    def ways_to(self, file_path: str, name: str) -> list[tuple[str, str] | None]:
+        """What may have bound the name of a variable last: None for the file's own statement, else the file and the name there that an import
+        takes; both empty for one that leads to no file of the graph (``from ._version import version``, which a build writes)."""
+        own: list[tuple[str, str] | None] = [None]
+        node = self.graph.get_node(_file_id(file_path))
+        if file_path not in self._module_files.with_stars and not any(name in bound_by_record(imp) for imp in records(node)):
+            return own
+        return self._memo(self._ways_cache, (file_path, name), own, self._find_ways_to, file_path, name)
+
+    def _find_ways_to(self, file_path: str, name: str) -> list[tuple[str, str] | None]:
+        try:
+            tree = python_tree(self._source(file_path))
+        except (SyntaxError, ValueError):
+            return [None]
+        found: list[tuple[str, str] | None] = []
+        for source, runs in ways_to_bind(tree, name):
+            way = None
+            if source is not None:
+                dots, module, there = source
+                at = self._module_files.find(file_path, dots, module)
+                if there == "*" and at is not None:
+                    if (at := self._from_stars(file_path, [(dots, module)], name)) is None:
+                        continue  # it lacks the name
+                    there = name
+                elif at is None:
+                    if there == "*" and not dots and not _library_may_give(module, name):
+                        continue
+                    runs = runs and there != "*"
+                way = (at, there) if at is not None else ("", "")
+            found += [way] if way not in found else []
+            if runs:
+                break
+        return found or [None]
 
     def _find_star_source(self, file_path: str, name: str) -> str | None:
         scope = self._scope(file_path)
