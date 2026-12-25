@@ -37,6 +37,19 @@ mod a { pub trait A { fn go(&self); } impl A for crate::X { fn go(&self) { crate
 mod b { pub trait B { fn go(&self); fn went(&self) { crate::say("b.B.went") } } impl B for crate::X { fn go(&self) { crate::say("b.<X as B>.go") } } }
 pub struct X;
 """
+ONCE = """\
+macro_rules! once {{ ($name:ident, $what:expr) => {{ static $name: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| $what); }} }}
+once!(ONE, {});
+fn run() {{ std::sync::LazyLock::force(&ONE); }}
+"""
+WRITTEN = """\
+mod b {
+    pub trait Put { fn write_str(&mut self, _: &str); }
+    impl Put for crate::X { fn write_str(&mut self, _: &str) { crate::say("b.<X as Put>.write_str") } }
+}
+pub struct X;
+impl std::fmt::Write for X { fn write_str(&mut self, _: &str) -> std::fmt::Result { say("<X as std.fmt.Write>.write_str"); Ok(()) } }
+"""
 TAKES = """\
 struct Bag;
 trait Takes<T> { fn takes(&self, value: T); }
@@ -302,6 +315,8 @@ PROGRAMS = {
         "fn run() { Listener.more(); }",
         (),
     ),
+    "in no function, of two traits of the project": (TWO + "use a::A as _;\n" + ONCE.format("X.go()"), ()),
+    "in no function, of a trait of std": (WRITTEN + "use std::fmt::Write as _;\n" + ONCE.format('X.write_str("").unwrap()'), ()),
 }
 SAY = 'fn say(s: &str) { println!("{s}"); }\n'
 
