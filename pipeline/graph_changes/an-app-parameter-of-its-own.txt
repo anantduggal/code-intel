@@ -1,0 +1,2 @@
+A parameter that is an app is known by its place: the routes of a plugin have the prefix of that plugin alone, also of one that is written in the
+call of register, or declared in the function around it, and of plugins in plugins however deep.
