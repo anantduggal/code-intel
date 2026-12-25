@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **Rust: what stands in a macro call is read as the items that it is.** `cfg_fs! { pub mod fs; }`, `cfg_if! { if #[cfg(unix)] { .. } else { .. } }`,
+  `pin_project! { pub struct Take<T> { .. } }` and `lazy_static! { static ref TABLE: T = make(); }` were a bag of words: no symbol, no caller, and the
+  file of such a `mod` stood in no module. In tokio that hid more than half of all calls. A function that only a macro gets is suspected at most,
+  never told dead.
 - **A JavaScript or TypeScript program without a file ending is in the graph.** A command such as `bin/www` that begins with `#!/usr/bin/env node` was left out: nobody
   called what it calls, and a review that saw a function removed did not say that the command still uses it. Its first line now says how it is read, with `node`, `deno`,
   `bun`, `tsx`, `ts-node` or `zx`, also behind `npx`, `npm exec`, `pnpm exec`, `yarn` or `bunx`. Existing graphs are rebuilt once.
