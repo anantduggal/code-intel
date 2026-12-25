@@ -8,7 +8,9 @@ change, and ``legacy_discount`` -- called by nothing -- is added to an existing 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 from code_intel.tests.graph_fixture import build_python_graph, write_repo
@@ -119,3 +121,16 @@ def load_graph_db(graph, db_path: Path) -> Path:
     adapter.bulk_load(graph)
     del adapter  # closes the DB, so the CLI under test can open it
     return db_path
+
+
+_DEFINED = re.compile(r"\b(?:def|class|fn|function|func(?: \([^)]*\))?) (\w+)")
+
+
+def assert_none_answers_for_another(cases: Mapping[str, tuple[Mapping[str, str | None], Mapping[str, str | None]]]) -> None:
+    """For *cases* (files before and after) that stand side by side in one repository: what goes from a file of one is defined in no other,
+    where it could be taken for the one that is gone."""
+    has = {case: {name for side in sides for text in side.values() for name in _DEFINED.findall(text or "")} for case, sides in cases.items()}
+    for case, (before, after) in cases.items():
+        gone = {name for path, text in before.items() for name in set(_DEFINED.findall(text or "")) - set(_DEFINED.findall(after.get(path) or ""))}
+        shared = {other: sorted(gone & names) for other, names in has.items() if other != case and gone & names}
+        assert not shared, f"{case!r} loses a name that these cases define, too: give it one of its own: {shared}"

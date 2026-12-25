@@ -1,12 +1,13 @@
 """A function that moved to another file while the old one still gives it (``export { price } from './prices'``) is not gone.
 
-Each form has a twin in which nothing gives the name any more: that one is still told. Real commits, and the graph of both sides."""
+Each form has a twin in which nothing gives the name any more: that one is still told. All forms are projects of one repository, and one change moves them all."""
 
 from __future__ import annotations
 
-import pytest
+import re
 
 from code_intel.review.engine import review
+from code_intel.tests.review_fixture import assert_none_answers_for_another
 
 TS = "export function price(x: number) {\n  return x * 2;\n}\n"
 JS = "function price(x) {\n  return x * 2;\n}\n"
@@ -81,51 +82,51 @@ RUST = {
 }
 
 
-def _told(git_repo, before: dict[str, str], after: dict[str, str], user: str) -> set[int]:
-    repo = git_repo("shop")
-    for files, commit in ((before, "start"), (after, "moved")):
-        for path, text in files.items():
-            repo.write(path, text)
-        repo.commit(commit)
-    found = [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.rule == "removed-still-referenced"]
-    return {e.line or 0 for f in found for e in f.evidence if e.path == user}
-
-
-@pytest.mark.parametrize("gone", [False, True], ids=["moved", "gone"])
-@pytest.mark.parametrize("form", TYPESCRIPT)
-def test_typescript(git_repo, form, gone) -> None:
-    use, *left = TYPESCRIPT[form]
+def _typescript(use: str, left: str) -> tuple[dict[str, str], dict[str, str], str]:
     tax, whole = "export function tax(x: number) {\n  return x + 1;\n}\n", TS.replace("export", "export default").replace("price", "whole")
     stay = {"tsconfig.json": PATHS, "src/other.ts": "export const Y = 1;\n", "src/whole.ts": whole, "src/use.ts": use}
-    told = _told(
-        git_repo, stay | {"src/run.ts": TS, "src/prices.ts": tax}, {"src/run.ts": left[gone], "src/prices.ts": tax + TS}, "src/use.ts"
-    )
-    assert bool(told) is gone
+    return stay | {"src/run.ts": TS, "src/prices.ts": tax}, {"src/run.ts": left, "src/prices.ts": tax + TS}, "src/use.ts"
 
 
-@pytest.mark.parametrize("gone", [False, True], ids=["moved", "gone"])
-@pytest.mark.parametrize("form", JAVASCRIPT)
-def test_javascript_with_require(git_repo, form, gone) -> None:
-    use, *left = JAVASCRIPT[form]
+def _javascript(use: str, left: str) -> tuple[dict[str, str], dict[str, str], str]:
     prices = JS + JS.replace("price", "tax") + "module.exports = { price, tax };\n"
     before = {"src/run.js": GIVEN, "src/prices.js": "exports.tax = 1;\n", "src/other.js": "exports.y = 1;\n", "src/use.js": use}
-    assert bool(_told(git_repo, before, {"src/run.js": left[gone], "src/prices.js": prices}, "src/use.js")) is gone
+    return before, {"src/run.js": left, "src/prices.js": prices}, "src/use.js"
 
 
-@pytest.mark.parametrize("gone", [False, True], ids=["moved", "gone"])
-@pytest.mark.parametrize("form", RUST)
-def test_rust(git_repo, form, gone) -> None:
-    use, *left = RUST[form]
+def _rust(use: str, left: str) -> tuple[dict[str, str], dict[str, str], str]:
     stay = {
         "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
         "src/lib.rs": "pub mod run;\npub mod prices;\npub mod other;\npub mod user;\n",
         "src/other.rs": RS.replace("* 2", "* 3"),
         "src/user.rs": use,
     }
-    told = _told(
-        git_repo,
-        stay | {"src/run.rs": RS, "src/prices.rs": "pub const Y: i32 = 1;\n"},
-        {"src/run.rs": left[gone], "src/prices.rs": RS},
-        "src/user.rs",
-    )
-    assert bool(told) is gone
+    before = stay | {"src/run.rs": RS, "src/prices.rs": "pub const Y: i32 = 1;\n"}
+    return before, {"src/run.rs": left, "src/prices.rs": RS}, "src/user.rs"
+
+
+def test_a_function_that_the_old_file_still_gives_is_not_gone(git_repo) -> None:
+    repo, users = git_repo("shop"), {}
+    tables = ((_typescript, TYPESCRIPT), (_javascript, JAVASCRIPT), (_rust, RUST))
+    forms = ((project, f"{project.__name__[1:]}, {form}", *row) for project, table in tables for form, row in table.items())
+    cases = [
+        (project, f"{name}: {how}", use, left)
+        for project, name, use, *both in forms
+        for how, left in zip(("moved", "gone"), both, strict=True)
+    ]
+    sides = {name: ({}, {}) for _, name, _, _ in cases}
+    for side, commit in enumerate(("start", "moved")):
+        for n, (project, name, use, left) in enumerate(cases):
+            *files, user = project(use, left)
+            users[f"p{n}/{user}"] = name
+            sides[name][side].update(sides[name][0])
+            for path, text in files[side].items():  # a name of its own in each project, so that none is taken for another's
+                sides[name][side][f"p{n}/{path}"] = re.sub(r"\b(price|tax)\b", rf"\g<1>{n}", text)
+                repo.write(f"p{n}/{path}", sides[name][side][f"p{n}/{path}"])
+        repo.commit(commit)
+    assert_none_answers_for_another(sides)
+    log: list[str] = []
+    found = [f for f in review(repo.path, "HEAD~1..HEAD", log=log.append).findings if f.rule == "removed-still-referenced"]
+    assert any(line.startswith("Review graph refreshed") for line in log), log
+    told = {users[e.path] for f in found for e in f.evidence if e.path in users}
+    assert told == {name for _, name, _, _ in cases if name.endswith(": gone")}
