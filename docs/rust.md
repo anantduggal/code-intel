@@ -138,6 +138,10 @@ Some uses are not calls: a function named wherever an expression may stand (`.ma
 function alive only while the function using it is alive. They are in `metadata.dead_code_refs` of the user, and are not
 CALLS edges.
 
+**Macro calls outside of any function.** `fuzz_target!(|data: &[u8]| { parse(data); });`, `criterion_group!(benches, sort)` or `proptest! { .. }` is
+read as one in a function is, with its file as the user. What only such calls in test code use (`mod tests { proptest! { .. } }`) is reachable
+through tests only: it is in `metadata.used_by_tests` of the file. A local in a macro's words, `run!(let parse = 1; ..)`, hides the function of its name.
+
 **Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
 dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.
 Macros such as `#[tracing::instrument]` leave the function to the crate, so it is judged as without them. What any other macro does with its

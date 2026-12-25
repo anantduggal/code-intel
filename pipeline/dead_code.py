@@ -2035,6 +2035,15 @@ def detect_dead_code(
         for target in (node.metadata or {}).get("dead_code_refs") or ():
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
+    # A macro call outside of any function has its file as the user, and the file is no test: what only its test modules use has a user of its own.
+    tests_of_a_file = set[str]()
+    for file in files:
+        for target in (file.metadata or {}).get("used_by_tests") or ():
+            tests = f"{file.id}#tests"
+            tests_of_a_file.add(tests)
+            callers_of[target].discard(file.id)
+            callers_of[target].add(tests)
+            caller_confidence[(tests, target)] = 1.0
     loaded, perhaps_loaded = loaded_exports(graph)
     sources = [node.file_path for node in graph.iter_nodes() if node.kind == NodeKind.FILE and is_module(node)]
     given, perhaps_given = handed_over(graph, [*given_paths(graph), *config_paths(roots, sources)])
@@ -2203,7 +2212,7 @@ def detect_dead_code(
     dead_candidates, scc_dead, name_read_gaps, read_notes, read_in_dead, in_live_text = found
 
     # 6. Suspected detection
-    test_node_ids: set[str] = set()
+    test_node_ids = tests_of_a_file
     for node in graph.iter_nodes():
         if _is_test_site(node):
             test_node_ids.add(node.id)
