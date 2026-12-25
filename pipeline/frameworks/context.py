@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
@@ -179,6 +179,10 @@ class FrameworkCtx:
         """The file, if it is a test's or tests alone load it; "" for one of the application. For an app that code makes: what a framework finds
         by its place or name, a page of Next.js, URLs of Django, no file has to load."""
         return path if path in self._of_tests.loaded_by_tests_alone else self.test(path)
+
+    def that_load(self, path: str) -> Set[str]:
+        """The files that load a file, over any others between, and itself."""
+        return self._of_tests.that_load(path)
 
     @staticmethod
     def language_of(path: str) -> str | None:
@@ -474,11 +478,6 @@ class FrameworkCtx:
             return None
         found = self._nearest_package(target)
         return found[1] if found is not None else None
-
-    def ts_package_dir(self, graph_path: str) -> str:
-        """Graph directory of the nearest ``package.json`` above a file ("" when there is none): its app."""
-        found = self._nearest_package(graph_path)
-        return found[0] if found is not None else ""
 
     def _nearest_package(self, graph_path: str) -> tuple[str, str] | None:
         """(graph directory, package name) of the nearest named ``package.json`` above a file."""

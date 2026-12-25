@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from itertools import takewhile
 from typing import Any
 
+from pipeline.ts_recover import called
+
 Node = Any  # tree_sitter.Node
 
 
@@ -134,7 +136,7 @@ def as_call(node: Node | None) -> Call | None:
         node = node.named_children[0] if node.named_children else None
     if node is None or node.type not in ("call_expression", "new_expression"):
         return None
-    callee = node.child_by_field_name("function") or node.child_by_field_name("constructor")
+    callee = called(node) or node.child_by_field_name("constructor")
     args_node = node.child_by_field_name("arguments")
     if callee is None:
         return None

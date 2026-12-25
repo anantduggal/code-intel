@@ -1,0 +1,3 @@
+A controller of Nest has an Endpoint for each app whose modules reach it, with the global prefix, the versions and the module path of that app; one
+that no app is seen to reach has what all apps would put before it, or prefix_dynamic where they differ. An exclude of the global prefix is a pattern
+of paths. A call behind an operator with type arguments, `await create<App>(..)`, is one for the TypeScript plug-ins too.

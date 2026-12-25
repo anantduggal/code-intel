@@ -116,10 +116,10 @@ def test_each_app_has_its_own(tmp_path: Path) -> None:
     test = f"{FROM}import {{ App }} from './app'\ntest('it', async () => {{ const app = await NestFactory.create(App)\n{URI} }})\n"
     one = {f"one/{path}": text for path, text in _files(_controller(V1), URI).items()}
     two = {f"two/{path}": text.replace("latest", "last") for path, text in (_files(_controller(V1)) | {"app.test.ts": test}).items()}
-    own = f"{FROM}@Controller({V1.replace('orders', 'own')})\nexport class Own {{ @Get('it') it() {{ return [] }} }}\n"  # what a test makes for itself
+    own = f"{FROM}@Controller({V1.replace('orders', 'own')})\nexport class Own {{ @Get('it') it() {{ return [] }} }}\n"  # brought in by no app that is seen, and there is one test's
     one["one/own.test.ts"] = own
     names = {f"{app}/package.json": PACKAGE["package.json"].replace("{", f'{{"name": "{app}", ', 1) for app in ("one", "two")}
-    assert _routes(build_graph(tmp_path, one | two | names)) == {"GET /v1/orders/latest", "GET /orders/last", "GET /own/it"}
+    assert _routes(build_graph(tmp_path, one | two | names)) == {"GET /v1/orders/latest", "GET /orders/last", "GET /v1/own/it"}
 
 
 def test_an_edit_of_what_stands_in_another_file(tmp_path: Path) -> None:
