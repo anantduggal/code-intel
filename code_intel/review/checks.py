@@ -13,7 +13,7 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
@@ -801,7 +801,7 @@ def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
     a, b = (1, len(lines)) if src.kind == NodeKind.FILE else span(src)
     rx = _word(name)
     for i in range(max(a, 1), min(b, len(lines)) + 1):
-        if rx.search(lines[i - 1]):
+        if rx.search(_without_a_path(lines[i - 1])):
             return i
     return None
 
@@ -1205,12 +1205,13 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if e.type == EdgeType.IMPORTS:
             importers.add(ctx.bix.file_of(e.source_id))
     out: list[Evidence] = []
+    lost = file_id not in ctx.hix.nodes
     for path in sorted(importers):
         hpath = ctx.diff.by_old()[path].new_path if path in ctx.diff.by_old() else path
         if not hpath:
             continue
         lines = ctx.head.lines(hpath)
-        there = code_uses(lines, name, python=ctx.head.is_python(hpath))
+        there = code_uses(lines, name, python=ctx.head.is_python(hpath), dead=_led_there(ctx, path, hpath, bn.file_path) if lost else frozenset())
         if path in ctx.diff.by_old():  # in a file that nobody touched each line means what it meant
             left = set(_uses_now(ctx, bn, hpath, "", "\n".join(ctx.base.lines(path))))
             there = [i for i in there if i in left]
@@ -1225,6 +1226,16 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
             if len(out) >= 10:
                 return out
     return out
+
+
+def _led_there(ctx: Context, path: str, now: str, lost: str) -> frozenset[str]:
+    """What the file at *path* writes in an import that led to *lost*, a file that is no more, and leads nowhere now."""
+    def imports(ix: Index, at: str) -> Iterator[tuple[str, str]]:
+        for e in ix.outgoing.get(f"{at}:{PurePosixPath(at).name}:{NodeKind.FILE}", []):
+            if e.type == EdgeType.IMPORTS and (written := (e.metadata or {}).get("source_specifier")):
+                yield written, ix.file_of(e.target_id)
+
+    return frozenset({written for written, to in imports(ctx.bix, path) if to == lost} - {written for written, _ in imports(ctx.hix, now)})
 
 
 def _of_another_definition(ctx: Context, bn: Node, path: str) -> set[int]:
@@ -1263,7 +1274,16 @@ def _defined_in(ix: Index, n: Node, kinds: Iterable[NodeKind] = (NodeKind.CLASS,
 _DEFINED = re.compile(r"^(?:(?:function|def|class)\s+|func\s+(?:\([^)]*\)\s*)?)[\w$]+")
 
 
-def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
+#: The path of another file in a line that takes something from it: ``from './Card'``, ``import('./Card')``, ``require("./Card")``.
+_FROM_A_PATH = re.compile(r"""\b((?:from|import|require)\b\s*\(?\s*)(['"`])([^'"`]*)\2""")
+
+
+def _without_a_path(line: str, dead: Container[str] = ()) -> str:
+    """The *line* without the path it takes something from. Not where that is *dead*, the path of a file that is no more: it fails whatever it takes."""
+    return _FROM_A_PATH.sub(lambda m: m[0] if m[3] in dead else m[1], line)
+
+
+def code_uses(lines: list[str], name: str, python: bool, dead: Container[str] = ()) -> list[int]:
     """Lines where *name* is used as code: called, read as an attribute, or imported (not defined, not in a string
     or comment). Python is tokenized; other languages use a line regex that skips comment lines."""
     hits: list[int] = []
@@ -1298,7 +1318,8 @@ def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
         s = text.lstrip()
         if s.startswith(("//", "#", "*", "/*")):  # comments
             continue
-        if rx.search(_DEFINED.sub("", s)):  # what a line defines is no use, what stands behind it can be one
+        # what a line defines is no use, what stands behind it can be one; nor is the name of a file, which often is that of what it holds
+        if rx.search(_without_a_path(_DEFINED.sub("", s), dead)):
             hits.append(i)
     return hits
 
