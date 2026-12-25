@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Rust symbol is found by its path, by the server's tools as by the terminal.** `callers` with `Price::rate`, as rustc and the docs write it, said
+  "No symbol named" to an agent. `Price::rated` of `impl Rated for Price`, a method that only the trait writes, `Bag::<u8>::open`, `Price::new()` and
+  `crate::cart::total` were found by neither.
 - **`code-intel dead` reads the commands in your configurations, too:** `npx vitest --reporter ./scripts/test-reporter.ts` in a workflow, `node -r
   ./src/tracing.ts dist/main.js` in `docker-compose.yml`, a target of Nx, `lint-staged`, a Taskfile. A file that only such a command names was
   confirmed dead. It is possibly dead now, and the reason names the file and the line. `cd packages/x &&`, `working-directory:` and `build: ./api`
@@ -1294,6 +1297,15 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`callers`, `impact` and `sites` start no git where nothing changed.** Each of them asked git for the list of all files of the project. Now the note that
+  says that the graph is up to date also says that the graph's directory of words has the very files that git lists. A question looks whether the folders,
+  the lists of what is ignored, git's index, the branch and the settings are still as they were noted, and asks git only where one is not. A project with
+  a submodule, or with another repository in a folder, is listed by git each time, as before.
+- **`callers` and `impact` leave you fewer lines to read.** Of a name that is also a common word they listed many lines that cannot be a use. These count
+  as "Not it" now: `</Row>`, whose beginning is the use, and `<main>`; the field that a type declares; the path of an import that says by name what it
+  brings in, such as `import { x } from "a/set"`; and code outside of the function in which a function is defined that is only called there. A string
+  always stays, for a table or another language can find a function by one. An import over several lines is one on each of them, and another name that it
+  gives there (`Row as R`) is searched for, too.
 - **Commands and reviews do not look through all installed packages again and again.** A small review asked 11 to 15 times which language
   plug-ins are installed. The list is kept now until a package comes or goes; a server that is running still finds a plug-in that is
   installed beside it.

@@ -646,9 +646,9 @@ func clear(b *Bill) {
 }
 """
     adapter, report = _changed(tmp_path, {**GO, "bill.go": bill}, "order.go", ("total int", "total int64"))
-    assert _field(report, "total")[1]["bill.go"] == [4]  # where Bill declares its own
+    assert "bill.go" not in _field(report, "total")[1]  # nor where Bill declares its own
     run = CliRunner().invoke(cli, ["sites", "--name", "total", "--db", str(adapter.path), "--repo", str(tmp_path / "repo")])
-    assert "bill.go:7  in " in run.output and "bill.go:10  in " in run.output  # asked for the word, each line that has it is told
+    assert all(f"bill.go:{line}  " in run.output for line in (4, 7, 10))  # asked for the word, each line that has it is told
 
 
 @pytest.mark.parametrize("change", [("total: int = 0", "total: float = 0"), ("    total: int = 0\n", "")], ids=["changed", "removed"])

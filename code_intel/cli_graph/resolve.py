@@ -7,7 +7,7 @@ Accepted forms, tried in order:
 - a file path: ``code_intel/graph.py`` (or a unique suffix such as ``graph.py``)
 - a dotted name: ``KnowledgeGraph.add_node``, ``module.func`` or ``pkg.module.Class.method`` (matched against the
   qualified name; the leading package may be left out). Rust paths work the same way, typed with ``::`` or dots:
-  ``Db::get`` and ``Db.get`` both find ``mini_redis::db::Db::get``
+  ``Db::get`` and ``Db.get`` both find ``mini_redis::db::Db::get``, and a method of a trait is found by the type (`by_path`)
 - a bare name: ``add_node``; case-insensitive if nothing matches exactly
 - a name in a file: ``graph.py:add_node``, ``code_intel/graph.py:KnowledgeGraph.add_node``
 - where no definition has the name, a field: ``Cart.total``, ``cart.py:Cart.total`` or ``total``
@@ -26,7 +26,7 @@ from typing import Any
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
 from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, groups_through
-from code_intel.mcp.resolve import also_fields, elsewhere, fields_meant, in_file
+from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_meant, in_file
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -114,14 +114,8 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
 
     All of them: which one is best, and whether it is clearly best, can only be said of the whole list."""
     kinds = sorted(DEFINITION_KINDS)
-    if "::" in name and not name.endswith(":"):
-        # Rust qualified names are paths (`mini_redis::db::Db::get`); people type the tail (`Db::get`, `db::Db::get`).
-        rows = adapter.query(
-            _DEFINITIONS + "(qualified_name = :q OR ends_with(qualified_name, :s))",
-            {"kinds": kinds, "q": name, "s": "::" + name},
-        )
-        if rows:
-            return _rows_to_dicts(rows), "qualified"
+    if "::" in name and not name.endswith(":") and (ids := by_path(name, adapter)):
+        return _with_ids(adapter, ids), "qualified"
     if "." in name and not name.endswith("."):
         # Class.method or module.func: match the tail of the qualified name ("module.path:Class.method").
         rows = adapter.query(
@@ -158,6 +152,8 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     )
     if not rows and (ids := in_file(name, adapter)):
         return _with_ids(adapter, ids), "in-file"
+    if not rows and (ids := by_path(name, adapter)):  # typed with dots
+        return _with_ids(adapter, ids), "qualified"
     return _rows_to_dicts(rows), "name-ci"
 
 

@@ -29,9 +29,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
-from code_intel.skills.grammar import Stands, stands_at
+from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, stands_at
 from pipeline.languages.of_file import is_python_text, suffix
 from pipeline.scan import leads_out
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -62,6 +63,11 @@ _STAGED = re.compile(r"\d{6} [0-9a-f]+ [0-3]\t")  # what ``git ls-files --stage`
 _SUBMODULE = "160000"  # its mode for a submodule
 _AROUND = 200  # bytes of a big file's line shown on each side of a match
 _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|export\s+\*|use\s|#include\b|require\()")
+#: What the line of an import has that names a module: ``"a/set"`` alone or behind a name of its own, ``from "a/set"``.
+_IMPORTS_FROM = {
+    ".go": re.compile(r"""^\s*(?:import\s*\(?\s*)?(?:[\w.]+\s+)?["`][^"`]*["`]\s*\)?\s*(?:;|//|/\*|$)"""),
+    **dict.fromkeys(_TS_EXTENSIONS, re.compile(r"""\bfrom\s*["']""")),
+}
 # Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows; a
 # ``/*`` only when it is not closed again on the line (``/* a */ total()`` is code).
 _COMMENT_LINE = re.compile(r"^\s*(//|/\*(?!.*\*/)|<!--|(#|--|\*)(\s|$)|\*/)")
@@ -439,6 +445,19 @@ class SourceView(Protocol):
         """What stands there, asked of a use in code that nothing else explains."""
         ...
 
+    def names_a_module(self, m: Match) -> bool:
+        """The match is a word in the path of a module that an import names."""
+        ...
+
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """The function that alone can name the function defined on these lines (see `home_of`)."""
+        ...
+
+    @property
+    def source(self) -> bytes:
+        """The text of the file."""
+        ...
+
 
 def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) -> SourceView:
     """The exact view for a Python file that parses, the line-pattern view for anything else. ``def_starts``: the
@@ -501,8 +520,10 @@ class LineView:
     def import_alias(self, m: Match) -> str | None:
         """On an import line, ``y`` when ``<name> as y`` stands at the match; otherwise None. ``default`` is none: JavaScript
         reserves the word (ECMA-262, 12.7.2), so what is exported as that has another name where it is used."""
-        alias = re.compile(re.escape(m.name) + r"\s+as\s+(\w+)").match(m.text, m.col) if self.imports(m) else None
-        return alias.group(1) if alias and alias.group(1) != "default" else None
+        alias = re.compile(re.escape(m.name) + r"\s+as\s+(\w+)").match(m.text, m.col)
+        if alias is None or alias.group(1) == "default" or not (self.imports(m) or self.stands(m) is Stands.IMPORT):
+            return None
+        return alias.group(1)
 
     def local(self, m: Match) -> bool:
         """Always False: line patterns cannot see bindings, so every use stays open."""
@@ -512,10 +533,29 @@ class LineView:
     def _source(self) -> bytes:
         return (_read(os.fspath(self.file)) if self.file is not None else None) or b""
 
+    @property
+    def source(self) -> bytes:
+        """The text of the file; read once, and only when the grammar is asked."""
+        return self._source
+
     def stands(self, m: Match) -> Stands:
         """What stands there by the file's grammar. It is read only for a use that nothing else explains."""
-        extension = self.file.suffix if self.file is not None else ""
-        return stands_at(self._source, extension, m.line, _line(m.text).byte_column(m.col), m.name)
+        return stands_at(self.source, self._extension, m.line, _line(m.text).byte_column(m.col), m.name)
+
+    def names_a_module(self, m: Match) -> bool:
+        """By the file's grammar, too, which is asked only where the line can be such an import."""
+        if self._extension in _IMPORTS_FROM and not _IMPORTS_FROM[self._extension].search(m.text):
+            return False
+        return names_a_module(node_at(self.source, self._extension, m.line, _line(m.text).byte_column(m.col), m.name))
+
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """TypeScript."""
+        tree = _tree(self.source, self._extension) if self._extension in _TS_EXTENSIONS else None
+        return home_of(tree, self.source, first, last, name) if tree is not None else None
+
+    @property
+    def _extension(self) -> str:
+        return self.file.suffix if self.file is not None else ""
 
 
 @dataclass
@@ -612,6 +652,14 @@ class PythonView:
                 return Stands.CODE
             inner = outer
         return Stands.ALONE
+
+    def names_a_module(self, m: Match) -> bool:
+        """The match is in ``a.b`` of ``from a.b import x`` or of ``import a.b`` (reference, The import statement)."""
+        return names_a_module(next(self._around(m), None))
+
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """Of a function in a function, as `home_of` has it."""
+        return home_of(self.root, self.source, first, last, name)
 
     def local(self, m: Match) -> bool:
         """The use at the match is local by Python's scoping rule (see `SourceView.local`). What a name is in a statement of the file is
