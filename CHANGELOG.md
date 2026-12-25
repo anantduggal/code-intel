@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: an update sees that a package arrived on which a library leans.** Where a library embeds a type of a package that was not on this machine, `callers` had the
+  lines of that type to read until the next full build, also after the package had come into `vendor` or the download folder.
 - **A test command that you copy runs what it says, and nothing else.** The other way to run a test, or that a command is the whole test script, stood
   behind a `#` on the same line. A plain zsh, which a Mac starts with, takes that for more arguments: `node --test a.test.mjs   # by itself: without the
   rest of the test script` ran a second test file. The command is alone on its line now, in the terminal, in the MCP answer and in the comment on a pull
