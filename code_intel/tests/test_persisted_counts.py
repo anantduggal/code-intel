@@ -38,7 +38,8 @@ def test_normalize_for_storage_matches_bulk_load_rule() -> None:
     assert g.normalize_for_storage() == (0, 0, 0)  # idempotent
 
 
-def test_normalized_order_keeps_first_winner_without_encoding_metadata(monkeypatch) -> None:
+def test_the_first_in_the_text_speaks_for_a_joined_link_and_no_metadata_is_encoded(monkeypatch) -> None:
+    """Of two that are as sure. Which one was found first would say another one after an update."""
     graph = KnowledgeGraph()
     for name in ("b", "a"):
         graph.add_node(Node(id=name, name=name, kind=NodeKind.FUNCTION, file_path="shop.py"))
@@ -62,7 +63,8 @@ def test_normalized_order_keeps_first_winner_without_encoding_metadata(monkeypat
     monkeypatch.setattr("code_intel.graph.json.dumps", unexpected_dump)
     graph.canonicalize_order(normalize=True)
     assert [n.id for n in graph.iter_nodes()] == ["a", "b"]
-    assert graph.edges() == [replace(first, metadata={"line": 9, "places": [[1], [9]]}), other, reverse]  # with every place
+    calls = [[0.5, {}, ["line"]], [0.9, {}], [0.9, {"line": 9}]]  # what each says other than the link, and what it does not say
+    assert graph.edges() == [replace(tied, metadata={"line": 1, "places": [[1], [9]], "calls": calls}), other, reverse]
 
 
 def _summary_edges(output: str) -> dict[str, int]:

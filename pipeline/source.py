@@ -69,6 +69,11 @@ def was_there(path: Path) -> bool:
     return _left[str(path.absolute())][0] is not None
 
 
+def is_there(path: Path) -> bool:
+    """Whether there is such a file; of one that :func:`is_left`, whether there was."""
+    return was_there(path) if is_left(path) else path.is_file()
+
+
 def left_beside(root: Path, listed: Iterable[str]) -> list[str]:
     """*listed*, git's files under *root*, as they were: without what came since, and with what went."""
     if not _left:
