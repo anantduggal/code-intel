@@ -266,3 +266,48 @@ def test_a_field_and_the_method_of_its_name_are_answered_together(tmp_path: Path
     alone = json.loads(CliRunner().invoke(cli, ["callers", "Price.raise", "--json", *asked]).stdout)
     assert "fields" not in alone
     assert "raise" in _tool(repo, "src/main.rs:Price.rate:Field", "callers")
+
+
+VERSIONS = """\
+#[cfg(unix)]
+pub struct Handle { pub fd: i32, pub size: i64, pub age: u8 }
+#[cfg(windows)]
+pub struct Handle { pub raw: i64, pub size: i64, pub age: u8 }
+impl Handle { pub fn age(&self) -> u8 { self.age } }
+#[cfg(unix)]
+fn on_unix(h: &Handle) -> i64 { h.size }
+#[cfg(windows)]
+fn on_windows(h: &Handle) -> i64 { h.size + h.raw }
+fn older(h: &Handle) -> bool { h.age() > 1 }
+fn main() {}
+"""
+
+
+def test_a_field_is_asked_for_without_the_number_of_a_version(tmp_path: Path) -> None:
+    """`Handle#2.raw` is our name for it, and nobody can know that: `Handle.raw` found nothing, and `src/main.rs:Handle.size` told of one version
+    as if there was no other."""
+    repo = write_repo(
+        tmp_path / "repo", {"Cargo.toml": '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n', "src/main.rs": VERSIONS}
+    )
+    asked = ["--repo", str(repo), "--db", str(repo / ".code-intel" / "graph.db")]
+    assert CliRunner().invoke(cli, ["build", *asked]).exit_code == 0
+
+    def said(command: str, name: str) -> dict:
+        return json.loads(CliRunner().invoke(cli, [command, name, "--json", *asked]).stdout)
+
+    one, other = "src/main.rs:Handle.size:Field", "src/main.rs:Handle#2.size:Field"
+    for owner in ("Handle.", "Handle::", "src/main.rs:Handle.", "t::Handle::", "crate::Handle::"):
+        raw, size = f"{owner}raw", f"{owner}size"
+        for command in ("callers", "impact"):
+            assert said(command, raw)["symbol"]["id"] == "src/main.rs:Handle#2.raw:Field", (command, raw)
+            assert {c["id"] for c in said(command, size)["candidates"]} == {one, other}, (command, size)
+            told = _tool(repo, size, command)
+            assert "on_unix" in told and "on_windows" in told and "Not it" not in told, (command, told)
+            assert "on_windows" in _tool(repo, raw, command), (command, raw)
+        assert "pub raw: i64" in _tool(repo, raw, "context")
+        assert one in (told := _tool(repo, size, "context")) and other in told
+    for name, user in ((one, "on_unix"), (other, "on_windows"), ("Handle#2.size", "on_windows")):  # each can still be asked for alone
+        assert [c["name"] for c in said("callers", name)["callers"]] == [user]
+    whole = said("callers", "Handle.age")  # a method, and the field of its name in each version
+    assert [c["name"] for c in whole["callers"]] == ["older"]
+    assert {f["symbol"]["id"] for f in whole["fields"]} == {"src/main.rs:Handle.age:Field", "src/main.rs:Handle#2.age:Field"}

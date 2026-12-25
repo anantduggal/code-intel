@@ -25,6 +25,8 @@ _SHOWN_GROUP = re.compile(r"^`*(?P<name>.+?)`* \((?P<kind>Community|Process)(?:,
 _CALLED = re.compile(r"\([^()]*\)$")
 #: What a qualified name can have behind the name of the symbol: ``new#2``, one more of that name in the file, and ``err!``, a macro.
 _MARKED = re.compile(r"(?:#\d+|!)$")
+#: The number that the graph gives a type which one file has more than once, one for each system: ``Handle#2.raw``. Nobody writes it.
+_OF_A_VERSION = re.compile(r"#\d+(?=\.)")
 #: Where a path in Rust begins that begins at no name (reference, Path qualifiers).
 _FROM_HERE = frozenset({"", "crate", "self", "super"})
 #: A part of a path: a name, or ``<Price as Rated>``, a type seen as a trait.
@@ -157,14 +159,16 @@ def _path_and_dotted(q: str) -> tuple[str, str]:
 
 
 def _meant(ids: list[str], path: str, dotted: str, adapter: Any) -> list[str]:
-    """Those whose file ends in ``path``, where there is one, and whose qualified name ends in ``dotted``."""
+    """Those whose file ends in ``path``, where there is one, and whose qualified name ends in ``dotted``: without a number of a version, in each
+    version of its type."""
 
     def ends(node_id: str) -> bool:
         name = node_id.rsplit(":", 2)[1]
         if path and not _is_in(node_id, path):
             return False
         qualified = f".{adapter.find_node(node_id)[QUALIFIED_NAME]}".replace("::", ".").replace(":", ".")
-        return f".{name}".endswith(f".{dotted}") or qualified.endswith(f".{dotted}")
+        names = (f".{name}", qualified)
+        return any(each.endswith(f".{dotted}") for each in (*names, *(_OF_A_VERSION.sub("", each) for each in names)))
 
     return [i for i in ids if ends(i)]
 
