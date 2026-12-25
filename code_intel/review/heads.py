@@ -9,8 +9,9 @@ Nothing is on a list of things that may differ, so what nobody thought of is nev
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterator, Sequence
+from dataclasses import dataclass, replace
+from itertools import zip_longest
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -60,7 +61,8 @@ class Head:
     parts: dict[str, tuple[str, ...]]  # by what they are called in words; "declaration" is what has no name of its own
     is_generator: bool
     parameters: tuple[Parameter, ...] | None  # one by one, where a call gives them by their place
-    bases: tuple[str, ...] = ()  # of a type in Python, TypeScript or JavaScript: the names of those that it takes its members from
+    bases: tuple[str, ...]  # of a type in Python, TypeScript or JavaScript: the names of those that it takes its members from
+    nodes: dict[str, list[Any]]  # where the parts stand
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,7 @@ def head_of(
     is_function = _is_function(holder)
     bodies = {body.id for one in (_functions(node) if is_function else [holder]) for body in _bodies(one)}
     parts: dict[str, tuple[str, ...]] = {}
+    nodes: dict[str, list[Any]] = {}
     apart = set(bodies)
     listed = parameters_of(path, holder) if is_function else None
     said_at = (declarator(holder) if PurePosixPath(path).suffix in C and is_function else None) or holder
@@ -116,6 +119,7 @@ def head_of(
                 parts[called] = tuple(word for kind in kinds for word in kind)[:-1]
             elif called != _PARAMETERS or listed is None:
                 parts[called] = (*parts.get(called, ()), *says(part, bodies))
+                nodes.setdefault(called, []).append(part)
     for part in holder.children:
         if part.type in _HERITAGE and not is_function:
             apart.add(part.id)
@@ -137,14 +141,17 @@ def head_of(
     for beside in (around.prev_sibling, around.next_sibling):  # nobody knows whether that belongs to it: ``SHOP_API int price(int n)`` in C
         if beside is not None and beside.type == "ERROR":
             parts["declaration"] += says(beside)
-    if signatures := [word for one in _signatures(around, node, name) for word in says(one)]:
-        parts[SIGNATURES] = tuple(signatures)
+    if beside_it := _signatures(around, node, name):
+        parts[SIGNATURES], nodes[SIGNATURES] = tuple(word for one in beside_it for word in says(one)), beside_it
     has_bases = () if is_function else tuple(bases_of(holder))
-    return Head(parts, any(_yields(body) for body in _bodies(holder)), tuple(listed) if listed is not None else None, has_bases)
+    return Head(parts, any(_yields(body) for body in _bodies(holder)), tuple(listed) if listed is not None else None, has_bases, nodes)
 
 
-def differs(before: Head, after: Head, *, is_exported_apart: bool) -> Differs:
-    """*is_exported_apart*: the file gives it to others in another line (``export { price }``)."""
+def differs(before: Head, after: Head, *, is_exported_apart: bool, is_one: Callable[..., bool] | None = None) -> Differs:
+    """*is_exported_apart*: the file gives it to others in another line (``export { price }``). *is_one*: whether two types that are written in
+    other words are one, *is_taken* where a parameter has them."""
+    if is_one is not None:
+        after = _in_the_words_of(before, after, is_one)
     what = [
         called
         for called in {**before.parts, **after.parts}
@@ -182,6 +189,25 @@ def differs(before: Head, after: Head, *, is_exported_apart: bool) -> Differs:
         bases_new=new_bases,
         bases_were=before.bases if before.bases != after.bases else (),
     )
+
+
+def _in_the_words_of(before: Head, after: Head, is_one: Callable[..., bool]) -> Head:
+    """*after*, where a type that is the same one is written as it was *before*."""
+    parts = dict(after.parts)
+    for called, nodes in after.nodes.items():
+        had = before.nodes.get(called, ())
+        if parts[called] != before.parts.get(called) and len(had) == len(nodes) and all(map(is_one, had, nodes)):
+            parts[called] = before.parts[called]
+    listed = after.parameters
+    if before.parameters is not None and listed is not None:
+        pairs = zip_longest(before.parameters[: len(listed)], listed)
+        listed = tuple(
+            replace(now, type=was.type)
+            if was is not None and None not in (was.kind, now.kind) and was.type != now.type and is_one(was.kind, now.kind, is_taken=True)
+            else now
+            for was, now in pairs
+        )
+    return replace(after, parts=parts, parameters=listed)
 
 
 def _is_opened(was: Collection[str], now: Collection[str], gone: Collection[str], new: Collection[str]) -> bool:

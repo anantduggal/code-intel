@@ -8,7 +8,7 @@ keys the object has to have.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -27,6 +27,7 @@ class Parameter:
     name: str  # none where it is taken apart
     type: tuple[str, ...]
     rest: tuple[str, ...]  # a default, a sign that it can be left out, or that it takes all that is left
+    kind: Any = field(default=None, compare=False, repr=False)  # where its type stands
 
 
 def parameters_of(path: str, function: Any) -> list[Parameter] | None:
@@ -60,7 +61,7 @@ def _each(node: Any) -> list[Parameter]:
         taken = taken.child_by_field_name("left")
     if taken.type in ("object_pattern", "array_pattern"):
         left_out = tuple(n.type for n in node.children if n.type in ("=", "?"))[:1]
-        return [Parameter("", says(kind) if kind is not None else _keys(taken), left_out)]
+        return [Parameter("", says(kind) if kind is not None else _keys(taken), left_out, kind)]
     names = node.children_by_field_name("pattern") or node.children_by_field_name("name") or _deeper(node)
     apart = {n.id for n in (*names, *([kind] if kind is not None else []))}
     is_lent = any(n.type == "&" for n in node.children)  # Rust's ``&mut self``
@@ -70,7 +71,7 @@ def _each(node: Any) -> list[Parameter]:
     rest = tuple(word for word in says(node, apart | own) if not word.startswith("<") and not word.endswith(">") and word != ":")
     is_name = not node.children  # an arrow's one parameter
     return [
-        Parameter(_text(name) if name is not None else "", says(kind) if kind is not None else (), () if is_name else rest)
+        Parameter(_text(name) if name is not None else "", says(kind) if kind is not None else (), () if is_name else rest, kind)
         for name in ([node] if is_name else names or [None])
     ]
 

@@ -8,6 +8,7 @@ can set what it exports in ways that no text shows.
 
 from __future__ import annotations
 
+import posixpath
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
@@ -41,6 +42,13 @@ _NO_FUNCTION = frozenset({"number", "string", "template_string", "null", "undefi
 _AROUND = frozenset({"parenthesized_expression", "await_expression", "as_expression", "satisfies_expression", "non_null_expression"})
 #: Nodes that hold patterns: every plain name in one is declared.
 _PATTERNS = frozenset({"object_pattern", "array_pattern", "required_parameter", "optional_parameter", "catch_clause", "rest_pattern"})
+#: What stands between a name at the top of a file and the file: ``export const { rate = 1 } = shop``, ``export declare class Cart``.
+_IN_A_STATEMENT = frozenset({
+    "variable_declarator", "object_pattern", "array_pattern", "pair_pattern", "rest_pattern", "assignment_pattern", "object_assignment_pattern",
+    "lexical_declaration", "variable_declaration", "export_statement", "ambient_declaration", "expression_statement", "function_declaration",
+    "generator_function_declaration", "function_signature", "class_declaration", "abstract_class_declaration", "interface_declaration",
+    "type_alias_declaration", "enum_declaration", "internal_module", "module",
+})  # fmt: skip
 
 
 @dataclass
@@ -271,6 +279,43 @@ class TsFiles:
             here = here and (file.sets_more or not file.says_all)
             return "unclear" if here or "unclear" in found else "broken"
         return "broken" if "broken" in found else "unclear" if "unclear" in found else None
+
+    def imported(self, path: str, name: str) -> tuple[str, str]:
+        """What a file has by an import under a name: the specifier, and the name in that module, "*" for the module itself. Nothing: "" for both."""
+        return self._file(path).imports.get(name, ("", ""))
+
+    def declared(self, path: str, name: str) -> list[Any]:
+        """Where a file declares a name, in any scope."""
+        return self._file(path).declared.get(name, [])
+
+    def states(self, path: str, name: str) -> bool:
+        """Whether a file of the project declares a name at its top; of ``Status.On`` the ``Status``."""
+        return bool(self.at_the_top(path, name))
+
+    def at_the_top(self, path: str, name: str) -> list[Any]:
+        """Where it does."""
+        return [at for at in self.declared(path, name.partition(".")[0]) if _is_at_the_top(at)] if path in self.files else []
+
+    def home_of(self, path: str, specifier: str, name: str, seen: frozenset[tuple[str, str]] = frozenset()) -> tuple[str, str]:
+        """Where a thing comes from that an import brings: the file that declares it, or what the import says where that leads to no file here; and
+        its name there. "*" is all of a module."""
+        there = posixpath.normpath(posixpath.join(posixpath.dirname(path), specifier)) if specifier.startswith(".") else specifier
+        if specifier.startswith("."):
+            says_types = (file for file in (f"{there}.d.ts", f"{there}/index.d.ts") if file in self.files)
+            target = relative_import(specifier, self._with_ending(path), self.files) or next(says_types, None)
+        else:
+            target = self.leads(path, specifier)
+        if target is None or name == "*" or (target, name) in seen:
+            return target or there, name
+        file, seen = self._file(target), seen | {(target, name)}
+        if name in file.exports or name in file.given:
+            of = file.default if name == DEFAULT else None
+            named = of if of is None or of.type == "identifier" else of.child_by_field_name("name")
+            onward, local = file.exports.get(name) or ("", _text(named) or name)
+            onward, beyond = (onward, local) if onward else file.imports.get(local, ("", ""))
+            return self.home_of(target, onward, beyond, seen) if onward else (target, local)
+        homes = (self.home_of(target, star, name, seen) for star in file.stars if name != DEFAULT)
+        return next((home for home in homes if self.states(*home)), (target, name))
 
     def _lost(self, path: str, specifier: str, name: str, home: str) -> bool:
         """Whether an import can have brought *name* from *home*, which no longer has it."""
@@ -511,7 +556,7 @@ def _read_file(path: str, source: bytes) -> _File:
         elif kind == "assignment_expression":
             _read_module_exports(node, out)
         elif kind == "call_expression" and (to := _handed_to(node)):
-            out.handed_on.append((node.start_point[0] + 1, _module_in(node), to == "pair"))
+            out.handed_on.append((node.start_point[0] + 1, module_in(node), to == "pair"))
         name = node.child_by_field_name("name") if kind in _DECLARES else None
         for pattern_of, brought, module in _brought(node):
             given: set[str] = set()
@@ -564,6 +609,14 @@ def _read_file(path: str, source: bytes) -> _File:
     return out
 
 
+def _is_at_the_top(name: Any) -> bool:
+    """Whether a statement at the top of the file declares the name, and nothing in a function, a class or a block."""
+    around = name.parent
+    while around.type in _IN_A_STATEMENT:
+        around = around.parent
+    return around.type == "program"
+
+
 def _taken_from(part: Any) -> str:
     """The object that a part of ``const { rate } = shop`` is taken from; "" where it has no name."""
     while part is not None and part.type != "variable_declarator":
@@ -589,11 +642,11 @@ def _brought(node: Any) -> Iterator[tuple[Any, str, str]]:
         named, value = taken.child_by_field_name("pattern") or taken, called.child_by_field_name("object")
     else:
         return
-    if specifier := _module_in(value):
+    if specifier := module_in(value):
         yield named, specifier, _whole_module(value)
 
 
-def _module_in(value: Any) -> str:
+def module_in(value: Any) -> str:
     """The specifier in ``require("./shop")``, ``await import("./shop")`` or a part of one; "" for any other value."""
     while value is not None and value.type in ("member_expression", "await_expression", "parenthesized_expression"):
         value = value.child_by_field_name("object") or next(iter(value.named_children), None)
@@ -622,7 +675,7 @@ def _whole_module(value: Any) -> str:
     """The specifier in ``require("./shop")`` or ``(await import("./shop"))``; "" for a part of one, and for any other value."""
     while value is not None and value.type in ("await_expression", "parenthesized_expression"):
         value = next(iter(value.named_children), None)
-    return _module_in(value) if value is not None and value.type == "call_expression" else ""
+    return module_in(value) if value is not None and value.type == "call_expression" else ""
 
 
 def _read_import(node: Any, specifier: str, out: _File) -> None:
