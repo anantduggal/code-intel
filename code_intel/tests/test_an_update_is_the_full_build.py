@@ -20,7 +20,7 @@ from code_intel.tests.differential import Repo, StepResult, run_replay
 from code_intel.tests.graph_fixture import call_pairs
 from code_intel.tests.test_imports_across_projects import HERE, LAYOUTS, USER, _graph_says, _repository
 
-Files = dict[str, str | None]
+Files = dict[str, str | bytes | None]
 #: A step in which nothing of the graph changes: the update gives what the first build gave.
 NOTHING: Files = {"notes.txt": "nothing of the graph's\n"}
 #: Beside each case, for an update of which more than ``MAX_CHANGED_FILE_SHARE`` of the files changed is a full build.
@@ -41,6 +41,8 @@ def _replay(tmp_path: Path, case: Case) -> list[StepResult]:
             for path, text in changed.items():
                 if text is None:
                     (repo.path / path).unlink()
+                elif isinstance(text, bytes):
+                    (repo.path / path).write_bytes(text)
                 else:
                     repo.write(path, text)
 
@@ -153,6 +155,19 @@ def test_a_method_that_comes_or_goes_reaches_its_callers(tmp_path: Path) -> None
         ("methods/c.py:go:Function", "methods/cart.py:Cart.get:Method"),
     }
     assert [callers <= call_pairs(step.incremental) for step in steps] == [True, False]
+
+
+# A name that no field had so far is looked for in every file that says it, and one of these is in Latin-1 (pylint). The update that
+# brought the field failed there, and the whole graph was built anew.
+_SAYS_IT = "# caf\xe9\n\n\ndef ask(box):\n    return box.height\n".encode("latin-1")
+LATIN = Case(
+    {"latin/__init__.py": "", "latin/shelf.py": "class Shelf:\n    pass\n"},
+    [{"latin/asks.py": _SAYS_IT}, {"latin/shelf.py": "class Shelf:\n    height: int = 1\n"}],
+)
+
+
+def test_a_new_field_is_looked_for_in_a_file_that_is_not_utf8(tmp_path: Path) -> None:
+    _replay(tmp_path, LATIN)
 
 
 # ``RENDER = 1`` that becomes ``def RENDER()`` keeps its name, and a bare ``RENDER()`` elsewhere has a candidate now. A bare
