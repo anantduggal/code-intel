@@ -50,6 +50,15 @@ mod b {
 pub struct X;
 impl std::fmt::Write for X { fn write_str(&mut self, _: &str) -> std::fmt::Result { say("<X as std.fmt.Write>.write_str"); Ok(()) } }
 """
+READS = """\
+use std::pin::Pin;
+trait Reads { fn poll(self: Pin<&mut Self>); }
+struct File;
+impl Reads for File { fn poll(self: Pin<&mut Self>) { say("<File as Reads>.poll") } }
+impl Reads for Vec<u8> { fn poll(self: Pin<&mut Self>) { say("<Vec as Reads>.poll") } }
+impl<P: std::ops::DerefMut<Target: Reads> + Unpin> Reads for Pin<P> { fn poll(self: Pin<&mut Self>) { say("<Pin as Reads>.poll") } }
+impl<T: Reads + Unpin> Reads for Box<T> { fn poll(self: Pin<&mut Self>) { say("<Box as Reads>.poll") } }
+"""
 TAKES = """\
 struct Bag;
 trait Takes<T> { fn takes(&self, value: T); }
@@ -307,6 +316,108 @@ PROGRAMS = {
         "fn give(name: String) { let _ = Id::from(name.as_str()); }\nfn run() { give(String::new()); }",
         (),
     ),
+    "by a path, not what is for a reference to the type": (
+        BOXED + 'trait One { fn go(&self); }\nimpl One for &Boxed { fn go(&self) { say("<Boxed as One>.go") } }\n'
+        'trait Two { fn go(&self) { say("Two.go") } }\nimpl Two for Boxed {}\nfn run() { Boxed::go(&Boxed); }',
+        (),
+    ),
+    "by a path, not what is for a reference and stands before it": (
+        BOXED + 'trait One { fn go(&self); }\nimpl One for &mut Boxed { fn go(&self) { say("<Boxed as One>.go") } }\n'
+        'impl One for Boxed { fn go(&self) { say("<Boxed as One>.go#2") } }\nfn run() { Boxed::go(&Boxed); }',
+        (),
+    ),
+    "the trait's own where the impl for another reference writes one": (
+        BOXED + 'trait One { fn go(self) where Self: Sized { say("One.go") } }\nimpl One for &Boxed {}\n'
+        'impl One for &mut Boxed { fn go(self) { say("<Boxed as One>.go") } }\nfn run() { let v = Boxed; (&v).go(); }',
+        (),
+    ),
+    "by a qualified path, not what is for a reference to the type": (
+        'struct Boxed;\ntrait Build { fn make() { say("Build.make") } }\nimpl Build for Boxed {}\n'
+        'impl Build for &Boxed { fn make() { say("<Boxed as Build>.make") } }\nfn run() { <Boxed as Build>::make(); }',
+        (),
+    ),
+    "by a qualified path, what is for a reference to the type": (
+        'struct Boxed;\ntrait Build { fn make() { say("Build.make") } }\nimpl Build for Boxed {}\n'
+        'impl Build for &Boxed { fn make() { say("<Boxed as Build>.make") } }\nfn run() { <&Boxed as Build>::make(); }',
+        (),
+    ),
+    "a trait for the pointer before the method behind it": (
+        MARK + 'impl Mark for Box<Boxed> { fn mark(&self) { say("<Box as Mark>.mark") } }\nfn run() { Box::new(Boxed).mark(); }',
+        (),
+    ),
+    "what as_ref gives, not the trait for the pointer": (
+        MARK + 'impl Mark for std::sync::Arc<Boxed> { fn mark(&self) { say("<Arc as Mark>.mark") } }\n'
+        "fn run() { let shared = std::sync::Arc::new(Boxed); shared.as_ref().mark(); }",
+        (),
+    ),
+    "what as_mut gives, not the trait for the pointer": (
+        BOXED + 'trait Mark { fn mark(&mut self); }\nimpl Mark for Boxed { fn mark(&mut self) { say("<Boxed as Mark>.mark") } }\n'
+        'impl Mark for Box<Boxed> { fn mark(&mut self) { say("<Box as Mark>.mark") } }\nfn run() { let mut own = Box::new(Boxed); own.as_mut().mark(); }',
+        (),
+    ),
+    "a trait for the pointer beside one for all that have a bound": (
+        "struct Boxed;\ntrait Named {}\nimpl Named for Boxed {}\ntrait One { fn go(&self); }\ntrait Two { fn go(&self); }\n"
+        'impl<T: Named> One for Box<T> { fn go(&self) { say("<Box as One>.go") } }\n'
+        'impl<T: Named> Two for T { fn go(&self) { say("<T as Two>.go") } }\nfn run() { Box::new(Boxed).go(); }',
+        (),
+    ),
+    "a trait for a pointer to another type": (
+        MARK
+        + 'struct Other;\nimpl Mark for Box<Other> { fn mark(&self) { say("<Box as Mark>.mark") } }\nfn run() { Box::new(Boxed).mark(); }',
+        (),
+    ),
+    "a trait for a pointer to what does not have it": (
+        'struct Boxed;\nimpl Boxed { fn mark(&self) { say("Boxed.mark") } }\ntrait Far {}\ntrait Mark { fn mark(&self); }\n'
+        'impl<T: Far> Mark for Box<T> { fn mark(&self) { say("<Box as Mark>.mark") } }\nfn run() { Box::new(Boxed).mark(); }',
+        (),
+    ),
+    "behind the pointer where the trait for it takes more": (
+        'struct Boxed;\nimpl Boxed { fn mark(&self) { say("Boxed.mark") } }\n'
+        'mod far { pub trait Mark { fn mark(&self); } impl Mark for Box<crate::Boxed> { fn mark(&self) { crate::say("far.<Box as Mark>.mark") } } }\n'
+        "fn run() { Box::new(Boxed).mark(); }",
+        (),
+    ),
+    "a method that takes a Pin, beside an impl for Pin": (READS + "fn run() { let mut f = File; Pin::new(&mut f).poll(); }", ()),
+    "a method that takes a Pin, on a list in a field": (
+        READS
+        + "struct Has { inner: Vec<u8> }\nimpl Has { fn go(&mut self) { Pin::new(&mut self.inner).poll() } }\nfn run() { Has { inner: vec![1] }.go(); }",
+        (),
+    ),
+    "a method that takes a Pin, of what is for a box in it": (
+        READS + "fn run() { let mut b = Box::new(File); Pin::new(&mut b).poll(); }",
+        (),
+    ),
+    "the star of a reference": (
+        'struct In;\nimpl In { fn go(&self) { say("In.go") } }\n#[derive(Default)] struct Out;\nimpl Out { fn go(&self) { say("Out.go") } }\n'
+        "impl std::ops::Deref for Out { type Target = In; fn deref(&self) -> &In { &In } }\nfn run() { let mut v = Out::default(); (*&mut v).go(); }",
+        (),
+    ),
+    "what a tuple struct is made of": (CACHE + "fn run() { Cache(1u16).probe(); }", ()),
+    "what a struct is made of": (
+        'struct Slot<T> { of: T }\nimpl Slot<u8> { fn probe(&self) { say("Slot.probe") } }\nimpl Slot<u16> { fn probe(&self) { say("Slot.probe#2") } }\n'
+        "fn run() { let n: u16 = 1; let s = Slot { of: n }; s.probe(); }",
+        (),
+    ),
+    "a trait for these arguments, though its own is for others": (
+        'struct G<T>(T);\nimpl G<u8> { fn go(&self) { say("G.go") } }\ntrait Go { fn go(&self); }\n'
+        'impl Go for G<u16> { fn go(&self) { say("<G as Go>.go") } }\nfn run() { let g: G<u16> = G(1); g.go(); }',
+        (),
+    ),
+    "its own for some arguments, a trait's for others, and nobody says which": (
+        'struct G<T>(T);\nimpl G<u8> { fn go(&self) { say("G.go") } }\ntrait Go { fn go(&self); }\n'
+        'impl Go for G<u16> { fn go(&self) { say("<G as Go>.go") } }\nfn run() { let n = u16::from_str_radix("7", 16).unwrap(); G(n).go(); }',
+        ("G.go",),
+    ),
+    "its own where the parameter has a bound of std, and nobody says what it is": (
+        '#[derive(Clone)] struct A;\nstruct Cache<T> { of: T }\nimpl<T: Clone> Cache<T> { fn new(of: T) -> Self { Cache { of } } fn probe(&self) { say("Cache.probe") } }\n'
+        'trait Probe { fn probe(&self); }\nimpl<T> Probe for Cache<T> { fn probe(&self) { say("<Cache as Probe>.probe") } }\nfn run() { Cache::new(A).probe(); }',
+        (),
+    ),
+    "its own where the parameter has a bound of the project, and nobody says what it is": (
+        'struct A;\ntrait Named {}\nimpl Named for A {}\nstruct Cache<T> { of: T }\nimpl<T: Named> Cache<T> { fn new(of: T) -> Self { Cache { of } } fn probe(&self) { say("Cache.probe") } }\n'
+        'trait Probe { fn probe(&self); }\nimpl<T> Probe for Cache<T> { fn probe(&self) { say("<Cache as Probe>.probe") } }\nfn run() { Cache::new(A).probe(); }',
+        (),
+    ),
     "a trait beside the own method of a type that a macro writes": (
         "macro_rules! write { ($($i:item)*) => { $($i)* } }\nwrite! { pub struct Listener; }\n"
         'impl Listener { fn local(&self) { say("Listener.local") } }\n'
@@ -325,6 +436,13 @@ def _program(source: str) -> str:
     return f"{SAY}{source}\nfn main() {{ run(); }}\n"
 
 
+def in_no_function(source: str) -> str:
+    """The same program with what `run` does as the words of a macro call at the top of the file: it belongs to the file then."""
+    before, run, body = source.rpartition("\nfn run() {")
+    assert run
+    return f"{before}\nmacro_rules! at_the_top {{ ($($t:tt)*) => {{ const _: fn() = || {{ $($t)* }}; }} }}\nat_the_top! {{{body}\nfn run() {{}}"
+
+
 @pytest.mark.skipif(shutil.which("rustc") is None, reason="needs rustc")
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_a_call_leads_to_the_method_that_runs(tmp_path: Path, name: str) -> None:
@@ -333,15 +451,17 @@ def test_a_call_leads_to_the_method_that_runs(tmp_path: Path, name: str) -> None
     command = ["rustc", "--edition", "2021", "-A", "warnings", "-o", str(tmp_path / "main"), str(tmp_path / "main.rs")]
     subprocess.run(command, check=True, timeout=60)
     ran = set(subprocess.run([str(tmp_path / "main")], capture_output=True, text=True, check=True).stdout.splitlines())
-    graph = build_graph(tmp_path / "graph", {"Cargo.toml": '[package]\nname = "t"\nversion = "0.1.0"\n', "src/main.rs": _program(source)})
     methods = {re.escape(m) for m in re.findall(r'say\("(.*?)"\)', source)}
-    links = {
-        e.target_id.split(":", 1)[1].rsplit(":", 1)[0]: e.confidence
-        for e in graph.get_edges(edge_type=EdgeType.CALLS)
-        if re.fullmatch("|".join(methods), e.target_id.split(":", 1)[1].rsplit(":", 1)[0])
-    }
-    assert set(links) == ran | set(beside)
-    assert all((confidence <= MAY_RUN) == bool(beside) for confidence in links.values()), links
+    for where, asked in {"in a function": source, "in none": in_no_function(source)}.items():
+        manifest = '[package]\nname = "t"\nversion = "0.1.0"\n'
+        graph = build_graph(tmp_path / where, {"Cargo.toml": manifest, "src/main.rs": _program(asked)})
+        links = {
+            e.target_id.split(":", 1)[1].rsplit(":", 1)[0]: e.confidence
+            for e in graph.get_edges(edge_type=EdgeType.CALLS)
+            if re.fullmatch("|".join(methods), e.target_id.split(":", 1)[1].rsplit(":", 1)[0])
+        }
+        assert set(links) == ran | set(beside), where
+        assert all((confidence <= MAY_RUN) == bool(beside) for confidence in links.values()), (where, links)
 
 
 @pytest.mark.skipif(shutil.which("rustc") is None, reason="needs rustc")
@@ -384,3 +504,33 @@ def test_an_impl_of_a_hidden_type_in_another_file_is_possible(tmp_path: Path) ->
         if e.target_id.endswith("Core.go:Method")
     }
     assert found == {("src/main.rs:b.Core.on:Method", "src/main.rs:a.Core.go:Method", MAY_RUN)}
+
+
+def _impls_of_one_trait(size: int) -> str:
+    each = "struct X{0};\nimpl Take<X{0}> for A {{ fn take(&self, _: X{0}) {{}} }}\nfn f{0}(a: &A) {{ a.take(X{0}); }}\n"
+    return "struct A;\ntrait Take<X> { fn take(&self, x: X); }\n" + "".join(each.format(i) for i in range(size))
+
+
+def _impls_of_one_type(size: int) -> str:
+    each = "struct X{0};\nimpl Cache<X{0}> {{ fn probe(&self) {{}} }}\nfn f{0}(c: &Cache<X{0}>) {{ c.probe(); }}\n"
+    return "struct Cache<T>(T);\n" + "".join(each.format(i) for i in range(size))
+
+
+@pytest.mark.parametrize("program", [_impls_of_one_trait, _impls_of_one_type], ids=lambda f: f.__name__[1:])
+def test_what_an_impl_writes_is_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program) -> None:
+    read: dict[int, int] = {}
+    ty_text = rust_calls.CallTracer.ty_text
+    for size in (20, 40):
+        read[size] = 0
+
+        def counted(self: rust_calls.CallTracer, text: str | None, scope: rust_calls.Scope, size: int = size) -> rust_calls.Ty | None:
+            read[size] += 1
+            return ty_text(self, text, scope)
+
+        monkeypatch.setattr(rust_calls.CallTracer, "ty_text", counted)
+        graph = build_graph(
+            tmp_path / str(size),
+            {"Cargo.toml": '[package]\nname = "t"\nversion = "0.1.0"\n', "src/main.rs": program(size) + "fn main() {}\n"},
+        )
+        assert len(list(graph.get_edges(edge_type=EdgeType.CALLS))) == size
+    assert read[40] < 2.2 * read[20]
