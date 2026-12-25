@@ -442,6 +442,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The title of a test is no line that may use the function.** In TypeScript and JavaScript `impact` and `callers` listed `describe("price", ...)`
+  among the lines that may use `price`, so the answer was not whole. The first text of `describe`, `it`, `test` and what else a test runner names its
+  tests by is now counted with the words in comments, `test.describe`, `it.skip`, `it.each(...)` and a `test` made with Playwright's `extend` as well. A
+  function of the project that is only called `it` is none of these, and any other text, `vi.spyOn(shop, "price")`, is listed as before.
 - **`callers` tells where a class builds one of its own.** A method of `Node` that says `Node(..)` stood among the callers from outside. Now these
   places have a heading of their own, with their lines: `In the class itself: 2 lines, 1753, 1787`. A class that only it builds says so, and not
   "no callers".
