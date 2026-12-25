@@ -51,6 +51,7 @@ _RUNS = frozenset({"class_static_block", "static_initializer", "block"})
 _NAMED_IN = ("attribute", "property", "name", "value")
 IS_NEW = "it is new here"
 LESS_TO_SET = "a setter or a deleter of it is gone"
+CONSTRUCTOR_GONE = "its constructor is gone"  # of TypeScript and JavaScript: who builds one sees it, and nobody else
 
 
 @dataclass(frozen=True)

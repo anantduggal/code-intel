@@ -31,10 +31,10 @@ from code_intel.mcp.tools.impact import (
 )
 from code_intel.models import Edge, Node, is_unnamed
 from code_intel.pr.bases import Bases, Built
-from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits
+from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, named_at
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_uses import new_signature, refuses, signature
-from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, RENAMED, SIGNATURES, WITHIN
+from code_intel.review.heads import CLASS, CONSTRUCTOR_GONE, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, RENAMED, SIGNATURES, WITHIN
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import given_to_post_init
 from code_intel.review.parameters import JS, TS
@@ -42,6 +42,7 @@ from code_intel.review.signatures import SIGNATURE_KEEPING_DECORATORS, CallSite,
 from code_intel.review.snapshot import hidden_files, tracked_at
 from code_intel.review.sources import WORKTREE, Snapshot, read_blob
 from code_intel.review.touched import TouchedSymbol
+from code_intel.review.ts_built import names_a_class
 from pipeline.call_tracer import _is_property, _keeps_what_is_set
 from pipeline.languages import go, java, rust
 from pipeline.languages.grammars import syntax_tree
@@ -105,14 +106,18 @@ class Judge:
 
     def judged(self, per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, list[dict[str, Any]]]]:
         """The same rows, those that use it directly each in the tier of its verdict, with ``because``: why, by the changed symbol, and ``unread``
-        where it is open."""
+        where it is open. Of a class that lost its constructor alone they are those that build one and have to look."""
         used = {target for tiers in per_seed.values() for row in tiers[_TIER_USES_IT] for target in row.get("uses", ())}
         self._at = places_between(self.adapter, used)
         out = {}
         for seed, tiers in per_seed.items():
-            new: dict[str, list[dict[str, Any]]] = {**tiers, _TIER_WILL_BREAK: [], _TIER_MAY_NOT_FIT: [], _TIER_USES_IT: []}
+            is_built = (one := self.touched.get(seed)) is not None and one.differs is not None and one.differs.what == (CONSTRUCTOR_GONE,)
+            others = {tier: [] for tier in tiers} if is_built else tiers
+            new: dict[str, list[dict[str, Any]]] = {**others, _TIER_WILL_BREAK: [], _TIER_MAY_NOT_FIT: [], _TIER_USES_IT: []}
             for row in tiers[_TIER_USES_IT]:
                 said = self.of(seed, row)
+                if is_built and said == USES_IT:
+                    continue
                 new[said.tier].append(
                     row | ({"because": {seed: said.why}} if said.why else {}) | ({"unread": True} if said.is_open else {})
                 )
@@ -150,6 +155,8 @@ class Judge:
             # what a base brought, a field, ``len(cart)``, may be used from here or further on
             if one.differs.bases_gone and not self.bases.keeps_all(one):
                 return Verdict(_TIER_MAY_NOT_FIT, _in_words(one.differs.what), True)
+            if one.differs.what == (CONSTRUCTOR_GONE,):  # who builds one is asked by now
+                return USES_IT
         if is_python(one.node):
             return self._of_python(one, row)
         if one.differs.what in ((OUTSIDE,), (WITHIN,)) and still_sees != (one.differs.what == (WITHIN,)):
@@ -207,7 +214,10 @@ class Judge:
     def _of_building(self, one: TouchedSymbol, by: Built, path: str, place: Place) -> Verdict:
         if is_python(one.node):
             return self._of_built(one, by, path, self._call(path, place) if place[1] is not None else None)
-        return self._of_counts(by, path, [call.count for call in self._calls(one, path, [place]) if call is not None])
+        calls = [call for call in self._calls(one, path, [place]) if call is not None]
+        tree = self._tree(path)
+        named = named_at(tree, self._rows[path], one.node.name, place[0], place[1]) if tree is not None and calls else []
+        return self._of_counts(by, path, [call.count for call in calls]) if any(map(names_a_class, named)) else USES_IT
 
     def _of_built(self, one: TouchedSymbol, by: Built, path: str, call: tuple[CallSite, ast.Call] | None) -> Verdict:
         """Python: whether what builds one takes what the call gives."""
@@ -225,8 +235,11 @@ class Judge:
     def _of_counts(self, by: Built, path: str, counts: list[int]) -> Verdict:
         """The same in TypeScript and JavaScript, by how many arguments the calls give."""
         if by.now is None:
-            is_refused = by.is_known and self._ending(path) in TS
-            return Verdict(_TIER_WILL_BREAK if is_refused else _TIER_MAY_NOT_FIT, _builds(by), True) if any(counts) else USES_IT
+            if not any(counts):
+                return USES_IT
+            if self._ending(path) not in TS:
+                return Verdict(_TIER_MAY_NOT_FIT, f"{_builds(by)}: JavaScript runs it all the same", True)
+            return Verdict(_TIER_WILL_BREAK if by.is_known else _TIER_MAY_NOT_FIT, _builds(by), True)
         takes = declared(self.bases.as_written(by.now.file_path), self._tree(by.now.file_path), by.now.name, *_span(by.now))
         if takes is None or all(takes.takes(count) for count in counts):
             return USES_IT

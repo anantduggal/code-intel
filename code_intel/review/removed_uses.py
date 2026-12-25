@@ -45,7 +45,7 @@ from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blo
 from code_intel.review.ts_names import DEFAULT, TsFiles, either
 from code_intel.review.word_search import lines_naming
 from pipeline.import_resolver import ModuleFiles
-from pipeline.languages import code_that_can_use, load_plugins
+from pipeline.languages import code_that_can_use, load_plugins, runs_through_its_class
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import lines_with_name
 from pipeline.languages.of_file import LANGUAGE, as_text_says, as_written, is_python, is_python_text, suffix, with_ending
@@ -229,9 +229,9 @@ def passed_on_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Nod
 
 
 def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
-    """The uses left of each *removed* definition, by its id. Dunder methods are used without being named: they are not looked for.
+    """The uses left of each *removed* definition, by its id. What the language calls by itself is used without being named: that is not looked for.
     A function defined in another is used only there, and of its uses only those are named that surely have found something else."""
-    named = [n for n in removed if not is_dunder(n.name)]
+    named = [n for n in removed if not runs_unnamed(n)]
     inner = [n for n in named if n.kind == NodeKind.FUNCTION and "." in qual_of(n.id)]
     left = {n.id: found for n in inner if (found := _bound_again(head, n))}
     wanted = [n for n in named if n not in inner]
@@ -363,8 +363,9 @@ def _can_take(name: str, modules: set[str], lines: Iterable[str]) -> bool:
     return any(_is_from(m, modules) if (m := _FROM.match(text)) else _ONLY_NAMES.fullmatch(text) or read_off.search(text) for text in lines)
 
 
-def is_dunder(name: str) -> bool:
-    return name.startswith("__") and name.endswith("__")
+def runs_unnamed(n: Node) -> bool:
+    """Whether the language itself calls a method of this name, so that who uses it does not name it: ``__len__``, ``constructor``."""
+    return runs_through_its_class(as_written(n), n.name)
 
 
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:

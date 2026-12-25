@@ -23,11 +23,11 @@ from code_intel.review.class_fields import ChangedField, Field, FieldLines, chan
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
 from code_intel.review.file_values import VALUE_KINDS, file_values
-from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, Differs, Head, differs, exported_apart, head_of, is_asked_for
+from code_intel.review.heads import ASKED, CONSTRUCTOR_GONE, LESS_TO_SET, NEW, Differs, Head, differs, exported_apart, head_of, is_asked_for
 from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, dropped_attributes, module_level_lines, python_code, quiet_lines
 from code_intel.review.parameters import TS
-from code_intel.review.removed_uses import is_dunder
+from code_intel.review.removed_uses import runs_unnamed
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
@@ -88,8 +88,8 @@ def _one_commit(repo: Path, spec: str | None) -> tuple[str, str] | None:
 
 def touched_symbols(repo: Path, diff: Diff) -> Touched:
     """The symbols *diff* adds, modifies and removes. A class counts only for a line outside its members: a method that
-    changes, comes or goes is listed itself. A dunder method that goes changes its class too, because code uses it without
-    naming it (``with``, ``==``). A file the parser could not read before has its touched symbols modified,
+    changes, comes or goes is listed itself. One that the language calls by itself changes its class when it goes, too, because
+    code uses it without naming it (``with``, ``==``, ``new Cart()``). A file the parser could not read before has its touched symbols modified,
     never added: nothing says they are new."""
     scratch = ScratchDir.create()
     try:
@@ -178,7 +178,10 @@ def _variables(side: Index) -> dict[str, dict[str, Node]]:
 def _compare(was: _File, now: _File, was_unread: bool, out: Touched, came: list[tuple[_File, int]], went: list[tuple[_File, Node]]) -> None:
     old = {was.places[n.id]: n for n in was.symbols}
     here = set(now.places.values())
-    lost_dunders = {(class_id_of(m) or "").removeprefix(m.file_path) for p, m in old.items() if p not in here and is_dunder(m.name)}
+    lost: defaultdict[str, set[str]] = defaultdict(set)  # by class: its methods that are gone and that the language calls by itself
+    for place, m in old.items():
+        if place not in here and runs_unnamed(m):
+            lost[(class_id_of(m) or "").removeprefix(m.file_path)].add(m.name)
     for n in now.symbols:
         before = old.pop(now.places[n.id], None)
         if before is None and not was_unread:
@@ -191,7 +194,7 @@ def _compare(was: _File, now: _File, was_unread: bool, out: Touched, came: list[
             modified = code != code_before
         else:
             modified = any(ln not in now.quiet for ln in added) or any(ln not in was.quiet for ln in removed)
-        implicit = now.places[n.id] in lost_dunders
+        implicit = lost.get(now.places[n.id], set())
         if modified or added or removed or implicit:
             dropped = dropped_attributes(was.defined(before), now.defined(n)) if modified and before is not None else frozenset()
             fields, only = _fields_of(was, before, removed, now, n, added) if modified and before is not None else ((), False)
@@ -236,15 +239,16 @@ def _pair(out: Touched, came: list[tuple[_File, int]], went: list[tuple[_File, N
             continue
         (now, at), (was, before) = found[0], old[place][0]
         n = out.symbols[at].node
-        out.symbols[at] = replace(out.symbols[at], differs=_differs(was, before, now, n, False), before=before)
+        out.symbols[at] = replace(out.symbols[at], differs=_differs(was, before, now, n, ()), before=before)
 
 
-def _differs(was: _File, before: Node, now: _File, n: Node, implicit: bool) -> Differs | None:
+def _differs(was: _File, before: Node, now: _File, n: Node, implicit: Collection[str]) -> Differs | None:
+    """*implicit*: the methods that the class has no more and that the language calls by itself."""
     old, new = was.head(before), now.head(n)
     if old is None or new is None or now.root is None:
         return None
     found = differs(old, new, is_exported_apart=exported_apart(now.root, n.name))
-    more = ["a method that Python calls by itself is gone"] if implicit else []
+    more = [CONSTRUCTOR_GONE if "constructor" in implicit else "a method that Python calls by itself is gone"] if implicit else []
     if len(was.defined(before)) > len(now.defined(n)) and _is_property(n):
         more.append(LESS_TO_SET)
     return replace(found, what=(*found.what, *more))

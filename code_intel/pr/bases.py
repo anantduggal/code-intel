@@ -22,10 +22,10 @@ from code_intel.review.heads import DECORATORS, _declaration, bases_of
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import TAKES_NOTHING, brings_nothing, made_for
 from code_intel.review.parameters import JS, TS
-from code_intel.review.removed_uses import is_dunder
 from code_intel.review.sources import WORKTREE, read_blob
 from code_intel.review.touched import TouchedSymbol
 from pipeline.call_tracer import _merged
+from pipeline.languages import runs_through_its_class
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import as_text_says, as_written, is_python, suffix
 from pipeline.scan import read_file
@@ -78,7 +78,7 @@ class Bases:
         gone = {n.id.rpartition(":")[0] for n in self.gone}
         above = {base: self._above(one, [base]) for base in one.differs.bases_gone}
         for name, (id_, kind) in self._members(self._above_before(one)).items():
-            if is_dunder(name) or name in constructors_of(one.node) or name in own or f"{before}.{name}" in gone:
+            if runs_through_its_class(as_written(one.node), name) or name in own or f"{before}.{name}" in gone:
                 continue  # it had one of its own, or has one now, which is told by itself
             was = self._node(id_)
             there = self._node(now[name][0]) if name in now else None
