@@ -442,6 +442,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript class that loses its constructor names who gives it something.** `constructor(readonly n: number)` goes, another file still says
+  `new Cart(1)`, and tsc stops there; `diff-impact` named nobody. It says "will break: `Cart`: it has no constructor any more" for `new Cart(1)`, for
+  `super(1)` in a class below, and for who builds a class below that has none of its own. Where the constructor of a base answers now, the call
+  has to fit that one. Who only names the type, calls a method or builds one with nothing is not in the list.
+  - A class is not listed any more when only the constructor of a class below it changed.
 - **The page that `explore` opens says at which lines a field is only possibly read or set.** Of a function that surely reads `price.amount` in line 4 and
   perhaps in line 5, where `either` is a `Price` or a `Cost`, it said "reads it in lines 4, 5". It says "4, 5 (uncertain)" now, as `callers` does.
 - **A line where a field is only possibly read or set says so, in every answer.** `const a = price.amount` and `either.amount`, with `either: Price | Cost`,
