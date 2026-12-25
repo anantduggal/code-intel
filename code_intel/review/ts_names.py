@@ -53,9 +53,14 @@ class _File:
         default_factory=lambda: defaultdict(list)
     )  # `const { rate } = shop`, `shop["rate"]`: (where, object)
     named: list[tuple[int, str, str]] = field(default_factory=list)  # (line, name, the import, export or specifier it is in)
+    default: Any = None  # the value or the declaration behind ``export default``
     used: dict[str, list[tuple[Any, str | None]]] = field(default_factory=lambda: defaultdict(list))  # name -> (where, object)
     says_all: bool = False  # it has an ``export`` or ``import`` statement: then those say all that others can take (ECMAScript modules)
     sets_more: bool = False  # ... but for ``module.exports``, ``exports.price`` and ``export = run``
+
+
+#: The name under which a file gives what an import takes that says no name: ``import Card from "./card"``.
+DEFAULT = "default"
 
 
 @dataclass
@@ -67,23 +72,32 @@ class TsFiles:
     _read: dict[str, _File] = field(default_factory=dict)
     _before: dict[str, _File] = field(default_factory=dict)
 
-    def uses(self, path: str, gone: Node, home: str, had_it: frozenset[str] = frozenset()) -> Iterator[tuple[int, Answer]]:
+    def was_the_default(self, gone: Node, before: str) -> bool:
+        """Whether the file of *gone* gave it as its default, as that was *before*."""
+        file = self._read_before(f"{gone.file_path} on the old side", before)
+        said = file.default.child_by_field_name("name") if file.default is not None and file.default.type != "identifier" else file.default
+        return _text(said) == gone.name or file.exports.get(DEFAULT) == ("", gone.name)
+
+    def uses(
+        self, path: str, gone: Node, home: str, had_it: frozenset[str] = frozenset(), *, as_default: bool = False
+    ) -> Iterator[tuple[int, Answer]]:
         """The lines of the file at *path* that use *gone*, which the file *home* lost, or have what took its place. *had_it*: the files that
-        passed the name on and do no more."""
-        name, homes = gone.name, had_it | {home}
+        passed the name on and do no more. *as_default*: it was the default of its file, so an import of a default can have been one of it, and
+        has whatever is the default there now: the same one wrapped, or another."""
+        name, homes, names = gone.name, had_it | {home}, {gone.name, *([DEFAULT] if as_default else [])}
         if not self.reads(path):
             return
         file = self._file(path)
         member = gone.kind == NodeKind.METHOD
         if not member:
             for line, there, specifier in file.named:
-                if there == name:
-                    yield from self._answer(line, self._follow(path, specifier, name, homes))
+                if there in names:
+                    yield from self._answer(line, self._follow(path, specifier, there, homes))
         for local, (specifier, there) in file.imports.items():
-            if there == name and not member:
+            if there in names and not member:
                 for line, on in _lines(file, local):
                     if on is None:
-                        found = self._follow(path, specifier, name, homes)
+                        found = self._follow(path, specifier, there, homes)
                         yield from self._answer(line, "unclear" if found == "broken" and local in file.declared else found)
         for line, on in _lines(file, name):
             if on is not None:
@@ -102,7 +116,7 @@ class TsFiles:
         new = self._file(path) if path in self.files and path == old_path else _File()
         lines = {name: line for line, name, _ in reversed(old.named)}
         for name, (_, there) in old.exports.items():
-            if name != "default" and name not in new.exports and name not in new.given:
+            if name != DEFAULT and name not in new.exports and name not in new.given:
                 yield name, lines.get(there) or min((line for line, _ in _lines(old, there)), default=1)
 
     def named(self, path: str, gone: Node, home: str, before: str) -> dict[int, bool | None]:
@@ -171,7 +185,7 @@ class TsFiles:
                 return "found" if there == "*" else self._follow(target, onward, there, homes, seen)
             return "found" if there in file.declared else None
         if name in file.given:
-            return "found"
+            return "unclear" if name == DEFAULT and _is_nothing_to_call(file) else "found"
         found = [self._follow(target, star, name, homes, seen) for star in file.stars]
         if "found" in found:
             return "found"
@@ -256,12 +270,27 @@ def _declared_anew(file: _File, was: _File, name: str, at: Any) -> bool | None:
     if not there or None in there or not before.isdisjoint(there):
         return None
     called = at.parent.type == "call_expression" and at.parent.child_by_field_name("function") == at
-    return called and all(_is_no_function(each.parent) for each in declared)
+    return called and all(_is_no_function(_value(each)) for each in declared)
 
 
-def _is_no_function(declaration: Any) -> bool:
-    value = declaration.child_by_field_name("value") if declaration.type == "variable_declarator" else None
+def _value(declared: Any) -> Any:
+    return declared.parent.child_by_field_name("value") if declared.parent.type == "variable_declarator" else None
+
+
+def _is_no_function(value: Any) -> bool:
     return value is not None and value.type in _NO_FUNCTION
+
+
+def _is_nothing_to_call(file: _File) -> bool:
+    """What the file gives as its default is a number, a text, a list or an object, or a name of one, or a name that nothing in it gives."""
+    if file.default is None or file.default.type != "identifier":
+        return _is_no_function(file.default)
+    name = _text(file.default)
+    return (
+        name not in file.imports
+        and name not in file.required
+        and all(_is_no_function(_value(each)) for each in file.declared.get(name, ()))
+    )
 
 
 def _declared_as(name: Any) -> tuple[str, str] | None:
@@ -395,7 +424,8 @@ def _read_import(node: Any, specifier: str, out: _File) -> None:
     clause = next((c for c in node.children if c.type == "import_clause"), None)
     for part in clause.children if clause is not None else ():
         if part.type == "identifier":
-            out.imports[_text(part)] = (specifier, "default")
+            out.imports[_text(part)] = (specifier, DEFAULT)
+            out.named.append((part.start_point[0] + 1, DEFAULT, specifier))
         elif part.type == "namespace_import":
             out.imports[_text(part.named_children[-1])] = (specifier, "*")
         elif part.type == "named_imports":
@@ -463,7 +493,8 @@ def _give(name: str, value: Any, out: _File) -> None:
 def _read_export(node: Any, specifier: str, out: _File) -> None:
     """``export { price } from './run'``, ``export * from``, ``export function price``, ``export default``."""
     if any(part.type == "default" for part in node.children):
-        out.given.add("default")
+        out.given.add(DEFAULT)
+        out.default = node.child_by_field_name("value") or node.child_by_field_name("declaration")
     declared = node.child_by_field_name("declaration")
     for part in (
         (declared, *(declared.named_children if declared.type in ("lexical_declaration", "variable_declaration") else ()))
