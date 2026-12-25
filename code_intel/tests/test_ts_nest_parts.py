@@ -78,6 +78,32 @@ def test_the_path_of_the_module(tmp_path: Path, tree: str, more: str, routes: st
     assert _routes(build_graph(tmp_path, _files(_controller(), "", tree, more))) == {f"GET {route}" for route in routes.split()}
 
 
+@pytest.mark.parametrize(
+    ("shop", "route"),
+    [
+        ("const options = { controllers: [Orders] }\n@Module(options)\nexport class Shop {}", "/admin/orders/latest"),
+        # nobody can say which controllers these list, so this one may be under the path of the module, too
+        ("@Module({})\nexport class Shop { static forRoot() { return { module: Shop, controllers: [Orders] } } }", "/orders/latest?"),
+        ("@Module(options())\nexport class Shop {}", "/orders/latest?"),
+        ("const list = made()\n@Module({ controllers: list })\nexport class Shop {}", "/orders/latest?"),
+        ("@Module({ controllers: [...made()] })\nexport class Shop {}", "/orders/latest?"),
+        ("@Module({ ...made() })\nexport class Shop {}", "/orders/latest?"),
+    ],
+)
+def test_a_module_that_says_its_controllers_in_another_way(tmp_path: Path, shop: str, route: str) -> None:
+    files = _files(_controller(), "", "[{ path: 'admin', module: Shop }]")
+    head = f"{FROM}import {{ Orders }} from './orders'\n"
+    assert _routes(build_graph(tmp_path, {**files, "shop.ts": f"{head}{shop}\n"})) == {f"GET {route}"}
+
+
+def test_a_module_in_a_package_of_its_own(tmp_path: Path) -> None:
+    files = _files(_controller(), "", "[{ path: 'admin', module: Shop }]")
+    lib = {f"libs/shop/{name}": files.pop(name) for name in ("shop.ts", "orders.ts")} | {"libs/shop/package.json": '{"name": "shop"}'}
+    files["app.ts"] = files["app.ts"].replace("'./shop'", "'./libs/shop/shop'").replace("'./orders'", "'./libs/shop/orders'")
+    named = {"package.json": PACKAGE["package.json"].replace("{", '{"name": "server", ', 1)}
+    assert _routes(build_graph(tmp_path, {**files, **lib, **named})) == {"GET /admin/orders/latest"}
+
+
 def test_the_request_of_a_page_reaches_the_route_with_all_five_parts(tmp_path: Path) -> None:
     files = _files(_controller(V1), f"app.setGlobalPrefix('api')\n{URI}", "[{ path: 'admin', module: Shop }]")
     page = {"page.ts": "export const load = () => fetch('/api/v1/admin/orders/latest')\n"}
@@ -106,7 +132,7 @@ def test_an_edit_of_what_stands_in_another_file(tmp_path: Path) -> None:
     steps = [
         ("main.ts", files["main.ts"].replace("await app.listen", f"{URI}\nawait app.listen"), "GET /v1/admin/orders/latest"),
         ("app.ts", files["app.ts"].replace("'admin'", "'back'"), "GET /v1/back/orders/latest"),
-        ("shop.ts", files["shop.ts"].replace("controllers: [Orders]", ""), "GET /v1/orders/latest"),
+        ("shop.ts", files["shop.ts"].replace("controllers: [Orders]", ""), "GET /orders/latest?"),
     ]
     for n, (path, text, route) in enumerate(steps):
         repo.write(path, text)

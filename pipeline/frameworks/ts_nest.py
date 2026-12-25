@@ -315,20 +315,39 @@ class NestPlugin(BaseFrameworkPlugin):
             elif one.type != "comment":
                 yield _last(idx, held[0], one)
 
-    def _module_paths(self, ctx: FrameworkCtx) -> tuple[dict[tuple[tuple[str, bool], ClassAt], list[str]], set[tuple[str, bool]]]:
-        """(app, controller) -> the path of each module that lists it, for the apps that give their modules one; and the apps where a part of that
-        cannot be read."""
-        idx, out, modules = ts_index(ctx), defaultdict[tuple[tuple[str, bool], ClassAt], list[str]](list), self._modules(ctx)
+    def _module_paths(self, ctx: FrameworkCtx) -> tuple[dict[tuple[bool, ClassAt], list[str]], set[tuple[str, bool]]]:
+        """(whether a test makes the app, controller) -> the path of each module that lists it, whatever package the module stands in; and the apps
+        where a controller that no list names may have any: ``UsersModule.forRoot()`` gives its own when the code runs."""
+        idx, modules, out = ts_index(ctx), self._modules(ctx), defaultdict[tuple[bool, ClassAt], list[str]](list)
+        given = defaultdict[tuple[bool, ClassAt], list[str]](list)
+        for (_, in_a_test), of_app in modules.items():
+            for module, path in of_app.paths.items():
+                given[in_a_test, module] += [path] if path not in given[in_a_test, module] else []
+        open_apps = {app for app, of_app in modules.items() if of_app.is_open or any(of_app.paths.values())}
         for fp, cls, decs in self._classes(ctx) if modules else ():
-            app = (ctx.ts_package_dir(fp), bool(ctx.loaded_by_tests(fp)))
-            options = next((args[0] for name, args in decs if name == "Module" and args and args[0].type == "object"), None)
-            if options is None or app not in modules:
+            args = next((args for name, args in decs if name == "Module"), None)
+            if not args:
                 continue
-            path = modules[app].paths.get((fp, tsast.txt(cls.child_by_field_name("name"))), ANY if modules[app].is_open else "")
-            for held in self._elements(idx, fp, tsast.object_value(options, "controllers")):
-                if held is not None and (controller := _class_at(idx, *held)) is not None:
-                    out[app, controller].append(path)
-        return out, {app for app, of_app in modules.items() if of_app.is_open}
+            app = (ctx.ts_package_dir(fp), bool(ctx.loaded_by_tests(fp)))
+            own = given.get((app[1], (fp, tsast.txt(cls.child_by_field_name("name")))))
+            paths = own or [ANY if app in modules and modules[app].is_open else ""]
+            for held in self._controllers_of(idx, fp, args[0]):
+                controller = _class_at(idx, *held) if held is not None else None
+                if controller is not None:
+                    out[app[1], controller] += [path for path in paths if path not in out[app[1], controller]]
+                elif own:
+                    open_apps.add(app)
+        return out, open_apps
+
+    def _controllers_of(self, idx: TsIndex, fp: str, options: Any) -> Iterator[tuple[str, Any] | None]:
+        """What ``@Module(options)`` lists; None for what cannot be read."""
+        held = idx.value(fp, options)
+        if held is None or held[1].type != "object":
+            yield None
+        elif (listed := tsast.object_value(held[1], "controllers")) is not None:
+            yield from self._elements(idx, held[0], listed)
+        elif may_have(held[1], "controllers"):
+            yield None
 
     def _classes(self, ctx: FrameworkCtx) -> list[tuple[str, Any, list[tuple[str, list[Any]]]]]:
         """(file, class node, [(decorator name, args)]) for every class in a file that imports NestJS; read once
@@ -398,7 +417,7 @@ class NestPlugin(BaseFrameworkPlugin):
             app = (ctx.ts_package_dir(c.file), bool(ctx.loaded_by_tests(c.file)))
             gprefix, excluded = prefixes.get(app[0], ("", set()))
             versioning = versionings.get(app, _Versioning(in_path=False))
-            of_modules = module_paths.get((app, (c.file, c.name)), [ANY if app in open_apps else ""])
+            of_modules = module_paths.get((app[1], (c.file, c.name)), [ANY if app in open_apps else ""])
             tests = tuple(filter(None, [ctx.test(c.file)]))  # a test's own controller
             for method in c.methods:
                 handler = ctx.symbol(c.file, f"{c.name}.{method.name}")
