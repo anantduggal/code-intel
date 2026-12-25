@@ -1812,6 +1812,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- The tests of `diff-impact` ask once more for a change of a docstring alone and for a removal alone: the answers with no changed code and
+  with no changed symbol.
 - For contributors: `docs/review.md` and record 0181 say that an update starts from the last graph kept where it writes, and that a search ranks
   by the stored vectors alone.
 - For contributors: `docs/review.md` and record 0181 say exactly from which graph a build and a review start, and the test of an update whose last
