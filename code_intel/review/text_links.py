@@ -13,6 +13,7 @@ from typing import Any
 
 from code_intel.review import generated, listed
 from code_intel.review.model import Finding
+from code_intel.review.sources import as_lines
 
 PRIOR = ("info", 0.5)
 KINDS = {"listed-symbol": "string-link", "generated-input-changed": "generated", "generated-hand-edited": "generated"}
@@ -62,7 +63,7 @@ def _flag(view: ContextView, p: listed.Pointer) -> dict[str, Any]:
     severity, confidence = PRIOR
     path, line = _head_anchor(p)
     anchor = Finding(f"text:{p.rule}", severity, confidence, p.title, "", path, line)
-    changed = (view.read(p.side, p.path) or "").splitlines()
+    changed = as_lines(view.read(p.side, p.path) or "")
     return {
         "id": anchor.id,
         "rule": anchor.rule,
@@ -101,7 +102,7 @@ def _head_anchor(p: listed.Pointer) -> tuple[str, int]:
 
 
 def _item(view: ContextView, s: listed.Site) -> dict[str, Any]:
-    lines = (view.read("head", s.path) or "").splitlines()
+    lines = as_lines(view.read("head", s.path) or "")
     code = "" if s.kind == "input" else "\n".join(lines[s.start - 1 : min(s.end, s.start + MAX_CODE - 1)])
     return {
         "kind": s.kind,

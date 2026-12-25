@@ -1,0 +1,2 @@
+In Python, a call of what another call, a fixture or an attribute gives leads to the def or the class that it is, and what that returns has its type.
+The same source has more call links.

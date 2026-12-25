@@ -63,7 +63,8 @@ def test_without_the_graph_lines_have_the_numbers_that_git_gives_them(git_repo, 
     if spec:
         repo.commit("two")
     lines_of = sides(review(repo.path, spec, graphs=False), repo.path)
-    assert lines_of("head", "a.py") == ["x = 1", "\x0c", "y = '\x0c'", "z = 3\rw = 4"]
+    # a lone carriage return is shown as a character: in a terminal it would write the rest of the line over its beginning
+    assert lines_of("head", "a.py") == ["x = 1", "\x0c", "y = '\x0c'", "z = 3␍w = 4"]
     assert (lines_of("base", "a.py"), lines_of("head", "empty.py"), lines_of("head", "gone.py")) == (["x = 1"], [], [])
 
 

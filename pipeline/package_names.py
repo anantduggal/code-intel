@@ -7,7 +7,7 @@ shop.cart; shop.cart.total()`` would look like a read through an outside module.
 Read from setup.py (its ``setup(...)`` call, without running it; a name bound to a string at module level counts as
 that string), setup.cfg and pyproject.toml in the root and in every directory above a Python file: the distribution
 name, ``packages``, ``py_modules``, the keys of ``package_dir``, and Poetry, Flit and Hatch equivalents. Dependencies
-are not read: they name other projects' modules. A file that is not a regular file, is over _MAX_BYTES, or does not
+are not read: they name other projects' modules. A file that is not a regular file, is over 256 KiB, or does not
 parse, or a value of an unexpected type, adds no names: metadata never fails a build.
 """
 
@@ -21,7 +21,6 @@ import glob
 import posixpath
 import re
 import shlex
-import stat
 import tomllib
 from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
@@ -30,7 +29,6 @@ from typing import Any, NamedTuple
 
 from pipeline import repo_files
 
-_MAX_BYTES = 256 * 1024
 #: Between the values of a list in setup.cfg
 _SEPARATORS = re.compile("[,\n]")
 
@@ -53,7 +51,7 @@ def says_the_same(repo_path: Path, py_paths: Iterable[str], reads: repo_files.Re
 
 @repo_files.python_settings
 def _declared(repo_path: Path, py_paths: Iterable[str]) -> frozenset[str]:
-    return names_declared(lambda path: read_small(repo_path, repo_path / path), py_paths)
+    return names_declared(lambda path: repo_files.read_small(repo_path, repo_path / path), py_paths)
 
 
 def names_declared(text: Callable[[str], str], py_paths: Iterable[str]) -> frozenset[str]:
@@ -131,7 +129,7 @@ class ProjectFolders:
         pages). That any other setting names a folder says nothing: it may leave it out."""
         at = self._repo / project
         tools = table(pyproject(self._repo, at), "tool")
-        cfg = _ini(read_small(self._repo, at / "setup.cfg"))
+        cfg = _ini(repo_files.read_small(self._repo, at / "setup.cfg"))
         setuptools, hatch, poetry = table(tools, "setuptools"), table(tools, "hatch", "build"), table(tools, "poetry")
         wheel = {**hatch, **table(hatch, "targets", "wheel")}
         cmake = table(tools, "scikit-build", "wheel").get("packages")
@@ -157,7 +155,7 @@ class ProjectFolders:
                 for package in [_str(p.get("include")).partition("/")[0].removesuffix(".py")]
             ),
             *(line.partition("=")[::2] for line in _SEPARATORS.split(cfg.get("options", "package_dir", fallback=""))),
-            *_setup_folders(read_small(self._repo, at / "setup.py")),
+            *_setup_folders(repo_files.read_small(self._repo, at / "setup.py")),
         ]
         found = {_placed("", folder) for folder in folders} | {_placed(_str(name), _str(folder)) for name, folder in placed}
         return frozenset(found - {""})
@@ -166,15 +164,15 @@ class ProjectFolders:
         """What a setting of pytest holds, from the first file that has settings for pytest: it reads no other. None: no file has any."""
         for file in ("pytest.toml", ".pytest.toml"):
             if repo_files.is_file(self._repo, at / file):
-                return _strs(table(_toml(read_small(self._repo, at / file)), "pytest").get(name))
+                return _strs(table(_toml(repo_files.read_small(self._repo, at / file)), "pytest").get(name))
         for file in ("pytest.ini", ".pytest.ini"):
             if repo_files.is_file(self._repo, at / file):
-                return _words(_ini(read_small(self._repo, at / file)).get("pytest", name, fallback=""))
+                return _words(_ini(repo_files.read_small(self._repo, at / file)).get("pytest", name, fallback=""))
         if "pytest" in tools:
             native = table(tools, "pytest")
             given = table(native, "ini_options").get(name, native.get(name))
             return _strs(given) or _words(_str(given))
-        tox = _ini(read_small(self._repo, at / "tox.ini"))
+        tox = _ini(repo_files.read_small(self._repo, at / "tox.ini"))
         parser, section = (tox, "pytest") if tox.has_section("pytest") else (cfg, "tool:pytest")
         return _words(parser.get(section, name, fallback="")) if parser.has_section(section) else None
 
@@ -207,7 +205,7 @@ class ProjectFolders:
     def read_tests(self, project: str) -> frozenset[str]:
         """The project's settings for pytest that say what a test is, each with one of its words; empty when it has none for pytest."""
         at = self._repo / project
-        tools, cfg = table(pyproject(self._repo, at), "tool"), _ini(read_small(self._repo, at / "setup.cfg"))
+        tools, cfg = table(pyproject(self._repo, at), "tool"), _ini(repo_files.read_small(self._repo, at / "setup.cfg"))
         said = {name: self._pytest_setting(at, tools, cfg, name) for name in _TEST_SETTINGS}
         said["testpaths"] = _places(at, said["testpaths"])
         return frozenset(f"{name}={word}" for name, words in said.items() if words is not None for word in (words or ("",)))
@@ -325,23 +323,10 @@ def _ini(text: str) -> configparser.ConfigParser:
     return parser
 
 
-def read_small(root: Path, path: Path) -> str:
-    """The text of a regular file of at most _MAX_BYTES; "" for anything else (missing, a FIFO, a link, a huge file)."""
-    if not repo_files.is_file(root, path):  # noted, also when it is missing
-        return ""
-    try:
-        st = path.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BYTES:
-            return ""
-        return repo_files.read_as_noted(path).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
 def pyproject(root: Path, project_dir: Path) -> dict[str, Any]:
     """The parsed ``pyproject.toml`` of *project_dir*; {} when it is missing, unreadable or not valid TOML. Read its
     values with ``table``: a broken file may hold any type anywhere."""
-    return _toml(read_small(root, project_dir / "pyproject.toml"))
+    return _toml(repo_files.read_small(root, project_dir / "pyproject.toml"))
 
 
 def _toml(text: str) -> dict[str, Any]:
