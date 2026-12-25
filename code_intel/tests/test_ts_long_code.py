@@ -40,6 +40,9 @@ LONG = {
         "]\nexport function f() { for (const b of a) b.go() }",
     ),
     "a call with many arguments": ("function f(...x) {}\nf(", "  {{ id: {i} }},", ")"),
+    "a call with texts and functions": ("function f(x) {}\nf({", "  t{i}: 'text {i}', f{i}: (x) => f(x),", "})"),
+    "a call with one text and functions": ("function f(x) {}\nf({ name: 'x',", "  f{i}: (x) => f(x),", "})"),
+    "a call with objects, each with a function": ("function f(...x) {}\nf(", "  {{ name: 'x{i}', run: (x) => f(x) }},", ")"),
     "calls in a file": ("function f(x) { return x }", "f({i})\nexport const a{i} = f({i})", ""),
     "statements in a function": ("function f(x) { return x }\nexport function g() {", "  const a{i} = f({i})", "}"),
     "a variable that is set again": (
