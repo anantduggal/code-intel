@@ -98,3 +98,16 @@ def test_beside_another_class_the_bound_is_possible_all_the_same(tmp_path, ret):
     lib = LIB.replace("import Any, Generic, TypeVar", "import Any, Generic, TypeVar, Union") + f"def either_of(x: _S) -> {ret}: ...\n"
     code = "from lib import Session, either_of\n\n\ndef user():\n    either_of(Session()).query()\n"
     assert ("Session.query", 0.6) in _calls(build_python_graph(tmp_path, {"lib.py": lib, "app.py": code}))
+
+
+@pytest.mark.parametrize("use", ["client.request('x').read()", "r = client.get() if x else client.request('x')\n    r.read()"])
+def test_a_name_with_two_imports_in_a_result_and_a_parameter(tmp_path, use):
+    """Starlette's ``TestClient``, with ``httpx`` or ``httpx2``."""
+    code = (
+        "try:\n    import httpx2 as httpx\nexcept ImportError:\n    import httpx\n\n\n"
+        "class Client(httpx.Client):\n    def request(self, url: httpx.URL) -> httpx.Response: ...\n\n"
+        "    def get(self) -> httpx.Response: ...\n\n\n"
+        f"def user(client: Client, x):\n    {use}\n"
+    )
+    graph = build_python_graph(tmp_path, {"app.py": code})
+    assert "Client.request" in {e.target_id.split(":")[1] for e in graph.get_edges(edge_type=EdgeType.CALLS)}

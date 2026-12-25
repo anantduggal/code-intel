@@ -6025,7 +6025,9 @@ class _ClassResolver:
         self._doubt_what_wraps(fn)
         if fn.id not in self._return_types:
             ret: str = (fn.metadata or {}).get("return_type") or ""
-            for name in self._said_by_an_argument(fn, ret):
+            # What is kept here asks nothing of the run that comes by first: a name that two imports bind (``httpx.Response``) may be either.
+            said, _ = self.ways.answers(lambda ret=ret: self._said_by_an_argument(fn, ret))
+            for name in sorted(set(itertools.chain.from_iterable(said))):
                 ret = re.sub(rf"(?<![\w.]){name}\b", "typing.Any", ret)
             self._return_types[fn.id] = self.own_imports.placed(names_in_full(self.graph, ret, fn), fn, inside=False) if ret else None
         return self._return_types[fn.id]
