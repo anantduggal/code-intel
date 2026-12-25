@@ -234,7 +234,8 @@ def test_in_rust_the_dot_says_whether_it_is_a_field_or_a_method():
     fields = ["x.nn;", "x.nn = 2;", "match x.nn { _ => 1 };", "(x.nn)(1);", "f(x.nn);", "x.nn?;"]
     called = ["x.nn();", "x.nn::<u8>();", "x\n.nn();", "f(x.nn());", "x.nn()?.b;"]
     for what, lines in (("field", fields), ("called", called)):
-        assert [set().union(*does("a.rs", f"fn f() {{ {line} }}", "nn").values()) for line in lines] == [{what}] * len(lines)
+        said = [does("a.rs", f"fn f() {{ {line} }}", "nn") or {} for line in lines]
+        assert [set().union(*each.values()) for each in said] == [{what}] * len(lines)
     assert does("a.rs", "fn f() { let nn = x; nn.a(); }", "nn") == {1: {"bound", "read"}}  # what stands before the dot
 
 
