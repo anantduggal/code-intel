@@ -28,6 +28,7 @@ from mcp.types import CallToolResult
 from code_intel.advanced.overview import suggestions
 from code_intel.db import GraphStore, among
 from code_intel.mcp.envelope import Status, tool_error
+from code_intel.mcp.formatting import MAY_BE_LOADED, files_not_imported_heading
 from code_intel.mcp.hints import dead_code_hints
 from pipeline import test_paths
 from pipeline.languages.of_file import LANGUAGE
@@ -53,10 +54,13 @@ LANGUAGES = frozenset(LANGUAGE_OF_SUFFIX.values())
 LEGACY_SCOPE: dict[str, frozenset[str] | None] = {
     "be": frozenset({"python"}), "fe": frozenset({"typescript", "javascript"}), "cross": None,
 }
-KINDS = {"function": "Function", "method": "Method", "class": "Class", "constant": "Constant", "import": "Import"}
+KINDS = {"function": "Function", "method": "Method", "class": "Class", "constant": "Constant", "component": "Component",
+         "hook": "Hook", "import": "Import"}
 INCLUDE_TAGS = frozenset({"confirmed", "possibly_dead", "all"})
 #: The ``dead_detail`` of a dead symbol that only dead code refers to: the unreachable tier.
 UNREACHABLE_DETAIL = "orphaned_chain"
+#: That of a possibly dead one in a file whose code no import names.
+FILE_NOT_IMPORTED = "file_not_imported"
 DEFAULT_LIMIT = 30
 #: Listing budget in characters (~1.5k tokens): enough for 30 symbols with evidence; the rest is summarised.
 CHAR_BUDGET = 6000
@@ -200,7 +204,7 @@ def dead_code_data(
     confirmed, unreachable, possibly = _tiers(syms)
     return {
         "path": path or "", "languages": sorted(langs) if langs else [], "confirmed": confirmed,
-        "unreachable": unreachable, "possibly": possibly,
+        "unreachable": unreachable, "possibly": possibly, "files_not_imported": _files_not_imported(possibly),
         "counts": {"confirmed": len(confirmed), "unreachable": len(unreachable), "possibly": len(possibly),
                    "hidden_test_symbols": hidden_tests, "files": len({s["file_path"] for s in confirmed})},
     }
@@ -245,6 +249,15 @@ def _tiers(syms: list[dict[str, Any]]) -> Tiers:
     unreachable = sorted((s for s in dead if s.get("dead_detail") == UNREACHABLE_DETAIL), key=_listing_order)
     possibly = sorted(({**s, "status": s["dead_status"]} for s in syms if s["dead_status"] != "dead"), key=_listing_order)
     return confirmed, unreachable, possibly
+
+
+def _files_not_imported(possibly: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The TypeScript and JavaScript files whose code no import names, tests aside, each with its exports of which no use is seen."""
+    exports: dict[str, list[str]] = defaultdict(list)
+    for symbol in possibly:
+        if symbol.get("dead_detail") == FILE_NOT_IMPORTED and symbol["kind"] != "Method":  # its class stands there
+            exports[symbol["file_path"]].append(symbol["name"])
+    return [{"file_path": path, "exports": names} for path, names in sorted(exports.items())]
 
 
 def _listing_order(sym: dict[str, Any]) -> tuple[str, int, str]:
@@ -377,6 +390,11 @@ def _title(data: dict[str, Any], path: str | None, kind: str | list[str] | None)
 def _tier_lines(data: dict[str, Any], limit: int, show_possibly: bool) -> list[str]:
     possibly = data["possibly"]
     out = _dead_tier_lines(data["confirmed"], data["unreachable"], limit)
+    if files := data["files_not_imported"]:
+        out += [f"## {files_not_imported_heading(len(files))}", f"_{MAY_BE_LOADED}_", ""]
+        out += [f"- {file['file_path']}: {', '.join(file['exports'])}" for file in files[:limit]]
+        out += [f"... {len(files) - limit} more: narrow with path= or raise limit=."] if len(files) > limit else []
+        out.append("")
     if show_possibly:
         out += _listing("Possibly dead", possibly, limit, CHAR_BUDGET).lines if possibly else ["## Possibly dead (0)\n"]
     elif possibly:

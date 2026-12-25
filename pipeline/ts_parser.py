@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import functools
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -271,7 +271,13 @@ def parse_ts_repo(
         own: dict[str, bool] = {}
         for sym_node in symbol_nodes:
             own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
-        facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
+        kinds: dict[str, set[str]] = defaultdict(set)
+        for sym_node in symbol_nodes:
+            kinds[sym_node.name].add(sym_node.kind)
+        if parsed.code is not None:  # to whoever imports the file it is its component
+            node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
+        reads, idle = names_read(tree, source, own, found, kinds)
+        facts = {"name_reads": reads, IDLE_LINES: idle, "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
         for field in _of_a_program(file_path, fields_of(tree, file_path, symbol_nodes, typed=parsed.typed)):
@@ -335,10 +341,40 @@ def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) 
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
+    if any(_default_of(child) is not None for child in tree.root_node.children):
+        node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
     node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source)}
     imports = _extract_imports(tree, source, found)
     if imports:
         node.metadata["imports"] = imports
+
+
+#: On a File that has a default export
+GIVES_DEFAULT = "gives_default"
+#: On a File: name of a definition -> the lines where it stands and uses nothing (`names_read`)
+IDLE_LINES = "idle_lines"
+#: On the default export of a file that is exported by its name as well: ``export function Card() {}`` and ``export default Card``
+NAMED_TOO = "named_too"
+
+
+def _default_of(statement: SyntaxNode) -> SyntaxNode | None:
+    """What a statement of a module gives as its default: the name in ``export default Card``, ``export { Card as default }``, ``export = Card``
+    and ``module.exports = Card``, else what stands there, as in ``export default memo(Card)``."""
+    if statement.type == "expression_statement":
+        value, is_whole = statement.named_child(0), False
+        while value is not None and value.type == "assignment_expression":  # ``exports = module.exports = Card``
+            is_whole |= _node_text(value.child_by_field_name("left")) == "module.exports"
+            value = value.child_by_field_name("right")
+        return value if is_whole and value is not None and value.type == "identifier" else None
+    if statement.type != "export_statement":
+        return None
+    if any(c.type in ("default", "=") for c in statement.children):
+        return unwrap_expression(statement.child_by_field_name("value") or statement.named_child(0)) or statement
+    for one in (s for c in statement.children if c.type == "export_clause" for s in c.named_children if s.type == "export_specifier"):
+        name, alias = one.child_by_field_name("name"), one.child_by_field_name("alias")
+        if name is not None and (alias or name).text == b"default":
+            return name if alias is not None else one
+    return None
 
 
 def _extract_ts_symbols(
@@ -423,18 +459,23 @@ def _extract_ts_symbols(
             edges.extend(lexical_edges)
 
     named = _exported_by_name(tree.root_node)
+    defaults = {_node_text(one) for one in map(_default_of, tree.root_node.children) if one is not None and one.type == "identifier"}
     for node in nodes:
-        if node.name in named and node.kind != NodeKind.METHOD:
-            node.metadata = {**(node.metadata or {}), "exported": True}
+        if node.name in named | defaults and node.kind != NodeKind.METHOD:
+            marks = node.metadata or {}
+            by_name = node.name in named or (marks["exported"] and not marks["default_export"])
+            is_default = node.name in defaults or marks["default_export"]
+            node.metadata = {**marks, "exported": True, "default_export": is_default, **({NAMED_TOO: True} if by_name and is_default else {})}
     _add_nested_symbols((found or found_in(tree)).get("definition", ()), source, file_path, file_node_id, nodes, edges)
     return nodes, edges
 
 
 def _exported_by_name(root: Any) -> set[str]:
-    """The names of the file in its lines ``export { quote, total as sum }``."""
+    """The names of the file in its lines ``export { quote, total as sum }``; what one gives as the default is told by `_default_of`."""
     lines = (child for child in root.children if child.type == "export_statement" and child.child_by_field_name("source") is None)
     clauses = (clause for line in lines for clause in line.named_children if clause.type == "export_clause")
-    return {_node_text(spec.child_by_field_name("name")) for clause in clauses for spec in clause.named_children if spec.type == "export_specifier"}
+    specs = (spec for clause in clauses for spec in clause.named_children if spec.type == "export_specifier")
+    return {_node_text(s.child_by_field_name("name")) for s in specs if (a := s.child_by_field_name("alias")) is None or a.text != b"default"}
 
 
 _NESTED = """[

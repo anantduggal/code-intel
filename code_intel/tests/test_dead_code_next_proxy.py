@@ -94,9 +94,10 @@ PLACES = {
 }
 
 
-def _dead_in(graph: KnowledgeGraph) -> set[str]:
+def _unused_in(graph: KnowledgeGraph) -> set[str]:
+    """What is not in use for sure: an export of a file that no code imports is suspected, not dead."""
     judged = [n for n in graph.iter_nodes() if n.kind in (NodeKind.FUNCTION, NodeKind.CONSTANT)]
-    return {n.name for n in judged if (n.metadata or {}).get("dead_status") == "dead"}
+    return {n.name for n in judged if (n.metadata or {}).get("dead_status") != "alive"}
 
 
 def _dead(tmp_path: Path, files: dict[str, str]) -> set[str]:
@@ -104,7 +105,7 @@ def _dead(tmp_path: Path, files: dict[str, str]) -> set[str]:
     for path, text in files.items():
         repo.write(path, text)
     repo.commit("base")
-    return _dead_in(build_graph(repo.path, sorted(files)))
+    return _unused_in(build_graph(repo.path, sorted(files)))
 
 
 @pytest.mark.parametrize("name", PLACES)
@@ -149,5 +150,5 @@ def test_an_update_sees_a_new_dockerfile(tmp_path: Path, dockerfile: str) -> Non
         repo.commit("change")
         done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *more])
         assert done.exit_code == 0, done.output
-        said.append(_dead_in(load(tmp_path / "out" / "graph.db")))
+        said.append(_unused_in(load(tmp_path / "out" / "graph.db")))
     assert said == [{"spare", "proxy", "config"}, {"spare"}]

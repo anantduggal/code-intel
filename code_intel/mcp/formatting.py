@@ -112,6 +112,17 @@ def stable_key(sym: dict) -> tuple:
     )
 
 
+#: Said of the files whose code no import names in every answer about dead code, since a forgotten one is worth finding: what is known, and what is not
+MAY_BE_LOADED = (
+    "As far as is known: a framework or a tool may load them by their place, a page, a computed path or an alias of a bundler may name them; "
+    "one that nothing or only a test loads is unused as a whole."
+)
+
+
+def files_not_imported_heading(count: int) -> str:
+    return f"{count} file{'s' if count != 1 else ''} whose code no other TS, JS, Vue or Svelte file imports, tests aside"
+
+
 def field_places(entry: Mapping[str, Any], *kinds: str) -> list[str]:
     """Where a changed field (an entry of ``pr.fields.changed_fields``) is set, read or only named: the places of these *kinds*
     (``set_at``, ``read_at``, ``named_at``), or all."""

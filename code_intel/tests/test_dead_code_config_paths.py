@@ -31,6 +31,7 @@ def _package(**fields: object) -> str:
 
 WORKFLOW, STEPS_OF = ".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n"
 MAY_BE = "perhaps_loaded"  # listed as possibly dead, with the line that names it
+NOT_NAMED = "file_not_imported"  # what is said of a file that nothing names
 USED = {
     "ormconfig.json": {"ormconfig.json": '{"type": "postgres", "migrations": ["src/migrations/*.ts"]}\n', "src/migrations/one.ts": STEPS},
     "a field of package.json": {"package.json": _package(jest={"globalSetup": "./config/setup.ts"}), "config/setup.ts": SETUP},
@@ -183,7 +184,7 @@ IN_USE = {
 def test_what_a_configuration_names_may_be_in_use(tmp_path: Path, form: str) -> None:
     found = _verdicts(build_graph(tmp_path, {"package.json": _package(), **MAIN, **IN_USE, **USED[form]}))
     assert found.pop("b")[0] == "alive"
-    assert found.pop("forgotten")[0] == "confirmed"
+    assert found.pop("forgotten")[0] == NOT_NAMED
     assert found and {status for status, _ in found.values()} == {MAY_BE}
     said = next(name for name in USED[form] if not name.endswith(".ts"))
     assert all(f"is named in {said}:" in reason for _, reason in found.values())
@@ -192,7 +193,7 @@ def test_what_a_configuration_names_may_be_in_use(tmp_path: Path, form: str) -> 
 @pytest.mark.parametrize("form", UNUSED)
 def test_a_file_that_is_only_listed_is_not(tmp_path: Path, form: str) -> None:
     found = _verdicts(build_graph(tmp_path, {"package.json": _package(), **MAIN, "config/setup.ts": SETUP, **UNUSED[form]}))
-    assert found["setup"][0] == found["forgotten"][0] == "confirmed"
+    assert found["setup"][0] == found["forgotten"][0] == NOT_NAMED
 
 
 def test_a_glob_over_all_sources_keeps_nothing(tmp_path: Path) -> None:
@@ -203,7 +204,7 @@ def test_a_glob_over_all_sources_keeps_nothing(tmp_path: Path) -> None:
     }
     found = _verdicts(build_graph(tmp_path, {"package.json": _package(scripts={"lint": "eslint 'src/**/*.ts'"}), **sources}))
     assert (found["used"][0], found["spare"][0]) == ("alive", "confirmed")
-    assert found["forgotten"][0] == "confirmed"
+    assert found["forgotten"][0] == NOT_NAMED
 
 
 def test_an_update_sees_the_line_come_and_go(tmp_path: Path) -> None:
@@ -217,13 +218,13 @@ def test_an_update_sees_the_line_come_and_go(tmp_path: Path) -> None:
     for path, text in {"package.json": _package(), **MAIN, "config/setup.ts": SETUP}.items():
         repo.write(path, text)
     repo.commit("base")
-    assert built() == "confirmed"
+    assert built() == NOT_NAMED
     repo.write("jest.config.json", '{"globalSetup": "./config/setup.ts"}\n')
     repo.commit("named")
     assert built("--incremental") == MAY_BE
     repo.write("jest.config.json", "{}\n")
     repo.commit("no more")
-    assert built("--incremental") == "confirmed"
+    assert built("--incremental") == NOT_NAMED
 
 
 PAGE = "export default function Home() { return <main /> }\nexport function generateMetadata() { return {} }\n"
@@ -257,12 +258,12 @@ def test_a_frontend_in_a_repository_of_its_own(tmp_path: Path) -> None:
 
     first = built()
     assert first["setup"][0] == MAY_BE and "is named in frontend/jest.config.json:" in first["setup"][1]
-    assert first["spare"][0] == first["forgotten"][0] == "confirmed"
+    assert first["spare"][0] == first["forgotten"][0] == NOT_NAMED
     assert first["generateMetadata"][0] == "alive"
     web.write("jest.config.json", "{}\n")
     web.commit("no more")
     then = built("--incremental")
-    assert then["setup"][0] == "confirmed"
+    assert then["setup"][0] == NOT_NAMED
     assert then["generateMetadata"] == first["generateMetadata"]
 
 

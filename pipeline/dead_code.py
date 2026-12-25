@@ -29,8 +29,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
-from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, USED_ON_VALUE, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, RUNS, USED_ON_VALUE, EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.agent_guides import folder_purposes
@@ -39,6 +39,7 @@ from pipeline.handed_over import handed_over, is_module
 from pipeline.languages.of_file import is_python
 from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
+from pipeline.languages.ts_outside import named_in_pages, offered_to_others
 from pipeline.launchers import launched_modules
 from pipeline.module_effects import ModuleEffects
 from pipeline.overrides import override_roots
@@ -48,6 +49,7 @@ from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
 from pipeline.test_paths import is_test_path, is_test_place
 from pipeline.ts_file_walker import is_ts
+from pipeline.ts_parser import IDLE_LINES
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
 
@@ -80,7 +82,8 @@ class DeadCodeReport:
 # Symbol kinds targeted by dead code detection
 # ---------------------------------------------------------------------------
 
-_SYMBOL_KINDS: frozenset[NodeKind] = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT})
+_FUNCTIONS = frozenset({NodeKind.FUNCTION, NodeKind.COMPONENT, NodeKind.HOOK})  # the latter two are React's
+_SYMBOL_KINDS: frozenset[NodeKind] = _FUNCTIONS | {NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT}
 
 # Regex for deprecated decorator
 _DEPRECATED_RE: re.Pattern[str] = re.compile(r"@deprecated")
@@ -729,7 +732,7 @@ def _name_read_demotions(
     # Module-level reads always count: `HANDLERS = {"x": handler}` is how registries are built, read dynamically.
     spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
     for sid, sym in symbol_by_id.items():
-        if sym.start_line and sym.kind in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
+        if sym.start_line and sym.kind in _FUNCTIONS | {NodeKind.METHOD, NodeKind.CLASS}:
             spans[sym.file_path].append((sym.start_line, sym.end_line or sym.start_line, sid))
     class_of: dict[str, str] = {}
     for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
@@ -1855,8 +1858,9 @@ def _is_dispatch(edge: Edge) -> bool:
 
 
 def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
-    """CALLS edges that are uses as they stand: all but dispatch, whose users _implied_uses names instead."""
-    return [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if not _is_dispatch(e)]
+    """The edges whose source runs its target (a tag and a hook, too) that are uses as they stand: all but dispatch, whose users
+    _implied_uses names instead."""
+    return [e for kind in RUNS for e in graph.get_edges(edge_type=kind) if not _is_dispatch(e)]
 
 
 def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
@@ -1883,7 +1887,7 @@ def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
     """
     unread = _unread_nested_lines(graph)
     return [(owner, n.id, 1.0) for n in graph.iter_nodes()
-            if n.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and (owner := (n.metadata or {}).get("nested_in"))
+            if n.kind in _FUNCTIONS | {NodeKind.CLASS} and (owner := (n.metadata or {}).get("nested_in"))
             and n.start_line not in unread.get(n.file_path, ())]
 
 
@@ -2015,11 +2019,16 @@ def detect_dead_code(
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)
     file_ids = {node.file_path: node.id for node in files}
+    idle = {(n.file_path, name): set(lines) for n in files for name, lines in (n.metadata or {}).get(IDLE_LINES, {}).items()}
     # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
     for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
-        used = symbol_by_id.get(edge.target_id) if edge.type == EdgeType.REFERENCES else None
+        target = symbol_by_id.get(edge.target_id)
+        if target is not None and (lines := idle.get((target.file_path, target.name))) and edge.source_id.startswith(f"{target.file_path}:"):
+            if set() < {place[0] for place in places_of(edge.metadata)} <= lines:
+                continue  # ``export default Card``, ``Card.displayName = "Card"``
+        used = target if edge.type == EdgeType.REFERENCES else None
         if used is not None and used.kind == NodeKind.CONSTANT and is_python(used):
             continue  # the name-read rule judges it, by every read of its name, also where no link can say whose it is
         user, source = symbol_by_id.get(edge.source_id) if edge.type == EdgeType.REFERENCES else None, edge.source_id
@@ -2120,6 +2129,7 @@ def detect_dead_code(
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks). Computed
     # first: a class a plug-in claims is left to it by the override rule, but overrides keep their place as reasons.
     framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id, roots)
+    not_imported, offered = offered_to_others(graph, [mount for mount, _ in roots])
     overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
     for nid, reason in overrides.items():
         if is_python(symbol_by_id[nid]):
@@ -2189,7 +2199,11 @@ def detect_dead_code(
     found = dead_without(alive_reasons | unsure)
     # 5c. No use is seen, but a load by an unknown path may mean it, or there may be a use that nothing here shows, or a symbol like that uses
     # it: at most suspected
-    perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
+    in_pages = named_in_pages((n for nid in found.candidates if is_ts(n := symbol_by_id[nid])), roots)
+    # dead_detail -> symbol -> reason; the first that has a symbol knows most of it
+    perhaps = {"perhaps_loaded": perhaps_loaded, "named_in_page": in_pages, "file_not_imported": not_imported, "offered": offered}
+    detail_of = {nid: detail for detail, those in reversed(perhaps.items()) for nid in those if nid in found.candidates}
+    perhaps_loaded = {nid: perhaps[detail][nid] for nid, detail in detail_of.items()}
     others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
     # a Rust call on a value of unknown type (rust_unplaced.py)
     unplaced = {nid: reason for nid, node in others.items() if isinstance(reason := (node.metadata or {}).get("dead_code_unplaced"), str)}
@@ -2199,7 +2213,7 @@ def detect_dead_code(
         for nid in sorted(before - found.candidates - in_doubt.keys()):
             user = next((symbol_by_id[c] for c in sorted(callers_of.get(nid, ())) if c in in_doubt), None)
             of = f"by {user.name} ({user.file_path}:{user.start_line})" if user is not None else "in code"
-            unseen[nid] = f"it is used only {of} that may be in use, though nothing shows it"
+            unseen[nid] = f"it is used {of} that may be in use, though nothing shows it"
     dead_candidates, scc_dead, name_read_gaps, read_notes, read_in_dead, in_live_text = found
 
     # 6. Suspected detection
@@ -2262,7 +2276,7 @@ def detect_dead_code(
             # Determine suspected dead_detail
             reason_text = suspected[nid]
             if nid in perhaps_loaded:
-                node.metadata["dead_detail"] = "perhaps_loaded"
+                node.metadata["dead_detail"] = detail_of[nid]
             elif reason_text == unsure.get(nid):
                 node.metadata["dead_detail"] = "given_to_macro"
             elif "test" in reason_text:

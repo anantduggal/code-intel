@@ -1,0 +1,6 @@
+The graph says of React components and hooks, too, whether they are dead (dead_status). What a TypeScript or JavaScript file exports that no
+code imports is suspected (dead_detail file_not_imported), and so is what a file offers and no code takes (offered) and what a page that is no
+source file names (named_in_page). A load by an unknown path is no reason of its own any more (perhaps_loaded). A File with a default export has
+gives_default. export default Card on a line of its own marks Card as exported and default_export, as in one line; named_too where it is
+exported by its name as well. That line and Card.displayName = .. are no read of the name; the File has these lines, name by name, as
+idle_lines. What a file passes on (export * from) is in use as its own exports are, when a package or a setting names that file.
