@@ -262,6 +262,7 @@ def test_the_places_in_the_class_itself_are_told_apart(db, node):
         impact["inside_itself"]
     )
     unexplained = {tuple(at) for answer in (impact["lines_without_a_link"],) for lines in answer.values() for at in lines}
+    unexplained |= {(one["file_path"], one["line"]) for one in callers["lines_without_a_link"]}
     assert unexplained.isdisjoint(places)
     texts = {"callers": _said(db, "callers", node)}
     with GraphStore(db) as store:

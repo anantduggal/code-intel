@@ -61,6 +61,11 @@ was printed at `COLUMNS=120`. Piped output is 160 columns wide unless `COLUMNS` 
 
         def receipt(self):
             return format_price(self.total())
+
+        def __add__(self, other):
+            both = Cart()
+            both.items = self.items + other.items
+            return both
     ```
 
     ```python title="shop/checkout.py"
@@ -112,12 +117,27 @@ no more. A use under another name is not in the text.
 
 Where a class builds one of its own (`Node(..)` in a method of `Node`, `cls(..)`, `new this.constructor(..)`, `Leaf{..}`,
 `Self::new(..)`), a line above the tables says so. These places are no callers and in no number, but who changes how the class
-is built has to change them, too. `--json` has the members and their places under `own_uses`, and `impact` the places in its line "Inside itself":
+is built has to change them, too. `--json` has the members and their places under `own_uses`, and `impact` the places in its line "Inside itself".
+Here `Cart.__add__` builds the cart that it gives, in line 18:
 
 ```console
-$ code-intel callers _IncludedRouter
-Callers of Class fastapi.routing:_IncludedRouter  fastapi/routing.py:1722
-In the class itself: 2 lines, 1753, 1787
+$ code-intel callers Cart
+Callers of Class shop.cart:Cart  shop/cart.py:4
+In the class itself: 1 line, 18
+2 callers
+caller       ┃ kind     ┃ where                ┃ at      ┃ via   ┃ conf
+━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━╇━━━━━
+quick_buy    │ Function │ shop/checkout.py:4   │ 5, 6, 7 │ CALLS │ 1.00
+test_receipt │ Function │ tests/test_cart.py:4 │ 5, 6, 7 │ CALLS │ 1.00
+
+2 refer to it in other ways
+symbol       ┃ kind ┃ where              ┃ at ┃ via     ┃ conf
+━━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━━━╇━━━━━
+checkout.py  │ File │ shop/checkout.py   │ 1  │ IMPORTS │ 0.90
+test_cart.py │ File │ tests/test_cart.py │ 1  │ IMPORTS │ 0.90
+
+Every line in the project's files that names `Cart`, as they are now, is above or counted here: a text search finds no
+more. A use under another name is not in the text.
 ```
 
 `impact` follows dependents to the end: who calls a caller, and who calls that one. `--depth` stops it earlier. The
