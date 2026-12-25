@@ -355,6 +355,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Go file of another module that has a declaration above its imports does not end the build.** Go refuses such a file, but it can lie in
+  `vendor`. The project around it is built.
 - **The routes of a Fastify server with a type provider are found.** `app.withTypeProvider<Zod>().get("/orders", …)`, also where the app gets it when
   it is made, a chain behind `register` or another route, and a plug-in that is declared as `FastifyPluginAsync` had no route: `callers` and `impact`
   of a handler did not name it, and no request led there.
