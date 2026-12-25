@@ -20,7 +20,8 @@ from code_intel.review.wording import COMMENTS, python_says, says
 from pipeline.languages import go, rust
 from pipeline.languages.engine import Grammar
 from pipeline.languages.of_file import as_text_says
-from pipeline.ts_parser import _TS_EXTENSIONS, _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
 
 _PYTHON = Language(tree_sitter_python.language())
 #: The nodes that declare one or more fields, each under its ``name``. An enum's member is one too: code reads it by name.

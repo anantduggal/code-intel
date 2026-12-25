@@ -1,0 +1,1 @@
+A Rust name that several uses, globs or mods give under a cfg leads to each thing that it means.

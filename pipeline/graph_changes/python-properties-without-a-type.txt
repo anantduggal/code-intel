@@ -1,0 +1,1 @@
+A property without a written type has the type of what its body returns, so calls on it have links.

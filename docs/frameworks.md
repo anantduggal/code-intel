@@ -67,6 +67,7 @@ counts only when it resolves outside the repository, so a project's own `BaseCom
 | `nestjs` | `@Controller` classes and their `@Get` / `@Post` / ... / `@All` / `@Sse` methods. Paths are literals, constants or string enum members, here or imported. The app's `setGlobalPrefix`, with its `exclude` list, applies to the controllers under the same nearest `package.json` | Providers, controllers, modules, resolvers, gateways and filters; their decorated methods (schedules, events, message patterns, GraphQL fields) the lifecycle and interface methods Nest calls (`onModuleInit`, `canActivate`, ...), and their constructors, which Nest's injector calls |
 | `nextjs` | Pages router (`pages/`, `pages/api/` serves any method) and app router (`page` serves GET, `route` serves the verbs it exports). Route groups, parallel-route slots, private folders and intercepting routes add no path. An app counts when its directory has a `next.config.*` or a `next` dependency | Page and route exports, `getServerSideProps` / `generateMetadata` and the other data and metadata exports, `middleware`, `instrumentation`, `"use server"` actions |
 | `storybook` | none | Exports of the story files that `stories` in `.storybook/main.*` names, and of the settings files in `.storybook/` |
+| `settings` | none | Definitions whose path stands in a settings file, a launch script, a Dockerfile or a `setup.py`: `shop.cli:main`, `./src/agent.ts:graph`, and, as a whole value, `src/orders.create` or `shop.log.Formatter` |
 | `config` | Route decorators from `.code-intel.toml` | Decorators and names from `.code-intel.toml` |
 
 You can configure your own conventions in `.code-intel.toml`. With no config the `config` plug-in adds nothing.
@@ -111,6 +112,11 @@ Each plug-in's time is logged under `pipeline.frameworks.stage`. A failing plug-
 fails the build. To write a plug-in, subclass `BaseFrameworkPlugin` (`pipeline/frameworks/base.py`) and register
 it in `_builtins()` (`pipeline/frameworks/__init__.py`), or ship it under the `code_intel.frameworks` entry-point
 group (see `CONTRIBUTING.md`).
+
+Every update looks for routes in every file, since a prefix set in one moves the routes of another. So a plug-in for Python
+reads a file through `ctx.note(path, reader)`: the reader gets that one file (`pipeline/frameworks/pynotes.py`) and returns plain
+data, which is kept until the file changes. What needs another file is worked out from these notes each time. A reader that reads something
+else than before finds its old notes in the graphs that are there: give it another name, or build once in full.
 
 ## API calls across the stack
 

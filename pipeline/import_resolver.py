@@ -1268,7 +1268,7 @@ def _resolve_imported_name(
                     "import_style": import_style,
                     "import_path": imp.module_path if imp.module_path else resolved_module,
                     "is_reexport": True,
-                    "alias": alias,
+                    "alias": alias or _another_name(name, target),
                 },
             )
 
@@ -1304,7 +1304,7 @@ def _resolve_imported_name(
                 "import_style": import_style,
                 "import_path": imp.module_path if imp.module_path else resolved_module,
                 "is_reexport": True,
-                "alias": alias,
+                "alias": alias or _another_name(name, bound),
             },
         )
 
@@ -1330,6 +1330,11 @@ def _resolve_imported_name(
 
     logger.debug("Unresolvable name '%s' from '%s' in %s", name, resolved_module, imp.source_file)
     return None
+
+
+def _another_name(name: str, target: Node) -> str | None:
+    """The name that ``from pkg import load`` binds, where what the package gives has another one: ``from ._impl import _load as load``."""
+    return name if name != target.name else None
 
 
 # ---------------------------------------------------------------------------

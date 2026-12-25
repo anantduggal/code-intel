@@ -53,7 +53,7 @@ That command replays every Grep call in the batch's transcripts through the hook
   (size and mtime, or else the digest) and whether git holds the same files.
 - Where not, it has the graph [brought up to date](freshness.md#a-question-brings-the-graph-up-to-date), then its index, and waits for
   both. So the first Grep after an edit takes as long as an update.
-- It waits for edits in Python, TypeScript and JavaScript. For an edited file of another language it says nothing of the lines in it
+- It waits for edits in Go, Python, TypeScript and JavaScript. For an edited file of another language it says nothing of the lines in it
   until the next build.
 - An update that takes longer than 8 seconds goes on without the hook: that Grep gets nothing, and the next one has it. Greps that
   run together share one update.

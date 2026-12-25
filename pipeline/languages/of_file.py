@@ -12,7 +12,7 @@ import os
 import re
 import shlex
 import stat
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +26,20 @@ _VERSION = re.compile(r"(?:\d[\d.]*[a-z]*)?(?:\.exe)?$")  # python3.12, pypy3, p
 _SPLIT = re.compile(r"(?:-[0iv]*S|--split-string(?:=|$))(.*)")
 _TAKES_A_VALUE = ("-u", "--unset", "-C", "--chdir", "-P")
 _SETTING = re.compile(r"\w+=")
+#: Those that start another program, which the next word names: by the words that may stand between, and whether they need one of them, as
+#: ``npm run`` starts something else (docs.npmjs.com, pnpm.io, yarnpkg.com and bun.com, each at the commands named here).
+_STARTERS = {
+    "npx": ((), False),
+    "npm": (("exec", "x"), True),
+    "pnpm": (("exec", "dlx"), False),
+    "pnpx": ((), False),
+    "yarn": (("exec", "run", "dlx"), False),
+    "bunx": ((), False),
+    "bun": (("x",), True),
+}
+_HAS_A_VALUE = ("-p", "--package", "-w", "--workspace", "-F", "--filter", "-C", "--dir", "--cwd", "--prefix")
+_IS_A_COMMAND_LINE = ("-c", "--call", "--shell-mode")
+_LOADS = re.compile(r"(?:-r|--require|--import|--loader|--experimental-loader)(?:=(.*))?$")  # nodejs.org/api/cli.html
 
 
 def suffix(path: str) -> str:
@@ -46,8 +60,43 @@ def program(start: bytes) -> str | None:
         words = line.split()
     if words and words[0].rpartition("/")[2] == "env":
         words = _started_by_env(words[1:])
+    return _started(words)
+
+
+def _started(words: list[str]) -> str | None:
+    """The program that reads the file, where the first word may be one that starts another."""
     name = _VERSION.sub("", words[0].rpartition("/")[2]) if words else None
-    return _started_by_uv(words[1:]) if name == "uv" else name
+    if name == "uv":
+        return _started_by_uv(words[1:])
+    if name == "node":
+        return _loaded_by_node(words[1:]) or name
+    if name not in _STARTERS:
+        return name
+    between, needs_one = _STARTERS[name]
+    rest = words[1:]
+    has_one = False
+    while rest:
+        if rest[0] in _IS_A_COMMAND_LINE:
+            return None
+        if rest[0].startswith("-"):
+            rest = rest[2 if rest[0] in _HAS_A_VALUE else 1 :]
+        elif rest[0] in between and not has_one:
+            has_one, rest = True, rest[1:]
+        else:
+            break
+    if needs_one and not has_one:
+        return name if name == "bun" else None
+    return _started([rest[0].partition("@")[0], *rest[1:]]) if rest else None
+
+
+def _loaded_by_node(words: list[str]) -> str | None:
+    """What lets Node read types: ``node --import tsx``, ``node -r ts-node/register``."""
+    for at, word in enumerate(words):
+        if loads := _LOADS.match(word):
+            package = (loads[1] or "".join(words[at + 1 : at + 2])).partition("/")[0]
+            if package in ("tsx", "ts-node"):
+                return package
+    return None
 
 
 def _started_by_env(words: list[str]) -> list[str]:
@@ -112,8 +161,8 @@ def _program_of(path: str, *_stamp: int) -> str | None:
         return None
 
 
-def _programs(plugin: LanguagePlugin) -> frozenset[str]:
-    return getattr(plugin, "programs", frozenset())  # one from elsewhere may be older than this field
+def _programs(plugin: LanguagePlugin) -> Mapping[str, str]:
+    return getattr(plugin, "programs", {})  # one from elsewhere may be older than this field
 
 
 def is_written_in(node: Node, language: str, endings: tuple[str, ...]) -> bool:
@@ -127,10 +176,15 @@ def is_python(node: Node) -> bool:
 
 def language_of_text(path: str, text: str | bytes) -> str | None:
     """The language of a file without an ending where there is only its text: of a diff, or of a file on the disk."""
+    return found[0] if (found := _said_by(path, text)) is not None else None
+
+
+def _said_by(path: str, text: str | bytes) -> tuple[str, str] | None:
+    """The language of a file without an ending, and the ending that says the same."""
     from pipeline.languages import load_plugins  # the plug-ins are built on this module
 
     name = None if suffix(path) else program(text[:_LONGEST].encode() if isinstance(text, str) else text[:_LONGEST])
-    return next((plugin.id for plugin in load_plugins() if name in _programs(plugin)), None) if name is not None else None
+    return next(((plugin.id, _programs(plugin)[name]) for plugin in load_plugins() if name in _programs(plugin)), None) if name else None
 
 
 def is_program(path: str) -> bool:
@@ -152,12 +206,23 @@ def as_written(node: Node) -> str:
 
 
 def as_text_says(path: str, text: str | bytes) -> str:
-    """The same where there is only the text of the file."""
-    return with_ending(path, language_of_text(path, text))
+    """The same where there is the text of the file, which also says which ending of its language it would have: ``.js`` or ``.ts``."""
+    return path + found[1] if (found := _said_by(path, text)) is not None else path
+
+
+def as_file_says(root: Path, rel_path: str) -> str:
+    """The same for a file on the disk, of which only the first line is read."""
+    if suffix(rel_path):
+        return rel_path
+    try:
+        with (root / rel_path).open("rb") as stream:
+            return as_text_says(rel_path, stream.read(_LONGEST))
+    except OSError:
+        return rel_path
 
 
 def with_ending(path: str, language: str | None) -> str:
-    """The same where the ``language`` that the first line names is known."""
+    """The same where only the ``language`` that the first line names is known: with one of its endings."""
     from pipeline.languages import get_plugin  # the plug-ins are built on this module
 
     plugin = get_plugin(language) if language and not suffix(path) else None

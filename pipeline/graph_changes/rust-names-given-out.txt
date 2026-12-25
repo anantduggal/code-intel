@@ -1,0 +1,3 @@
+A file of Rust says under which names its modules give out what stands elsewhere (`pub use`, `pub(crate) use`), and how its crate calls one that
+`Cargo.toml` renames; an enum says its variants.
+The files that say so stand in an index of their own.

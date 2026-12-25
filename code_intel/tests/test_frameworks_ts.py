@@ -452,6 +452,64 @@ def test_a_parameter_is_a_router_by_the_name_of_its_type(tmp_path: Path, before:
     assert ("GET", "/orders") in _routes(_build(tmp_path, files))
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "const app = Fastify();\napp.withTypeProvider<Zod>().get('/orders', list);",
+        "const app = Fastify().withTypeProvider<Zod>();\napp.get('/orders', list);",
+        "const app = Fastify();\nconst server = app.withTypeProvider<Zod>();\nserver.get('/orders', list);",
+        "const app = Fastify();\napp.withTypeProvider<Zod>().route({ method: 'GET', url: '/orders', handler: list });",
+        "const app = Fastify();\napp.register(cors, { prefix: '/v1' }).after(ended).get('/orders', list);",
+        "const app = Fastify();\napp.get('/goods', goods).get('/orders', list);",
+        "const app = Fastify({ logger: true }).get('/goods', goods).get('/orders', list);",
+        "export async function orders(app: FastifyInstance, opts: Options) {\n  app.withTypeProvider<Zod>().get('/orders', list);\n}",
+        "export async function orders(app: FastifyInstance) {\n  const server = app.withTypeProvider<Zod>();\n  server.get('/orders', list);\n}",
+        "export const orders: FastifyPluginAsyncZod = async (app) => {\n  app.get('/orders', list);\n};",
+        "export const orders: FastifyPluginAsync = async app => app.get('/orders', list);",
+    ],
+    ids=[
+        *("a type provider", "at creation", "a const of it", "the object form", "behind register", "a chain", "a chain at creation"),
+        *("in a plugin", "a const in a plugin", "a plugin by a provider's type", "a plugin by its type"),
+    ],
+)
+def test_a_fastify_app_that_a_call_gives_back_keeps_its_routes(tmp_path: Path, code: str) -> None:
+    before = 'import Fastify, { type FastifyInstance, type FastifyPluginAsync } from "fastify";\n'
+    zod = 'import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";\n'
+    graph = _build(tmp_path, {"app.ts": f"{before}{zod}{code}\nfunction list() {{}}\nfunction goods() {{}}\n"})
+    found = _routes(graph)
+    assert found.pop(("GET", "/orders"), None) == {"frontend/app.ts:list:Function"}
+    assert set(found) == ({("GET", "/goods")} if "/goods" in code else set())
+
+
+@pytest.mark.parametrize("handed", ["app", "app.withTypeProvider<Zod>()", "server"])
+def test_a_plugin_that_hands_its_app_on_keeps_the_prefix(tmp_path: Path, handed: str) -> None:
+    files = {
+        "app.ts": 'import Fastify from "fastify";\nimport { shop } from "./shop";\nconst app = Fastify();\napp.register(shop, { prefix: "/v1" });\n',
+        "shop.ts": 'import type { FastifyInstance } from "fastify";\nimport { orders } from "./orders";\n'
+        f"export async function shop(app: FastifyInstance) {{\n  const server = app.withTypeProvider<Zod>();\n  orders({handed});\n}}\n",
+        "orders.ts": 'import type { FastifyInstance } from "fastify";\n'
+        "export function orders(on: FastifyInstance) {\n  on.get('/orders', list);\n}\nfunction list() {}\n",
+    }
+    assert set(_routes(_build(tmp_path, files))) == {("GET", "/v1/orders")}
+
+
+def test_what_gives_no_server_back_has_no_routes(tmp_path: Path) -> None:
+    """An object of the project's own with a method of that name, a value that is read from the app, and one that only has the name of a server."""
+    code = """
+        import Fastify from "fastify";
+        class Shop { withTypeProvider() { return new Map(); } }
+        const shop = new Shop();
+        shop.withTypeProvider().get("/orders", list);
+        const app = Fastify();
+        const schemas = app.getSchemas();
+        schemas.get("/goods", list);
+        function start() { const server = app.withTypeProvider(); return server; }
+        function kept() { const server = new Map(); return server.get("/kept", list); }
+        function list() {}
+    """
+    assert not _routes(_build(tmp_path, {"app.ts": code}))
+
+
 def test_express_imported_by_path_from_its_own_package(tmp_path: Path) -> None:
     files = {  # a package's own examples import it by path, as Express's examples do
         "package.json": '{"name": "express", "main": "index.js"}',

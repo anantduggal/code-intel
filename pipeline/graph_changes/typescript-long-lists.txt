@@ -1,0 +1,1 @@
+In TypeScript, an element of a list that stands behind a spread one has the type of the list, and one behind a hole its own place in a tuple.

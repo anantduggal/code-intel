@@ -6,7 +6,8 @@ and every header it includes, directly or through other headers (the include edg
   file      a macro or function of the calling file (a `static` function is visible nowhere else);
   included  the one macro, or else `static inline` function, of a header the file includes. A macro the file sees
             wins over a function of the same name, since the name is replaced before the compiler sees it
-            (`#define sdsfree hi_sdsfree`); a macro in a header the file does not include is never called;
+            (`#define sdsfree hi_sdsfree`), unless it is taken back before (`#undef sdsfree`); a macro in a header
+            the file does not include is never called;
   configured  of several the file sees (one macro in two `#if` branches), the one a default build compiles, read
             from the branches' conditions (cfamily_cond.py). If that is unknown (`__APPLE__` or `__linux__`), none.
 Else the linker's choice among other files' non-`static` functions:
@@ -243,19 +244,24 @@ class Functions:
         exported = bool((n.metadata or {}).get("exported"))
         return not _is_macro(n) and (exported or PurePosixPath(n.file_path).suffix in _HEADER_SUFFIXES)
 
-    def resolve(self, name: str, path: str) -> tuple[Node, str] | tuple[None, str]:
-        """The function a call of ``name`` in ``path`` reaches, and the rule that found it (or why none did)."""
+    def resolve(self, name: str, path: str, line: int | None = None) -> tuple[Node, str] | tuple[None, str]:
+        """The function a call of ``name`` in ``path`` reaches, and the rule that found it (or why none did). ``line``: where the call
+        stands, if a macro of its own file may be taken back above it."""
         if name not in self.by_name:
             return None, "not_a_repository_function"
-        seen = self.seen(name, path)
+        seen = self.seen(name, path, line)
         if seen:  # only the macros, if it sees one: the name is replaced before the compiler, and so the linker, sees it
             return self._one_seen([n for n in seen if _is_macro(n)] or seen, path)
         return self.from_another_file(name, path)
 
-    def seen(self, name: str, path: str) -> list[Node]:
-        """The definitions under one name that a file sees."""
+    def seen(self, name: str, path: str, line: int | None = None) -> list[Node]:
+        """The definitions under one name that a file sees; not a macro that its header takes back itself (``#undef``), nor one of the
+        file's own that is taken back above ``line``."""
         sees = self.includes.closure(path)
-        return [n for file, nodes in self._by_file.get(name, {}).items() if file in sees for n in nodes]
+        found = (n for file, nodes in self._by_file.get(name, {}).items() if file in sees for n in nodes)
+        return [
+            n for n in found if (until := (n.metadata or {}).get("undef_line")) is None or (n.file_path == path and (line or 0) <= until)
+        ]
 
     def offered(self, name: str) -> list[Node]:
         """The functions under one name that a file can reach without seeing them."""
@@ -375,7 +381,7 @@ class CallLinker:
 
     def call(self, caller: str, name: str, path: str, line: int) -> None:
         """A C call of ``name`` written at ``line`` of ``path``."""
-        target, rule = self.functions.resolve(name, path)
+        target, rule = self.functions.resolve(name, path, line)
         self.link(caller, target, rule, path, line, name)
 
     def link(self, caller: str, target: Node | None, rule: str, path: str, line: int, name: str, expansion=None) -> None:

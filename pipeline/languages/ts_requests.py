@@ -12,7 +12,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, overload
 
-from code_intel.constants import INSIDE, SET_BASES, UNLISTED_CLIENTS
+from code_intel.constants import INSIDE, SET_BASES, UNLISTED_CLIENTS, UNREAD_REQUESTS
 from pipeline.api_client_mapper import Address, Request, joined
 from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
@@ -58,6 +58,7 @@ class Requests:
         self.tr: TsCallTracer = weakref.proxy(tracer)
         self.found: list[Request] = []
         self.unlisted: dict[str, dict[str, int]] = {}  # file -> package -> calls
+        self.unread: dict[str, list[int]] = {}  # file -> the lines of requests of whose address nothing is known
         self.bases: dict[str, list[str]] = {}  # file -> clients whose base address it sets later
         self.inside: dict[str, str] = {}  # file -> its path inside its package
         self._foreign: dict[tuple[str, str], bool] = {}  # (file, specifier) -> whether it means a package
@@ -66,7 +67,7 @@ class Requests:
 
     def notes(self) -> dict[str, Mapping[str, object]]:
         """What the File nodes have to say for ``place_requests``."""
-        return {UNLISTED_CLIENTS: self.unlisted, SET_BASES: self.bases, INSIDE: self.inside}
+        return {UNLISTED_CLIENTS: self.unlisted, SET_BASES: self.bases, INSIDE: self.inside, UNREAD_REQUESTS: self.unread}
 
     def file(self, path: str) -> None:
         """A file that the walk begins with."""
@@ -171,9 +172,12 @@ class Requests:
             self._note(walker, node, "GET", self.text(walker.m, arguments[0]))
 
     def _note(self, walker: _Walker, call: Node, method: str, text: str, settable: tuple[str, ...] = ()) -> None:
+        line = walker.line_of(call)
+        if not text.strip(ANY):
+            lines = self.unread.setdefault(walker.m.path, [])
+            lines += [line] if line not in lines else []
         if not _may_be_address(text):
             return
-        line = walker.line_of(call)
         place = (walker.m.path, line, walker.written_at(call)[1] + 1, walker.owner(line))
         self.found.append(Request(method, Address.read(text), *place, settable, tuple(sorted(self._unsure))))
 

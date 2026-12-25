@@ -1,0 +1,1 @@
+A Python file keeps what it shows to other files (`shown`), by which an update knows who can see an edit.

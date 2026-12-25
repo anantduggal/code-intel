@@ -71,3 +71,19 @@ def test_a_method_gives_what_the_type_that_has_it_says(tmp_path: Path) -> None:
         if edge.type == EdgeType.CALLS and source in found:
             found[source].add(target)
     assert found == expected
+
+
+def test_a_pinned_value_is_what_was_pinned(tmp_path: Path) -> None:
+    """``tokio::pin!(taken)`` puts a `Pin` around the value under the same name; only that has an ``as_mut``, for `Take` has none."""
+    source = """use std::{future::Future, pin::Pin, task::{Context, Poll}};
+pub struct Take { n: u32 }
+impl Take { pub fn more(self: Pin<&mut Self>) -> u32 { 1 } }
+impl Future for Take { type Output = u32; fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> { Poll::Ready(self.n) } }
+pub struct Own; impl Own { pub fn as_mut(&mut self) -> &mut Take { todo!() } pub fn more(&self) {} }
+pub fn pinned(taken: Take, cx: &mut Context<'_>) { tokio::pin!(taken); let _ = taken.as_mut().poll(cx); taken.as_mut().more(); }
+pub fn own(mut own: Own) { own.as_mut().n = 2; let _ = own.as_mut().n; own.more(); }
+"""
+    manifest = '[package]\nname = "kit"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ntokio = "1"\n'
+    graph = build_graph(tmp_path, {"Cargo.toml": manifest, "src/lib.rs": source})
+    calls = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.iter_edges() if e.type == EdgeType.CALLS}
+    assert calls == {("pinned", "<Take as Future>.poll"), ("pinned", "Take.more"), ("own", "Own.as_mut"), ("own", "Own.more")}

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Set
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -134,6 +135,15 @@ def _look_up(item: _Import, importing: str, modules: ModuleResolver) -> _Lead:
     return lead
 
 
+_OF_SETTINGS, _FOLDERS = frozenset({"package", "places", "sources"}), frozenset({"folders"})  # `ModuleResolver.of_settings`
+
+
+def _asks_otherwise(node: Node, modules: ModuleResolver, questions: Set[str]) -> bool:
+    """Whether one of these questions that the file asked beside its imports has another answer now."""
+    asked, path = (node.metadata or {}).get(ASKED_OF_SETTINGS, ()), node.file_path.removeprefix("frontend/")
+    return any(modules.of_settings(question, text, path) != answer for question, text, answer in asked if question in questions)
+
+
 def _reads_otherwise(node: Node, modules: ModuleResolver) -> bool:
     """Whether an import of the file leads elsewhere than the graph says, another text of it means something else, or the file belongs to
     another package."""
@@ -141,7 +151,7 @@ def _reads_otherwise(node: Node, modules: ModuleResolver) -> bool:
     package = modules.package_around(path)
     if notes.get(INSIDE) != (path.removeprefix(f"{package}/") if package else None):
         return True
-    if any(modules.of_settings(question, text, path) != answer for question, text, answer in notes.get(ASKED_OF_SETTINGS, ())):
+    if _asks_otherwise(node, modules, _OF_SETTINGS):
         return True
     return any(_look_up(item, path, modules) != {key: item[key] for key in _LEAD if key in item} for item in notes.get("imports", []))
 
@@ -220,13 +230,16 @@ def takes_a_whole_module(node: Node, *, default: bool) -> bool:
     return any(item.get("whole") or (default and _takes_the_default(item)) for item in imports)
 
 
-def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root: Path) -> set[str]:
+def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root: Path) -> tuple[set[str], set[str]]:
     """The files of the stored *graph* that have an import which leads elsewhere among the files of *now*, by the project
     settings of today, or that belong to another package. A file that comes or goes can do that to any import: it is its
     target, wins over its target, or makes the answer ambiguous; so can a ``package.json`` or a ``tsconfig.json``. No source
-    is opened: the graph keeps what a file imports, and where that led."""
+    is opened: the graph keeps what a file imports, and where that led.
+
+    And those for which only the folders near them are others: what they show to who imports them stays."""
     modules = module_resolver(now, frontend_root)
-    return {node.file_path for node in frontend_files(graph, None) if _reads_otherwise(node, modules)}
+    moved = {node.file_path for node in frontend_files(graph, None) if _reads_otherwise(node, modules)}
+    return moved, {node.file_path for node in frontend_files(graph, None) if _asks_otherwise(node, modules, _FOLDERS)} - moved
 
 
 # Node kinds to probe when looking up a symbol in a file

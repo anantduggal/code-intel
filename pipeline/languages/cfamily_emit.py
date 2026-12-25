@@ -32,6 +32,7 @@ from pipeline.languages.cfamily_text import (
     guard_macro,
     namespace_at,
     overrun_end,
+    taken_back,
     text_namespaces,
 )
 from pipeline.languages.engine import text
@@ -150,6 +151,7 @@ class Emitter:
         self.parse = parse  # the grammar, to read a stretch an overrun body swallowed
         self.src = f.source
         self.ids = DefinitionIds(f.path)
+        self._taken_back = taken_back(f.source)
         self.cpp = f.language == "cpp"
         self.ns_spans = text_namespaces(f.source) if self.cpp else []
 
@@ -388,13 +390,14 @@ class Emitter:
         if head is None or (head.group(1) == self.f.guard_name and node.start_point[0] == self.f.guard_line):
             return  # not a definition, or the include guard's own #define
         name, params = head.group(1), head.group(2)
+        until = self._taken_back(name, node.start_byte)
         self.add(
             kind=NodeKind.FUNCTION if params is not None else NodeKind.CONSTANT,
             name=name,
             qual=name,
             decl=node,
             scope=scope.with_(owner=(), owner_id=""),
-            meta={"macro": True},
+            meta={"macro": True, **({"undef_line": until} if until is not None else {})},
             params=params,
             symbol=f"{name}!",
         )

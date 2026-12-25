@@ -22,7 +22,7 @@ from code_intel.freshness.ask import from_the_code_as_it_is
 @click.argument("symbol")
 @click.option("--alias", "aliases", multiple=True, help="Also search this name (an import alias, a re-export); repeatable")
 @click.option("--tests", "include_tests", is_flag=True, default=False, help="List hits in test files too")
-@click.option("--limit", default=40, show_default=True, help="Lines shown per section")
+@click.option("--limit", default=40, show_default=True, help="Lines shown per section; of prose 8, unless more than 40 are asked for")
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @click.option("--db", default=".code-intel/graph.db", show_default=True, help="Graph database path")
 @click.option("--repo", default=".", show_default=True, help="Repository root to search")

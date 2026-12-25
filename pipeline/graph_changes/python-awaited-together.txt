@@ -1,0 +1,2 @@
+In Python, what awaiting a task of asyncio gives, and each result of asyncio.gather in its order, has the type of the coroutine that was handed over.
+The same source has more call links.

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 
 import pytest
 
 from code_intel.review import go_uses
-from code_intel.review.engine import review
+from code_intel.review.checks import check_call_bindings, check_go_calls, check_removed_references
+from code_intel.review.engine import review, review_snapshots
+from code_intel.review.linemap import diff_texts
 from code_intel.review.model import Finding
+from code_intel.review.snapshot import SnapshotBuilder
 
 ORDER = """package shop
 
@@ -32,27 +36,46 @@ def _program(text: str) -> str:
     return text.replace("package shop", "package main")
 
 
-def _told(git_repo, after: Mapping[str, str | None], before: dict[str, str] | None = None) -> list[str]:
-    return [f.title for f in _findings(git_repo, after, before)]
+def _told(after: Mapping[str, str | None], before: dict[str, str] | None = None) -> list[str]:
+    return [f.title for f in _findings(after, before)]
 
 
-def _findings(git_repo, after: Mapping[str, str | None], before: dict[str, str] | None = None) -> list[Finding]:
-    found = _reviewed(git_repo, before or {"order.go": ORDER, "bill.go": USER}, after)
+def _findings(after: Mapping[str, str | None], before: dict[str, str] | None = None) -> list[Finding]:
+    found = _reviewed(before or {"order.go": ORDER, "bill.go": USER}, after)
     return [f for f in found if f.rule == "removed-still-referenced"]
 
 
-def _reviewed(git_repo, before: Mapping[str, str], after: Mapping[str, str | None]) -> list[Finding]:
+def _reviewed(before: Mapping[str, str], after: Mapping[str, str | None]) -> list[Finding]:
+    """What the review says of the change, by the checks that tell of a use that breaks. The two sides are folders, not commits: git would take
+    more than half of the time."""
+    before = {"go.mod": "module example.com/shop\n\ngo 1.24\n", **before}
+    now = {path: text for path, text in {**before, **after}.items() if text is not None}
+    with SnapshotBuilder(Path()) as builder:
+        sides = []
+        for name, files in (("before", before), ("after", now)):
+            for path, text in files.items():
+                (builder.scratch() / name / path).parent.mkdir(parents=True, exist_ok=True)
+                (builder.scratch() / name / path).write_text(text)
+            sides.append(builder.from_dir(builder.scratch() / name, sorted(files), label=name))
+        changed = {path: (before.get(path), now.get(path)) for path in before.keys() | now.keys() if before.get(path) != now.get(path)}
+        base, head = sides
+        checks = (check_call_bindings, check_go_calls, check_removed_references)
+        return review_snapshots(base, head, diff_texts(changed), checks=checks).findings
+
+
+def test_a_review_of_two_commits_tells_both_kinds(git_repo) -> None:
+    """As a user has it: with git, and with the checks that a review runs by itself. All other cases here take the short way."""
     repo = git_repo("shop")
-    for path, text in {"go.mod": "module example.com/shop\n\ngo 1.24\n", **before}.items():
-        repo.write(path, text)
+    shop = "package shop\n\nfunc Cost(x int) int { return x }\n"
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.24\n")
+    repo.write("price.go", f"{shop}\nfunc Price(x int) int {{ return x }}\n")
+    repo.write("bill.go", "package shop\n\nfunc bill(x int) int { return Price(x) }\n\nfunc sum(x int) int { return Cost(x) }\n")
     repo.commit("before")
-    for path, text in after.items():
-        if text is None:
-            (repo.path / path).unlink()
-        else:
-            repo.write(path, text)
+    repo.write("price.go", shop.replace("x int)", "x int64)"))
     repo.commit("after")
-    return review(repo.path, "HEAD~1..HEAD").findings
+    found = [(f.rule, [(e.path, e.line) for e in f.evidence]) for f in review(repo.path, "HEAD~1..HEAD").findings]
+    assert [at for rule, at in found if rule == "removed-still-referenced"] == [[("bill.go", 3)]]
+    assert [at for rule, at in found if rule == "broken-call"] == [[("bill.go", 5)]]
 
 
 WORKS = {
@@ -101,14 +124,14 @@ WORKS = {
 
 
 @pytest.mark.parametrize("case", WORKS)
-def test_a_use_that_still_works_is_not_told(git_repo, case: str) -> None:
-    assert _told(git_repo, WORKS[case]) == []
+def test_a_use_that_still_works_is_not_told(case: str) -> None:
+    assert _told(WORKS[case]) == []
 
 
 @pytest.mark.parametrize("case", ["a type with an alias", "a function as a variable", "a function in another file"])
-def test_nor_in_a_program(git_repo, case: str) -> None:
+def test_nor_in_a_program(case: str) -> None:
     before = {"order.go": _program(ORDER), "bill.go": _program(USER) + MAIN}
-    assert _told(git_repo, {path: _program(text) for path, text in WORKS[case].items() if text is not None}, before) == []
+    assert _told({path: _program(text) for path, text in WORKS[case].items() if text is not None}, before) == []
 
 
 @pytest.mark.parametrize(
@@ -120,11 +143,11 @@ def test_nor_in_a_program(git_repo, case: str) -> None:
     ids=["moved there", "a variable there"],
 )
 @pytest.mark.parametrize("beside", [False, True], ids=["in the package", "beside it"])
-def test_a_test_sees_what_other_tests_of_the_package_declare(git_repo, after: dict[str, str], beside: bool) -> None:
+def test_a_test_sees_what_other_tests_of_the_package_declare(after: dict[str, str], beside: bool) -> None:
     outside = TEST.replace("package shop\n\nimport", 'package shop_test\n\nimport "example.com/shop"\nimport').replace(
         "Price(Order{})", "shop.Price(shop.Order{})"
     )
-    assert _told(git_repo, after, {"order.go": ORDER, "price_test.go": outside if beside else TEST}) == []
+    assert _told(after, {"order.go": ORDER, "price_test.go": outside if beside else TEST}) == []
 
 
 @pytest.mark.parametrize(
@@ -132,9 +155,9 @@ def test_a_test_sees_what_other_tests_of_the_package_declare(git_repo, after: di
     ["type A = B\n\ntype B = A\n\nfunc Price(o Order) A { return 1 }\n", "var Price = Other\n\nvar Other = Price\n"],
     ids=["types", "variables"],
 )
-def test_names_that_stand_for_each_other_in_a_circle(git_repo, now: str) -> None:
+def test_names_that_stand_for_each_other_in_a_circle(now: str) -> None:
     """Go refuses them. The question ends, and says nothing of what it cannot know."""
-    assert _told(git_repo, {"order.go": ORDER.replace(PRICE, ""), "price.go": f"package shop\n\n{now}"}) == []
+    assert _told({"order.go": ORDER.replace(PRICE, ""), "price.go": f"package shop\n\n{now}"}) == []
 
 
 TEMPLATE = 'package till\n\nimport _ "example.com/shop"\n\nvar page = `Use {{.price}} and price()`\n\ntype row struct{ price int }\n\nfunc one(price func() int) row { return row{price: price()} }\n'
@@ -185,8 +208,8 @@ TEMPLATE = 'package till\n\nimport _ "example.com/shop"\n\nvar page = `Use {{.pr
         "a field of a literal",
     ],
 )
-def test_a_word_that_means_something_else_is_no_use(git_repo, before: dict[str, str], after: dict[str, str]) -> None:
-    assert _told(git_repo, after, before) == []
+def test_a_word_that_means_something_else_is_no_use(before: dict[str, str], after: dict[str, str]) -> None:
+    assert _told(after, before) == []
 
 
 def _doubled(sign: str, levels: int) -> str:
@@ -236,28 +259,28 @@ VALUES = {
 
 
 @pytest.mark.parametrize("case", VALUES)
-def test_a_value_is_worked_out_where_it_is_declared(git_repo, case: str) -> None:
+def test_a_value_is_worked_out_where_it_is_declared(case: str) -> None:
     now, use, breaks = VALUES[case]
     imports = "".join(f'import "{package}"\n\n' for package in ("io", "time") if f"{package}." in now)
     before = {"price.go": "package shop\n\nfunc price(x int) {}\n", "bill.go": f"package shop\n\n{use}\n"}
-    told = _told(git_repo, {"price.go": "package shop\n", "moved.go": f"package shop\n\n{imports}func price({now}) {{}}\n"}, before)
+    told = _told({"price.go": "package shop\n", "moved.go": f"package shop\n\n{imports}func price({now}) {{}}\n"}, before)
     assert bool(told) == breaks
 
 
 @pytest.mark.parametrize("own_first", [True, False])
 @pytest.mark.parametrize(("its", "own"), [(300, 8), (8, 300)])
-def test_a_package_and_its_test_package_stand_in_one_folder(git_repo, its: int, own: int, own_first: bool) -> None:
+def test_a_package_and_its_test_package_stand_in_one_folder(its: int, own: int, own_first: bool) -> None:
     calls = {"Max": "func a() { shop.Price(Max) }\n", "shop.Max": "func b() { shop.Price(shop.Max) }\n"}
     lines = list(calls.values()) if own_first else list(calls.values())[::-1]
     price = f"package shop\n\nconst Max = {its}\n"
     test = f'package shop_test\n\nimport "example.com/shop"\n\nconst Max = {own}\n\n{"".join(lines)}'
     before = {"price.go": f"{price}\nfunc Price(x int) {{}}\n", "bill_test.go": test}
-    found = _findings(git_repo, {"price.go": price, "rate.go": "package shop\n\nfunc Price(x uint8) {}\n"}, before)
+    found = _findings({"price.go": price, "rate.go": "package shop\n\nfunc Price(x uint8) {}\n"}, before)
     too_large = calls["shop.Max" if its == 300 else "Max"]
     assert [e.line for f in found for e in f.evidence if e.path == "bill_test.go"] == [7 + lines.index(too_large)]
 
 
-def test_a_name_on_every_line_and_a_value_with_many_ways_are_worked_out_once(git_repo, monkeypatch) -> None:
+def test_a_name_on_every_line_and_a_value_with_many_ways_are_worked_out_once(monkeypatch) -> None:
     asked: Counter[tuple[str, object]] = Counter()
 
     def counted(of, method: str, key) -> None:
@@ -273,7 +296,7 @@ def test_a_name_on_every_line_and_a_value_with_many_ways_are_worked_out_once(git
         f"func all() {{\n\tc0 := other()\n{_doubled('+', 15).replace(' = ', ' := ')}\tprice(c15)\n}}\n"
     )
     before = {"price.go": "package shop\n\nfunc price(x int) {}\n", "bill.go": use}
-    told = _told(git_repo, {"price.go": "package shop\n", "moved.go": "package shop\n\nfunc price(x int16) {}\n"}, before)
+    told = _told({"price.go": "package shop\n", "moved.go": "package shop\n\nfunc price(x int16) {}\n"}, before)
     assert told and {how for how, _at in asked} == {"_names", "_declares", "_of_declaration"} and set(asked.values()) == {1}
 
 
@@ -296,10 +319,10 @@ def test_a_name_on_every_line_and_a_value_with_many_ways_are_worked_out_once(git
         ("max(a, min(b, 2))", False),
     ],
 )
-def test_the_languages_own_function_has_to_take_the_call(git_repo, call: str, told: bool) -> None:
+def test_the_languages_own_function_has_to_take_the_call(call: str, told: bool) -> None:
     use = f"package shop\n\nfunc bill(a, b int, c []int, d int64) {{ _ = {call} }}\n"
     before = {"own.go": "package shop\n\nfunc min(all ...any) int { return 1 }\n", "bill.go": use}
-    assert bool(_told(git_repo, {"own.go": "package shop\n"}, before)) == told
+    assert bool(_told({"own.go": "package shop\n"}, before)) == told
 
 
 @pytest.mark.parametrize(
@@ -327,19 +350,18 @@ def test_the_languages_own_function_has_to_take_the_call(git_repo, call: str, to
         "a text for bytes",
     ],
 )
-def test_a_function_that_is_a_type_now_is_a_conversion(git_repo, made: str, use: str, breaks: bool) -> None:
+def test_a_function_that_is_a_type_now_is_a_conversion(made: str, use: str, breaks: bool) -> None:
     before = {"price.go": "package shop\n\nfunc Price(x any) int { return 1 }\n", "bill.go": f"package shop\n\n{use}\n"}
     now = {"price.go": "package shop\n", "moved.go": f"package shop\n\ntype Price {made}\n"}
-    assert bool(_told(git_repo, now, before)) == breaks
+    assert bool(_told(now, before)) == breaks
 
 
 @pytest.mark.parametrize("stays", [False, True], ids=["the value has the new type", "the value has the old type"])
-def test_a_method_may_move_to_the_type_that_the_value_has_now(git_repo, stays: bool) -> None:
+def test_a_method_may_move_to_the_type_that_the_value_has_now(stays: bool) -> None:
     before = "package shop\n\ntype row struct{}\n\nfunc (row) sum() int { return 1 }\n\ntype till struct{}\n"
     after = before.replace("func (row) sum", "func (till) sum")
     use = "package shop\n\nfunc bill() int {\n\tr := row{}\n\treturn r.sum()\n}\n"
     told = _told(
-        git_repo,
         {"price.go": after, "bill.go": use.replace("\tr :=", "\t// a word\n\tr :=") if stays else use.replace("row{}", "till{}")},
         {"price.go": before, "bill.go": use},
     )
@@ -437,7 +459,7 @@ TOGETHER = {
 
 
 @pytest.mark.parametrize("case", TOGETHER)
-def test_a_call_is_judged_as_it_stands_after_the_change(git_repo, case: str) -> None:
+def test_a_call_is_judged_as_it_stands_after_the_change(case: str) -> None:
     before, after, breaks = TOGETHER[case]
     now = {
         "price.go": "package shop\n",
@@ -445,7 +467,7 @@ def test_a_call_is_judged_as_it_stands_after_the_change(git_repo, case: str) -> 
         "bill.go": f"package shop\n\n{after}\n",
     }
     old = {"price.go": "package shop\n\nfunc Price(x int) int { return 1 }\n", "bill.go": f"package shop\n\n{before}\n"}
-    assert bool(_told(git_repo, now, old)) == breaks
+    assert bool(_told(now, old)) == breaks
 
 
 @pytest.mark.parametrize(
@@ -477,7 +499,7 @@ def test_a_call_is_judged_as_it_stands_after_the_change(git_repo, case: str) -> 
         "another word for the type",
     ],
 )
-def test_what_the_place_takes_and_gives_is_what_it_is_now(git_repo, before: str, after: str, use: str, breaks: bool) -> None:
+def test_what_the_place_takes_and_gives_is_what_it_is_now(before: str, after: str, use: str, breaks: bool) -> None:
     old = {
         "price.go": f"package shop\n\nfunc Price{before} {{ panic(1) }}\n",
         "bill.go": "package shop\n\n"
@@ -492,7 +514,7 @@ def test_what_the_place_takes_and_gives_is_what_it_is_now(git_repo, before: str,
         "moved.go": f"package shop\n\nfunc Price{after} {{ panic(1) }}\n",
         "bill.go": f"package shop\n\n{use}\n",
     }
-    assert bool(_told(git_repo, now, old)) == breaks
+    assert bool(_told(now, old)) == breaks
 
 
 @pytest.mark.parametrize(
@@ -500,7 +522,7 @@ def test_what_the_place_takes_and_gives_is_what_it_is_now(git_repo, before: str,
     [("1.24", "min", False), ("1.20", "min", True), ("1.18", "any", False), ("1.17", "any", True)],
     ids=["min, and Go has it", "min, and that Go has none", "any, and Go has it", "any, and that Go has none"],
 )
-def test_a_name_that_the_language_has_itself_takes_the_place_of_ones_own(git_repo, go: str, name: str, told: bool) -> None:
+def test_a_name_that_the_language_has_itself_takes_the_place_of_ones_own(go: str, name: str, told: bool) -> None:
     """`min` is built in since Go 1.21 and `any` since 1.18, for the modules that ask for it."""
     own = {"min": "func min(a, b int) int { return a }", "any": "type any = interface{}"}[name]
     use = {"min": "func bill() int { return min(1, 2) }", "any": "func bill(x any) {}"}[name]
@@ -509,23 +531,23 @@ def test_a_name_that_the_language_has_itself_takes_the_place_of_ones_own(git_rep
         "own.go": f"package shop\n\n{own}\n",
         "bill.go": f"package shop\n\n{use}\n",
     }
-    assert bool(_told(git_repo, {"own.go": "package shop\n"}, before)) == told
+    assert bool(_told({"own.go": "package shop\n"}, before)) == told
 
 
-def test_a_dot_import_brings_the_name_itself(git_repo) -> None:
+def test_a_dot_import_brings_the_name_itself() -> None:
     user = 'package till\n\nimport . "example.com/shop"\n\nfunc page() int { return Price() }\n'
     before = {"price.go": "package shop\n\nfunc Price() int { return 1 }\n", "till/a.go": user}
-    assert _told(git_repo, {"price.go": "package shop\n"}, before) == ["`Price` was removed but 1 reference(s) still use `Price`"]
+    assert _told({"price.go": "package shop\n"}, before) == ["`Price` was removed but 1 reference(s) still use `Price`"]
 
 
-def test_a_use_from_another_package_is_one_of_its_name_there(git_repo) -> None:
+def test_a_use_from_another_package_is_one_of_its_name_there() -> None:
     user = 'package till\n\nimport {} "example.com/shop"\n\nfunc page() int {{ return {}.Price() }}\n'
     before = {
         "price.go": "package shop\n\nfunc Price() int { return 1 }\n",
         "till/a.go": user.format("", "shop"),
         "drawer/b.go": user.format("old", "old").replace("till", "drawer"),
     }
-    assert _told(git_repo, {"price.go": "package shop\n"}, before) == ["`Price` was removed but 2 reference(s) still use `Price`"]
+    assert _told({"price.go": "package shop\n"}, before) == ["`Price` was removed but 2 reference(s) still use `Price`"]
 
 
 WHOLE = "package shop\n\nfunc Price(x int) int { return x }\n\nfunc Keep() {}\n"
@@ -604,11 +626,11 @@ SIGNATURES = {
 
 
 @pytest.mark.parametrize("case", SIGNATURES)
-def test_another_signature_breaks_the_calls_that_do_not_fit_it(git_repo, case: str) -> None:
+def test_another_signature_breaks_the_calls_that_do_not_fit_it(case: str) -> None:
     """Each as Go says: a constant takes the type that is asked for (Go spec, "Constants", "Assignability")."""
     now, use, breaks = SIGNATURES[case]
     after = {"price.go": WHOLE.replace("func Price(x int) int { return x }\n\n", ""), "moved.go": f"package shop\n\n{now}\n"}
-    told = _told(git_repo, after, {"price.go": WHOLE, "bill.go": f"package shop\n\n{use}\n"})
+    told = _told(after, {"price.go": WHOLE, "bill.go": f"package shop\n\n{use}\n"})
     assert bool(told) == breaks
 
 
@@ -687,19 +709,19 @@ WHOLE_LISTS = {
 }
 
 
-def _refused(git_repo, case: tuple[str, str, str, bool], moves: bool) -> bool:
+def _refused(case: tuple[str, str, str, bool], moves: bool) -> bool:
     """Whether the review says that the use broke: the declarations change where they stand, or move to another file as well."""
     was, now, use, _breaks = case
     after = {"price.go": "package shop\n", "moved.go": f"package shop\n\n{now}\n"} if moves else {"price.go": f"package shop\n\n{now}\n"}
-    found = _reviewed(git_repo, {"price.go": f"package shop\n\n{was}\n", "bill.go": f"package shop\n\n{use}\n"}, after)
+    found = _reviewed({"price.go": f"package shop\n\n{was}\n", "bill.go": f"package shop\n\n{use}\n"}, after)
     return any(f.rule in ("broken-call", "removed-still-referenced") for f in found)
 
 
 @pytest.mark.parametrize("moves", [False, True], ids=["stays", "moves"])
 @pytest.mark.parametrize("case", WHOLE_LISTS)
-def test_a_call_that_hands_on_a_whole_list(git_repo, case: str, moves: bool) -> None:
+def test_a_call_that_hands_on_a_whole_list(case: str, moves: bool) -> None:
     """`Price(all...)` hands on one list as it is, which only `...T` takes (Go spec, "Passing arguments to ... parameters")."""
-    assert _refused(git_repo, WHOLE_LISTS[case], moves) == WHOLE_LISTS[case][3]
+    assert _refused(WHOLE_LISTS[case], moves) == WHOLE_LISTS[case][3]
 
 
 CART = "type Cart[T any] struct{ One T }\n\nfunc (Cart[T]) First() (t T) { return }\n\nfunc (Cart[T]) Two() (a, b T) { return }\n\n"
@@ -1277,8 +1299,8 @@ OPEN_TYPES = {
 
 @pytest.mark.parametrize("moves", [False, True], ids=["stays", "moves"])
 @pytest.mark.parametrize("case", OPEN_TYPES)
-def test_a_type_that_has_parameters_or_is_one(git_repo, case: str, moves: bool) -> None:
-    assert _refused(git_repo, OPEN_TYPES[case], moves) == OPEN_TYPES[case][3]
+def test_a_type_that_has_parameters_or_is_one(case: str, moves: bool) -> None:
+    assert _refused(OPEN_TYPES[case], moves) == OPEN_TYPES[case][3]
 
 
 BROKEN = {
@@ -1323,46 +1345,46 @@ BROKEN = {
 
 
 @pytest.mark.parametrize("case", BROKEN)
-def test_a_use_that_breaks_is_told(git_repo, case: str) -> None:
+def test_a_use_that_breaks_is_told(case: str) -> None:
     after, titles = BROKEN[case]
-    assert _told(git_repo, after) == titles
+    assert _told(after) == titles
 
 
-def _broken(git_repo, before: dict[str, str], after: dict[str, str]) -> list[Finding]:
-    return [f for f in _reviewed(git_repo, before, after) if f.rule == "broken-call"]
+def _broken(before: dict[str, str], after: dict[str, str]) -> list[Finding]:
+    return [f for f in _reviewed(before, after) if f.rule == "broken-call"]
 
 
 @pytest.mark.parametrize("case", TOGETHER)
-def test_a_call_of_one_that_stays_is_judged_as_it_stands_after_the_change(git_repo, case: str) -> None:
+def test_a_call_of_one_that_stays_is_judged_as_it_stands_after_the_change(case: str) -> None:
     before, after, breaks = TOGETHER[case]
     now = {"price.go": "package shop\n\nfunc Price(x int64) int { return 1 }\n", "bill.go": f"package shop\n\n{after}\n"}
     old = {"price.go": "package shop\n\nfunc Price(x int) int { return 1 }\n", "bill.go": f"package shop\n\n{before}\n"}
-    assert bool(_broken(git_repo, old, now)) == breaks
+    assert bool(_broken(old, now)) == breaks
 
 
 @pytest.mark.parametrize("case", SIGNATURES)
-def test_a_function_that_stays_and_gets_another_signature(git_repo, case: str) -> None:
+def test_a_function_that_stays_and_gets_another_signature(case: str) -> None:
     now, use, breaks = SIGNATURES[case]
     after = {"price.go": WHOLE.replace("func Price(x int) int { return x }", now)}
-    assert bool(_broken(git_repo, {"price.go": WHOLE, "bill.go": f"package shop\n\n{use}\n"}, after)) == breaks
+    assert bool(_broken({"price.go": WHOLE, "bill.go": f"package shop\n\n{use}\n"}, after)) == breaks
 
 
-def test_it_names_the_calls_and_both_signatures(git_repo) -> None:
+def test_it_names_the_calls_and_both_signatures() -> None:
     before = {
         "price.go": WHOLE,
         "bill.go": "package shop\n\nfunc bill(x int) int {\n\treturn Price(x)\n}\n\nfunc other() int { return Price(2) }\n",
     }
-    [found] = _broken(git_repo, before, {"price.go": WHOLE.replace("Price(x int) int", "Price(x int64) int")})
+    [found] = _broken(before, {"price.go": WHOLE.replace("Price(x int) int", "Price(x int64) int")})
     assert found.title == "1 call(s) of `Price` no longer match its signature" and [(e.path, e.line) for e in found.evidence] == [
         ("bill.go", 4)
     ]
     assert "`(x int64) int` (was `(x int) int`)" in found.message and (found.path, found.line) == ("price.go", 3)
 
 
-def test_a_method_and_its_calls_from_another_package(git_repo) -> None:
+def test_a_method_and_its_calls_from_another_package() -> None:
     order = "package shop\n\ntype Order struct{}\n\nfunc (o Order) Total() int { return 1 }\n"
     user = 'package till\n\nimport "example.com/shop"\n\nfunc Sum(o shop.Order) int { return o.Total() }\n'
-    found = _broken(git_repo, {"order.go": order, "till/till.go": user}, {"order.go": order.replace("Total() int", "Total(tax int) int")})
+    found = _broken({"order.go": order, "till/till.go": user}, {"order.go": order.replace("Total() int", "Total(tax int) int")})
     assert [f.title for f in found] == ["1 call(s) of `Order.Total` no longer match its signature"]
 
 
@@ -1383,18 +1405,18 @@ BY_TYPE = {  # how the method is called through its type -> what Go refuses once
 
 
 @pytest.mark.parametrize("case", BY_TYPE)
-def test_each_call_on_a_line_is_judged_by_itself(git_repo, case: str) -> None:
+def test_each_call_on_a_line_is_judged_by_itself(case: str) -> None:
     use, refused = BY_TYPE[case]
     more = "type Till struct{}\n\nfunc (Till) Bill(x int) {}\n\nfunc both() (Cart, int) { return Cart{}, 1 }\n"
     bill = f"package shop\n\n{more}\nfunc bill(c Cart, n int) {{ {use} }}\n"
-    found = _broken(git_repo, {"cart.go": CART, "bill.go": bill}, {"cart.go": CART.replace("x int", "x int64")})
+    found = _broken({"cart.go": CART, "bill.go": bill}, {"cart.go": CART.replace("x int", "x int64")})
     assert [f.title for f in found] == ([f"{refused} call(s) of `Cart.Bill` no longer match its signature"] if refused else [])
 
 
 @pytest.mark.parametrize("alias, cart", [("", "shop.Cart"), ("store ", "store.Cart"), (". ", "Cart")])
-def test_a_method_called_through_its_type_from_another_package(git_repo, alias: str, cart: str) -> None:
+def test_a_method_called_through_its_type_from_another_package(alias: str, cart: str) -> None:
     user = f'package till\n\nimport {alias}"example.com/shop"\n\nfunc Sum(c {cart}, n int) {{ {cart}.Bill(c, 1); {cart}.Bill(c, n) }}\n'
-    [found] = _broken(git_repo, {"cart.go": CART, "till/till.go": user}, {"cart.go": CART.replace("x int", "x int64")})
+    [found] = _broken({"cart.go": CART, "till/till.go": user}, {"cart.go": CART.replace("x int", "x int64")})
     assert found.title == "1 call(s) of `Cart.Bill` no longer match its signature"
 
 
@@ -1411,31 +1433,28 @@ FROM_ANOTHER = {  # what the function was, what it is, how another package calls
 
 
 @pytest.mark.parametrize("case", FROM_ANOTHER)
-def test_a_type_with_parameters_from_another_package(git_repo, case: str) -> None:
+def test_a_type_with_parameters_from_another_package(case: str) -> None:
     was, now, given, call, breaks = FROM_ANOTHER[case]
     user = f'package till\n\nimport "example.com/shop"\n\nfunc bill({given}) {{ {call} }}\n'
     before = {"price.go": f"{SHOP}func Price{was}\n", "till/till.go": user}
-    assert bool(_broken(git_repo, before, {"price.go": f"{SHOP}func Price{now}\n"})) == breaks
+    assert bool(_broken(before, {"price.go": f"{SHOP}func Price{now}\n"})) == breaks
 
 
-def test_a_call_that_the_change_wrote_anew_is_asked_as_it_stands(git_repo) -> None:
+def test_a_call_that_the_change_wrote_anew_is_asked_as_it_stands() -> None:
     before = {"price.go": WHOLE, "bill.go": "package shop\n\nfunc bill(x int) int { return Price(x) }\n"}
     after = {
         "price.go": WHOLE.replace("Price(x int) int", "Price(x int64, y int) int"),
         "bill.go": "package shop\n\nfunc bill(x int64) int { return Price(x, 1) }\n",
     }
-    assert _broken(git_repo, before, after) == []
+    assert _broken(before, after) == []
     after["bill.go"] = "package shop\n\nfunc bill(x int64) int { return Price(x + 1) }\n"
-    assert _broken(git_repo, before, after)
+    assert _broken(before, after)
 
 
-def test_a_new_name_for_a_parameter_breaks_nothing(git_repo) -> None:
+def test_a_new_name_for_a_parameter_breaks_nothing() -> None:
     before = {"price.go": WHOLE, "bill.go": "package shop\n\nfunc bill(x int) int { return Price(x) }\n"}
     assert (
-        _broken(
-            git_repo, before, {"price.go": WHOLE.replace("Price(x int) int { return x }", "Price(cents int) (sum int) { return cents }")}
-        )
-        == []
+        _broken(before, {"price.go": WHOLE.replace("Price(x int) int { return x }", "Price(cents int) (sum int) { return cents }")}) == []
     )
 
 

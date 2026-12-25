@@ -162,7 +162,9 @@ def format_impact_answer(
         parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
         parts += beside.told()
         checked = "No line of code, settings or scripts in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
-        parts.append(f"{UNSEEN}{'' if beside.lines_without_a_link or beside.lines_beside_the_code else f' {checked}'}")
+        rest = (beside.lines_without_a_link, beside.lines_beside_the_code, beside.handed_on, beside.not_looked_at, beside.not_in_the_graph)
+        is_told = any(rest) or beside.asked_by_text
+        parts.append(f"{UNSEEN}{'' if is_told else f' {checked}'}")
         return "\n".join(parts)
 
     held = f"{counted(len(cases), 'test')} in {counted(len({s['file_path'] for s in cases}), 'file')}"
@@ -178,7 +180,7 @@ def format_impact_answer(
     last = [*_only_its_shape(shape), *beside.told(), *_beyond(node_id, adapter, max_depth, affected)]
     if everything and affected:
         far = "to the end" if max_depth is None else f"up to {counted(max_depth, 'step')}"
-        head = whole(f" {far}, tests among it", affected) if beside.whole else f"All that the graph has {far}, tests among it"
+        head = whole(f" {far}, tests among it", affected, beside.asked_by_text) if beside.whole else f"All that the graph has {far}, tests among it"
         parts.append(f"{head}. Each row beyond the first step names whom it uses on the way (via).\n")
     if not everything:  # as much as an answer holds, the surest and nearest first, and the rest by file and line
         return "\n".join([*parts, *_in_room(_by_file(prod), of_tests, test_files), *last])

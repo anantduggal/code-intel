@@ -12,10 +12,11 @@ from tree_sitter import Language, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, joined_places
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import LANGUAGE
 from pipeline.py_declared_types import name_text, scope_statements
+from pipeline.source import Places
 
 TIER = "field"
 
@@ -33,6 +34,7 @@ class Declared(NamedTuple):
 
     file: str
     line: int
+    column: int  # in bytes
     qualified: str
     owner: str  # the id of the class
     name: str
@@ -138,28 +140,34 @@ def _strings_in(node: SyntaxNode) -> list[tuple[int, int]]:
     return found
 
 
+#: Where a link stands: the line, and the column in characters of the field's own name. No column where a value gets into a field without its
+#: name, by its position: ``Box(4)``.
+Place = tuple[int] | tuple[int, int]
+
+
 class FieldLinks:
-    """The links to fields, one for each user, field and kind, with every line and what is written there."""
+    """The links to fields, one for each user, field and kind, with every place and what is written there."""
 
     def __init__(self) -> None:
-        self._links: dict[tuple[str, str, EdgeType], tuple[dict[int, bool], list[tuple[int, str]]]] = {}
+        self._links: dict[tuple[str, str, EdgeType], tuple[dict[Place, bool], list[tuple[int, str]]]] = {}
 
-    def add(self, source: str, target: str, kind: EdgeType, line: int, value: str = "", sure: bool = True) -> None:
-        lines, values = self._links.setdefault((source, target, kind), ({}, []))
-        lines[line] = sure or lines.get(line, False)
+    def add(self, source: str, target: str, kind: EdgeType, at: Place, value: str = "", sure: bool = True) -> None:
+        places, values = self._links.setdefault((source, target, kind), ({}, []))
+        places[at] = sure or places.get(at, False)
         if value:
-            values.append((line, value))
+            values.append((at[0], value))
 
     def into(self, graph: KnowledgeGraph) -> int:
-        """A link is as sure as its surest line; one that is less sure says so itself."""
-        for (source, target, kind), (lines, values) in self._links.items():
-            meta: dict[str, object] = {"resolution_tier": TIER, "language": "python", "lines": sorted(lines), "call_line": min(lines)}
-            certain = any(lines.values())
-            if certain and not all(lines.values()):
-                meta["places"] = [[line] if lines[line] else [line, None, MAY_RUN] for line in sorted(lines)]
+        """A link is as sure as its surest place; one that is less sure says so itself."""
+        for (source, target, kind), (places, values) in self._links.items():
+            lines, surest = sorted({at[0] for at in places}), 1.0 if any(places.values()) else MAY_RUN
+            each = ((at[0], at[1] if len(at) == 2 else None, 1.0 if sure else MAY_RUN) for at, sure in places.items())
+            meta: dict[str, object] = {
+                "resolution_tier": TIER, "language": "python", "lines": lines, "call_line": lines[0], "places": joined_places(each, below=surest),
+            }  # fmt: skip
             if kind == EdgeType.WRITES:
                 meta["values"] = [list(value) for value in sorted(values)]
-            graph.add_edge(Edge(source, target, kind, 1.0 if certain else MAY_RUN, meta))
+            graph.add_edge(Edge(source, target, kind, surest, meta))
         return len(self._links)
 
 
@@ -181,9 +189,9 @@ class Fields:
             by_method = field if (owner, name) in self._in_body else by_method
         return by_method
 
-    def declare(self, declared: Sequence[Declared], links: FieldLinks) -> dict[str, str]:
+    def declare(self, declared: Sequence[Declared], links: FieldLinks, places: Callable[[str], Places]) -> dict[str, str]:
         """Puts these fields into the graph. Returns those that only a method of a subclass names, each with the field of the class above
-        that it is."""
+        that it is. ``places``: of a file, by its path."""
         self._in_body |= {(each.owner, each.name): each.in_body for each in declared}
         self._graph.remove_nodes({n.id for n in self._graph.iter_nodes() if n.kind == NodeKind.FIELD and n.file_path in self._files})
         above: dict[str, str] = {}
@@ -195,8 +203,17 @@ class Fields:
                 continue
             self._graph.add_node(field_node(each, own, self._graph.get_node(each.owner)))
             if up is not None:
-                links.add(own, up, EdgeType.WRITES, each.line, default_of(each.statement))
+                links.add(own, up, EdgeType.WRITES, _stands(places(each.file).at(each.line - 1, each.column)), default_of(each.statement))
         return above
+
+
+def _stands(at: Sequence[int]) -> Place:
+    return at[0], at[1]
+
+
+def where(places: Places, name: SyntaxNode | None, given: SyntaxNode) -> Place:
+    """Where a field is used: at its ``name``, else on the line of what gets into it, or out of it, by its position."""
+    return (given.start_point[0] + 1,) if name is None else _stands(places.of(name))
 
 
 def given_to_fields(node: SyntaxNode, parameters: Sequence[tuple[str, bool]]) -> Iterator[tuple[str, SyntaxNode, bool]]:
@@ -243,7 +260,10 @@ def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int,
             statement = statement.parent
         named, qualified = name_text(name), owner.rsplit(":", 2)[1]
         written = statement if statement.type.endswith("assignment") else name
-        found.setdefault((owner, named), Declared(path, name.start_point[0] + 1, f"{qualified}.{named}", owner, named, in_body, written))
+        found.setdefault(
+            (owner, named),
+            Declared(path, name.start_point[0] + 1, name.start_point[1], f"{qualified}.{named}", owner, named, in_body, written),
+        )
 
     for line, owner in classes.items():
         body = definitions[line].child_by_field_name("body") if line in definitions else None

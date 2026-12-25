@@ -44,6 +44,10 @@ class Fixtures:
         self._asked: dict[str, frozenset[str]] = {}
         self._variables = functools.cache(self._read_variables)
         self._marks = functools.cache(self._read_marks)
+        # of a file, asked for by each test in it
+        self._bound = functools.cache(lambda path: bound_names(self._file(path)))
+        self._at_the_top = functools.cache(self._read_the_top)
+        self._looked_in = functools.cache(lambda path: [path, *(str(folder / "conftest.py") for folder in PurePosixPath(path).parents)])
         for node in graph.iter_nodes():
             if node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or not node.file_path.endswith(".py"):
                 continue  # functions of other languages have decorators, too: ``#[inline]`` in Rust
@@ -108,7 +112,7 @@ class Fixtures:
     def _places(self, node: Node, above: Callable[[str], list[str]]) -> tuple[list[str], list[str]]:
         """The classes, and the files, in which pytest looks for the fixtures of a function, in this order; a file may not be there yet."""
         classes = [each for cls in self._classes(node) for each in above(cls.id)]
-        return classes, [node.file_path, *(str(folder / "conftest.py") for folder in PurePosixPath(node.file_path).parents)]
+        return classes, self._looked_in(node.file_path)
 
     def found(
         self, node: Node, name: str, above: Callable[[str], list[str]], named: Callable[[str, str], str | None], read: Callable[[str], None]
@@ -183,20 +187,20 @@ class Fixtures:
         """The name of a fixture, which its decorator can say: ``@pytest.fixture(name="cart")``; None for any other function."""
         for decorator in node.decorators or ():
             match = _DECORATOR.match(decorator)
-            if match is not None and self._makes_fixtures(node.file_path, match[1]):
+            if match is not None and self.makes_fixtures(node.file_path, match[1]):
                 call = _call(decorator) if match[2] else None
                 given = next((k.value for k in call.keywords if k.arg == "name"), None) if call is not None else None
                 return given.value if isinstance(given, ast.Constant) and isinstance(given.value, str) else node.name
         return None
 
-    def _makes_fixtures(self, path: str, dotted: str) -> bool:
+    def makes_fixtures(self, path: str, dotted: str) -> bool:
         """Whether a decorator is ``fixture`` of pytest or of a package beside it, by the imports of the file, or a variable that the file
         sets to it: ``module_fixture = pytest.fixture(scope="module")``."""
         origin = self._origin(path, dotted)
         if "." in origin:
             return origin.rsplit(".", 1)[1] in ("fixture", "yield_fixture")
         made = self._variables(path).get(origin) if self._may_set(path, origin) else None
-        return made is not None and made != dotted and "." in self._origin(path, made) and self._makes_fixtures(path, made)
+        return made is not None and made != dotted and "." in self._origin(path, made) and self.makes_fixtures(path, made)
 
     def _may_set(self, path: str, name: str) -> bool:
         """Whether a file can set the name: in its text it stands in front of a ``=``. A decorator that nobody imports is mostly the language's
@@ -206,12 +210,16 @@ class Fixtures:
     def _origin(self, path: str, dotted: str) -> str:
         """``pytest.fixture`` for ``fx`` after ``from pytest import fixture as fx``."""
         first, dot, rest = dotted.partition(".")
-        return f"{bound_names(self._file(path)).get(first, first)}{dot}{rest}"
+        return f"{self._bound(path).get(first, first)}{dot}{rest}"
 
     def _is_imported_at_the_top(self, path: str, name: str) -> bool:
-        """An import in a function brings pytest no fixture."""
+        names, starred = self._at_the_top(path)
+        return starred or name in names
+
+    def _read_the_top(self, path: str) -> tuple[frozenset[str], bool]:
+        """What the imports at the top of a file bind, and whether a star is among them. An import in a function brings pytest no fixture."""
         top = [each for each in records(self._file(path)) if not each.get("deferred")]
-        return any(each.get("is_star") or name in bound_by(each) for each in top)
+        return frozenset(name for each in top for name in bound_by(each)), any(each.get("is_star") for each in top)
 
     def _file(self, path: str) -> Node | None:
         return self._graph.get_node(f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}")

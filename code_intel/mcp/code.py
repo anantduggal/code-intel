@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import io
 import re
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from code_intel.freshness.seen import Seen
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.source import python_tree
@@ -81,6 +83,13 @@ class Source:
 
     roots: dict[str, Path]  # by the prefix that their paths have in the graph
     index: Path  # the folder of the graph's files
+    seen: Seen | None = None  # what the look at the disk for this question found, see `at`
+
+    def at(self, seen: Seen | None) -> Source:
+        """The same files for one question, with what the look found that was taken for it."""
+        for_it = dataclasses.replace(self, seen=seen)
+        vars(for_it)["_manifest"] = self._manifest  # read once for all questions
+        return for_it
 
     @functools.cached_property
     def _manifest(self) -> BuildManifest | None:
@@ -142,7 +151,9 @@ class Source:
         if self._manifest is None:
             return set()
         found = resolve_source_paths(file_paths, self.roots)
-        return {path for path, place in found.items() if self._manifest.changed_since_build(path, place) is True}
+        looked_at = {path for path, place in found.items() if self.seen is not None and self.seen.noted(str(place)) is not None}
+        changed = {path for path in found.keys() - looked_at if self._manifest.changed_since_build(path, found[path]) is True}
+        return changed | (looked_at & self.seen.left.keys() if self.seen is not None else set())
 
 
 def _ending(path: Path, source: bytes) -> str:

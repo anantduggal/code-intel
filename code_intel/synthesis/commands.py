@@ -9,13 +9,16 @@ import click
 
 from code_intel.cli import DEFAULT_DB_PATH, _fail, _validate_db
 from code_intel.extras import EXTRA_PACKAGES, has_extra, how_to_add
+from code_intel.for_others import for_others
 from code_intel.freshness.ask import up_to_date
+from code_intel.review.snapshot import NamedFiles
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.frontmatter import parse_frontmatter
 from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
+from pipeline.fingerprint import resolve_repo_root
 
 
 @click.command()
@@ -55,9 +58,6 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
 
     from code_intel.db import GraphStore
 
-    adapter = GraphStore(db_path)
-    adapter.init_db(read_only=True)
-
     # Create IntentStore if Pinecone key available (graceful degradation)
     intent_store = None
     if os.getenv("PINECONE_API_KEY"):
@@ -70,7 +70,10 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
 
     repo_path = Path.cwd()
     click.echo(f"Assembling context for scope: {scope_str}")
-    ctx = assemble_context(adapter, intent_store, repo_path, scope_str)
+    adapter = GraphStore(db_path)
+    adapter.init_db(read_only=True)
+    with for_others(resolve_repo_root(db_path), db_path, "the model is asked") as handed, handed.graph(adapter) as own:
+        ctx = assemble_context(own, intent_store, repo_path, scope_str)
     click.echo(f"Assembled context: {len(ctx.changed_symbols)} symbols, {len(ctx.changed_files)} files")
 
     # Output setup (shared between single and multi-doc paths)
@@ -136,7 +139,7 @@ def backfill_features(docs_dir: str) -> None:
     # Sync to Pinecone if API key is set
     if os.getenv("PINECONE_API_KEY"):
         try:
-            store = FeatureStore()
+            store, pages = FeatureStore(), NamedFiles()  # of a page with an edit that the user hides from git what git holds
             store.delete_namespace()
             click.echo("Cleared Pinecone features namespace")
 
@@ -144,7 +147,7 @@ def backfill_features(docs_dir: str) -> None:
             for md_file in sorted(docs_path.glob("*.md")):
                 if md_file.name == "_index.md":
                     continue
-                content = md_file.read_text()
+                content = (pages.read(md_file) or b"").decode()
                 fm, body = parse_frontmatter(content)
                 if not fm:
                     continue

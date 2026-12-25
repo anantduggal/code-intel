@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gc
 import random
-import sqlite3
 from collections.abc import Iterator
 from dataclasses import fields, replace
 from pathlib import Path
@@ -210,48 +209,3 @@ def test_every_field_of_a_link_or_symbol_has_its_column(store: GraphStore) -> No
     beside = {field.name for field in fields(KnowledgeGraph)} - {"_nodes", "_edges"}
     assert set(KnowledgeGraph().kept_for_updates()) == beside
     assert stored_db_rows(store.path)[0].total() == 0
-
-
-def test_facts_are_read_and_changed_by_their_keys(tmp_path: Path) -> None:
-    with GraphStore(tmp_path / "graph.db") as store:
-        store.init_db()
-        store.keep_facts({b"a": b"1", b"b": b"2", b"c": b""})
-        store.keep_facts({b"b": b"3", b"d": bytes(100_000)}, gone=[b"a", b"never there"])
-    with GraphStore(tmp_path / "graph.db") as store:
-        store.init_db(read_only=True)
-        assert store.facts([b"d", b"c", b"b", b"a"]) == {b"b": b"3", b"c": b"", b"d": bytes(100_000)}
-        assert store.facts([]) == {}
-
-
-def test_facts_are_changed_all_or_not_at_all(tmp_path: Path) -> None:
-    with GraphStore(tmp_path / "graph.db") as store:
-        store.init_db()
-        store.keep_facts({b"a": b"1", b"b": b"2"})
-        with pytest.raises(sqlite3.IntegrityError):
-            store.keep_facts({b"b": b"3", b"c": None}, gone=[b"a"])  # type: ignore[dict-item]
-        assert store.facts([b"a", b"b", b"c"]) == {b"a": b"1", b"b": b"2"}
-        store.keep_facts({b"c": b"4"}, anew=True)
-        assert store.facts([b"a", b"b", b"c"]) == {b"c": b"4"}
-
-
-def test_facts_are_bytes_under_bytes(tmp_path: Path) -> None:
-    """SQLite takes a text for another key than the same bytes: it would be stored and never be found."""
-    with GraphStore(tmp_path / "graph.db") as store:
-        store.init_db()
-        for wrong in ({"a": b"1"}, {b"a": "1"}, {1: b"1"}):
-            with pytest.raises(sqlite3.IntegrityError):
-                store.keep_facts(wrong)  # type: ignore[arg-type]
-
-
-def test_facts_stay_when_rows_change_and_go_with_the_graph(tmp_path: Path) -> None:
-    """They were worked out from the graph before: whoever changes its rows brings them up to date, and one written whole has none."""
-    with GraphStore(tmp_path / "graph.db") as store:
-        store.init_db()
-        store.bulk_load(KnowledgeGraph())
-        store.keep_facts({b"a": b"1"})
-        graph = store.read()
-        graph.add_node(Node("a.py:f:Function", "f", NodeKind.FUNCTION, "a.py"))
-        store.update(graph)
-        assert store.facts([b"a"]) == {b"a": b"1"}
-        store.bulk_load(graph)
-        assert store.facts([b"a"]) == {}

@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from code_intel import cli
 from code_intel.constants import EdgeType
-from code_intel.freshness import ask, current, refresh
+from code_intel.freshness import ask, current
 from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.conftest import GitRepo
 from code_intel.tests.differential import build, load, load_search, stored_db_diff
@@ -72,7 +72,7 @@ def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monke
 def test_the_comparison_before_an_answer_asks_git_once_for_each_thing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Where a question waits only for some languages the commit makes no difference."""
     repo, db = _project(tmp_path), tmp_path / "state" / "graph.db"
-    repo.write("a.go", "package a\n\nfunc A() {}\n")
+    repo.write("a.rs", "pub fn a() {}\n")
     repo.commit("one more")
     build(repo.path, db, incremental=False)
     started: list[str] = []
@@ -173,7 +173,6 @@ def test_each_build_publishes_the_history_it_read_when_head_keeps_moving(
         patch.setattr(coupling, "_parse_git_log", change)
         patch.setattr(embeddings, "embeddings_configured", lambda: mode == "cloud")
         patch.setattr(cli, "write_embedding_index", write_once)
-        patch.setattr(refresh, "write_embedding_index", write_once)
         args = ["build", "--repo", str(repo.path), "--db", str(db)]
         for index, flags in enumerate((["--enrich"] if mode == "enrich" else [], ["--incremental"]), 1):
             before = repo.head()

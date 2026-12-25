@@ -1,0 +1,2 @@
+Code of Rust and Go in a folder test, tests or spec, or in a file called test_ something, is judged as any other unless the language says that
+it is a test.

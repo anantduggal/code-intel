@@ -87,10 +87,15 @@ def not_of(repository: Path, db: str | Path) -> str:
         return ""
     if not (Path(recorded) / ".git").exists():  # gone, or a folder that lists several: a copy of it lists them, too
         return recorded if _lists_repositories(Path(recorded)) and not _lists_repositories(repository) else ""
-    if commit and _git(repository, "cat-file", "-e", f"{commit}^{{commit}}") is not None:
+    if commit and has_commit(repository, commit):
         return ""
     here, there = (_first_commits(folder) for folder in (repository, Path(recorded)))
     return recorded if here and there and not here & there else ""
+
+
+def has_commit(repository: Path, commit: str) -> bool:
+    """Whether git has the *commit* there: what names it is of this project."""
+    return _git(repository, "cat-file", "-e", f"{commit}^{{commit}}") is not None
 
 
 def _first_commits(folder: Path) -> set[str]:

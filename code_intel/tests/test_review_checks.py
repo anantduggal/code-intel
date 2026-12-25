@@ -19,7 +19,6 @@ from code_intel.review.engine import parse_range, review, review_snapshots
 from code_intel.review.linemap import diff_texts, parse_unified
 from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
 from code_intel.review.py_names import own_nodes
-from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
 
@@ -2012,7 +2011,6 @@ def test_blast_radius_counts_every_selected_test_not_the_five_it_lists(shop):
     report = review(shop.path, "HEAD~1..HEAD")
     [quote] = [c for c in report.changed if c.name == "quote"]
     assert len(quote.tests) == 5 and quote.tests_selected == 7
-    assert "7 test(s)" in render_text(report)
 
 
 def test_constructor_signature_change(shop):

@@ -18,7 +18,7 @@ from code_intel.db import GraphStore
 from code_intel.skills import source
 from code_intel.skills.report import render
 from code_intel.skills.sites import OPEN_CLASSES, Hit, Sites, find_sites
-from code_intel.skills.source import LineView, Match, PythonView, Shape, receiver, search, use_shape, view_of
+from code_intel.skills.source import LineView, Match, PythonView, Shape, pieces, receiver, search, use_shape, view_of
 from code_intel.tests.graph_fixture import build_graph, build_python_graph
 
 FILES = {
@@ -217,6 +217,42 @@ def test_name_mode_prints_the_line_where_a_symbol_is_handed_on(tmp_path: Path) -
     run = CliRunner().invoke(cli, ["sites", "--name", "price", "--db", str(db), "--repo", str(tmp_path / "repo")])
     assert run.exit_code == 0 and "a.py:5  at module level  best = max([1], key=price)" in run.output
     assert ": 0 code line(s) to decide by reading" in run.output  # the graph has decided it
+
+
+def test_name_mode_prints_every_line_that_calls_or_decorates(tmp_path: Path) -> None:
+    files = {
+        "a.py": "def price(n):\n    return n\n\n\n@price\ndef rate():\n    return price(3)\n",
+        "b.py": "def price(n):\n    return n + 1\n\n\nbest = price(4)\nworst = price(5)\n",
+        "test_b.py": "from b import price\n\n\ndef test_price():\n    assert price(1) == 2\n",
+        "notes.md": "price\n" * 9,
+    }
+    db = built(tmp_path / "repo", files)
+
+    def told(*more: str) -> list[str]:
+        run = CliRunner().invoke(cli, ["sites", "--name", "price", "--db", str(db), "--repo", str(tmp_path / "repo"), *more])
+        assert run.exit_code == 0, run.output
+        return [line.strip() for line in run.output.splitlines()]
+
+    lines = told()
+    at = lines.index("CALLS THE GRAPH RESOLVES, by callee (4)")
+    callees = {lines[at + 1]: lines[at + 2 : at + 4], lines[at + 4]: lines[at + 5 : at + 7]}
+    assert callees == {
+        "-> price (a.py): 2 lines": ["a.py:5  in rate  @price", "a.py:7  in rate  return price(3)"],
+        "-> price (b.py): 2 lines": ["b.py:5  at module level  best = price(4)", "b.py:6  at module level  worst = price(5)"],
+    }
+    # what is not printed is said, and how to see it: nine lines of a page are a sample of eight, and the tests are not asked for
+    assert lines[-1].endswith("1 hit(s) are not listed above: --limit 41 lists them; 2 in tests: --tests lists them.")
+    whole = told("--tests", "--limit", "41")
+    assert whole[-1].endswith("every hit is listed above.") and "test_b.py:5  in test_price [test]  assert price(1) == 2" in whole
+    assert sum(line.startswith("notes.md:") for line in whole) == 9
+
+
+def test_name_mode_says_how_many_lines_a_limit_leaves_out(tmp_path: Path) -> None:
+    db = built(tmp_path / "repo", {"a.py": "def price(n):\n    return n\n\n\none = price(1)\ntwo = price(2)\nthree = price(3)\n"})
+    run = CliRunner().invoke(cli, ["sites", "--name", "price", "--limit", "1", "--db", str(db), "--repo", str(tmp_path / "repo")])
+    assert "-> price (a.py): 3 lines" in run.output and "a.py:5" in run.output and "a.py:6" not in run.output
+    assert "… 2 more (--limit)" in run.output and "2 hit(s) are not listed above: --limit 3 lists them." in run.output
+    assert "every hit is listed above" not in run.output
 
 
 # ------------------------------------------------------------------------------------------------ closed only when settled
@@ -596,6 +632,20 @@ def test_a_file_too_big_to_hold_gives_each_line_with_the_text_around(tmp_path: P
     (tmp_path / "data.js").write_text("é = 1\n" + "x" * 5_000 + " total(1) total(2)" + "y" * 5_000 + "\n\nsubtotal\ntotal")
     first, last = search(tmp_path, ["total"])
     assert (first.line, first.text[first.col :][:8], last.line, last.text) == (2, "total(1)", 5, "total") and len(first.text) < 2_000
+
+
+def test_a_piece_of_a_word_is_found_in_any_case_and_in_a_file_too_big_to_hold_as_in_a_small_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "data.js").write_text("İé = Orders\n\n/ORDERS/5 reorders, order\n" + "lastOrder" * 9)
+    found = pieces(tmp_path, ["order", "orders"])
+    assert [(m.line, m.text[m.col : m.col + len(m.name)]) for m in found[:3]] == [(1, "Order"), (1, "Orders"), (3, "ORDER")] and len(
+        found
+    ) == 16
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 10)
+    for bytes_at_one_time in (1, 7, 1_000):
+        monkeypatch.setattr(source, "_PART", bytes_at_one_time)
+        assert pieces(tmp_path, ["order", "orders"]) == found
 
 
 def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> None:

@@ -34,10 +34,19 @@ from mcp.types import CallToolResult, ContentBlock, TextContent
 from code_intel.db import GraphStore
 from code_intel.freshness.ask import is_read_over, up_to_date
 from code_intel.freshness.revisions import CURRENT_FILE, DATABASE, RevisionStore, resolve_graph, state_dir_of, state_of
+from code_intel.freshness.seen import Seen
 from code_intel.mcp.serving import ServingGraph
 from pipeline.file_state import stamp
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class LastLook:
+    """What the look at the disk found that was taken for the question which is asked now; :meth:`GraphFollower.ask` puts it here, just
+    before the tool runs."""
+
+    seen: Seen | None = None
 
 
 @dataclass
@@ -50,6 +59,7 @@ class GraphState:
     mcp: FastMCP
     #: What the tools read: the whole graph in memory, or the store where it cannot be held.
     graph: ServingGraph | GraphStore | None = None
+    look: LastLook = field(default_factory=LastLook)
     _extras: dict[str, Any] = field(default_factory=dict)
 
     def cached(self, key: str, make: Callable[[], Any]) -> Any:
@@ -62,9 +72,15 @@ class GraphState:
 class GraphFollower:
     """Load ``db`` (a state directory's graph path) and reload it whenever CURRENT moves."""
 
-    def __init__(self, db: str | Path, load: Callable[[Path, str | None], GraphState], repo: str | Path | None = None) -> None:
-        """``repo``: where the user says that the graph's project is."""
-        self.db = Path(db)
+    def __init__(
+        self,
+        db: str | Path,
+        load: Callable[[Path, str | None], GraphState],
+        repo: str | Path | None = None,
+        now: Callable[..., Path] = up_to_date,
+    ) -> None:
+        """``repo``: where the user says that the graph's project is. ``now``: what gives the graph of the code as it is."""
+        self.db, self._now = Path(db), now
         self._repo = repo
         self._store = RevisionStore(state_of(self.db))
         self._current_file = self._store.state_dir / CURRENT_FILE
@@ -85,9 +101,10 @@ class GraphFollower:
         came = time.monotonic()
         with self._comparing:
             if self._compared_from < came:
-                begin, missing = time.monotonic(), list[str]()
-                self._follow(up_to_date(self.db, self._repo, apart=True, tell=missing.append))
+                begin, missing, looks = time.monotonic(), list[str](), list[Seen]()
+                self._follow(self._now(self.db, self._repo, apart=True, tell=missing.append, saw=looks.append))
                 self._compared_from, self.missing = begin, missing
+                self.get().look.seen = looks[-1] if looks else None
         state = self.get()
         if self._not_loaded is not None:
             raise RuntimeError(f"The graph of the code as it is now cannot be loaded: {self._not_loaded}") from self._not_loaded

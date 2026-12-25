@@ -35,10 +35,10 @@ graph with the files. Nothing differs: it answers. Something does, a saved
 edit, another branch, a new commit: it updates the graph as `build --incremental` does, with the options of the last build, and
 then answers. On the command line a line on stderr says so.
 
-**It waits for edits in Python, TypeScript and JavaScript.** In Go, Rust, Java, Kotlin, C and C++ an update still takes long, so after
+**It waits for edits in Go, Python, TypeScript and JavaScript.** In Rust, Java, Kotlin, C and C++ an update still takes long, so after
 an edit there it answers from the last build as before, and names the changed file on stderr. `code-intel build --incremental` brings
 it in. In a project that has such files, it also leaves everything else that needs a build of the whole graph to the next build: a
-change of `go.mod` or `pyproject.toml`, a commit in which no Python, TypeScript or JavaScript changed.
+change of `go.mod` or `pyproject.toml`, a commit in which no Go, Python, TypeScript or JavaScript changed.
 
 - Another build runs: the question waits for it and compares again.
 - A server has the update run in a process of its own and serves other requests meanwhile. Questions that wait together share one

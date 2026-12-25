@@ -17,8 +17,10 @@ from typing import Any, Literal
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import qual_of
+from pipeline.languages.of_file import as_text_says, suffix
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_modules import relative_import
-from pipeline.ts_parser import _TS_EXTENSIONS, parse_file
+from pipeline.ts_parser import parse_file
 from pipeline.ts_scopes import FUNCTIONS, binder, is_rebound, parameters, pattern_names
 
 Answer = Literal["broken", "unclear", "found"]
@@ -69,7 +71,7 @@ class TsFiles:
         """The lines of the file at *path* that use *gone*, which the file *home* lost, or have what took its place. *had_it*: the files that
         passed the name on and do no more."""
         name, homes = gone.name, had_it | {home}
-        if PurePosixPath(path).suffix not in self.extensions:
+        if not self.reads(path):
             return
         file = self._file(path)
         member = gone.kind == NodeKind.METHOD
@@ -153,7 +155,7 @@ class TsFiles:
         """What *name* is in the module that *specifier* names in *path*: "found" where it leads to a definition or out of the
         repository, "broken" where it came from one of *homes* and nothing gives it any more, None where neither is known."""
         if specifier.startswith("."):
-            target = relative_import(specifier, path, self.files)
+            target = relative_import(specifier, self._with_ending(path), self.files)
         elif (target := self.leads(path, specifier)) is None:
             return "found" if self._outside(specifier) else "unclear"
         if target is None:
@@ -196,7 +198,14 @@ class TsFiles:
 
     def _meant(self, path: str, specifier: str, home: str) -> bool:
         """The import named *home*, a file that is gone."""
-        return home not in self.files and relative_import(specifier, path, {home}) == home
+        return home not in self.files and relative_import(specifier, self._with_ending(path), {home}) == home
+
+    def reads(self, path: str) -> bool:
+        """Whether the file is TypeScript or JavaScript, a program without an ending, too."""
+        return suffix(self._with_ending(path)) in self.extensions
+
+    def _with_ending(self, path: str) -> str:
+        return path if suffix(path) else as_text_says(path, self.text(path))
 
     def _read_before(self, path: str, text: str) -> _File:
         if path not in self._before:
