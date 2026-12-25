@@ -46,7 +46,7 @@ from pipeline.package_names import pyproject, read_small, table
 from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
-from pipeline.test_paths import is_test_path, is_test_place
+from pipeline.test_paths import is_only_a_conftest, is_test_path, is_test_place
 from pipeline.ts_file_walker import is_ts
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
@@ -138,8 +138,8 @@ def _is_test_site(node: Node) -> bool:
 
 
 def _classify_test(node: Node, graph: KnowledgeGraph) -> str | None:
-    """DEAD-007: Test functions and fixtures are alive."""
-    if _in_test_code(node):
+    """DEAD-007: Test functions and fixtures are alive. A helper in a ``conftest.py`` beside the code is when something uses it."""
+    if _in_test_code(node) and not is_only_a_conftest(node.file_path):
         return "alive_test: test function"
     return None
 
@@ -928,7 +928,7 @@ def _detect_suspected(
     extended: set[str],
 ) -> dict[str, str]:
     """Find suspected-dead symbols (test-only callers or single low-confidence caller). None of *in_live_text*: other code than
-    the tests holds their path in a string. And of the classes *extended* by other code than the tests, none for its test-only callers."""
+    the tests holds their path in a string. And of those *extended* by other code than the tests, or written for them, none for its test-only callers."""
     suspected: dict[str, str] = {}
 
     for nid in symbol_ids - dead_candidates:
@@ -2209,6 +2209,7 @@ def detect_dead_code(
             test_node_ids.add(node.id)
 
     extended = {e.target_id for e in graph.get_edges(edge_type=EdgeType.EXTENDS) if e.source_id not in test_node_ids}
+    extended |= {nid for nid in symbol_ids if is_only_a_conftest(symbol_by_id[nid].file_path)}  # tests are what it is for
     suspected = _detect_suspected(
         symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text, extended
     )
