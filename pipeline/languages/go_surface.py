@@ -18,7 +18,7 @@ from pipeline.languages.engine import Grammar, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_modules import OtherModules, module_path, oldest_go, read_mod_file
 from pipeline.languages.go_parse import FUNCTIONS, in_scope, names_declared, parse_go, part, type_param_nodes
-from pipeline.languages.go_std import std_declarations, std_fields, std_name
+from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, UNKNOWN, array_length, unquoted
 
 if TYPE_CHECKING:
@@ -752,10 +752,7 @@ class Surface:
                 return self.package(below) if below in self._files else None
         if (std := std_declarations().get(path)) is not None:
             name = std_name(path)
-            found = read_package(path, ((f"{name}.go", f"package {name}\n{source}\n".encode()) for source in std.values()))
-            for name, fields in std_fields().get(path, {}).items():
-                found.members.setdefault(name, {}).update({field: Member(Place(path, 0, 0), (path, name)) for field in fields.split()})
-            return found
+            return read_package(path, ((f"{name}.go", f"package {name}\n{source}\n".encode()) for source in std.values()))
         for folder in (each.rpartition("/")[0] for each in self._mod_files):  # beside a go.work as well
             if (vendored := "/".join(filter(None, (folder, "vendor", path)))) in self._files:
                 return self.package(vendored)
