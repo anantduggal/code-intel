@@ -5651,8 +5651,7 @@ class _ClassResolver:
         """What may have bound the name of a variable last: None for the file's own statement, else the file and the name there that an import
         takes; both empty for one that leads to no file of the graph (``from ._version import version``, which a build writes)."""
         own: list[tuple[str, str] | None] = [None]
-        node = self.graph.get_node(_file_id(file_path))
-        if file_path not in self._module_files.with_stars and not any(name in bound_by_record(imp) for imp in records(node)):
+        if file_path not in self._module_files.with_stars and not self.import_binds(file_path, name):
             return own
         return self._memo(self._ways_cache, (file_path, name), own, self._find_ways_to, file_path, name)
 
