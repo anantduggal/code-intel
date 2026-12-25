@@ -275,6 +275,18 @@ def test_a_caller_that_changed_its_name_or_place_still_uses_what_is_gone(git_rep
     assert not _by_rule(review(repo.path, "HEAD~2..HEAD"), "removed-still-referenced")
 
 
+def test_a_line_is_asked_by_the_function_that_it_stands_in_now(git_repo):
+    """``key`` becomes ``_key``, with the function inside of it, and a new one takes the old name."""
+    repo = git_repo("web")
+    repo.write("tsconfig.json", "{}\n")
+    key = "export function key(c: () => number) {\n  function mapped() {\n    return c() + 1\n  }\n\n  return mapped()\n}\n"
+    repo.write("src/key.ts", key)
+    repo.commit("before")
+    repo.write("src/key.ts", key.replace("function key", "function _key") + "\nexport function key(c: () => number) {\n  return _key(c)\n}\n")
+    repo.commit("after")
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+
+
 def test_a_typescript_caller_that_was_renamed_with_its_file(git_repo):
     repo = git_repo("web")
     rates = "export function rate(x: number) {\n  return x * 2\n}\n"
