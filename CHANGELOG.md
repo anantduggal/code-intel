@@ -1737,6 +1737,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The first review of a project starts from the graph that is already built.** After `code-intel build`, a review built the whole graph of the base commit once more.
+  Now it takes whichever kept graph the fewest files differ from, of a build, a question or an earlier review, on any branch and with uncommitted edits, and reads
+  only those files again. The result is the graph of a whole build, link for link. Existing graphs are rebuilt once.
+  Where a project commits its `.code-intel/` folder, no graph in it is used, not even that of an earlier review: a branch could bring one that hides what it breaks.
 - **One table says into which units a change is cut for the review.** 29 small changes lie side by side in one repository and are
   reviewed once; five tests take the place of one or more for each change. Nothing changes in how code-intel behaves.
 - **The tests of what still uses a removed name share two reports.** 81 cases that each built a repository and its report lie side
