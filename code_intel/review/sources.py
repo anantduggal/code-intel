@@ -77,6 +77,19 @@ def read_listed(root: Path, rel_path: str, files: Collection[str]) -> bytes | No
     return read_file(root, name)
 
 
+def one_line_end(text: str) -> str:
+    """*text* with a line feed, and nothing else, at the end of a line, as git has it. A carriage return by itself is a character inside of a line, and
+    is shown as one: taken for an end it puts the rest of a changed line at the left edge of a diff, where it passes for something else than changed
+    text."""
+    return text.replace("\r\n", "\n").replace("\r", "␍")
+
+
+def as_lines(text: str) -> list[str]:
+    """The lines of a file or a diff as git counts them. ``str.splitlines`` ends one at a form feed and at eight more characters, too."""
+    lines = one_line_end(text).split("\n")
+    return lines if lines[-1] else lines[:-1]
+
+
 @dataclass
 class Snapshot:
     """One side of a review: its graph plus the source text the checks quote."""
@@ -99,7 +112,7 @@ class Snapshot:
     def lines(self, rel_path: str) -> list[str]:
         """Source lines of a file of this side ([] when it is absent or unreadable)."""
         if rel_path not in self._lines:
-            self._lines[rel_path] = self.source(rel_path).decode("utf-8", errors="replace").splitlines()
+            self._lines[rel_path] = as_lines(self.source(rel_path).decode("utf-8", errors="replace"))
         return self._lines[rel_path]
 
     def language(self, path: str | None) -> str | None:
