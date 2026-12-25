@@ -9,7 +9,7 @@ of this file or another, and the base address a client was made with. What is co
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, overload
 
@@ -20,13 +20,13 @@ from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
 from pipeline.languages.ts_changed import Changes
 from pipeline.ts_modules import is_node_module
 from pipeline.ts_parser import unwrap_expression
+from pipeline.ts_texts import NAMES, constants, may_have, member, text_of
 
 if TYPE_CHECKING:
     from tree_sitter import Node
 
     from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
 
-_NAMES = ("identifier", "shorthand_property_identifier")  # the second one is both key and value: ``{ baseURL }``
 _INNER = {"member_expression": "object", "call_expression": "function", "new_expression": "constructor"}
 _INNER |= dict.fromkeys(("parenthesized_expression", "non_null_expression"), "")
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
@@ -79,7 +79,7 @@ class Requests:
         self.inside: dict[str, str] = {}  # file -> its path inside its package
         self._foreign: dict[tuple[str, str], bool] = {}  # (file, specifier) -> whether it means a package
         self._constants: dict[tuple[str, int, int], dict[str, Node]] = {}  # a block -> what each ``const`` in it is given
-        self.changes = Changes(self)
+        self.changes = Changes(_NamesOfTheTracer(self))
         self._unsure: set[str] = set()  # of the call that is read now: "address", "method", where an object that says it may change
 
     def notes(self) -> dict[str, Mapping[str, object]]:
@@ -237,17 +237,17 @@ class Requests:
         member of a constant object. None for a parameter, for what is assigned again, and for what is no name."""
         if node is None:
             return None
-        named = node.type in _NAMES
+        named = node.type in NAMES
         if named and (scope := self.tr.scope_of(m, node)) is not None:
             key = (m.path, scope.start_byte, scope.end_byte)
             if key not in self._constants:
-                self._constants[key] = dict(reversed([*_constants(scope)]))  # the first of a name
+                self._constants[key] = dict(reversed([*constants(scope)]))  # the first of a name
             value = self._constants[key].get(_text(node))
             return (m, value) if value is not None else None
         root: Node | None = node
         while root is not None and root.type == "member_expression":
             root = _unwrap(root.child_by_field_name("object"))
-        if root is None or root.type not in _NAMES:
+        if root is None or root.type not in NAMES:
             return None
         bound = None
         if self.tr.scope_of(m, root) is None:
@@ -264,23 +264,7 @@ class Requests:
 
     def text(self, m: Module, node: Node | None, steps: int = 0, beyond: Beyond | None = None) -> str:
         """The text an expression gives, with ANY for each part that is computed when the code runs. *beyond*: what else can be read."""
-        node = _unwrap(node)
-        if node is None or steps > _MAX_STEPS:
-            return ANY
-        if node.type in ("string", "template_string"):
-            return "".join(self._piece(m, c, steps, beyond) for c in node.named_children)
-        if node.type == "binary_expression" and any(c.type == "+" for c in node.children):
-            return "".join(self.text(m, node.child_by_field_name(side), steps + 1, beyond) for side in ("left", "right"))
-        value = self.declared(m, node) if node.type in (*_NAMES, "member_expression") else None
-        if value is not None:
-            return self.text(*value, steps + 1, beyond)
-        return beyond(m, node, steps) if beyond is not None else ANY
-
-    def _piece(self, m: Module, piece: Node, steps: int, beyond: Beyond | None) -> str:
-        if piece.type == "string_fragment":
-            return _text(piece)
-        inner = piece.named_children[0] if piece.type == "template_substitution" and piece.named_children else None
-        return self.text(m, inner, steps + 1, beyond) if inner is not None else ANY
+        return text_of(m, node, self.declared, beyond, steps)
 
     def _spread(self, m: Module, options: Node | None, name: str, reader: Reader) -> str:
         """The text of a key that an object literal has from the one object that it spreads."""
@@ -296,7 +280,7 @@ class Requests:
         if held is None:
             return reader.of_key(m, _unwrap(options), "method")
         given = self.option(*held, "method")
-        text = self._spread(*held, "method", reader) if _is_open(held[1], "method") else ""
+        text = self._spread(*held, "method", reader) if may_have(held[1], "method") else ""
         return reader.with_later(
             m, _unwrap(options), "method", self.text(held[0], given, beyond=reader.beyond) if given is not None else text
         )
@@ -310,17 +294,11 @@ class Requests:
     def option(self, m: Module, options: Node | None, name: str) -> Node | None:
         """The value an object literal gives a key; None when it has none, or when what it spreads may give another."""
         options = _unwrap(options)
-        found = None
-        for part in options.named_children if options is not None and options.type == "object" else ():
-            if part.type == "spread_element":
-                found = None
-            elif part.type == "pair" and _text(part.child_by_field_name("key")).strip("'\"") == name:
-                found = part.child_by_field_name("value")
-            elif part.type == "shorthand_property_identifier" and _text(part) == name:
-                found = part
-        if options is not None and options.type == "object" and self.changes.may_differ(m, options, name):
+        if options is None or options.type != "object":
+            return None
+        if self.changes.may_differ(m, options, name):
             self._unsure.add("address")
-        return _unwrap(found)
+        return member(options, name)
 
     def _method(self, m: Module, options: Node | None) -> str:
         """The method the options give; GET where they give none, "ANY" where they cannot be read."""
@@ -329,7 +307,7 @@ class Requests:
         before, self._unsure = self._unsure, set()
         held = self.object_of(m, options)
         given = self.option(*held, "method") if held is not None else None
-        if held is None or (given is None and _is_open(held[1], "method")):
+        if held is None or (given is None and may_have(held[1], "method")):
             method = "ANY"
         else:
             method = _verb(self.text(held[0], given)) if given is not None else "GET"
@@ -376,7 +354,7 @@ class Requests:
         given = [(name, value) for name in client.base if (value := self.option(*options, name)) is not None]
         if len(given) == 1:
             return self.text(options[0], given[0][1]), given[0][0] in client.resolved
-        return _UNREAD if given or any(_is_open(options[1], name) for name in client.base) else None
+        return _UNREAD if given or any(may_have(options[1], name) for name in client.base) else None
 
     def _made_by(self, walker: _Walker, node: Node | None, client: Client) -> _Base | None:
         """The base address in the call that made a client, following ``extend`` to the client it extends."""
@@ -429,13 +407,51 @@ class Requests:
         return in_constructor[-1] if in_constructor else value
 
 
-def _constants(scope: Node) -> Iterator[tuple[str, Node]]:
-    """(name, value) of each ``const`` that stands directly in a block."""
-    for statement in scope.named_children:
-        if statement.type == "lexical_declaration" and any(c.type == "const" for c in statement.children):
-            for d in statement.named_children:
-                if d.type == "variable_declarator" and (value := d.child_by_field_name("value")) is not None:
-                    yield _text(d.child_by_field_name("name")), _unwrap(value)
+class _NamesOfTheTracer:
+    """How the tracer finds the names of a file, for ``Changes``. What another file does with an object is not looked at."""
+
+    def __init__(self, requests: Requests) -> None:
+        self.requests: Requests = weakref.proxy(requests)  # as there: the two would hold each other
+        self.tr = requests.tr
+
+    def place(self, at: Module) -> tuple[str, Node]:
+        return at.path, at.tree.root_node
+
+    def scope_of(self, at: Module, name: Node) -> Node | None:
+        return self.tr.scope_of(at, name)
+
+    def bound_in(self, at: Module, scope: Node) -> Container[str]:
+        return self.tr.bound_in(at, scope)
+
+    def is_known(self, at: Module, name: str) -> bool:
+        return any(name in names for names in (at.imports, at.decls, at.classes, at.variables))
+
+    def declared(self, at: Module, node: Node) -> tuple[Module, Node] | None:
+        return self.requests.declared(at, node)
+
+    def function_named(self, at: Module, name: str) -> tuple[Module, Node] | None:
+        return next(iter(self.tr.functions_named(self.tr.bind_module_name(at, name))), None)
+
+    def package_of(self, at: Module, name: str) -> str | None:
+        bound = self.tr.bind_module_name(at, name)
+        return bound[1] if bound is not None and bound[0] == "package" else None
+
+    def is_of_a_module(self, at: Module, member: Node) -> bool:
+        first: Node | None = member
+        while first is not None and first.type == "member_expression":
+            first = first.child_by_field_name("object")
+        is_name = first is not None and first.type == "identifier" and self.tr.scope_of(at, first) is None
+        return is_name and self.tr.bind_reference(at, member) is not None
+
+    def field(self, at: Module, member: Node) -> tuple[Module, Node] | None:
+        around = member.parent
+        while around is not None and around.type != "class_body":
+            around = around.parent
+        named = around.parent if around is not None else None
+        return self.requests.field_of(at.classes.get(_text(named.child_by_field_name("name"))) if named is not None else None, member)
+
+    def importers(self, at: Module, literal: Node) -> Iterable[tuple[Module, str, tuple[str, ...]]]:
+        return ()
 
 
 def _given(constructor: Node) -> Iterator[tuple[str, Node]]:
@@ -454,15 +470,6 @@ def _given(constructor: Node) -> Iterator[tuple[str, Node]]:
 def _arguments(call: Node) -> list[Node]:
     given = call.child_by_field_name("arguments")
     return [a for a in given.named_children if a.type != "comment"] if given is not None else []
-
-
-def _is_open(options: Node, name: str) -> bool:
-    """Whether an object that gives no readable value for a key may still have one: it spreads another, or computes a key."""
-    return any(
-        part.type == "spread_element" or name in _text(part.child_by_field_name("key") or part).strip("'\"[]").split("(")[0]
-        for part in options.named_children
-        if part.type != "comment"
-    )
 
 
 def _verb(text: str) -> str:

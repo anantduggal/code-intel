@@ -14,6 +14,8 @@ import logging
 import re
 from typing import Any
 
+from pipeline.frameworks.route_match import ANY
+
 logger = logging.getLogger(__name__)
 
 _ANGLE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")  # <int:pk> / <pk>
@@ -39,6 +41,22 @@ def join(*parts: str) -> str:
     if trailing and not out.endswith("/"):
         out += "/"
     return _SLASHES.sub("/", out)
+
+
+def known_end(path: str) -> tuple[str, bool]:
+    """What is known of a path that holds ANY where a part of it is computed when the code runs, and whether its front is open: all that stands
+    behind the last such part. ``/api/${version}/orders`` is served at a path that ends with ``/orders``; which one, nobody can say."""
+    _before, computed, rest = path.rpartition(ANY)
+    if not computed:
+        return path, False
+    _same_segment, slash, end = rest.partition("/")
+    return slash + end, True
+
+
+def is_unread(path: str) -> bool:
+    """Whether nothing is known of what a path ends with."""
+    end, is_open = known_end(path)
+    return is_open and not end.strip("/")
 
 
 def canonical(path: str, style: str = "brace") -> str:

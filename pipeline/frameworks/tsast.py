@@ -169,6 +169,8 @@ class ModuleInfo:
     default_export: str | None = None  # local name exported as default (``export default x``, ``module.exports = x``)
     named_exports: dict[str, str] = field(default_factory=dict)  # exported name -> local name
     default_node: Node | None = None  # the expression exported as default when it is not a plain name
+    named_nodes: dict[str, Node] = field(default_factory=dict)  # exported name -> expression: ``exports.API = "/api"``
+    hands_on: list[str] = field(default_factory=list)  # the modules of which all is exported again: ``export * from "./app"``
 
 
 def module_info(root: Node, language: Any = None) -> ModuleInfo:
@@ -251,16 +253,30 @@ def _export(node: Node, info: ModuleInfo) -> None:
         for name in _declared_names(decl):
             info.named_exports[name] = name
         return
+    source = string_value(node.child_by_field_name("source"))
+    if source is not None and not any(c.type in ("export_clause", "namespace_export") for c in node.named_children):
+        info.hands_on.append(source)
     for clause in node.named_children:
+        if clause.type == "namespace_export" and source is not None:  # export * as paths from "./paths"
+            exported = txt(clause.named_children[0]) if clause.named_children else ""
+            info.named_exports[exported] = _handed_on(info, source, "*")
         if clause.type == "export_clause":
             for spec in clause.named_children:
                 if spec.type == "export_specifier":
                     name, alias = spec.child_by_field_name("name"), spec.child_by_field_name("alias")
                     exported = txt(alias or name)
+                    local = txt(name) if source is None else _handed_on(info, source, txt(name))
                     if exported == "default":
-                        info.default_export = txt(name)
+                        info.default_export = local
                     else:
-                        info.named_exports[exported] = txt(name)
+                        info.named_exports[exported] = local
+
+
+def _handed_on(info: ModuleInfo, source: str, name: str) -> str:
+    """The name by which ``export { app } from "./app"`` stands among those of the file; no variable can have it."""
+    local = f"{source}:{name}"
+    info.bindings[local] = Binding(source, name)
+    return local
 
 
 def _declared_names(decl: Node) -> list[str]:
@@ -287,36 +303,24 @@ def _cjs_export(expr: Node, info: ModuleInfo) -> None:
             info.default_export = txt(right)
         else:
             info.default_node = right
-    elif target.startswith(("module.exports.", "exports.")) and right is not None and right.type == "identifier":
-        info.named_exports[target.rsplit(".", 1)[-1]] = txt(right)
+    elif target.startswith(("module.exports.", "exports.")) and right is not None:
+        if right.type == "identifier":
+            info.named_exports[target.rsplit(".", 1)[-1]] = txt(right)
+        else:
+            info.named_nodes[target.rsplit(".", 1)[-1]] = right
 
 
 # -- declarations ------------------------------------------------------------------------------------------
 
 
-def string_consts(root: Node) -> dict[str, str]:
-    """Top-level ``const NAME = "literal"`` (exported or not), for route prefixes kept in constants, and the
-    members of string enums keyed ``Enum.Member`` (``@Controller(RouteKey.Asset)``)."""
-    out = {name: s for name, value in const_values(root).items() if (s := string_value(value)) is not None}
-    for node in root.named_children:
-        decl = node.child_by_field_name("declaration") if node.type == "export_statement" else node
-        if decl is None or decl.type != "enum_declaration":
-            continue
-        ename, body = decl.child_by_field_name("name"), decl.child_by_field_name("body")
-        for m in body.named_children if ename is not None and body is not None else ():
-            if m.type == "enum_assignment":
-                mname, s = m.child_by_field_name("name"), string_value(m.child_by_field_name("value"))
-                if mname is not None and s is not None:
-                    out[f"{txt(ename)}.{txt(mname)}"] = s
-    return out
-
-
 def const_values(root: Node) -> dict[str, Node]:
     """Top-level ``const NAME = <expression>`` (exported or not): name -> the expression, with ``as const`` /
-    ``satisfies`` / parentheses taken off."""
+    ``satisfies`` / parentheses taken off; and each enum by its name."""
     out: dict[str, Node] = {}
     for node in root.named_children:
         decl = node.child_by_field_name("declaration") if node.type == "export_statement" else node
+        if decl is not None and decl.type == "enum_declaration":
+            out[txt(decl.child_by_field_name("name"))] = decl
         if decl is None or decl.type not in ("lexical_declaration", "variable_declaration"):
             continue
         for d in decl.named_children:

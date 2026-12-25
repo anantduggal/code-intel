@@ -1,18 +1,20 @@
-"""Whether a key of an object may hold something else than its literal says when a request reads it: ``init.method = "POST"``.
+"""Whether a key of an object may hold something else than its literal says when a request or a route reads it: ``init.method = "POST"``. A
+list is such an object, too: ``PATHS[0] = "/v2"``.
 
 Every place in the file that names the object's variable is looked at. Either it is a read, and all reads are listed here; or it
 writes a key; or the object goes on, to another name, into a list or to a function, and what happens to it there is not known. The
 last two make a key uncertain, also for an object that is written ``as const``: TypeScript hands it to a parameter that may be
 written to. Order says nothing: a change behind a request may run before it, in a loop or another call.
+
+Who asks says how a name is found (``Names``): the tracer of calls for a request, the bindings of the files for a route.
 """
 
 from __future__ import annotations
 
 import re
-import weakref
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Container, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Generic, NamedTuple, Protocol, TypeVar
 
 from pipeline.languages.http_clients import GLOBALS, PACKAGES
 from pipeline.languages.ts_builtins import ARRAY_READS, GIVE_WHAT_IT_HOLDS, ONLY_READ
@@ -22,9 +24,7 @@ from pipeline.ts_scopes import CLASSES, FUNCTIONS, NO_CALLS
 if TYPE_CHECKING:
     from tree_sitter import Node
 
-    from pipeline.languages.ts_calls import ClassInfo, Module
-    from pipeline.languages.ts_requests import Requests
-
+At = TypeVar("At")  # where an expression stands: a module of the tracer, or the path of a file
 Path = tuple[str, ...]  # the way to a key: ``("headers", "Accept")``
 _ANY = "*"  # no key is written so: it stands for each one
 _MEMBERS = {"member_expression": "property", "subscript_expression": "index"}
@@ -86,6 +86,26 @@ def _is_copied(value: Node, around: Node) -> bool:
     """``{ ...init }``, ``const { headers } = init``, ``for (const path of init)``: what it holds goes on, and not the object."""
     left = around.child_by_field_name({"variable_declarator": "name", "assignment_expression": "left"}.get(around.type, ""))
     return around.type in ("spread_element", "for_in_statement") or (left is not None and left != value and left.type == "object_pattern")
+
+
+def _taken_out(around: Node) -> Iterator[Path]:
+    """The keys whose values a copy has: each, or those that a pattern names, ``const { headers, retry: { times } } = init``."""
+    left = around.child_by_field_name({"variable_declarator": "name", "assignment_expression": "left"}.get(around.type, ""))
+    stack: list[tuple[Path, Node]] = [((), left)] if left is not None and left.type == "object_pattern" else []
+    if not stack:
+        yield (_ANY,)
+    while stack:
+        way, pattern = stack.pop()
+        for part in pattern.named_children:
+            if part.type == "pair_pattern":
+                key, value = _key(part.child_by_field_name("key")), part.child_by_field_name("value")
+                if value is not None and value.type == "object_pattern":
+                    stack.append(((*way, key), value))
+                else:
+                    yield (*way, key)
+            elif part.type != "comment":  # ``headers``, ``headers = {}``, ``...others``
+                named = part.child_by_field_name("left") if part.type == "object_assignment_pattern" else part
+                yield (*way, _text(named) if named is not None and named.type == "shorthand_property_identifier_pattern" else _ANY)
 
 
 def _holder(value: Node) -> tuple[Path, Node]:
@@ -165,6 +185,58 @@ def _end(value: Node | None, known: dict[int, Node | None]) -> Node | None:
     return value
 
 
+class Names(Protocol[At]):
+    """How the names of a file are found."""
+
+    def place(self, at: At) -> tuple[str, Node]:
+        """The path of a file and the root of its tree."""
+        ...
+
+    def scope_of(self, at: At, name: Node) -> Node | None:
+        """The nearest function or block around a name that declares it; None when the file or nothing does."""
+        ...
+
+    def bound_in(self, at: At, scope: Node) -> Container[str]:
+        """The names that a function or a block declares for itself."""
+        ...
+
+    def is_known(self, at: At, name: str) -> bool:
+        """Whether a file declares or imports a name."""
+        ...
+
+    def declared(self, at: At, node: Node) -> tuple[At, Node] | None:
+        """(where, expression) that a constant, or a member of one, stands for."""
+        ...
+
+    def function_named(self, at: At, name: str) -> tuple[At, Node] | None:
+        """The function that a name of a file stands for."""
+        ...
+
+    def package_of(self, at: At, name: str) -> str | None:
+        """The package that a file imports under a name."""
+        ...
+
+    def is_of_a_module(self, at: At, member: Node) -> bool:
+        """Whether a member is what a file exports, ``api`` of ``import * as lib``, and not one of an object that hides that name:
+        what such an object holds is the question that is being answered."""
+        ...
+
+    def field(self, at: At, member: Node) -> tuple[At, Node] | None:
+        """What ``this.client`` was given."""
+        ...
+
+    def importers(self, at: At, literal: Node) -> Iterable[tuple[At, str, Path]]:
+        """(where, name, way) of each name under which another file has an object: ``paths`` and ``("SHOP",)`` for ``import * as paths``."""
+        ...
+
+
+class _Change(NamedTuple):
+    """The way to a key that is uncertain, and whether a place writes it; else the object goes on, and nobody sees what is done to it."""
+
+    way: Path
+    written: bool = False
+
+
 class _Ways:
     """Ways to keys, found by their first one: a file may have very many."""
 
@@ -180,41 +252,67 @@ class _Ways:
                 yield way
 
 
-class Changes:
-    """Answers for the objects that requests read."""
+class Changes(Generic[At]):
+    """Answers for the objects that requests and routes read."""
 
-    def __init__(self, requests: Requests) -> None:
-        self.requests: Requests = weakref.proxy(requests)  # as there: the two would hold each other
-        self.tr = requests.tr
-        self._uncertain: dict[tuple[str, int], _Ways] = {}  # (file, place of a variable or an exported literal) -> its uncertain keys
+    def __init__(self, names: Names[At]) -> None:
+        self.names = names
+        self._uncertain: dict[tuple[str, int], tuple[_Ways, _Ways]] = {}  # (file, place of a variable or an exported literal) -> its
+        # keys that are uncertain, and those of them that are written
         self._named: dict[tuple[str, str], dict[int, list[Node]]] = {}  # (file, name) -> its places, by what declares it
 
-    def may_differ(self, m: Module, literal: Node, name: str) -> bool:
-        """Whether a key of an object literal, or what holds the literal, may be another one when the request is sent."""
+    def may_differ(self, at: At, literal: Node, name: str) -> bool:
+        """Whether a key of an object literal, or what holds the literal, may be another one when it is read."""
+        return self._is_in(at, literal, name, 0)
+
+    def is_written(self, at: At, literal: Node, name: str = _ANY) -> bool:
+        """Whether a place gives a key, or any part of a list, another value: not so where the object only goes on to who may."""
+        return self._is_in(at, literal, name, 1)
+
+    def _is_in(self, at: At, literal: Node, name: str, which: int) -> bool:
         wanted: Path = (name,)
         around: Node | None = literal
+        whole = literal
         while around is not None and around.type != "variable_declarator":
             if around.type == "pair":
                 wanted = (_key(around.child_by_field_name("key")), *wanted)
-            elif around.type != "object" and _unwrap(around) == around:
+            elif _unwrap(around) != around or around.type == "object" or around is literal:
+                whole = around
+            elif _is_exported(around):  # ``export default { api: "/api" }``: only other files can name it, and its own functions
+                break
+            else:
                 return False  # written where it is used, so nothing else can name it
             around = around.parent
-        variable = around.child_by_field_name("name") if around is not None else None
-        if around is None or variable is None or variable.type != "identifier":
+        if around is None:
             return False
-        key = (m.path, variable.start_byte)
-        if key not in self._uncertain:
-            self._uncertain[key] = _Ways(self._uncertain_in(m, around.child_by_field_name("value"), variable))
-        return any(len(way) <= len(wanted) for way in self._uncertain[key].near(wanted))
+        variable = around.child_by_field_name("name") if around.type == "variable_declarator" else None
+        if variable is not None and variable.type != "identifier":
+            return False
+        ways = self._ways(at, around.child_by_field_name("value") if variable is not None else whole, variable)
+        return any(len(way) <= len(wanted) for way in ways[which].near(wanted))
 
-    def _uncertain_in(self, m: Module, literal: Node | None, variable: Node | None = None) -> Iterator[Path]:
-        """The ways to the keys of an object literal that some place may change: one that names its *variable*, or a ``this``."""
+    def _ways(self, at: At, literal: Node | None, variable: Node | None = None) -> tuple[_Ways, _Ways]:
+        """The ways to the uncertain keys of an object, and to the written ones among them."""
+        named = variable or _unwrap(literal)
+        if named is None:
+            return _Ways(()), _Ways(())
+        key = (self.names.place(at)[0], named.start_byte)
+        if key not in self._uncertain:
+            self._uncertain[key] = _Ways(()), _Ways(())  # an object that is exported in itself
+            found = [*self._uncertain_in(at, literal, variable)]
+            self._uncertain[key] = _Ways(c.way for c in found), _Ways(c.way for c in found if c.written)
+        return self._uncertain[key]
+
+    def _uncertain_in(self, at: At, literal: Node | None, variable: Node | None = None) -> Iterator[_Change]:
+        """The ways to the keys of an object literal that some place may change: one that names its *variable*, here or in another file, or
+        a ``this``."""
         if literal is None:
             return
         named: list[tuple[Path, Node]] = []
         if variable is not None:
-            scope = self.tr.scope_of(m, variable)
-            named += [((), node) for node in self._places(m, _text(variable))[scope.id if scope is not None else 0] if node != variable]
+            scope = self.names.scope_of(at, variable)
+            named += [((), node) for node in self._places(at, _text(variable))[scope.id if scope is not None else 0] if node != variable]
+        whole = _unwrap(literal)
         values: dict[Path, Node] = {}
         others: set[Path] = set()  # the ways where something else than one function is put
         owners: dict[int, Path | None] = {}  # function -> the way to the object it has as ``this``; None: it has no ``this``
@@ -222,56 +320,66 @@ class Changes:
 
         def stands(way: Path, value: Node) -> Iterator[tuple[Path, Node]]:
             """What stands at a way, and by which places its functions name the object."""
-            for at, part, alone in _values_in(value, way):
-                function = self._function(m, part)
-                if alone and _ANY not in at:
-                    if at in values:
-                        others.add(at)
-                    values[at] = function or part
-                if function is None or function.type == "arrow_function" or not at:
+            for to, part, alone in _values_in(value, way):
+                function = self._function(at, part)
+                if alone and _ANY not in to:
+                    if to in values:
+                        others.add(to)
+                    values[to] = function or part
+                if function is None or function.type == "arrow_function" or not to:
                     continue
                 if function.id not in owners:
-                    own = [(at[:-1], node) for node in _this_of(function)]
-                    owners[function.id] = at[:-1] if own else None
+                    own = [(to[:-1], node) for node in _this_of(function)]
+                    owners[function.id] = to[:-1] if own else None
                     yield from own
-                elif owners[function.id] not in (None, at[:-1]):
+                elif owners[function.id] not in (None, to[:-1]):
                     others.add(())  # one function of two objects, ``x.a.go = x.b.go = function () { … }``: all of it is uncertain
 
         named += stands((), literal)
         for before, node in named:  # it grows by ``init.post = function () { this.method = "POST" }``
             way, value = _climb(node)
             if way and value.parent is not None and _is_written(value, value.parent):
-                at, put = (*before, *way), _end(value.parent.child_by_field_name("right"), ends)
+                to, put = (*before, *way), _end(value.parent.child_by_field_name("right"), ends)
                 if put is not None:
-                    named += stands(at, put)
-                if put is None or self._function(m, put) is None:
-                    others.add(at)
+                    named += stands(to, put)
+                if put is None or self._function(at, put) is None:
+                    others.add(to)
         if () in others:
-            yield (_ANY,)
+            yield _Change((_ANY,), True)
         values = {way: value for way, value in values.items() if way not in others}
         for before, node in named:
-            for way in self._what_happens(m, node, before, values):
-                yield (*before, *way)
+            for way, written in self._what_happens(at, node, before, values):
+                yield _Change((*before, *way), written)
+        for there, name, inside in self.names.importers(at, whole) if whole is not None else ():
+            held = {(*inside, *way): value for way, value in values.items()}
+            for node in self._places(there, name)[0]:
+                if node.parent is not None and node == node.parent.child_by_field_name("name"):  # ``const paths = require("./paths")``
+                    continue
+                for way, written in self._what_happens(there, node, (), held):
+                    if way[: len(inside)] == inside or way[0] == _ANY:  # not what else ``import * as paths`` has
+                        yield _Change(way[len(inside) :] or (_ANY,), written)
 
-    def _function(self, m: Module, value: Node) -> Node | None:
+    def _function(self, at: At, value: Node) -> Node | None:
         """The function that a value is, written there or declared in the same file under a name."""
         if value.type in ("identifier", "shorthand_property_identifier"):
-            held = self.requests.declared(m, value)
-            if held is None and self.tr.scope_of(m, value) is None:
-                held = next(iter(self.tr.functions_named(self.tr.bind_module_name(m, _text(value)))), None)
-            return (
-                held[1] if held is not None and held[1].type in FUNCTIONS and (held[0] is m or held[1].type == "arrow_function") else None
-            )
+            held = self.names.declared(at, value)
+            if held is None and self.names.scope_of(at, value) is None:
+                held = self.names.function_named(at, _text(value))
+            if held is None or held[1].type not in FUNCTIONS:
+                return None
+            is_here = self.names.place(held[0])[0] == self.names.place(at)[0]
+            return held[1] if is_here or held[1].type == "arrow_function" else None
         return value if value.type in FUNCTIONS else None
 
-    def _places(self, m: Module, name: str) -> dict[int, list[Node]]:
+    def _places(self, at: At, name: str) -> dict[int, list[Node]]:
         """The places of a file where a name stands for a value, by the function or block that declares it; 0 for the file. Neither
         the name of a parameter in a type is such a place nor one in an import, nor the tag ``<form>``: a small letter makes it one of the
         platform (https://react.dev/reference/react-dom/components#all-html-components)."""
-        if (m.path, name) in self._named:
-            return self._named[m.path, name]
-        self._named[m.path, name] = places = defaultdict(list)
-        root, text, known = m.tree.root_node, name.encode(), dict[int, int | None]()
+        path, root = self.names.place(at)
+        if (path, name) in self._named:
+            return self._named[path, name]
+        self._named[path, name] = places = defaultdict(list)
+        text, known = name.encode(), dict[int, int | None]()
         for found in re.finditer(re.escape(text), root.text or b""):
             node = root.descendant_for_byte_range(root.start_byte + found.start(), root.start_byte + found.end())
             if node is None or node.text != text or node.type not in ("identifier", "shorthand_property_identifier"):
@@ -279,22 +387,22 @@ class Changes:
             if name[0].islower() and node.parent is not None and node.parent.type in _TAGS:
                 continue
             passed: list[int] = []
-            at = node.parent
-            while at is not None and at.id not in known:
-                if at.type in NO_CALLS or at.type.endswith("_signature"):
-                    known[at.id] = None
-                elif at.type == "program" or name in self.tr.bound_in(m, at):
-                    known[at.id] = at.id if at.type != "program" else 0
+            around = node.parent
+            while around is not None and around.id not in known:
+                if around.type in NO_CALLS or around.type.endswith("_signature"):
+                    known[around.id] = None
+                elif around.type == "program" or name in self.names.bound_in(at, around):
+                    known[around.id] = around.id if around.type != "program" else 0
                 else:
-                    passed.append(at.id)
-                    at = at.parent
-            scope = known[at.id] if at is not None else None
+                    passed.append(around.id)
+                    around = around.parent
+            scope = known[around.id] if around is not None else None
             known |= dict.fromkeys(passed, scope)
             if scope is not None:
                 places[scope].append(node)
         return places
 
-    def _what_happens(self, m: Module, mention: Node, before: Path, values: dict[Path, Node]) -> Iterable[Path]:
+    def _what_happens(self, at: At, mention: Node, before: Path, values: Mapping[Path, Node]) -> Iterable[_Change]:
         """The ways to the keys that are uncertain because of a place that names an object; none for a read. The object stands at
         *before* of the variable's, and *values* says what is known to stand at each way of that one."""
         way, value = _climb(mention)
@@ -302,104 +410,90 @@ class Changes:
         if around is None:
             return
         if _is_written(value, around):
-            yield way or (_ANY,)
+            yield _Change(way or (_ANY,), True)
             return
         if _is_copied(value, around):
-            yield (*way, _ANY, _ANY)
+            yield from (_Change((*way, *taken, _ANY)) for taken in _taken_out(around))
             return
         if around.type in _CALLS:  # where a function of the object runs, the object is ``this``: one of the places
             if way and way[-1] in ARRAY_READS and (of := values.get((*before, *way[:-1]))) is not None and of.type == "array":
                 return
             if way and ((function := values.get((*before, *way))) is None or function.type not in FUNCTIONS):
-                yield (*way[:-1], _ANY)
+                yield _Change((*way[:-1], _ANY))
             return
         inside, given = _holder(value)  # ``console.log({ init })``
         if given.parent is not None and given.parent.type == "arguments" and given.parent.parent is not None:
-            left = self._left_by(m, given.parent.parent, given)
+            left = self._left_by(at, given.parent.parent, given)
             if left is not None:
-                yield (*way, *(left if given == value else left[:1]))
+                yield _Change((*way, *(left.way if given == value else left.way[:1])), left.written and given == value)
             return
         if given.parent is not None and _is_exported(given.parent):
             if given != value:
-                yield from ((*way, *changed) for changed in self._by_functions_beside(m, given, inside))
+                yield from (_Change((*way, *changed), written) for changed, written in self._by_functions_beside(at, given, inside))
             return
         reads = around.type in _READS or (around.type.endswith("_statement") and around.type not in _GO_ON)
         if around.type == "template_substitution":
             reads = not _is_tagged(around)
         if not reads:
-            yield (*way, _ANY)
+            yield _Change((*way, _ANY))
 
-    def _by_functions_beside(self, m: Module, literal: Node, inside: Path) -> Iterator[Path]:
+    def _by_functions_beside(self, at: At, literal: Node, inside: Path) -> Iterator[_Change]:
         """The ways to what the functions that are exported beside an object change in it: ``this.init.method = "POST"``. One that gives
         ``this.init`` another object leaves this one as it is."""
-        key = (m.path, literal.start_byte)
-        if key not in self._uncertain:
-            self._uncertain[key] = _Ways(())  # an object that is exported in itself
-            self._uncertain[key] = _Ways(self._uncertain_in(m, literal))
-        for way in self._uncertain[key].near(inside) if inside else ():
+        uncertain, written = self._ways(at, literal)
+        sure = {*written.near(inside)} if inside else set[Path]()
+        for way in uncertain.near(inside) if inside else ():
             if len(way) > len(inside):
-                yield way[len(inside) :]
+                yield _Change(way[len(inside) :], way in sure)
             elif way[-1] == _ANY:
-                yield (_ANY,)
+                yield _Change((_ANY,), way in sure)
 
-    def _left_by(self, m: Module, call: Node, given: Node) -> Path | None:
+    def _left_by(self, at: At, call: Node, given: Node) -> _Change | None:
         """The way to what is uncertain in an object after a call that is *given* it; None where the function is known to read it only:
         one of the platform, or of a client."""
         function = _called(call)
         root = _first_name(function)
-        if root is not None and root.type == "identifier" and self._is_free(m, root):
+        if root is not None and root.type == "identifier" and self._is_free(at, root):
             name = re.sub(r"^(?:window|self|globalThis)\.|\s", "", _text(function))
             if name in GLOBALS or name in ONLY_READ or name.startswith("console."):
                 return None
             if name == "Object.assign":  # writes to the first, reads the others
                 arguments = given.parent.named_children if given.parent is not None else []
-                return (_ANY, _ANY) if given != next((a for a in arguments if a.type != "comment"), None) else (_ANY,)
-            return (_ANY, _ANY) if name in GIVE_WHAT_IT_HOLDS else (_ANY,)
-        return None if self._is_client(m, function) else (_ANY,)
+                is_first = given == next((a for a in arguments if a.type != "comment"), None)
+                return _Change((_ANY,), True) if is_first else _Change((_ANY, _ANY))
+            return _Change((_ANY, _ANY)) if name in GIVE_WHAT_IT_HOLDS else _Change((_ANY,))
+        return None if self._is_client(at, function) else _Change((_ANY,))
 
-    def _is_free(self, m: Module, name: Node) -> bool:
+    def _is_free(self, at: At, name: Node) -> bool:
         """Whether nothing in the file declares or imports a name: it is one of the platform, or of nobody we know."""
-        declared = any(_text(name) in names for names in (m.imports, m.decls, m.classes, m.variables))
-        return not declared and self.tr.scope_of(m, name) is None
+        return not self.names.is_known(at, _text(name)) and self.names.scope_of(at, name) is None
 
-    def _is_client(self, m: Module, function: Node | None) -> bool:
+    def _is_client(self, at: At, function: Node | None) -> bool:
         """``axios.get``, ``this.http.get`` with ``http = axios.create()``."""
-        at = function
+        node = function
         for _ in range(_MAX_STEPS):
-            at = _unwrap(at)
-            if at is None:
+            node = _unwrap(node)
+            if node is None:
                 return False
-            if at.type in _CALLS:
-                at = _called(at)
+            if node.type in _CALLS:
+                node = _called(node)
                 continue
-            bound = self.tr.bind_module_name(m, _text(at)) if at.type == "identifier" and self.tr.scope_of(m, at) is None else None
-            if bound is not None and bound[0] == "package":
-                return bound[1] in PACKAGES
-            first = _first_name(at)
-            if at.type == "identifier" or self._of_a_module(m, at):
-                held = self.requests.declared(m, at)
-            elif first is not None and first.type == "this":
-                held = self.requests.field_of(_class_around(m, at), at)
+            is_name = node.type == "identifier"
+            package = self.names.package_of(at, _text(node)) if is_name and self.names.scope_of(at, node) is None else None
+            if package is not None:
+                return package in PACKAGES
+            first = _first_name(node)
+            if is_name or self.names.is_of_a_module(at, node):
+                held = self.names.declared(at, node)
             else:
-                held = None
+                held = self.names.field(at, node) if first is not None and first.type == "this" else None
             if held is not None:
-                m, at = held
-            elif at.type == "member_expression":
-                at = at.child_by_field_name("object")
+                at, node = held
+            elif node.type == "member_expression":
+                node = node.child_by_field_name("object")
             else:
                 return False
         return False
-
-    def _of_a_module(self, m: Module, member: Node) -> bool:
-        """Whether a member is what a file exports, ``api`` of ``import * as lib``, and not one of an object that hides that name:
-        what such an object holds is the question that is being answered."""
-        first = _first_name(member)
-        return (
-            first is not None
-            and first.type == "identifier"
-            and self.tr.scope_of(m, first) is None
-            and self.tr.bind_reference(m, member) is not None
-        )
 
 
 def _first_name(node: Node | None) -> Node | None:
@@ -411,12 +505,3 @@ def _first_name(node: Node | None) -> Node | None:
 
 def _called(call: Node) -> Node | None:
     return call.child_by_field_name("constructor") or called(call)
-
-
-def _class_around(m: Module, node: Node) -> ClassInfo | None:
-    """The class whose instance ``this`` is."""
-    around = node.parent
-    while around is not None and around.type != "class_body":
-        around = around.parent
-    named = around.parent if around is not None else None
-    return m.classes.get(_text(named.child_by_field_name("name"))) if named is not None else None
