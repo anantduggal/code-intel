@@ -240,7 +240,8 @@ def test_the_answer_names_the_files_that_no_code_imports(tmp_path: Path) -> None
     assert isinstance(said, str)
     for text in (shown, said):
         assert (
-            "2 files whose code no other TS, JS, Vue or Svelte file imports, tests aside" in text and "may load them by their place" in text
+            "2 files whose code no import in another TS, JS, Vue or Svelte file names, tests aside" in text
+            and "may load them by their place" in text
         )
         assert text.count("orphan.ts") == text.count("+page.ts") == 1
 

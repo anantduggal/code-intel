@@ -116,7 +116,7 @@ a file by its name or its settings, a user has a package by its entry. Which of 
 list of frameworks is kept for it. So these are possibly dead:
 - what such a file exports, a class with its methods but the private ones, and what it passes on with `export * from`;
 - all exports of a file whose default export no such import takes, though one takes a name of it (`Layout` in
-  `app/root.tsx`).
+  `app/root.tsx`). An `import("./cart")` counts as one that takes it.
 
 An `import type` and a test count for nothing here. The answer has one row for each such file with exports of which no use is
 seen, and names them; `--possibly` lists them one by one. No other imports count: a file that a page of Astro or MDX alone

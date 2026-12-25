@@ -120,7 +120,7 @@ MAY_BE_LOADED = (
 
 
 def files_not_imported_heading(count: int) -> str:
-    return f"{count} file{'s' if count != 1 else ''} whose code no other TS, JS, Vue or Svelte file imports, tests aside"
+    return f"{count} file{'s' if count != 1 else ''} whose code no import in another TS, JS, Vue or Svelte file names, tests aside"
 
 
 def field_places(entry: Mapping[str, Any], *kinds: str) -> list[str]:
