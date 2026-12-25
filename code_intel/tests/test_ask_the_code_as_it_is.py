@@ -28,8 +28,9 @@ from code_intel.cli import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.explorer import app
 from code_intel.explorer.app import create_mcp_server, create_serve_app
+from code_intel.freshness import ask
 from code_intel.freshness.ask import ASKS, up_to_date
-from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
+from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir, resolve_graph
 from code_intel.freshness.seen import NOTE
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
 from code_intel.mcp.stdio_server import cli as stdio
@@ -344,8 +345,46 @@ def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, mo
     if change == "a setting of Python":
         repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "2"\n')
     repo.commit("change")
+    if change in ("a workflow", "a setting of Python"):  # what the stages over the whole graph read, and no more
+        assert _callers("shop/cart.py:total") == {"order"}
+        assert json.loads((_db(repo).parent / "freshness.jsonl").read_text().splitlines()[-1])["incremental"]
     _no_build(monkeypatch)
     assert _callers("shop/cart.py:total") == {"order"}
+
+
+@pytest.mark.parametrize("when", ["after its options were read", "while it waits", "just before its own build"])
+@pytest.mark.parametrize("apart", [False, True], ids=["a command", "a server"])
+def test_a_question_keeps_what_another_build_leaves_out(repo: Repo, monkeypatch: pytest.MonkeyPatch, when: str, apart: bool) -> None:
+    """Somebody builds with ``--exclude`` while a question is worked out that began on the graph before."""
+    build(repo.path, _db(repo), incremental=False)
+    repo.write("shop/gift.py", "from shop.cart import total\n\n\ndef gift():\n    return total(3)\n")
+    others = [["build", "--repo", str(repo.path), "--exclude", "shop/order.py"]]
+    update, wait, origin = ask._update, RevisionStore.wait, ask._origin
+
+    def another_builds() -> bool:
+        ran = bool(others)
+        while others:
+            assert CliRunner().invoke(cli, others.pop(), catch_exceptions=False).exit_code == 0
+        return ran
+
+    def updates(*args: Any, **kwargs: Any) -> bool:
+        another_builds()
+        return update(*args, **kwargs)
+
+    def of_before(*args: Any, **kwargs: Any) -> Any:
+        found = origin(*args, **kwargs)
+        another_builds()
+        return found
+
+    if when == "after its options were read":
+        monkeypatch.setattr(ask, "_origin", of_before)
+    elif when == "while it waits":
+        monkeypatch.setattr(RevisionStore, "wait", lambda store: another_builds() or wait(store))
+    else:
+        monkeypatch.setattr(ask, "_update", updates)
+    up_to_date(_db(repo), repo.path, apart=apart)
+    names = {node.name for node in load(resolve_graph(_db(repo))).iter_nodes()}
+    assert "gift" in names and "order" not in names
 
 
 def test_a_question_waits_for_a_setting_that_moves_an_import_of_typescript(repo: Repo) -> None:

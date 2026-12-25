@@ -40,6 +40,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.languages import cgo
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.go_build import (
@@ -582,6 +583,8 @@ class GoPlugin(BaseLanguagePlugin):
                 continue
             ipath = _import_path(rel_dir, mods) or f"./{rel_dir}"
             condition = build_condition(rel, head, cgo)
+            if cgo:  # the C plug-in reads the C code in it (cgo.py)
+                fnode.metadata = {**(fnode.metadata or {}), "imports_c": True}
             rank = build_rank(condition, mods.release(rel_dir))
             if package and not rel.endswith("_test.go") and rank > surest.get(ipath, -1):
                 self._names[ipath], surest[ipath] = package, rank
@@ -1292,6 +1295,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     # -- imports -----------------------------------------------------------------------------------------------
     def resolve_imports(self, graph, symtab, ctx):
+        cgo.mark_exports(graph, ((gf.path, gf.abs_path) for gf in self._files.values()))
         externals: set[str] = set()
         count = 0
         for gf in self._files.values():
@@ -1917,6 +1921,28 @@ class GoPlugin(BaseLanguagePlugin):
         """Whether a type of another module, which is not known, may give a type a method. One with a small first letter
         belongs to a package of its own module."""
         return name[:1].isupper() and isinstance(t, (TypeRef, InterfaceOf)) and any(not self._is_known(e) for e in (t, *self._embedded_in(t)))
+
+    def lacks(self, t: TypeRef, name: str, asked: Signature, seen_from: GoFile) -> bool:
+        """Whether a type surely has no method of that name and signature in the builds of a file. Where something that it is made of is not
+        declared in what was read, nobody can tell."""
+        found = [s for s in self.select(t, name, seen_from) if s.found]
+        if not found:
+            return all(e == ERROR or self._info(e) is not None for e in (t, *self._embedded_in(t)))
+        return all(s.is_field or (s.key is not None and not self._may_be_one(asked, self._unalias(s.key))) for s in found)
+
+    def _may_be_one(self, a: Signature, b: Signature) -> bool:
+        """Whether two signatures can be the same. A type that is declared in nothing that was read can be any: it may be an alias, and two
+        files may have its package under other paths (``_learn_names``)."""
+
+        def opened(said: str) -> str:
+            return _WORD.sub(lambda m: m[0] if self._is_read(m[2]) else f"{m[1] or ''}{UNKNOWN}", said)
+
+        return instances([a], [b]) or instances([(opened(a[0]), opened(a[1]))], [(opened(b[0]), opened(b[1]))])
+
+    def _is_read(self, word: str) -> bool:
+        """Whether a word of a signature is one of the language, a name that is none of a type, or a type whose declaration was read."""
+        path, _dot, name = word.rpartition(".")
+        return not path or word[0] == "=" or self._info(TypeRef(path, name)) is not None
 
     def _is_known(self, t: TypeRef | InterfaceOf) -> bool:
         """Whether what a type has is known: it is one of a package that is known, or the ``error``."""

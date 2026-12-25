@@ -144,7 +144,7 @@ SUSPECTED = {
             "noxfile.py": "import nox\n\n\ndef clone(session):\n    return 1\n\n\n@nox.session\ndef lint(session):\n    return clone(session)\n"
         },
         "noxfile.py:clone:Function",
-        "only by lint (noxfile.py:9)",
+        "used by lint (noxfile.py:9)",
     ),
     "handed to Python, which calls it": (
         {"shop/cli.py": SOCKET.format(given="socket.SocketIO(self, 'r')")},

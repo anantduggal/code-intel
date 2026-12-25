@@ -49,6 +49,9 @@ def fields_of(tree: Tree, file_path: str, symbols: list[Node], *, typed: bool) -
     """The fields of a file. *symbols*: its other symbols, of which each field gets its owner. A constant among them gets its written type
     and its value, as a field has them."""
     owners = {(n.start_line, n.name): n for n in symbols if n.kind in _OWNERS}
+    written = {
+        tuple((n.metadata or {}).get("written_at", ())): n for n in symbols if n.kind == NodeKind.CLASS
+    }  # a class that is a value, by its place
     taken = {n.id.rsplit(":", 1)[0] for n in symbols}
     statics: dict[str, bool] = {}  # the path of each field -> whether it is one of the class
     found: list[Node] = []
@@ -62,7 +65,11 @@ def fields_of(tree: Tree, file_path: str, symbols: list[Node], *, typed: bool) -
                 about = {"type": one_line(_written(holder)), "default": one_line(holder.child_by_field_name("value"))}
                 constant.metadata = {**(constant.metadata or {}), **{k: v for k, v in about.items() if v}}
             continue
-        owner = _owner(holder, owners)
+        around = holder.parent
+        if around is not None and around.type == "class":
+            owner = written.get((around.start_point.row + 1, around.start_point.column))
+        else:
+            owner = _owner(holder, owners)
         if owner is None or (how == "validator") != (owner.kind == NodeKind.CONSTANT):
             continue
         declared = (

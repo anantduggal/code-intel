@@ -36,6 +36,7 @@ from code_intel.review.checks import Context, is_test_path
 from code_intel.review.contracts import contract_of, dotted, file_imports, resolve
 from code_intel.review.model import Report
 from code_intel.review.snapshot import NamedFiles, tracked_at
+from code_intel.review.sources import as_lines
 
 SITE_ENV = "CODE_INTEL_SITE_PACKAGES"
 VENVS = (".venv", "venv", "env")
@@ -233,7 +234,7 @@ def _read(path: Path, files: NamedFiles) -> tuple[list[str], ast.Module] | None:
         if path.stat().st_size > MAX_BYTES:
             return None
         text = (files.read(path) or b"").decode(errors="replace")
-        return text.splitlines(), ast.parse(text)
+        return as_lines(text), ast.parse(text)
     except (OSError, SyntaxError, ValueError):
         return None
 

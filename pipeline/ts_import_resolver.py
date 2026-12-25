@@ -14,9 +14,11 @@ from typing import NotRequired, TypedDict
 from code_intel.constants import ASKED_OF_SETTINGS, INSIDE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
+from pipeline.languages import http_clients, ts_kept
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_files import frontend_files
 from pipeline.ts_modules import GUESSED, ModuleResolver
+from pipeline.ts_shown import DEFAULT, EVERYBODY
 
 logger = logging.getLogger(__name__)
 
@@ -224,10 +226,46 @@ def _takes_the_default(item: _Import) -> bool:
     return whole or any(spec.get("default") or spec["name"] == "default" or spec["name"].startswith("* as ") for spec in specifiers)
 
 
-def takes_a_whole_module(node: Node, *, default: bool) -> bool:
-    """Whether an import of the file can use what a module exports without saying its name; ``default``: also its default export alone."""
+def taken_from(node: Node, file: str) -> dict[str, set[str]]:
+    """What the file of *node* takes from another *file*, by the module as it writes it: names, ``default``, or ``*`` for all of it."""
     imports: list[_Import] = (node.metadata or {}).get("imports", [])
-    return any(item.get("whole") or (default and _takes_the_default(item)) for item in imports)
+    found: dict[str, set[str]] = {}
+    for item in imports:
+        if _leads_to(item) == file:
+            names = {_taken(spec) for spec in item.get("specifiers", [])}
+            all_of_it = "loaded_by" in item or (item.get("reexport") and not names)
+            found.setdefault(item["source"], set()).update({EVERYBODY} if all_of_it else names)
+    return found
+
+
+def unknown_packages(node: Node) -> frozenset[str]:
+    """The modules, as the file of *node* writes them, that are packages from outside, or of Node, and of which nobody here knows what a
+    function gives. Known are ``ref`` of Vue, with what it is given, and ``axios.create``, with the address that it is given."""
+    imports: list[_Import] = (node.metadata or {}).get("imports", [])
+    outside = {item["source"] for item in imports if item.get("outside") and "leads_to" not in item}
+    return frozenset(outside - http_clients.PACKAGES.keys() - ts_kept.PACKAGES)
+
+
+def _taken(spec: _Specifier) -> str:
+    if spec["name"].startswith("* as "):
+        return EVERYBODY
+    return DEFAULT if spec.get("default") else spec["name"]
+
+
+def takes_every_export_of(node: Node, files: Set[str]) -> bool:
+    """Whether the file uses one of these *files* other than by the names of what it exports."""
+    imports: list[_Import] = (node.metadata or {}).get("imports", [])
+    return any(item.get("whole") and _leads_to(item) in files for item in imports)
+
+
+def passes_everything_on(node: Node, files: Set[str]) -> bool:
+    """``export * from`` one of these *files*."""
+    imports: list[_Import] = (node.metadata or {}).get("imports", [])
+    return any(item.get("reexport") and not item.get("specifiers") and _leads_to(item) in files for item in imports)
+
+
+def _leads_to(item: _Import) -> str:
+    return item["leads_to"][0] if "leads_to" in item else ""
 
 
 def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root: Path) -> tuple[set[str], set[str]]:

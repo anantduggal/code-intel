@@ -2,7 +2,7 @@
 
 Hermetic git: tests that shell out to git must not depend on the developer's
 global or system git config (signing, hooks, includes, an unreadable
-``~/.gitconfig``). Every test runs with an empty global config, no system
+``~/.gitconfig``). Every test runs with the global config ``gitconfig`` beside this file, no system
 config and a fixed neutral identity.
 
 No runner's settings: on GitHub, ``GITHUB_*`` describes the run of these tests, and
@@ -38,9 +38,10 @@ from pathlib import Path
 import pytest
 
 from code_intel.mcp.graph_state import GraphFollower
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 HERMETIC_GIT_ENV = {
-    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_AUTHOR_NAME": "Test User",
     "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -286,10 +287,13 @@ def _the_programs_a_test_names(request: pytest.FixtureRequest) -> Iterator[None]
 class GitRepo:
     """A throwaway git repository for tests: write files, commit, read HEAD."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, template: GitRepo | None = None) -> None:
         self.path = path
-        path.mkdir(parents=True, exist_ok=True)
-        self.git("init", "-q", "-b", "main")
+        if template is None:
+            path.mkdir(parents=True, exist_ok=True)
+            self.git("init", "-q", "-b", "main")
+        else:
+            shutil.copytree(template.path, path, symlinks=True)
 
     def git(self, *args: str) -> str:
         return subprocess.run(
@@ -321,11 +325,23 @@ class GitRepo:
         return self.git("rev-parse", "HEAD")
 
 
-@pytest.fixture
-def git_repo(tmp_path: Path) -> Callable[[str], GitRepo]:
-    """Factory: ``git_repo("name")`` creates an initialised repo under tmp_path."""
+@pytest.fixture(scope="module")
+def git_template(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], GitRepo]:
+    """Build each distinct starting history once. Tests work on copies made by git_repo."""
 
-    def make(name: str = "repo") -> GitRepo:
-        return GitRepo(tmp_path / name)
+    def make(name: str) -> GitRepo:
+        return GitRepo(tmp_path_factory.mktemp("template") / name)
+
+    return make
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Callable[[str | GitRepo], GitRepo]:
+    """Initialize a named checkout or copy a prepared history into this test's own directory."""
+
+    def make(name: str | GitRepo = "repo") -> GitRepo:
+        if isinstance(name, str):
+            return GitRepo(tmp_path / name)
+        return GitRepo(tmp_path / name.path.name, template=name)
 
     return make

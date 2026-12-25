@@ -93,15 +93,6 @@ def test_the_rules_come_from_the_base_side(git_repo):
     assert _unmet(repo) == ["changelog", "tests"]
 
 
-def test_rule_files_a_source_archive_leaves_out_still_count(git_repo):
-    # export-ignore keeps .github out of `git archive` (the review's snapshot), not out of the repository's rules
-    repo = _repo(git_repo, {".github/pull_request_template.md": TEMPLATE, ".gitattributes": ".github export-ignore\n"})
-    with SnapshotBuilder(repo.path) as sb:
-        snap = sb.at("HEAD")
-        assert ".github/pull_request_template.md" not in snap.files
-        assert [f.path for f in rule_files(snap)] == [".github/pull_request_template.md"]
-
-
 def test_review_rules_flag_adds_the_note_and_is_off_by_default(git_repo):
     repo = _repo(git_repo, {".github/pull_request_template.md": TEMPLATE})
     repo.write("lib/geometry.py", LIB.replace("w * h", "h * w"))
@@ -124,3 +115,8 @@ def test_a_requirement_wrapped_over_lines_is_quoted_whole():
     [r] = requirements([RuleFile("t.md", "0" * 64, text)])
     assert r.sentence == "Add tests that demonstrate the correct behavior of the change. Tests should fail without the change."
     assert r.line == 1
+
+
+def test_a_requirement_below_a_form_feed_keeps_its_line():
+    [r] = requirements([RuleFile("t.md", "0" * 64, "# Rules \f for all\n\n- Add tests for every change.\n")])
+    assert r.line == 3

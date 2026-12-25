@@ -8,28 +8,34 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from functools import cached_property
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from code_intel.constants import SCOPE_KINDS, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Node
+from code_intel.models import Node, is_unnamed
 from code_intel.review.checks import Index, class_id_of, lines_outside, own_span, qual_of
 from code_intel.review.class_fields import ChangedField, Field, FieldLines, changed_fields, field_lines
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
+from code_intel.review.file_values import VALUE_KINDS, file_values
+from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, Differs, Head, differs, exported_apart, head_of, is_asked_for
 from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, dropped_attributes, module_level_lines, python_code, quiet_lines
+from code_intel.review.parameters import TS
 from code_intel.review.removed_uses import is_dunder
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
-from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_blob, read_listed
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
+from pipeline.call_tracer import _is_property
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
-from pipeline.languages.of_file import suffix
+from pipeline.languages.grammars import syntax_tree
+from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.parse_cache import with_parse_session
 from pipeline.scan import leads_out, read_file
 
@@ -49,6 +55,9 @@ class TouchedSymbol:
     fields: tuple[ChangedField, ...] = ()  # a class, a struct, an interface or an enum: which of its fields changed
     only_fields: bool = False  # nothing else of it did, so its methods are what they were
     field_lines: dict[str, list[int]] = field(default_factory=dict)  # where the new side declares each of them
+    differs: Differs | None = None  # what of its declaration is another now; None where that is not known
+    before: Node | None = None  # the symbol of the old side
+    fields_differ: dict[str, Differs] = field(default_factory=dict)  # the same of each changed field, which an interface's method is, too
 
 
 @dataclass(frozen=True)
@@ -56,7 +65,10 @@ class Touched:
     symbols: list[TouchedSymbol]
     removed: list[Node]  # symbols of the old side that their file no longer has
     notes: list[str] = field(default_factory=list)  # what of the diff the symbols do not show
+    loose: list[str] = field(default_factory=list)  # files with changed code in no symbol, of which nothing else here tells
     unread: list[Node] = field(default_factory=list)  # symbols of the old side in the hunks of a file whose new side no parser reads
+    values: list[Node] = field(default_factory=list)  # constants and variables of a file that have another type or value now
+    new_values: list[Node] = field(default_factory=list)  # those that are new in their file, but for one that only moved there
 
 
 def range_diff(repo: Path, spec: str | None) -> Diff:
@@ -84,23 +96,36 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
         base = _side(repo, diff.base, [f.old_path for f in diff.files if f.old_path], scratch.path / "base")
         head = _side(repo, diff.head, [f.new_path for f in diff.files if f.new_path], scratch.path / "head")
         unread = coverage(diff, base, head)
+        had, has = _variables(base), _variables(head)
         out = Touched([], [], [*unread.not_in_graph, *unread.notes])
-        loose = []
+        came: list[tuple[_File, int]] = []  # the added symbols, by their place in ``out.symbols``
+        went: list[tuple[_File, Node]] = []
+        gone: set[tuple[str, tuple[str, ...]]] = set()  # name and value of the constants that a file has no more
+        fresh: list[tuple[Node, tuple[str, ...]]] = []
         for f in diff.files:
             if f.new_path not in unread.unread_head and f.hunks:
-                was, now = _File(base, f.old_path, f.removed_lines), _File(head, f.new_path, f.added_lines)
-                _compare(was, now, f.old_path in unread.unread_base, out)
-                if was.outside_symbols() or now.outside_symbols():
-                    loose.append(f.new_path or f.old_path or "")
+                was, now = _File(base, f.old_path, f.removed_lines, had), _File(head, f.new_path, f.added_lines, has)
+                _compare(was, now, f.old_path in unread.unread_base, out, came, went)
+                gone |= {(name, value.code) for name, value in was.values.items() if name not in {*now.values, *now.variables}}
+                fresh += [(now.variables[name], now.values[name].code) for name in now.only(was)]
+                # Who imports a constant that is exported no more is not found by who reads its value.
+                told = {name for name in now.with_value(was) if was.values[name].is_told_by(now.values[name])}
+                if was.outside_symbols(told) or now.outside_symbols({*told, *now.only(was)}):
+                    out.loose.append(f.new_path or f.old_path or "")
             elif f.hunks:
                 was = _File(base, f.old_path, {line for h in f.hunks for line in range(h.old_start, h.old_start + h.old_len)})
                 out.unread.extend(n for n in was.symbols if was.changed_in(n))
-        if loose:
-            shown = ", ".join(loose[:3]) + (f" and {len(loose) - 3} more files" if len(loose) > 3 else "")
-            out.notes.append(f"code outside every function and class changed in {shown}; what reads it is not followed")
+        _pair(out, came, went)
+        out.new_values.extend(n for n, code in fresh if (n.name, code) not in gone)
         return out
     finally:
         scratch.remove()
+
+
+def not_followed(files: list[str]) -> list[str]:
+    """The note on changed code that is in no symbol, in these files."""
+    shown = ", ".join(files[:3]) + (f" and {len(files) - 3} more files" if len(files) > 3 else "")
+    return [f"code outside every function and class changed in {shown}; what reads it is not followed"] if files else []
 
 
 def symbols_in(repo: Path, sha: str, paths: Collection[str], read: Callable[[str], bytes | None] | None = None) -> dict[str, list[Node]]:
@@ -141,14 +166,24 @@ def old_files(repo: Path, diff: Diff) -> dict[str, OldFile]:
     return out
 
 
-def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
-    old = {_place(n): n for n in was.symbols}
-    here = {_place(n) for n in now.symbols}
+def _variables(side: Index) -> dict[str, dict[str, Node]]:
+    """The constants and variables of each file by name, in the order of their lines."""
+    out: defaultdict[str, dict[str, Node]] = defaultdict(dict)
+    for n in sorted(side.nodes.values(), key=lambda n: (n.start_line or 0, n.id)):
+        if n.kind in VALUE_KINDS:
+            out[n.file_path][qual_of(n.id)] = n
+    return out
+
+
+def _compare(was: _File, now: _File, was_unread: bool, out: Touched, came: list[tuple[_File, int]], went: list[tuple[_File, Node]]) -> None:
+    old = {was.places[n.id]: n for n in was.symbols}
+    here = set(now.places.values())
     lost_dunders = {(class_id_of(m) or "").removeprefix(m.file_path) for p, m in old.items() if p not in here and is_dunder(m.name)}
     for n in now.symbols:
-        before = old.pop(_place(n), None)
+        before = old.pop(now.places[n.id], None)
         if before is None and not was_unread:
-            out.symbols.append(TouchedSymbol(n, "added", sum(b - a + 1 for a, b in now.spans(n))))
+            out.symbols.append(TouchedSymbol(n, "added", sum(b - a + 1 for a, b in now.spans(n)), differs=now.new(n)))
+            came.append((now, len(out.symbols) - 1))
             continue
         added, removed = now.changed_in(n), was.changed_in(before) if before is not None else []
         code, code_before = now.code(n), was.code(before) if before is not None else None
@@ -156,7 +191,7 @@ def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
             modified = code != code_before
         else:
             modified = any(ln not in now.quiet for ln in added) or any(ln not in was.quiet for ln in removed)
-        implicit = _place(n) in lost_dunders
+        implicit = now.places[n.id] in lost_dunders
         if modified or added or removed or implicit:
             dropped = dropped_attributes(was.defined(before), now.defined(n)) if modified and before is not None else frozenset()
             fields, only = _fields_of(was, before, removed, now, n, added) if modified and before is not None else ((), False)
@@ -172,9 +207,57 @@ def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
                     fields,
                     only and bool(fields),
                     now.declared(n, fields),
+                    _differs(was, before, now, n, implicit) if change == "modified" and before is not None else None,
+                    before,
+                    _fields_differ(was, before, now, n, fields) if before is not None else {},
                 )
             )
     out.removed.extend(old.values())
+    went.extend((was, n) for n in old.values())
+    out.values.extend(now.variables[name] for name in now.with_value(was) if was.values[name].code != now.values[name].code)
+
+
+def _pair(out: Touched, came: list[tuple[_File, int]], went: list[tuple[_File, Node]]) -> None:
+    """A symbol that went from one file and came in another is compared with what it was there: who uses it through an import that hands it on, or
+    in the same package of Go, has no line of the diff. Only where one of its name went and one came. In Go each package by itself: one that is in
+    another package now is a new one, and whoever uses it has to say so."""
+    old: defaultdict[tuple[str, str], list[tuple[_File, Node]]] = defaultdict(list)
+    new: defaultdict[tuple[str, str], list[tuple[_File, int]]] = defaultdict(list)
+
+    def place_of(file: _File, n: Node) -> tuple[str, str]:
+        return str(PurePosixPath(n.file_path).parent) if n.file_path.endswith(".go") else "", file.places[n.id]
+
+    for file, n in went:
+        old[place_of(file, n)].append((file, n))
+    for file, at in came:
+        new[place_of(file, out.symbols[at].node)].append((file, at))
+    for place, found in new.items():
+        if len(found) != 1 or len(old[place]) != 1:
+            continue
+        (now, at), (was, before) = found[0], old[place][0]
+        n = out.symbols[at].node
+        out.symbols[at] = replace(out.symbols[at], differs=_differs(was, before, now, n, False), before=before)
+
+
+def _differs(was: _File, before: Node, now: _File, n: Node, implicit: bool) -> Differs | None:
+    old, new = was.head(before), now.head(n)
+    if old is None or new is None or now.root is None:
+        return None
+    found = differs(old, new, is_exported_apart=exported_apart(now.root, n.name))
+    more = ["a method that Python calls by itself is gone"] if implicit else []
+    if len(was.defined(before)) > len(now.defined(n)) and _is_property(n):
+        more.append(LESS_TO_SET)
+    return replace(found, what=(*found.what, *more))
+
+
+def _fields_differ(was: _File, before: Node, now: _File, n: Node, fields: tuple[ChangedField, ...]) -> dict[str, Differs]:
+    out = {}
+    for f in fields:
+        if f.change == "added":
+            out[f.name] = now.new(n, f.name)
+        elif f.change == "changed" and (old := was.head(before, f.name)) is not None and (new := now.head(n, f.name)) is not None:
+            out[f.name] = differs(old, new, is_exported_apart=False)
+    return out
 
 
 def _fields_of(
@@ -191,9 +274,10 @@ def _fields_of(
 class _File:
     """One side of a changed file: its symbols, the lines the diff changed on this side, and what is code in it."""
 
-    def __init__(self, side: Index, path: str | None, changed: set[int]) -> None:
+    def __init__(self, side: Index, path: str | None, changed: set[int], variables: Mapping[str, dict[str, Node]] | None = None) -> None:
         nodes = side.by_file.get(path, []) if path else []
         self.symbols = sorted((n for n in nodes if n.kind in SCOPE_KINDS and n.start_line), key=lambda n: (n.start_line or 0, n.id))
+        self.places = _places(self.symbols)
         self.snap = side.snap
         self.changed = changed
         self.path = path or ""
@@ -206,6 +290,12 @@ class _File:
             while around:
                 self.members[around].append(n)
                 around = around.rpartition(".")[0]
+        self.variables = (variables or {}).get(path or "", {})
+        within = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)} if self.variables else set[int]()
+        own = {qualified: (n.name, n.start_line) for qualified, n in self.variables.items() if n.start_line and n.start_line not in within}
+        apart = {(n.start_line, n.end_line) for n in self.symbols if n.start_line and n.end_line}
+        text = self.source() if variables is not None else None  # none for a submodule: that is a folder
+        self.values = file_values(self.path, text, own, apart) if text is not None else {}
         if path and self.symbols:
             source = (self.snap.root / path).read_bytes()
             if self.snap.is_python(path):
@@ -214,17 +304,58 @@ class _File:
                 self.quiet = quiet_lines(path, source)
             self.lines = field_lines(path, source)
 
-    def outside_symbols(self) -> set[int]:
-        """The changed lines that are code and in no symbol (Python: an import is not counted)."""
+    def only(self, other: _File) -> list[str]:
+        """The names of the constants and variables that this side has and the other one does not declare: a ``let``, or a constant that is
+        not exported, is no symbol of the graph, and declared all the same."""
+        return [name for name in self.variables if name in self.values and name not in {*other.values, *other.variables}]
+
+    def with_value(self, other: _File) -> list[str]:
+        """The names of the constants and variables whose values can be compared with those of the other side."""
+        return [name for name in self.variables if name in self.values and name in other.values]
+
+    def outside_symbols(self, told: Collection[str]) -> set[int]:
+        """The changed lines that are code and in no symbol (Python: an import is not counted), and that hold nothing but constants and
+        variables of the file whose change is *told* by itself."""
         source = self.source()
         if source is None or not self.changed:
             return set()
+        lines_told, not_told = (
+            {ln for name, value in self.values.items() if (name in told) == here for ln in value.lines} for here in (True, False)
+        )
         if self.snap.is_python(self.path):
-            return self.changed & module_level_lines(source)
+            return (self.changed - (lines_told - not_told)) & module_level_lines(source)
         own = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)}
-        lines = source.decode("utf-8", "replace").splitlines()
+        lines = as_lines(source.decode("utf-8", "replace"))
         quiet = quiet_lines(self.path, source)
-        return {ln for ln in self.changed - own - quiet if ln <= len(lines) and lines[ln - 1].strip()}
+        return {ln for ln in self.changed - own - quiet - (lines_told - not_told) if ln <= len(lines) and lines[ln - 1].strip()}
+
+    @cached_property
+    def root(self) -> Any | None:
+        """The file as the grammar of its language reads it, once for all its symbols; None where there is no grammar. What cannot be read is an
+        error in it: a macro in C is one, and no matter of the other functions."""
+        source = (self.snap.root / self.path).read_bytes() if self.path else b""
+        tree = syntax_tree(self.written, source, in_part=True) if source else None
+        return tree.root_node if tree is not None else None
+
+    @cached_property
+    def written(self) -> str:
+        """The path with the ending of its language: a program has none of its own (``bin/ship``)."""
+        return self.path if suffix(self.path) else as_text_says(self.path, (self.snap.root / self.path).read_bytes())
+
+    def head(self, n: Node, field_name: str | None = None) -> Head | None:
+        """What the declaration of the symbol, or of this field in it, says beside its body."""
+        if self.root is None:
+            return None
+        members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)] if n.kind not in _RUNS and field_name is None else []
+        handed = (n.metadata or {}).get("handed") if field_name is None else None
+        return head_of(self.root, self.written, field_name or n.name, *own_span(n, self.snap), members, handed)
+
+    def new(self, n: Node, field_name: str | None = None) -> Differs:
+        """What is said of one that was not there before."""
+        owner = qual_of(n.id) if field_name is not None else qual_of(n.id).rpartition(".")[0]
+        is_member = any(s.kind == NodeKind.INTERFACE and qual_of(s.id) == owner for s in self.symbols)
+        asks = is_member and self.root is not None and is_asked_for(self.root, field_name or n.name, *own_span(n, self.snap))
+        return ASKED if asks else NEW
 
     def source(self) -> bytes | None:
         """None for no file, or one in no language that a plug-in reads."""
@@ -238,8 +369,19 @@ class _File:
         return [d.code for d in self.defined(n)] or None
 
     def spans(self, n: Node) -> list[tuple[int, int]]:
-        """The symbol's lines: a property's setter is not in its node's span."""
-        return [(d.first, d.last) for d in self.defined(n)] or [own_span(n, self.snap)]
+        """The symbol's lines: a property's setter is not in its node's span, nor are the signatures that TypeScript has above a function."""
+        return [(d.first, d.last) for d in self.defined(n)] or [own_span(n, self.snap), *self._signatures.get(qual_of(n.id), ())]
+
+    @cached_property
+    def _signatures(self) -> dict[str, list[tuple[int, int]]]:
+        """By the name of a function at the top of the file the lines of those that stand there without a body."""
+        found: defaultdict[str, list[tuple[int, int]]] = defaultdict(list)
+        if PurePosixPath(self.path).suffix in TS and self.root is not None:
+            for node in self.root.named_children:
+                one = node.child_by_field_name("declaration") or node
+                if one.type == "function_signature" and (name := one.child_by_field_name("name")) is not None:
+                    found[name.text.decode("utf-8", "replace")].append((node.start_point[0] + 1, node.end_point[0] + 1))
+        return found
 
     def fields(self, n: Node) -> list[Field]:
         members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)]
@@ -260,6 +402,20 @@ class _File:
         members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)]
         lines = lines_outside(self.changed, spans, members)
         return [ln for ln in lines if self.snap.line(n.file_path, ln).strip()] if members else lines
+
+
+def _places(nodes: Iterable[Node]) -> dict[str, str]:
+    """By the ids of the symbols of a file: what names each within it, on both sides. A function without a name is known by the call that gets it,
+    ``app.get("/x")``, and its turn among those that are written alike; its id has the turn among all, and one more route above changes that."""
+    out, turns = dict[str, str](), Counter[str]()
+    for n in nodes:
+        place = _place(n)
+        if is_unnamed(n.id, n.name):
+            place = f":{qual_of(n.id).rpartition('#')[0]}:{n.name}"
+            turns[place] += 1
+            place += f"#{turns[place]}"
+        out[n.id] = place
+    return out
 
 
 def _place(n: Node) -> str:

@@ -276,7 +276,7 @@ def test_types_and_functions_that_lead_to_each_other_have_no_end(tmp_path: Path)
 
 @pytest.mark.parametrize("name", sorted(DEAD))
 def test_what_no_entry_leads_to_is_judged_as_before(judged: dict[str, tuple[str, str]], name: str) -> None:
-    assert judged[name][0] == "dead", judged[name]
+    assert judged[name][0] in ("dead", "suspected"), judged[name]  # the latter where no code imports the file
 
 
 def test_an_update_gives_the_marks_a_full_build_gives(tmp_path: Path) -> None:
@@ -293,7 +293,11 @@ def test_an_update_gives_the_marks_a_full_build_gives(tmp_path: Path) -> None:
     for step in found:
         assert step.diff.empty, (step.name, step.diff.summary())
         assert _judged(step.incremental) == _judged(step.full), step.name
-    assert [_judged(step.incremental)["Generated.cloneBoard"][0] == "dead" for step in found] == [False, True, False]
+    assert [_judged(step.incremental)["Generated.cloneBoard"][0] == "suspected" for step in found] == [
+        False,
+        True,
+        False,
+    ]  # no import loads its file
     assert found[0].incremental_path_taken
 
 

@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
+from code_intel.review.wording import PlainStrings
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_components import markup_lines
 from pipeline.ts_file_walker import _TS_EXTENSIONS
@@ -19,14 +20,18 @@ from pipeline.ts_parser import parse_file
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
-def drop_docstring(node: ast.AST) -> None:
-    """Take the docstring off a module, class or function (any other node with a body: a string it starts with)."""
+def docstring(node: ast.AST) -> ast.Constant | None:
+    """The docstring of a module, class or function (of any other node with a body: a string it starts with), with its place."""
     body = getattr(node, "body", None)
-    if not isinstance(body, list) or not body or not isinstance(body[0], ast.Expr):
-        return
-    first = body[0].value
-    if isinstance(first, ast.Constant) and isinstance(first.value, str):
-        node.body = body[1:] or [ast.Pass()]  # type: ignore[attr-defined]
+    first = body[0] if isinstance(body, list) and body else None
+    said = first.value if isinstance(first, ast.Expr) else None
+    return said if isinstance(said, ast.Constant) and isinstance(said.value, str) else None
+
+
+def drop_docstring(node: ast.AST) -> None:
+    """Take the :func:`docstring` off a node."""
+    if docstring(node) is not None:
+        node.body = node.body[1:] or [ast.Pass()]  # type: ignore[attr-defined]
 
 
 @dataclass(frozen=True)
@@ -65,7 +70,7 @@ def python_code(source: bytes, symbols: set[str]) -> dict[str, list[Definition]]
     return dict(found.out)
 
 
-class _Definitions(ast.NodeTransformer):
+class _Definitions(PlainStrings):
     def __init__(self, symbols: set[str]) -> None:
         self.symbols = symbols
         self.out: defaultdict[str, list[Definition]] = defaultdict(list)

@@ -1,0 +1,1 @@
+In Rust two cfgs with more than ten options between them are compared as well, so code under the one has no link to code under the other that no build has beside it.

@@ -134,7 +134,7 @@ def _targets(resolver: Resolver, use: Use, *spaces: str) -> list[tuple]:
 
     def ask() -> None:
         for space in spaces:
-            target = resolver.resolve(use.module, use.path, macro=space == "macro", ns="any" if space == "macro" else space)
+            target = resolver.resolve(use.module, use.path, macro="!" if space == "macro" else "", ns="any" if space == "macro" else space)
             if target is not None and not any(
                 target[0] == other[0] and target[1] is other[1] and target[2:] == other[2:] for other in found
             ):

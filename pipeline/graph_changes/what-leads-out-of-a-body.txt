@@ -1,0 +1,1 @@
+Of a function body that others learn from, a TypeScript file shows only the statements that lead to what it returns (`shown`).

@@ -45,7 +45,7 @@ UNSEEN = "Risk unknown, not zero: calls through dynamic dispatch, callbacks, ref
 _WAYS_SHOWN = 4
 
 
-_TIER_WORDS = {"WILL BREAK": "will break", "LIKELY AFFECTED": "likely affected", "MAY NEED TESTING": "may need testing"}
+_TIER_WORDS = {"LIKELY AFFECTED": "likely affected", "MAY NEED TESTING": "may need testing"}
 
 
 def _is_test(sym: dict[str, Any], symbols: Any) -> bool:
@@ -92,14 +92,16 @@ def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> li
         lines = [path] if path != under else []
         under = path
         if cases is None or s["kind"] != "File":
-            direct = "direct caller" if s["via"] == "CALLS" else "uses it directly"
+            is_sure = s["tier"] not in _TIER_WORDS
+            direct = ("calls it directly" if is_sure else "direct caller") if s["via"] == "CALLS" else "uses it directly"
             how = direct if s["depth"] == 1 else f"{s['depth']} hops{_via(s)}"
             how += f" at {places}" if (places := format_places(s.get("called_at", []))) else ""
             how += f", {through_text(s['through'])}" if "through" in s else ""
             line = f":{s['start_line']}" if s["start_line"] is not None else ""
             how += ", possible" if s.get("possible") else ""
             helper = ", no test itself" if cases is not None and s["id"] not in cases else ""
-            lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {_TIER_WORDS[s['tier']]} ({how}{helper})")
+            said = f"{how}{helper}" if is_sure else f"{_TIER_WORDS[s['tier']]} ({how}{helper})"
+            lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {said}")
         if lines:
             blocks.append(("\n".join(lines), [(path, s["start_line"] or 1)]))
     return blocks

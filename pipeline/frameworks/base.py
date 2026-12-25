@@ -22,10 +22,31 @@ import fnmatch
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     from pipeline.frameworks.context import FrameworkCtx
+
+_Place = TypeVar("_Place")
+
+
+class Ways(Generic[_Place]):
+    """Where something is served, each place with the files that serve it there and that tests alone load, "" for the application."""
+
+    def __init__(self) -> None:
+        self._at: dict[_Place, dict[str, None]] = {}
+
+    def add(self, place: _Place, test: str, most: int | None = None) -> bool:
+        """Whether that is new, and there are not *most* places already."""
+        served = self._at.get(place, {})
+        if test in served or "" in served or (not served and most is not None and len(self._at) >= most):
+            return False
+        self._at.setdefault(place, served)[test] = None
+        return True
+
+    def places(self) -> dict[_Place, tuple[str, ...]]:
+        """In the order in which they came; without a file where the application serves it, too."""
+        return {place: () if "" in tests else tuple(sorted(tests)) for place, tests in self._at.items()}
 
 
 @dataclass(frozen=True)
@@ -40,6 +61,7 @@ class EndpointHit:
     framework: str  # plug-in id
     metadata: Mapping[str, object] = field(default_factory=dict)
     sure: bool = True  # False: ``handler_id`` may be a function of something else
+    tests: tuple[str, ...] = ()  # the files that serve it, where tests alone load them: ``app.use("/", users)`` in users.test.ts
 
 
 @dataclass(frozen=True)

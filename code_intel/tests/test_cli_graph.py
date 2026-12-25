@@ -179,7 +179,7 @@ def test_impact_lists_dependents_tests_and_tables(shop):
     assert {"cart_total", "checkout"} <= names
     assert "tests/test_cart.py" in data["tests"]
     text = run(shop, "impact", "price_of").output
-    assert "Impact of Function" in text and "cart_total" in text and "WILL BREAK" in text
+    assert "Impact of Function" in text and "cart_total" in text and "USE IT DIRECTLY" in text
 
 
 def test_callers_are_who_calls_it_and_the_rest_only_refer_to_it(tmp_path):
@@ -299,10 +299,10 @@ def test_a_path_with_brackets_is_printed_as_it_is(rich: bool, monkeypatch: pytes
     row = {**symbol, "id": f"{user}:use:Function", "name": "use", "file_path": user, "confidence": 1.0, "via": "CALLS", "target": "page"}
     render.render_callers(render.Out(), {"symbol": symbol, "callers": [row], "count": 1, "may_call": 0, "references": []}, 20)
     render.Out().table("Uses of [slug]", ["where"], [[user]])
-    counts = {"changed": 1, "files": 1, "affected": 1, "will_break": 1, "likely_affected": 0, "may_need_testing": 0, "outside_callers": 0}
+    counts = {"changed": 1, "files": 1, "affected": 1, "will_break": 1, "may_not_fit": 0, "uses_it": 0, "likely_affected": 0, "may_need_testing": 0, "outside_callers": 0}
     changed = {**symbol, "change": "modified", "lines_changed": 2, "callers": 1}
     report = {"counts": counts, "spec": page, "changed": [changed], "outside_callers": [], "dead_code": [], "hubs": [], "tests": [user],
-              "tiers": {"will_break": [], "likely_affected": [], "may_need_testing": []}}
+              "tiers": {"will_break": [], "may_not_fit": [], "uses_it": [], "likely_affected": [], "may_need_testing": []}}
     render.render_report(render.Out(), report, 20)
     out = capsys.readouterr().out
     assert "Uses of [slug]" in out and out.count(page) == 3 and out.count(user) == 4, out

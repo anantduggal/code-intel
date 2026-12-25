@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.review.cited import sides
 from code_intel.review.latency import in_order
+from code_intel.review.sources import as_lines
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -196,7 +197,7 @@ def evidence(report: Report, unit: Any, issue: Issue, *, graph: bool) -> str | N
     for key, title in _CONTEXT:
         part = fields.get(key)
         if part:
-            rows += [f"{title}:", *str(part).splitlines()]
+            rows += [f"{title}:", *as_lines(str(part))]
     # the flags on the issue's side: a removed unit's span and a LEFT issue's line are base lines, the rest head lines
     base = getattr(issue, "side", "") == "LEFT"
     on_side = unit is not None and (getattr(unit, "kind", "") == "removed") is base
@@ -328,7 +329,7 @@ def run(
     _contracts_not_shown(report, log, packages)
     _parts_not_shown(report, log, graph, peers)
     if len(units) > max_units:  # the largest changes first; the rest recorded as cut
-        order = sorted(units, key=lambda u: -len(str(u.fields().get("diff", "")).splitlines()))
+        order = sorted(units, key=lambda u: -len(as_lines(str(u.fields().get("diff", "")))))
         kept = {id(u) for u in order[:max_units]}
         skipped += [{"unit": u.id, "reason": f"past {max_units} units"} for u in units if id(u) not in kept]
         units = [u for u in units if id(u) in kept]
@@ -455,7 +456,7 @@ def _code_rows(shown: str) -> list[str]:
     the change, so a proof quoting only it shows nothing about this commit. A file path, a heading, a flag row or a
     "… N lines …" gap is not code, so a proof cannot quote it."""
     rows: list[str] = []
-    for raw in shown.splitlines():
+    for raw in as_lines(shown):
         if m := _NUMBERED.match(raw):
             if not raw.lstrip().startswith("b"):  # a base row: the code before the change
                 rows.append(raw[m.end() :])

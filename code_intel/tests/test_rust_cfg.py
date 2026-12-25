@@ -45,12 +45,31 @@ FEATURES = {"p": features_of(TABLE)}
         ("cfg(all())", "cfg(any())", False),
         ("cfg(true)", "cfg(false)", False),
         ("cfg(a(b", "cfg(not(a))", True),  # not to be read: nothing is left out for it
-        ("cfg(any(a,b,c,d,e,f,g,h,i,j,k))", "cfg(not(any(a,b,c,d,e,f,g,h,i,j,k)))", True),  # too many to ask
+        ("cfg(any(a,b,c,d,e,f,g,h,i,j,k))", "cfg(not(any(a,b,c,d,e,f,g,h,i,j,k)))", False),
+        ("cfg(all(a,b,c,d,e,f,g,h,i,j,k))", "cfg(any(not(k),l,m))", True),
+        (  # `cfg_process_driver!` of tokio, and what stands in `cfg_not_process_driver! { cfg_io_driver! { .. } }`
+            'cfg(all(unix, not(loom), feature = "process", not(target_os = "wasi"), not(target_os = "emscripten")))',
+            'cfg(all(any(feature = "net", all(unix, feature = "process"), all(unix, feature = "signal"), all(tokio_unstable,'
+            ' feature = "io-uring", feature = "rt", feature = "fs", target_os = "linux")), not(all(unix, not(loom), feature = "process",'
+            ' not(target_os = "wasi"), not(target_os = "emscripten")))))',
+            False,
+        ),
     ],
 )
 def test_what_can_stand_in_one_build(one: str, other: str, together: bool) -> None:
     assert can_hold_together(("p", (one,)), ("p", (other,)), FEATURES) is together
     assert can_hold_together(("p", (other,)), ("p", (one,)), FEATURES) is together
+
+
+def test_a_question_without_an_end_is_answered_with_may_be() -> None:
+    """Whether two `cfg`s hold together is as hard as any such question gets: the work for one has a bound."""
+    both = f"all({', '.join(f'any(a{n}, b{n})' for n in range(40))})"
+    assert can_hold_together(("p", (f"cfg({both})",)), ("p", (f"cfg(not({both}))",)), {})
+
+
+def test_a_cfg_of_very_many_options_is_answered() -> None:
+    many = ", ".join(f"o{n}" for n in range(1000))
+    assert can_hold_together(("p", (f"cfg(all({many}))",)), ("p", ("cfg(o1)",)), {})
 
 
 def test_a_feature_belongs_to_its_package_and_the_target_to_all() -> None:

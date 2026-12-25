@@ -1,0 +1,2 @@
+A route whose server tests alone load, and its link to a handler, name the files that serve it (`loaded_by_tests`), and a request leads to the
+application's route before it.

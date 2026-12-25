@@ -96,7 +96,8 @@ def _dead(tmp_path: Path, files: dict[str, str]) -> dict[str, str]:
     return _said(_graph(tmp_path, files))
 
 
-SPARE = {"spare": "confirmed", "lonely": "confirmed"}
+#: ``file_not_imported``: no load of the project means the file, and whether something outside loads it nobody can say
+SPARE = {"spare": "confirmed", "lonely": "file_not_imported"}
 
 
 @pytest.mark.parametrize("name", LOADED)
@@ -136,7 +137,7 @@ def test_a_load_from_a_package_of_the_repository(tmp_path: Path, path: str) -> N
 
 def test_without_the_load_nothing_is_used(tmp_path: Path) -> None:
     files = {"src/plugins/one.ts": PLUGIN, "src/other.ts": OTHER, "src/use.ts": "console.log(1)\n"}
-    assert _dead(tmp_path, files) == SPARE | {"run": "confirmed", "setup": "confirmed", "help": "orphaned_chain"}
+    assert _dead(tmp_path, files) == SPARE | {"run": "file_not_imported", "setup": "file_not_imported", "help": "unseen_use"}
 
 
 LEFT_OUT = {
@@ -151,12 +152,12 @@ LEFT_OUT = {
 @pytest.mark.parametrize("name", LEFT_OUT)
 def test_what_the_pattern_leaves_out_is_dead(tmp_path: Path, name: str) -> None:
     files = {"src/plugins/two.ts": OTHER, "src/use.ts": LEFT_OUT[name]}
-    assert _dead(tmp_path, files) == {"lonely": "confirmed"}
+    assert _dead(tmp_path, files) == {"lonely": "file_not_imported"}
 
 
 ONE = {
-    "default": {"setup": "confirmed"},
-    "setup": {"run": "confirmed", "help": "orphaned_chain"},
+    "default": {"setup": "file_not_imported"},
+    "setup": {"run": "file_not_imported", "help": "unseen_use"},
 }
 
 
@@ -168,19 +169,28 @@ def test_a_glob_that_takes_one_export(tmp_path: Path, name: str) -> None:
 
 def test_a_glob_for_the_text_of_files_runs_none(tmp_path: Path) -> None:
     use = "console.log(import.meta.glob('./*.ts', { query: '?raw' }))\n"
-    assert _dead(tmp_path, {"src/other.ts": OTHER, "src/use.ts": use}) == {"lonely": "confirmed"}
+    assert _dead(tmp_path, {"src/other.ts": OTHER, "src/use.ts": use}) == {"lonely": "file_not_imported"}
 
 
-PERHAPS = {  # the path says little or nothing: these files may be meant
+UNKNOWN = {  # the path says little or nothing, so what is said of the file is that no code imports it
     "nothing_is_known": "for (const file of process.argv) console.log(await import(file))\n",
     "beside_the_file": f"{NAME}console.log(await import(`./${{name}}`))\n",
     "above_the_file": f"{NAME}console.log(await import(`../${{name}}`))\n",
     "the_end_only": f"{NAME}console.log(await import(`${{name}}/other.ts`))\n",
     "from_where_it_is_started": f"{NAME}{PATH}console.log(await import(path.resolve('src', name)))\n",
+    "an_unknown_alias_and_a_computed_name": f"{NAME}console.log(await import(`~/oth${{name}}`))\n",
+    "a_list_that_grows": "const all = ['./plugins/one.js']\nall.push(process.argv[2])\nfor (const path of all) console.log(await import(path))\n",
+}
+PERHAPS = {  # an alias that only the bundler knows
     "an_unknown_alias": "import start from '~/other'\nconsole.log([start])\n",
     "an_unknown_alias_of_two_parts": "import start from '@app/other'\nconsole.log([start])\n",
-    "an_unknown_alias_and_a_computed_name": f"{NAME}console.log(await import(`~/oth${{name}}`))\n",
 }
+
+
+@pytest.mark.parametrize("name", UNKNOWN)
+def test_a_load_by_an_unknown_path_says_nothing_of_a_file(tmp_path: Path, name: str) -> None:
+    said = _dead(tmp_path, {"src/other.ts": OTHER, "src/use.ts": UNKNOWN[name]})
+    assert said == {"lonely": "file_not_imported"}
 
 
 @pytest.mark.parametrize("name", PERHAPS)
@@ -196,42 +206,18 @@ def test_a_file_that_a_load_may_mean_is_possibly_dead(tmp_path: Path, name: str)
 @pytest.mark.parametrize("name", ["nothing_is_known", "beside_the_file"])
 def test_a_load_by_an_unknown_path_puts_no_named_export_in_doubt(tmp_path: Path, name: str) -> None:
     """Else one ``require(path)`` in a generated file empties the list of a whole project."""
-    files = {"src/other.ts": "export function lonely() {\n  return 1\n}\nexport const LIMIT = 5\n", "src/use.ts": PERHAPS[name]}
+    files = {"src/other.ts": "export function lonely() {\n  return 1\n}\nexport const LIMIT = 5\n", "src/use.ts": UNKNOWN[name]}
+    files["src/main.ts"] = "import { LIMIT } from './other'\nconsole.log(LIMIT)\n"
     assert _dead(tmp_path, files) == {"lonely": "confirmed"}
 
 
-CHANGED = {
-    "pushed": "all.push('./other.js')",
-    "pushed_in_a_branch": "if (process.argv[2]) all.push('./other.js')",
-    "put_before": "all.unshift('./other.js')",
-    "written_to": "all[1] = './other.js'",
-    "handed_on": "function fill(paths: string[]) { paths.push('./other.js') }\nfill(all)",
-    "in_an_object": "const held = { all }\nheld.all.push('./other.js')",
-    "by_a_second_name": "const same = all\nsame.push('./other.js')",
-    "exported": "export { all }\nimport './fill'",
-}
-
-
-@pytest.mark.parametrize("written", ["['./plugins/one.js']", "[] as string[]"])
-@pytest.mark.parametrize("name", CHANGED)
-def test_a_list_that_code_changes_may_hold_more_paths(tmp_path: Path, name: str, written: str) -> None:
-    use = f"const all = {written}\n{CHANGED[name]}\nfor (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n"
-    fill = "import { all } from './use'\nall.push('./other.js')\n"
-    said = _dead(tmp_path, {"src/plugins/one.ts": PLUGIN, "src/other.ts": OTHER, "src/use.ts": use, "src/fill.ts": fill})
-    plugin = {} if "one" in written else {"run": "perhaps_loaded", "help": "unseen_use"}
-    assert said == {"spare": "confirmed", "lonely": "perhaps_loaded"} | plugin
-
-
-@pytest.mark.parametrize("where", ["there", "here"])
-def test_a_list_of_another_file_may_hold_more_paths(tmp_path: Path, where: str) -> None:
-    add = "all.push('./other.js')\n"
-    files = {
-        "src/plugins/one.ts": PLUGIN,
-        "src/other.ts": OTHER,
-        "src/list.ts": f"export const all = ['./plugins/one.js']\n{add if where == 'there' else ''}",
-        "src/use.ts": f"import {{ all }} from './list'\n{add if where == 'here' else ''}for (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n",
-    }
-    assert _dead(tmp_path, files) == {"spare": "confirmed", "lonely": "perhaps_loaded"}
+@pytest.mark.parametrize(
+    "use", ["import * as other from '~/other'\nconsole.log([other])\n", "console.log(import.meta.glob('~/oth*.ts'))\n"]
+)
+def test_an_unknown_alias_may_mean_a_file_that_is_imported_too(tmp_path: Path, use: str) -> None:
+    files = {"src/other.ts": "export function lonely() {\n  return 1\n}\nexport const LIMIT = 5\n", "src/use.ts": use}
+    files["src/main.ts"] = "import { LIMIT } from './other'\nconsole.log(LIMIT)\n"
+    assert _dead(tmp_path, files) == {"lonely": "perhaps_loaded"}
 
 
 NOT_MEANT = {
@@ -249,7 +235,7 @@ NOT_MEANT = {
 
 @pytest.mark.parametrize("name", NOT_MEANT)
 def test_a_file_that_no_load_can_mean_stays_confirmed(tmp_path: Path, name: str) -> None:
-    assert _dead(tmp_path, {"src/other.ts": OTHER, "src/use.ts": NOT_MEANT[name]}) == {"lonely": "confirmed"}
+    assert _dead(tmp_path, {"src/other.ts": OTHER, "src/use.ts": NOT_MEANT[name]}) == {"lonely": "file_not_imported"}
 
 
 def test_the_file_that_ends_most_like_the_import(tmp_path: Path) -> None:
@@ -259,7 +245,7 @@ def test_the_file_that_ends_most_like_the_import(tmp_path: Path) -> None:
         "lib/card.ts": OTHER,
         "src/use.ts": "import card from '~/plugins/card'\nimport list from '~/plugins/list'\nconsole.log([card, list])\n",
     }
-    assert _dead(tmp_path, files) == {"meant": "perhaps_loaded", "folder": "perhaps_loaded", "lonely": "confirmed"}
+    assert _dead(tmp_path, files) == {"meant": "perhaps_loaded", "folder": "perhaps_loaded", "lonely": "file_not_imported"}
 
 
 def test_an_update_sees_a_plugin_that_is_added(tmp_path: Path) -> None:

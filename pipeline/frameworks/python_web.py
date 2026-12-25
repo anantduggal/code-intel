@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from pipeline.frameworks import routes
-from pipeline.frameworks.base import AliveBase, BaseFrameworkPlugin, EndpointHit
+from pipeline.frameworks.base import AliveBase, BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import py_index
 from pipeline.frameworks.pynotes import FASTAPI_OBJECTS, FLASK_OBJECTS
@@ -68,8 +68,8 @@ class _RouterFramework(BaseFrameworkPlugin):
 
     # -- mounts --------------------------------------------------------------------------------------------
 
-    def _mounts(self, ctx: FrameworkCtx) -> dict[tuple[str, str], list[tuple[tuple[str, str] | None, str, bool]]]:
-        """child object -> [(parent object, mount prefix, dynamic)] from every mount call in the repository."""
+    def _mounts(self, ctx: FrameworkCtx) -> dict[tuple[str, str], list[tuple[tuple[str, str] | None, str | None, bool, str]]]:
+        """child object -> [(parent object, mount prefix, dynamic, the test's file that it stands in)] from every mount call in the repository."""
         cached = ctx.__dict__.get(f"_{self.id}_mounts")
         if cached is not None:
             return cached
@@ -80,29 +80,37 @@ class _RouterFramework(BaseFrameworkPlugin):
                 child = idx.resolve_module_attr(fp, mounted)
                 if child is not None:
                     prefix = idx.const_str(fp, said)
-                    out[child].append((idx.resolve_module_attr(fp, on), prefix, has_prefix and prefix is None))
+                    out[child].append((idx.resolve_module_attr(fp, on), prefix, has_prefix and prefix is None, ctx.loaded_by_tests(fp)))
         ctx.__dict__[f"_{self.id}_mounts"] = out
         return out
 
-    def _full_prefixes(self, ctx: FrameworkCtx, key: tuple[str, str], obj: RouterObj, depth: int = 0) -> list[tuple[str, bool]]:
-        """Every (prefix, dynamic) an object is reachable under; one entry when it is never mounted."""
+    def _served(self, ctx: FrameworkCtx, fp: str, key: tuple[str, str], obj: RouterObj) -> dict[tuple[str, bool], tuple[str, ...]]:
+        """Every (prefix, dynamic) that an object is reachable under, with the files of the tests that alone serve
+        there what stands in *fp*."""
+        ways: Ways[tuple[str, bool]] = Ways()
+        for prefix, dynamic, test in self._full_prefixes(ctx, key, obj):
+            ways.add((prefix, dynamic), test or ctx.loaded_by_tests(fp))
+        return ways.places()
+
+    def _full_prefixes(self, ctx: FrameworkCtx, key: tuple[str, str], obj: RouterObj, depth: int = 0) -> list[tuple[str, bool, str]]:
+        """Every (prefix, dynamic, the test's file that serves it so) an object is reachable under; one entry when it is never mounted."""
         mounts = self._mounts(ctx).get(key)
         if not mounts or depth > 6:
-            return [(obj.prefix, obj.dynamic)]
-        out: list[tuple[str, bool]] = []
-        for parent, mprefix, mdyn in mounts:
+            return [(obj.prefix, obj.dynamic, ctx.loaded_by_tests(key[0]))]
+        out: list[tuple[str, bool, str]] = []
+        for parent, mprefix, mdyn, in_a_test in mounts:
             own = obj.prefix
             if self.mount_overrides_prefix and mprefix is not None:
                 own = ""
             if parent is not None and parent != key:
                 pobj = self._objects(ctx, parent[0]).get(parent[1])
-                parents = self._full_prefixes(ctx, parent, pobj, depth + 1) if pobj else [("", False)]
+                parents = self._full_prefixes(ctx, parent, pobj, depth + 1) if pobj else [("", False, "")]
             else:
-                parents = [("", False)]
-            for pprefix, pdyn in parents:
-                out.append((routes.join(pprefix, mprefix or "", own), pdyn or mdyn or obj.dynamic))
+                parents = [("", False, "")]
+            for pprefix, pdyn, test in parents:
+                out.append((routes.join(pprefix, mprefix or "", own), pdyn or mdyn or obj.dynamic, test or in_a_test))
         # de-duplicate, keep order
-        seen: set[tuple[str, bool]] = set()
+        seen: set[tuple[str, bool, str]] = set()
         return [p for p in out if not (p in seen or seen.add(p))]
 
     # -- endpoints -----------------------------------------------------------------------------------------
@@ -118,7 +126,7 @@ class _RouterFramework(BaseFrameworkPlugin):
                         continue
                     found = (fp, recv), RouterObj("router", "?", "")
                 handler = ctx.symbol(fp, local)
-                for prefix, dynamic in self._full_prefixes(ctx, *found):
+                for (prefix, dynamic), tests in self._served(ctx, fp, *found).items():
                     for method, raw in routes_:
                         full = routes.join(prefix, raw) if prefix else (raw if raw.startswith("/") else "/" + raw)
                         yield EndpointHit(
@@ -129,6 +137,7 @@ class _RouterFramework(BaseFrameworkPlugin):
                             line=line,
                             framework=self.id,
                             metadata={"raw_path": full, "router": recv, **({"prefix_dynamic": True} if dynamic else {}), **more},
+                            tests=tests,
                         )
 
     def _claimed_elsewhere(self, ctx: FrameworkCtx, fp: str, recv: str) -> bool:
@@ -186,11 +195,11 @@ class FlaskPlugin(_RouterFramework):
             for recv, rule, ref, methods, line in idx.web(fp, self.id).get("rules", ()):
                 handler = idx.handler(fp, ref) if ref else None
                 found = self._object_for(ctx, fp, recv)
-                prefixes = self._full_prefixes(ctx, *found) if found else [("", False)]
+                served = self._served(ctx, fp, *found) if found else {("", False): tuple(filter(None, [ctx.loaded_by_tests(fp)]))}
                 if methods is None and handler is not None and handler.kind.value == "Class":
                     # MethodView collects the verbs its in-repo bases define too
                     methods = [name.upper() for name in idx.inherited_members(handler) if name in _HTTP] or ["ANY"]
-                for prefix, dynamic in prefixes:
+                for (prefix, dynamic), tests in served.items():
                     full = routes.join(prefix, rule)
                     for method in methods or ["GET"]:
                         yield EndpointHit(
@@ -198,6 +207,7 @@ class FlaskPlugin(_RouterFramework):
                             handler_id=handler.id if handler else None, file_path=fp,
                             line=line, framework=self.id,
                             metadata={"raw_path": full, "router": recv, **({"prefix_dynamic": True} if dynamic else {})},
+                            tests=tests,
                         )
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:

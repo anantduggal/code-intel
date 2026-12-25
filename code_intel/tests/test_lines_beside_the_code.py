@@ -12,15 +12,16 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.skills import beside
 from code_intel.skills.beside import Home, by_form
-from code_intel.skills.source import Match
+from code_intel.skills.sites import _Edges, _File
+from code_intel.skills.source import MAX_FILE_BYTES, Match, search
 from code_intel.tests.differential import Repo, build
 
 FILES = {
     "lib.py": "".join(
         f"def {name}(x=1):\n    return x\n\n\n"
-        for name in ("set", "run", "test", "title", "duty", "tax", "add_item", "sweep", "nightly", "often", "push", "settle")
+        for name in ("set", "run", "test", "title", "duty", "tax", "add_item", "sweep", "nightly", "often", "push", "settle", "refund")
     )
-    + "class Cart:\n    rate: int = 3\n",
+    + "class Cart:\n    rate: int = 3\n\n\ndef refund_all():\n    return refund()\n",
     "shop.ts": "export class Shop {\n  addItem() {\n    return 1\n  }\n}\n",
     "stock.go": "package shop\n\nfunc fill() int { return 1 }\n\nfunc Empty() int { return 2 }\n",
     **{f"bin/{n}.sh": "#!/bin/sh\nset -e\n" for n in range(5)},
@@ -41,6 +42,7 @@ FILES = {
     "Makefile.ship": "ship:\n\tfab ship\n",
     "order.xml": '<form>\n  <button name="settle" type="object"/>\n  <hook>settle</hook>\n  <p>We settle each night.</p>\n</form>\n',
     **{f"steps/{n}.yml": "name: step\ndoes: often\n" for n in range(60)},
+    "big.json": '{"refund_all": "each night", "refund": 1, "job": "refund", "z": "' + "x" * MAX_FILE_BYTES + '"}\n',
     "flow.go.s": "// fill the shelf\nTEXT ·fill(SB), $0-8 // and fill it\n",
     "go.mod": "module shop\n\ngo 1.22\n",
     "shelf.go": (
@@ -73,7 +75,7 @@ def _asked(project: Path, symbol: str, *options: str) -> str:
         ("lib.py:set:Function", [], 6),
         ("lib.py:run:Function", [], 3),
         ("lib.py:test:Function", [], 2),
-        ("lib.py:title:Function", [], 2),
+        ("lib.py:title:Function", [["locales/en.json", 2], ["locales/en.json", 3]], 0),
         ("lib.py:push:Function", [], 0),
         ("stock.go:fill:Function", [["flow.go.s", 2]], 2),
         ("lib.py:duty:Function", [["hooks.toml", 2]], 0),
@@ -85,7 +87,8 @@ def _asked(project: Path, symbol: str, *options: str) -> str:
         ("lib.py:sweep:Function", [["crontab.txt", 1]], 0),
         ("lib.py:Cart.rate:Field", [["prices.json", 1]], 0),
         ("lib.py:nightly:Function", [["all.sh", 1], ["pyproject.toml", 2]], 0),
-        ("lib.py:settle:Function", [["order.xml", 2], ["order.xml", 3]], 1),
+        ("lib.py:settle:Function", [["order.xml", 2], ["order.xml", 3], ["order.xml", 4]], 0),
+        ("lib.py:refund:Function", [["big.json", 1]], 0),
         ("tasks.py:lint:Function", [["ci.yml", 3]], 0),
         ("tasks.py:ship:Function", [["Makefile.ship", 2]], 1),
     ],
@@ -145,7 +148,7 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("a.toml", 'does = "shop.till:pay"', True),
         ("a.yml", "app: till:pay", True),
         ("a.sh", "python -m till pay", True),
-        ("a.toml", 'does = "other:pay"', False),
+        ("a.toml", 'does = "other:pay"', True),
         ("a.yml", "pay: 3", False),
         ("a.json", '  "pay": {', False),
         ("a.toml", "[pay]", False),
@@ -155,7 +158,7 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("a.sh", "cd till && pay --now", False),
         ("a.sh", "cat till/pay/one", False),
         ("a.sh", "echo we pay today", True),  # by its form an argument of a command
-        ("a.yml", "text: when you pay at the till", False),
+        ("a.yml", "text: when you pay at the till", True),
         ("a.kt", "val x = pay(3)", True),
         ("a.ipynb", '    "pay(3)\\n",', True),
         ("a.xml", '<button name="pay" type="object"/>', True),
@@ -167,10 +170,10 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("a.xml", "  pay</hook>", True),
         ("a.xml", "    pay", True),
         ("setup.cfg", "    pay", True),
-        ("a.sh", "  pay", False),
-        ("Makefile", "\tpay", False),
-        ("a.yml", "          pay", False),
-        ("a.xml", "<p>the pay is high</p>", False),
+        ("a.sh", "  pay", True),  # a row of a list or a text, as far as its line tells
+        ("a.sh", "  pay -x", False),
+        ("Makefile", "\tpay -x", False),
+        ("a.xml", "<p>the pay is high</p>", True),
         ("a.xml", '<pay kind="3"/>', False),
         ("a.xml", '<cart pay="3">', False),
         ("a.sh", "echo done > pay", False),
@@ -178,7 +181,7 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("a.xml", '<field name="code">model.pay()</field>', True),
         ("a.yml", "on_click: pay(3)", True),
         ("a.sh", "pay() {", False),
-        ("a.cmake", "pay(X 3)", False),
+        ("a.cmake", "pay(X 3)", True),
         ("a.S", "# define TRAP call pay", True),
         ("a.S", "# we pay here", False),
         # who runs a function by its name from a script, a workflow, a crontab or the settings
@@ -195,17 +198,50 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("tox.ini", "commands = invoke pay", True),
         ("a.ini", "hooks = pay tax", True),
         ("a.new", "model pay {", True),  # a form that nobody told us of
+        # and with any number of words before it, from a package that gives it on, and in a template
+        (".gitlab-ci.yml", "    - poetry run invoke pay", True),
+        ("ci.yml", "          uv run invoke pay", True),
+        ("ci.yml", "      - run: uv run invoke pay", True),
+        (".pre-commit-config.yaml", "        entry: poetry run invoke pay", True),
+        ("tox.ini", "    poetry run invoke pay", True),
+        ("Taskfile.yml", "      - uv run invoke pay", True),
+        ("compose.yml", "    command: docker compose run web pay", True),
+        ("a.sh", 'pytest -k "pay and not slow"', True),
+        ("tox.ini", 'commands = pytest -k "not slow and not pay"', True),
+        ("play.yml", '        msg: "{{ total | pay }}"', True),
+        ("play.yml", "        msg: {% if total | pay %}", True),
+        ("Procfile", "web: uvicorn shop:pay --factory", True),
+        ("conf.toml", 'app = "shop:pay"', True),
+        ("conf.yml", "handler: shop.pay", True),
+        ("ci.yml", "          from shop import pay", True),
+        ("ci.yml", "          pay()", True),
+        ("a.sh", 'echo "part # 1" && nox -s pay', True),  # no comment
+        ("ci.yml", '      - run: go test -run "TestA|pay" ./...', True),  # no pipe
+        ("ci.yml", '      - run: go test -run "^(pay|tax)$" ./...', True),
+        ("a.sh", "JOBS=(pay tax)", True),
+        ("a.sh", "python tasks.py run pay", True),
+        ("setup.cfg", "    pay tax", True),
+        ("ci.yml", "      - name: Set up, then pay", True),  # a sentence: only reading tells
+        # what has the look of a command, a comment, a head or an option, and is none
+        ("a.sh", 'invoke "${TASK:-pay}"', True),
+        ("a.sh", "JOB=${JOB-pay}", True),
+        ("a.sh", "bazel run //tools:cli -- pay", True),
+        ("a.sh", "  pay) python -m shop ;;", True),
+        ("a.yml", "    command: pay --port 80", True),
+        ("a.yml", "    when: total | pay > 3", True),
+        ("a.yml", "    when: total > pay", True),
+        ("a.yml", "      | pay }}", True),
+        ("a.yml", "  [first, pay]", True),
+        ("a.json", '  ["pay", 3]', True),
+        ("a.json", '{"show": "{total | pay}"}', True),
+        ("ci.yml", "      - run: nox -s pay-3.12", True),
         # what is something else by its form
-        ("ci.yml", "      - name: Set up pay", False),
-        ("ci.yml", "      - name: Install and pay", False),
         ("ci.yml", "    # we pay later", False),
         ("a.toml", 'version = "1"  # pay it later', False),
-        ("a.sh", 'echo "Run this and pay."', False),
-        ("a.json", '  "hint": "you can pay at the till",', False),
         ("ci.yml", "      - uses: shop/pay@v4", False),
         ("ci.yml", "    id: pre-pay", False),
         ("a.sh", "cargo build --pay", False),
-        ("ci.yml", "    if: matrix.pay == 3", False),
+        ("ci.yml", "    if: matrix.pay == 3", True),
     ],
 )
 def test_how_the_word_stands_on_its_line_tells(path: str, text: str, uses: bool) -> None:
@@ -235,15 +271,60 @@ def test_what_a_name_is_decides_too(path: str, text: str, name: str, home: Home,
     assert by_form([place], {home}) == (([place], []) if uses else ([], [place]))
 
 
+@pytest.mark.parametrize(
+    ("path", "text", "uses"),
+    [
+        ("a.sh", "python -m shop \\\n  pay --now\n", True),
+        ("a.sh", 'JOBS="\n  first\n  pay\n"\n', True),
+        ("a.yml", "- uses: x/run@v1\n  with:\n    sessions: |\n      first\n      pay --now\n", True),
+        ("a.sh", "JOBS=(\n  tax\n  pay\n)\n", True),
+        ("a.sh", "xargs -L1 invoke <<EOF\ntax\npay now\nEOF\n", True),
+        ("a.sh", 'JOBS="\n  first\n  pay --now\n"\n', True),
+        ("a.sh", "JOBS=(\n  'first'\n  pay --now\n)\n", True),
+        ("a.sh", "xargs -L1 invoke <<EOF\npay --now\nEOF\n", True),
+        ("a.sh", 'JOBS=(tax)\necho "$JOBS"\npay --now\n', False),
+        ("hook", "#!/bin/sh\npay --now\n", False),
+        ("jobs", "first\npay --now\n", True),
+        ("a.yml", "steps:\n  - run: >\n      uv run invoke\n      pay now\n", True),
+        ("a.yml", "steps:\n  - run: uv run invoke\n      pay now\n", True),
+        ("a.yml", "steps:\n  - run: |\n      if x; then\n        pay --now\n      fi\n", False),
+    ],
+)
+def test_the_first_word_of_a_line_that_goes_on_is_no_command(tmp_path: Path, path: str, text: str, uses: bool) -> None:
+    (tmp_path / path).write_text(text)
+    places = search(tmp_path, ["pay"])
+    assert len(places) == 1 and by_form(places, {Home.of("shop/till.py", "pay", "Function")}) == ((places, []) if uses else ([], places))
+
+
 def test_a_line_as_long_as_a_file_is_read_near_each_place(monkeypatch: pytest.MonkeyPatch) -> None:
     """The word stands in it thousands of times, and each time the whole line was read: some minutes for a file of half a megabyte."""
-    one = '{"id": "pay", "pay": "x", "text": "You can pay here, too.", "run": "nox -s pay"}, '
+    one = '{"id": "pay", "pay": "x", "file": "till/pay.sh", "run": "nox -s pay"}, '
     text = one * 200
     places = [Match("a.json", 1, at.start(), text, "pay") for at in re.finditer(r"\bpay\b", text)]
     monkeypatch.setattr(beside, "_COMMENT_BEFORE", _Short(beside._COMMENT_BEFORE))
     uses, others = by_form(places, {Home.of("shop/till.py", "pay", "Function")})
-    assert [len(uses), len(others)] == [400, 400]
-    assert uses[:2] == [places[0], places[3]] and others[:2] == [places[1], places[2]]
+    assert uses == [places[0]] and others == []  # the line is named
+
+
+@pytest.mark.parametrize(
+    "each",
+    ['{"pay": "x"}, ', "<pay>x</pay>, ", "http://shop/pay/x, ", "http://shop/we-pay-x, ", "http://shop/pay, "],
+    ids=["key", "element", "path", "slug", "end"],
+)
+def test_a_line_full_of_the_name_is_read_by_a_few_characters_of_each_place(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, each: str
+) -> None:
+    """A data file has ``"pay":`` or ``<pay>`` a hundred thousand times. Only a key that says where the symbol is can tell more than the first."""
+    read, classified, classify = list[str](), list[Match](), _File._classify
+    monkeypatch.setattr(beside, "_names_all_of_a_value", lambda *more: bool(read.append(more[1])))
+    monkeypatch.setattr(_File, "_classify", lambda file, m, *more: classified.append(m) or classify(file, m, *more))
+    (tmp_path / "a.json").write_text("[" + each * 300 + '{"pay": "./till.js"}, ' + each * 300 + '{"does": "pay"}]\n')
+    places = search(tmp_path, ["pay"])
+    run, declares = Match("a.sh", 1, 0, "pay --now", "pay"), next(m for m in places if m.text.startswith('"./till', m.col + 6))
+    uses, others = by_form([*places, run], {Home.of("till.js", "pay", "Function")})
+    assert len(places) > 600 and read == [""] and uses == [declares, run] and others == places[: places.index(declares)]
+    hits, _ = _File.open(tmp_path, "a.json", [], False, {}).classify(places, _Edges("", False), [])
+    assert [(hit.line, hit.cls) for hit in hits] == [(1, "unindexed")] and len(classified) == 1
 
 
 class _Short:
@@ -267,3 +348,15 @@ def test_a_command_is_the_projects_own_where_its_settings_declare_it() -> None:
     declared, other = Match("package.json", 1, text.index("nightly"), text, "nightly"), '  "scripts": {"nightly": "sh all.sh"},'
     assert by_form([declared, run], home) == ([declared, run], [])
     assert by_form([Match("package.json", 1, other.index("nightly"), other, "nightly"), run], home)[0] == []
+    by_the_package = Match("pyproject.toml", 1, 0, 'nightly = "shop:nightly"', "nightly")
+    assert by_form([by_the_package, run], {Home.of("shop/inner/jobs.py", "nightly", "Function")}) == ([by_the_package, run], [])
+
+
+def test_each_file_that_declares_the_command_is_named() -> None:
+    """In the second one a key with another value stands before the one that declares it, on the same line."""
+    first, second = '{"bin": {"pay": "./till.js"}}', '{"scripts": {"pay": "sh all.sh"}, "bin": {"pay": "./till.js"}}'
+    places = [
+        Match(f"{n}/package.json", 1, at.start(), text, "pay") for n, text in enumerate((first, second)) for at in re.finditer("pay", text)
+    ]
+    uses, _ = by_form(places, {Home.of("till.js", "pay", "Function")})
+    assert {m.path for m in uses} == {"0/package.json", "1/package.json"}

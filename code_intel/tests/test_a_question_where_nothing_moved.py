@@ -30,6 +30,7 @@ from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.git_settings import for_reading
 from code_intel.skills import sites
 from code_intel.tests.differential import Repo, build
+from code_intel.tests.hermetic_git import own_settings
 from pipeline import file_state
 from pipeline.git_head import worktree_status
 
@@ -40,7 +41,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
         (tmp_path / folder / "git").mkdir(parents=True)
         monkeypatch.setenv(name, str(tmp_path / folder))
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # the user's own settings count here
-    (tmp_path / "home/.gitconfig").write_text("[user]\n\tname = t\n\temail = t@example.com\n[include]\n\tpath = more\n")
+    (tmp_path / "home/.gitconfig").write_text(own_settings("[user]\n\tname = t\n\temail = t@example.com\n[include]\n\tpath = more\n"))
     (tmp_path / "home/dotfiles").write_text("nothing\n")
     repo = Repo(tmp_path / "repo")
     repo.write(".gitignore", ".code-intel/\nout/\n*.log\n")
@@ -625,7 +626,7 @@ def test_a_file_that_a_link_explains_whole_is_not_opened(served: tuple[Repo, Cal
     opened, view_of = list[str](), sites.view_of
     monkeypatch.setattr(sites, "view_of", lambda root, path, starts: opened.append(path) or view_of(root, path, starts))
     said = ask("impact", "rate")
-    assert "- `one`:4 -- will break" in said and "shop/uses.py" not in opened and "shop/cart.py" in opened, opened
+    assert "- `one`:4 -- calls it directly" in said and "shop/uses.py" not in opened and "shop/cart.py" in opened, opened
 
 
 def test_two_questions_at_a_time_share_what_is_kept(served: tuple[Repo, Callable[..., str]]) -> None:

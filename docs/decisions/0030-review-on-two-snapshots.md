@@ -16,7 +16,8 @@ leaves 26 references.
 
 ## Decision
 
-- **Two snapshots, built in memory.** `git archive` exports each side. The normal parse pipeline runs on it,
+- **Two snapshots, built in memory.** `git archive` exports each side, also what a project keeps from its releases
+  (`export-ignore`; missing until December 2026). The normal parse pipeline runs on it,
   without the database, communities or search. The resulting graph is cached by git tree id plus a hash of the
   review and pipeline code. The base of a pull request is therefore built once, however many times its head is
   reviewed.

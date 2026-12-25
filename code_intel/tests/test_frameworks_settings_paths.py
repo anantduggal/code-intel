@@ -1,5 +1,6 @@
 """A definition whose path stands in a settings file is in use by whatever reads the settings; no code of the project names it."""
 
+import itertools
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo
 from code_intel.tests.graph_fixture import build_graph
 from pipeline import repo_files
+from pipeline.frameworks import settings_paths
 
 PY = "def main(*args):\n    return helper()\n\n\ndef helper():\n    return 1\n\n\ndef unused():\n    return 2\n\n\nclass Card:\n    def pay(self): ...\n"
 TS = "export function main() {\n  return helper()\n}\n\nfunction helper() {\n  return 1\n}\n\nexport function unused() {\n  return 2\n}\n"
@@ -187,3 +189,15 @@ def test_an_update_sees_the_path_come_and_go(tmp_path: Path) -> None:
         repo.write("langgraph.json", text)
         repo.commit("settings")
         assert built("--incremental") == alive
+
+
+@pytest.mark.parametrize("before", ["", ": ", "= ", "- "])
+def test_a_text_is_left_out_only_if_it_has_no_path(before: str) -> None:
+    """Most settings files name no definition, so one sign is looked for before the whole form."""
+    signs, found = ("a", ".", ":", "/", " ", '"', "#", "1", "\n"), 0
+    for parts in itertools.product(signs, repeat=5):
+        text = before + "".join(parts)
+        all_of_them = [m.span() for form in (settings_paths._WITH_COLON, settings_paths._WITH_DOT) for m in form.finditer(text)]
+        assert [m.span() for m in settings_paths._paths(text)] == all_of_them, text
+        found += bool(all_of_them)
+    assert found > 500

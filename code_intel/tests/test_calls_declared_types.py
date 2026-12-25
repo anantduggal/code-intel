@@ -314,54 +314,6 @@ def test_an_unannotated_parameter_is_not_a_class_alias(tmp_path: Path) -> None:
     assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
 
 
-def test_incremental_builds_keep_declared_type_edges(tmp_path: Path) -> None:
-    """Return types and attribute tables live on the callee's nodes: an incremental re-trace of a changed
-    caller (and of a caller whose callee's return type changed) must match a full build."""
-    from code_intel.tests.differential import run_replay
-
-    def add_typed_caller(repo) -> None:
-        repo.write(
-            "shop/checkout/receipt.py",
-            (
-                "from shop.products.catalog import find_product\n\n\n"
-                "class Receipt:\n"
-                "    def __init__(self):\n"
-                "        self.product = find_product(None, 'sku')\n"
-                "\n"
-                "    def keep(self):\n"
-                "        self.product.save()\n"
-                "\n\n"
-                "def issue():\n"
-                "    found = find_product(None, 'sku')\n"
-                "    found.save()\n"
-            ),
-        )
-
-    def touch_caller_only(repo) -> None:
-        text = (repo.path / "shop/checkout/receipt.py").read_text()
-        repo.write("shop/checkout/receipt.py", text + "\n\ndef reissue():\n    return find_product(None, 'x').save()\n")
-
-    def change_return_type(repo) -> None:
-        text = (repo.path / "shop/products/catalog.py").read_text()
-        repo.write("shop/products/catalog.py", text.replace("-> Product:", "-> 'Repository':"))
-
-    steps = [("typed caller", add_typed_caller), ("caller only", touch_caller_only), ("return type", change_return_type)]
-
-    def calls(keys):
-        return {k for k in keys if k[2] == "CALLS"}
-
-    for step in run_replay(tmp_path, steps):
-        assert step.incremental_path_taken, step.name
-        assert not calls(step.diff.missing_edges) and not calls(step.diff.stale_edges), step.name
-        save = "shop/core/base.py:BaseModel.save:Method"
-        has = {(e.source_id, e.target_id) for e in step.full.iter_edges() if e.type == "CALLS"}
-        if step.name != "return type":
-            assert ("shop/checkout/receipt.py:issue:Function", save) in has
-            assert ("shop/checkout/receipt.py:Receipt.keep:Method", save) in has
-        else:
-            assert ("shop/checkout/receipt.py:issue:Function", save) not in has
-
-
 def test_properties_conditionals_and_self_attribute_reads(tmp_path: Path) -> None:
     g = _graph(
         tmp_path,

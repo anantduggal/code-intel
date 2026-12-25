@@ -33,6 +33,8 @@ def _report(hubs: int) -> dict[str, Any]:
             "files": 1,
             "affected": 0,
             "will_break": 0,
+            "may_not_fit": 0,
+            "uses_it": 0,
             "likely_affected": 0,
             "may_need_testing": 0,
             "outside_callers": 0,

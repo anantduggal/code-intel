@@ -143,12 +143,16 @@ def as_call(node: Node | None) -> Call | None:
 
 
 def object_value(node: Node | None, key: str) -> Node | None:
-    """The value of ``key`` in an object literal (``{ path: "x" }``)."""
+    """The value of ``key`` in an object literal (``{ path: "x" }``); the name in ``{ handler }``, and the method itself in ``{ handler() {} }``."""
     if node is None or node.type != "object":
         return None
     for pair in node.named_children:
         if pair.type == "pair" and txt(pair.child_by_field_name("key")).strip("'\"") == key:
             return pair.child_by_field_name("value")
+        if pair.type == "shorthand_property_identifier" and txt(pair) == key:
+            return pair
+        if pair.type == "method_definition" and txt(pair.child_by_field_name("name")).strip("'\"") == key:
+            return pair
     return None
 
 

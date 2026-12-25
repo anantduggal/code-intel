@@ -77,6 +77,19 @@ def read_listed(root: Path, rel_path: str, files: Collection[str]) -> bytes | No
     return read_file(root, name)
 
 
+def one_line_end(text: str) -> str:
+    """*text* with a line feed, and nothing else, at the end of a line, as git has it. A carriage return by itself is a character inside of a line, and
+    is shown as one: taken for an end it puts the rest of a changed line at the left edge of a diff, where it passes for something else than changed
+    text."""
+    return text.replace("\r\n", "\n").replace("\r", "␍")
+
+
+def as_lines(text: str) -> list[str]:
+    """The lines of a file or a diff as git counts them. ``str.splitlines`` ends one at a form feed and at eight more characters, too."""
+    lines = one_line_end(text).split("\n")
+    return lines if lines[-1] else lines[:-1]
+
+
 @dataclass
 class Snapshot:
     """One side of a review: its graph plus the source text the checks quote."""
@@ -93,13 +106,14 @@ class Snapshot:
     hidden: frozenset[str] = frozenset()  # ... in these files
     asked: RepoReads = field(default_factory=RepoReads, repr=False)  # the files besides its source that decided links
     languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
+    refused: tuple[str, ...] = ()  # files that are not in it, for the disk cannot hold their names
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 
     def lines(self, rel_path: str) -> list[str]:
         """Source lines of a file of this side ([] when it is absent or unreadable)."""
         if rel_path not in self._lines:
-            self._lines[rel_path] = self.source(rel_path).decode("utf-8", errors="replace").splitlines()
+            self._lines[rel_path] = as_lines(self.source(rel_path).decode("utf-8", errors="replace"))
         return self._lines[rel_path]
 
     def language(self, path: str | None) -> str | None:

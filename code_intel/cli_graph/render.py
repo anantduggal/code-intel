@@ -7,10 +7,22 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from code_intel.cli_graph.queries import TIER_KEYS
 from code_intel.constants import ASIDE_KINDS
-from code_intel.mcp.formatting import field_places, format_places
+from code_intel.mcp.formatting import (
+    MAY_BE_LOADED,
+    by_title,
+    field_label,
+    field_places,
+    files_not_imported_heading,
+    format_places,
+    users_of_values,
+    with_values,
+)
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 from code_intel.models import is_unnamed
+
+_DIRECT = ("will_break", "may_not_fit", "uses_it")
 
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
     from rich.console import Console
@@ -21,8 +33,8 @@ try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI n
 except ImportError:  # pragma: no cover - exercised only without rich
     _HAS_RICH = False
 
-TIER_LABEL = {"will_break": "WILL BREAK", "likely_affected": "LIKELY AFFECTED", "may_need_testing": "MAY NEED TESTING"}
-TIER_STYLE = {"will_break": "bold red", "likely_affected": "yellow", "may_need_testing": "cyan"}
+TIER_LABEL = {key: tier for tier, key in TIER_KEYS.items()}
+TIER_STYLE = {"will_break": "bold red", "may_not_fit": "yellow", "uses_it": None, "likely_affected": "yellow", "may_need_testing": "cyan"}
 
 
 def label(sym: dict[str, Any]) -> str:
@@ -119,7 +131,7 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
             note += " It is public API: outside callers are likely."
         out.line(note, style="dim")
     out.line()
-    for (key, rows), most in zip(d["tiers"].items(), tier_limits(limit, c["will_break"]), strict=True):
+    for (key, rows), most in zip(d["tiers"].items(), tier_limits(limit, c["uses_it"]), strict=True):
         if not rows:
             continue
         shown = rows[:most]
@@ -222,6 +234,12 @@ def render_dead(out: Out, d: dict[str, Any], limit: int, show_possibly: bool) ->
             shown = d[key][:limit]
             out.table(f"{title} ({c[key]})", ["symbol", "kind", "where", "why"], [_dead_row(r) for r in shown],
                       styles=[style] * len(shown), more=c[key] - len(shown))
+    if files := d["files_not_imported"]:
+        shown = [[file["file_path"], ", ".join(file["exports"])] for file in files[:limit]]
+        out.line(files_not_imported_heading(len(files)), style="bold")  # wider than the table may be
+        out.table("", ["file", "exports of which no use is seen"], shown, more=len(files) - len(shown))
+        out.line(MAY_BE_LOADED, style="dim")
+        out.line()
     _render_possibly(out, d, limit, show_possibly)
 
 
@@ -247,14 +265,17 @@ def _named_in(refs: list[dict[str, Any]]) -> str:
 
 def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     c = r["counts"]
+    changed = with_values(f"{c['changed']} changed symbols", r.get("fields") or [])
+    used = users_of_values(r.get("fields") or [])
     out.styled(("Diff impact", "bold"), " ", (r["spec"], "dim"),
-               f": {c['changed']} changed symbols in {c['files']} files; {c['affected']} dependents (",
-               (f"{c['will_break']} will break", "bold red"), ", ", (f"{c['likely_affected']} likely", "yellow"), ", ",
-               (f"{c['may_need_testing']} may need testing", "cyan"), f"); {c['outside_callers']} callers outside the diff")
+               f": {changed} in {c['files']} files; {c['affected']} dependents (",
+               (f"{c['will_break']} will break", "bold red"), ", ", (f"{c['may_not_fit']} may not fit", "yellow"), ", ",
+               f"{c['uses_it']} use it directly, ", (f"{c['likely_affected']} likely", "yellow"), ", ",
+               (f"{c['may_need_testing']} may need testing", "cyan"), f"); {c['outside_callers']} callers outside the diff{f'; {used}' if used else ''}")
     for note in r.get("notes", []):
         out.line(f"Note: {note}", style="yellow")
     out.line()
-    if not r["changed"] and not r.get("removed"):
+    if not r["changed"] and not r.get("removed") and not r.get("fields"):
         out.line("No changed functions, methods or classes in the graph (is the graph built at this commit?).", style="dim")
         return
     # Most-called first: what survives the row limit is what matters most.
@@ -274,12 +295,13 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                   ["name", "was defined", "used at"],
                   [[x["name"], f"{x['file_path']}:{x['old_line']} (old)", _named_in(x["unclear"])] for x in unclear[:limit]],
                   styles=["yellow"] * min(limit, len(unclear)), more=max(0, len(unclear) - limit))
-    fields = r.get("fields") or []
-    if fields:
-        kinds = ("set_at", "read_at", "named_at")
-        out.table(f"Changed fields ({len(fields)}): by the links of the graph, and where else code has the name, which proves nothing",
-                  ["field", "change", "set at", "read at", "only named at"],
-                  [[f"{x['class']}.{x['name']}", x["change"], *("not known" if x[kind] is None else _first(field_places(x, kind)) for kind in kinds)]
+    for title, fields in by_title(r.get("fields") or []):
+        of_class = bool(fields[0]["class"])  # for the name of a value nobody searched
+        kinds = ("set_at", "read_at", *(["named_at"] if of_class else []))
+        named = ", and where else code has the name, which proves nothing" if of_class else ""
+        out.table(f"{title} ({len(fields)}): by the links of the graph{named}",
+                  ["field" if of_class else "value", "change", "set at", "read at", *(["only named at"] if of_class else [])],
+                  [[field_label(x), x["change"], *("not known" if x[kind] is None else _first(field_places(x, kind)) for kind in kinds)]
                    for x in fields[:limit]], more=max(0, len(fields) - limit))
     shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
     out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
@@ -288,16 +310,18 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     oc = r["outside_callers"]
     if oc:
         shown = oc[:limit]
-        out.table(f"Callers outside the diff ({len(oc)}): check these", ["caller", "where", "at", "tier", "calls", "via"],
-                  [[label(x), loc(x), format_places(x.get("called_at", [])), TIER_LABEL[x["tier"]], ", ".join(x["reaches"][:3]), x["via"]] for x in shown],
+        why = any(x["why"] for x in shown)
+        out.table(f"Callers outside the diff ({len(oc)}): check these", ["caller", "where", "at", "tier", *(["why"] if why else []), "calls", "via"],
+                  [[label(x), loc(x), format_places(x.get("called_at", [])), TIER_LABEL[x["tier"]], *([x["why"]] if why else []),
+                    ", ".join(x["reaches"][:3]), x["via"]] for x in shown],
                   styles=[TIER_STYLE[x["tier"]] for x in shown], more=len(oc) - len(shown))
-    # The direct ones outside the diff are listed above. What is left of "will break" is direct, inside the diff.
+    # The direct ones outside the diff are listed above. What is left of the first three tiers is direct, inside the diff.
     rest = {key: [x for x in rows if x["depth"] > 1 or x["in_diff"]] for key, rows in r["tiers"].items()}
-    for (key, rows), most in zip(rest.items(), tier_limits(limit, len(rest["will_break"])), strict=True):
+    for (key, rows), most in zip(rest.items(), tier_limits(limit, sum(len(rest[tier]) for tier in _DIRECT)), strict=True):
         if not rows:
             continue
         shown = rows[:most]
-        out.table(f"{TIER_LABEL[key]}, {'in the diff' if key == 'will_break' else 'indirect'} ({len(rows)})", ["symbol", "where", "at", "depth", "reaches"],
+        out.table(f"{TIER_LABEL[key]}, {'in the diff' if key in _DIRECT else 'indirect'} ({len(rows)})", ["symbol", "where", "at", "depth", "reaches"],
                   [[label(x), loc(x), format_places(x.get("called_at", [])), x["depth"], ", ".join(x["reaches"][:3])] for x in shown],
                   styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown))
     if r["dead_code"]:

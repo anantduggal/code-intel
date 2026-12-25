@@ -53,6 +53,28 @@ def _without(metadata: dict | None) -> dict:
     return {key: value for key, value in (metadata or {}).items() if key != "language"}
 
 
+@pytest.mark.parametrize("path", ["bin/www", "bin/www.js"])
+@pytest.mark.parametrize(
+    ("name", "gives", "told"),
+    [("bill", "", True), ("invoice", "", True), ("bill", "const rate = String;", False), ("invoice", "const rate = String;", False)],
+)
+def test_a_program_that_may_still_use_what_is_gone(tmp_path: Path, path: str, name: str, gives: str, told: bool) -> None:
+    """Its own function is renamed in the same change, or has something else by the name."""
+    from code_intel.review.engine import review
+
+    program = "#!/usr/bin/env node\nconst { rate } = require('../shop');\nfunction bill(x) {\n  const total = x + 1;\n  console.log(total);\n  return rate(total);\n}\nbill(1);\n"
+    shop = "function rate(x) { return x * 2; }\nfunction other(x) { return x; }\nmodule.exports = { rate, other };\n"
+    repo = Repo(tmp_path / "repo")
+    for file, text in {"shop.js": shop, path: program, "package.json": PLAIN}.items():
+        repo.write(file, text)
+    before = repo.commit("before")
+    repo.write("shop.js", shop.replace("function rate(x) { return x * 2; }\n", "").replace("rate, ", ""))
+    after = program.replace("bill", name).replace("  console.log(total);", f"  {gives}") if gives else program.replace("bill", name)
+    repo.write(path, after.replace("const { rate } = require('../shop');", "") if gives else after)
+    found = [f for f in review(repo.path, base=before, head=repo.commit("after")).findings if f.rule == "removed-still-referenced"]
+    assert ((path, 6) in {(e.path, e.line) for f in found for e in f.evidence}) == told
+
+
 def test_a_program_calls_and_is_called(tmp_path: Path) -> None:
     test = "const www = require('../bin/www');\ntest('it starts', () => { www.start(1); });\n"
     others = {"bin/stop": "#!/bin/sh\necho listen\n", "bin/data": "\0\1\2", "LICENSE": "MIT\n"}
@@ -134,16 +156,16 @@ SETUP = "#!/usr/bin/env node\nexport function setup() {\n  return 1;\n}\n"
 
 
 @pytest.mark.parametrize(
-    ("fields", "status"),
+    ("fields", "why"),  # why its export is possibly dead only: a setting may load it, or all that is known is that no import names the file
     [
-        ({"jest": {"globalSetup": "./tools/setup"}}, "suspected"),
-        ({"scripts": {"test": "mocha --require ./tools/setup"}}, "suspected"),
-        ({"scripts": {"start": "node ./tools/setup"}}, "dead"),  # to run a module uses none of its exports
-        ({"scripts": {"start": "cd tools && node ./setup"}}, "dead"),
-        ({"scripts": {"start": "node ./tools/setup --with tools/setup"}}, "suspected"),
+        ({"jest": {"globalSetup": "./tools/setup"}}, "perhaps_loaded"),
+        ({"scripts": {"test": "mocha --require ./tools/setup"}}, "perhaps_loaded"),
+        ({"scripts": {"start": "node ./tools/setup"}}, "file_not_imported"),  # to run a module uses none of its exports
+        ({"scripts": {"start": "cd tools && node ./setup"}}, "file_not_imported"),
+        ({"scripts": {"start": "node ./tools/setup --with tools/setup"}}, "perhaps_loaded"),
     ],
 )
-def test_a_configuration_says_of_a_program_what_it_says_of_a_file_with_an_ending(tmp_path: Path, fields: dict, status: str) -> None:
+def test_a_configuration_says_of_a_program_what_it_says_of_a_file_with_an_ending(tmp_path: Path, fields: dict, why: str) -> None:
     said = []
     for ending in ("", ".js"):
         package = json.dumps({"name": "shop", "type": "module", "main": "main.js", **fields}).replace("setup", f"setup{ending}")
@@ -154,7 +176,7 @@ def test_a_configuration_says_of_a_program_what_it_says_of_a_file_with_an_ending
         said.append(
             {key: str(value).replace("setup.js", "setup") for key, value in (setup.metadata or {}).items() if key.startswith("dead_")}
         )
-    assert said[0] == said[1] and said[0]["dead_status"] == status
+    assert said[0] == said[1] and (said[0]["dead_status"], said[0]["dead_detail"]) == ("suspected", why)
 
 
 @pytest.mark.parametrize("language", ["javascript", "typescript"])

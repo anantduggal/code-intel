@@ -1,7 +1,7 @@
 """Tests for the impact tool: tier classification boundaries and batch BFS/process integration.
 
 Tier classification uses path confidence (product of edge confidences along a BFS path) with two thresholds:
-  - WILL BREAK: a direct use >= 0.7 (see test_tier_rule.py)
+  - USE IT DIRECTLY: a direct use >= 0.7 (see test_tier_rule.py)
   - LIKELY AFFECTED: any other path >= 0.3
   - MAY NEED TESTING: cumulative < 0.3
 
@@ -18,7 +18,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
     _TIER_MAY_NEED_TESTING,
-    _TIER_WILL_BREAK,
+    _TIER_USES_IT,
     _batch_bfs,
     _batch_process_lookup,
     _classify_tier,
@@ -30,7 +30,7 @@ from code_intel.models import Edge, Node
 @pytest.mark.parametrize(
     ("cumulative_confidence", "expected"),
     [
-        (0.7, _TIER_WILL_BREAK),
+        (0.7, _TIER_USES_IT),
         (0.69, _TIER_LIKELY_AFFECTED),
         (0.3, _TIER_LIKELY_AFFECTED),
         (0.29, _TIER_MAY_NEED_TESTING),
@@ -39,7 +39,7 @@ from code_intel.models import Edge, Node
 def test_classify_tier(cumulative_confidence: float, expected: str) -> None:
     """Verify _classify_tier returns the correct tier for boundary cases, for a direct use and for a longer path."""
     assert _classify_tier(cumulative_confidence, cumulative_confidence) == expected
-    further = _TIER_LIKELY_AFFECTED if expected == _TIER_WILL_BREAK else expected
+    further = _TIER_LIKELY_AFFECTED if expected == _TIER_USES_IT else expected
     assert _classify_tier(cumulative_confidence, 0.0) == further
 
 
@@ -153,9 +153,9 @@ class TestBatchImpact:
         adapter = self._build_impact_graph(tmp_path / "db_bfs_3depth")
         tiers = _batch_bfs(adapter, self.ROOT_ID, max_depth=3)
 
-        # Depth 1, cumulative 0.9 -> WILL BREAK: B, C, shared_caller
-        will_break_ids = {s["id"] for s in tiers[_TIER_WILL_BREAK]}
-        assert will_break_ids == {self.CALLER_B_ID, self.CALLER_C_ID, self.SHARED_CALLER_ID}
+        # Depth 1, cumulative 0.9 -> USE IT DIRECTLY: B, C, shared_caller
+        direct_ids = {s["id"] for s in tiers[_TIER_USES_IT]}
+        assert direct_ids == {self.CALLER_B_ID, self.CALLER_C_ID, self.SHARED_CALLER_ID}
 
         # Depth 2, cumulative 0.63 and 0.54 -> LIKELY AFFECTED: D, E
         likely_ids = {s["id"] for s in tiers[_TIER_LIKELY_AFFECTED]}
@@ -169,7 +169,7 @@ class TestBatchImpact:
         assert sum(len(symbols) for symbols in tiers.values()) == 6
 
         # Verify cumulative path_confidence values
-        wb_by_id = {s["id"]: s for s in tiers[_TIER_WILL_BREAK]}
+        wb_by_id = {s["id"]: s for s in tiers[_TIER_USES_IT]}
         assert wb_by_id[self.CALLER_B_ID]["path_confidence"] == pytest.approx(0.9)
         assert wb_by_id[self.CALLER_C_ID]["path_confidence"] == pytest.approx(0.9)
         assert wb_by_id[self.SHARED_CALLER_ID]["path_confidence"] == pytest.approx(0.9)
@@ -187,8 +187,8 @@ class TestBatchImpact:
         tiers = _batch_bfs(adapter, self.ROOT_ID, max_depth=3)
         tier_processes = _batch_process_lookup(adapter, tiers)
 
-        # WILL BREAK tier has caller_b which is in auth_process
-        assert "auth_process" in tier_processes[_TIER_WILL_BREAK]
+        # USE IT DIRECTLY has caller_b which is in auth_process
+        assert "auth_process" in tier_processes[_TIER_USES_IT]
 
         # LIKELY AFFECTED tier has caller_d which is in auth_process
         assert "auth_process" in tier_processes[_TIER_LIKELY_AFFECTED]
@@ -208,7 +208,7 @@ class TestBatchImpact:
         )
 
         # Verify tier counts in output
-        assert "WILL BREAK (3)" in output
+        assert "USE IT DIRECTLY (3)" in output
         assert "LIKELY AFFECTED (2)" in output
         assert "MAY NEED TESTING (1)" in output
 

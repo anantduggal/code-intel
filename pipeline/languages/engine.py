@@ -8,6 +8,7 @@ code-intel's own captures. Grammars come from their PyPI packages (``tree-sitter
 from __future__ import annotations
 
 import importlib
+import re
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -69,6 +70,20 @@ class Grammar:
         from tree_sitter import QueryCursor
 
         return QueryCursor(self.query).matches(node)
+
+
+def lines_with_name(root: Any, name: str) -> set[int]:
+    """The lines on which the code of a syntax tree has a *name*: no comment, and no text that is a value."""
+    found, todo, wanted = set(), [root], name.encode()
+    while todo:
+        node = todo.pop()
+        todo += node.children
+        if not node.child_count and node.text == wanted and "string" not in node.type:
+            found.add(node.start_point[0] + 1)
+        elif node.type == "preproc_arg":  # what a C macro stands for has no tree
+            words = re.compile(rb"(?<!\w)" + re.escape(wanted) + rb"(?!\w)")
+            found |= {node.start_point[0] + 1 + i for i, line in enumerate(node.text.split(b"\n")) if words.search(line)}
+    return found
 
 
 def query_source(names: tuple[str, ...]) -> str:

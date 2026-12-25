@@ -38,8 +38,8 @@ WINDOW = "import { load } from './store'\nipcMain.handle('save', () => load('1')
 SOCKET = "import { load } from './store'\nsocket.on(\n  'done',\n  () => load('1'),\n)\n"
 
 
-def _asked(tmp_path: Path, files: dict[str, str]) -> tuple[str, Asked, str, list[Any]]:
-    """The function without a name in a project, what asks for it, the printed answer, and the lines of requests that a link leads to it."""
+def _printed(tmp_path: Path, files: dict[str, str]) -> tuple[Repo, Path, str]:
+    """The project, its graph, and what ``impact load`` prints there."""
     repo, db = Repo(tmp_path / "repo"), tmp_path / "repo/.code-intel/graph.db"
     for path, text in {
         "package.json": '{"dependencies": {"express": "4", "ky": "1", "axios": "1"}}\n',
@@ -50,7 +50,12 @@ def _asked(tmp_path: Path, files: dict[str, str]) -> tuple[str, Asked, str, list
     repo.commit("shop")
     build(repo.path, db, incremental=False)
     given = ["impact", "load", "--db", str(db), "--repo", str(repo.path)]
-    printed = CliRunner().invoke(cli, given, catch_exceptions=False, env={"COLUMNS": "300"}).stdout
+    return repo, db, CliRunner().invoke(cli, given, catch_exceptions=False, env={"COLUMNS": "300"}).stdout
+
+
+def _asked(tmp_path: Path, files: dict[str, str]) -> tuple[str, Asked, str, list[Any]]:
+    """The function without a name in a project, what asks for it, the printed answer, and the lines of requests that a link leads to it."""
+    repo, db, printed = _printed(tmp_path, files)
     with GraphStore(resolve_graph(db)) as store:
         store.init_db(read_only=True)
         [handler] = [
@@ -173,3 +178,19 @@ def test_an_update_notes_what_a_fresh_build_notes(tmp_path: Path) -> None:
         build(repo.path, db, incremental=True)
         build(repo.path, tmp_path / f"{n}.db", incremental=False)
         assert not stored_db_diff(db, tmp_path / f"{n}.db")
+
+
+def test_each_function_of_an_object_is_asked_for_by_its_texts(tmp_path: Path) -> None:
+    """They are noted on the first one, here the one that runs before the handler."""
+    route = "{ method: 'GET', url: '/orders/:id', preHandler: (req, res, next) => next(), handler: (req) => load(req.params.id) }"
+    server = f"import Fastify from 'fastify'\nimport {{ load }} from './store'\nconst app = Fastify()\napp.route({route})\n"
+    mail = "export const mail = (id: string) => `https://shop.example/orders/${id}`\n"
+    *_, printed = _printed(tmp_path, {"src/server.ts": server, "web/mail.ts": mail})
+    assert ".handler`, by `/orders`: web/mail.ts: 1" in " ".join(printed.split())
+
+
+def test_the_texts_of_a_long_table_do_not_fill_the_answer(tmp_path: Path) -> None:
+    table = ", ".join(f"text{i}: 'Text number {i}'" for i in range(400))
+    code = f"import {{ load }} from './store'\ntranslate({{ {table}, items: (n) => load(n) }})\n"
+    *_, printed = _printed(tmp_path, {"src/texts.ts": code})
+    assert "Text number 0 or Text number 1 or" in printed and "Text number 399" not in printed

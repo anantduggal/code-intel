@@ -21,6 +21,8 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
     `/items/` (at most four shapes per route). Varying parts that are not named groups become `{param}`. A
     regex Python cannot parse keeps a textual rewrite and is marked `regex: "unparsed"`.
   - A prefix that cannot be resolved statically is marked `prefix_dynamic`.
+  - A route whose server tests alone load is marked `loaded_by_tests`, with the files that serve it: a test that makes its app or mounts its
+    router, or a file that only tests are seen to load. A file that the application loads is no test, whatever its folder is called.
 - **Alive roots.** These are the functions, methods and classes the framework calls. Each one is alive with an
   `alive_reason` that names the rule, for example `alive_framework: route GET /orders/{order_id}`.
 - **Tests that reach handlers.** A test runs a route handler without calling it by name, so the stage adds the
@@ -63,10 +65,11 @@ counts only when it resolves outside the repository, so a project's own `BaseCom
 | `model-libraries` | none | Pydantic validators and serializers, SQLAlchemy `validates` / event listeners, Marshmallow hooks, Strawberry / Graphene resolvers |
 | `mkdocs` | none | The `on_...` functions of the hook files that `hooks:` in the site's settings (`mkdocs.yml`) names |
 | `python-core` | none | `@property`, signal handlers |
-| `express` | Express, Hono, Koa Router and Fastify apps and routers, found by their factory call (`express()`, `Router()`, `new Hono()`, `Fastify()`) or a parameter typed as one. Verb calls, `route(path).get()` chains, `use(prefix, router)` and `register(plugin, { prefix })` mounts across files, and installer functions (`require("./routes")(app)`). A router that nothing visibly mounts is marked `prefix_dynamic` | Route handlers and the middleware passed to `use` and to routes |
+| `express` | Express, Hono, Koa Router and Fastify apps and routers, found by their factory call (`express()`, `Router()`, `new Hono()`, `Fastify()`) or a parameter typed as one. Verb calls, `route(path).get()` chains, Fastify's `route({ method, url, handler })`, also by the name of a constant, `use(prefix, router)` and `register(plugin, { prefix })` mounts across files, and installer functions (`require("./routes")(app)`). A call that gives its app back stands for it, `app.use(guard).get()`, `app.route("/a", a).route("/b", b)`, and Hono's `basePath(path)` sets its path before each route. A router that nothing visibly mounts, and what is mounted on an app that cannot be read, is marked `prefix_dynamic` | Route handlers and the middleware passed to `use` and to routes, with Fastify's hooks of a route (`preHandler`, `onSend`, ...) |
 | `nestjs` | `@Controller` classes and their `@Get` / `@Post` / ... / `@All` / `@Sse` methods. Paths are literals, constants or string enum members, here or imported. The app's `setGlobalPrefix`, with its `exclude` list, applies to the controllers under the same nearest `package.json` | Providers, controllers, modules, resolvers, gateways and filters; their decorated methods (schedules, events, message patterns, GraphQL fields) the lifecycle and interface methods Nest calls (`onModuleInit`, `canActivate`, ...), and their constructors, which Nest's injector calls |
 | `nextjs` | Pages router (`pages/`, `pages/api/` serves any method) and app router (`page` serves GET, `route` serves the verbs it exports). Route groups, parallel-route slots, private folders and intercepting routes add no path. An app counts when its directory has a `next.config.*` or a `next` dependency | Page and route exports, `getServerSideProps` / `generateMetadata` and the other data and metadata exports, `middleware`, `instrumentation`, `"use server"` actions |
 | `storybook` | none | Exports of the story files that `stories` in `.storybook/main.*` names, and of the settings files in `.storybook/` |
+| `mdx` | none | What the `import` lines of an `.mdx` page, of an `.astro` file, and of a `.md` page of a Docusaurus site lead to, through aliases and re-exports |
 | `settings` | none | Definitions whose path stands in a settings file, a launch script, a Dockerfile or a `setup.py`: `shop.cli:main`, `./src/agent.ts:graph`, and, as a whole value, `src/orders.create` or `shop.log.Formatter` |
 | `config` | Route decorators from `.code-intel.toml` | Decorators and names from `.code-intel.toml` |
 
@@ -135,6 +138,11 @@ computed part in a parameter's place. It is 0.6, for up to three routes, when so
 address (`${process.env.API_URL}/users`), a service on this machine (`http://localhost:8000/users`), options that
 may hold a base address (`axios.get("/users", config)` with a `config` from outside), the method, a computed part on fixed text
 (`/jobs/${action}` on `/jobs/stop`), or the route's own prefix. An address on another host gives no link.
+**Who answers.** The application, however exact the path of another server is: before a server that tests alone load
+(`src/mocks/server.ts`), and before one that stands in a test. A test asks first what it loads itself, then the application, and never the
+server of another test. The link is possible (0.6) where only a test serves the request, and where the application has no more than a route
+for all that is left (`/:page/:id`) and another server a more exact one. An app that nobody but its own tests load, as `app/main.py` in FastAPI's
+guide, keeps its links as they are.
 Where several apps of the repository have the same route, the handler in the request's own package (the nearest `package.json`)
 is the one; if none or several are, or the beginning of the address was not read, each is possible, for up to three.
 What an object says for a key (options in a variable, a config of a client, constants with paths) is certain only while no place of
@@ -154,7 +162,16 @@ A package that is given an address but is not in that list is named by `api_surf
 number of calls and a file to look at. An address is a text that begins with `/` or `http`, written in the call or in a
 constant of a file, not in a variable inside the function. Routers (`push("/login")`) are named there too.
 
-**Not found yet:** a request sent through a function of the project that is given the address (`get("/users")`, where
-`get` calls `fetch`), as in generated clients; an address that a `let`, `new URL(…)` or `new Request(…)` holds; the
+**Through functions of the project:** `get("/orders")`, where `get` hands its parameter on until a `fetch(url)` sends it, is a request of this
+call, and the function around the call `CALLS` the handler. What a function does decides, not its name (`pipeline/languages/ts_sends.py`): a
+parameter, or a key of one (`request({ url, method })`), goes into the address or the method, through functions that hand it on or make a text
+of it (`urlOf(path)`), a method of a class with `this.base`, or a hook that gives the function back. Where the function in the middle says the
+route itself (``load = (id) => fetch(`/orders/${id}`)``), the request is its own and not the caller's. The rules above say how sure the link is. It
+is possible only, and for one route alone, when a function does something else to the text (`path.replace(…)`) or can send to several addresses.
+Such an `APICall` names the function that was called in `through`. Its parts are noted in the files and put together in every update, so
+an edit of `get` changes the requests of all its callers.
+
+**Not found yet:** an address that a `let`, `new URL(…)` or `new Request(…)` holds; a function of the project that a package calls with the
+address (`useSWR("/orders", get)`); the
 rewrites of a dev proxy; clients without an address in the code (tRPC, GraphQL). An endpoint
 whose parameter takes several segments (`{path:path}`, `[...slug]`) is found with one segment only.

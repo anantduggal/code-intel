@@ -1,0 +1,1 @@
+The text of a Python decorator is stored without the comment behind it, so `@property  # type: ignore` is a property.

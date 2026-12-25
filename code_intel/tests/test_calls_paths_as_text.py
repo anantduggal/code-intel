@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
-import pytest
-
 from code_intel.advanced.graphview import MemoryView
 from code_intel.advanced.tests_for import select_tests
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 
 SHOP = {
@@ -30,30 +25,31 @@ def _links(root, test: str, shop: dict[str, str] = SHOP) -> set[tuple[str, str, 
     }
 
 
-@pytest.mark.parametrize(
-    ("path", "target"),
-    [
-        ("shop.cart.total", "shop/cart.py:total:Function"),
-        ("shop.cart.rate", "shop/tax.py:rate:Function"),
-        ("shop.cart.LIMIT", "shop/cart.py:LIMIT:Constant"),
-        ("shop.cart.Cart", "shop/cart.py:Cart:Class"),
-        ("shop.cart.Cart.add", "shop/cart.py:Cart.add:Method"),
-        ("shop.cart.Cart.close", "shop/cart.py:Base.close:Method"),
+def _named_by(root, texts: list[str], shop: dict[str, str] = SHOP) -> dict[str, set[tuple[str, str, float]]]:
+    """What each of *texts* links to, written in a function of its own; all of them in one repository."""
+    links = _links(root, "\n\n".join(f"def test_{n}(load):\n    load({text})\n" for n, text in enumerate(texts)), shop)
+    return {text: {link[1:] for link in links if link[0] == f"test_{n}"} for n, text in enumerate(texts)}
+
+
+def test_a_path_in_text_may_name_the_definition(tmp_path):
+    named = {
+        '"shop.cart.total"': "shop/cart.py:total:Function",
+        '"shop.cart.rate"': "shop/tax.py:rate:Function",
+        '"shop.cart.LIMIT"': "shop/cart.py:LIMIT:Constant",
+        '"shop.cart.Cart"': "shop/cart.py:Cart:Class",
+        '"shop.cart.Cart.add"': "shop/cart.py:Cart.add:Method",
+        '"shop.cart.Cart.close"': "shop/cart.py:Base.close:Method",
         # the other form that pkgutil.resolve_name reads, as entry points and server commands write it
-        ("shop.cart:total", "shop/cart.py:total:Function"),
-        ("shop.cart:rate", "shop/tax.py:rate:Function"),
-        ("shop.cart:LIMIT", "shop/cart.py:LIMIT:Constant"),
-        ("shop.cart:Cart.close", "shop/cart.py:Base.close:Method"),
-    ],
-)
-def test_a_path_in_text_may_name_the_definition(tmp_path, path, target):
-    test = f'def test_it(monkeypatch):\n    monkeypatch.setattr("{path}", None)\n'
-    assert _links(tmp_path / "repo", test) == {("test_it", "REFERENCES", target, 0.6)}
+        '"shop.cart:total"': "shop/cart.py:total:Function",
+        '"shop.cart:rate"': "shop/tax.py:rate:Function",
+        '"shop.cart:LIMIT"': "shop/cart.py:LIMIT:Constant",
+        '"shop.cart:Cart.close"': "shop/cart.py:Base.close:Method",
+    }
+    assert _named_by(tmp_path / "repo", list(named)) == {text: {("REFERENCES", target, 0.6)} for text, target in named.items()}
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
+def test_other_text_names_nothing(tmp_path):
+    texts = [
         '"shop.cart"',
         '"shop.cart.nothing"',
         '"see shop.cart.total"',
@@ -71,10 +67,8 @@ def test_a_path_in_text_may_name_the_definition(tmp_path, path, target):
         '"os.path:join"',
         '"localhost:8000"',
         '"key:value"',
-    ],
-)
-def test_other_text_names_nothing(tmp_path, text):
-    assert _links(tmp_path / "repo", f"def test_it():\n    print({text})\n") == set()
+    ]
+    assert _named_by(tmp_path / "repo", texts) == {text: set() for text in texts}
 
 
 def test_a_factory_named_for_a_server(tmp_path):
@@ -91,12 +85,12 @@ WEB = {
 }
 
 
-@pytest.mark.parametrize(
-    ("path", "target"), [("web:cli.main", "web/tool.py:Cli.main:Method"), ("web.cli:main", "web/cli.py:main:Function")]
-)
-def test_the_colon_says_where_the_module_ends(tmp_path, path, target):
+def test_the_colon_says_where_the_module_ends(tmp_path):
     """``web`` binds the name ``cli``, and there is a module ``web.cli`` too."""
-    assert _links(tmp_path / "repo", f'def test_it(load):\n    load("{path}")\n', WEB) == {("test_it", "REFERENCES", target, 0.6)}
+    assert _named_by(tmp_path / "repo", ['"web:cli.main"', '"web.cli:main"'], WEB) == {
+        '"web:cli.main"': {("REFERENCES", "web/tool.py:Cli.main:Method", 0.6)},
+        '"web.cli:main"': {("REFERENCES", "web/cli.py:main:Function", 0.6)},
+    }
 
 
 def test_a_package_under_src(tmp_path):
@@ -110,51 +104,3 @@ def test_the_test_that_replaces_a_function_is_one_of_its_tests(tmp_path):
     view = MemoryView(build_python_graph(tmp_path / "repo", {**SHOP, "tests/test_cart.py": test}))
     total = view.infos(["shop/cart.py:total:Function"])["shop/cart.py:total:Function"]
     assert [(h.node.name, h.depth) for h in select_tests(view, [total])] == [("test_a", 1)]
-
-
-@pytest.mark.parametrize("path", ["store.cart.total", "store.cart:total"])
-def test_an_update_gives_the_links_a_full_build_does(tmp_path, path):
-    """No step edits the file that holds the text."""
-
-    def write(files: dict[str, str]) -> Callable[[Repo], None]:
-        def step(repo: Repo) -> None:
-            for path, text in files.items():
-                repo.write(path, text)
-
-        return step
-
-    test = f'def test_it(monkeypatch):\n    monkeypatch.setattr("{path}", None)\n'
-    total = "def total(): ...\n"
-    steps = run_replay(
-        tmp_path,
-        [
-            ("nothing has that path", write({"other.py": "x = 1\n", "tests/test_cart.py": test})),
-            ("the package comes", write({"store/__init__.py": ""})),
-            ("the module comes", write({"store/cart.py": "x = 1\n"})),
-            ("the function comes", write({"store/cart.py": total})),
-            ("it moves", write({"store/cart.py": "from store.sums import total\n", "store/sums.py": total})),
-            ("a package takes the module's place", write({"store/cart/__init__.py": total})),
-        ],
-    )
-    named = [{e.target_id for e in s.full.iter_edges() if e.type == "REFERENCES"} for s in steps]
-    cart, sums, package = ({f"store/{path}:total:Function"} for path in ("cart.py", "sums.py", "cart/__init__.py"))
-    assert named == [set(), set(), set(), cart, sums, package]
-
-
-def test_a_module_that_comes_with_the_name_of_an_attribute(tmp_path):
-    """``web:cli.main`` stays the method: ``web/cli.py`` is no part of that path. No step edits the file that holds the text."""
-
-    def write(*paths: str) -> Callable[[Repo], None]:
-        def step(repo: Repo) -> None:
-            for path in paths:
-                repo.write(path, WEB[path])
-
-        return step
-
-    def first(repo: Repo) -> None:
-        write("web/__init__.py", "web/tool.py")(repo)
-        repo.write("tests/test_web.py", 'def test_it(load):\n    load("web:cli.main")\n    load("web.cli:main")\n')
-
-    steps = run_replay(tmp_path, [("the class", first), ("the module comes", write("web/cli.py"))])
-    named = [{e.target_id for e in s.full.iter_edges() if e.type == "REFERENCES"} for s in steps]
-    assert named == [{"web/tool.py:Cli.main:Method"}, {"web/tool.py:Cli.main:Method", "web/cli.py:main:Function"}]

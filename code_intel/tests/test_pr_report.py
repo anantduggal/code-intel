@@ -26,7 +26,9 @@ class FakeGitHub:
 
     def __init__(self, repo: str = "octo/shop", status: int | None = None) -> None:
         self.repo, self.status = repo, status
-        self.comments: list[dict] = [{"id": 1, "body": "LGTM from a human"}]
+        self.comments: list[dict] = [{"id": 1, "node_id": "C1", "body": "LGTM from a human"}]
+        self.ours: set[str] = set()  # node ids
+        self.tells_nothing: httpx.Response | None = None  # instead of who wrote a comment
         self.requests: list[tuple[str, str]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -38,8 +40,13 @@ class FakeGitHub:
         if request.method == "GET" and request.url.path == f"{base}/7/comments":
             page = int(request.url.params.get("page", "1"))
             return httpx.Response(200, json=self.comments if page == 1 else [])
+        if request.url.path == "/graphql" and "viewerDidAuthor" in (asked := json.loads(request.content))["query"]:
+            if self.tells_nothing is not None:
+                return self.tells_nothing
+            return httpx.Response(200, json={"data": {"node": {"viewerDidAuthor": asked["variables"]["id"] in self.ours}}})
         if request.method == "POST" and request.url.path == f"{base}/7/comments":
-            c = {"id": 100 + len(self.comments), "body": json.loads(request.content)["body"],
+            self.ours.add(node := f"C{100 + len(self.comments)}")
+            c = {"id": 100 + len(self.comments), "node_id": node, "body": json.loads(request.content)["body"],
                  "html_url": f"https://github.test/{self.repo}/pull/7#c{100 + len(self.comments)}"}
             self.comments.append(c)
             return httpx.Response(201, json=c)
@@ -112,6 +119,36 @@ def test_pr_posts_one_sticky_comment_and_updates_it_in_place(shop, tmp_path, mon
     assert len(ours) == 1 and "incremental build in 3 s" in ours[0]["body"]
     assert ("PATCH", f"/repos/octo/shop/issues/comments/{ours[0]['id']}") in fake.requests
     assert fake.comments[0]["body"] == "LGTM from a human"  # other comments untouched
+
+
+def test_a_comment_of_somebody_else_with_our_marker_in_it_is_left_alone(shop, tmp_path, monkeypatch):
+    event = write_event(tmp_path, shop[0])
+    fake = FakeGitHub()
+    fake.comments.append({"id": 2, "node_id": "C2", "body": f"{MARKER} what does this line do?"})
+    for said in ("created comment", "updated comment"):
+        res = invoke_pr(shop, event, fake, monkeypatch, "--post")
+        assert res.exit_code == 0 and said in res.output, res.output
+    assert len(fake.comments) == 3 and fake.comments[1]["body"] == f"{MARKER} what does this line do?"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (200, {"errors": [{"message": "API rate limit exceeded"}]}),
+        (200, {"data": {"node": None}}),  # as for a node that the token may not see
+        (200, {"data": {"node": {}}}),
+        (502, {"message": "Bad Gateway"}),
+    ],
+)
+def test_a_job_stays_green_when_github_does_not_say_who_wrote_the_comment(shop, tmp_path, monkeypatch, answer):
+    event = write_event(tmp_path, shop[0])
+    fake = FakeGitHub()
+    invoke_pr(shop, event, fake, monkeypatch, "--post")
+    before = [c["body"] for c in fake.comments]
+    fake.tells_nothing = httpx.Response(answer[0], json=answer[1])
+    res = invoke_pr(shop, event, fake, monkeypatch, "--post")
+    assert res.exit_code == 0 and "the comment was not updated" in res.output, res.output
+    assert [c["body"] for c in fake.comments] == before
 
 
 def test_dry_run_prints_the_comment_and_writes_the_job_summary(shop, tmp_path, monkeypatch):
@@ -215,7 +252,7 @@ def test_a_caller_edited_only_in_a_comment_is_not_outside_the_diff(tmp_path):
     base = {**PRICING, "shop/cart.py": user}
     report = _report(tmp_path, base, {**base, **PRICE_CHANGED, "shop/cart.py": user.rstrip() + "  # rounded\n"})
     assert "total" not in {r["name"] for r in report["outside_callers"]} and len(report["outside_callers"]) == 8
-    assert {r["name"]: r["in_diff"] for r in report["tiers"]["will_break"]}["total"]
+    assert {r["name"]: r["in_diff"] for r in report["tiers"]["uses_it"]}["total"]
 
 
 def test_the_diff_of_one_commit_can_be_named_as_git_names_it(tmp_path):
@@ -243,8 +280,8 @@ def test_a_hub_whose_only_test_is_four_calls_away_is_tested(tmp_path):
             "shop/listing.py": "from shop.catalog import shelf_0\n\n\ndef section(item):\n    return shelf_0(item)\n\n\n"
                                "def page(item):\n    return section(item)\n",
             "tests/test_listing.py": "from shop.listing import page\n\n\ndef test_page():\n    assert page({\"price\": 2}) == 2\n",
-            "tests/test_misc.py": "LIMIT = 1\n\n\ndef test_limit():\n    assert LIMIT\n"}
-    head = {**base, **PRICE_CHANGED, "tests/test_misc.py": base["tests/test_misc.py"].replace("LIMIT = 1", "LIMIT = 2")}
+            "tests/test_misc.py": "import sys\n\nsys.setrecursionlimit(1000)\n\n\ndef test_limit():\n    assert sys\n"}
+    head = {**base, **PRICE_CHANGED, "tests/test_misc.py": base["tests/test_misc.py"].replace("(1000)", "(2000)")}
     report = _report(tmp_path, base, head)
     (hub,) = report["hubs"]
     assert (hub["name"], hub["untested"], hub["tests"]) == ("price_of", False, ["tests/test_listing.py"])

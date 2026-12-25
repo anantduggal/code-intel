@@ -7,10 +7,13 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import sys
+from pathlib import Path
 
 import pytest
 
+from code_intel.review import code_of
 from code_intel.review import graph_tools as gt
 from code_intel.review.engine import review
 
@@ -52,7 +55,7 @@ def change(git_repo):
 
 def test_callers_names_every_caller_with_its_file_and_line(change):
     _repo, report = change
-    text = gt.callers(report.context.hix, "total")
+    text = code_of.callers(report.context.hix, "total")
     assert "shop/api.py:checkout:Function  (shop/api.py:4)" in text
     assert "shop/report.py:summary:Function  (shop/report.py:4)" in text
     assert text.splitlines()[0].startswith("shop/cart.py:total:Function") and ": 3 callers" in text.splitlines()[0]
@@ -61,32 +64,77 @@ def test_callers_names_every_caller_with_its_file_and_line(change):
 def test_a_name_that_names_several_symbols_lists_them_and_asks_for_one_id(change):
     _repo, report = change
     ix = report.context.hix
-    text = gt.callers(ix, "helper")
+    text = code_of.callers(ix, "helper")
     assert "names 2 symbols" in text and "shop/cart.py:helper:Function" in text and "shop/other.py:helper:Function" in text
-    assert gt.callers(ix, "shop/other.py:helper:Function").startswith("shop/other.py:helper:Function")  # an id is exact
-    assert "No symbol named `nowhere`" in gt.callers(ix, "nowhere")
+    assert code_of.callers(ix, "shop/other.py:helper:Function").startswith("shop/other.py:helper:Function")  # an id is exact
+    assert "No symbol named `nowhere`" in code_of.callers(ix, "nowhere")
 
 
-def test_a_name_that_is_not_a_symbol_says_to_search_the_files_for_it(change):
+def test_an_owner_is_matched_as_a_whole_name_and_never_by_its_ending(git_repo):
+    repo = git_repo()
+    repo.write("a.py", "class WishCart:\n    def total(self):\n        return 0\n")
+    repo.commit("a wish list alone")
+    repo.write("b.py", "class Cart:\n    def total(self):\n        return 1\n")
+    repo.commit("and a cart")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert gt.resolve(report.context.hix, "Cart.total") == ("b.py:Cart.total:Method", "")
+    assert gt.resolve(report.context.bix, "Cart.total", "base")[0] is None  # only WishCart has one there
+
+
+def test_a_name_that_is_no_symbol_gets_the_lines_where_it_stands(change):
     repo, report = change
     ix = report.context.hix
-    for tool in (gt.callers, gt.context, gt.impact):
-        text = tool(ix, "user_id")  # a column, a field or a key: the graph holds no such symbol
-        assert text.startswith("No symbol named `user_id` in the change's head.")
-        assert "is not a symbol: search the files for it." in text
-    member = gt.callers(ix, "total.items")  # the owner is known, so the reply says where to read it
+    for tool in (code_of.callers, code_of.context, gt.impact):
+        text = tool(ix, "items")  # a parameter, as a field, a column or a key: the graph holds no such symbol
+        assert text.startswith("No symbol named `items` in the change's head.")
+        assert "(shop/cart.py:4)  return sum(items)   [in total]" in text
+    assert "stands in no line of the project" in code_of.context(ix, "user_id")
+    member = code_of.callers(ix, "total.items")  # the owner is known, so the reply says where it is
     assert "`total` is shop/cart.py:total:Function  (shop/cart.py:1), and it defines no symbol named `items`." in member
     in_base = gt.why(report.context.bix, repo.path, report.base_sha, "helper")  # two in the base: not "new"
     assert "names 2 symbols" in in_base and "new in this change" not in in_base
 
 
-def test_context_shows_the_code_and_the_callers_and_callees(change):
+def test_one_call_gives_the_code_of_the_name_and_a_line_for_each_thing_around_it(change):
     _repo, report = change
-    text = gt.context(report.context.hix, "checkout")
-    assert text.splitlines()[0] == "shop/api.py:checkout:Function  (shop/api.py:4)"
-    assert "    | def checkout(items):" in text
-    assert "callers (2):" in text and "shop/web.py:handle:Function" in text
-    assert "callees (1):" in text and "shop/cart.py:total:Function" in text
+    text = code_of.context(report.context.hix, "checkout")
+    lines = [
+        "    5 |     return total(items)",
+        "  uses shop/cart.py:total:Function  (shop/cart.py:1), 2 others use it: def total(items):",
+        "  used by shop/web.py:handle:Function  (shop/web.py:4): return checkout(request)",
+    ]
+    assert [text.index(line) for line in lines] == sorted(text.index(line) for line in lines), text
+    assert "tests that call it (1):\n  tests/test_api.py:test_checkout:Function" in text
+    assert "raise ValueError" not in text and {"shop/api.py:4", "shop/api.py:4-5", "shop/cart.py:1", "shop/web.py:4"} <= gt.sites(text)
+
+
+def test_callers_come_with_the_text_of_each_call(change):
+    _repo, report = change
+    assert "    5 |     return total(items) * 2" in code_of.callers(report.context.hix, "total")
+
+
+@pytest.fixture
+def long_code(git_repo):
+    """One function of 900 lines, that calls 60 others of 30 lines each."""
+    repo = git_repo("shop")
+    calls = "".join(f"    step_{n}(order)  # step {n}\n" for n in range(60))
+    steps = "".join(f"def step_{n}(order):\n" + f"    order.append({n})  # one more\n" * 28 + "    return order\n\n\n" for n in range(60))
+    repo.write("shop.py", f"def close(order):\n{calls}" + "    order.sort()  # and again\n" * 840 + f"    return order\n\n\n{steps}")
+    repo.commit("a shop")
+    repo.write("shop.py", (repo.path / "shop.py").read_text() + "X = 1\n")
+    repo.commit("one value more")
+    return review(repo.path, "HEAD~1..HEAD").context.hix
+
+
+def test_what_did_not_fit_is_named_with_the_call_that_gives_it(long_code):
+    text = code_of.context(long_code, "close")
+    rest = re.search(r'more lines: ask context\("(shop\.py:\d+-902)"\)', text)
+    assert (
+        rest and "AROUND IT, nearest first (60)" in text and "  uses shop.py:step_0:Function  (shop.py:" in text and "... 30 more" in text
+    ), text[:3000]
+    assert "    return order" in code_of.context(long_code, "shop.py:900-902")
+    assert "order.append(59)" in code_of.context(long_code, "step_59") and "step_59 (Function)" in code_of.context(long_code, "shop.py")
+    assert len(text) < 32_000
 
 
 def test_impact_walks_dependents_up_and_callees_down_to_the_depth_asked(change):
@@ -98,11 +146,11 @@ def test_impact_walks_dependents_up_and_callees_down_to_the_depth_asked(change):
     assert "2  shop/web.py:handle:Function" in two and "2  test tests/test_api.py:test_checkout:Function" in two
     assert "within 3" in gt.impact(ix, "total", max_depth=9)  # never deeper than MAX_DEPTH
     down = gt.impact(ix, "handle", max_depth=2, direction="callees")
-    assert "calls 2 symbols within 2" in down
+    assert "calls or renders 2 symbols within 2" in down
     assert "1  shop/api.py:checkout:Function" in down and "2  shop/cart.py:total:Function" in down
     assert "    | def total(items):" in down  # with code
     both = gt.impact(ix, "checkout", max_depth=1, direction="both")
-    assert "dependents within 1" in both and "calls 1 symbols within 1" in both
+    assert "dependents within 1" in both and "calls or renders 1 symbols within 1" in both
     assert "direction is callers, callees or both" in gt.impact(ix, "total", direction="down")
 
 
@@ -126,13 +174,21 @@ def test_a_reply_is_capped_and_says_how_much_it_left_out():
 
 def test_a_call_by_name_takes_the_servers_arguments_and_answers_bad_calls_with_text(change):
     repo, report = change
-    assert gt.answer(report, repo.path, "callers", {"symbol": "total"}) == gt.callers(report.context.hix, "total")
+    assert gt.answer(report, repo.path, "callers", {"symbol": "total"}) == code_of.callers(report.context.hix, "total")
     impact = gt.answer(report, repo.path, "impact", {"symbol": "total", "max_depth": 2, "include": ["all"]})
     assert impact.startswith("shop/cart.py:total:Function")
     assert "shop/api.py" in gt.answer(report, repo.path, "coupling", {"file_path": "shop/cart.py", "scope": None})
     assert gt.answer(report, repo.path, "build", {}).startswith("No tool `build`")
     assert "could not answer" in gt.answer(report, repo.path, "callers", {"name": "total"})
     assert gt.answer(report, repo.path, "review_context", {})  # the flags, or where to start without review_context
+
+
+def test_a_question_that_ends_with_an_error_of_ours_does_not_say_that_there_is_no_graph(change, monkeypatch):
+    repo, report = change
+    monkeypatch.setattr(code_of, "callers", lambda *_a, **_k: [][0])
+    with gt.GraphTools(report, repo.path) as tools:
+        said = [gt._ask(str(tools.socket), 1, tool, {"symbol": "total"}) for tool in ("callers", "context")]
+    assert said[0].startswith("callers could not answer: IndexError: list index out of range") and "total" in said[1], said
 
 
 def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_review_context_is_above():
@@ -178,7 +234,10 @@ async def _relay_session(sock: str, log: str, draw: int, calls: list[tuple[str, 
     from mcp.types import TextContent
 
     args = ["-P", "-m", "code_intel.review.graph_tools", "relay", "--socket", sock, "--log", log, "--draw", str(draw)]
-    async with stdio_client(StdioServerParameters(command=sys.executable, args=args)) as (r, w):
+    env = {
+        "PYTHONPATH": str(Path(gt.__file__).resolve().parents[2])
+    }  # as the overrides give it, else the relay is that of the installation
+    async with stdio_client(StdioServerParameters(command=sys.executable, args=args, env=env)) as (r, w):
         async with ClientSession(r, w) as s:
             init = await s.initialize()
             listed = sorted(t.name for t in (await s.list_tools()).tools)
@@ -224,7 +283,7 @@ def test_the_review_side_answers_a_forwarded_call_and_keeps_the_sites_it_showed_
     tools = gt.GraphTools(report, repo.path)
     out = io.BytesIO()
     gt.serve_one(tools, io.BytesIO(b'{"tool": "callers", "args": {"symbol": "total"}, "draw": 7}\n'), out)
-    assert json.loads(out.getvalue()) == {"text": gt.callers(report.context.hix, "total")}
+    assert json.loads(out.getvalue()) == {"text": code_of.callers(report.context.hix, "total")}
     assert {"shop/api.py:4", "shop/report.py:4", "shop/cart.py:1"} <= set(tools.draw(7)["sites"])
     assert tools.draw(8)["sites"] == []
 
@@ -274,7 +333,7 @@ def test_through_the_review_socket_the_relay_answers_as_the_review_process_does(
         _instructions, _listed, replies = asyncio.run(
             _relay_session(str(tools.socket), str(tools.log), draw, [("callers", {"symbol": "total"})])
         )
-        assert replies == [gt.callers(report.context.hix, "total")]
+        assert replies == [code_of.callers(report.context.hix, "total")]
         assert tools.draw(draw)["calls"] == {"callers": 1} and "shop/api.py:4" in tools.draw(draw)["sites"]
     finally:
         tools.__exit__(None, None, None)
@@ -284,7 +343,6 @@ def test_through_the_review_socket_the_relay_answers_as_the_review_process_does(
 def test_the_private_folder_goes_where_the_jail_says(change, monkeypatch):
     import shutil
     import tempfile
-    from pathlib import Path
 
     repo, report = change
     try:  # short: pytest's own tmp_path can be too long for a socket path
@@ -318,3 +376,124 @@ def test_a_jail_folder_too_long_for_a_socket_is_refused_not_left(change, tmp_pat
 
 def test_a_relay_whose_review_has_gone_says_the_graph_is_unreachable(tmp_path):
     assert "The graph is not reachable" in gt._ask(str(tmp_path / "gone"), 1, "callers", {"symbol": "total"})
+
+
+def test_a_few_words_find_what_the_model_cannot_name(change):
+    _repo, report = change
+    text = code_of.context(report.context.hix, "the handler of a web request")
+    assert text.index("shop/web.py:handle:Function") < text.index("return checkout(request)"), text
+
+
+@pytest.mark.parametrize("name", ["shop.cart.total", "cart.total", "shop/cart.py:total", "cart.py:total"])
+def test_a_name_with_its_module_in_front_is_that_symbol(change, name):
+    _repo, report = change
+    assert code_of.context(report.context.hix, name).startswith("shop/cart.py:total:Function")
+
+
+def test_a_method_is_not_that_of_another_class(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop.py", "class WishCart:\n    def total(self):\n        return 1\n\n\nclass Cart:\n    size = 1\n")
+    repo.commit("a shop")
+    repo.write("shop.py", (repo.path / "shop.py").read_text() + "X = 1\n")
+    repo.commit("one value more")
+    text = code_of.context(review(repo.path, "HEAD~1..HEAD").context.hix, "Cart.total")
+    assert text.startswith("No symbol named `Cart.total`") and "it defines no symbol named `total`" in text, text
+
+
+def test_a_function_that_lives_in_a_constant_is_found_and_printed(git_repo):
+    repo = git_repo("shop")
+    store = "export function save(ctx, body) {\n  return ctx.put(body)\n}\n"
+    ops = (
+        "import { save } from './store'\n\nexport const updateSection = defineOp({\n  access: 'owner',\n  run: (ctx, { body }) => {\n"
+        "    return save(ctx, body)\n  },\n})\n\nexport const other = 1\n"
+    )
+    for path, text in {"store.ts": store, "ops.ts": ops, "package.json": "{}\n"}.items():
+        repo.write(path, text)
+    repo.commit("a shop")
+    repo.write("store.ts", store.replace("ctx.put(body)", "ctx.put(body, true)"))
+    repo.commit("another way to save")
+    report = review(repo.path, "HEAD~1..HEAD")
+    ix = report.context.hix
+    assert "ops.ts:updateSection:Constant" in code_of.callers(ix, "save")
+    assert "ops.ts:updateSection:Constant  (ops.ts:3): return save(ctx, body)" in code_of.context(ix, "save")
+    text = code_of.context(ix, "updateSection")
+    assert "    6 |     return save(ctx, body)" in text and "export const other" not in text, text
+
+
+def test_a_function_that_is_handed_on_and_a_text_with_its_name_are_shown(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop.py", "import threading\n\nfrom other import run\n\n\ndef load(path):\n    return path\n")
+    repo.write("other.py", "def run(what, *args):\n    return what(*args)\n")
+    repo.write(
+        "start.py",
+        "from other import run\nfrom shop import load\n\n\ndef start():\n    return run(load, 'a')\n\n\nHELP = 'shop: load reads a file'\n",
+    )
+    repo.commit("a shop")
+    repo.write("shop.py", (repo.path / "shop.py").read_text() + "X = 1\n")
+    repo.commit("one value more")
+    text = code_of.callers(review(repo.path, "HEAD~1..HEAD").context.hix, "load")
+    linked, _, named = text.partition("\nIts name stands in ")
+    assert "start.py:start:Function  (start.py:5)  hands it on or reads it\n    6 |     return run(load, 'a')" in linked, text
+    assert "(start.py:9)  HELP = 'shop: load reads a file'" in named and "start.py:6" not in named, text
+
+
+def test_who_renders_a_component_and_who_uses_a_hook_is_named_by_its_link(git_repo):
+    repo = git_repo("shop")
+    repo.write("kit/Row.tsx", "export function Row({ name }: { name: string }) {\n  return <li>{name}</li>;\n}\n")
+    repo.write("kit/useCart.ts", "export function useCart() {\n  return ['a'];\n}\n")
+    repo.write("kit/index.ts", 'export * from "./Row";\nexport * from "./useCart";\n')
+    repo.write(
+        "page.tsx",
+        'import { Row, useCart } from "./kit";\n\nexport function Page() {\n  const cart = useCart();\n  return <Row name={cart[0]} />;\n}\n',
+    )
+    repo.commit("a shop")
+    repo.write("kit/Row.tsx", (repo.path / "kit/Row.tsx").read_text().replace("<li>{name}</li>", "<b>{name}</b>"))
+    repo.commit("a row is bold")
+    report = review(repo.path, "HEAD~1..HEAD")
+    ix = report.context.hix
+    for name, how, line in (
+        ("Row", "renders it", "    5 |   return <Row name={cart[0]} />;"),
+        ("useCart", "uses it", "    4 |   const cart = useCart();"),
+    ):
+        text = code_of.callers(ix, name)
+        assert f"page.tsx:Page:Component  (page.tsx:3)  {how}\n{line}" in text and "no link for" not in text, text
+        assert "Page:Component" in gt.impact(ix, name), name
+    assert "used by page.tsx:Page:Component" in code_of.context(ix, "Row") and "uses kit/Row.tsx:Row" in code_of.context(ix, "Page")
+
+
+def test_when_the_time_for_calls_is_over_the_model_is_told_to_decide(change, monkeypatch):
+    repo, report = change
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    with gt.GraphTools(report, repo.path) as tools:
+        first, other = tools.next_draw(), tools.next_draw()
+
+        def ask(draw: int) -> str:
+            return gt._ask(str(tools.socket), draw, "callers", {"symbol": "total"})
+
+        assert all(": 3 callers" in ask(first) for _ in range(60))  # however many
+        now[0] += gt.ASKING_SECONDS + 1
+        assert ask(first) == gt.NO_MORE and ": 3 callers" in ask(other)  # the time of another draw begins with its own first call
+
+
+def test_one_call_answers_several_names(change):
+    repo, report = change
+    several = gt.answer(report, repo.path, "context", {"symbol": ["total", "shop/web.py:1-2", "no_such_name", "total"]})
+    parts = several.split("=== ")[1:]
+    assert [part.split("\n", 1)[0] for part in parts] == ["total", "shop/web.py:1-2", "no_such_name"]  # each once
+    assert "raise ValueError('empty')" in parts[0] and parts[1].startswith("shop/web.py:1-2\nThe lines at shop/web.py:1-2\n")
+    assert "No symbol named `no_such_name`" in parts[2]
+    assert gt.answer(report, repo.path, "callers", {"symbol": ["total", "checkout"]}).count(" callers\n") == 2
+    many = gt.answer(report, repo.path, "context", {"symbol": [f"shop/web.py:{n}" for n in range(1, 12)]})
+    assert many.count("=== ") == gt.MOST_AT_ONCE and many.endswith("ask again: shop/web.py:9, shop/web.py:10, shop/web.py:11")
+
+
+def test_the_relay_hands_a_list_of_names_on(change):
+    repo, report = change
+    with gt.GraphTools(report, repo.path) as tools:
+        _said, _listed, replies = asyncio.run(
+            _relay_session(
+                str(tools.socket), str(tools.log), 1, [("context", {"symbol": ["total", "checkout"]}), ("callers", {"symbol": "total"})]
+            )
+        )
+    assert replies[0].count("=== ") == 2 and ": 3 callers" in replies[1]

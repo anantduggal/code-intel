@@ -1,6 +1,6 @@
 # 0170. After an edit only those are read again who can see it, and that is known by name
 
-**Status:** Accepted (`pipeline/py_shown.py`, `pipeline/shown.py`, `code_intel/freshness/refresh.py`). Refines
+**Status:** Accepted (`pipeline/py_shown.py`, `pipeline/ts_shown.py`, `pipeline/shown.py`, `code_intel/freshness/refresh.py`). Refines
 [0017](0017-type-sources-join-the-incremental-cascade.md) and [0018](0018-import-sources-join-the-incremental-cascade.md).
 
 ## Context
@@ -28,6 +28,15 @@ files read again, and all of them came out as they were. That was half of the up
 **Two guards hold the call tracer to it.** `test_no_file_sees_more_of_another_one_than_it_shows` hides from each file what all others do not
 show, and `test_who_is_not_led_to_a_statement_by_a_name_has_the_same_links_without_it` what no name leads it to; its links have to stay the
 same. Who teaches the tracer to look further into other files turns one of them red.
+
+**TypeScript goes the same way, with fewer ways to a name**: an import of it, or a member of a module that is imported whole. Three things are
+its own.
+
+- A default export has no name that others say: each importer calls it as it likes. It is followed by what the import calls it.
+- What no import brings, `declare global` and a module's augmentation, counts for whoever imports the file.
+- `export const shop = make(open)` with a `make` from a package hands nothing on: nobody here knows what a package's function gives. Not where the
+  tracer does know it, `ref` of Vue or `axios.create`, and not where the constant is no symbol of its own (`export const { a } = make(open)`), for
+  then its users are linked to what it is made with.
 
 ## Alternatives
 

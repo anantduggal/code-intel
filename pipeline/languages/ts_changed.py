@@ -1,5 +1,4 @@
-"""Whether a key of an object may hold something else than its literal says when a request reads it: ``init.method = "POST"``. A list is
-such an object, too: ``paths.push("./x.js")``.
+"""Whether a key of an object may hold something else than its literal says when a request reads it: ``init.method = "POST"``.
 
 Every place in the file that names the object's variable is looked at. Either it is a read, and all reads are listed here; or it
 writes a key; or the object goes on, to another name, into a list or to a function, and what happens to it there is not known. The
@@ -190,10 +189,6 @@ class Changes:
         self._uncertain: dict[tuple[str, int], _Ways] = {}  # (file, place of a variable or an exported literal) -> its uncertain keys
         self._named: dict[tuple[str, str], dict[int, list[Node]]] = {}  # (file, name) -> its places, by what declares it
 
-    def may_grow(self, m: Module, array: Node) -> bool:
-        """Whether a list may hold more than its literal says when it is read."""
-        return self.may_differ(m, array, _ANY)
-
     def may_differ(self, m: Module, literal: Node, name: str) -> bool:
         """Whether a key of an object literal, or what holds the literal, may be another one when the request is sent."""
         wanted: Path = (name,)
@@ -201,7 +196,7 @@ class Changes:
         while around is not None and around.type != "variable_declarator":
             if around.type == "pair":
                 wanted = (_key(around.child_by_field_name("key")), *wanted)
-            elif around.type != "object" and around is not literal and _unwrap(around) == around:
+            elif around.type != "object" and _unwrap(around) == around:
                 return False  # written where it is used, so nothing else can name it
             around = around.parent
         variable = around.child_by_field_name("name") if around is not None else None
@@ -220,8 +215,7 @@ class Changes:
         if variable is not None:
             scope = self.tr.scope_of(m, variable)
             named += [((), node) for node in self._places(m, _text(variable))[scope.id if scope is not None else 0] if node != variable]
-        whole = _unwrap(literal)
-        values: dict[Path, Node] = {(): whole} if whole is not None and whole.type == "array" else {}
+        values: dict[Path, Node] = {}
         others: set[Path] = set()  # the ways where something else than one function is put
         owners: dict[int, Path | None] = {}  # function -> the way to the object it has as ``this``; None: it has no ``this``
         ends: dict[int, Node | None] = {}  # assignment -> the value at its end: ``x.a = x.b = value``

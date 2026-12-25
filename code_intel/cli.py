@@ -38,7 +38,7 @@ from code_intel.commands import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.for_others import for_others
-from code_intel.freshness.ask import leaving_a_note, up_to_date
+from code_intel.freshness.ask import OVERTAKEN, leaving_a_note, up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
@@ -236,6 +236,7 @@ def _ts_source(
 @click.option("--wait", is_flag=True, default=False, help="Wait while another build runs here, instead of ending with exit code 3")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print a JSON summary (progress goes to stderr)")
 @click.option("--for-a-question", is_flag=True, default=False, hidden=True, help="Only what a question waits for")
+@click.option("--in-place-of", default=None, hidden=True, help="The revision that the question looked at, if any: no other one is replaced")
 @profile_build  # times the whole publication: lock, stage, build, publish
 def build(
     repo: str,
@@ -252,6 +253,7 @@ def build(
     wait: bool = False,
     as_json: bool = False,
     for_a_question: bool = False,
+    in_place_of: str | None = None,
 ) -> None:
     """Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.
 
@@ -288,7 +290,7 @@ def build(
         # a question takes a look of its own
         with contextlib.nullcontext() if for_a_question else leaving_a_note(Path(db), repo_path, options):
             mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
-                                            frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question, options)
+                                            frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question, options, in_place_of)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
 
@@ -331,17 +333,21 @@ def _publish_build(
     repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
     config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None, wait: bool, for_a_question: bool,
-    options: BuildOptions,
+    options: BuildOptions, in_place_of: str | None,
 ) -> tuple[str, Revision | None]:
     """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
-    (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
-    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial, for_a_question)
+    (full, incremental, current, or reuse: a kept revision published again) and the revision now published.
+    ``in_place_of``: ends with :data:`OVERTAKEN` where another one was published since."""
+    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial, for_a_question,
+                                   in_place_of)
               if incremental else None)
     if served is not None:
         return served
     try:
         with store.lock(wait):
             before = store.input_dir()  # None: nothing was queryable before this build
+            if _is_another(before, in_place_of):
+                sys.exit(OVERTAKEN)
             queryable = BuildManifest.load(before) if before else None
             # An incremental build patches a private copy of the current database (GraphStore.update).
             staging = store.stage(seed_from=before, seed_db=incremental)
@@ -371,6 +377,10 @@ def _publish_build(
     return ("incremental" if went_incremental else "full"), revision
 
 
+def _is_another(graph: Path | None, in_place_of: str | None) -> bool:
+    return in_place_of is not None and in_place_of != (graph.name if graph is not None else "")
+
+
 def _written_at(file: Path) -> int | None:
     return file.stat().st_mtime_ns if file.exists() else None
 
@@ -390,6 +400,7 @@ def _send_texts(repo_path: Path, staging: Path, verbose: bool) -> None:
 def _stored_graph_serves(
     store: RevisionStore, repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
     config: Path | None, no_language: tuple[str, ...], verbose: bool, initial: WorktreeStatus | None, for_a_question: bool,
+    in_place_of: str | None,
 ) -> tuple[str, Revision | None] | None:
     """When a stored graph already is this build's result: the mode and revision ``_publish_build`` reports; else None.
 
@@ -414,7 +425,7 @@ def _stored_graph_serves(
     try:
         with store.lock():
             # A concurrent build may have removed it, or the checkout may have moved before the lock.
-            if not match.is_dir() or worktree_status(repo_path) != initial:
+            if not match.is_dir() or worktree_status(repo_path) != initial or _is_another(store.input_dir(), in_place_of):
                 return None
             revision = store.republish(match, manifest.be_commit_sha if manifest else "")
     except (BuildLocked, LinkedState):
@@ -766,8 +777,9 @@ def _build_into(
     manifest_out.looked_for = noted()
     manifest_out.read_files = as_noted(source_states(scan, repo_path, frontend_root, ts.real_paths, noted()), {"": repo_path})
     manifest_out.as_before = sorted(noted().as_before)
-    manifest_out.read_hidden = read_hidden(manifest_out.read_files, {"": (repo_path, scan.scanner)}, BuildManifest.load(output_dir))
-    keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
+    folders = {"": (repo_path, scan.scanner)}
+    manifest_out.read_hidden = read_hidden(manifest_out.read_files, folders, BuildManifest.load(output_dir))
+    keep_texts(output_dir, manifest_out, folders)
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
     manifest_out.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])

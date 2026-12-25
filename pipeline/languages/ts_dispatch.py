@@ -8,9 +8,9 @@ IMPLEMENTS link into it, over several steps too: ``class Late extends Send``, ``
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import BASE_ASKED, BASES_GIVEN, MAY_RUN, EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
@@ -19,6 +19,32 @@ from pipeline.ts_parser import is_declared
 
 #: A method takes the place of another for sure. That no other can is not known, which a link of 1.0 would say: an object literal fits, too.
 TAKES_PLACE = 0.9
+
+
+def link_given_bases(graph: KnowledgeGraph, given: Mapping[str, Iterable[tuple[str, int, str]]], files: Collection[str] | None) -> None:
+    """EXTENDS from a class that a function makes, ``(Base) => class extends Base {}``, to each class that a call gives that function. *given*: those
+    of the files that were walked, *files*; the others have them noted. A single one is certain, of several each is a possible one."""
+    asked: dict[tuple[str, int], list[str]] = defaultdict(list)
+    said = {path: list(each) for path, each in given.items() if files is None or path in files}
+    for node in graph.iter_nodes():
+        about = node.metadata or {}
+        if node.kind == NodeKind.CLASS and BASE_ASKED in about:
+            asked[about[BASE_ASKED][0], about[BASE_ASKED][1]].append(node.id)
+        elif node.kind == NodeKind.FILE and BASES_GIVEN in about and files is not None and node.file_path not in files:
+            said[node.file_path] = [(function, index, base) for function, index, base in about[BASES_GIVEN]]
+    extends = [e for e in graph.get_edges(edge_type=EdgeType.EXTENDS) if (e.metadata or {}).get("language") == "typescript"]
+    graph.remove_edges([e for e in extends if (e.metadata or {}).get("given")])
+    written = {(e.source_id, e.target_id) for e in extends if not (e.metadata or {}).get("given")}
+    bases: dict[str, set[str]] = defaultdict(set)
+    for function, index, base in (one for each in said.values() for one in each):
+        for cls in asked.get((function, index), ()):
+            if cls != base and graph.get_node(base) is not None:
+                bases[cls].add(base)
+    for cls, each in sorted(bases.items()):
+        metadata = {"is_direct": True, "language": "typescript", "given": True}
+        for base in sorted(each):
+            if (cls, base) not in written:
+                graph.add_edge(Edge(cls, base, EdgeType.EXTENDS, confidence=1.0 if len(each) == 1 else MAY_RUN, metadata=dict(metadata)))
 
 
 def link_dispatch(graph: KnowledgeGraph) -> None:
@@ -37,27 +63,33 @@ def link_dispatch(graph: KnowledgeGraph) -> None:
     graph.remove_edges([e for e, metadata in links if not metadata.get("is_direct")])
     direct = [e for e, metadata in links if metadata.get("is_direct")]
     known = {(e.source_id, e.target_id) for e in direct}
-    bases: dict[str, list[str]] = defaultdict(list)
-    extended: dict[str, list[str]] = defaultdict(list)
+    bases, extended, certain = _Bases(), _Bases(), _Bases()
     for e in direct:
         if not e.source_id.endswith(f":{NodeKind.METHOD}"):
-            bases[e.source_id].append(e.target_id)
+            bases.add(e)
             if e.type == EdgeType.EXTENDS:
-                extended[e.source_id].append(e.target_id)
+                extended.add(e)
+            if e.confidence > MAY_RUN:
+                certain.add(e)
 
-    for cls in sorted(c for c in bases if c.endswith(f":{NodeKind.CLASS}")):
+    found: dict[tuple[str, str], float] = {}
+    for cls in sorted(c for c in bases.written.keys() | bases.given.keys() if c.endswith(f":{NodeKind.CLASS}")):
         runs: dict[tuple[str, str | None], str] = {}  # the methods that an object of the class has
-        for each in _with_all(cls, extended):
+        for each in extended.with_all(cls):
             for name, method in own.get(each, {}).items():
                 runs.setdefault(name, method)
-        for base in _with_all(cls, bases):
+        line = list(bases.with_all(cls))
+        sure = set(line) if not bases.is_open else set(certain.with_all(cls))
+        for base in line:
             for name, method in own.get(base, {}).items():
                 run = runs.get(name, method)
                 if run != method and (run, method) not in known and not is_declared(graph.get_node(run)):
-                    known.add((run, method))
-                    more = {} if is_declared(graph.get_node(method)) else {"replaces_code": True}
-                    metadata = {"is_direct": False, "language": "typescript", **more}
-                    graph.add_edge(Edge(run, method, EdgeType.IMPLEMENTS, confidence=TAKES_PLACE, metadata=metadata))
+                    found[run, method] = max(found.get((run, method), 0.0), TAKES_PLACE if base in sure else MAY_RUN)
+    for (run, method), confidence in found.items():
+        more = {} if is_declared(graph.get_node(method)) else {"replaces_code": True}
+        metadata = {"is_direct": False, "language": "typescript", **more}
+        graph.add_edge(Edge(run, method, EdgeType.IMPLEMENTS, confidence=confidence, metadata=metadata))
+    known |= found.keys()
 
     replaced = {method for _, method in known}
     for method in (m for methods in own.values() for m in methods.values() if m in replaced):
@@ -66,12 +98,35 @@ def link_dispatch(graph: KnowledgeGraph) -> None:
             node.metadata[DISPATCHES] = method
 
 
-def _with_all(cls: str, bases: dict[str, list[str]]) -> Iterator[str]:
-    """A class and all that it is built on, the nearest first."""
-    line = dict.fromkeys([cls])
-    todo = [cls]
-    for each in todo:
-        yield each
-        new = [base for base in bases.get(each, ()) if base not in line]
-        line.update(dict.fromkeys(new))
-        todo += new
+class _Bases:
+    """What classes are built on, one step each."""
+
+    def __init__(self) -> None:
+        self.written: dict[str, list[tuple[str, list[str]]]] = defaultdict(
+            list
+        )  # class -> each base, and what that stands on in this place
+        self.given: dict[str, list[str]] = defaultdict(list)  # class that a function makes -> each one that a call gives it to extend
+        self.is_open = False  # whether one of them is only possible
+
+    def add(self, link: Edge) -> None:
+        about = link.metadata or {}
+        if about.get("given"):
+            self.given[link.source_id].append(link.target_id)
+            self.is_open |= link.confidence <= MAY_RUN
+        else:
+            self.written[link.source_id].append((link.target_id, about.get("on", [])))
+
+    def with_all(self, cls: str) -> Iterator[str]:
+        """A class and all that it is built on, the nearest first. ``class Dog extends walks(Animal)`` stands on the class of ``walks`` and on Animal,
+        whatever other calls give to ``walks``."""
+        told = {cls: False}  # each class -> whether it is known in this place what it was given
+        todo = [cls]
+        for each in todo:
+            yield each
+            line = [(base, True) for target, on in self.written.get(each, ()) for base in (target, *on)[: len(on)]]
+            line += [((target, *on)[-1], False) for target, on in self.written.get(each, ())]
+            line += [(base, False) for base in self.given.get(each, ()) if not told[each]]
+            for base, is_told in line:
+                if base not in told:
+                    told[base] = is_told
+                    todo.append(base)

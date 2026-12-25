@@ -69,11 +69,24 @@ These places stop compiling when the function or method changes, so each has a c
 
 - **A type handed over as an interface** (`return &NotFound{}` as an `error`, `http.Client{Transport: retry}`,
   `var _ Store = &Disk{}`): to the type's methods that the interface asks for. The link to the interface's own is of the kind
-  USES_TYPE: the place needs its shape and runs no other type's method. `metadata.via_interface` names the interface. Comparing the two, a map key, `range` into a variable that exists and a
+  USES_TYPE: the place needs its shape and runs no other type's method. `metadata.via_interface` names the interface, and `metadata.lacks` a type that surely has no such method, a place that Go refuses. Comparing the two, a map key, `range` into a variable that exists and a
   type argument count as well. The standard library's interfaces are known, and what its functions, types and variables
   ask for.
 - **A package variable that takes its type from a function** (`var sleep = pause`): from each user of the variable to
   the function. `metadata.via_variable` names the variable.
+
+### Calls between Go and C
+
+A Go file with `import "C"` is read as cgo reads it (`pipeline/languages/cgo.py`): the comment above the import is a C file in the folder
+of the Go file, and `C.name` means what `name` means there. The [rules for C](c-cpp.md) lead from it: a function of the comment itself, one
+of a header that it includes, or one of another C or C++ file of the repository.
+
+- `C.price(n)` is a call of `price`, `C.price` without a call is a reference to it, and calls in the comment are calls of C functions.
+- C code that calls a Go function with `//export goTotal` above it calls that function.
+- What C has from outside the repository (`C.free`, `C.int`) has no link, and neither has a C type. cgo's flags (`#cgo CFLAGS: -I..`) are
+  not read: an include finds its header anywhere in the repository.
+- An edit of C code, or of a Go file that imports C, updates both languages. After any other edit of Go code C stays as it is.
+- C code of other modules in `vendor/`, which Go lists in `vendor/modules.txt`, is left out, as the Go files there are.
 
 ### Files for different builds
 

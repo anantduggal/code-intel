@@ -19,7 +19,7 @@ from typing import Any
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.frameworks import routes
-from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
+from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx, local_name
 from pipeline.frameworks.pyindex import PyIndex, py_index
 from pipeline.frameworks.pynotes import Said
@@ -44,7 +44,7 @@ class StarlettePlugin(BaseFrameworkPlugin):
                 if raw is None:
                     continue
                 served = _served(ctx, idx.resolve(fp, endpoint) if endpoint else None, kind, methods)
-                for prefix, dynamic in mounts.prefixes(fp, around):
+                for (prefix, dynamic), tests in mounts.served(fp, around).items():
                     full = routes.join(prefix, raw)
                     for method, handler in served:
                         yield EndpointHit(
@@ -55,6 +55,7 @@ class StarlettePlugin(BaseFrameworkPlugin):
                             line=line,
                             framework=self.id,
                             metadata={"raw_path": full, **({"prefix_dynamic": True} if dynamic else {})},
+                            tests=tests,
                         )
 
 
@@ -75,23 +76,31 @@ class _Mounts:
     def __init__(self, ctx: FrameworkCtx, idx: PyIndex, packages: frozenset[str]) -> None:
         self.ctx, self.idx, self.packages = ctx, idx, packages
 
-    def prefixes(self, fp: str, around: list[Any], depth: int = 0) -> list[tuple[str, bool]]:
-        """(prefix, dynamic) for each way an object is served."""
+    def served(self, fp: str, around: list[Any]) -> dict[tuple[str, bool], tuple[str, ...]]:
+        """(prefix, dynamic) for each way an object is served, with the files of the tests that alone serve it there."""
+        ways: Ways[tuple[str, bool]] = Ways()
+        for prefix, dynamic, test in self._prefixes(fp, around, 0):
+            ways.add((prefix, dynamic), test)
+        return ways.places()
+
+    def _prefixes(self, fp: str, around: list[Any], depth: int) -> list[tuple[str, bool, str]]:
         paths, name = around
         known = [self.idx.const_str(fp, path) for path in reversed(paths)]
         own, dynamic = [path or "" for path in known], None in known
         outer = self._named(fp, name, depth) if name is not None else []
-        return [(routes.join(p, *own), d or dynamic) for p, d in outer] or [(routes.join(*own), dynamic)]
+        return [(routes.join(p, *own), d or dynamic, t) for p, d, t in outer] or [
+            (routes.join(*own), dynamic, self.ctx.loaded_by_tests(fp))
+        ]
 
-    def _named(self, fp: str, name: str, depth: int) -> list[tuple[str, bool]]:
+    def _named(self, fp: str, name: str, depth: int) -> list[tuple[str, bool, str]]:
         """The paths of the Mounts whose ``routes=`` names the module-level list *name* of *fp*."""
         if depth >= _MAX_DEPTH:
             return []
         out = []
         for mfp, said, around in self._naming.get((fp, name), ()):
             path = self.idx.const_str(mfp, said)
-            for prefix, dynamic in self.prefixes(mfp, around, depth + 1):
-                out.append((routes.join(prefix, path or ""), dynamic or path is None))
+            for prefix, dynamic, test in self._prefixes(mfp, around, depth + 1):
+                out.append((routes.join(prefix, path or ""), dynamic or path is None, test or self.ctx.loaded_by_tests(mfp)))
         return out
 
     @cached_property

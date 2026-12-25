@@ -1,0 +1,2 @@
+The comment above import "C" in a Go file is read as C code: its definitions are symbols of the Go file ("x.go:C.name"), and C.name in Go
+leads to the C function (CALLS or REFERENCES). A Go file that imports C says so (imports_c), an exported Go function too (cgo_export).

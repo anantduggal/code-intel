@@ -49,6 +49,9 @@ _WITH_DOT = re.compile(
     rf"""|(?:=[ \t]*|(?::|^[ \t]*-)[ \t]+)(?P<bare>{_WHERE})\.(?P<last>{_NAME})[ \t]*(?:$|[ \t](?:[#;]|//))""",
     re.MULTILINE,
 )
+# What each match of one of the two has in it, by a sign that can be looked for at once: most settings files have neither
+_COLON_IN_IT = re.compile(r":(?<=[\w./-]:)[A-Za-z_$]")
+_DOT_IN_IT = re.compile(rf"""\.{_NAME}(?:["']|[ \t]*(?:$|[ \t](?:[#;]|//)))""", re.MULTILINE)
 _PARTS = (("where", "name"), ("quoted", "member"), ("bare", "last"))  # of the forms above: with a colon, quoted, not quoted
 # a string first, so that no sign in it begins a comment
 _COMMENT_IN = {end: re.compile(rf"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|{sign}""", re.MULTILINE) for end, sign in _COMMENTS.items()}
@@ -79,7 +82,7 @@ class SettingsPathsPlugin(BaseFrameworkPlugin):
                 settings = _Settings(mount + file, text, mount, projects, modules)
                 named = [
                     (max(found.end(name) for _, name in _PARTS if name in found.groupdict()) - 1, node)
-                    for found in (*_WITH_COLON.finditer(text), *_WITH_DOT.finditer(text))
+                    for found in _paths(text)
                     for node in definitions.at(settings, found.groupdict())
                 ]
                 comments = _comments(file, text) if named else []
@@ -88,6 +91,12 @@ class SettingsPathsPlugin(BaseFrameworkPlugin):
                         line = text.count("\n", 0, at) + 1
                         roots.setdefault(node.id, f"alive_framework: settings: its path is in {settings.path}:{line}")
         return roots
+
+
+def _paths(text: str) -> Iterator[re.Match[str]]:
+    for form, in_it in ((_WITH_COLON, _COLON_IN_IT), (_WITH_DOT, _DOT_IN_IT)):
+        if in_it.search(text) is not None:
+            yield from form.finditer(text)
 
 
 def _comments(file: str, text: str) -> list[tuple[int, int]]:
