@@ -1365,6 +1365,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A Go project with its `vendor` folder in git is reviewed and updated without building everything again.** Every review of one built all its Go anew, half a minute
+  for a project of 1,600 Go files, since the folder was noted by the place where that one review had unpacked it. And a dependency that you upgrade now makes only
+  those files be followed again that can reach the packages which changed; the other languages of the project are left alone.
 - **You edit Go, and the next answer has it.** A question on the command line, in the explorer or from an agent now waits for the update after a Go edit, as it
   does for Python, TypeScript and JavaScript. Before, it answered from the last build and named the file that had changed. The update takes
   about as long as in these languages: under a second for gin, two for caddy, three to five for GitHub's CLI (18,700 symbols).
