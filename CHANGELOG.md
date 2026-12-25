@@ -355,6 +355,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A long TypeScript or JavaScript file builds in a time that grows with its length.** Five things were gone through anew for each thing in a file:
+  its symbols for each value that a function gives back, its declarations for each function that is asked for, its symbols for each call outside
+  of a function, a list for each place that fills or reads it, and the names of a long `export { ... }`. A project with a copy of TypeScript's own
+  compiler took minutes.
 - **`code-intel dead` no longer names a function that a settings file names by its path.** The handlers of Serverless and AWS SAM
   (`handler: src/orders.create`), the graphs in `langgraph.json`, the factory in `uvicorn shop.web:create_app`, tasks, plug-ins and classes in
   packaging or logging settings, a handler named by its compiled file (`dist/orders.create`), and the commands in a `setup.py` or in the `pyproject.toml` of a project in a subfolder were listed as confirmed
