@@ -107,6 +107,7 @@ WHY = {
     "pipeline/build.py:walk_extensions": IS_ASKED,
     "pipeline/fingerprint.py:source_states": IS_ASKED,
     "code_intel/synthesis/module_docs.py:SOURCE_EXTENSIONS": IS_ASKED,
+    "pipeline/call_tracer.py:_library_may_give": BY_NAME,
     "pipeline/call_tracer.py:_submodule": BY_NAME,
     "pipeline/call_tracer.py:trace_calls": COLLECTED,
     "pipeline/py_fixtures.py:__init__": COLLECTED,

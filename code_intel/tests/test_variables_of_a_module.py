@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -10,6 +13,7 @@ from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_graph
+from pipeline import call_tracer
 
 USERS = """import os
 
@@ -214,3 +218,108 @@ def test_a_name_of_the_package_itself_and_one_beside_a_library(tmp_path: Path) -
     assert [e.source_id for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id == "shop/__init__.py:App.run:Method"] == [
         "shop/views.py:use:Function"
     ]
+
+
+TRY = "try:\n    from other import rate\nexcept ImportError:\n    rate = 'own'\n"
+IMPORTED = {
+    "try_it": TRY,
+    "written_by_a_build": TRY.replace("other", "missing"),
+    "then_set": "from other import rate\nrate = ('own', rate)[0]\n",
+    "set_before": "rate = 'own'\nfrom other import rate\n",
+    "set_in_a_branch": "from flags import GO\nfrom other import rate\nif GO:\n    rate = 'own'\n",
+    "imported_in_a_branch": "from flags import GO\nrate = 'own'\nif GO:\n    from other import rate\n",
+    "in_both_branches": "from flags import GO\nif GO:\n    rate = 'own'\nelse:\n    rate = 'own'\n",
+}
+WAYS = IMPORTED | {f"{name}_star": code.replace("import rate", "import *") for name, code in IMPORTED.items() if "import rate" in code}
+
+
+def _taken_by_python(code: str) -> set[str]:
+    """Whose value ``rate`` has once the file has run: with the other file and without it, and with ``GO`` on and off."""
+    taken = set()
+    for there, go in ((True, True), (True, False), (False, True), (False, False)):
+
+        def fake(name: str, *_: object, there: bool = there, go: bool = go) -> ModuleType:
+            module = ModuleType(name)
+            if name != "flags" and not there:
+                raise ImportError(name)
+            vars(module).update({"GO": go} if name == "flags" else {"rate": name})
+            return module
+
+        scope: dict[str, Any] = {"__builtins__": vars(builtins) | {"__import__": fake}}
+        try:
+            exec(code, scope)
+        except ImportError:
+            continue  # without it there is no such module
+        taken.add(scope["rate"])
+    return taken
+
+
+def test_a_name_that_an_import_binds_too_is_each_that_python_may_take(tmp_path: Path) -> None:
+    """``missing.py`` is not in the repository. Who sets the name by ``global`` sets that of the file, and there it can be either from then on."""
+    files = {f"{name}.py": f"{code}\n\ndef use():\n    return rate\n" for name, code in WAYS.items()}
+    files |= {
+        "other.py": "rate = 7\n",
+        "flags.py": "GO = True\n",
+        "far.py": "import try_it\nfrom try_it import rate\n\n\ndef far():\n    return rate, try_it.rate\n",
+    }
+    files["sets.py"] = (
+        "rate = 'own'\nfrom other import *\n\n\ndef sets():\n    global rate\n    rate = 3\n\n\ndef use():\n    return rate\n"
+    )
+    graph = build_graph(tmp_path, files)
+    found: dict[str, dict[str, float]] = {name.removesuffix(".py"): {} for name in files}
+    for edge in graph.iter_edges():  # a value made with that of a star is a constant: ``REFERENCES``
+        if edge.source_id.endswith(("use:Function", "far:Function")) and edge.target_id.split(":")[1] == "rate":
+            found[edge.source_id.split(".")[0]][edge.target_id.split(".")[0]] = edge.confidence
+    for name, code in WAYS.items():
+        taken = {name if each == "own" else each for each in _taken_by_python(code)}
+        assert found[name] == {each: 1.0 if len(taken) == 1 else MAY_RUN for each in taken - {"missing"}}, name
+    assert found["far"] == {"try_it": MAY_RUN, "other": MAY_RUN}
+    assert found["sets"] == {"sets": MAY_RUN, "other": MAY_RUN}
+    assert {e.target_id: e.confidence for e in graph.get_edges(edge_type=EdgeType.WRITES) if e.source_id == "sets.py:sets:Function"} == {
+        "sets.py:rate:Variable": 1.0
+    }
+
+
+def test_a_star_of_the_library_is_asked_by_its_text(tmp_path: Path) -> None:
+    """``colorsys`` has no ``size``, and nobody need have loaded it to know; of a module that is not there it can come."""
+    use = "\n\ndef use():\n    return size, rgb_to_hsv\n"
+    files = {f"{module}_user.py": f"size = rgb_to_hsv = None\nfrom {module} import *\n{use}" for module in ("colorsys", "unknown")}
+    graph = build_graph(tmp_path, files)
+    found = {e.target_id.rsplit(":", 1)[0]: e.confidence for e in graph.get_edges(edge_type=EdgeType.READS)}
+    assert found == {
+        "colorsys_user.py:size": 1.0, "colorsys_user.py:rgb_to_hsv": MAY_RUN,
+        "unknown_user.py:size": MAY_RUN, "unknown_user.py:rgb_to_hsv": MAY_RUN,
+    }  # fmt: skip
+
+
+def test_an_update_sees_the_file_that_an_import_waits_for(tmp_path: Path) -> None:
+    """``missing.py`` comes, loses its name and goes: who reads the name, here and in another file, is told as after a full build."""
+    files = {
+        "desk.py": f"{WAYS['written_by_a_build']}\n\ndef use():\n    return rate\n",
+        "far.py": "from desk import rate\n\n\ndef far():\n    return rate\n",
+    }
+
+    def write(code: str):
+        return lambda repo: repo.write("missing.py", code)
+
+    steps = run_replay(
+        tmp_path, [("comes", write("rate = 7\n")), ("lacks it", write("size = 7\n")), ("has it", write("rate = 8\n"))], initial_files=files
+    )
+    assert [step.name for step in steps if step.db_diff] == []
+    assert [sorted(_uses(step.full, EdgeType.READS, "missing.py:rate")) for step in steps] == [
+        ["desk.py:use", "far.py:far"],
+        [],
+        ["desk.py:use", "far.py:far"],
+    ]
+
+
+def test_a_file_beside_a_star_is_gone_through_once_for_all_its_names(tmp_path, monkeypatch):
+    """Which statements bind a name is read of the file, not anew for each name that somebody reads."""
+    read: list[int] = []
+    binders = call_tracer.Binders
+    monkeypatch.setattr(call_tracer, "Binders", lambda tree: (read.append(1), binders(tree))[1])
+    names = [f"v{n}" for n in range(30)]
+    code = "from many import *\n" + "".join(f"{name} = 1\n" for name in names) + "\n\ndef use():\n    return [" + ", ".join(names) + "]\n"
+    graph = build_graph(tmp_path, {"many.py": "v0 = 0\n", "app.py": code})
+    assert sum(e.target_id.startswith("app.py:v") for e in graph.get_edges(edge_type=EdgeType.READS)) == len(names)
+    assert read == [1]
