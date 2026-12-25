@@ -1513,10 +1513,7 @@ class Resolver:
         found: list[tuple[tuple, Item | Module | Use]] = []
         if self.only_built and not self.fits(self.asked_by[1], (module.crate.package, (*module.cfg, *module.gates))):
             return None
-        items = self._built(module.items.get(name) or [], module.crate) if not macro else []
-        if len(items) > 1:  # a private one beside a `pub` one, each under a `cfg`
-            items = [item for item in items if self._sees(item, requester)] or items
-        pick = next(iter(module.items.get(name + macro) or ()), None) if macro else self._pick(items, ns)
+        pick = next(iter(module.items.get(name + macro) or ()), None) if macro else self._pick(self._built(module.items.get(name) or [], module.crate), ns)
         if pick is not None:
             found.append((("item", pick), pick))
             if pick.kind in ("const", "static"):  # `static LOG: File` beside `static LOG: Pipe`, each under a `cfg`
@@ -1666,8 +1663,10 @@ class Resolver:
 
     @staticmethod
     def _sees(item: Item, requester: Module) -> bool:
-        """Whether an item can be seen from a module. A `macro_rules!` has no `pub`: where a path to it holds, its `use` says."""
-        return item.scope is None or item.maybe_pub or item.kind == "macro" or item.module.lets_see(item.scope, requester)
+        """Whether an item can be seen from a module. A `macro_rules!` has no `pub`: where a path to it holds, its `use` says. Of several of one
+        name, each under a `cfg`, one stands for all: a build has the one that can be seen."""
+        twins = [one for one in item.module.items.get(item.name, ()) if one.gates] if item.gates else [item]
+        return any(one.scope is None or one.maybe_pub or one.kind == "macro" or one.module.lets_see(one.scope, requester) for one in (item, *twins))
 
     def _may_see(self, within: Module, found: tuple, name: str, requester: Module) -> bool:
         if found[0] == "item":

@@ -266,6 +266,16 @@ SEEN = {
         "mod a { #[cfg(windows)] fn go() -> u8 { 3 }\n#[cfg(not(windows))] pub fn go() -> u8 { 4 } }\nmod m { pub use crate::a::*; }\nfn f() -> u8 { m::go() }",
         "a.go a.go#2",  # the call has a link to each of the two, whichever the build has
     ),
+    "a method of a private type beside a public one of another build": (
+        "mod a { #[cfg(windows)] struct Pen(u8);\n#[cfg(not(windows))] pub struct Pen(pub u8);\n#[cfg(not(windows))] impl Pen { pub fn go(&self) -> u8 { 3 } } }\n"
+        "mod m { pub use crate::a::*; }\n#[cfg(not(windows))] fn f(pen: &m::Pen) -> u8 { pen.go() }",
+        "a.Pen.go",
+    ),
+    "the same in a function": (
+        "mod a { #[cfg(windows)] struct Pen(u8);\n#[cfg(not(windows))] pub struct Pen(pub u8);\n#[cfg(not(windows))] impl Pen { pub fn go(&self) -> u8 { 3 } } }\n"
+        "#[cfg(not(windows))] fn f() -> u8 { use a::*; Pen(1).go() }",
+        "a.Pen.go",
+    ),
     "a private glob, by two modules inside it": (
         "mod t { use crate::deep::*; pub mod m { pub use super::*; }\npub mod r { fn f() -> u8 { crate::t::m::go() } } }",
         "deep.go",
