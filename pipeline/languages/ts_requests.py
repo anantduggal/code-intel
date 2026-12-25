@@ -259,8 +259,11 @@ class Requests:
         if node.type != "member_expression":
             return None
         held = self.declared(m, _unwrap(node.child_by_field_name("object")))
-        value = self.option(*held, _text(node.child_by_field_name("property"))) if held is not None else None
-        return (held[0], value) if held is not None and value is not None else None
+        name = _text(node.child_by_field_name("property"))
+        value = self.option(*held, name) if held is not None else None
+        if held is None or value is None or (value.type == "number" and self.changes.may_differ(*held, name)):  # ``o.page++``
+            return None
+        return (held[0], value)
 
     def text(self, m: Module, node: Node | None, steps: int = 0, beyond: Beyond | None = None) -> str:
         """The text an expression gives, with ANY for each part that is computed when the code runs. *beyond*: what else can be read."""

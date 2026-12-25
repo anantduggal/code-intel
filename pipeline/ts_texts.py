@@ -44,15 +44,10 @@ def text_of(at: At, node: Node | None, declared: Declared[At], beyond: Beyond[At
                 written += txt(piece)
         return out + unescaped(written)
     if _is_sum(node):
-        parts, out = _summed(node), ""
-        beside = is_text(at, parts[1], declared, steps)  # of the first part it is the second one, of any other all that stands before it
-        for part in parts:
-            if _is_number(at, part, declared, steps) and not beside:
-                out += ANY  # of two numbers it is their sum
-            else:
-                out += _part(at, part, declared, beyond, steps)
-            beside = (beside and part is not parts[0]) or is_text(at, part, declared, steps)
-        return out
+        parts = _summed(node)
+        first = next((n for n, part in enumerate(parts) if is_text(at, part, declared, steps)), len(parts))
+        summed = first > 1 and any(is_number(at, part, declared, steps) for part in parts[:first])  # ``page + 1 + "/x"`` adds first
+        return (ANY if summed else "") + "".join(_part(at, part, declared, beyond, steps) for part in parts[first if summed else 0 :])
     if node.type == "number" and steps:  # ``const VERSION = 2``
         return _part(at, node, declared, beyond, steps)
     found = declared(at, node) if node.type in _STANDS_FOR else None
@@ -91,10 +86,10 @@ def is_text(at: At, node: Node | None, declared: Declared[At], steps: int = 0) -
     return node.type == "member_expression" and txt(node.child_by_field_name("object")) == "process.env"
 
 
-def _is_number(at: At, node: Node | None, declared: Declared[At], steps: int) -> bool:
+def is_number(at: At, node: Node | None, declared: Declared[At], steps: int = 0) -> bool:
     node = unwrap_expression(node)
     found = declared(at, node) if node is not None and steps <= _MAX_STEPS and node.type in _STANDS_FOR else None
-    return _is_number(*found, declared, steps + 1) if found is not None else node is not None and node.type == "number"
+    return is_number(*found, declared, steps + 1) if found is not None else node is not None and node.type == "number"
 
 
 def _operator(node: Node) -> str:

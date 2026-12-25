@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.constants import NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.freshness.revisions import resolve_graph
-from code_intel.tests.differential import Repo, build, stored_db_diff
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
 
 SERVER = """import express from 'express'
 import { add, list, one } from './store'
@@ -149,6 +150,58 @@ def test_an_address_that_is_made_step_by_step(tmp_path: Path, body: str, sure: f
     )
     _, db = _shop(tmp_path, {"web/api.ts": own, "web/page.ts": page})
     assert _asked(db) == {("page", LIST, sure)}
+
+
+def _paths_asked(folder: Path, own: str, page: str) -> set[str]:
+    """What the calls in a page ask for."""
+    _, db = _shop(folder, {"web/api.ts": own + "\n", "web/page.ts": page + "\n"})
+    asked = [n for n in load(db).iter_nodes() if n.kind == NodeKind.API_CALL and n.file_path.endswith("page.ts")]
+    return {(n.metadata or {})["url_path"] for n in asked}
+
+
+@pytest.mark.parametrize(
+    ("body", "paths"),
+    [
+        # a number that changes is any
+        ("for (let i = 0; i < n; i++) get(`/api/${os}/${i}`)", {"/api/mac/:param"}),
+        ("let i = 3\n  while (i) { get(`/api/${os}/${i}`); --i }", {"/api/mac/:param"}),
+        ("let i = 1\n  while (n) { get(`/api/${os}/${i}`); i += 1 }", {"/api/mac/:param"}),
+        ("let i = 1\n  while (n) { get(`/api/${os}/${i}`); i -= 1 }", {"/api/mac/:param"}),
+        ("let i = 1\n  while (n) { get(`/api/${os}/${i}`); i = i + 1 }", {"/api/mac/:param"}),
+        ("let i = 1\n  if (n) i = 2\n  get(`/api/${os}/${i}`)", {"/api/mac/:param"}),
+        ("let o = { i: 1 }\n  o.i++\n  get(`/api/${os}/${o.i}`)", {"/api/mac/:param"}),
+        ("const o = { i: 1 }\n  o.i++\n  get(`/api/${os}/${o.i}`)", {"/api/mac/:param"}),
+        # one that does not is what it is
+        ("const i = 1\n  get(`/api/${os}/${i}`)", {"/api/mac/1"}),
+        ("let i = 1\n  get(`/api/${os}/${i}`)", {"/api/mac/1"}),
+        # of two texts one or the other, or one behind the other
+        ("let url = `/api/${os}/a`\n  url ??= '/api/b'\n  get(url)", {"/api/mac/a", "/api/b"}),
+        ("let url = `/api/${os}/a`\n  url ||= '/api/b'\n  get(url)", {"/api/mac/a", "/api/b"}),
+        ("let url = `/api/${os}`\n  url += '/b'\n  get(url)", {"/api/mac", "/api/mac/b"}),
+        ("let url = `/api/${os}/`\n  url += 1\n  get(url)", {"/api/mac/", "/api/mac/1"}),
+    ],
+)
+def test_a_variable_that_is_given_a_value_by_an_operator(tmp_path: Path, body: str, paths: set[str]) -> None:
+    own = f"const get = (url) => fetch(url)\nexport function report(n, os) {{\n  {body}\n}}"
+    asked = _paths_asked(tmp_path, own, "import { report } from './api'\nexport const page = () => report(1, 'mac')")
+    assert asked and asked <= paths
+
+
+@pytest.mark.parametrize(
+    ("own", "path"),
+    [
+        ("class Api {\n  i = 1\n  next(path) { this.i++; return fetch(`/api/${this.i}${path}`) }\n}\nexport const api = new Api()", "/api/:param/orders"),
+        ("export const api = { next: (path) => fetch(`/api/${1 + 1}${path}`) }", "/api/:param/orders"),
+        ("export const api = { next: (path) => fetch(`/api/v${1}${path}`) }", "/api/v1/orders"),
+    ],
+)  # fmt: skip
+def test_a_number_in_an_address(tmp_path: Path, own: str, path: str) -> None:
+    assert _paths_asked(tmp_path, own, "import { api } from './api'\nexport const page = () => api.next('/orders')") == {path}
+
+
+def test_a_counter_in_an_object_leads_to_the_route_of_any(tmp_path: Path) -> None:
+    page = "const o = { i: 0 }\nexport function page() {\n  while (o.i < 3) { fetch(`/api/orders/${o.i}`); o.i++ }\n}"
+    assert _paths_asked(tmp_path, "", page) == {"/api/orders/:param"}
 
 
 def test_an_object_that_is_changed_before_the_call(tmp_path: Path) -> None:
