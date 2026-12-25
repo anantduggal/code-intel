@@ -47,7 +47,7 @@ class ContextView:
 
     def marked(self) -> list[str]:
         """Head Python files whose top lines say they are generated."""
-        return [p for p in self._python if generated.header("\n".join(self.ctx.head.lines(p)[: generated.HEADER_LINES]))]
+        return [p for p in self._python if generated.header(p, self.read("head", p))]
 
 
 def flags(report) -> list[dict[str, Any]]:
