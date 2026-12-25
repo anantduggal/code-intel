@@ -4822,6 +4822,8 @@ class _ClassResolver:
         if how == "fixture":
             fixture = self._fixture(hint)
             return self._returns_exactly(fixture, self._class_around(fixture), None) if fixture is not None else None
+        if how == "result":
+            return self._returns_exactly(self.graph.get_node(text), ctx_class, own)
         if how == "above" or (how in ("name", "constructor") and text in ("self", "cls")):
             return own
         if how == "one_of":
@@ -4938,6 +4940,10 @@ class _ClassResolver:
     @functools.cached_property
     def fixtures(self) -> Fixtures:
         return Fixtures(self.graph, self._source)
+
+    def _result_rule(self, hint: tuple[str, str], file_path: str, ctx_class: str | None, *_: Any) -> str | None:
+        """``result`` <node id>: what a property without a written type returns, asked on ``ctx_class``."""
+        return self._returns(self.graph.get_node(hint[1]), ctx_class)
 
     def _annotation_rule(self, hint: tuple[str, str], file_path: str, ctx_class: str | None, *_: Any) -> str | None:
         """``x: T``: T, the enclosing class for ``Self``."""
@@ -6326,11 +6332,11 @@ class _ClassResolver:
         found = self._nearest(class_id, declared)
         if found is not None:
             return found
-        # ``self.options`` where ``options`` is a ``@property`` (or cached_property) with a return type
-        ret = self._return_type(prop) if prop is not None else None
-        if prop is not None and ret and any(
+        # ``self.options`` where ``options`` is a ``@property`` (or cached_property): its return type, else what its body returns
+        if prop is not None and any(
                 d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in ("property", "cached_property") for d in prop.decorators or ()):
-            return ["annotation", ret], prop.file_path
+            ret = self._return_type(prop)
+            return ["annotation", ret] if ret else ["result", prop.id], prop.file_path
         return None, class_id.rsplit(":", 2)[0]
 
     def _reads_module(self, hint: list[str], file_path: str) -> bool:
@@ -6555,6 +6561,7 @@ class _ClassResolver:
     _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
         "annotation": _annotation_rule,
         "fixture": _fixture_rule,
+        "result": _result_rule,
         "classref": _classref_rule,
         "local_class": _local_class_rule,
         "constructor": _call_rule,
