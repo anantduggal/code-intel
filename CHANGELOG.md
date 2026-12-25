@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A page keeps its request whatever other files the project has.** With `next = (path) => fetch("/api/v1" + path)`, `next("/orders")` in a page was a
+  request or none, by whether another file with such a function came before it in the alphabet. It is a request in every case now, also where no route
+  of the project answers it. Existing graphs are rebuilt once.
 - **A review rests only on graphs that this machine's own builds and reviews made.** They note each one in the repository's git folder, and a build that updates a
   graph asks the same. The first build after the upgrade that has something to do reads the whole project,
   and so does a first review that comes before it; stored embeddings stay, and a damaged file of them is made anew.
