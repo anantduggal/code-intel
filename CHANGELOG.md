@@ -1830,6 +1830,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A test asks again that a test run which kept every trace says nothing of the trace limit.** That question got lost when the
+  tests of selected tests were put together. Nothing changes in how code-intel behaves.
 - The tests of `diff-impact` ask once more for a change of a docstring alone and for a removal alone: the answers with no changed code and
   with no changed symbol.
 - For contributors: `docs/review.md` and record 0181 say that an update starts from the last graph kept where it writes, and that a search ranks
