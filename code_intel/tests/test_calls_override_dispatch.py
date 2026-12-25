@@ -299,11 +299,14 @@ EXACT = {
 FORMS = [*((use, {"Store.save", "Disk.save"}) for use in DECLARED.values()), *((use, {"Store.save"}) for use in EXACT.values())]
 
 
-@pytest.mark.parametrize(("use", "called"), FORMS, ids=[*(f"declared: {n}" for n in DECLARED), *(f"exact: {n}" for n in EXACT)])
-def test_a_value_of_a_declared_class_may_be_of_one_below_it(tmp_path: Path, use: str, called: set[str]) -> None:
-    app = f"from shop.stores import MADE, STORE, Factory, Shop, Store, load, made, passed_on\n\n\n{use}\n"
-    graph = build_python_graph(tmp_path, {"shop/stores.py": STORES, "shop/app.py": app}, dead_code=False)
-    assert {t.split(":")[1] for t in _edges(graph, "shop/app.py:use:Function") if ".save:" in t} == called
+def test_a_value_of_a_declared_class_may_be_of_one_below_it(tmp_path: Path) -> None:
+    """One build, a file for each form."""
+    top = "from shop.stores import MADE, STORE, Factory, Shop, Store, load, made, passed_on\n\n\n"
+    apps = {f"shop/app{n}.py": f"{top}{use}\n" for n, (use, _) in enumerate(FORMS)}
+    graph = build_python_graph(tmp_path, {"shop/stores.py": STORES, **apps}, dead_code=False)
+    names = [*(f"declared: {n}" for n in DECLARED), *(f"exact: {n}" for n in EXACT)]
+    found = [{t.split(":")[1] for t in _edges(graph, f"{app}:use:Function") if ".save:" in t} for app in apps]
+    assert dict(zip(names, found, strict=True)) == {name: called for name, (_, called) in zip(names, FORMS, strict=True)}
 
 
 def test_a_class_method_gives_what_its_body_returns(tmp_path: Path) -> None:

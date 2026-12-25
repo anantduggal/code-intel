@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from code_intel.tests.graph_fixture import build_python_graph
 
 LIB = "def Depends(f=None): ...\n\n\ndef Query(n=0): ...\n\n\ndef get_db(): ...\n\n\ndef mixin(base): ...\n\n\nclass Base: ...\n"
@@ -125,29 +123,27 @@ def test_a_name_is_handed_over_through_a_type_alias(tmp_path):
     assert ("deps.py:same:Function", "lib.py:get_db:Function") in {(e.source_id, e.target_id) for e in graph.iter_edges()}
 
 
-@pytest.mark.parametrize(
-    ("annotation", "named"),
-    [
-        ('"Dep"', True),
-        ('Literal["Dep"]', False),
-        ('Annotated[str, "Dep"]', False),
-        ('Annotated["Dep", "x"]', True),
-        ('Optional[Literal["Dep", "x"]]', False),
-        ('Literal["Dep"] | Dep', True),
-        ('t.Literal["Dep"]', False),
-        ('One["Dep"]', False),
-        ('Mine["Dep"]', True),  # no typing name: a class of the project
-        ("Kind", False),  # an alias of a Literal
-    ],
-)
-def test_a_text_that_is_a_value_or_metadata_names_no_type(tmp_path, annotation, named):
+def test_a_text_that_is_a_value_or_metadata_names_no_type(tmp_path):
+    forms = {
+        '"Dep"': True,
+        'Literal["Dep"]': False,
+        'Annotated[str, "Dep"]': False,
+        'Annotated["Dep", "x"]': True,
+        'Optional[Literal["Dep", "x"]]': False,
+        'Literal["Dep"] | Dep': True,
+        't.Literal["Dep"]': False,
+        'One["Dep"]': False,
+        'Mine["Dep"]': True,  # no typing name: a class of the project
+        "Kind": False,  # an alias of a Literal
+    }
     app = (
         "import typing as t\nfrom typing import Annotated, Literal, Optional\nfrom typing import Literal as One\n\n"
-        "from lib import Depends, get_db\n\nDep = Annotated[int, Depends(get_db)]\nKind = Optional[Literal['Dep']]\n\n\nclass Mine: ...\n\n\n"
-        f"def read(k: {annotation}): ...\n"
+        "from lib import Depends, get_db\n\nDep = Annotated[int, Depends(get_db)]\nKind = Optional[Literal['Dep']]\n\n\nclass Mine: ...\n"
+        + "".join(f"\n\ndef read{n}(k: {annotation}): ...\n" for n, annotation in enumerate(forms))
     )
-    uses = _uses(tmp_path / "repo", {"lib.py": LIB, "app.py": app}).get("read", set())
-    assert ("uses get_db" in uses, "built by Depends" in uses) == (named, named)
+    uses = _uses(tmp_path / "repo", {"lib.py": LIB, "app.py": app})
+    found = {form: {"uses get_db", "built by Depends"} & uses.get(f"read{n}", set()) for n, form in enumerate(forms)}
+    assert found == {form: {"uses get_db", "built by Depends"} if named else set() for form, named in forms.items()}
 
 
 def test_the_alias_is_found_through_its_package_and_any_number_of_re_exports(tmp_path):

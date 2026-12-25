@@ -94,9 +94,23 @@ IN_ONE_FILE = {
 }  # fmt: skip
 
 
-@pytest.mark.parametrize(("code", "links"), IN_ONE_FILE.values(), ids=IN_ONE_FILE)
-def test_a_parameter_is_what_its_fixture_gives(tmp_path, code, links):
-    assert _calls(build_python_graph(tmp_path, {"shop.py": SHOP, "tests/test_shop.py": TOP + code}, dead_code=False)) == links
+def _each(tmp_path, codes: dict[str, str]) -> dict[str, dict[str, float]]:
+    """What the test (or the helper) of each piece of code calls. One build, a file for each."""
+    files = {f"tests/test_shop{n}.py": TOP + code for n, code in enumerate(codes.values())}
+    links: dict[str, dict[str, float]] = {name: {} for name in codes}
+    for e in build_python_graph(tmp_path, {"shop.py": SHOP, **files}, dead_code=False).get_edges(edge_type=EdgeType.CALLS):
+        path, caller = e.source_id.split(":")[:2]
+        if path in files and e.target_id.startswith("shop.py") and not e.target_id.endswith(":Class"):
+            name = [*codes][[*files].index(path)]
+            if caller.rsplit(".", 1)[-1] == ("test_it" if "def test_it" in codes[name] else "helper"):
+                links[name][e.target_id.split(":")[1]] = e.confidence
+    return links
+
+
+def test_a_parameter_is_what_its_fixture_gives(tmp_path):
+    assert _each(tmp_path, {name: code for name, (code, _) in IN_ONE_FILE.items()}) == {
+        name: links for name, (_, links) in IN_ONE_FILE.items()
+    }
 
 
 NO_FIXTURE = {
@@ -122,10 +136,8 @@ NO_FIXTURE = {
 }
 
 
-@pytest.mark.parametrize("code", NO_FIXTURE.values(), ids=NO_FIXTURE)
-def test_any_other_parameter_stays_unknown(tmp_path, code):
-    graph = build_python_graph(tmp_path, {"shop.py": SHOP, "tests/test_shop.py": TOP + code}, dead_code=False)
-    assert _calls(graph) == {}
+def test_any_other_parameter_stays_unknown(tmp_path):
+    assert _each(tmp_path, NO_FIXTURE) == {name: {} for name in NO_FIXTURE}
 
 
 def test_a_helper_that_no_test_runner_calls_is_given_no_fixture(tmp_path):

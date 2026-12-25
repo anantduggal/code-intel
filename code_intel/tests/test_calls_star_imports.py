@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 import pytest
@@ -175,11 +176,21 @@ def _links(graph: KnowledgeGraph) -> set[tuple[str, float]]:
     return {(e.target_id.removeprefix("pkg/").rsplit(":", 1)[0], e.confidence) for e in calls}
 
 
-@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
-@pytest.mark.parametrize(("package", "links"), CHOICES.values(), ids=CHOICES)
-def test_star_imports_of_which_one_runs(tmp_path, package, links, app):
-    files = {"app.py": app, **{f"pkg/{name}.py": text for name, text in {"_core": CORE, **package}.items()}}
-    assert _links(build_python_graph(tmp_path, files, dead_code=False)) == links
+def _each(tmp_path, packages: dict[str, dict[str, str]]) -> dict[tuple[str, str], set[tuple[str, float]]]:
+    """What ``use`` calls for each package and each way to ask it. One build: every package has a name of its own."""
+    files = {}
+    for n, package in enumerate(packages.values()):
+        files |= {f"pkg{n}/{name}.py": text for name, text in {"_core": CORE, **package}.items()}
+        files |= {f"app{n}_{m}.py": re.sub(r"\bpkg\b", f"pkg{n}", app) for m, app in enumerate(ASKS.values())}
+    links: dict[str, set[tuple[str, float]]] = {}
+    for e in build_python_graph(tmp_path, files, dead_code=False).get_edges(edge_type=EdgeType.CALLS):
+        links.setdefault(e.source_id, set()).add((e.target_id.partition("/")[2].rsplit(":", 1)[0], e.confidence))
+    return {(name, ask): links.get(f"app{n}_{m}.py:use:Function", set()) for n, name in enumerate(packages) for m, ask in enumerate(ASKS)}
+
+
+def test_star_imports_of_which_one_runs(tmp_path):
+    found = _each(tmp_path, {name: package for name, (package, _) in CHOICES.items()})
+    assert found == {(name, ask): links for name, (_, links) in CHOICES.items() for ask in ASKS}
 
 
 LISTS = {
@@ -190,12 +201,10 @@ LISTS = {
 }
 
 
-@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
-@pytest.mark.parametrize(("listed", "links"), LISTS.values(), ids=LISTS)
-def test_a_star_import_takes_what_the_last_list_holds(tmp_path, listed, links, app):
+def test_a_star_import_takes_what_the_last_list_holds(tmp_path):
     init = "from ._core import *\nfrom ._fast import *\n"
-    files = {"pkg/__init__.py": init, "pkg/_core.py": CORE, "pkg/_fast.py": listed + "x = 1\n" + OTHER, "app.py": app}
-    assert _links(build_python_graph(tmp_path, files, dead_code=False)) == links
+    found = _each(tmp_path, {name: {"__init__": init, "_fast": listed + "x = 1\n" + OTHER} for name, (listed, _) in LISTS.items()})
+    assert found == {(name, ask): links for name, (_, links) in LISTS.items() for ask in ASKS}
 
 
 def _writer(files: dict[str, str]) -> Callable[[Repo], None]:

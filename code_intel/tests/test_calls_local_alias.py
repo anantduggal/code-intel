@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import symtable
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -291,31 +292,30 @@ def _indented(text: str) -> str:
     return "".join(f"    {line}\n" for line in text.split("\n"))
 
 
-def _held(tmp_path: Path, body: str) -> dict[int, str]:
-    """What each call ``g(n)`` runs through the variable, as ``HOLDS`` writes it."""
+def _held(tmp_path: Path, bodies: Iterable[str]) -> list[dict[int, str]]:
+    """What each call ``g(n)`` of each body runs through the variable, as ``HOLDS`` writes it. One build, a file for each body."""
     names = "".join(f"def {name}(x):\n    return x\n\n\n" for name in ("net", "tax", "fee", "pick"))
-    text = names + (body if body.startswith("def f(") else f"def f(c, xs):\n{_indented(body)}")
-    graph = build_python_graph(tmp_path, {"shop/rate.py": text}, dead_code=False)
-    lines = text.split("\n")
-    found: dict[int, dict[str, float]] = {}
+    texts = [names + (body if body.startswith("def f(") else f"def f(c, xs):\n{_indented(body)}") for body in bodies]
+    graph = build_python_graph(tmp_path, {f"shop/rate{n}.py": text for n, text in enumerate(texts)}, dead_code=False)
+    found: list[dict[int, dict[str, float]]] = [{} for _ in texts]
     for edge in graph.iter_edges():
         meta = edge.metadata or {}
         if edge.type == "CALLS" and meta.get("via_alias") == "g":
+            n = int(edge.source_id.partition(":")[0].removeprefix("shop/rate").removesuffix(".py"))
             line, column = meta["call_at"]
-            call = int(lines[line - 1][column:].removeprefix("g(")[0])
-            found.setdefault(call, {})[edge.target_id.split(":")[1]] = edge.confidence
-    assert {c for links in found.values() for c in links.values()} <= {1.0, MAY_RUN}
-    return {
-        n: " ".join(name + ("?" if sure == MAY_RUN and len(links) == 1 else "") for name, sure in links.items())
-        for n, links in found.items()
-    }
+            call = int(texts[n].split("\n")[line - 1][column:].removeprefix("g(")[0])
+            found[n].setdefault(call, {})[edge.target_id.removeprefix(f"shop/rate{n}.py:").split(":")[0]] = edge.confidence
+    assert {c for calls in found for links in calls.values() for c in links.values()} <= {1.0, MAY_RUN}
+    return [
+        {n: " ".join(sorted(name + ("?" if sure == MAY_RUN and len(links) == 1 else "") for name, sure in links.items())) for n, links in calls.items()}
+        for calls in found
+    ]
 
 
-@pytest.mark.parametrize("shape", HOLDS)
-def test_a_call_runs_what_the_name_can_hold_there(tmp_path: Path, shape: str) -> None:
-    body, runs = HOLDS[shape]
-    held = _held(tmp_path, body)
-    assert {n: set(names.split()) for n, names in held.items()} == {n: set(names.split()) for n, names in runs.items()}
+def test_a_call_runs_what_the_name_can_hold_there(tmp_path: Path) -> None:
+    held = _held(tmp_path, [body for body, _ in HOLDS.values()])
+    wanted = {shape: {n: " ".join(sorted(names.split())) for n, names in runs.items()} for shape, (_, runs) in HOLDS.items()}
+    assert dict(zip(HOLDS, held, strict=True)) == wanted
 
 
 #: Everything that binds a name (Python reference, 4.2.1 and the statements it names) -> whether whoever passes it has the new value.
@@ -360,24 +360,28 @@ BINDS_NOT = (
 )  # fmt: skip
 
 
-@pytest.mark.parametrize("form", BINDS)
-def test_whatever_binds_the_name_is_seen(tmp_path: Path, form: str) -> None:
-    held = _held(tmp_path, f"g = net\ng(1)\n{form}\ng(2)")
-    assert held == ({1: "net"} if BINDS[form] else {1: "net", 2: "net?"})
+def test_whatever_binds_the_name_is_seen(tmp_path: Path) -> None:
+    held = _held(tmp_path, [f"g = net\ng(1)\n{form}\ng(2)" for form in BINDS])
+    assert dict(zip(BINDS, held, strict=True)) == {form: {1: "net"} if new else {1: "net", 2: "net?"} for form, new in BINDS.items()}
 
 
-@pytest.mark.parametrize("form", BINDS_NOT)
-def test_what_does_not_bind_the_name_changes_nothing(tmp_path: Path, form: str) -> None:
-    assert _held(tmp_path, f"g = net\n{form}\ng(2)") == {2: "net"}
+def test_what_does_not_bind_the_name_changes_nothing(tmp_path: Path) -> None:
+    held = _held(tmp_path, [f"g = net\n{form}\ng(2)" for form in BINDS_NOT])
+    assert dict(zip(BINDS_NOT, held, strict=True)) == {form: {2: "net"} for form in BINDS_NOT}
 
 
 #: Python 3.12 lists the names of a comprehension among the function's, and 3.11 has no ``type``.
 COMPILED = [f for f in (*BINDS, *BINDS_NOT) if f != "pick([y for g in xs])" and (sys.version_info >= (3, 12) or not f.startswith("type "))]
 
 
-@pytest.mark.parametrize("form", COMPILED)
-def test_a_function_s_own_names_are_those_that_python_s_compiler_finds(form: str) -> None:
-    text = f"def f(c, xs):\n{_indented(form)}"
-    (table,) = symtable.symtable(text, "rate.py", "exec").get_children()
-    names, imports = _collect_local_bindings(parse_tree(text.encode()).root_node.named_children[0])
-    assert ("g" in names | imports) == ("g" in table.get_identifiers() and table.lookup("g").is_local())
+def test_a_function_s_own_names_are_those_that_python_s_compiler_finds() -> None:
+    def compiled(text: str) -> bool:
+        (table,) = symtable.symtable(text, "rate.py", "exec").get_children()
+        return "g" in table.get_identifiers() and table.lookup("g").is_local()
+
+    def ours(text: str) -> bool:
+        names, imports = _collect_local_bindings(parse_tree(text.encode()).root_node.named_children[0])
+        return "g" in names | imports
+
+    texts = [f"def f(c, xs):\n{_indented(form)}" for form in COMPILED]
+    assert [text for text in texts if ours(text) != compiled(text)] == []

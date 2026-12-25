@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_python_graph
 
 QUERY = """\
@@ -54,30 +55,30 @@ BREAKS = {
     "before each dot": ("\n            ", ""),
     "after each dot": ("", "\n            "),
     "with a comment": ("  # why\n            ", ""),
+    "behind a backslash": ("\\\n            ", ""),
 }
 
 
-def _links(tmp_path, body: str) -> list[tuple[str, str]]:
-    files = {"shop/__init__.py": "", "shop/q.py": QUERY, "shop/page.py": USE + body}
-    graph = build_python_graph(tmp_path, files, dead_code=False)
-    return sorted((str(e.type), e.target_id) for e in graph.iter_edges() if e.type == "CALLS" and e.source_id.endswith(":Page.rows:Method"))
-
-
-@pytest.mark.parametrize("breaks", BREAKS)
-@pytest.mark.parametrize("start", STARTS)
-def test_a_chain_has_the_same_links_on_one_line_and_on_many(tmp_path, start, breaks):
-    chain, (before, after) = STARTS[start], BREAKS[breaks]
-    on_one = _links(tmp_path / "one", f"        return ({chain})\n")
-    on_many = _links(tmp_path / "many", f"        return (\n            {chain.replace('.', f'{before}.{after}')}\n        )\n")
-    assert on_many == on_one and sum(target.endswith("Query.keep:Method") for _, target in on_one) == chain.count(".keep(")
-
-
-def test_what_a_broken_chain_gives_a_variable_is_known(tmp_path):
-    links = _links(
-        tmp_path,
-        "        two = (\n            q\n            .keep(1)\n        )\n        three = made\\\n            .query()\n        return two.keep(2), three.keep(3)\n",
+def test_a_chain_has_the_same_links_on_one_line_and_on_many(tmp_path):
+    """One build: each chain in a file on one line, and in a file for each way to break it."""
+    chains = {start: f"        return ({chain})\n" for start, chain in STARTS.items()}
+    chains["variables that hold one"] = (
+        "        two = (q.keep(1))\n        three = (made.query())\n        return (two.keep(2)), (three.keep(3))\n"
     )
-    assert sum(target.endswith("Query.keep:Method") for _, target in links) == 3
+    bodies = {}
+    for start, body in chains.items():
+        bodies[start, "one line"] = body
+        for breaks, (before, after) in BREAKS.items():
+            bodies[start, breaks] = body.replace(".", f"{before}.{after}")
+    pages = {f"shop/page{n}.py": USE + body for n, body in enumerate(bodies.values())}
+    links = {f"{page}:Page.rows:Method": [] for page in pages}
+    for e in build_python_graph(tmp_path, {"shop/__init__.py": "", "shop/q.py": QUERY, **pages}, dead_code=False).get_edges(EdgeType.CALLS):
+        if e.source_id in links:
+            links[e.source_id].append(e.target_id.replace(e.source_id.partition(":")[0], "page"))
+    found = {how: sorted(targets) for how, targets in zip(bodies, links.values(), strict=True)}
+    assert found == {(start, breaks): found[start, "one line"] for start, breaks in bodies}
+    for start, body in chains.items():
+        assert sum(target.endswith("Query.keep:Method") for target in found[start, "one line"]) == body.count(".keep("), start
 
 
 @pytest.mark.parametrize("annotation", ["Optional[Query]", "Union[Query, None]"])
