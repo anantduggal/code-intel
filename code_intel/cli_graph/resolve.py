@@ -27,7 +27,7 @@ from typing import Any
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
 from code_intel.db import LINKS, among, in_any_letters
 from code_intel.dispatch import StoredFits, groups_through
-from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_beside, fields_meant, in_file
+from code_intel.mcp.resolve import also_fields, are_versions, by_path, elsewhere, fields_beside, fields_meant, in_file, with_versions
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -123,9 +123,16 @@ def _own_names(end: str) -> list[str]:
 
 
 def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
-    """Every definition named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how).
+    """Every definition named ``name`` (exact, then dotted-qualified, then case-insensitive), in Rust in each of its versions. Returns
+    (matches, how).
 
     All of them: which one is best, and whether it is clearly best, can only be said of the whole list."""
+    rows, how = _find_by_name(adapter, name)
+    found = {row["id"] for row in rows}
+    return rows + _with_ids(adapter, [i for i in with_versions(name, sorted(found), adapter) if i not in found]), how
+
+
+def _find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     kinds = sorted(DEFINITION_KINDS)
     if "::" in name and not name.endswith(":") and (ids := by_path(name, adapter)):
         return _with_ids(adapter, ids), "qualified"
@@ -243,19 +250,22 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
         unknown = f"No symbol named `{q}` in the graph. Try `code-intel where {q}` or a search."
         return Resolution(None, message=elsewhere(q, adapter) or unknown)
     ranked = rank_candidates(adapter, cands, caller_counts(adapter, [c["id"] for c in cands], ASIDE_EDGES) if how == "field" else None)
+    best = ranked[0]
+    versions = [each for each in ranked if each is best or are_versions((best["id"], each["id"]))]
+    others = [each for each in ranked if each not in versions]
+    clear = bool(others) and not best["is_test"] and (others[0]["is_test"] or _kind_rank(best) < _kind_rank(others[0]))
+    if clear:
+        ranked = versions + others  # the versions are told, or listed: `--pick` counts in the same order
     if pick is not None:
         if 1 <= pick <= len(ranked):
             return Resolution(ranked[pick - 1]["id"], ranked, how=how, message=beside)
         return Resolution(None, ranked, how=how, message=f"--pick {pick} is out of range (1-{len(ranked)}).")
     if len(ranked) == 1:
-        return Resolution(ranked[0]["id"], ranked, how=how, message=beside, beside=fields_beside(q, adapter) if how != "field" else [])
-    best, second = ranked[0], ranked[1]
-    clear = not best["is_test"] and (
-        second["is_test"] or _kind_rank(best) < _kind_rank(second)
-    )
-    if clear:
+        return Resolution(best["id"], ranked, how=how, message=beside, beside=fields_beside(q, adapter) if how != "field" else [])
+    if clear and len(versions) == 1:
         return Resolution(best["id"], ranked, how=how, message=beside)
+    left = versions if clear else ranked
     return Resolution(
-        None, ranked, how=how,
-        message=f"`{q}` names {len(ranked)} symbols. Re-run with one of the ids below, or --pick N.",
+        None, left, how=how,
+        message=f"`{q}` names {len(left)} symbols. Re-run with one of the ids below, or --pick N.",
     )
