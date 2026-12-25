@@ -1836,6 +1836,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Each case of the tests for an update has a repository of its own.** In the one that they shared, a case could do the work that
+  another was there to ask for, and hide what is wrong with it. Nothing changes in how code-intel behaves.
 - **A test asks again that a test run which kept every trace says nothing of the trace limit.** That question got lost when the
   tests of selected tests were put together. Nothing changes in how code-intel behaves.
 - The tests of `diff-impact` ask once more for a change of a docstring alone and for a removal alone: the answers with no changed code and
