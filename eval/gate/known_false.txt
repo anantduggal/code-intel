@@ -1,0 +1,2 @@
+# What code-intel says for certain of a commit that people merged, and that was read and is false: project | commit | what
+# A new version may take a line away and never needs a new one. Whoever writes one here says in the pull request who read it.
