@@ -105,6 +105,10 @@
   build again.
 
 ### Added
+- **Rust: who uses a constant.** `callers` of a `const`, a `static` or an associated constant said "No callers" and listed lines of text, and `impact`
+  said "0 dependents". Now they name the functions, types, signatures and other constants that use it, each with its place: in an array's length, a
+  pattern, a const argument, a format string (`"{LEN}"`), a macro. Who sets a `static mut` is told as well, and a call on a static that the function
+  itself declares, `ONCE.get_or_init(f)`, has its link.
 - **Rust: a method that a type has only through `impl<T: Named> Tag for T` has its callers.** `orange.tag()` had no link, so `callers tag` said that
   nobody calls it. Now it leads to that impl where the trait is in scope and the type meets the bounds, by the project's own impls and derives;
   where nobody here can say that (a type of another crate as a `Future`), the call is a possible one.
@@ -438,6 +442,61 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **NestJS: a route has its version and the path of its module.** With `app.enableVersioning()` or `RouterModule.register([...])` a route stood at
+  `/orders/latest`, as certain, that Nest serves at `/api/v1/admin/orders/latest`, so no page's request reached it. Both parts are read where Nest
+  puts them; what cannot be read leaves the end that is known, marked `prefix_dynamic`. An optional part, `{/:lang}`,
+  serves two routes, with it and without. Existing graphs are rebuilt once.
+- **Fastify: each plugin has its own prefix, whatever its parameter is called.** Two plugins of one file, both with a parameter `app`, had each
+  other's routes, as certain; one whose parameter has the name of the app lost its prefix; one that is written in the call,
+  `app.register(async (api) => { ... }, { prefix: "/v1" })`, had none. Existing graphs are rebuilt once.
+- **A request asks each address that it can have.** With `API.orders = "/api/v2/orders"` in one file and `fetch(API.orders)` in another nobody was
+  found to ask for `/api/v2/orders`, and the address that `API` is declared with was told for certain; `let url = "/a"; if (beta) url = "/b"` before
+  `fetch(url)` gave no address at all. Each value that is written is an address now, whichever file writes it, and of several none is certain.
+  Existing graphs are rebuilt once.
+- **Express, Fastify, Hono, Nest: a route whose path is put together of constants is found.** `` app.use(`${API}/orders`, orders) `` stood in the
+  graph at `/latest`, as certain, and `app.get(API + "/orders", list)` not at all. Templates, `+`, constants of the file or of another, members of
+  a constant object and lists of paths are read now, by the same reader as the address of a request. What only the run knows, as
+  `process.env.BASE`, and a key that some file writes into, `SHOP.api = process.env.API`, leave the route with the end that is known, marked
+  `prefix_dynamic`. Constants, routers and handlers are found behind a file that hands them on, `export * from "./orders"`, too. Existing graphs
+  are rebuilt once.
+- **Rust: what a block in a function declares counts there, and there alone.** A `use` in a closure that is handed on,
+  `thread::spawn(|| { use crate::far::go; go() })`, was not read, so the call led to another `go` or to none. Of two functions, types or macros of one
+  name, in two blocks of a function or in a block and in the module, each call led to the last one, and `dead` named the other, which is in use.
+- **`build --scip` says which indexers run the project's own code.** The help and the precise mode page named
+  rust-analyzer and scip-java without a word that the first starts build scripts and macros, and the second the
+  project's Maven or Gradle build. `code-intel` itself never starts an indexer.
+- **The tests to run come with a command that can run them, in Go, Rust, JavaScript and TypeScript, too.** The comment on a pull request,
+  `diff-impact` and `prepush` said `python -m pytest pay/pay_test.go`, whatever the language. They say `go test ./pay -run '^(TestPrice)$'` now,
+  `cargo test --test pay -- prices`, or the project's own test script with the file, as `tests-for` does. Python is as before.
+  - Tests in a language that has no runner here are named as files, without a command.
+  - `--json` has the commands under `test_commands`, beside `tests`.
+  - In all of these and in `tests-for`: a Go module in a folder is entered first (`(cd server && go test ./pay)`), and a Rust file that several
+    tests share (`tests/common/mod.rs`) is no test target of its own.
+  - A test in the folder of a route (`app/[slug]/page.test.js`) is run, too. jest, playwright and `node --test` read a name as a pattern, so
+    `node --test` found nothing there and was green; where a script starts it, the command is the whole script now.
+  - A test that imports `@playwright/test` gets `npx playwright test`, where the project's test script starts jest, vitest or another test
+    program: it never ran there.
+  - A Go test that is a method of a suite (testify) is run with its package: `-run` finds functions only, and was green without it.
+  - A test file that the diff edits runs whole, and is listed in Go, JavaScript and TypeScript wherever it lies (`pay/pay_test.go`). What a test
+    only reads (`tests/data/orders.json`) is not in `tests` any more.
+  - In a terminal a command is one line, however narrow the window is.
+- **`callers`, `impact` and `sites` know the lines where a type names itself.** In Go each header of a method names its type, `func (s *Shelf) Put()`, and the answer
+  said of these lines that no link says what is meant there. They stand under "Inside itself" now, as a field of the type that it is in does, `next *Node`, in
+  every language: nobody has to read them to find a user, and a rename has to edit them.
+- **`impact` gives the same answer in every session.** Where TypeScript classes under a decorator of your project use the symbol, their names under
+  "hand one of these on as a value" stood in another order each time the server or the command was started, and in a long answer other names had
+  their lines shown. The order stays the same now for as long as the project does.
+- **A Vue or Svelte component that changes to `<script setup>` is no lost default.** `review` and `diff-impact` said of its file that it "has no default
+  export any more", an error with every file that imports it, though nothing breaks: a component is the default of its file, whatever its script says. The
+  same for a file that says `export * as default from "./all"` now. And a deleted component without an
+  `export default` that others still import is told now, too.
+- The steps in `docs/precise-mode.md` that use an empty repository work as written: that repository needs one commit.
+- **A new function that only has the name of a deleted one is not told as still using its methods.** A file with `createWSContext(ws)` was deleted and
+  another package got a function of that name; its `socket.close()`, on a socket of the browser, was told as a call of the removed `close`.
+- **Python: `if lambda: ...:` at the top level of a file no longer ends the whole build.** A lambda without parentheses as the condition of an `if`, `elif` or `while`, or as what a `for`, a `match` or an
+  `except` takes, was read as a statement of the module and asked for its name, and the project got no graph at all.
+- **A function that you rename to `_key`, with a new `key` in front of it, is not told as broken.** A review said that the helper inside it was
+  removed and still called: it looked for the call in the new function that has the old name. Each line is asked by the function it stands in now.
 - **Rust: a call inside a macro at the top of a file no longer ends the whole build.** `once!(SUM, Price(1).total())`, where two traits
   have a method `total`, stands in no function. Since the change that finds the method which Rust runs, its search asked for that
   function's own trait, and the project got no graph at all. The call has its link now, as one in a function has.
@@ -1669,6 +1728,23 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- The tests of async contracts and of swallowed exceptions judge their many small cases in one review, each in a package of
+  its own: 24 tests in place of 70, with the same faults caught.
+- Releases use the GitHub Tests workflow on the combined commit. The separate macOS suite runs nightly and on demand.
+- The tests of a review in units, and of what a caller can pass, build each change once and look at it many times: 29 tests in
+  place of 59, each case still judged.
+- The tests of required fields and of a write after a read judge their many small cases in a few reviews: 19 tests in place
+  of 40, each case still judged.
+- **The limits in the review docs are the ones in the code.** `docs/review.md` names 28 of them, such as how many callers of a function are
+  shown. A test compares each sentence with its constant, so the page cannot fall behind.
+- **Beside Rust or C, a new version number, a comment or a workflow step that starts no script makes no question wait.** An edit of a
+  settings file has the graph updated, about 7 seconds in a project of our own size, only where it tells the graph something new.
+  Existing graphs are rebuilt once.
+- For contributors: the test of what an update does to links begins with an update that reads only the calling files, and has two stories in which
+  the calling file itself is edited: its own branches, and a call that it gets.
+- **A file with thousands of functions no longer slows down the search for unused code.** For each line that reads a name, all functions of the file
+  were gone through to find the one around it. Now its lines and functions are gone through once, together.
+- **The README and the docs name every language in their first lines.** They left Rust out, and C, C++ and Kotlin stood there as "and more".
 - **`impact` names every line of a direct user.** It named the first ten and then said "... (23 places)", but whoever changes the function has to edit each of them. A
   file of tests that uses the symbol outside of a named test, as in TypeScript, stood there by its name alone: it has its lines now, too. In a long answer the rows come
   first, then the lines of the program, then those of the tests, and what has no room is told with the command that has it.

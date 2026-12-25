@@ -1,0 +1,3 @@
+In Rust, who names a const, a static or an associated constant has a REFERENCES link to it, and who sets a static a WRITES link, with places and
+values. A constant of a trait is a Constant node, too, and that of an impl has an IMPLEMENTS link to it. A const or static that a function declares
+gives its type to the calls on it, in its block.

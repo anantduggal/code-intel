@@ -13,14 +13,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from code_intel.freshness.revisions import DATABASE
+from code_intel.freshness.seen import SAYS_THE_SAME
 from code_intel.freshness.unreadable import asked_by_a_slow_one, place, without_what_cannot_be_read
 from code_intel.profiling import stage
 from code_intel.repo_config import ConfigError
 from code_intel.workspace import Workspace
 from pipeline import checker
-from pipeline.file_state import FileState, is_source
+from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_read, is_source
 from pipeline.fingerprint import (
     BuildManifest,
+    ChangedFileSet,
     _git_rev_parse,
     changed_beside,
     changed_sources,
@@ -31,7 +33,7 @@ from pipeline.fingerprint import (
 from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.languages import load_plugins
 from pipeline.languages.of_file import suffix, with_ending
-from pipeline.repo_files import RepoReads
+from pipeline.repo_files import RepoReads, names_in, says_the_same
 from pipeline.scan import ScanContext, Scanner, build_scan_context, disabled_languages, repo_scan_context
 from pipeline.ts_file_walker import reads_its_own
 
@@ -165,7 +167,8 @@ def compare(
 ) -> Compared:
     """Whether the stored graph already is what a build would produce: same commit(s), same inputs, same files.
     ``left``: for a question, which has not to wait for all that a build does. It gets the files that changed and are left to the next
-    build (:func:`without_what_is_left`), and the Python files that cannot be read now, with what the answer says of each. Nor does a question wait again for a type checker that gave no answer twice in a row, until
+    build (:func:`without_what_is_left`), the settings that say what they said, and the Python files that cannot be read now, with what the
+    answer says of each. Nor does a question wait again for a type checker that gave no answer twice in a row, until
     something changes.
 
     Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
@@ -195,12 +198,38 @@ def compare(
         counts = without_what_is_left(manifest, counts, waits, left, folders, settings_that_move(repo_path, manifest, now))
     if left is not None:
         counts = without_what_cannot_be_read(manifest, db_path.parent, counts, mounts(scan, repo_path, frontend_root), left)
-    if not changed_sources(manifest.read_files, counts).is_empty or not changed_beside(manifest.read_files, counts).is_empty:
-        return Compared(current=False, now=now)
+    for changed in (changed_sources(manifest.read_files, counts), changed_beside(manifest.read_files, counts)):
+        if changed.is_empty:
+            continue
+        if waits is None or left is None or not says_what_it_said(changed, manifest, counts, repo_path, scan.scanner):
+            return Compared(current=False, now=now)
+        left |= {path: SAYS_THE_SAME + as_read(counts[path]).sha256 for path in changed.modified}
     if not manifest.ts_at_real_paths and own_typescript():  # asked last: git's list is to be as young as the files that are compared
         return other
     # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
     return Compared(head is None or waits is not None or _git_rev_parse(repo_path) == head, now)
+
+
+def says_what_it_said(changed: ChangedFileSet, manifest: BuildManifest, now: Mapping[str, FileState], root: Path, scanner: Scanner) -> bool:
+    """Whether the changed files are settings that tell the stages over the whole graph all that they told them when it was built. Nothing
+    else is another file, so these stages would do again what they did, and a question need not wait for it. The next build reads the files."""
+    stored, sources = manifest.read_files or {}, {ending for plugin in load_plugins() for ending in plugin.extensions}
+    names = functools.cache(lambda folder: names_in(scanner.files(root / folder)))
+
+    def says_it(path: str) -> bool:
+        states = [as_read(states[path]) for states in (stored, now)]
+        if any(state in (MISSING, FOLDER, UNREAD, MIXED) or suffix(with_ending(path, state.language)) in sources for state in states):
+            return False
+        if (root / path).is_symlink():  # a stage leaves some links out, whatever the text behind them says
+            return False
+        try:
+            data = (root / path).read_bytes()
+        except OSError:
+            return False
+        is_that = hashlib.sha256(data).hexdigest() == states[1].sha256  # else it was written again since it was compared
+        return is_that and says_the_same(manifest.looked_for, path, data, names)
+
+    return not (changed.added or changed.removed) and all(map(says_it, changed.modified))
 
 
 def _same_commits(repo_path: Path, frontend_root: Path | None, manifest: BuildManifest, head: str | None) -> bool:

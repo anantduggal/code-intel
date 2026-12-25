@@ -1,0 +1,2 @@
+A route of Nest has the version of its method, its controller or its app, one Endpoint for each, and the path that RouterModule.register gives its
+module, between the global prefix and the controller; with prefix_dynamic where either cannot be read.

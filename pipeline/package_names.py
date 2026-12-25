@@ -60,7 +60,7 @@ def names_declared(text: Callable[[str], str], py_paths: Iterable[str]) -> froze
     for folder in _project_dirs(py_paths):
         names.update(_setup_py(text(f"{folder}setup.py")))
         names.update(_setup_cfg(text(f"{folder}setup.cfg")))
-        names.update(_pyproject_names(_toml(text(f"{folder}pyproject.toml"))))
+        names.update(_pyproject_names(toml(text(f"{folder}pyproject.toml"))))
     return frozenset(top for name in names for top in _tops(name))
 
 
@@ -164,7 +164,7 @@ class ProjectFolders:
         """What a setting of pytest holds, from the first file that has settings for pytest: it reads no other. None: no file has any."""
         for file in ("pytest.toml", ".pytest.toml"):
             if repo_files.is_file(self._repo, at / file):
-                return _strs(table(_toml(repo_files.read_small(self._repo, at / file)), "pytest").get(name))
+                return _strs(table(toml(repo_files.read_small(self._repo, at / file)), "pytest").get(name))
         for file in ("pytest.ini", ".pytest.ini"):
             if repo_files.is_file(self._repo, at / file):
                 return _words(_ini(repo_files.read_small(self._repo, at / file)).get("pytest", name, fallback=""))
@@ -326,10 +326,10 @@ def _ini(text: str) -> configparser.ConfigParser:
 def pyproject(root: Path, project_dir: Path) -> dict[str, Any]:
     """The parsed ``pyproject.toml`` of *project_dir*; {} when it is missing, unreadable or not valid TOML. Read its
     values with ``table``: a broken file may hold any type anywhere."""
-    return _toml(repo_files.read_small(root, project_dir / "pyproject.toml"))
+    return toml(repo_files.read_small(root, project_dir / "pyproject.toml"))
 
 
-def _toml(text: str) -> dict[str, Any]:
+def toml(text: str) -> dict[str, Any]:
     try:
         return tomllib.loads(text) if text else {}
     except (ValueError, RecursionError):

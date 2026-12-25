@@ -27,6 +27,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -255,15 +256,17 @@ def runner_id(node: NodeInfo) -> str:
     return f"{node.file_path}::{node.name}"
 
 
-def _rust_target(path: str) -> str:
-    """The cargo test target a Rust test file builds into: ``--test <name>`` for tests/, else the crate's own."""
-    parts = path.split("/")
-    if "tests" in parts[:-1]:
-        i = len(parts) - 1 - parts[::-1].index("tests")
-        rest = parts[i + 1 :]
-        name = rest[0] if len(rest) > 1 else rest[0].removesuffix(".rs")  # tests/foo/main.rs or tests/foo.rs
-        return f"--test {name}"
-    return ""
+def _rust_target(path: str, crate: str, source: Source) -> str:
+    """The cargo test target a Rust test file builds into: ``--test <name>`` for tests/foo.rs and tests/foo/main.rs of its *crate*
+    (https://doc.rust-lang.org/cargo/guide/project-layout.html), else none: the crate's own code, or a module that the tests share."""
+    within = path[len(crate) + 1 :] if crate else path
+    if not source and "/tests/" in path:  # nobody knows where the crate begins
+        within = path[path.rindex("/tests/") + 1 :]
+    tests, _, rest = within.partition("/")
+    name, _, deeper = rest.partition("/")
+    if tests != "tests" or not name or (deeper and source and not source.has(path.removesuffix(deeper) + "main.rs")):
+        return ""
+    return f"--test {shlex.quote(name if deeper else name.removesuffix('.rs'))}"
 
 
 class Source:
@@ -304,14 +307,14 @@ class Source:
         return bool(self._text(path))
 
 
-def _crate_dir(path: str, source: Source) -> str:
-    """The folder of the nearest Cargo.toml above ``path`` (relative), or "" for the repository root."""
+def _folder_with(name: str, path: str, source: Source) -> str:
+    """The folder of the nearest file *name* above ``path`` (relative), or "" for the repository root."""
     if not source:
         return ""
     parts = path.split("/")[:-1]
     for i in range(len(parts), 0, -1):
         rel = "/".join(parts[:i])
-        if source.has(f"{rel}/Cargo.toml"):
+        if source.has(f"{rel}/{name}"):
             return rel
     return ""
 
@@ -319,8 +322,9 @@ def _crate_dir(path: str, source: Source) -> str:
 def run_commands(
     hits: list[SelectedTest], limit: int = 25, roots: dict[str, Path] | None = None, read_text: ReadText | None = None
 ) -> list[str]:
-    """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target). The
-    source (``roots`` or ``read_text``) tells which Rust crate a test is in, and how a JS/TS project runs its tests."""
+    """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target); of a Go or Rust file
+    that is given as a whole, its package or target. The source (``roots`` or ``read_text``) tells which Go module or Rust crate a
+    test is in, and how a JS/TS project runs its tests."""
     source = Source(roots, read_text)
     py = [h for h in hits if h.node.file_path.endswith(".py")]
     go = [h for h in hits if h.node.file_path.endswith(".go")]
@@ -332,23 +336,57 @@ def run_commands(
         files = list(dict.fromkeys(h.node.file_path for h in py))
         out.append("pytest " + " ".join(ids) if len(ids) <= limit else "pytest " + " ".join(files))
     if go:
-        by_dir: dict[str, list[str]] = {}
+        packages: dict[tuple[str, str], list[NodeInfo]] = {}
         for h in go:
-            by_dir.setdefault(os.path.dirname(h.node.file_path) or ".", []).append(h.node.name)
-        for d, names in by_dir.items():
-            names = list(dict.fromkeys(n for n in names if _GO_TEST.match(n)))
-            pattern = "^(" + "|".join(names) + ")$" if names else "."
-            out.append(f"go test ./{d} -run '{pattern}'" if d != "." else f"go test . -run '{pattern}'")
+            module = _folder_with("go.mod", h.node.file_path, source)
+            packages.setdefault((module, os.path.dirname(h.node.file_path)[len(module) :].strip("/")), []).append(h.node)
+        for (module, folder), tests in packages.items():
+            cmd = f"go test {shlex.quote(f'./{folder}') if folder else '.'}"
+            names = list(dict.fromkeys(t.name for t in tests if _GO_TEST.match(t.name)))
+            # -run chooses functions, and a method is a test of the suite that one of them starts
+            if names and all(t.kind == "Function" for t in tests):
+                cmd += f" -run '^({'|'.join(names)})$'"
+            out.append(f"(cd {shlex.quote(module)} && {cmd})" if module else cmd)  # go looks for the module from where it is started
     if rs:
-        groups: dict[tuple[str, str], list[str]] = {}
+        groups: dict[tuple[str, str], list[NodeInfo]] = {}
         for h in rs:
-            groups.setdefault((_crate_dir(h.node.file_path, source), _rust_target(h.node.file_path)), []).append(h.node.name)
-        for (crate, target), names in groups.items():
-            cmd = "cargo test" + (f" --manifest-path {crate}/Cargo.toml" if crate else "") + (f" {target}" if target else "")
-            out.append(cmd + " -- " + " ".join(dict.fromkeys(names)))  # libtest takes several name filters
+            crate = _folder_with("Cargo.toml", h.node.file_path, source)
+            groups.setdefault((crate, _rust_target(h.node.file_path, crate, source)), []).append(h.node)
+        for (crate, target), tests in groups.items():
+            cmd = (
+                "cargo test"
+                + (f" --manifest-path {shlex.quote(f'{crate}/Cargo.toml')}" if crate else "")
+                + (f" {target}" if target else "")
+            )
+            named = "" if any(t.kind == "File" for t in tests) else " -- " + " ".join(dict.fromkeys(t.name for t in tests))
+            out.append(cmd + named)  # libtest takes several name filters
     if js:
         out += js_runner.commands(dict.fromkeys(h.node.file_path for h in js), source)
     return out
+
+
+def commands_for_files(
+    files: list[str],
+    hits: list[SelectedTest],
+    limit: int = CLOSEST_N,
+    roots: dict[str, Path] | None = None,
+    read_text: ReadText | None = None,
+) -> tuple[list[str], list[str]]:
+    """For who lists test files: the commands that run them, each by the runner of its language, and the files in a language that has none
+    here. pytest takes the files as they are. Of the others the tests among *hits* run by name; a file whole where it has none (the diff
+    edits it), and all of them where there are more than *limit* names."""
+    python = [path for path in files if path.endswith(".py")]
+    others = [path for path in files if path.endswith((".go", ".rs", *_JS_EXTS))]
+    named = [h for h in hits if h.node.file_path in others]
+    named = named if len(named) <= limit else []
+    whole = [
+        SelectedTest(NodeInfo("", os.path.basename(path), "File", path, None, None, True), 0.0, "the file")
+        for path in others
+        if path not in {h.node.file_path for h in named}
+    ]
+    commands = [f"python -m pytest {' '.join(map(shlex.quote, python))}"] if python else []
+    commands += run_commands([*named, *whole], roots=roots, read_text=read_text)
+    return commands, [path for path in files if path not in {*python, *others}]
 
 
 # ---------------------------------------------------------------------------

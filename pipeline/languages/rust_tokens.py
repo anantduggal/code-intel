@@ -1,7 +1,8 @@
 """Names in a macro call's tokens that are no Rust as they stand (`select! { v = rx.recv() => take(v) }`): which of them are bound there.
 
 The grammar gives such a call as a bag of words. A name that its tokens bind is a variable from there on, and no function of that name:
-by `let`, by `for .. in`, by the parameters of a closure and of a function that is written there, and by what stands in front of the `=` or the `=>` of an arm.
+by `let`, by `for .. in`, by the parameters of a closure and of a function that is written there, by what stands in front of the `=` or the `=>` of
+an arm, and by a `const` or a `static` for its whole block.
 """
 
 from __future__ import annotations
@@ -27,8 +28,9 @@ def unbound_names(tree: SyntaxNode, bound: Counter[str] | None = None, *, sure: 
     a name; it is the same again behind the tree. ``sure``: also those that may be bound, by `v => ..`, which can be a key."""
     bound = Counter() if bound is None else bound
     tokens = tree.children
-    here, arm = list[str](), frozenset[str]()  # what holds to the end of the tree, and to the end of an arm or an argument
+    here, arm = _constants(tokens), frozenset[str]()  # what holds to the end of the tree, and to the end of an arm or an argument
     behind, inside = list[str](), frozenset[str]()  # of a `let`: from its `;` on; of an `if let`, a `for`: in the next `{ .. }`
+    bound.update(here)
     # of `v = go(v) => ..`: `v`, and where the `=` and the `=>` stand; between the two it is none yet
     own, asks = frozenset[str](), list[int]()
     i, begins = 1, True
@@ -87,6 +89,19 @@ def unbound_names(tree: SyntaxNode, bound: Counter[str] | None = None, *, sure: 
         i += 1
     bound.subtract(here)
     bound.subtract(arm)
+
+
+def _constants(tokens: list[SyntaxNode]) -> list[str]:
+    """The constants that a block declares, `const MAX: u8 = 1`, `static mut ON: bool = false`: in force before their line, too. The one of
+    `<const N: usize>` is a parameter."""
+    found, angles = [], 0
+    for i, token in enumerate(tokens[1:-3], 1):
+        angles = max(0, angles + {"<": 1, ">": -1, ">>": -2}.get(token.type, 0)) if token.type != ";" else 0
+        if token.type in ("const", "static") and not angles:
+            name = i + 2 if tokens[i + 1].type == "mutable_specifier" else i + 1
+            if tokens[name].type == "identifier" and tokens[name + 1].type == ":":
+                found.append(_text(tokens[name]))
+    return found
 
 
 def _parameters(given: SyntaxNode) -> frozenset[str]:

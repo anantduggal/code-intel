@@ -198,6 +198,6 @@ def test_a_text_is_left_out_only_if_it_has_no_path(before: str) -> None:
     for parts in itertools.product(signs, repeat=5):
         text = before + "".join(parts)
         all_of_them = [m.span() for form in (settings_paths._WITH_COLON, settings_paths._WITH_DOT) for m in form.finditer(text)]
-        assert [m.span() for m in settings_paths._paths(text)] == all_of_them, text
+        assert [m.span() for m in settings_paths._found(text)] == all_of_them, text
         found += bool(all_of_them)
     assert found > 500
