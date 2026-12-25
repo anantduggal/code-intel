@@ -18,6 +18,7 @@ _MACROS = frozenset({"defineProps", "withDefaults"})  # Vue has them in ``<scrip
 _SAME = frozenset({"reactive", "shallowReactive", "readonly", "shallowReadonly", "toRaw", "markRaw"})
 _OPENS = frozenset({"unref", "toValue"})
 _STORES = frozenset({"writable", "readable"})
+PACKAGES = _VUE | {"svelte/store"}  # of which this module knows what some functions give
 _RUNES = frozenset({"$state", "$state.raw", "$state.snapshot", "$derived", "$bindable"})
 _NAMES = _MACROS | _BOXES | _SAME | _OPENS | _STORES | _RUNES | {"computed", "derived", "$derived.by"}
 

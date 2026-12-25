@@ -1,6 +1,7 @@
 """What a package loads from a path that the project gives it is used, though no code of the project calls it (pipeline/handed_over.py)."""
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -159,7 +160,9 @@ def _graph(tmp_path: Path, files: dict[str, str]) -> KnowledgeGraph:
 def _said(graph: KnowledgeGraph) -> dict[str, str]:
     kinds = (NodeKind.CLASS, NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CONSTANT)
     listed = [n for n in graph.iter_nodes() if n.kind in kinds and (n.metadata or {}).get("dead_status") in ("dead", "suspected")]
-    return {n.id.split(":", 1)[1].rsplit(":", 1)[0] + "@" + n.file_path: (n.metadata or {}).get("dead_detail", "") for n in listed}
+    # That no code imports the file, or nobody takes its default, says that no package here is given it either. For these tests that is the same
+    details = {n.id: re.sub("^(file_not_imported|offered)$", "confirmed", (n.metadata or {}).get("dead_detail", "")) for n in listed}
+    return {n.id.split(":", 1)[1].rsplit(":", 1)[0] + "@" + n.file_path: details[n.id] for n in listed}
 
 
 LONELY = {"lonely@lib/other.ts": "confirmed", "down@lib/other.ts": "confirmed"}

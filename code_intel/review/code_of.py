@@ -1,0 +1,436 @@
+"""The code of what a reviewer names: the answers of ``context`` and ``callers`` (:mod:`code_intel.review.graph_tools`).
+
+A model that reads a pull request without the repository says "I cannot tell" when the function that decides is not in front of it, though
+that stands one or two steps away in the graph. It can name what it lacks; one call then has to give it. So ``context`` answers with the whole
+code of the name, and with a line for each thing that it uses and that uses it, nearest first, and ``callers`` with the text of each use, a
+call or another. A name that is no symbol (a field, a key, a column) gets the lines where it stands. What did not fit is said by name."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+from code_intel.advanced.budget import estimate_tokens
+from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType
+from code_intel.graph import places_of
+from code_intel.models import Node
+from code_intel.review.checks import Index, is_test_path, own_span, qual_of, span
+from code_intel.review.drift import words
+from code_intel.review.graph_tools import ROOM_TOKENS, beside, capped, linked, resolve, where
+from code_intel.review.reach import Reached, walk
+from code_intel.review.sources import WORKTREE
+from code_intel.review.word_search import files_meant, lines_with, places_matching
+
+OWN_TOKENS = 4_000  # of the code of the symbol itself, which is shown whole where it is no longer than that
+MOST_AROUND = 30  # lines
+#: How a link uses its target, in words. A component is rendered and a function handed on: who uses it does not call it.
+USES = {
+    "CALLS": "calls it",
+    "RENDERS": "renders it",
+    "USES_HOOK": "uses it",
+    "REFERENCES": "hands it on or reads it",
+    "ROUTES_TO": "routes to it",
+    "CALLS_ENDPOINT": "calls its address",
+    "EXTENDS": "extends it",
+    "IMPLEMENTS": "implements it",
+    "USES_TYPE": "names it as a type",
+    "READS": "reads it",
+    "WRITES": "sets it",
+}
+_AROUND = tuple(map(EdgeType, USES))
+_RUNS = {USES[str(kind)] for kind in RUNS}  # who does one of these is a caller, as for the rest of the review
+
+
+def no_symbol(ix: Index, symbol: str, side: str) -> str:
+    """What *symbol* is, if no function, class or constant of the graph: a model also asks for fields, columns and keys. The lines where the
+    name stands, each with the function around it; and for ``Owner.member`` with a known owner, where the owner is."""
+    name = re.sub(r"\W+$", "", re.split(r"::|[.:#/]", symbol.strip().rstrip("()"))[-1])
+    owner = symbol.strip()[: symbol.strip().rfind(name)].rstrip(".:") if name else ""
+    ids = ix.names.find(owner)[0] if owner and ix.names.file(owner) is None else []
+    held = f" `{owner}` is {where(ix, ids[0])}, and it defines no symbol named `{name}`." if len(ids) == 1 else ""
+    others = ix.names.defined(name) if name != symbol.strip() else []
+    if others:  # never one of them in silence: `json.loads` is not the project's own `loads`
+        shown = ", ".join(where(ix, i) for i in others[:8]) + (f" and {len(others) - 8} more" if others[8:] else "")
+        held += f" `{name}` is defined as {shown}: if that is what you mean, ask by its id."
+    new = " A symbol new in this change has no history before it." if side == "base" else ""
+    head = f"No symbol named `{symbol}` in the change's {side}.{held}{new}"
+    found = _lines_with(ix, name)
+    if not found:
+        return f"{head} The name stands in no line of the project."
+    given = ((path, line) for path, line, text in found if re.search(_DEFINES.format(name=re.escape(name)), text))
+    defined = [(path, line) for path, line in given if line <= len(ix.snap.lines(path))][:3]  # none of a file that this side does not hold
+    head += "".join(f"\n{_statement(ix, path, line)}" for path, line in defined) + ("\n" if defined else " ")
+    said = f"`{name}` stands in {len(found)} lines (a field, key, column, setting or text)"
+    begins = {(path, line): _word_at(text, name) for path, line, text in found}
+    return head + "\n".join(_spread(ix, found, said, begins.get, most=60, chars=8_000, narrow="search(the name, a file) shows them"))
+
+
+#: A line that gives a name its value: ``export const X = z.object({``, ``LIMIT: int = 5``, ``static X: &str = ..``.
+_DEFINES = r"^\s*(?:(?:export|default|pub|public|private|const|let|var|static|final|type|val)\s+)*{name}\s*(?::[^=]*)?=(?!=)"
+_MOST_OF_A_VALUE = 80  # lines
+
+
+def _statement(ix: Index, path: str, line: int) -> str:
+    """What begins at this *line* and goes on, by its indentation, until something else does; a text of several lines, to its end."""
+    lines = ix.snap.lines(path)
+
+    def deep(text: str) -> int:
+        return len(text) - len(text.lstrip())
+
+    base, end = deep(lines[line - 1]), line
+    quote = next((q for q in ('"""', "'''", "`") if lines[line - 1].count(q) % 2), "")
+    for n, text in enumerate(lines[line:], line + 1):
+        if quote:
+            end, quote = n, "" if quote in text else quote
+            continue
+        if text.strip() and deep(text) <= base and text.strip()[0] not in ")]}":
+            break
+        end = n if text.strip() else end
+    last = min(end, line + _MOST_OF_A_VALUE - 1)
+    more = f'\n      … {end - last} more lines: ask context("{path}:{last + 1}-{end}")' if last < end else ""
+    return f"It is given its value at {path}:{line}-{last}\n" + "\n".join(_numbered(ix, path, line, last)) + more
+
+
+_LONGEST_LINE = 1_000  # characters
+
+
+def _numbered(ix: Index, path: str, first: int, last: int) -> list[str]:
+    """These lines of a file, each with its number. What is left out of a long one, minified code or data, is said."""
+
+    def shown(line: str) -> str:
+        return line if len(line) <= _LONGEST_LINE else f"{line[:_LONGEST_LINE]} … {len(line) - _LONGEST_LINE} more characters of this line"
+
+    return [f"{n:>5} | {shown(line.rstrip())}" for n, line in enumerate(ix.snap.lines(path)[first - 1 : last], first)]
+
+
+def _inside(ix: Index, path: str, line: int) -> str:
+    around = [n for n in ix.by_file.get(path, []) if span(n)[0] <= line <= span(n)[1]]
+    return f"   [in {min(around, key=lambda n: span(n)[1] - span(n)[0]).name}]" if around else ""
+
+
+#: ``shop/cart.py``, ``shop/cart.py:12``, ``shop/cart.py:12-40``, ``shop/cart.py:12:5`` with a column
+_PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
+
+
+def callers(ix: Index, symbol: str, *, of: int = 1) -> str:
+    """Who uses *symbol*, each with its file and the text of each place: who calls it, then every other kind of use, and says which; those that
+    only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer."""
+    sid, why = resolve(ix, symbol)
+    if sid is None:
+        return why
+    node = ix.nodes[sid]
+    named = _lines_with(ix, node.name)
+    uses, may, imports = _uses(ix, sid, named)
+    calls = {who for who, at in uses.items() if any(how & _RUNS for how in at.values())}
+    rows: list[tuple[str, list[str]]] = []  # who, and what is shown of it
+    for who in sorted(uses, key=lambda n: (n not in calls, ix.is_test(ix.nodes.get(n)), ix.file_of(n), n)):
+        how = sorted(set().union(*uses[who].values()))
+        lines = [row for line in sorted(uses[who]) if line for row in _numbered(ix, ix.file_of(who), line, line)]
+        rows.append((who, [where(ix, who) + (f"  {', '.join(how)}" if how != ["calls it"] else ""), *lines]))
+    for who in sorted(may, key=lambda n: (ix.file_of(n), n)):
+        lines = [row for line in sorted(may[who]) for row in _numbered(ix, ix.file_of(who), line, line)]
+        rows.append((who, [f"{where(ix, who)} may call it: nothing says what its value is", *lines]))
+    others = len(uses) - len(calls)
+    head = (
+        f"{where(ix, sid)}: {len(calls)} callers"
+        + (f", {others} that use it otherwise" if others else "")
+        + (f", {len(may)} that may call it" if may else "")
+    )
+    first, last = span(node)
+    shown = {(ix.file_of(who), line) for found in (uses, may) for who, at in found.items() for line in at} | imports
+    left = [
+        (p, n, s) for p, n, s in named if (p, n) not in shown and not (p == node.file_path and first <= n <= last) and not _IMPORT.match(s)
+    ]
+    return "\n".join([head, *_as_many(ix, rows, of), *_without_a_link(ix, left, node.name)]) + beside(why)
+
+
+def _uses(
+    ix: Index, sid: str, named: list[tuple[str, int, str]]
+) -> tuple[Mapping[str, Mapping[int, set[str]]], Mapping[str, set[int]], set[tuple[str, int]]]:
+    """Who uses it -> line -> how; who only may call it -> lines; and the lines that import it. An edge without a place, to a base class or
+    a type, is at the lines of its user that have the name (*named*: all such lines)."""
+    uses: defaultdict[str, defaultdict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+    imports: set[tuple[str, int]] = set()
+    nowhere: list[tuple[str, str]] = []
+    for link in ix.used_by(sid):
+        at, how = [place[0] for place in places_of(link.metadata)], USES.get(str(link.type))
+        if link.type == EdgeType.IMPORTS:
+            imports.update((ix.file_of(link.source_id), line) for line in at)
+        elif how and link.source_id != sid:
+            for line in at:
+                uses[link.source_id][line].add(how)
+            if not at:
+                nowhere.append((link.source_id, how))
+    for who, how in nowhere:
+        user = ix.nodes[who]
+        first, last = span(user)
+        at = [n for path, n, _ in named if path == user.file_path and first <= n <= last and n not in uses[who]]
+        for line in at[:1] if how in (USES["EXTENDS"], USES["IMPLEMENTS"]) else at or [0]:
+            uses[who][line].add(how)
+        if not uses[who]:
+            uses[who][first].add(how)
+    may: defaultdict[str, set[int]] = defaultdict(set)
+    for link in ix.may_call.get(sid, ()):
+        at = {place[0] for place in places_of(link.metadata)} - set(uses.get(link.source_id, ()))
+        if link.source_id != sid and (at or link.source_id not in uses):
+            may[link.source_id] |= at
+    return uses, may, imports
+
+
+_MOST_USERS, _MOST_CHARS = 80, 12_000
+_MOST_NAMED = 20  # lines that have a name and no link
+
+
+def _as_many(ix: Index, rows: list[tuple[str, list[str]]], of: int) -> list[str]:
+    """The *rows* that fit; of the rest, how many there are in which file."""
+    out: list[str] = []
+    for n, (_, lines) in enumerate(rows):
+        if n >= _MOST_USERS // of or sum(map(len, out)) + sum(map(len, lines)) > _MOST_CHARS // of:
+            left = Counter(ix.file_of(who) for who, _ in rows[n:]).most_common()
+            files = ", ".join(f"{path} ({k})" for path, k in left[:20]) + (f" and {len(left) - 20} more files" if left[20:] else "")
+            return [*out, f"... {len(rows) - n} more, by file: {files}. search(the name, that file) gives their lines"]
+        out += lines
+    return out
+
+
+def _without_a_link(ix: Index, found: list[tuple[str, int, str]], name: str) -> list[str]:
+    """The lines that have the name and are of no edge."""
+    head = f"Its name stands in {len(found)} more lines that the graph has no link for (another thing of that name, or a text)"
+    begins = {(path, line): _word_at(text, name) for path, line, text in found}
+    return (
+        _spread(ix, found, head, begins.get, most=_MOST_NAMED, chars=4_000, narrow="search(the name, a file) shows them") if found else []
+    )
+
+
+#: A line that brings a name in, or passes it on, and does nothing else with it.
+_IMPORT = re.compile(r"\s*(?:(?:from|import|use|pub use)\b|export\s+(?:type\s+)?[{*])")
+
+
+def _where_git_looks(ix: Index) -> tuple[Path, str | None]:
+    snap = ix.snap
+    if snap.repo is not None:
+        return snap.repo, snap.sha
+    return snap.home, snap.sha if snap.sha == WORKTREE else None  # the copy that was built from can be gone, the folder itself stays
+
+
+def _lines_with(ix: Index, name: str) -> list[tuple[str, int, str]]:
+    """Each line of this side that has the *name* as a word; tests last."""
+    folder, at = _where_git_looks(ix)
+    found = lines_with(folder, at, [name]) if re.fullmatch(r"[\w$-]+", name) else []
+    return sorted(found, key=lambda row: (is_test_path(row[0]), row[0], row[1]))
+
+
+_MOST_MATCHES = 20_000  # lines: of more only the files are told
+
+
+def search(ix: Index, pattern: str, path: str = "") -> str:
+    """Each line of the project that matches a regular expression, with the function around it; code before tests."""
+    if not pattern:
+        return "Give a pattern: something that stands in the line."
+    if path.startswith((":", "/")) or ".." in path.split("/"):
+        return f"{path!r} is no folder and no pattern in here."
+    try:
+        meant = files_meant(path, ix.snap.files)
+    except ValueError as exc:
+        return str(exc)
+    if not meant:
+        return f"No file of the project is at {path!r}."
+    try:
+        named = meant if len(meant) < len(ix.snap.files) else ()
+        counts, found = places_matching(*_where_git_looks(ix), pattern, named, most=_MOST_MATCHES)
+    except (RuntimeError, ValueError) as exc:
+        return f"git cannot look for that: {exc}"
+    if not counts:
+        return f"Nothing matches in {path}." if path else "Nothing matches."
+    if not found:
+        files = [f"{name} ({many})" for name, many in sorted(counts.items(), key=lambda row: (is_test_path(row[0]), -row[1], row[0]))]
+        return f"{sum(counts.values())} lines match, in {len(files)} files: too many to show, narrow the pattern: {', '.join(files[:40])}{' ...' if files[40:] else ''}"
+    begins = {(name, line): first for name, line, first, _ in found}
+    rows = [(name, line, text) for name, line, _, text in found]
+    head = f"{len(rows)} lines match"
+    return "\n".join(_spread(ix, rows, head, begins.get, most=60, chars=8_000, narrow="name a folder, or narrow the pattern"))
+
+
+def _spread(
+    ix: Index,
+    found: list[tuple[str, int, str]],
+    head: str,
+    begins: Callable[[tuple[str, int]], int | None],
+    *,
+    most: int,
+    chars: int,
+    narrow: str,
+) -> list[str]:
+    """Which files the lines stand in and how many in each (the first 40), then lines of as many files as there is room for, as many of each: of a
+    pattern that one file has eighty times a reader needs the other files. Code before tests. *head*: what the lines have in common. *begins*: at
+    which character of a line that is, to show it where the line is cut."""
+    is_test = {path: is_test_path(path) for path in {row[0] for row in found}}
+    by_file: defaultdict[str, list[tuple[int, str]]] = defaultdict(list)
+    for path, line, text in sorted(found, key=lambda row: (is_test[row[0]], row[0], row[1])):
+        by_file[path].append((line, text))
+    counts = [f"{path} ({len(rows)})" for path, rows in by_file.items()]
+    out = [f"{head}, in {len(by_file)} files: {', '.join(counts[:40])}{' ...' if counts[40:] else ''}"]
+    each = most if len(found) <= most else max(1, most // len(by_file))
+    size = count = 0
+    for path, rows in by_file.items():
+        for line, text in rows[:each]:
+            if count >= most or size > chars:
+                break
+            piece = _piece(text, begins((path, line)) or 0)
+            out.append(f"  ({path}:{line})  {piece}{_inside(ix, path, line)}")  # looked up for a line that is shown alone
+            size, count = size + len(out[-1]), count + 1
+    return [*out, f"... {len(found) - count} more lines in these files: {narrow}"] if count < len(found) else out
+
+
+_PIECE = 240  # characters of a line
+
+
+def _word_at(line: str, name: str) -> int:
+    """Where a name begins in a line, and not where a longer one has it inside."""
+    found = re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", line)
+    return found.start() if found else 0
+
+
+def _piece(line: str, at: int) -> str:
+    """A line without its indentation; of a long one, minified code or data, the part around character *at*, and how much is left out on either side."""
+    bare = line.strip()
+    if len(bare) <= _PIECE:
+        return bare
+    first = max(0, min(at - (len(line) - len(line.lstrip())) - _PIECE // 4, len(bare) - _PIECE))
+    after = len(bare) - first - _PIECE
+    before = f"({first} more characters) … " if first else ""
+    return before + bare[first : first + _PIECE] + (f" … ({after} more characters)" if after else "")
+
+
+def context(ix: Index, symbol: str, include: list[str] | None = None, *, of: int = 1) -> str:
+    """The whole code of *symbol*; then a line for each thing around it, nearest first: what it uses (two steps) with how that begins, and who
+    uses it (one) with the text of the use; its tests, parents and subclasses. What a reader needs of these it asks for by name: with their code
+    in front an answer is four times as long and gives no piece sooner. A file, a place (``path:first-last``) and a name that is no symbol have
+    an answer, too. *include* is accepted for the server's signature; everything is shown. *of*: so many names share
+    the room of one answer."""
+    del include
+    asked = symbol.strip()
+    if (place := _PLACE.fullmatch(asked)) and len(paths := ix.names.files(place[1])) > 1:
+        return capped(paths, f"{len(paths)} files are called {place[1]}; ask again with one of them:", most=40)
+    if place and (path := ix.names.file(place[1])):
+        return _place(ix, path, int(place[2] or 0), int(place[3] or place[2] or 0), of)
+    if len(asked.split()) > 1 and ix.names.find(asked) == ([], ""):
+        return _by_words(ix, asked, of)
+    sid, why = resolve(ix, asked)
+    return why if sid is None else _of(ix, sid, of) + beside(why)
+
+
+def _room(of: int) -> int:
+    """The tokens for the code of one name of so many."""
+    return min(OWN_TOKENS, ROOM_TOKENS // of)
+
+
+def _of(ix: Index, sid: str, of: int) -> str:
+    node = ix.nodes[sid]
+    first, last = own_span(node, ix.snap)
+    own = _as_far(_numbered(ix, node.file_path, first, last), _room(of))
+    end = first + len(own) - 1
+    out = [f"{where(ix, sid)}, the code at {node.file_path}:{first}-{end}", *own]
+    out += [f'      … {last - end} more lines: ask context("{node.file_path}:{end + 1}-{last}")'] if own and end < last else []
+    near = [one for one in walk(ix, {sid}, edges=_AROUND, kinds=DEFINITION_KINDS) if not _is_inside(ix, one.sid, node)]
+    around = sorted(near, key=lambda r: (r.hop, r.direction == "caller", _size(ix, r.sid), r.sid))
+    most = MOST_AROUND if of == 1 else MOST_AROUND // 3
+    if around:
+        out += ["", f"AROUND IT, nearest first ({len(around)}); context(name) gives the code of each, callers(name) who uses it:"]
+        out += [_line_of(ix, one) for one in around[:most]]
+        out += (
+            [f'  ... {len(around) - most} more; callers("{node.file_path}:{qual_of(sid)}") has those that use it'] if around[most:] else []
+        )
+    for label, direction, types in (
+        ("subclasses", "in", ("EXTENDS", "IMPLEMENTS")),
+        ("parents", "out", ("EXTENDS",)),
+        ("tests that call it", "in", ("CALLS",)),
+    ):
+        ends = [n for n, _ in linked(ix, sid, direction, types) if ix.is_test(ix.nodes.get(n)) == (label == "tests that call it")]
+        if ends:
+            out += [f"{label} ({len(ends)}):", *(f"  {where(ix, n)}" for n in ends[:5])] + (
+                [f"  ... {len(ends) - 5} more"] if ends[5:] else []
+            )
+    return "\n".join(out)
+
+
+def _size(ix: Index, sid: str) -> int:
+    first, last = span(ix.nodes[sid])
+    return last - first
+
+
+def _is_inside(ix: Index, sid: str, around: Node) -> bool:
+    node = ix.nodes[sid]
+    return node.file_path == around.file_path and span(around)[0] <= span(node)[0] <= span(around)[1]
+
+
+def _line_of(ix: Index, one: Reached) -> str:
+    """One thing around the symbol, with the line that says most: how a user uses it, how something used begins."""
+    node, far = ix.nodes[one.sid], f", through `{qual_of(one.via)}`" if one.hop > 1 else ""
+    links = [e for e in ix.used_by(one.via) if e.source_id == one.sid and str(e.type) in USES]
+    at = [place[0] for e in links for place in places_of(e.metadata)][:2] if one.direction == "caller" else []
+    at = at or [node.start_line or 0]  # a base class and a type have no place: how the user begins names them
+    said = "  //  ".join(
+        filter(None, (ix.snap.lines(node.file_path)[n - 1].strip()[:140] for n in at if 0 < n <= len(ix.snap.lines(node.file_path))))
+    )
+    kind = "used by" if one.direction == "caller" else "uses"
+    others = f", {n} others use it" if one.direction == "callee" and (n := len(users(ix, one.sid) - {one.via})) else ""
+    return f"  {kind} {where(ix, one.sid)}{far}{others}: {said}"
+
+
+def users(ix: Index, sid: str) -> set[str]:
+    """Who uses it, tests apart."""
+    found = {e.source_id for e in ix.used_by(sid) if str(e.type) in USES} - {sid}
+    return {n for n in found if not ix.is_test(ix.nodes.get(n))}
+
+
+def _by_words(ix: Index, said: str, of: int) -> str:
+    """The functions and classes whose name and file have most of the words, the rare words first, and the code of the first."""
+    asked = [word for word in words(said) if len(word) > 2]
+    has = {n.id: (set(words(qual_of(n.id))), set(words(n.file_path))) for n in ix.symbols.values() if not ix.is_test(n)}
+    common = Counter(word for word in asked for name, path in has.values() if _is_among(word, name | path))
+    score = {
+        sid: sum(
+            (2 if _is_among(word, name) else 1) * math.log(1 + len(has) / common[word]) for word in asked if _is_among(word, name | path)
+        )
+        for sid, (name, path) in has.items()
+    }
+    best = sorted((sid for sid in score if score[sid] > 0), key=lambda sid: (-score[sid], sid))[:8]
+    if not best:
+        return f"No function or class has a word of `{said}` in its name or path."
+    named = "\n".join(f"  {where(ix, sid)}" for sid in best)
+    return f"The names nearest to `{said}`; ask context for another one by its id:\n{named}\n\nThe first of them:\n{_of(ix, best[0], of)}"
+
+
+def _is_among(word: str, others: set[str]) -> bool:
+    """``event`` is among ``events``: one begins with the other, four letters at least."""
+    return word in others or any(min(len(word), len(o)) >= 4 and (word.startswith(o) or o.startswith(word)) for o in others)
+
+
+def _place(ix: Index, path: str, first: int, last: int, of: int) -> str:
+    """The lines of a file, or without any what is in it."""
+    if not first:
+        rows = [
+            f"  {n.name} ({n.kind})  ({path}:{n.start_line}-{n.end_line})"
+            for n in sorted(ix.by_file.get(path, []), key=lambda n: n.start_line or 0)
+        ]
+        return capped(rows, f"{path}, {len(ix.snap.lines(path))} lines, holds:", most=120, chars=8_000)
+    rows = _as_far(_numbered(ix, path, first, last), _room(of))
+    if not rows:
+        return f"{path} has {len(ix.snap.lines(path))} lines."
+    end = first + len(rows) - 1
+    more = f'\n      … ask context("{path}:{end + 1}-{last}")' if end < min(last, len(ix.snap.lines(path))) else ""
+    return f"The lines at {path}:{first}-{end}\n" + "\n".join(rows) + more
+
+
+def _as_far(rows: list[str], tokens: int) -> list[str]:
+    """As many of the first *rows* as fit."""
+    used = 0
+    for n, row in enumerate(rows):
+        used += estimate_tokens(row + "\n")
+        if n and used > tokens:
+            return rows[:n]
+    return rows

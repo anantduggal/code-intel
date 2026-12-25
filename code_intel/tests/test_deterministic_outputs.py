@@ -177,15 +177,16 @@ def _answers(adapter: GraphStore) -> dict[str, str]:
     }
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3])
-def test_answers_do_not_depend_on_storage_order(tmp_path, seed):
-    base, other = _build(tmp_path, 0), _build(tmp_path, seed)
-    try:
-        a, b = _answers(base), _answers(other)
-        assert [name for name in a if a[name] != b[name]] == []
-    finally:
-        base.close()
-        other.close()
+def test_answers_do_not_depend_on_storage_order(tmp_path):
+    answers = []
+    for seed in range(4):
+        adapter = _build(tmp_path, seed)
+        try:
+            answers.append(_answers(adapter))
+        finally:
+            adapter.close()
+    first, *others = answers
+    assert {name for other in others for name in first if first[name] != other[name]} == set()
 
 
 def test_tests_to_run_are_nearest_first(tmp_path):

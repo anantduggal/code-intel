@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from code_intel.review.describe import Ancestry
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
+    from code_intel.review.names import Names
     from code_intel.review.removed_uses import Verdict, _Head
     from pipeline.languages.go_surface import Surface
 
@@ -57,7 +58,15 @@ SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, No
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
 #: The other edges by which code uses code: it renders a component, uses a hook, hands a function on, asks an address, routes to a handler.
 #: They stand apart from :data:`REF_EDGES`, which the checks walk; :meth:`Index.used_by` gives both.
-OTHER_USES = (EdgeType.RENDERS, EdgeType.USES_HOOK, EdgeType.REFERENCES, EdgeType.CALLS_ENDPOINT, EdgeType.ROUTES_TO)
+OTHER_USES = (
+    EdgeType.RENDERS,
+    EdgeType.USES_HOOK,
+    EdgeType.REFERENCES,
+    EdgeType.CALLS_ENDPOINT,
+    EdgeType.ROUTES_TO,
+    EdgeType.READS,
+    EdgeType.WRITES,
+)
 #: What a change reaches: along these a break can travel.
 REACHES = (*REF_EDGES, EdgeType.RENDERS, EdgeType.USES_HOOK)
 # A hub is a function whose change reaches more call sites than most in ITS OWN repository (hub_threshold): its
@@ -106,6 +115,12 @@ def entry_point(ix: Index, sid: str) -> str:
 def qual_of(node_id: str) -> str:
     parts = node_id.rsplit(":", 2)
     return parts[1] if len(parts) == 3 else node_id
+
+
+def is_named(node_id: str, name: str) -> bool:
+    """Whether *name*, with or without its owners, names the node: ``Cart.total`` is ``shop.Cart.total``, and never
+    ``WishCart.total``, which only ends with the same letters."""
+    return f".{qual_of(node_id)}".endswith(f".{name}")
 
 
 def class_id_of(method: Node) -> str | None:
@@ -173,6 +188,13 @@ class Index:
                 if e.type == EdgeType.ROUTES_TO:
                     ix.routes[e.target_id].append(ix.nodes[e.source_id])
         return ix
+
+    @cached_property
+    def names(self) -> Names:
+        """What finds a definition by the name that somebody writes."""
+        from code_intel.review.names import Names  # the server's modules, which no check needs
+
+        return Names(self)
 
     def used_by(self, sid: str) -> list[Edge]:
         """Every edge to *sid*, a component that is rendered and a function that is handed on, too."""
@@ -1078,10 +1100,12 @@ class _Names:
         language, lines = self._does[path]
         if lines is None or line not in lines:
             return True
-        a_variable = {Does.BOUND, Does.NOTED}
-        if self._gone.kind == NodeKind.METHOD and language in ONLY_BEHIND:
-            a_variable.add(Does.READ)
-        return not lines[line] <= a_variable
+        another = {Does.BOUND, Does.NOTED, Does.FIELD}
+        if self._gone.kind != NodeKind.METHOD:
+            another.add(Does.CALLED)
+        elif language in ONLY_BEHIND:
+            another.add(Does.READ)
+        return not lines[line] <= another
 
 
 def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:

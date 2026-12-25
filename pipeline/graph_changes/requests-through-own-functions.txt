@@ -1,0 +1,2 @@
+A call of a function of the project that sends a request with what it is given is an APICall of its own, with ``through``, and leads to the
+route. A file says in ``sends`` which of its functions send a request with a parameter in it, who calls such a function, and with what.

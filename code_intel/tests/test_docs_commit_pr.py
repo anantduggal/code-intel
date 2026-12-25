@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTION = ROOT / ".github" / "actions" / "code-intel-pr" / "action.yml"
@@ -25,7 +26,7 @@ _GIT = {
     "GIT_AUTHOR_EMAIL": "dana@example.com",
     "GIT_COMMITTER_NAME": "Dana Shop",
     "GIT_COMMITTER_EMAIL": "dana@example.com",
-    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 

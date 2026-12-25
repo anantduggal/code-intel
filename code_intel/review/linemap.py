@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from code_intel.review.snapshot import OWN_DIR, WORKTREE, diff_of_open_files, git, working_files
-from code_intel.review.sources import WorkingFiles, read_listed
+from code_intel.review.sources import WorkingFiles, as_lines, read_listed
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -113,7 +113,7 @@ def parse_unified(text: str, base: str = "", head: str = "") -> Diff:
     cur: FileDiff | None = None
     hunk: Hunk | None = None
     old_no = new_no = 0
-    for raw in text.splitlines():
+    for raw in as_lines(text):
         if raw.startswith("diff --git "):
             cur = FileDiff(old_path=None, new_path=None)
             diff.files.append(cur)
@@ -177,7 +177,7 @@ def git_diff(repo: Path, base_sha: str, head: str) -> Diff:
         files = working_files(repo) if new else WorkingFiles(())
         for rel in new:
             data = read_listed(repo, rel, files)  # None: unreadable, or behind a link not to follow; it is named, not shown
-            lines = data.decode("utf-8", errors="replace").splitlines() if data is not None else []
+            lines = as_lines(data.decode("utf-8", errors="replace")) if data is not None else []
             h = Hunk(0, 0, 1, len(lines), added={i + 1: t for i, t in enumerate(lines)})
             diff.files.append(FileDiff(None, rel, [h]))
     return diff
@@ -222,8 +222,8 @@ def diff_texts(files: dict[str, tuple[str | None, str | None]]) -> Diff:
 
     chunks: list[str] = []
     for path, (old, new) in sorted(files.items()):
-        a = [] if old is None else old.splitlines()
-        b = [] if new is None else new.splitlines()
+        a = [] if old is None else as_lines(old)
+        b = [] if new is None else as_lines(new)
         chunks.append(f"diff --git a/{path} b/{path}")
         if old is None:
             chunks.append("new file mode 100644")

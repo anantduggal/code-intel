@@ -203,17 +203,16 @@ def test_a_cache_of_another_form_is_built_anew(git_repo, tmp_path, other):
 
 
 def test_the_folder_is_written_when_somebody_asks_for_it(git_repo, tmp_path, written):
-    repo, base, _head = _project(git_repo, "python", {".gitattributes": "shop/api.py export-ignore\n"})
+    repo, base, _head = _project(git_repo, "python")
     with SnapshotBuilder(repo.path, cache_dir=tmp_path / "cache") as builder:
         fresh = builder.at(base)
     written.clear()
     with SnapshotBuilder(repo.path, cache_dir=tmp_path / "cache") as builder:
         kept = builder.at(base)
         assert not kept.root.exists() and not written
-        assert kept.files == fresh.files and "shop/api.py" not in kept.files
+        assert kept.files == fresh.files
         assert parsed_languages(kept) == parsed_languages(fresh) and "python" in parsed_languages(kept)
         assert kept.lines("shop/cart.py") == PROJECTS["python"][0]["shop/cart.py"].splitlines()
-        assert kept.lines("shop/api.py") == []
         assert (laid_out(kept) / "shop/cart.py").read_text() == PROJECTS["python"][0]["shop/cart.py"]
         assert laid_out(kept) == kept.root and written == [base]
     with pytest.raises(FileNotFoundError):  # the review is over: nothing is written behind it
@@ -246,9 +245,13 @@ def test_nothing_is_written_outside_whatever_the_archive_says(tmp_path, monkeypa
             tar.addfile(member, io.BytesIO(b"x"))
     (tmp_path / "archive.tar").write_bytes(data.getvalue())
     real = subprocess.Popen
+    said = ["cat", str(tmp_path / "archive.tar")]
     monkeypatch.setattr(
-        snapshot.subprocess, "Popen", lambda _argv, **more: real(["cat", str(tmp_path / "archive.tar")], **{**more, "cwd": tmp_path})
+        snapshot.subprocess,
+        "Popen",
+        lambda argv, *args, **more: real(said if "archive" in argv else argv, *args, **{**more, "cwd": tmp_path}),
     )
+    monkeypatch.setattr(snapshot, "_files_of", lambda repo, tree: set[str]())  # there is no repository
     snapshot.extract(tmp_path, "0" * 40, tmp_path / "out", links=links)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["archive.tar", "beside", "out"] and not list((tmp_path / "beside").iterdir())
     assert (tmp_path / "out/sub/h.py").read_text() == "x" and (tmp_path / "out/sub/a.py").read_text() == ""

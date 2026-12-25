@@ -36,6 +36,7 @@ from pipeline.py_variables import set_at_top, variable_node
 from pipeline.repo_files import noted
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
+from pipeline.test_paths import is_python_test
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
 
@@ -160,7 +161,7 @@ def extract_file_symbols(
     tree = cached_parse(parser or Parser(PY_LANGUAGE), source)
     if not broken and skip_reason(file_path, tree) is not None:
         return None
-    is_test = _is_test_file(file_path)
+    is_test = is_python_test(file_path)
     tests = projects.tests_of(file_path) if projects is not None and not is_test else None
     nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), is_test, tests)
     recovery = recovered(source)
@@ -176,15 +177,6 @@ def _should_skip(file_path: str) -> bool:
         if file_path.startswith(prefix):
             return True
     return False
-
-
-def _is_test_file(file_path: str) -> bool:
-    """Detect test file by path conventions."""
-    parts = file_path.split("/")
-    name = parts[-1] if parts else ""
-    if name.startswith("test_") or name.endswith("_test.py"):
-        return True
-    return any(p in ("tests", "test") for p in parts[:-1])
 
 
 def _file_to_module(file_path: str) -> str:
@@ -369,12 +361,12 @@ def _add_nested_class(
 
 
 def _extract_decorators(decorated_node: Any) -> list[str]:
-    """Extract decorator strings from a decorated_definition node."""
+    """The text of each decorator of a decorated_definition node, without a comment behind it, which the parser takes to it."""
     decorators = []
     for child in decorated_node.children:
         if child.type == "decorator":
-            text = child.text.decode("utf-8", errors="replace")
-            decorators.append(text)
+            end = next((part.start_byte for part in child.children if part.type == "comment"), child.end_byte)
+            decorators.append(child.text[: end - child.start_byte].decode("utf-8", errors="replace").rstrip())
     return decorators
 
 

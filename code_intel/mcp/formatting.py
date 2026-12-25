@@ -112,11 +112,30 @@ def stable_key(sym: dict) -> tuple:
     )
 
 
+#: Said of the files whose code no import names in every answer about dead code, since a forgotten one is worth finding: what is known, and what is not
+MAY_BE_LOADED = (
+    "As far as is known: a framework or a tool may load them by their place, a page, a computed path or an alias of a bundler may name them; "
+    "one that nothing or only a test loads is unused as a whole."
+)
+
+
+def files_not_imported_heading(count: int) -> str:
+    return f"{count} file{'s' if count != 1 else ''} whose code no import in another TS, JS, Vue or Svelte file names, tests aside"
+
+
 def field_places(entry: Mapping[str, Any], *kinds: str) -> list[str]:
     """Where a changed field (an entry of ``pr.fields.changed_fields``) is set, read or only named: the places of these *kinds*
     (``set_at``, ``read_at``, ``named_at``), or all."""
     refs = [ref for kind in kinds or ("set_at", "read_at", "named_at") for ref in entry[kind] or ()]
     return [f"{ref['file_path']}:{line}{' (possible)' if ref.get('possible') else ''}" for ref in refs for line in ref["lines"]]
+
+
+def because(row: Mapping[str, Any], names: Mapping[str, str] | None = None) -> str:
+    """Why a direct user of what changed breaks, or may not fit: ``: `price`: its return type changed``. The same reason once."""
+    said: dict[str, list[str]] = {}
+    for changed, why in row.get("because", {}).items():
+        said.setdefault(why, []).append(f"`{(names or {}).get(changed) or qualified_name_of(changed)}`")
+    return "".join(f"; {', '.join(sorted(of))}: {why}" for why, of in said.items()).replace("; ", ": ", 1)
 
 
 def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:

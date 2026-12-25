@@ -16,8 +16,14 @@ from code_intel.mcp.tools.impact import tier_limits
 
 MARKER = "<!-- code-intel:pr-report -->"
 GITHUB_LIMIT = 65_000
-TIER_LABEL = {"will_break": "will break", "likely_affected": "likely affected", "may_need_testing": "may need testing"}
-TIER_ICON = {"will_break": "🔴", "likely_affected": "🟡", "may_need_testing": "🔵"}
+TIER_LABEL = {
+    "will_break": "will break",
+    "may_not_fit": "may not fit",
+    "uses_it": "use it directly",
+    "likely_affected": "likely affected",
+    "may_need_testing": "may need testing",
+}
+TIER_ICON = {"will_break": "🔴", "may_not_fit": "🟠", "uses_it": "⚪", "likely_affected": "🟡", "may_need_testing": "🔵"}
 
 
 def _cell(text: Any) -> str:
@@ -178,19 +184,21 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     oc = r["outside_callers"]
     if not oc:
         return []
+    why = any(x["why"] for x in oc[:limit])
     rows = [
         [
             f"`{_label(x)}`",
             links.loc(x["file_path"], x["start_line"]),
             format_places(x.get("called_at", [])),
-            f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']]}",
+            f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']] if x['tier'] != 'uses_it' else 'may behave differently'}",
+            *([x["why"]] if why else []),
             ", ".join(f"`{n}`" for n in x["reaches"][:3]),
             x.get("via", ""),
         ]
         for x in oc[:limit]
     ]
     intro = ["#### Callers outside the diff", "", "Code that depends on what changed but that this pull request does not touch:", ""]
-    return _list(intro, ["caller", "where", "at", "tier", "depends on", "via"], rows, len(oc) - limit)
+    return _list(intro, ["caller", "where", "at", "tier", *(["why"] if why else []), "depends on", "via"], rows, len(oc) - limit)
 
 
 def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
@@ -278,7 +286,7 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
 def _every_dependent(r: dict[str, Any], links: _Links) -> list[str]:
     """Every dependent by tier, 50 a tier or more (``tier_limits``): the details block, the first thing dropped when the comment is too long."""
     lines = ["<details><summary>Every dependent, by tier</summary>", ""]
-    limits = tier_limits(50, len(r["tiers"]["will_break"]))
+    limits = tier_limits(50, sum(len(r["tiers"][tier]) for tier in ("will_break", "may_not_fit", "uses_it")))
     for (key, tier_label), most in zip(TIER_LABEL.items(), limits, strict=True):
         tier = r["tiers"][key]
         if tier:

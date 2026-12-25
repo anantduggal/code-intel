@@ -18,8 +18,9 @@ each call with its milliseconds (``stats.graph_tools_started``, ``graph_tool_cal
 review side keeps the ``path:line`` sites each reply showed (``graph_tool_sites``), so a citation can be checked
 against what the tools returned.
 
-Each reply is capped (:data:`MAX_LINES`, :data:`MAX_CHARS`) and says how much it left out, so one call on a hub
-cannot fill the model's context.
+A model that lacks a function to judge a place names it, and one call has to give it: ``context`` answers with the whole code, then with a
+line for each thing that it uses and that uses it, nearest first (:mod:`code_intel.review.code_of`). Every other reply is a list (:data:`MAX_LINES`,
+:data:`MAX_CHARS`). Each says what it left out and how to get it, so one call on a hub cannot fill the model's context.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ DIR_ENV = "CODE_INTEL_GRAPH_TOOLS_DIR"
 #: The longest socket path used: sun_path holds 104 bytes on macOS and 108 on Linux.
 MAX_SOCKET_PATH = 100
 #: The allowed tools, in the order the model sees them. Nothing else is served: no writes, no build, no network.
-TOOLS = ("review_context", "context", "callers", "impact", "coupling", "why")
+TOOLS = ("review_context", "context", "callers", "search", "impact", "coupling", "why")
 REACHES = (
     "CALLS",
     "IMPORTS",
@@ -63,6 +64,17 @@ REACHES = (
     "RENDERS",
     "USES_HOOK",
 )  # as checks.REACHES, which the relay does not load
+HANDED_OVER = "REFERENCES"  # as a value: in a list of steps, a table of handlers. No check counts it as a use, a reader wants to see it
+#: How long the calls of one draw get an answer, from the first one on: a reader that goes on asking ends without an answer of its own. No
+#: number of calls says that: with a project open to it a model looks up 48 things in the middle, many at once.
+ASKING_SECONDS = 300
+NO_MORE = (
+    "No more calls: the time for them is over. Decide now with what you have; where the code that decides is still missing, say which."
+)
+SOON_OVER = 45  # seconds before that, each answer says so: a model has no clock
+#: What one call can ask at once, and the room that the code of all of them has together.
+MOST_AT_ONCE = 8
+ROOM_TOKENS = 12_000
 MAX_LINES = 40
 MAX_CHARS = 4000
 MAX_DEPTH = 3
@@ -84,10 +96,19 @@ DESCRIPTIONS = {
     "review_context": "Every flag code-intel raises on this change (graph checks, contract and field changes, design "
     "drift, rules), each with its proof and the code involved, ranked. Its first page is already in your prompt; "
     "call it again for a flag's next page (flag=<id>, page=2) or a flag that did not fit.",
-    "context": "Tell me about X: where it is defined (file:line), its first lines of code, its callers and callees, "
-    "its parents and subclasses. Call it for any name in the diff you need to place.",
-    "callers": "Who calls X, with file:line, across the whole repository. Call it whenever a changed function's "
-    "signature, return value, exceptions or behaviour changed: every caller must still fit.",
+    "context": "Give me the code of X: all of it, with line numbers; then a line for each thing that it uses and for each that uses it, "
+    "nearest first. X is a function, method or class; a field, key, column or constant (then the lines "
+    'where it stands); a file (then what is in it); a place such as "shop/cart.py:120-180"; or, where you do not know the name, what it '
+    'does, in a few words ("handler of domain events"). Call it for each piece of code that '
+    "a claim hangs on and that you have not seen, before you say that you cannot tell. Ask for all that you need at once, as a list of up to "
+    f"{MOST_AT_ONCE}: one call answers them together.",
+    "callers": "Who uses X, with file:line and the text of each place, across the whole repository: calls first, then who renders it, hands "
+    "it on, extends it or names it as a type. Call it whenever a changed function's "
+    "signature, return value, exceptions or behaviour changed: every caller must still fit. X can be a list of up to "
+    f"{MOST_AT_ONCE} names.",
+    "search": "Where a text stands, in every file of the project: each line that matches a regular expression (Perl's), with the function around "
+    "it. path: only this folder, or files that match this pattern (`*.py`). Call it for what no name leads to: a table, a setting, a key, a "
+    "message, a route, a part of a name.",
     "impact": 'What a change to X reaches, by depth (max_depth up to 3). direction "callers": everything that depends '
     'on X (calls, imports, subclasses, type uses), tests marked; "callees": what X calls and what those call, with '
     'code; "both". Call it to judge how far a change spreads, up and down.',
@@ -111,16 +132,18 @@ Worked example. The diff makes `def total(items)` in shop/cart.py raise ValueErr
 #: Follows every prompt of a draw that has the tools. The prompt already carries review_context's answer
 #: (:func:`code_intel.review.llm.review_context_block`), so a draw that never calls a tool still saw code-intel.
 GRAPH_NOTE = (
-    "\n\nYou can query code-intel's graph of the change's head with its tools: review_context, context, callers, "
-    "impact (direction callers, callees or both; max_depth up to 3), coupling and why. review_context's answer for "
+    "\n\nYou can query code-intel's graph of the change's head with its tools: review_context, context, callers, search (a pattern in all files), "
+    "impact (direction callers, callees or both; max_depth up to 3), coupling and why. context gives the whole code of what you name, "
+    "and a line for each thing that it uses and that uses it. Fetch with it each function, field or place that a claim hangs on and that you have not seen: "
+    '"I cannot tell" is an answer only after that. review_context\'s answer for '
     "this change is already in this prompt: the flags code-intel raises, ranked, with their proof and code. Read it first. "
     "Call review_context again only for a flag's next page (flag=<id>, page=2) or a flag that did not fit. Confirm "
     "every claim about code outside the diff with callers, impact or context, and cite what the tool returned (its path and "
     "line) in the evidence. A claim about code outside the diff that cites no code-intel result is marked UNVERIFIED."
 )
-#: A site a reply shows: ``(path:line)``, as :func:`_where` writes it, or a range ``(path:first-last)``, as
-#: review_context writes the lines of the code it shows.
-_SITE = re.compile(r"\(([^()\s]+):(\d+)(?:-(\d+))?\)")
+#: A site a reply shows: ``(path:line)``, as :func:`where` writes it, or a range, ``(path:first-last)`` or ``at path:first-last``, as
+#: review_context and context write the lines of the code they show.
+_SITE = re.compile(r"(?:\(| at )([^()\s]+):(\d+)(?:-(\d+))?(?=\)|$)", re.MULTILINE)
 #: The most tokens review_context may spend on one reply, whatever a draw asks: its code blocks are the biggest replies.
 MAX_REVIEW_CONTEXT_TOKENS = 24_000
 
@@ -128,12 +151,12 @@ MAX_REVIEW_CONTEXT_TOKENS = 24_000
 # -- the answers (in the review process) ------------------------------------------------------------------------------
 
 
-def capped(lines: list[str], head: str = "") -> str:
-    """*head* and as many of *lines* as fit :data:`MAX_LINES` and :data:`MAX_CHARS`, then how many were left out."""
+def capped(lines: list[str], head: str = "", *, most: int = MAX_LINES, chars: int = MAX_CHARS) -> str:
+    """*head* and as many of *lines* as fit *most* and *chars*, then how many were left out."""
     out: list[str] = [head] if head else []
     size = len(head)
     for n, line in enumerate(lines):
-        if n >= MAX_LINES or size + len(line) + 1 > MAX_CHARS:
+        if n >= most or size + len(line) + 1 > chars:
             out.append(f"... {len(lines) - n} more")
             break
         out.append(line)
@@ -141,7 +164,7 @@ def capped(lines: list[str], head: str = "") -> str:
     return "\n".join(out)
 
 
-def _where(ix: Index, node_id: str) -> str:
+def where(ix: Index, node_id: str) -> str:
     node = ix.nodes.get(node_id)
     if node is None:
         return node_id
@@ -158,71 +181,33 @@ def _code(ix: Index, node_id: str, n: int = CODE_LINES) -> list[str]:
 
 
 def resolve(ix: Index, symbol: str, side: str = "head") -> tuple[str | None, str]:
-    """``(node id, "")`` for a node id, a qualified name (``Cart.total``) or a bare name that names one symbol; else
-    ``(None, why)``, with the candidates when there are several. *side* names the graph in the reply (head or base)."""
-    from code_intel.review.checks import qual_of
+    """The node id of the definition that *symbol* names, by the server's rules (:mod:`code_intel.review.names`), and what is to be said
+    beside the answer; or None and what to say in its place, with the candidates when there are several. *side* names the graph in the reply
+    (head or base)."""
+    from code_intel.review.code_of import no_symbol  # neither at the top: the relay loads this file and answers nothing itself
 
-    if symbol in ix.symbols:
-        return symbol, ""
-    found = sorted(n.id for n in ix.by_name.get(symbol.rsplit(".", 1)[-1], []) if qual_of(n.id).endswith(symbol))
+    found, said = ix.names.find(symbol.strip())
     if len(found) == 1:
-        return found[0], ""
-    if not found:
-        return None, _no_symbol(ix, symbol, side)
-    return None, capped([_where(ix, i) for i in found], f"`{symbol}` names {len(found)} symbols; ask again with one id:")
+        return found[0], said
+    if found:
+        return None, capped([where(ix, i) for i in found], f"`{symbol}` names {len(found)} symbols; ask again with one id:")
+    if files := ix.names.files(symbol.strip()):
+        return (
+            None,
+            f"`{symbol}` is a file, and no function or class: ask for something in it. context shows what that is: {', '.join(files[:20])}",
+        )
+    return None, said or no_symbol(ix, symbol, side)
 
 
-def _no_symbol(ix: Index, symbol: str, side: str) -> str:
-    """Why *symbol* names nothing. A model also asks for fields, columns and keys, which the graph does not hold;
-    told so, it searches the files for them instead of guessing. For ``Owner.member`` with a known owner, says where
-    the owner is, so the model reads it there."""
-    owner, _, member = symbol.rpartition(".")
-    oid = resolve(ix, owner, side)[0] if owner else None
-    held = f" `{owner}` is {_where(ix, oid)}, and it defines no symbol named `{member}`." if oid else ""
-    new = " A symbol new in this change has no history before it." if side == "base" else ""
-    return (
-        f"No symbol named `{symbol}` in the change's {side}.{held}{new} A field, attribute, column, key, table or "
-        "config name is not a symbol: search the files for it."
-    )
+def beside(said: str) -> str:
+    """What :func:`resolve` has to say of the name, below the answer."""
+    return f"\n\n{said}" if said else ""
 
 
-def _linked(ix: Index, sid: str, direction: str, types: tuple[str, ...]) -> list[tuple[str, str]]:
+def linked(ix: Index, sid: str, direction: str, types: tuple[str, ...]) -> list[tuple[str, str]]:
     edges = ix.used_by(sid) if direction == "in" else ix.uses(sid)
     ends = {(e.source_id if direction == "in" else e.target_id, str(e.type)) for e in edges if str(e.type) in types}
     return sorted((o for o in ends if o[0] != sid), key=lambda o: (ix.file_of(o[0]), o[0], o[1]))
-
-
-def callers(ix: Index, symbol: str) -> str:
-    """The functions that call *symbol*, with their files and lines, then those that only may call it."""
-    sid, why = resolve(ix, symbol)
-    if sid is None:
-        return why
-    rows = _linked(ix, sid, "in", RUNS)
-    may = sorted({e.source_id for e in ix.may_call.get(sid, ())} - {sid, *(n for n, _ in rows)}, key=lambda n: (ix.file_of(n), n))
-    lines = [_where(ix, n) for n, _ in rows] + [f"{_where(ix, n)} may call it: nothing says what its value is" for n in may]
-    return capped(lines, f"{_where(ix, sid)}: {len(rows)} callers" + (f", {len(may)} that may call it" if may else ""))
-
-
-def context(ix: Index, symbol: str, include: list[str] | None = None) -> str:
-    """Where *symbol* is, its first lines of code, its callers and callees, and (a class) its parents and subclasses
-    and the code that uses it as a type. *include* is accepted for the server's signature; everything is shown."""
-    del include
-    sid, why = resolve(ix, symbol)
-    if sid is None:
-        return why
-    lines = [*_code(ix, sid, 2 * CODE_LINES)]
-    for label, direction, types in (
-        ("callers", "in", RUNS),
-        ("callees", "out", RUNS),
-        ("subclasses", "in", ("EXTENDS", "IMPLEMENTS")),
-        ("parents", "out", ("EXTENDS",)),
-        ("used as a type by", "in", ("USES_TYPE",)),
-    ):
-        rows = _linked(ix, sid, direction, types)
-        if rows:
-            lines.append(f"{label} ({len(rows)}):")
-            lines += [f"  {_where(ix, n)}" for n, _ in rows[:10]] + ([f"  ... {len(rows) - 10} more"] if len(rows) > 10 else [])
-    return capped(lines, _where(ix, sid))
 
 
 def _walk(ix: Index, sid: str, depth: int, step: Callable[[str], list[str]]) -> list[tuple[int, str]]:
@@ -248,15 +233,15 @@ def impact(ix: Index, symbol: str, max_depth: int = 3, direction: str = "callers
     depth = max(1, min(int(max_depth), MAX_DEPTH))
     parts = []
     if direction != "callees":
-        rows = _walk(ix, sid, depth, lambda n: [s for s, _ in _linked(ix, n, "in", REACHES)])
+        rows = _walk(ix, sid, depth, lambda n: [s for s, _ in linked(ix, n, "in", (*REACHES, HANDED_OVER))])
         tests = sum(looks_like_test_path(ix.file_of(n)) for _, n in rows)
-        lines = [f"{d}  {'test ' if looks_like_test_path(ix.file_of(n)) else ''}{_where(ix, n)}" for d, n in rows]
-        parts.append(capped(lines, f"{_where(ix, sid)}: {len(rows)} dependents within {depth} ({tests} in tests)"))
+        lines = [f"{d}  {'test ' if looks_like_test_path(ix.file_of(n)) else ''}{where(ix, n)}" for d, n in rows]
+        parts.append(capped(lines, f"{where(ix, sid)}: {len(rows)} dependents within {depth} ({tests} in tests)"))
     if direction != "callers":
-        rows = _walk(ix, sid, depth, lambda n: [t for t, _ in _linked(ix, n, "out", RUNS)])
-        lines = [entry for d, n in rows for entry in (f"{d}  {_where(ix, n)}", *_code(ix, n))]
-        parts.append(capped(lines, f"{_where(ix, sid)}: calls {len(rows)} symbols within {depth}"))
-    return "\n\n".join(parts)
+        rows = _walk(ix, sid, depth, lambda n: [t for t, _ in linked(ix, n, "out", RUNS)])
+        lines = [entry for d, n in rows for entry in (f"{d}  {where(ix, n)}", *_code(ix, n))]
+        parts.append(capped(lines, f"{where(ix, sid)}: calls or renders {len(rows)} symbols within {depth}"))
+    return "\n\n".join(parts) + beside(why)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -311,21 +296,24 @@ def why(base_ix: Index | None, repo: Path, base: str, symbol: str, max_commits: 
         base,
     )
     lines = [line for line in log.splitlines() if line.strip()]
-    head = f"{_where(base_ix, sid)} at the change's base, newest first:"
+    head = f"{where(base_ix, sid)} at the change's base, newest first:"
     return capped(lines, head) if lines else f"No history for `{sid}` up to the change's base."
 
 
 def answer(report: Report, repo: Path, tool: str, args: dict[str, Any]) -> str:
     """One tool call, by name, as the relay forwards it. An unknown tool or a bad argument is an answer, not an error:
     the model reads it and asks again."""
+    from code_intel.review.code_of import callers, context, search  # not at the top: the relay loads this file and answers nothing itself
+
     ctx = report.context
     if ctx is None:
         return "No graph for this review."
     ix, base = ctx.hix, report.base_sha
     calls: dict[str, Callable[..., str]] = {
         "review_context": lambda tokens=12000, flag=None, page=1: _review_context(report, tokens, flag, page),
-        "context": lambda symbol, include=None: context(ix, symbol, include),
-        "callers": lambda symbol: callers(ix, symbol),
+        "context": lambda symbol, include=None: _each(symbol, lambda one, of: context(ix, one, include, of=of)),
+        "callers": lambda symbol: _each(symbol, lambda one, of: callers(ix, one, of=of)),
+        "search": lambda pattern, path="": search(ix, pattern, path),
         "impact": lambda symbol, max_depth=3, direction="callers", include=None: impact(ix, symbol, max_depth, direction),
         "coupling": lambda file_path, scope=None, include_hints=True: coupling(repo, base, file_path),
         "why": lambda symbol, max_commits=8, history=True, token_budget=None: why(ctx.bix, repo, base, symbol, max_commits),
@@ -334,8 +322,18 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any]) -> str:
         return f"No tool `{tool}`. The tools: {', '.join(TOOLS)}."
     try:
         return calls[tool](**args)
-    except (TypeError, ValueError, subprocess.TimeoutExpired) as exc:
-        return f"{tool} could not answer: {exc}"
+    except Exception as exc:  # noqa: BLE001 -- the relay would say that there is no graph, and the model would ask nothing more
+        return f"{tool} could not answer: {type(exc).__name__}: {exc}"
+
+
+def _each(symbol: str | list[str], ask: Callable[[str, int], str]) -> str:
+    """The answer for a name; for several, one after the other, each below its name. *ask* hears how many share the room."""
+    if isinstance(symbol, str):
+        return ask(symbol, 1)
+    names = list(dict.fromkeys(symbol))
+    now, later = names[:MOST_AT_ONCE], names[MOST_AT_ONCE:]
+    more = [f"Not answered, for {MOST_AT_ONCE} fit in one call; ask again: {', '.join(later)}"] if later else []
+    return "\n\n".join([*(f"=== {name}\n{ask(name, len(now))}" for name in now), *more]) or "Give a name, or a list of names."
 
 
 def _review_context(report: Report, tokens: int, flag: str | None, page: int) -> str:
@@ -361,8 +359,12 @@ def serve_one(tools: GraphTools, rfile: Any, wfile: Any) -> None:
     """Read one forwarded call (a JSON line) from *rfile*, write its answer (a JSON line) to *wfile*, and keep the
     sites it showed under the call's draw."""
     request = json.loads(rfile.readline())
-    text = answer(tools.report, tools.repo, request["tool"], request.get("args") or {})
-    tools.saw(int(request.get("draw") or 0), sites(text))
+    draw, args = int(request.get("draw") or 0), request.get("args") or {}
+    in_time = tools.may_ask(draw)
+    text = answer(tools.report, tools.repo, request["tool"], args) if in_time else NO_MORE
+    if in_time and (left := tools.left(draw)) < SOON_OVER:
+        text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then write your answer.]"
+    tools.saw(draw, sites(text))
     wfile.write((json.dumps({"text": text}) + "\n").encode())
 
 
@@ -379,6 +381,7 @@ class GraphTools:
         self._lock = threading.Lock()
         self._draws = 0
         self._sites: dict[int, set[str]] = {}
+        self._since: dict[int, float] = {}  # draw -> when it asked first
         self.records: list[dict[str, Any]] = []
 
     @property
@@ -427,6 +430,17 @@ class GraphTools:
         with self._lock:
             self._draws += 1
             return self._draws
+
+    def may_ask(self, draw: int) -> bool:
+        """Whether this call of *draw* still gets an answer."""
+        with self._lock:
+            now = time.monotonic()
+            return now - self._since.setdefault(draw, now) <= ASKING_SECONDS
+
+    def left(self, draw: int) -> float:
+        """The seconds in which calls of *draw* still get an answer."""
+        with self._lock:
+            return ASKING_SECONDS - (time.monotonic() - self._since.get(draw, time.monotonic()))
 
     def saw(self, draw: int, found: set[str]) -> None:
         with self._lock:
@@ -536,12 +550,16 @@ def relay(sock: str, log: str, draw: int) -> Any:
         return forward("review_context", tokens=tokens, flag=flag, page=page)
 
     @mcp.tool(description=DESCRIPTIONS["context"], annotations=read_only)
-    def context(symbol: str, include: list[str] | None = None) -> str:
+    def context(symbol: str | list[str], include: list[str] | None = None) -> str:
         return forward("context", symbol=symbol, include=include)
 
     @mcp.tool(description=DESCRIPTIONS["callers"], annotations=read_only)
-    def callers(symbol: str) -> str:
+    def callers(symbol: str | list[str]) -> str:
         return forward("callers", symbol=symbol)
+
+    @mcp.tool(description=DESCRIPTIONS["search"], annotations=read_only)
+    def search(pattern: str, path: str = "") -> str:
+        return forward("search", pattern=pattern, path=path)
 
     @mcp.tool(description=DESCRIPTIONS["impact"], annotations=read_only)
     def impact(symbol: str, max_depth: int = 3, direction: str = "callers") -> str:

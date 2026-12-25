@@ -61,6 +61,13 @@ def test_a_doc_passage_naming_a_changed_method_is_a_fact_with_its_paragraph_read
     assert "never goes below zero" in fact.text  # the base: a change cannot justify itself with its own doc edit
 
 
+def test_a_doc_line_ends_where_git_ends_it(git_repo):
+    """What follows a form feed is text of the same line, and the lines below it keep their numbers."""
+    repo = _shop(git_repo, **{"README.md": "# Shop \f by hand\n\nCart.total is explained here.\n"})
+    text = {f.id: f.text for f in doc_facts(repo.path, _changed(repo))}
+    assert text["doc:README.md:3"] == "Cart.total is explained here."
+
+
 def test_a_short_bare_name_is_not_searched_in_prose(git_repo):
     repo = _shop(git_repo, **{"README.md": "# Shop\n\nThe total of a cart is shown at checkout.\n"})
     assert not any(f.path == "README.md" for f in doc_facts(repo.path, _changed(repo)))

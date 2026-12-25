@@ -37,6 +37,7 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph_diff import load_graph
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 
 @dataclass(frozen=True)
@@ -221,7 +222,7 @@ def plant(repo: Path, dest: Path, files: list[str], count: int = 56) -> list[dic
     import shutil
     import subprocess
 
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}  # no user's git settings
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1"}  # no user's git settings
     repo, dest = repo.resolve(), dest.resolve()
 
     for old in (dest, dest.parent / (dest.name + ".gitdir")):

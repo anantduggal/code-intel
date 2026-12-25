@@ -98,7 +98,7 @@ def test_each_version_is_named_with_its_own_users(shop: Path, asked: str) -> Non
         said = json.loads(_printed(shop, command, asked, "--json"))
         both = [said, *said["versions"]]
         assert tuple(each["symbol"]["id"] for each in both) == BOTH[asked], command
-        rows = [each["callers"] if command == "callers" else each["tiers"]["will_break"] for each in both]
+        rows = [each["callers"] if command == "callers" else each["tiers"]["uses_it"] for each in both]
         users = [{row["name"] for row in some} & {"on_unix", "on_windows"} for some in rows]
         assert users == [{"on_unix"}, {"on_windows"}] or (of_a_type and {"on_unix", "on_windows"} == users[0] | users[1]), command
         for text in (_printed(shop, command, asked), _told(shop, command, asked)):

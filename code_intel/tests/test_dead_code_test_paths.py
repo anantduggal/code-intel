@@ -18,9 +18,10 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import Repo
-from code_intel.tests.graph_fixture import build_graph
+from code_intel.tests.graph_fixture import build_graph, build_python_graph
 from pipeline.dead_code import _is_test_site, detect_dead_code, is_test_path
 from pipeline.languages.of_file import LANGUAGE
+from pipeline.test_paths import is_python_test
 
 
 def _fn(file_path: str, name: str, line: int = 1) -> Node:
@@ -98,6 +99,80 @@ def test_whose_uses_are_a_tests(path: str, is_one: bool) -> None:
     node = _fn(path, "use")
     node.metadata = {} if Path(path).suffix else {LANGUAGE: "python"}  # `#!/usr/bin/env python3` in its first line
     assert _is_test_site(node) is is_one
+
+
+@pytest.mark.parametrize(
+    ("path", "is_one"),
+    [
+        ("conftest.py", True),
+        ("testing/conftest.py", True),
+        ("shop/tests/rows.py", True),
+        ("django/test/client.py", True),
+        ("shop/test_tax.py", True),
+        ("shop/tax_test.py", True),
+        ("shop/conftest_rows.py", False),
+        ("spec/tax.py", False),  # the custom of other languages
+        ("__tests__/tax.py", False),
+    ],
+)
+def test_the_python_files_that_are_tests(path: str, is_one: bool) -> None:
+    assert is_python_test(path) is is_one
+
+
+CONFTEST = """import pytest
+
+from shop.tax import seed
+
+
+class Helper:
+    def total(self):
+        return seed()
+
+    def spare(self): ...
+
+
+def price():
+    return 1
+
+
+def unused(): ...
+
+
+def pytest_configure(config): ...
+
+
+@pytest.fixture
+def till():
+    return Helper()
+"""
+
+
+@pytest.mark.parametrize("folder", ["", "testing/"])
+def test_what_a_conftest_beside_the_code_defines_goes_by_its_users(tmp_path: Path, folder: str) -> None:
+    """A test counts as one: until now ``price`` was suspected, for only a test calls it. What nobody uses stays dead."""
+    module = f"{folder}conftest".replace("/", ".")
+    files = {
+        f"{folder}conftest.py": CONFTEST,
+        f"{folder}__init__.py": "",
+        "shop/__init__.py": "",
+        "shop/tax.py": "def seed():\n    return 1\n\n\ndef lost(): ...\n",
+        f"{folder}checks/test_tax.py": f"from {module} import Helper, price\n\n\ndef test_it(till):\n    assert price() == Helper().total()\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    status = {
+        n.id.split(":")[1]: (n.metadata or {}).get("dead_status") for n in graph.iter_nodes() if n.kind in ("Function", "Method", "Class")
+    }
+    of_conftest = {
+        "Helper": "alive",
+        "Helper.total": "alive",
+        "Helper.spare": "dead",
+        "price": "alive",
+        "unused": "dead",
+        "pytest_configure": "alive",
+        "till": "alive",
+    }
+    assert status == of_conftest | {"seed": "suspected", "lost": "dead", "test_it": "alive"}
+    assert _meta(graph, "shop/tax.py:seed:Function")["dead_reason"] == "only reachable through test files"
 
 
 def test_a_ts_function_called_only_from_its_spec_is_test_only(tmp_path: Path) -> None:

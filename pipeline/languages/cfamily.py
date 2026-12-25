@@ -20,6 +20,7 @@ from pathlib import PurePosixPath
 
 from code_intel.constants import NodeKind
 from pipeline import repo_files
+from pipeline.languages import cgo
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.cfamily_emit import ClassIndex, Emitter, ParsedFile, Scope, collect_classes
 from pipeline.languages.cfamily_includes import add_include_edges, include_macros
@@ -70,18 +71,37 @@ def is_test_path(rel: str) -> bool:
     return any(part.lower() in _TEST_DIRS for part in p.parts[:-1]) or bool(_TEST_FILE.match(p.name.lower()))
 
 
+def _vendored_in(path: str) -> str:
+    """The outermost folder ``vendor`` around a file, "" where there is none."""
+    before, found, _after = f"/{path}".partition("/vendor/")
+    return f"{before}/vendor".lstrip("/") if found else ""
+
+
 class _Sources:
     """The C and C++ files of one mount, each read once, and which of the two languages the repository has."""
 
     def __init__(self, graph, ctx) -> None:
         self.mount, self.root = ctx.mount, ctx.root
         self.file_ids = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.startswith(self.mount)}
-        self.paths = [p for p in self.file_ids if PurePosixPath(p).suffix in _ALL_SUFFIXES]
+        paths = [p for p in self.file_ids if PurePosixPath(p).suffix in _ALL_SUFFIXES]
+        of_go = {folder for folder in {_vendored_in(self.rel(p)) for p in paths} - {""} if self._is_of_go(folder)}
+        self.paths = [p for p in paths if _vendored_in(self.rel(p)) not in of_go]
+        files = (n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path in self.file_ids)
+        self.importing_c = sorted(n.file_path for n in files if (n.metadata or {}).get("imports_c"))  # Go files, see cgo.py
         suffixes = {PurePosixPath(p).suffix for p in self.paths}
         self.has_c, self.has_cpp = bool(suffixes & C_SOURCES), bool(suffixes & CPP_SOURCES)
         self._cache: dict[str, bytes] = {}
         files = ctx.walk_kwargs().get("files")
         self._held = None if files is None else frozenset(files)  # None: the build has no list of what git holds
+
+    def _is_of_go(self, vendor: str) -> bool:
+        """Whether Go keeps other modules in this folder, which are no code of the project, whatever they are written in: it lists them there
+        (https://go.dev/ref/mod#vendoring)."""
+        return repo_files.is_file(self.root, self.root / vendor / "modules.txt")
+
+    def give(self, texts: dict[str, bytes]) -> None:
+        """Read these files as these texts from now on: a Go file as the C code in it (cgo.py)."""
+        self._cache |= texts
 
     def rel(self, path: str) -> str:
         """A graph path relative to the repository root."""
@@ -135,6 +155,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
     def __init__(self) -> None:
         self._grammar = Grammar(self.spec)
         self._files: dict[str, list[ParsedFile]] = {}  # per repository: the parsed files, from `parse` to `trace_calls`
+        self._go_sides: dict[str, dict[str, cgo.GoSide]] = {}  # per repository: the Go files that import C (C alone reads them)
 
     def owns(self, rel_path: str) -> bool:
         """Whether a path has one of this language's extensions (a `.h` is decided per file in `parse`)."""
@@ -144,6 +165,10 @@ class _CFamilyPlugin(BaseLanguagePlugin):
         """Add the definitions of every file this language reads to the graph and the symbol table."""
         sources = _Sources(graph, ctx)
         paths = sources.of_language(self.id)
+        if self.id == "c" and (sides := {path: cgo.read(sources.read(path)) for path in sources.importing_c}):
+            self._go_sides[f"{ctx.name}\0{ctx.root}"] = sides
+            sources.give({path: side.c_text for path, side in sides.items()})
+            paths += sides
         if not paths:
             return graph
         ctx.log(f"Parsing {len(paths)} {self.display_name} files...")
@@ -167,12 +192,16 @@ class _CFamilyPlugin(BaseLanguagePlugin):
         the language's tracer (``calls_module``), then dead code's roots (``roots_module``); the parsed files are
         released after."""
         files = self._files.pop(f"{ctx.name}\0{ctx.root}", None)
+        sides = self._go_sides.pop(f"{ctx.name}\0{ctx.root}", {})
         if files and self.heritage_module:
             stats = importlib.import_module(self.heritage_module).add_heritage(graph, files)
             ctx.log(f"{self.display_name} heritage: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         if files:
-            stats = importlib.import_module(self.calls_module).trace_calls(graph, files, self.id)
+            stats = importlib.import_module(self.calls_module).trace_calls(graph, [f for f in files if f.path not in sides], self.id)
             ctx.log(f"{self.display_name} calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+        if files and sides:
+            stats = cgo.link(graph, sides, files)
+            ctx.log("Go and C: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         if files and self.roots_module:
             stats = importlib.import_module(self.roots_module).add_roots(graph, files, self.id, _Sources(graph, ctx))
             ctx.log(f"{self.display_name} dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
@@ -183,6 +212,9 @@ class _CFamilyPlugin(BaseLanguagePlugin):
         ExternalModule per header from outside the repository (cfamily_includes.py)."""
         sources = _Sources(graph, ctx)
         paths = sources.of_language(self.id)
+        if sides := self._go_sides.get(f"{ctx.name}\0{ctx.root}"):
+            sources.give({path: side.c_text for path, side in sides.items()})
+            paths += sides
         if paths:
             # `#include RAX_MALLOC_INCLUDE` lands where the macro's default path does
             named = include_macros(n for n in graph.iter_nodes() if (n.metadata or {}).get("macro"))
@@ -211,6 +243,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
                     original=sources.read(p),
                     guard_name=guard_name,
                     guard_line=guard_line,
+                    prefix=f"{cgo.IMPORTED}." if p.endswith(".go") else "",
                 )
             )
         return files

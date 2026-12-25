@@ -43,8 +43,8 @@ from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
 from code_intel.review.replies import plain_escapes
 from code_intel.review.snapshot import WORKTREE, working_files
-from code_intel.review.sources import read_listed, read_text
-from code_intel.review.whole import about, room
+from code_intel.review.sources import as_lines, read_listed, read_text
+from code_intel.review.whole import about, fence_for, room
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -78,9 +78,9 @@ Answer with one JSON object and nothing else:
 "proof": "<one line of the code above that shows it>"}}]}}
 
 ## The change
-```diff
+{fence}diff
 {diff}
-```
+{fence}
 {context}
 ## The candidates: each claim, the code its cited facts point at, the call sites of its function, and the code at \
 the base and at the head
@@ -194,7 +194,7 @@ def verdicts_for(
     blocks = [_candidate(n, i, repo, report, view, files) for n, (i, view) in enumerate(zip(issues, views, strict=True), 1)]
     named = {i.path for i in issues} | {c.path for i in issues for c in i.evidence}
     diff = about(diff, named, room(model))  # what the candidates speak of first, where a long change does not fit whole
-    prompt = QUESTION.format(diff=diff, context=_context(report), candidates="\n\n".join(blocks))
+    prompt = QUESTION.format(diff=diff, fence=fence_for(diff), context=_context(report), candidates="\n\n".join(blocks))
     try:
         got = _verdicts(complete(prompt, model))
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, keep the candidates unverified
@@ -358,7 +358,7 @@ def _candidate(n: int, issue: Issue, repo: Path, report: Report, view: CallerVie
         + (f"evidence: {evidence}\n" if evidence else "")
         + (f"code the cited facts point at:\n{cited}\n" if cited else "")
         + (view.prompt() if view else "")
-        + f"base:\n```\n{base or '(not in the base)'}\n```\nhead:\n```\n{head or '(not in the head)'}\n```"
+        + f"base:\n{(fence := fence_for(base + head))}\n{base or '(not in the base)'}\n{fence}\nhead:\n{fence}\n{head or '(not in the head)'}\n{fence}"
     )
 
 
@@ -414,7 +414,7 @@ def _excerpt(repo: Path, sha: str, path: str, line: int | None, files: frozenset
         text = (read_listed(repo, path, files) or b"").decode(errors="replace")
     else:
         text = read_text(repo, sha, path) or ""
-    lines = text.splitlines()
+    lines = as_lines(text)
     at = max(1, line or 1)
     lo, hi = max(1, at - RADIUS), min(len(lines), at + RADIUS)
     return "\n".join(f"{k:>5} | {lines[k - 1]}" for k in range(lo, hi + 1))

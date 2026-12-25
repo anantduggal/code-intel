@@ -1,0 +1,1 @@
+Rust: a function that is named and not called (`app.add((first, second))`) has a REFERENCES link from who hands it over, with each place.

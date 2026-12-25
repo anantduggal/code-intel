@@ -24,7 +24,7 @@ from code_intel.models import NodeKind
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import Snapshot, tracked_at
-from code_intel.review.sources import read_text
+from code_intel.review.sources import as_lines, read_text
 from pipeline.doc_paths import is_docs
 
 RULE = "repo-rule-unmet"
@@ -75,8 +75,7 @@ class Requirement:
 def rule_files(snap: Snapshot) -> list[RuleFile]:
     """The rule files of one side of a review, in path order, each with the sha256 of its text.
 
-    For a commit they are read from git, not from the snapshot's extracted files: ``export-ignore`` keeps paths
-    such as ``.github/`` out of a source archive, not out of the repository's rules."""
+    For a commit they are read from git: a side that comes from the cache has no files on the disk."""
     repo = snap.repo  # None for uncommitted work and for a folder: then the snapshot's own files are all there is
     paths = tracked_at(repo, snap.sha) if repo is not None else snap.files
     out = []
@@ -90,7 +89,7 @@ def requirements(files: list[RuleFile]) -> list[Requirement]:
     """The checkable requirements the rule files state: the first sentence of each kind, in file order."""
     found: dict[str, Requirement] = {}
     for f in files:
-        lines = f.text.splitlines()
+        lines = as_lines(f.text)
         for n, line in enumerate(lines, 1):
             for kind, rx in _REQUIREMENTS.items():
                 if kind not in found and rx.search(line):

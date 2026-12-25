@@ -18,6 +18,7 @@ from code_intel.explorer.app import create_serve_app
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 LOCAL = "http://127.0.0.1:8000"
 STATIC = Path(__file__).resolve().parents[1] / "explorer" / "static"
@@ -158,7 +159,7 @@ def test_impact_branch_matches_the_impact_tool(db):
     assert payload["counts"] == {t: len(v) for t, v in tiers.items()}
     assert {s["id"] for s in payload["affected"]} == {s["id"] for v in tiers.values() for s in v}
     assert {s["name"] for s in payload["affected"]} == {"add_item", "remove_item", "apply_discount", "place_order"}
-    assert all(s["depth"] == 1 and s["tier"] == "WILL BREAK" for s in payload["affected"])
+    assert all(s["depth"] == 1 and s["tier"] == "USE IT DIRECTLY" for s in payload["affected"])
     assert payload["total"] == 4 and payload["truncated"] is False and payload["callees"] == []
     order = [(-s["path_confidence"], s["depth"], s["id"]) for s in payload["affected"]]
     assert order == sorted(order)
@@ -172,7 +173,7 @@ def _git_repo_with_a_change(root: Path) -> dict[str, str]:
 
     env = {
         **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": GIT_SETTINGS,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "shop",
         "GIT_AUTHOR_EMAIL": "shop@example.invalid",

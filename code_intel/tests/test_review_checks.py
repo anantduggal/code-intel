@@ -104,6 +104,21 @@ def _by_rule(report, rule: str):
     return [f for f in report.findings if f.rule == rule]
 
 
+@pytest.mark.parametrize("line", [*(f"# one {c} two" for c in "\f\v\x1c\x1d\x1e\x85\u2028\u2029"), "\f"])
+def test_a_line_ends_where_git_and_the_parser_end_it(git_repo, line):
+    """``str.splitlines`` breaks at each of these too: in a comment they are plain text, a form feed may also stand alone."""
+
+    def found(name, first):
+        repo = git_repo(name)
+        for signature in ("a, b", "a, b, c"):
+            repo.write("m.py", f"{first}\n\n\ndef one({signature}):\n    return a\n\n\ndef two():\n    return one(1, 2)\n")
+            repo.commit(signature)
+        return [(f.rule, f.path, f.line, f.evidence) for f in review(repo.path, "HEAD~1..HEAD").findings]
+
+    plain = found("plain", "#")
+    assert plain and plain[0][0] == "broken-call" and found("odd", line) == plain
+
+
 def test_a_file_added_or_deleted_whole_is_changed_on_each_of_its_lines(shop):
     shop.write("shop/vendored.py", "def a():\n    return 1\n\n\ndef b():\n    return a()\n")
     shop.remove("shop/orders.py")
@@ -2635,6 +2650,9 @@ def test_review_command_json_markdown_and_fail_on(shop):
 
 FAKE_GIT = """\
 import io, os, sys, tarfile, time
+if "ls-tree" in sys.argv:
+    os.write(1, b"100644 blob " + b"0" * 40 + b"\\ta.py\\0")
+    sys.exit()
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
     info = tarfile.TarInfo("a.py")
@@ -2678,7 +2696,7 @@ def test_extract_reads_the_archive_to_its_end(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "fake_git.py").write_text(FAKE_GIT)
-    (bin_dir / "git").write_text(f"#!/bin/sh\nexec {sys.executable} {bin_dir / 'fake_git.py'}\n")
+    (bin_dir / "git").write_text(f"#!/bin/sh\nexec {sys.executable} {bin_dir / 'fake_git.py'} \"$@\"\n")
     (bin_dir / "git").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     extract(tmp_path, "0" * 40, tmp_path / "out")
@@ -2984,6 +3002,21 @@ def test_a_file_that_imports_the_other_module_has_its_name_from_there(git_repo):
     basic = "from ext.configobj import any\n\n\ndef ok(rows):\n    return any(rows)\n"
     found = _by_rule(_shim_repo(git_repo, basic), "removed-still-referenced")
     assert not any(e.path == "pkg/basic.py" for f in found for e in f.evidence)  # its `any` comes from ext.configobj
+
+
+def test_in_rust_what_stands_behind_a_dot_is_no_removed_function_and_a_field_no_removed_method(git_repo):
+    repo = git_repo("shop")
+    repo.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\n')
+    repo.write("src/lib.rs", "pub mod names;\npub mod show;\n")
+    names = "pub struct Names { pub first: u8 }\n\nimpl Names {\n    pub fn new() -> Names { Names { first: 1 } }\n"
+    repo.write("src/names.rs", f"pub fn listed() -> Vec<u8> {{ vec![1] }}\n\n{names}    pub fn sorted(&self) -> u8 {{ 1 }}\n}}\n")
+    show = "use crate::names;\n\npub struct Row { sorted: u8, listed: u8 }\n\npub fn show(row: &Row, all: &names::Names) -> u8 {\n"
+    repo.write("src/show.rs", f"{show}    let first = names::listed();\n    first[0] + all.sorted() + row.sorted\n}}\n")
+    repo.commit("start")
+    repo.write("src/names.rs", f"{names}}}\n")
+    repo.write("src/show.rs", f"{show}    let first = [row.listed];\n    first[0] + all.sorted()\n        + row.sorted\n}}\n")
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert [e.snippet.strip() for f in findings for e in f.evidence] == ["first[0] + all.sorted()"]
 
 
 #: A method goes with its last call, and the line that called it sets a variable of its own by that name. By language: the file of the class

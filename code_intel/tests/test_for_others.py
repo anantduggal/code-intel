@@ -5,6 +5,7 @@ git's version of such a file, and tell the same as before where nothing is hidde
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import shutil
@@ -365,7 +366,7 @@ def test_the_second_graph_leaves_out_what_the_stored_one_does(shop, monkeypatch)
 _NAMES = ("sql", {"query": "SELECT name, docstring FROM CodeNode"})
 
 
-def _answers(monkeypatch, *steps, ask=_NAMES) -> list[str]:
+def _answers(monkeypatch, *steps, ask=_NAMES, given=()) -> list[str]:
     """What a server for other machines says of all names and docstrings (or to *ask*), after each of the *steps*."""
     said: list[str] = []
     servers = _servers(monkeypatch)
@@ -380,7 +381,7 @@ def _answers(monkeypatch, *steps, ask=_NAMES) -> list[str]:
                     said.append(str(why))
 
     monkeypatch.setattr(command.uvicorn, "run", asks)
-    _run("serve", "--host", "0.0.0.0")
+    _run("serve", "--host", "0.0.0.0", *given)
     return said
 
 
@@ -408,6 +409,67 @@ def test_a_server_for_others_sees_an_edit_of_a_file_that_no_graph_holds(shop, mo
     assert "guide.html" not in before and "guide.html: 1" in after and "MINE" not in after
 
 
+@pytest.mark.parametrize("ask", [_NAMES, ("search", {"query": "vendored secret"})], ids=["names", "search"])
+def test_a_server_for_others_leaves_out_what_its_graph_does_however_often_that_is_updated(shop, monkeypatch, ask):
+    """Builds beside it delete the graph that it began with: the last three stay."""
+    _hide(shop, FLAGS[0])
+    shop.write("vendored/left_out.py", 'def left_out():\n    """The vendored secret."""\n')
+    shop.commit("vendored")
+    _run("build", "--exclude", "vendored/")
+
+    texts = itertools.count()  # each a new one: of an old one the kept graph is taken again
+
+    def update_twice() -> None:
+        for n in itertools.islice(texts, 2):
+            shop.write("shop/later.py", f'def later{n}():\n    """No vendored secret."""\n    return {n}\n')
+            _run("build", "--incremental", "--exclude", "vendored/")
+
+    all_said = _answers(monkeypatch, lambda: None, update_twice, update_twice, ask=ask)
+    assert not any("left_out" in said or "MINE" in said for said in all_said) and "later1" in all_said[1] and "later3" in all_said[2]
+
+
+@pytest.mark.parametrize(
+    ("when", "hidden"),
+    [
+        ("named by its path", True),
+        ("between its path and its options", True),
+        ("with all others", True),
+        ("with all others", False),
+        ("with its whole folder", False),
+    ],
+)
+def test_a_server_for_others_makes_nothing_of_a_graph_that_is_gone(shop, monkeypatch, when, hidden):
+    """Nor of a new one: that would know of no option, and have what this left out."""
+    if hidden:
+        _hide(shop, FLAGS[0])
+    _run("build", "--exclude", "vendored/")
+    first = for_others.resolve_graph(shop.path / ".code-intel/graph.db")
+
+    def deleted(*args, **kwargs):
+        shutil.rmtree(first.parent)
+        return first
+
+    def goes() -> None:
+        if when == "named by its path":
+            deleted()
+        elif when == "with all others":
+            for graph in first.parents[1].iterdir():
+                shutil.rmtree(graph)
+        elif when == "with its whole folder":
+            shutil.rmtree(shop.path / ".code-intel")
+        else:
+            monkeypatch.setattr(for_others, "up_to_date", deleted)
+
+    before, after = _answers(monkeypatch, lambda: None, goes, given=("--db", str(first)) if when == "named by its path" else ())
+    assert "Begins." in before and "is not there any more" in after
+
+
+def test_a_server_for_others_builds_a_graph_anew_that_left_nothing_out(shop, monkeypatch):
+    _run("build")
+    before, after = _answers(monkeypatch, lambda: None, lambda: shutil.rmtree(shop.path / ".code-intel"))
+    assert "Begins." in before and after == before
+
+
 def test_an_edit_that_is_hidden_while_a_question_is_worked_out_is_not_told(shop, monkeypatch):
     _run("build")
     update = for_others.up_to_date
@@ -418,6 +480,24 @@ def test_an_edit_that_is_hidden_while_a_question_is_worked_out_is_not_told(shop,
 
     (said,) = _answers(monkeypatch, lambda: monkeypatch.setattr(for_others, "up_to_date", slow))
     assert "hidden from git since this server began" in said and "MINE" not in said
+
+
+@pytest.mark.parametrize(("flags", "told"), [([FLAGS[1]], "Begins."), ([FLAGS[1], "--no-assume-unchanged"], "changed again and again")])
+def test_an_edit_that_is_hidden_while_the_second_graph_is_made_is_not_told(shop, monkeypatch, flags, told):
+    _hide(shop, FLAGS[0])
+    _run("build")
+    build, turns = for_others._Second._build, itertools.cycle(flags)
+
+    def slow(self, asked):
+        build(self, asked)
+        shop.git("update-index", next(turns), "shop/app.py")
+
+    def edited():
+        shop.write("shop/app.py", 'from shop.login import start\n\n\ndef begin():\n    """SECRET"""\n    return start()\n')
+        monkeypatch.setattr(for_others._Second, "_build", slow)
+
+    before, after = _answers(monkeypatch, lambda: None, edited)
+    assert "Begins." in before and "SECRET" not in after and told in after
 
 
 def test_a_file_in_the_middle_of_an_edit_is_told_to_others_as_it_was(shop, monkeypatch):

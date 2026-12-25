@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.review import graph_tools
+from code_intel.review import code_of, graph_tools
 from code_intel.review.checks import OTHER_USES, REACHES, REF_EDGES
 from code_intel.review.engine import review
 from code_intel.review.reach import reach_context
@@ -38,7 +38,7 @@ def test_who_renders_a_component_or_uses_a_hook_is_a_caller(git_repo, name, shop
     [symbol] = [c for c in report.changed if c.name == name]
     assert (symbol.callers, symbol.caller_files, symbol.callers_outside_diff) == (1, 1, 1)
     ix = report.context.hix
-    for tool in (graph_tools.callers, graph_tools.context, graph_tools.impact):
+    for tool in (code_of.callers, code_of.context, graph_tools.impact):
         assert "page.tsx:Page:Component  (page.tsx:3)" in tool(ix, name), tool
     assert "export function Page()" in reach_context(report.context, 8_000)
 
@@ -87,8 +87,6 @@ NO_USE = {
     EdgeType.MEMBER_OF: "a symbol is in a group that was worked out",
     EdgeType.STEP_IN_PROCESS: "a step of a process that was worked out",
     EdgeType.COUPLED_WITH: "two files that change in the same commits",
-    EdgeType.READS: "the value of a field, asked for by itself",
-    EdgeType.WRITES: "the value of a field, asked for by itself",
 }
 
 

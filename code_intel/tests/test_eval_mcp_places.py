@@ -58,7 +58,7 @@ def test_each_server_tools_places_carry_the_facts_its_reply_states_in_neutral_wo
             "dependents",
             "shop/checkout.py",
             3,
-            "checkout (shop/checkout.py:3) depends on `apply_discount` (direct caller); a change to `apply_discount` will break it.",
+            "checkout (shop/checkout.py:3) depends on `apply_discount` (direct caller).",
         ),
         (
             "dependents",
@@ -118,13 +118,35 @@ def test_the_review_graph_tools_places_name_the_subject_once_and_every_row_with_
     defined = ("definition", "shop/cart.py", 1, "total (Function, shop/cart.py:1) is where `total` is defined.")
     caller = ("callers", "shop/api.py", 4, "checkout (Function, shop/api.py:4) calls `total`.")
     assert _places("callers", sym, answer(report, repo.path, "callers", sym)) == [defined, caller]
-    assert _places("context", sym, answer(report, repo.path, "context", sym)) == [defined, caller]  # its code is skipped
+    used = ("used-by", "shop/api.py", 4, "checkout (Function, shop/api.py:4) uses `total`.")
+    assert _places("context", sym, answer(report, repo.path, "context", sym)) == [defined, used]  # its code is skipped
     both = {"symbol": "total", "direction": "both"}
     assert _places("impact", both, answer(report, repo.path, "impact", both)) == [
         defined,
         ("dependents", "shop/api.py", None, "api.py (File, shop/api.py) depends on `total` (1 step(s) away)."),
         ("dependents", "shop/api.py", 4, "checkout (Function, shop/api.py:4) depends on `total` (1 step(s) away)."),
         defined,  # the callees part names the subject again: one row, two occurrences
+    ]
+
+
+def test_the_rows_of_the_review_graph_tools_say_a_call_and_another_use_apart():
+    said = """shop/cart.py:total:Function  (shop/cart.py:1): 2 callers, 1 that use it otherwise, 1 that may call it
+shop/api.py:checkout:Function  (shop/api.py:4)
+    5 |     return total(items)
+shop/api.py:both:Function  (shop/api.py:8)  calls it, hands it on or reads it
+    9 |     return total(sorted(items, key=total))
+shop/web.py:table:Variable  (shop/web.py:2)  hands it on or reads it
+    2 | table = {"total": total}
+shop/pay.py:pay:Function  (shop/pay.py:3) may call it: nothing says what its value is
+Its name stands in 1 more lines that the graph has no link for (another thing of that name, or a text):
+  (shop/old.py:7)  total = 3   [in close]"""
+    assert [(section, path, line) for section, path, line, _ in _places("callers", {"symbol": "total"}, said)] == [
+        ("definition", "shop/cart.py", 1),
+        ("callers", "shop/api.py", 4),
+        ("callers", "shop/api.py", 8),
+        ("references", "shop/web.py", 2),
+        ("may-call", "shop/pay.py", 3),
+        ("named", "shop/old.py", 7),
     ]
 
 

@@ -364,7 +364,7 @@ class _RepoState:
     # name -> (crate root, rules, generates a test, row separator of a table macro or None)
     fn_macros: dict[str, list[tuple[str, list, bool, str | None]]] = field(default_factory=dict)
     macro_defs: list[tuple[str, int]] = field(default_factory=list)  # (macro node id, start byte): bodies walked in L3
-    item_macros: dict[tuple[str, int], tuple[str, Module]] = field(default_factory=dict)
+    item_macros: dict[tuple[str, int], tuple[str, Module, bool]] = field(default_factory=dict)  # macro call in no function -> file, module, is a test
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -1494,12 +1494,16 @@ class _Emitter:
             anc = anc.parent
         if anc is not None and anc.type == "function_item":  # declared in a function body: local to it
             meta = {**meta, "local": True}
+        module = item.module.real if item is not None else self.rf.module
+        assert module is not None
         node = Node(id=node_id, name=name, kind=kind, file_path=self.rf.path,
                     start_line=decl.start_point[0] + 1, end_line=decl.end_point[0] + 1, docstring=doc,
                     qualified_name=qual, decorators=attrs or None, parameters=params, is_async=is_async,
                     is_test=test, source=self.t(decl)[:_SOURCE_CAP],
                     metadata={"language": "rust", "visibility": self._vis(decl), "exported": self._vis(decl) == "pub",
-                              "crate": self.rf.module.crate.name, "module": self.rf.module.qual,
+                              "crate": module.crate.name, "module": module.qual,
+                              # a program, a test or an example can have the name of the library beside it
+                              **({"root": module.crate.root} if module.crate.kind != "lib" else {}),
                               # Rust roots (trait impls called through the trait or by std, `main`, the pub API of
                               # a lib, #[no_mangle]) are not modelled yet: without them dead code calls 1449 of
                               # ripgrep's 3555 fns dead. Dead code skips these symbols (docs/decisions/0012).
@@ -1532,7 +1536,7 @@ class _Emitter:
             self.item(child, module, prefix=prefix, parent_id=parent_id, is_test=is_test)
         for call in self.rf.in_calls:  # its items stand in the open now, and the call still uses the macro; an inner module has said so before
             if container.parent is None or container.start_byte <= call.at < container.end_byte:  # a file's tree begins at its first word
-                self.st.item_macros.setdefault((self.rf.path, call.at), (self.fnode.id, module))
+                self.st.item_macros.setdefault((self.rf.path, call.at), (self.fnode.id, module, is_test))
 
     def item(self, child, module: Module, *, prefix: str, parent_id: str, is_test: bool, in_fn: bool = False) -> None:
         t = child.type
@@ -1634,7 +1638,7 @@ class _Emitter:
                         module.own_uses.append(use)
                 else:
                     module.uses.append(use)
-        elif not in_fn and (inv := self._item_macro(child, module)) is not None:
+        elif not in_fn and (inv := self._item_macro(child, module, is_test)) is not None:
             self._macro_fn(child, inv, module, prefix=prefix, parent_id=parent_id, is_test=is_test)
         elif t == "foreign_mod_item":
             body = child.child_by_field_name("body")
@@ -1660,12 +1664,13 @@ class _Emitter:
                               is_test=is_test, meta={"extern": True, "static": True}, item=item)
                     module.items[name].append(item)
 
-    def _item_macro(self, decl, module: Module):
+    def _item_macro(self, decl, module: Module, is_test: bool):
         """Remember the expansion scope even when the invocation generates no known body."""
         inv = decl.named_children[0] if decl.type == "expression_statement" and decl.named_child_count == 1 else decl
         if inv.type != "macro_invocation":
             return None
-        self.st.item_macros[self.rf.path, inv.start_byte] = (self.fnode.id, module)
+        test = is_test or _any(_CFG_TEST.fullmatch, self._cfgs(self._leading(decl)[0], self._around(decl)))
+        self.st.item_macros[self.rf.path, inv.start_byte] = (self.fnode.id, module, test)
         return inv
 
     def _generated_signature(self, inv, module: Module | None):
@@ -1933,7 +1938,7 @@ class _Emitter:
             reader, signature, generated = self, m, None
             nn = m.child_by_field_name("name")
             if nn is None:
-                inv = self._item_macro(m, module)
+                inv = self._item_macro(m, module, is_test)
                 found = self._generated_signature(inv, module) if inv is not None else None
                 if not found:
                     continue

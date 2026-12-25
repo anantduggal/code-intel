@@ -6,9 +6,10 @@ three always agree. Input: a graph built at the diff's new side, plus the diff i
 Sections:
 - ``changed``: the Function / Method / Class whose lines the diff touches (see ``review.touched``); ``text`` when only
   its docstring, comments or layout changed: listed, and its tests are, but nothing depends on it
-- ``tiers``: everything that depends on them (impact BFS), each symbol once at its most severe tier
+- ``tiers``: everything that depends on them (impact BFS), each symbol once at its most severe tier, with ``why`` it will break or may not fit, and
+  whether it is ``unread``: it may be a break, and nobody can tell from the text
 - ``outside_callers``: direct dependents the diff did not touch -- the code a reviewer has not seen
-- ``importers``: files that import changed code (module-level dependents; not counted in the tiers)
+- ``importers``: files that import changed code or use it outside every function; one that breaks there stands in the tiers instead
 - ``dead_code``: changed symbols the graph finds unreachable (``new`` when the diff added them)
 - ``hubs``: changed symbols with many callers, and the tests that reach them (``tests_for``, any signal)
 - ``tests``: test files to run: tests with a direct path to the change (``tests_for``), then test files the diff edits
@@ -34,6 +35,7 @@ from code_intel.cli_graph.queries import (
     sort_affected,
 )
 from code_intel.db import GraphStore, among
+from code_intel.mcp.formatting import because
 from code_intel.mcp.tools.impact import _TIER_ORDER, _is_test_path
 from code_intel.pr.change_impact import Change, dependents, read_change
 from code_intel.pr.diff import (
@@ -149,7 +151,7 @@ def _affected(
     adapter: Any, change: Change, diffs: list[FileDiff], depth: int
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
     """What depends on the changed code or still uses what was removed, by tier; the direct callers outside the diff; the files
-    that import changed code (module-level dependents, kept apart). A changed symbol is a dependent only when it breaks."""
+    that import changed code (module-level dependents, kept apart unless they break). A changed symbol is a dependent only when it breaks."""
     merged = dependents(adapter, change, depth).merged
     code = {c["id"]: c["name"] for c in change.code}
     name_of = code | change.removed.names
@@ -158,10 +160,10 @@ def _affected(
     outside: list[dict[str, Any]] = []
     importers: list[dict[str, Any]] = []
     for sid, entry in merged.items():
-        if sid in code and entry["sym"]["via"] != "REMOVED":
+        if sid in code and entry["sym"]["via"] != "REMOVED" and TIER_KEYS[entry["tier"]] != "will_break":
             continue
         row = _row(entry, name_of, diffs, edited)
-        if entry["sym"].get("kind") == "File":
+        if entry["sym"].get("kind") == "File" and row["tier"] != "will_break":
             importers.append(row)
             continue
         tiers[row["tier"]].append(row)
@@ -177,6 +179,8 @@ def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff], 
     return {
         **_slim(sym),
         "tier": TIER_KEYS[entry["tier"]],
+        "why": because(sym, name_of).removeprefix(": "),
+        "unread": bool(entry.get("unread")) and entry["tier"] == "MAY NOT FIT",
         "reaches": sorted(name_of.get(r, r) for r in entry["roots"]),
         "in_diff": sym["id"] in edited or line_in_diff(diffs, sym["file_path"], sym["start_line"]),
     }
