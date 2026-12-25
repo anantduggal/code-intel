@@ -425,8 +425,8 @@ language.
 
 ## Where the findings show up
 
-- **`code-intel review`**: the findings, worst first, then the blast radius (changed symbols by callers) and the
-  tests that reach the change.
+- **`code-intel review`**: the issues, worst first, as [above](#the-model-review-the-default). With `--no-model` these are the findings
+  of the checks.
 - **Pull-request comment** (`code-intel pr`, `code-intel prepush --markdown`): a "Graph checks" table (errors and
   warnings) above the dependency sections. A removed definition the checks already report is not listed twice.
 - **Terminal** (`code-intel prepush`): the findings first, then the dependency tables.
