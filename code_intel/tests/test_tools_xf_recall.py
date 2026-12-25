@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.tests.conftest import GitRepo
+
 pytestmark = pytest.mark.measuring
 
 _SPEC = importlib.util.spec_from_file_location("xf_recall", Path(__file__).parents[2] / "tools" / "xf_recall.py")
@@ -48,9 +50,9 @@ def _edit(repo, path: str, old: str, new: str) -> None:
     p.write_text(text.replace(old, new, 1))
 
 
-@pytest.fixture
-def case(git_repo, tmp_path):
-    repo = git_repo("shop")
+@pytest.fixture(scope="module")
+def case(tmp_path_factory):
+    repo = GitRepo(tmp_path_factory.mktemp("shop"))
     for path, text in FILES.items():
         repo.write(path, text)
     repo.commit("shop")
@@ -72,15 +74,20 @@ def case(git_repo, tmp_path):
     _edit(repo, "tests/test_pricing.py", "> 3", "> 3.5")
     _edit(repo, "shop/models.py", "items (2)", "items (3)")  # in the reviewed file: not a cross-file target
     fix = repo.commit("fix: rounding and rates")
-    return {"id": "planted", "repo": str(repo.path), "base": base, "head": head, "fix": fix}, tmp_path
+    return {"id": "planted", "repo": str(repo.path), "base": base, "head": head, "fix": fix}
+
+
+@pytest.fixture(scope="module")
+def row(case, tmp_path_factory) -> dict:
+    """The one case, run once: each test reads another part of what it says."""
+    return xf.run_case(case, tmp_path_factory.mktemp("cache"))
 
 
 def _by_target(row) -> dict[tuple[str, str | None], dict]:
     return {(t["detail"]["file"], t["detail"]["qual"]): t for t in row["targets"]}
 
 
-def test_each_cross_file_place_the_fix_touches_is_a_target_and_the_reviewed_file_is_not(case):
-    row = xf.run_case(case[0], case[1] / "cache")
+def test_each_cross_file_place_the_fix_touches_is_a_target_and_the_reviewed_file_is_not(row):
     assert row["status"] == "ok"
     assert set(_by_target(row)) == {
         ("shop/pricing.py", "price"),
@@ -94,8 +101,8 @@ def test_each_cross_file_place_the_fix_touches_is_a_target_and_the_reviewed_file
     assert [t["test"] for t in row["targets"] if t["detail"]["file"].startswith("tests/")] == [True]
 
 
-def test_a_caller_of_the_changed_code_is_one_caller_hop_away_and_the_evidence_names_it(case):
-    price = _by_target(xf.run_case(case[0], case[1] / "cache"))[("shop/pricing.py", "price")]
+def test_a_caller_of_the_changed_code_is_one_caller_hop_away_and_the_evidence_names_it(row):
+    price = _by_target(row)[("shop/pricing.py", "price")]
     assert (price["b_hops"], price["b_path"]) == (1, ["caller"])
     assert price["b_by_type"]["caller"] == 1 and price["b_by_type"]["call"] is None
     assert (price["b_ref_hops"], price["b_ref_path"]) == (1, ["caller"])  # a walk over the review index finds it too
@@ -107,22 +114,21 @@ def test_a_caller_of_the_changed_code_is_one_caller_hop_away_and_the_evidence_na
     ("target", "hop"),
     [(("shop/legacy.py", None), "co_change"), (("shop/settings_reader.py", "tax_rate"), "config_key")],
 )
-def test_links_the_graph_does_not_store_are_hops_of_their_own(case, target, hop):
-    t = _by_target(xf.run_case(case[0], case[1] / "cache"))[target]
+def test_links_the_graph_does_not_store_are_hops_of_their_own(row, target, hop):
+    t = _by_target(row)[target]
     assert t["b_by_type"][hop] == 1 and (t["b_hops"], t["b_path"]) == (1, [hop])
     assert not t["a_file_named"]  # the evidence block lists callers and callees, not these links
 
 
-def test_a_module_the_changed_file_imports_is_reached_through_its_file_and_the_import(case):
+def test_a_module_the_changed_file_imports_is_reached_through_its_file_and_the_import(row):
     # total -> models.py (it defines total) -> DEFAULT_RATE (models.py imports it) -> rates.py (it defines it)
-    t = _by_target(xf.run_case(case[0], case[1] / "cache"))[("shop/rates.py", None)]
+    t = _by_target(row)[("shop/rates.py", None)]
     assert t["found_at_head"] and t["b_hops"] is not None and "import" in t["b_path"]
     assert t["b_by_type"]["import"] is None  # imports alone never leave the changed function
     assert t["b_ref_hops"] is None  # nor do the index's reference edges: the file is reached through containment
 
 
-def test_each_reach_carries_the_size_of_the_neighbourhood_it_was_found_in(case):
-    row = xf.run_case(case[0], case[1] / "cache")
+def test_each_reach_carries_the_size_of_the_neighbourhood_it_was_found_in(row):
     near, by_target = row["within"], _by_target(row)
     assert row["starts"] == 1 and set(near) == {"all", "ref", *xf.HOP_TYPES}
     assert near["caller"] == [1, 2, 2]  # total <- price <- test_price, and nothing calls the test
@@ -132,15 +138,15 @@ def test_each_reach_carries_the_size_of_the_neighbourhood_it_was_found_in(case):
     assert by_target[("shop/report.py", "unrelated")]["b_within"] is None
 
 
-def test_an_unrelated_function_is_unreachable_and_unnamed(case):
-    t = _by_target(xf.run_case(case[0], case[1] / "cache"))[("shop/report.py", "unrelated")]
+def test_an_unrelated_function_is_unreachable_and_unnamed(row):
+    t = _by_target(row)[("shop/report.py", "unrelated")]
     assert t["b_hops"] is None and set(t["b_by_type"].values()) == {None}
     assert not (t["a_file_named"] or t["a_symbol_named"] or t["c_sections"])
 
 
 def test_counts_only_rows_carry_no_names_and_the_summary_counts_the_non_test_targets(case, tmp_path):
     cases = tmp_path / "cases.jsonl"
-    cases.write_text(json.dumps(case[0]) + "\n")
+    cases.write_text(json.dumps(case) + "\n")
     out, summary = tmp_path / "out.jsonl", tmp_path / "summary.json"
     xf.main([str(cases), str(out), "--cache", str(tmp_path / "cache"), "--counts-only", "--summary", str(summary)])
     text = out.read_text()

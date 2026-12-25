@@ -11,6 +11,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review.engine import review
 from code_intel.review.reach import reach_context
+from code_intel.tests.conftest import GitRepo
 from eval.review import reach_shown
 
 pytestmark = pytest.mark.measuring
@@ -22,11 +23,11 @@ CART_HEAD = CART.replace("    return _add(items)\n", "    if not items:\n       
 API = "from shop.cart import total\n\n\ndef checkout(items):\n    n = total(items) + 1\n" + "    n += 1\n" * 400 + "    return n\n"
 
 
-@pytest.fixture
-def shop(git_repo):
+@pytest.fixture(scope="module")
+def shop(tmp_path_factory):
     """``total`` now returns None: the graph's contract-change finding points at its caller ``checkout`` (another
     file), so ``--reach-order facts`` lists checkout, then the callee ``_add``."""
-    repo = git_repo("shop")
+    repo = GitRepo(tmp_path_factory.mktemp("shop"))
     for path, text in (("shop/__init__.py", ""), ("shop/cart.py", CART), ("shop/api.py", API)):
         repo.write(path, text)
     repo.commit("cart")
@@ -61,8 +62,23 @@ def diff(shop) -> str:
     return shop.git("diff", "--no-color", "--no-ext-diff", "-U3", "-M", "HEAD~1", "HEAD")
 
 
-def test_the_budget_each_block_needs_is_the_one_the_product_shows_it_at(shop):
-    full = run(shop, "--reach-tokens", "10000000")
+@pytest.fixture(scope="module")
+def full(shop):
+    return run(shop, "--reach-tokens", "10000000")
+
+
+@pytest.fixture(scope="module")
+def budget(full) -> int:
+    """Room for checkout alone."""
+    return reach_shown.needs_tokens(reach_shown.split_blocks(full["reach"]))[0]
+
+
+@pytest.fixture(scope="module")
+def arm(shop, budget):
+    return run(shop, "--reach-tokens", str(budget))
+
+
+def test_the_budget_each_block_needs_is_the_one_the_product_shows_it_at(shop, full):
     listed = reach_shown.split_blocks(full["reach"])
     assert [reach_shown.parse_block(b)["symbol"] for b in listed] == ["checkout", "_add"]
     needs = reach_shown.needs_tokens(listed)
@@ -76,10 +92,7 @@ def test_the_budget_each_block_needs_is_the_one_the_product_shows_it_at(shop):
     assert needs[0] < needs[1]
 
 
-def test_the_manifest_lists_every_reached_block_and_which_the_model_got(shop):
-    full = run(shop, "--reach-tokens", "10000000")
-    budget = reach_shown.needs_tokens(reach_shown.split_blocks(full["reach"]))[0]  # room for checkout alone
-    arm = run(shop, "--reach-tokens", str(budget))
+def test_the_manifest_lists_every_reached_block_and_which_the_model_got(shop, full, budget, arm):
     man = reach_shown.manifest([arm, arm], full, diff(shop), budget)
     assert (man["order"], man["replay_ok"], man["draws_agree"], man["listed"], man["shown"]) == ("facts", True, True, 2, 1)
     checkout, add = man["blocks"]
@@ -108,10 +121,8 @@ def test_the_manifest_lists_every_reached_block_and_which_the_model_got(shop):
         ({"path": "shop/other.py", "line": 1}, "absent"),
     ],
 )
-def test_each_gold_item_gets_the_first_place_that_held_it(shop, gold, place):
-    full = run(shop, "--reach-tokens", "10000000")
-    budget = reach_shown.needs_tokens(reach_shown.split_blocks(full["reach"]))[0]
-    man = reach_shown.manifest([run(shop, "--reach-tokens", str(budget))], full, diff(shop), budget)
+def test_each_gold_item_gets_the_first_place_that_held_it(shop, full, budget, arm, gold, place):
+    man = reach_shown.manifest([arm], full, diff(shop), budget)
     out = reach_shown.where(man, gold | {"id": "g"})
     assert out["where"] == place and out["id"] == "g"
     if place == "reached":
@@ -127,8 +138,7 @@ def test_a_fact_on_a_gold_line_counts_and_a_draw_with_other_context_is_flagged()
     assert reach_shown.where(man, {"path": "x.py", "line": 2})["where"] == "reach"
 
 
-def test_without_the_arms_reach_text_the_shown_blocks_are_replayed_from_the_full_run(shop):
-    full = run(shop, "--reach-tokens", "10000000")
+def test_without_the_arms_reach_text_the_shown_blocks_are_replayed_from_the_full_run(shop, full):
     arm = {k: v for k, v in run(shop).items() if k != "reach"}  # an arm run without --reach
     man = reach_shown.manifest([arm], full, None, 8_000)
     assert (man["reach_recorded"], man["replay_ok"], man["shown"], man["diff"]) == (False, None, 2, None)
@@ -143,8 +153,7 @@ def test_diff_spans_read_the_head_side_of_each_hunk():
     assert reach_shown.diff_spans(text) == [{"path": "a.py", "start": 1, "end": 4}, {"path": "new.py", "start": 1, "end": 1}]
 
 
-def test_the_two_steps_run_from_the_command_line(shop, tmp_path):
-    full = run(shop, "--reach-tokens", "10000000")
+def test_the_two_steps_run_from_the_command_line(shop, full, tmp_path):
     files = {"arm.json": run(shop), "full.json": full}
     for name, data in files.items():
         (tmp_path / name).write_text(json.dumps(data))
