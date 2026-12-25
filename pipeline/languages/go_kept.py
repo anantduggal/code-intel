@@ -81,11 +81,11 @@ class _Types:
         if isinstance(t, ParamOf):
             return ("P", t.index)
         if isinstance(t, ListOf):
-            return ("L", self(t.elem), self(t.key))
+            return ("L", self(t.elem), self(t.key), t.plain)
         if isinstance(t, FuncOf):
             return ("F", self.all(t.results), self.all(t.params), t.variadic, self.all(t.type_params))
         if isinstance(t, StructOf):
-            return ("S", tuple([(name, self(x)) for name, x in t.fields]), self.all(t.embedded))
+            return ("S", tuple([(name, self(x)) for name, x in t.fields]), self.all(t.embedded), tuple(sorted(t.plain)))
         if isinstance(t, InterfaceOf):
             return ("I", tuple([(name, self(f), key) for name, f, key in t.methods]), self.all(t.embedded), t.node_ids)
         return ("E", self.all(t.types))
@@ -110,12 +110,12 @@ def _types_of(said: list[list]) -> Callable[[int], Any]:
         elif kind == "P":
             done.append(ParamOf(made[0]))
         elif kind == "L":
-            done.append(ListOf(of(made[0]), of(made[1])))
+            done.append(ListOf(of(made[0]), of(made[1]), made[2]))
         elif kind == "F":
             results, params, variadic, own = made
             done.append(FuncOf(each(results), each(params), variadic, each(own)))
         elif kind == "S":
-            done.append(StructOf(tuple([(name, of(i)) for name, i in made[0]]), each(made[1])))
+            done.append(StructOf(tuple([(name, of(i)) for name, i in made[0]]), each(made[1]), frozenset(made[2])))
         elif kind == "I":
             methods = tuple([(name, of(i), (key[0], key[1])) for name, i, key in made[0]])
             done.append(InterfaceOf(methods, each(made[1]), tuple(made[2])))

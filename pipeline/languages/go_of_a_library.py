@@ -6,13 +6,14 @@ that the project itself declares: name -> whose it is, how, and where it stands 
 
 A word is noted only where no code of the project can run there or be meant:
 
-- "fixed": a type or a function of a library's package (`http.Header`), and a method of a value whose type is a library's concrete one;
+- "fixed": a type or a function of a library's package (`http.Header`), a method of a value whose type is a library's concrete one, and a
+  field or a variable of a library whose type cannot hold a function;
 - "interface": a method of a library's interface, or of `error`: with it stand the methods of the project that can run there, those with its
-  signature (:func:`with_what_can_run`). For any other symbol of that name the word is settled;
-- "holder": a library's field or variable that can hold a function of the project (`req.GetBody = body`, `flag.Usage = usage`), so the
-  reader has to know whether somebody hands on the one that is asked for. One of another type than a function is "fixed".
+  signature (:func:`with_what_can_run`). For any other symbol of that name the word is settled.
 
-Where the type is not known, nothing is noted, nor where it is not known that the package is a library's.
+A library's field or variable that can hold a function is not noted (`req.GetBody()`, `flag.Usage()`): what runs there can be one of the
+project, and it can come there in too many ways to tell that none is taken (through an interface, a list, an `any`). Nor is a word whose
+type is not known, or where it is not known that the package is a library's.
 """
 
 from __future__ import annotations
@@ -22,14 +23,14 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from pipeline.languages.engine import text
-from pipeline.languages.go_types import ERROR, TYPE_PARAMETER, EitherOf, FuncOf, GoType, TypeRef
+from pipeline.languages.go_types import ERROR, TYPE_PARAMETER, EitherOf, FuncOf, GoType, ListOf, ParamOf, TypeRef
 
 if TYPE_CHECKING:
     from tree_sitter import Node
 
     from pipeline.languages.go import _CallWalker
 
-#: File node metadata: {name: [[whose, "fixed", "holder" or "interface", [[line, column], ...]], ...]}, for "interface" with the ids
+#: File node metadata: {name: [[whose, "fixed" or "interface", [[line, column], ...]], ...]}, for "interface" with the ids
 #: of the methods that can run there behind the places, if any can
 NOTES = "of_a_library"
 NOTED_IN = ".go"  # the files that can have them
@@ -54,8 +55,8 @@ class OfALibrary:
             return
         package, _name = self.w._qualified(n)
         if package:
-            if self._is_outside(package):
-                self._note(package, name, "fixed" if self._is_fixed(package, name) else "holder", last)
+            if self._is_outside(package) and self._is_fixed(package, name):
+                self._note(package, name, "fixed", last)
         elif n.type == "selector_expression" and (whose := self._whose(self.w.infer(on), name)) is not None:
             self._note(*whose, last)
 
@@ -63,8 +64,8 @@ class OfALibrary:
         """`Header: h` in a literal of the type ``t``."""
         name, t = text(key, self.w.src), self.p.unaliased(t)
         if name in self.p.own_names and isinstance(t, TypeRef) and self._is_outside(t.pkg):
-            holds = any(self._can_hold(found.type) for found in self.p.select(t, name, self.w.gf))
-            self._note(f"{t.pkg}.{t.name}", name, "holder" if holds else "fixed", key)
+            if not any(self._can_hold(found.type, found.plain) for found in self.p.select(t, name, self.w.gf)):
+                self._note(f"{t.pkg}.{t.name}", name, "fixed", key)
 
     def notes(self) -> Notes:
         return {
@@ -80,15 +81,26 @@ class OfALibrary:
             for path, each in known
         )
 
-    def _can_hold(self, t: GoType | None) -> bool:
-        """Whether a field or a variable of the type can hold a function that is called by its name. An interface can hold one, too, but nobody
-        can call that by the name."""
-        made_of = self.p.underlying(t)
-        if isinstance(made_of, EitherOf):
-            return any(map(self._can_hold, made_of.types))
-        if isinstance(made_of, TypeRef):
-            return made_of.pkg != "" and not self.p._is_known(made_of)
-        return made_of is None or isinstance(made_of, FuncOf)
+    def _can_hold(self, t: GoType | None, plain: bool = False) -> bool:
+        """Whether a field or a variable of the type can hold a function that is called by its name, itself or in a list (`hooks["x"]()`). An
+        interface can hold one, too, but nobody can call that by the name. ``plain``: it is a type of Go itself."""
+        todo, seen = [(t, plain)], set[TypeRef]()
+        while todo:
+            t, plain = todo.pop()
+            if plain or t in seen:
+                continue
+            if isinstance(t, TypeRef):
+                seen.add(t)
+            made_of = self.p.underlying(t)
+            if isinstance(made_of, EitherOf):
+                todo += [(each, False) for each in made_of.types]
+            elif isinstance(made_of, ListOf):
+                todo.append((made_of.elem, made_of.plain))
+            elif made_of is None or isinstance(made_of, (FuncOf, ParamOf)):
+                return True
+            elif isinstance(made_of, TypeRef) and made_of.pkg != "" and not self.p._is_known(made_of):
+                return True
+        return False
 
     def _is_outside(self, package: str) -> bool:
         return package not in ("", TYPE_PARAMETER) and all(map(self.p.is_of_a_library, package.split("|")))
@@ -110,8 +122,9 @@ class OfALibrary:
             for interface in ways:  # its own, or what a struct has from one that it embeds
                 whose.add((interface.name if interface == ERROR else f"{interface.pkg}.{interface.name}", "interface"))
             if not ways:
-                holds = self._can_hold(found.type) if found.is_field or not found.found else False
-                whose.add((f"{of.pkg}.{of.name}", "holder" if holds else "fixed"))
+                if (found.is_field or not found.found) and self._can_hold(found.type, found.plain):
+                    return None
+                whose.add((f"{of.pkg}.{of.name}", "fixed"))
         if len(whose) != 1:
             return None
         ((whole, how),) = whose

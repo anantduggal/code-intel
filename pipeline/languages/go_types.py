@@ -59,6 +59,7 @@ class ListOf:
 
     elem: GoType | None
     key: GoType | None = None
+    plain: bool = field(default=False, compare=False)  # what it holds is of a type of Go itself (`[]string`): not followed, but known
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class FuncOf:
 class StructOf:
     fields: tuple[tuple[str, GoType | None], ...] = ()  # an embedded type is a field of its own name too
     embedded: tuple[TypeRef, ...] = ()
+    plain: frozenset[str] = field(default=frozenset(), compare=False)  # the fields of a type of Go itself, see ListOf
 
 
 @dataclass(frozen=True)
@@ -139,14 +141,14 @@ def substitute(t: GoType | None, args: Sequence[GoType | None], keys: Sequence[s
     if isinstance(t, TypeRef):
         return replace(t, args=each(t.args), keys=tuple(filled(k, keys) for k in t.keys)) if t.args else t
     if isinstance(t, ListOf):
-        return ListOf(substitute(t.elem, args, keys), substitute(t.key, args, keys))
+        return ListOf(substitute(t.elem, args, keys), substitute(t.key, args, keys), t.plain)
     if isinstance(t, FuncOf):
         return replace(t, results=each(t.results), params=each(t.params), type_params=each(t.type_params))
     if isinstance(t, EitherOf):
         return EitherOf(tuple(x for x in each(t.types) if x is not None))
     if isinstance(t, StructOf):
         embedded = tuple(e for e in each(t.embedded) if isinstance(e, TypeRef))
-        return StructOf(tuple((name, substitute(x, args, keys)) for name, x in t.fields), embedded)
+        return StructOf(tuple((name, substitute(x, args, keys)) for name, x in t.fields), embedded, t.plain)
     if isinstance(t, InterfaceOf):
         methods = tuple((name, replace(m, results=each(m.results), params=each(m.params)), key) for name, m, key in t.methods)
         return InterfaceOf(methods, tuple(e for e in each(t.embedded) if isinstance(e, TypeRef)), t.node_ids)
@@ -156,10 +158,11 @@ def substitute(t: GoType | None, args: Sequence[GoType | None], keys: Sequence[s
 def agreed(a: GoType | None, b: GoType | None) -> GoType | None:
     """What two declarations of one name for different builds say together."""
     if isinstance(a, ListOf) and isinstance(b, ListOf):
-        return ListOf(agreed(a.elem, b.elem), agreed(a.key, b.key))
+        return ListOf(agreed(a.elem, b.elem), agreed(a.key, b.key), a.plain and b.plain)
     if isinstance(a, StructOf) and isinstance(b, StructOf):
         fields = dict(b.fields) | {name: agreed(t, dict(b.fields).get(name, t)) for name, t in a.fields}
-        return StructOf(tuple(fields.items()), tuple(dict.fromkeys((*a.embedded, *b.embedded))))
+        plain = frozenset(name for name in fields if all(name in x.plain or name not in dict(x.fields) for x in (a, b)))
+        return StructOf(tuple(fields.items()), tuple(dict.fromkeys((*a.embedded, *b.embedded))), plain)
     if isinstance(a, FuncOf) and isinstance(b, FuncOf) and len(a.results) == len(b.results) and a.type_params == b.type_params:
         params = tuple(map(agreed, a.params, b.params)) if len(a.params) == len(b.params) else ()
         return replace(a, results=tuple(map(agreed, a.results, b.results)), params=params, variadic=a.variadic and b.variadic)
@@ -489,12 +492,14 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
             path = gf.imports.get(text(n.child_by_field_name("package"), source))
             return TypeRef(path, text(n.child_by_field_name("name"), source)) if path else None
         if n.type in ("slice_type", "array_type", "implicit_length_array_type"):
-            return ListOf(read(n.child_by_field_name("element")))
+            element = n.child_by_field_name("element")
+            return ListOf(read(element), plain=is_plain(element))
         if n.type == "map_type":
-            return ListOf(read(n.child_by_field_name("value")), read(n.child_by_field_name("key")))
+            value = n.child_by_field_name("value")
+            return ListOf(read(value), read(n.child_by_field_name("key")), is_plain(value))
         if n.type == "channel_type":
-            carried = read(n.child_by_field_name("value"))
-            return ListOf(carried, carried)
+            value = n.child_by_field_name("value")
+            return ListOf(carried := read(value), carried, is_plain(value))
         if n.type in ("function_type", "func_literal", "function_declaration", "method_declaration", "method_elem"):
             params = n.child_by_field_name("parameters")
             variadic = params is not None and any(c.type == "variadic_parameter_declaration" for c in params.named_children)
@@ -520,6 +525,14 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
             return InterfaceOf(named, embedded, ids) if named or embedded else None
         return None
 
+    def is_plain(n) -> bool:
+        """Whether it is a type of Go itself that has a name, or a pointer to one."""
+        while n is not None and n.type in _WRAPPERS and len(n.named_children) == 1:
+            n = n.named_children[0]
+        if n is None or n.type != "type_identifier" or (name := text(n, source)) in positions:
+            return False
+        return name in GO_BASIC_TYPES - gf.package.hides and (local(name) if local is not None else gf.own.get(name)) is None
+
     def listed(n) -> tuple[GoType | None, ...]:
         """The types of a parameter or result list, one per value."""
         if n is None:
@@ -538,17 +551,19 @@ def read_type(node, source: bytes, gf: GoFile, local: LocalType | None = None, w
     def struct(n) -> StructOf:
         fields: list[tuple[str, GoType | None]] = []
         embedded: list[TypeRef] = []
+        plain: set[str] = set()
         for body in n.named_children:
             for decl in body.named_children if body.type == "field_declaration_list" else ():
                 if decl.type != "field_declaration":
                     continue
                 t, names = read(decl.child_by_field_name("type")), decl.children_by_field_name("name")
                 fields += [(text(name, source), t) for name in names]
+                plain |= {text(name, source) for name in names if is_plain(decl.child_by_field_name("type"))}
                 if not names:
                     fields.append((embedded_name(decl.child_by_field_name("type"), source), t))
                     if isinstance(t, TypeRef):
                         embedded.append(t)
-        return StructOf(tuple(fields), tuple(embedded))
+        return StructOf(tuple(fields), tuple(embedded), frozenset(plain))
 
     return read(node)
 

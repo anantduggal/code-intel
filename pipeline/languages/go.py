@@ -134,7 +134,6 @@ _MAIN = re.compile(rb"^func[ \t]+main[ \t]*\(", re.M)
 _EVERY_BUILD = 2  # see build_rank
 _LONGEST = 1 << 16  # characters of a type without its aliases; of a longer one is not known what it is, so it may fit
 _WORD = re.compile(r"(\.\.\.)?([^\s(),*\[\]]+)")  # a name in a signature, after the dots of a variadic parameter
-_EITHER = re.compile(r"(\.\.\.)?[^\s(),*\[\]|]+(?:\|[^\s(),*\[\]|]+)+")  # a name that one of several packages has (`a|b.Thing`), see GoFile.either
 _GENERATED = re.compile(r"^// Code generated .* DO NOT EDIT\.$", re.M)
 
 
@@ -195,6 +194,7 @@ class Selected:
     is_field: bool = False
     key: Signature | None = None  # of a method
     likely: bool = True  # whether the plain build is one of them, or the machine decides
+    plain: bool = False  # a field of a type of Go itself (`int`), which ``type`` does not say
 
     @property
     def found(self) -> bool:
@@ -563,6 +563,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._from_outside: dict[str, GoPackage | None] = {}  # see package
         self._declared: dict[str, list[tuple[TypeRef, str]]] = {}  # the same, test files included
         self._called: dict[str, list[str]] = {}  # name -> the methods of the project with it, those of interfaces and of tests included
+        self._said_outside: dict[str, bool] = {}  # see is_of_a_library
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -1416,7 +1417,9 @@ class GoPlugin(BaseLanguagePlugin):
         tables.asks = {path: tuple(asks) for path, asks in self._asks.items() if asks}
         tables.brought = frozenset(ask for asks in tables.asks.values() for ask in asks if self._brought_by(ask))
         tables.always = frozenset(self._always)
-        asked = {*self._names_outside, *(self._read_from._asked if self._read_from is not None else ()), *(kept.others if kept is not None else ())}
+        read_from = self._read_from._asked if self._read_from is not None else ()
+        said = self._said_outside.keys() - self._packages.keys() - std_declarations().keys()
+        asked = {*self._names_outside, *read_from, *said, *(kept.others if kept is not None else ())}
         tables.others = {path: self._found(path) for path in sorted(asked)}
         read = {path: unread.as_data() for path, unread in self._read_from._unread.items()} if self._read_from is not None else {}
         packages, outside, compared = (
@@ -1425,9 +1428,9 @@ class GoPlugin(BaseLanguagePlugin):
         graph.kept[self.id] = {**tables.as_data(), "texts": self._texts.as_data(), "packages": packages, "outside": outside, "compared": compared}
 
     def _found(self, package: str) -> str:
-        """What there is on this machine of a package of another module, as a digest."""
+        """What there is on this machine of a package of another module, as a digest, and whether a go.mod says that it is of one."""
         if package not in self._on_disk:
-            found = hashlib.blake2b(digest_size=8)
+            found = hashlib.blake2b(str(self._others is not None and self._others.names(package)).encode(), digest_size=8)
             for part in self._others.said_of(package) if self._others is not None else ():
                 found.update(part)
             self._on_disk[package] = found.hexdigest()
@@ -1817,14 +1820,27 @@ class GoPlugin(BaseLanguagePlugin):
         if not self._called:
             for node_id in self._sigs:
                 self._called.setdefault(node_id.rpartition(":")[0].rpartition(".")[2], []).append(node_id)
-        asked = self.method_set(interface).get(name)  # not known: any signature will do
-        return [n for n in self._called.get(name, ()) if asked is None or instances([_sure_of(asked)], [_sure_of(self._sigs[n])])]
+        asked = self.method_set(interface).get(name)
+        fits = [self._as_known(asked)] if asked is not None else []  # not known: any signature will do
+        return [n for n in self._called.get(name, ()) if not fits or instances(fits, [self._as_known(self._sigs[n])])]
+
+    def _as_known(self, key: Signature) -> Signature:
+        """The signature with `?` for each type that is not found: it can be an alias of any other (`golang.org/x/net/context.Context` is
+        one), and of several packages that can have it (`a|b.Thing`) only one is meant."""
+
+        def known(m: re.Match[str]) -> str:
+            path, _dot, name = m[2].rpartition(".")
+            return m[0] if not path or self._info(TypeRef(path, name)) is not None else f"{m[1] or ''}{UNKNOWN}"
+
+        return _WORD.sub(known, key[0]), _WORD.sub(known, key[1])
 
     def is_of_a_library(self, package: str) -> bool:
         """Whether an import path is known to lead out of the project: to the standard library, or to a module that a go.mod names. Any other
         that is not found can be the project's own: a folder of a GOPATH without a go.mod, or code that is still to be generated."""
-        known = package in std_declarations() or (self._others is not None and self._others.names(package))
-        return known and package not in self._packages
+        if package not in self._said_outside:
+            named = self._others is not None and self._others.names(package)
+            self._said_outside[package] = package not in self._packages and (named or package in std_declarations())
+        return self._said_outside[package]
 
     def _there(self, t: TypeRef | InterfaceOf, which: int = -1) -> Way:
         """The builds that have a type, or that declaration of it; nothing where every build has it, or none can."""
@@ -2023,12 +2039,6 @@ def _is_of_package(t: TypeRef) -> bool:
     return not t.args and not t.keys and t.pkg != TYPE_PARAMETER and "#" not in t.name
 
 
-def _sure_of(key: Signature) -> Signature:
-    """A signature in which a type that one of several packages has can be any."""
-    any_type = rf"\1{UNKNOWN}"
-    return _EITHER.sub(any_type, key[0]), _EITHER.sub(any_type, key[1])
-
-
 def _instance(key: Signature, args: Sequence[str] | None) -> Signature:
     """The signature of a method of a generic type for these arguments; None: for any."""
     return filled(key[0], args), filled(key[1], args)
@@ -2041,7 +2051,9 @@ def _look(
     beside, below = [], []
     for shape, alias, of, way in versions:
         if isinstance(shape, StructOf):
-            hits += ((way, Selected(of, None, fld_type, is_field=True)) for fld, fld_type in shape.fields if fld == name)
+            hits += (
+                (way, Selected(of, None, fld_type, is_field=True, plain=name in shape.plain)) for fld, fld_type in shape.fields if fld == name
+            )
             below += (_At(e, of, 0, way, at.twice) for e in shape.embedded)
         elif isinstance(shape, InterfaceOf):
             for i, (method, method_type, key) in enumerate(shape.methods):

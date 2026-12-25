@@ -497,7 +497,6 @@ class _Edges:
     leads: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # file -> the symbols of the name that its links lead to
     # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
     columns: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
-    handed_on: bool = False  # somebody uses one of them as a value: a library's field or variable can hold it then
     receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
 
     @staticmethod
@@ -538,7 +537,6 @@ class _Edges:
                     self.used.add((path, line, column))
         for line in lines if path else ():
             self.by_caller[caller][callee].add(line)
-        self.handed_on |= callee in self.asked and user.via == EdgeType.REFERENCES
         if callee == self.target:
             if caller != callee:
                 self.into_target.setdefault(caller, dataclasses.replace(user, line=next(iter(lines), None)))
@@ -579,10 +577,6 @@ class _Edges:
             self.receivers[path, line, symbol] = {receiver(m) for m in [m for m in words if m.col in columns] or words}
         return self.receivers[path, line, symbol]
 
-    def can_be_behind(self, word: _OfALibrary) -> bool:
-        """Whether a word of a library can lead to what is asked for: an interface's method can run it, a field or a variable can hold it."""
-        return bool(self.asked & word.may_run) or (word.how == "holder" and self.handed_on)
-
     def uncovered(self, covered: set[str]) -> list[GraphOnly]:
         """Edges into the target from a def (or, for a module-level edge, a file) that holds no code use of the names."""
         return [
@@ -596,7 +590,6 @@ class _OfALibrary(NamedTuple):
     """A word of the code that a library's package or type gives its meaning."""
 
     symbol: str  # in the form of a node's id
-    how: str  # "fixed", "holder" or "interface"
     may_run: frozenset[str]  # the project's methods that a call of an interface's method can run
 
 
@@ -609,8 +602,8 @@ def _words_of_a_library(adapter: GraphStore, paths: Iterable[str], names: Collec
     for path, noted in adapter.query(asked, {"ids": ids}) if ids else ():
         words = out[path] = {}
         notes = json.loads(noted) if noted is not None else {}
-        for whose, how, places, *may_run in (each for name in names for each in notes.get(name, ())):
-            it = _OfALibrary(f"<library>:{whose}:{NodeKind.EXTERNAL_MODULE}", how, frozenset(*may_run))
+        for whose, _how, places, *may_run in (each for name in names for each in notes.get(name, ())):
+            it = _OfALibrary(f"<library>:{whose}:{NodeKind.EXTERNAL_MODULE}", frozenset(*may_run))
             words.update(((line, column), it) for line, column in places)
     return out
 
@@ -739,7 +732,7 @@ def _code_use(
         aside = {reached for reached in res.reached if is_aside(reached)}
         res = res._replace(reached=frozenset(aside), exact=True) if aside and edges.target not in res.reached else res
     to_target = edges.target in res.reached
-    if theirs is not None and not (res.exact and res.reached) and not edges.can_be_behind(theirs):
+    if theirs is not None and not (res.exact and res.reached) and not edges.asked & theirs.may_run:
         return _Use("calls-other" if edges.target else "linked", theirs.symbol, AT_LINE)
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)

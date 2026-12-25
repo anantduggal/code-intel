@@ -25,10 +25,14 @@ CART = """
 OPEN, NOT_IT = "no link says what is meant there", "Not it: "
 
 
-def answer(root: Path, symbol: str, **files: str) -> str:
-    """What `callers` says of a symbol of a project with these files."""
+def answer(root: Path, symbol: str, files: dict[str, str] | None = None, **code: str) -> str:
+    """What `callers` says of a symbol of a project with this code, each in a file of its name, and these files."""
     repo = Repo(root / "repo")
-    for path, text in {"go.mod": "module shop\n\ngo 1.24\n", **{f"{name}.go": text for name, text in files.items()}}.items():
+    for path, text in {
+        "go.mod": "module shop\n\ngo 1.24\n",
+        **(files or {}),
+        **{f"{name}.go": text for name, text in code.items()},
+    }.items():
         repo.write(path, textwrap.dedent(text).lstrip())
     repo.commit("shop")
     db = repo.path / ".code-intel" / "graph.db"
@@ -108,32 +112,56 @@ def test_but_not_that_of_a_type_that_does_not(tmp_path: Path) -> None:
     assert open_lines(said) == [] and "net/http.ResponseWriter.Header 1" in not_it(said)
 
 
-BODY = """
-    package shop
-    import (
-        "io"
-        "net/http"
-    )
-    func GetBody() (io.ReadCloser, error) { return nil, nil }
-    func Use(req *http.Request) {
-        %s
-        req.GetBody()
-    }
-    """
+FAR = {
+    "go.mod": "module shop\n\ngo 1.24\n\nrequire example.net/far v1.0.0\n",
+    "vendor/modules.txt": "# example.net/far v1.0.0\n## explicit\nexample.net/far\n",
+    "vendor/example.net/far/far.go": """
+        package far
+        type Hook func()
+        type Level int
+        type Header map[string][]string
+        type Tree []Tree
+        type Box[T any] struct{ Held T }
+        type Config struct {
+            Run func()
+            ByName map[string]func()
+            Hooks []Hook
+            Code, Size int
+            Names []*string
+            Head Header
+            At Level
+            Any any
+            Wood Tree
+        }
+        var OnExit Hook
+        var Version = "1"
+        var Known = []string{"a"}
+        """,
+}
 
 
-@pytest.mark.parametrize(("line", "is_open"), [("req.GetBody = GetBody", True), ("GetBody()", False)])
-def test_a_librarys_field_can_hold_a_function_that_is_handed_on(tmp_path: Path, line: str, is_open: bool) -> None:
-    said = answer(tmp_path, "GetBody", body=BODY % line)
-    assert ("req.GetBody()" in open_lines(said)) == is_open
-    assert ("net/http.Request.GetBody 1" in not_it(said)) != is_open
+@pytest.mark.parametrize(
+    ("line", "name"),
+    [
+        ("c.Run()", "Run"),
+        ('c.ByName["x"]()', "ByName"),
+        ("c.Hooks[0]()", "Hooks"),
+        ("far.OnExit()", "OnExit"),
+        ("b.Held()", "Held"),
+        ("_ = far.Config{Run: nil}", "Run"),
+    ],
+)
+def test_a_line_where_a_librarys_value_can_be_a_function_stays_open(tmp_path: Path, line: str, name: str) -> None:
+    """The project's own can be in there, and by more ways than anybody can list: through an interface, an `any`, a list."""
+    use = f'package shop\nimport "example.net/far"\nfunc {name}() {{}}\nfunc Use(c far.Config, b far.Box[func()]) {{\n\t{line}\n}}\n'
+    assert line in open_lines(answer(tmp_path, name, files=FAR, use=use))
 
 
-@pytest.mark.parametrize(("line", "is_open"), [("flag.Usage = Usage", True), ("Usage()", False)])
-def test_so_can_a_variable_of_its_package(tmp_path: Path, line: str, is_open: bool) -> None:
-    use = 'package shop\nimport "flag"\nfunc Usage() {}\nfunc Use() {\n    %s\n    flag.Usage()\n}\n'
-    said = answer(tmp_path, "Usage", use=use % line)
-    assert ("flag.Usage()" in open_lines(said)) == is_open and ("flag.Usage 1" in not_it(said)) != is_open
+@pytest.mark.parametrize("name", ["Code", "Size", "Names", "Head", "At", "Any", "Wood"])
+def test_but_not_where_its_type_holds_none(tmp_path: Path, name: str) -> None:
+    use = f'package shop\nimport "example.net/far"\nfunc {name}() {{}}\nfunc Use(c far.Config) {{\n\t_ = c.{name}\n}}\n'
+    said = answer(tmp_path, name, files=FAR, use=use)
+    assert f"_ = c.{name}" not in open_lines(said) and f"example.net/far.Config.{name} 1" in not_it(said)
 
 
 CLOSER = """
@@ -170,13 +198,29 @@ def test_a_struct_around_it_has_the_other_methods(tmp_path: Path, value: str, me
     assert any(f"rc.{name}(" in line for line in open_lines(said)) and "io.ReadCloser" not in not_it(said)
 
 
+def test_a_type_that_is_not_found_can_be_an_alias_of_the_one(tmp_path: Path) -> None:
+    """`golang.org/x/net/context.Context` is `context.Context`, and is not on this machine."""
+    mine = """
+        package shop
+        import (
+            "database/sql/driver"
+            "golang.org/x/net/context"
+        )
+        type Mine struct{}
+        func (Mine) Ping(c context.Context) error { return nil }
+        func Use(p driver.Pinger) { p.Ping(nil) }
+        """
+    said = answer(tmp_path, "Mine.Ping", mine=mine)
+    assert open_lines(said) == ["func Use(p driver.Pinger) { p.Ping(nil) }"]
+
+
 def test_a_signature_that_is_not_known_whole_can_be_the_one(tmp_path: Path) -> None:
     """Neither `go-a` nor `go-b` is on this machine, so nothing says which of them is called `alpha`."""
     files = {
         "vendor/modules.txt": "# example.net/lib v1.0.0\n## explicit\nexample.net/lib\n",
         "vendor/example.net/lib/lib.go": 'package lib\nimport alpha "example.net/go-a"\ntype Doer interface{ Do(x alpha.T); Rest() }\n',
         "mine.go": 'package shop\nimport (\n"example.net/go-a"\n"example.net/go-b"\n)\ntype Mine struct{}\nfunc (Mine) Do(x alpha.T) {}\nvar _ beta.T\n',
-        "other.go": "package shop\ntype Other struct{}\nfunc (Other) Do(n int) {}\n",
+        "other.go": "package shop\ntype Other struct{}\nfunc (Other) Do(n, m int) {}\n",
         "use.go": 'package shop\nimport "example.net/lib"\nfunc Use(d lib.Doer) { d.Do(nil) }\n',
     }
     graph = link_module(tmp_path, files, needs="require example.net/lib v1.0.0")
@@ -191,10 +235,16 @@ def test_a_package_that_is_not_found_is_a_librarys_only_where_a_go_mod_names_it(
     """In a folder of a GOPATH the path of an own package leads nowhere, and so does that of code which is still to be generated."""
     use = 'package shop\nimport "example.net/shop/cart"\nfunc Use() { cart.Header() }\n'
     needs = "require example.net/shop v1.0.0" if is_named else ""
-    graph = link_module(tmp_path, {"cart/cart.go": "package cart\nfunc Header() {}\n", "use.go": use}, needs=needs)
+    lib = {
+        "vendor/modules.txt": "# example.net/shop v1.0.0\n## explicit\nexample.net/shop/cart\n",
+        "vendor/example.net/shop/cart/cart.go": "package cart\nfunc Header() {}\n",
+    }
+    graph = link_module(
+        tmp_path, {"cart/cart.go": "package cart\nfunc Header() {}\n", "use.go": use, **(lib if is_named else {})}, needs=needs
+    )
     node = graph.get_node("use.go:use.go:File")
     found = (node.metadata or {}).get(NOTES, {}) if node is not None else None
-    assert found == ({"Header": [["example.net/shop/cart.Header", "holder", [[3, 18]]]]} if is_named else {})
+    assert found == ({"Header": [["example.net/shop/cart.Header", "fixed", [[3, 18]]]]} if is_named else {})
 
 
 def test_a_variable_that_holds_an_error_can_hold_no_function(tmp_path: Path) -> None:
@@ -245,8 +295,8 @@ func Use(s far.Server, p far.Plain) { s.Shut(); p.Shut() }
     }
 
 
-def test_only_what_can_hold_a_function_can_run_one(tmp_path: Path) -> None:
-    """`Request.Header` is a map: that somebody hands on `Cart.Header` changes nothing there."""
+def test_that_somebody_hands_it_on_changes_nothing_at_a_map(tmp_path: Path) -> None:
+    """`Request.Header` holds texts: `Cart.Header` cannot be in there."""
     use = """
         package shop
         import "net/http"
@@ -387,8 +437,32 @@ FITS = """
         {"till.go": "package shop\ntype Host struct{}\n"},
         {"use.go": "package shop\nfunc Use() {}\n"},
         {"go.mod": "module shop\n\ngo 1.24\n\nrequire example.net/far v1.0.0\n"},
+        {"make.go": 'package shop\nimport "net/http"\nfunc Make() http.Header { return nil }\n'},
     ],
-    ids=["comes to fit", "a name more", "a name less", "the file goes", "a file comes", "the user goes", "go.mod names a library"],
+    ids=[
+        "comes to fit",
+        "a name more",
+        "a name less",
+        "the file goes",
+        "a file comes",
+        "the user goes",
+        "go.mod names a library",
+        "another type of a value",
+    ],
 )
 def test_an_update_notes_what_a_build_does(tmp_path: Path, edit: dict[str, str | None]) -> None:
     updated(tmp_path, SHOP, edit)
+
+
+def test_a_file_that_does_not_import_the_library_hears_of_the_go_mod(tmp_path: Path) -> None:
+    """`use.go` has a value of the library from `make.go`; then a folder outside the project stands for the library: nothing is known of that."""
+    before = {
+        "go.mod": "module shop\n\ngo 1.24\n\nrequire example.net/far v1.0.0\n",
+        "vendor/modules.txt": "# example.net/far v1.0.0\n## explicit\nexample.net/far\n",
+        "vendor/example.net/far/far.go": "package far\ntype Thing struct{}\nfunc (Thing) Header() {}\n",
+        "cart.go": CART,
+        "make.go": 'package shop\nimport "example.net/far"\nfunc Make() far.Thing { return far.Thing{} }\n',
+        "use.go": "package shop\nfunc Use() { Make().Header() }\n",
+    }
+    followed = updated(tmp_path, before, {"go.mod": f"{before['go.mod']}\nreplace example.net/far => ../far\n"})
+    assert {"make.go", "use.go"} <= followed and "cart.go" not in followed
