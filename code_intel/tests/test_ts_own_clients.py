@@ -11,6 +11,7 @@ from code_intel.constants import NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
+from code_intel.tests.graph_fixture import build_graph
 
 SERVER = """import express from 'express'
 import { add, list, one } from './store'
@@ -202,6 +203,17 @@ def test_a_variable_that_is_given_a_value_by_an_operator(tmp_path: Path, body: s
 )  # fmt: skip
 def test_a_number_in_an_address(tmp_path: Path, own: str, path: str) -> None:
     assert _paths_asked(tmp_path, own, "import { api } from './api'\nexport const page = () => api.next('/orders')") == {path}
+
+
+@pytest.mark.parametrize("beside", ["", "web/a-other.ts", "web/z-other.ts"])
+def test_a_file_that_has_nothing_to_do_with_a_page_leaves_its_requests(tmp_path: Path, beside: str) -> None:
+    """The request in the middle says ``/api/v1`` itself, and no route answers: the page asks for it all the same, whichever file is read first."""
+    other = "const send = (path: string) => fetch('/api' + path)\nexport const other = () => send('/orders')\n"
+    page = "import { next } from './m-api'\nexport const page = () => next('/orders')\n"
+    files = {"web/m-api.ts": "export const next = (path: string) => fetch(`/api/v1${path}`)\n", "web/page.ts": page}
+    graph = build_graph(tmp_path, {"server.ts": SERVER, **files, **({beside: other} if beside else {})})
+    asked = [n for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and n.file_path == "web/page.ts"]
+    assert [(n.metadata or {})["url_path"] for n in asked] == ["/api/v1/orders"]
 
 
 def test_a_counter_in_an_object_leads_to_the_route_of_any(tmp_path: Path) -> None:
