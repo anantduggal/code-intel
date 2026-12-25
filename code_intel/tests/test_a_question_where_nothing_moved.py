@@ -168,18 +168,20 @@ def test_a_question_loads_no_language(repo: Repo) -> None:
 
 
 def test_an_edit_that_no_question_waits_for_is_told_each_time_and_compared_once(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
-    db, file, said = repo.path / ".code-intel/graph.db", repo.path / "tool/main.go", list[str]()
+    db, file, said = repo.path / ".code-intel/graph.db", repo.path / "tool/main.rs", list[str]()
+    repo.write("tool/main.rs", "fn main() {}\n")
+    repo.commit("rust")
     build(repo.path, db, incremental=False)
     before = file.read_text()
-    file.write_text(before + "\nfunc more() {}\n")
-    repo.write("tool/new.go", "package main\n")
+    file.write_text(before + "\nfn more() {}\n")
+    repo.write("tool/new.rs", "fn new() {}\n")
     up_to_date(db, tell=said.append)
     with monkeypatch.context() as patch:
         _no_more_than_stamps(patch)
         up_to_date(db, tell=said.append)
-    assert len(said) == 2 and said[0] == said[1] and "tool/main.go and 1 more" in said[0]
+    assert len(said) == 2 and said[0] == said[1] and "tool/main.rs and 1 more" in said[0]
     file.write_text(before)
-    (repo.path / "tool/new.go").unlink()
+    (repo.path / "tool/new.rs").unlink()
     up_to_date(db, tell=said.append)
     assert len(said) == 2
 

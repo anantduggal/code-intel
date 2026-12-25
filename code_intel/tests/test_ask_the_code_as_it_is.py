@@ -45,11 +45,13 @@ SHOP = {
     "web/page.ts": "import { total } from './cart'\n\nexport function page() {\n  return total()\n}\n",
     ".github/workflows/ci.yml": "on: push\n",
 }
-#: Languages whose update no question waits for.
-NOT_QUICK = {
+GO = {
     "go.mod": "module example.com/shop\n\ngo 1.22\n",
     "cart.go": "package shop\n\nfunc Total() int { return 1 }\n\nfunc Order() int { return Total() }\n",
     "tax.go": "package shop\n\nfunc Tax() int { return Total() }\n",
+}
+#: A language whose update no question waits for.
+NOT_QUICK = {
     "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
     "src/lib.rs": "pub fn total() -> u32 {\n    1\n}\n\npub fn order() -> u32 {\n    total()\n}\n",
 }
@@ -171,7 +173,7 @@ def test_in_each_language(repo: Repo, path: str, old: str, new: str, symbol: str
 
 
 def _with_go_and_rust(repo: Repo) -> None:
-    for path, text in NOT_QUICK.items():
+    for path, text in {**GO, **NOT_QUICK}.items():
         repo.write(path, text)
     repo.commit("go and rust")
     build(repo.path, _db(repo), incremental=False)
@@ -182,18 +184,17 @@ def _stderr(symbol: str) -> str:
 
 
 def test_only_a_language_that_says_so_has_a_quick_update() -> None:
-    assert {plugin.id for plugin in load_plugins() if plugin.quick_update} == {"python", "typescript"}
+    assert {plugin.id for plugin in load_plugins() if plugin.quick_update} == {"go", "python", "typescript"}
 
 
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize(
     ("path", "text"),
     [
-        ("cart.go", NOT_QUICK["cart.go"].replace("Order", "Bill")),
         ("src/lib.rs", NOT_QUICK["src/lib.rs"].replace("order", "bill")),
-        ("more.go", "package shop\n\nfunc More() int { return Total() }\n"),
-        ("tax.go", None),
-        ("go.mod", NOT_QUICK["go.mod"].replace("shop", "store")),
+        ("src/more.rs", "pub fn more() -> u32 {\n    crate::total()\n}\n"),
+        ("src/lib.rs", None),
+        ("go.mod", GO["go.mod"].replace("shop", "store")),  # no file of a language that is waited for
     ],
 )
 def test_no_question_waits_for_a_language_whose_update_takes_long(
@@ -231,14 +232,14 @@ def test_no_question_waits_for_a_language_whose_update_takes_long(
 @pytest.mark.parametrize("why", ["a setting", "another version"])
 def test_a_question_that_builds_the_whole_graph_leaves_no_edit_out(repo: Repo, monkeypatch: pytest.MonkeyPatch, why: str) -> None:
     _with_go_and_rust(repo)
-    repo.write("more.go", "package shop\n\nfunc More() int { return Total() }\n")
-    symbol = "cart.go:Total"
-    assert "More" not in _callers(symbol) and "the answer has it as before" in _stderr(symbol)
+    repo.write("src/lib.rs", NOT_QUICK["src/lib.rs"].replace("order", "more"))
+    symbol = "src/lib.rs:total"
+    assert "more" not in _callers(symbol) and "the answer has it as before" in _stderr(symbol)
     if why == "a setting":
         repo.write(".code-intel.toml", '[dead_code]\nroots = ["shop.cart.total"]\n')
     else:
         monkeypatch.setattr(code_intel, "__version__", "the next one")
-    assert "More" in _callers(symbol)
+    assert "more" in _callers(symbol)
     assert _stderr(symbol) == ""
 
 
@@ -253,18 +254,71 @@ def test_a_question_waits_for_what_a_tsconfig_extends_also_where_git_ignores_it(
     assert _stderr("web/cart.ts:total") == ""
 
 
-def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+#: What is saved in a Go project, and who calls `Total` then; the last of them only where no language is slow.
+GO_EDITS: dict[str, tuple[dict[str, str | None], set[str]]] = {
+    "an edit": ({"cart.go": GO["cart.go"].replace("Order", "Bill")}, {"Bill", "Tax"}),
+    "a new file": ({"more.go": "package shop\n\nfunc More() int { return Total() }\n"}, {"Order", "Tax", "More"}),
+    "a file goes": ({"tax.go": None}, {"Order"}),
+    "a generated file that git ignores": (
+        {".gitignore": ".code-intel/\nmore.go\n", "more.go": "package shop\n\nfunc More() int { return Total() }\n"},
+        {"Order", "Tax"},
+    ),
+    "a half-written line": ({"cart.go": GO["cart.go"].replace("return Total()", "return Total(")}, {"Order", "Tax"}),
+    "the module has another name": (
+        {"go.mod": GO["go.mod"].replace("shop", "store"), "tax.go": GO["tax.go"].replace("Tax", "Vat")},
+        {"Order", "Vat"},
+    ),
+}
+
+
+@pytest.mark.parametrize("beside", ["Rust", "no slow language"])
+@pytest.mark.parametrize("what", GO_EDITS)
+def test_the_first_answer_after_an_edit_in_go_has_it(repo: Repo, tmp_path: Path, what: str, beside: str) -> None:
+    for path, text in {**GO, **(NOT_QUICK if beside == "Rust" else {})}.items():
+        repo.write(path, text)
+    repo.commit("go")
+    build(repo.path, _db(repo), incremental=False)
+    assert _callers("cart.go:Total") == {"Order", "Tax"}
+    files, callers = GO_EDITS[what]
+    for path, text in files.items():
+        if text is None:
+            (repo.path / path).unlink()
+        else:
+            repo.write(path, text)
+    assert _callers("cart.go:Total") == callers
+    said = _stderr("cart.go:Total")
+    if what == "a half-written line":
+        assert "cart.go cannot be read now, line 5" in said
+        return
+    if what == "the module has another name" and beside == "Rust":
+        assert said.startswith("go.mod changed since the graph was built")  # no file of a language that is waited for
+        return
+    assert said == ""
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(_db(repo), fresh)
+    assert not any(load_search(_db(repo)).diff(load_search(fresh)).values())
+
+
+def test_a_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also beside a slow language: only the Go files that import it are followed again."""
     monkeypatch.setenv("GOMODCACHE", str(tmp_path / "downloads"))
-    repo.write("row.go", 'package shop\n\nimport "example.com/table"\n\nfunc row(t *table.Table) { t.Add() }\n')
-    monkeypatch.setitem(NOT_QUICK, "go.mod", NOT_QUICK["go.mod"] + "\nrequire example.com/table v1.2.0\n")
+    repo.write("row.go", 'package shop\n\nimport "example.com/table"\n\nfunc row() { table.Pick(Red{}).Paint() }\n')
+    repo.write("red.go", "package shop\n\ntype Red struct{}\n\nfunc (Red) Paint() {}\n")
+    monkeypatch.setitem(GO, "go.mod", GO["go.mod"] + "\nrequire example.com/table v1.2.0\n")
     _with_go_and_rust(repo)
+    painted = ["callers", "red.go:Red.Paint:Method", "--json"]
+    assert not json.loads(CliRunner().invoke(cli, painted, catch_exceptions=False).stdout)["callers"]
     module = tmp_path / "downloads" / "example.com" / "table@v1.2.0"
     module.mkdir(parents=True)
-    (module / "table.go").write_text("package table\n\ntype Table struct{}\n\nfunc (t *Table) Add() {}\n")
-    _new_caller(repo)
-    assert f"{module} changed since the graph was built" in _stderr("shop/cart.py:total")
+    (module / "table.go").write_text("package table\n\nfunc Pick[T any](t T) T { return t }\n")
+    said = CliRunner().invoke(cli, painted, catch_exceptions=False)
+    assert "updating it" in said.stderr and [row["name"] for row in json.loads(said.stdout)["callers"]] == ["row"]
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(_db(repo), fresh)
     _no_build(monkeypatch)
-    assert _callers("shop/cart.py:total") == {"order", "gift"}
+    assert _callers("shop/cart.py:total") == {"order"} and _stderr("shop/cart.py:total") == ""
 
 
 @pytest.mark.parametrize("change", ["a commit alone", "a workflow", "a setting of Python", "a setup.py", "most files of Python"])
@@ -779,23 +833,23 @@ def test_a_server_answers_for_the_code_as_it_is(repo: Repo, change: Callable[[Re
 def test_a_server_says_which_edit_its_answer_lacks(repo: Repo) -> None:
     _with_go_and_rust(repo)
     server = create_mcp_server(_db(repo))
-    said = _ask(server, "cart.go:Total")
-    assert "Order" in said and "changed since" not in said
-    repo.write("cart.go", NOT_QUICK["cart.go"].replace("Order", "Bill"))
+    said = _ask(server, "src/lib.rs:total")
+    assert "order" in said and "changed since" not in said
+    repo.write("src/lib.rs", NOT_QUICK["src/lib.rs"].replace("order", "bill"))
     published = RevisionStore(_db(repo).parent).current()
-    said = _ask(server, "cart.go:Total")
-    assert "Order" in said and "cart.go changed since the graph was built" in said
-    refused = asyncio.run(_as_a_client(server, "cart.go:Totals"))
+    said = _ask(server, "src/lib.rs:total")
+    assert "order" in said and "src/lib.rs changed since the graph was built" in said
+    refused = asyncio.run(_as_a_client(server, "src/lib.rs:totals"))
     assert refused.isError and (refused.structuredContent or {})["status"] == "not_found"
     [why, lacks] = [block.text for block in refused.content if isinstance(block, TextContent)]
-    assert "cart.go:Totals" in why and "cart.go changed since the graph was built" in lacks
+    assert "src/lib.rs:totals" in why and "src/lib.rs changed since the graph was built" in lacks
     assert RevisionStore(_db(repo).parent).current() == published
     _new_caller(repo)
     said = _ask(server, "shop/cart.py:total")
-    assert "gift" in said and "cart.go changed since the graph was built" in said
+    assert "gift" in said and "src/lib.rs changed since the graph was built" in said
     build(repo.path, _db(repo), incremental=True)
-    said = _ask(server, "cart.go:Total")
-    assert "Bill" in said and "changed since" not in said
+    said = _ask(server, "src/lib.rs:total")
+    assert "bill" in said and "changed since" not in said
 
 
 def test_the_explorer_answers_for_the_code_as_it_is(repo: Repo) -> None:

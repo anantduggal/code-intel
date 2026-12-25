@@ -166,8 +166,9 @@ def test_what_setup_writes_is_no_purpose_of_the_folder(tmp_path):
 def test_after_setup_no_answer_calls_the_graph_old(tmp_path, guide):
     """The graph has read AGENTS.md, and each form of setup writes there."""
     repo = Repo(tmp_path / "repo")
-    repo.write("go.mod", "module shop\n\ngo 1.22\n")  # of Go a question brings in no change by itself: an update takes longer
-    repo.write("shop.go", "package shop\n\nfunc price(n int) int { return n }\n\nfunc total(n int) int { return price(n) + 1 }\n")
+    repo.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n')
+    # of Rust a question brings in no change by itself: an update takes longer
+    repo.write("src/lib.rs", "pub fn price(n: i32) -> i32 { n }\n\npub fn total(n: i32) -> i32 { price(n) + 1 }\n")
     if guide:
         repo.write("AGENTS.md", guide)
     repo.commit("shop")

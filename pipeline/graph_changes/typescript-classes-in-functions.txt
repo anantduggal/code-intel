@@ -1,0 +1,2 @@
+In TypeScript and JavaScript a class in a function is one class for all who ask. A call of the second of two classes that have one name and stand
+on one line, as in a bundle, is no longer linked to the first.

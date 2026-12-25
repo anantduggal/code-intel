@@ -13,6 +13,7 @@ import pytest
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline import unseen_uses as unseen
+from pipeline.py_fixtures import Fixtures
 from pipeline.unseen_uses import unseen_uses
 
 APP = {
@@ -467,3 +468,14 @@ def test_only_where_an_object_may_get_to_who_calls_it_is_asked_what_a_name_holds
     tells = "".join(f"\n\ndef tell{i}():\n    t = Tunnel()\n    return json.dumps(t), socket.gethostbyname('shop')\n" for i in range(30))
     meta = _meta(build_python_graph(tmp_path, APP | {"shop/cli.py": code + tells}), BY_SOCKET[0])
     assert meta["dead_detail"] == "unseen_use" and sorted(looked_into) == ["cli.py", "main"]
+
+
+def test_what_a_function_returns_is_known_without_the_fixtures_of_the_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether ``make`` is a fixture was looked up in a list of all of them, 1 second in a large project; without a decorator it is none."""
+    code = HANDED.format(line="socket.SocketIO(make(), 'r')\n\n\ndef make():\n    return Tunnel()")
+    graph = build_python_graph(tmp_path, APP | {"shop/cli.py": code}, dead_code=False)
+    listed: list[Fixtures] = []
+    make = Fixtures.__init__
+    monkeypatch.setattr(Fixtures, "__init__", lambda self, *of: listed.append(self) or make(self, *of))
+    found = unseen_uses(graph, {node.id: node for node in graph.iter_nodes() if node.id == BY_SOCKET[0]}, tmp_path)
+    assert found.keys() == {BY_SOCKET[0]} and not listed

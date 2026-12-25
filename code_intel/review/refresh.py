@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
+from code_intel.freshness.current import of_no_language
 from code_intel.freshness.refresh import (
     DoneWhole,
     Fallback,
@@ -65,7 +66,8 @@ def _inputs(
     programs = {n.file_path: language for n in known if (language := (n.metadata or {}).get(LANGUAGE)) is not None}
     programs_now = {path: language for path in now if (language := ask(path)) is not None}
     changed = ChangedFileSet(added=sorted(now & paths - there), removed=sorted(paths - now), modified=sorted(now & paths & there))
-    if (folder := notes.changed_folder()) is not None:
+    folders = notes.changed_folders(root)
+    if (folder := of_no_language(folders)) is not None:
         return Fallback(f"{folder} came, went or changed, and types are read there")
     if (decides := decides_links(changed, notes.links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
@@ -92,7 +94,8 @@ def _inputs(
     plugins = _done_whole_by_turn()
     programs |= programs_now
     others = of(lambda path: any(plugin.owns(path) or programs.get(path) == plugin.id for plugin in plugins), now)
-    whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs)
+    looked_in = {language for language, _folder in folders}
+    whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs, looked_in)
     return python, typescript, asked(changed, notes.ts_imports) is not None, asked(changed, notes.whole_graph) is not None, whole
 
 

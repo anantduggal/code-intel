@@ -355,6 +355,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A project with a class in a function that looks for its own kind builds again.** `function make() { class Own { constructor(it) { while (it instanceof
+  Own) { it = it.inner } this.inner = it } } ... }` in a TypeScript or JavaScript file ended the build in a `RecursionError` and left no graph. TypeScript's own
+  compiler is written so, so every project that keeps a copy of `typescript.js` was hit, such as Deno.
 - **A project with a `new` between two calls builds again.** One line such as `Array.from(new Set(map(rows, (r) => r.id)))` in a TypeScript or JavaScript
   file ended the build in an `AttributeError` and left no graph.
 - **A name that a file only passed on is missed when it goes.** `shop/api.py` had `from shop.tax import rate`, and `desk.py` calls `api.rate()`. When a
@@ -1362,6 +1365,24 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A Go project with its `vendor` folder in git is reviewed and updated without building everything again.** Every review of one built all its Go anew, half a minute
+  for a project of 1,600 Go files, since the folder was noted by the place where that one review had unpacked it. And a dependency that you upgrade now makes only
+  those files be followed again that can reach the packages which changed; the other languages of the project are left alone.
+- **You edit Go, and the next answer has it.** A question on the command line, in the explorer or from an agent now waits for the update after a Go edit, as it
+  does for Python, TypeScript and JavaScript. Before, it answered from the last build and named the file that had changed. The update takes
+  about as long as in these languages: under a second for gin, two for caddy, three to five for GitHub's CLI (18,700 symbols).
+- **A line more in `go.mod` no longer builds all of Go anew.** After `go get`, an update of GitHub's CLI took 14 seconds, whatever the line said. Now Go
+  asks its settings again and takes over all that has the same answers: for a module that no file imports, no Go file is read. Another name of the module,
+  another version of one that is imported, another Go release or a `vendor` folder still bring what they change.
+- **A build of a Go project reads only what it asks for of other modules.** One question about a package of another module had all that it
+  declares read: 43,140 names in a build of GitHub's CLI, of which it asks for at most 1,991. Now the names are looked up, and a declaration
+  is read when a call, a type or an alias leads to it. The graph is the same.
+- **Builds, updates and reviews of a large project take less time.** What asks the graph for all links of one kind went through every link
+  each time, 47 times for dead code alone. They are sorted by kind once now.
+- **Dead code in a large Python project takes less time.** Whether a function is a fixture of pytest was looked up in a list of all fixtures of
+  the project, also for one without a decorator, which can be none.
+- **Dead code in a Python project with large files takes less time.** Six patterns for commands of Typer, Fire, Click and argparse went
+  through each file that has the letters "fire" in it, also in "firefox". They go only through files that hold their own words now.
 - **After an edit of a Go file, only its own package is read again.** An update read what every Go file of the project declares, and hundreds of
   files of the modules that it uses, though nothing in them had changed. What reading a package gives is kept now under a key of all that
   it depends on, as in the build cache of the `go` command, and taken over as long as the key is the same.
