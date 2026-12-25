@@ -1728,6 +1728,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The check of code-intel on its own repository does not end by chance any more.** It builds two graphs side by side, and one could start
+  git in the moment in which the other set git's variables. Nothing changes in how code-intel behaves.
 - **The tests of functions that move to another file share one review.** 38 cases are projects of one repository now, each
   with names of its own. Nothing changes in how code-intel behaves.
 - The tests of async contracts and of swallowed exceptions judge their many small cases in one review, each in a package of
