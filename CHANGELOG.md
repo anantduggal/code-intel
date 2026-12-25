@@ -1737,6 +1737,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests that an update equals a full build share one history.** Seventeen cases that each built a small repository several
+  times lie side by side in one, and each step compares every stored column. Nothing changes in how code-intel behaves.
 - **The test of how a description's named tests are looked for reviews one repository once.** 31 cases that differed only in the
   name are one table now. Nothing changes in how code-intel behaves.
 - **The tests of two review rules, for recent fixes and for tests that break, look at one change with all cases in it.** Before,
