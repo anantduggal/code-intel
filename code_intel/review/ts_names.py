@@ -116,8 +116,11 @@ class TsFiles:
         new = self._file(path) if path in self.files and path == old_path else _File()
         lines = {name: line for line, name, _ in reversed(old.named)}
         for name, (_, there) in old.exports.items():
-            if name != DEFAULT and name not in new.exports and name not in new.given:
+            if name not in new.exports and name not in new.given and not (name == DEFAULT and new.sets_more):
                 yield name, lines.get(there) or min((line for line, _ in _lines(old, there)), default=1)
+        # ``export default``; of a file that sets ``module.exports`` or has ``export = run``, that is what an import of the default gets
+        if DEFAULT in old.given and DEFAULT not in new.exports and DEFAULT not in new.given and not new.sets_more:
+            yield DEFAULT, old.default.start_point[0] + 1 if old.default is not None else 1
 
     def named(self, path: str, gone: Node, home: str, before: str) -> dict[int, bool | None]:
         """The lines whose code has the name of *gone*, and whether it can be that one. False: another thing gives the name there, and did not in
@@ -186,7 +189,10 @@ class TsFiles:
             return "found" if there in file.declared else None
         if name in file.given:
             return "unclear" if name == DEFAULT and _is_nothing_to_call(file) else "found"
-        found = [self._follow(target, star, name, homes, seen) for star in file.stars]
+        if name == DEFAULT and file.sets_more:
+            return "found"  # what the file sets as a whole
+        stars = file.stars if name != DEFAULT else ()  # a star gives all but the default
+        found = [self._follow(target, star, name, homes, seen) for star in stars]
         if "found" in found:
             return "found"
         if target in homes:

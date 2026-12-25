@@ -1066,22 +1066,30 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         )
         findings.append(f)
     told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.symbol for e in f.evidence}
+    lines = {(path, line) for _, path, line in told}  # who imports a default gives it any name
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
     for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids) if is_python(n := ctx.bix.symbols[sid])]):
-        if at := sorted({(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}):
+        at = {(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}
+        if at := sorted(at - lines if _is_a_default(gone) else at):
             findings.append(_passed_on_no_more(ctx, gone, [_broken_use(ctx, gone, path, line) for path, line in at]))
     return findings
 
 
+def _is_a_default(gone: Node) -> bool:
+    return bool((gone.metadata or {}).get("default_export"))
+
+
 def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Finding:
-    outside = sum(not ctx.changed_file(s.path) for s in sites)
+    outside, default = sum(not ctx.changed_file(s.path) for s in sites), _is_a_default(gone)
     return Finding(
         rule="removed-still-referenced",
         severity="error",
         confidence=0.95,
-        title=f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
+        title=f"{gone.file_path} has no default export any more but {len(sites)} reference(s) still use it"
+        if default
+        else f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
         message=(
-            f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it"
+            (f"{len(sites)} site(s) still import or use its default" if default else f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it")
             + (f", {outside} of them in files this change does not touch" if outside else "")
             + ". They will fail at import or call time."
         ),
@@ -1091,7 +1099,9 @@ def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Findi
         symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
         evidence=sites[:20],
         facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
-        suggestion=f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
+        suggestion=f"Import it by its name, or keep an `export default` in {gone.file_path}."
+        if default
+        else f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
     )
 
 
@@ -1099,6 +1109,8 @@ def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:
     text = ctx.head.line(path, line).strip()
     imported = _FROM_IMPORT.match(text)
     note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
+    if _is_a_default(bn):
+        note = f"still uses the default of {bn.file_path}"
     return Evidence(path, line, note, text[:160], "RIGHT", f"`{bn.name}` leads to no definition there", ctx.in_diff(path, line))
 
 

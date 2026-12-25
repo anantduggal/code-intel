@@ -3145,6 +3145,32 @@ def test_who_imports_the_default_of_a_file_has_what_is_the_default_there_now(git
     assert {e.line for f in findings for e in f.evidence} == (set() if stays else {1, 2})
 
 
+@pytest.mark.parametrize(
+    ("was", "now", "told"),
+    [
+        ("export default function tile(n: number) {}\n", "export function tile(n: number) {}\n", True),
+        ("function tile(n: number) {}\nexport default tile\n", "function tile(n: number) {}\n", True),
+        ("function tile(n: number) {}\nexport { tile as default }\n", "export function tile(n: number) {}\n", True),
+        ("export default function tile(n: number) {}\n", "export const all = []\n", True),
+        ("export default function tile(n: number) {}\n", "function tile(n: number) {}\nexport { tile as default }\n", False),
+        ("export default function tile(n: number) {}\n", "function tile(n: number) {}\nexport = tile\n", False),
+    ],
+    ids=["the word", "the line", "as default", "with its function", "another form", "the whole file is it"],
+)
+def test_who_imports_a_default_that_is_no_more_is_told_under_whatever_name(git_repo, was, now, told):
+    """Each reference once, also where the function that was the default is still there and nothing was removed."""
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    repo.write("src/card/index.ts", was)
+    repo.write("src/use.ts", "import run from './card'\nimport * as all from './card'\nexport const one = run(1)\nexport const two = all.default(2)\n")
+    repo.write("src/front.ts", "export { default as Card } from './card'\n")
+    repo.commit("start")
+    repo.write("src/card/index.ts", now)
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    wanted = [("src/front.ts", 1), ("src/use.ts", 1), ("src/use.ts", 3), ("src/use.ts", 4)]
+    assert sorted((e.path, e.line or 0) for f in findings for e in f.evidence) == (wanted if told else [])
+
+
 def test_the_default_of_a_file_says_nothing_of_another_function_that_it_lost(git_repo):
     """``helper`` was never the default, and ``Page(helper(1))`` breaks."""
     repo = git_repo("shop")
