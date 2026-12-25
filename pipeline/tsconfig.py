@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from pipeline import repo_files
+from pipeline.languages.of_file import suffix
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +133,8 @@ def _inputs(root: Path, home: Path, data: dict, sources: list[str]) -> list[str]
     folders = [options[k] for k in ("outDir", "declarationDir") if isinstance(options.get(k), str)]
     left_out = [_glob(str(_resolved(p, home))) for p in (_strings(data["exclude"]) if "exclude" in data else folders)]
     javascript = options.get("allowJs", options.get("checkJs", False))
-    can_be = (f"{root}/{f}" for f in sources if javascript or not f.endswith(_JAVASCRIPT))
+    # a program without an ending is none: TypeScript compiles files with one of its endings alone
+    can_be = (f"{root}/{f}" for f in sources if suffix(f) and (javascript or not f.endswith(_JAVASCRIPT)))
     return [
         f
         for f in can_be

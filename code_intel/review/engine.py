@@ -247,7 +247,7 @@ def review_snapshots(
         report.notes.append(note)
     if note := missing_tags_note(ctx):
         report.notes.append(note)
-    if _has_non_python_code(report):
+    if _has_non_python_code(report, bsnap, hsnap):
         report.notes.append("signature checks cover Python and Go; removed-symbol and dead-code checks cover every "
                             "indexed language")
     return report
@@ -297,8 +297,9 @@ def _stats(bsnap: Snapshot, hsnap: Snapshot, ctx: Context, report: Report, timin
     }
 
 
-def _has_non_python_code(report: Report) -> bool:
-    return any(f["path"].endswith((".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".go")) for f in report.files)
+def _has_non_python_code(report: Report, base: Snapshot, head: Snapshot) -> bool:
+    endings = (".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".go")
+    return any(f["path"].endswith(endings) or "typescript" in (head.language(f["path"]), base.language(f["path"])) for f in report.files)
 
 
 UNIT_MAX_LINES = 300

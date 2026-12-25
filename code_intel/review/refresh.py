@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from copy import copy
 from pathlib import Path
 from types import MappingProxyType
@@ -35,7 +35,7 @@ from pipeline.references import _python_sources, _registered_names, collect_name
 from pipeline.repo_files import RepoReads, noting_reads
 from pipeline.scan import disabled_languages
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import is_ts_path
+from pipeline.ts_file_walker import is_ts
 from pipeline.ts_real_paths import TsSource
 
 _DECLARATIONS = {NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.CONSTANT}
@@ -77,23 +77,23 @@ def _inputs(
         return Fallback("Python analysis disabled")
 
     # Compare membership as well as the diff. A worktree holds untracked files, and those that an archive leaves out.
-    def of(owns: Callable[[str], bool], read_now: Iterable[str]) -> ChangedFileSet:
-        keep = ts.scan.source_predicate("be", owns)
-        old, new = set(filter(keep, there)), set(filter(keep, read_now))
-        return ChangedFileSet(added=sorted(new - old), removed=sorted(old - now), modified=sorted(old & now & paths))
-
     keep = ts.scan.source_predicate("be", lambda _path: True)
     old, new = {n.file_path for n in known if is_python(n)}, {p for p in now if _is_python_source(p, programs_now.get(p, ""))}
     old, new = set(filter(keep, old)), set(filter(keep, new))
     python = ChangedFileSet(added=sorted(new - old), removed=sorted(old - new), modified=sorted(old & new & paths))
-    typescript = of(is_ts_path, ts.sources.kept) if "typescript" not in disabled else ChangedFileSet()
-    if not typescript.is_empty and not (ts.real_paths and any(map(is_ts_path, there))):
+    typescript = ChangedFileSet()
+    if "typescript" not in disabled:
+        old, new = set(filter(keep, (n.file_path for n in known if is_ts(n)))), set(filter(keep, ts.sources.kept))
+        typescript = ChangedFileSet(added=sorted(new - old), removed=sorted(old - new), modified=sorted(old & new & paths))
+    if not typescript.is_empty and not (ts.real_paths and any(map(is_ts, known))):
         return Fallback("the first or the last TypeScript of the project")
     if (count := python.total_count + typescript.total_count) > MAX_CHANGED_FILES:
         return Fallback(f"{count} changed files, more than {MAX_CHANGED_FILES}")
     plugins = _done_whole_by_turn()
     programs |= programs_now
-    others = of(lambda path: any(plugin.owns(path) or programs.get(path) == plugin.id for plugin in plugins), now)
+    keep = ts.scan.source_predicate("be", lambda path: any(plugin.owns(path) or programs.get(path) == plugin.id for plugin in plugins))
+    old, new = set(filter(keep, there)), set(filter(keep, now))
+    others = ChangedFileSet(added=sorted(new - old), removed=sorted(old - now), modified=sorted(old & now & paths))
     looked_in = {language for language, _folder in folders}
     whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs, looked_in)
     return python, typescript, asked(changed, notes.ts_imports) is not None, asked(changed, notes.whole_graph) is not None, whole
@@ -133,21 +133,22 @@ def _done_whole_by_turn() -> list[LanguagePlugin]:
     return [plugin for plugin in load_plugins() if plugin.id not in UPDATED_BY_FILE]
 
 
-def _place(edge: Edge, path: str) -> tuple[int, int, int, str]:
-    """Where a full build adds *edge*, whose source is in the Python or TypeScript file *path*: a repository's TypeScript is built
+def _place(edge: Edge, source: Node | None) -> tuple[int, int, int, str]:
+    """Where a full build adds *edge*, which comes from *source* in a Python or TypeScript file: a repository's TypeScript is built
     alone and joined to the rest, and only then come the passes over both. Each pass goes from file to file."""
     if "framework" in edge.metadata and edge.type == EdgeType.ROUTES_TO:
         return 2, _PHASE[EdgeType.ROUTES_TO], 0, ""  # found in all files at once: they are in their order
+    path, in_typescript = source.file_path if source is not None else "", source is not None and is_ts(source)
     if edge.type == EdgeType.CALLS:
         phase = _CALL_PHASE.get(edge.metadata.get("resolution_tier", ""), 4)
         if phase == 5 and "dispatch_of" not in edge.metadata:
             phase = 6  # what a ``self.x()`` that resolves to nothing may run comes after the overrides of what was resolved
         if "wrapper" in edge.metadata:
             phase = _PHASE[EdgeType.DEFINES]  # ``memo(Row)``: the parser adds it with the component
-    elif edge.type in ASIDE_EDGES and not is_ts_path(path):
+    elif edge.type in ASIDE_EDGES and not in_typescript:
         above = edge.source_id.endswith(f":{NodeKind.FIELD}")
         return 0, 4, _OF_A_FIELD_ABOVE if above else _ASIDE_TURN.get(NodeKind(edge.target_id.rpartition(":")[2]), 0), path
-    elif edge.type == EdgeType.REFERENCES and not is_ts_path(path):
+    elif edge.type == EdgeType.REFERENCES and not in_typescript:
         phase = 4  # handed on, among the calls of its file
     elif edge.type == EdgeType.IMPORTS:
         phase = 3 if edge.metadata.get("deferred") else 2
@@ -157,7 +158,7 @@ def _place(edge: Edge, path: str) -> tuple[int, int, int, str]:
         phase = _PHASE.get(edge.type, 16)
     if _PHASE[EdgeType.ROUTES_TO] <= phase < _PHASE[EdgeType.EXTENDS]:  # routes, and what is linked to them
         return 2, phase, 0, path
-    return 1 if is_ts_path(path) else 0 if phase < _PHASE[EdgeType.ROUTES_TO] else 2, phase, 0, path
+    return 1 if in_typescript else 0 if phase < _PHASE[EdgeType.ROUTES_TO] else 2, phase, 0, path
 
 
 _LINKED_LATER = {EdgeType.ROUTES_TO, EdgeType.CALLS_ENDPOINT}  # by the passes over all languages
@@ -218,9 +219,8 @@ def _finish(graph: KnowledgeGraph) -> None:
     for edge in graph.iter_edges():
         pending.discard(edge.target_id)
         source = graph.get_node(edge.source_id)
-        path = source.file_path if source else ""
-        of_its_own = turns.of(path) if edge.type not in _LINKED_LATER else 0
-        groups[turns.place(edge, of_its_own) if of_its_own else _place(edge, path)].append(edge)
+        of_its_own = turns.of(source.file_path if source else "") if edge.type not in _LINKED_LATER else 0
+        groups[turns.place(edge, of_its_own) if of_its_own else _place(edge, source)].append(edge)
     graph._edges = [edge for group in sorted(groups) for edge in groups[group]]
     for key in pending:
         del graph._nodes[key]

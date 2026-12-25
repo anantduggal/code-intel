@@ -83,7 +83,7 @@ from pipeline.scan import ScanContext
 from pipeline.source import read_source, read_source_text
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import walk_ts_repo
+from pipeline.ts_file_walker import is_ts, walk_ts_repo
 from pipeline.ts_files import frontend_files
 from pipeline.ts_import_resolver import imports_that_move, resolve_ts_imports, takes_a_whole_module
 from pipeline.ts_parser import parse_ts_repo, read_symbols
@@ -428,8 +428,9 @@ def _find_changes(
         return Fallback(f"{decides} changed, which decides links in files that did not")
     if (decides := python_settings_changed(repo_path, work.graph, looked_for, changed, beside)) is not None:
         return Fallback(f"{decides} changed what a Python project installs or tests, which decides links in files that did not")
-    programs = {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language}
-    be, fe = by_language(changed, programs)
+    before, today = ({path: state.language for path, state in states.items() if state.language} for states in (manifest.read_files, now))
+    programs = before | today
+    be, fe = by_language(changed, before, today)
     looked_in = {language for language, _folder in folders if is_waited(language, waits)}
     whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs, looked_in)
     be_head = history.head if history else _git_rev_parse(repo_path)
@@ -526,14 +527,16 @@ def done_whole(
     return DoneWhole(frozenset(p.id for p in again), frozenset(theirs(files | paths)), ones, over)
 
 
-def by_language(changed: ChangedFileSet, programs: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet]:
-    """The changed Python files and the changed TS/JS. ``programs``: the language of the files without an ending, as they are now, or
-    were where they are gone."""
+def by_language(changed: ChangedFileSet, before: Mapping[str, str], now: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet]:
+    """The changed Python files and the changed TS/JS. ``before`` and ``now``: the language of the files without an ending. One that has
+    another language now is gone from the old one and new in the other."""
+    there, here = {*changed.modified, *changed.removed}, {*changed.modified, *changed.added}
 
-    def only(keep: Callable[[str], bool]) -> ChangedFileSet:
-        return ChangedFileSet(*(list(filter(keep, paths)) for paths in (changed.added, changed.modified, changed.removed)))
+    def only(is_of: Callable[[str, str], bool]) -> ChangedFileSet:
+        old, new = {p for p in there if is_of(p, before.get(p, ""))}, {p for p in here if is_of(p, now.get(p, ""))}
+        return ChangedFileSet(added=sorted(new - old), modified=sorted(old & new), removed=sorted(old - new))
 
-    return only(lambda path: _is_python_source(path, programs.get(path, ""))), only(_is_ts_source)
+    return only(_is_python_source), only(_is_ts_source)
 
 
 def _changed_alone(changes: _Changes) -> int:
@@ -620,7 +623,7 @@ def _ts_importers(graph: KnowledgeGraph, changes: _Changes, moved: set[str], own
     importers: dict[str, set[str]] = {}
     for edge in graph.get_edges(EdgeType.IMPORTS):
         source, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
-        if source is not None and target is not None and _is_ts_source(source.file_path):
+        if source is not None and target is not None and is_ts(source):
             importers.setdefault(target.file_path, set()).add(source.file_path)
     quiet = _quiet_files(graph, set(changes.fe.modified) - moved, importers, own) if own is not None else {}
     again = {path for _symbols, asked in quiet.values() for path in asked}
@@ -675,7 +678,7 @@ def _quiet_files(
         gone |= dict.fromkeys((i for i in ids[path] - {n.id for n in symbols} if not i.endswith(":File")), path)
     for edge in graph.iter_edges() if gone else ():
         user = graph.get_node(edge.source_id) if edge.target_id in gone else None
-        if user is not None and user.file_path != gone[edge.target_id] and _is_ts_source(user.file_path):
+        if user is not None and user.file_path != gone[edge.target_id] and is_ts(user):
             quiet[gone[edge.target_id]][1].add(user.file_path)
     return quiet
 
@@ -1050,7 +1053,8 @@ def _redo_own_typescript(
     """The changed files of the repository's own TS/JS and those that import them, done as a full build does it: alone,
     under ``frontend/``, and then put at the real paths."""
     log("Redoing the repository's own TypeScript...")
-    files = (changes.fe_paths | {path for path in cascade if _is_ts_source(path)}) - set(changes.fe.removed)
+    own = {node.file_path for node in work.graph.iter_nodes() if node.kind == NodeKind.FILE and is_ts(node)}
+    files = (changes.fe_paths | (cascade & own)) - set(changes.fe.removed)
     mounted = {f"{FRONTEND}/{path}" for path in files}
     stage("parse")
     for symbol in chain.from_iterable(quiet.values()):  # so that the links of the files that are not read again lead there

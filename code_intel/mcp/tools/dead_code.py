@@ -85,9 +85,13 @@ def is_test_path(path: str) -> bool:
             or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".test.js")))
 
 
+#: What the first line says is the plug-in alone, and that of TypeScript reads JavaScript, too.
+_BY_FIRST_LINE = {"python": frozenset({"python"}), "typescript": frozenset({"typescript", "javascript"})}
+
+
 def _is_in(langs: frozenset[str] | None, path: str | None, metadata: dict[str, Any]) -> bool:
     """Whether a symbol is of one of the languages: by its file's ending, or by what the first line of the file names."""
-    return langs is None or bool(langs & (_languages_of(path or "") | {metadata.get(LANGUAGE)}))
+    return langs is None or bool(langs & (_languages_of(path or "") or _BY_FIRST_LINE.get(metadata.get(LANGUAGE) or "", frozenset())))
 
 
 def _query_dead_symbols(
