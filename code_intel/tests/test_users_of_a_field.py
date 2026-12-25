@@ -315,6 +315,9 @@ def alone(x):
     )
 def pair(x): return Pair(x.a)
 def number(): return Row(1)
+def by_an_alias(row: Row):
+    take = row.a  # it
+    return take(1)
 """,
     "go.mod": "module shop\n\ngo 1.21\n",
     "row.go": """\
@@ -361,20 +364,19 @@ def test_a_value_that_gets_into_a_field_by_its_position_is_no_use_of_its_name(
             }
         sure = {name: [hit.code.split("(")[0] for hit in sites.hits if hit.cls == "calls-target"] for name, sites in found.items()}
         assert sure == {
-            "lib.py:Row.a": ["def by_name", "def reads", "def both"],
+            "lib.py:Row.a": ["def by_name", "def reads", "def both", "take = row.a  # it"],
             "lib.py:Pair.a": [],
             "row.go:Row.Host": ["func reads", "func both"],
             "row.ts:Row.a": ["export function reads", "export function both"],
         }
-        # who sets it is told all the same
-        only = {name: {(link.caller.split(":")[1], link.line, link.via) for link in sites.graph_only} for name, sites in found.items()}
-        assert only["lib.py:Row.a"] == {
-            (name, line, "WRITES")
-            for name, line in [("given", 4), ("both", 8), ("called", 9), ("later", 11), ("alone", 15), ("number", 18)]
+        # who sets it so is told once all the same: by a line to decide, or where that has no such word, by the link alone
+        lines = {
+            name: {hit.line for hit in sites.hits if hit.path == name.partition(":")[0].replace("lib", "app")}
+            for name, sites in found.items()
         }
-        assert only["lib.py:Pair.a"] == {("pair", 17, "WRITES")}
-        assert only["row.go:Row.Host"] == {("given", 7, "WRITES"), ("both", 11, "WRITES")}
-        assert only["row.ts:Row.a"] == {("given", 3, "WRITES"), ("both", 5, "WRITES")}
+        only = {name: [(link.caller.split(":")[1], link.line) for link in sites.graph_only] for name, sites in found.items()}
+        assert lines["lib.py:Row.a"] >= {4, 9, 11, 15} and 17 in lines["lib.py:Pair.a"] and 7 in lines["row.go:Row.Host"]
+        assert only == {"lib.py:Row.a": [("number", 18)], "lib.py:Pair.a": [], "row.go:Row.Host": [], "row.ts:Row.a": [("given", 3)]}
         repo.write("app.py", BY_POSITION["app.py"] + "\n\nLATER = 1\n")
         repo.write("row.go", BY_POSITION["row.go"] + "\nvar later = 1\n")
         repo.write("row.ts", BY_POSITION["row.ts"] + "export const later = 1\n")

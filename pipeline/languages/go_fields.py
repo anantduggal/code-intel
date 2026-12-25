@@ -123,7 +123,7 @@ class Uses:
                 "source_line": lines[0],
                 "lines": lines,
                 "places": joined_places(((*at, sure) for at, sure in places.items()), below=surest),
-                **without_the_name(places),
+                **(without_the_name(places) if kind == EdgeType.WRITES else {}),
             }
             metadata = {**where, "language": "go", "resolution_tier": MEMBER_TIER, **says}
             self.w.graph.add_edge(Edge(source_id=user, target_id=target, type=kind, confidence=surest, metadata=metadata))

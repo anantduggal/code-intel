@@ -165,8 +165,8 @@ class FieldLinks:
             meta: dict[str, object] = {
                 "resolution_tier": TIER, "language": "python", "lines": lines, "call_line": lines[0], "places": joined_places(each, below=surest),
             }  # fmt: skip
-            meta |= without_the_name((at[0], at[1] if len(at) == 2 else None) for at in places)
             if kind == EdgeType.WRITES:
+                meta |= without_the_name((at[0], at[1] if len(at) == 2 else None) for at in places)
                 meta["values"] = [list(value) for value in sorted(values)]
             graph.add_edge(Edge(source, target, kind, surest, meta))
         return len(self._links)

@@ -99,8 +99,8 @@ def _graph_only(edges: list[GraphOnly], limit: int) -> list[str]:
     if not edges:
         return []
     out = [
-        f"\nGRAPH-ONLY ({len(edges)}): edges into the target where none of these names stands (an alias, a dynamic call, a value given by its "
-        "position): read each"
+        f"\nGRAPH-ONLY ({len(edges)}): edges into the target from a def with no code use of these names (an alias, a dynamic call, a value "
+        "given by its position): read each"
     ]
     out += [f"  {g.path}:{g.line or '?'}  in {short_name(g.caller)}  ({g.via})" for g in edges[:limit]]
     return out
