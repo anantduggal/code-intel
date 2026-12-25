@@ -222,7 +222,7 @@ def _extract(repo: Path, sha: str, dest: Path, links: bool, env: Mapping[str, st
     tree = f"{sha}^{{tree}}"
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
     proc = subprocess.Popen(["git", *LFS_AS_STORED, *_NO_TIDYING, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
-                            stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"} | env)
+                            stderr=errors, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", **env})
     assert proc.stdout is not None
     root = os.path.realpath(dest)
     inside: dict[str, bool] = {}  # by folder: whether it stands under the root, wherever links on the way lead
