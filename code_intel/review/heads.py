@@ -80,6 +80,7 @@ class Differs:
     bases_new: tuple[str, ...] = ()
     bases_were: tuple[str, ...] = ()  # all of them, in their order, where one went, came or has another place
     has_no_constructor: bool = False
+    is_retyped: bool = False  # Python: a parameter that it had, and has, is of another type
 
 
 NEW = Differs((IS_NEW,), is_new=True)
@@ -106,6 +107,8 @@ def head_of(
     for field, called in _PARTS.items():
         for part in said_at.children_by_field_name(field):
             apart.add(part.id)
+            if (sign := part.prev_sibling) is not None and sign.type == "->":  # it says nothing beside what is returned
+                apart.add(sign.id)
             if field == "receiver":  # Go: what it is called is its own matter
                 part = next((kind for one in part.named_children if (kind := one.child_by_field_name("type")) is not None), part)
             if field == "result" and part.type == "parameter_list":  # and so is what a result is called: ``(total int)`` is ``int``

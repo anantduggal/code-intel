@@ -46,6 +46,8 @@ failed 73 of the 127 commits in which every changed function that was compared h
   (`number | string` for `number`) fits, and one that can no longer be left out takes no `undefined` any more: that call "may not fit"
   unless a value is written there. The check passes who only gets another result, and a parameter that only has another name, unless the call
   gives it by its name; the report names them.
+- An annotation that comes where Python had none says nothing new of a call (PEP 484: without one it is `Any`), and so do the arguments of a
+  generic that had none. That holds without a decorator, or under one from the standard library: another one can read the annotation when it runs.
 - The types of what a call gives are asked in Go alone. A changed type is "may not fit" elsewhere, and so is a call of a name with several
   signatures in TypeScript, unless none of them takes so many arguments.
 - A call in a Rust macro is counted by its commas, and "may not fit" where one can be of something else (a closure).
