@@ -362,6 +362,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: fewer wrong links under a decorator of your own.** After `@swap def make() -> Cart`, where `swap` returns a function that gives something else, the calls
+  on `make()` went to `Cart` as certain. They are possible links now, unless the text of the decorator shows that it hands on what `make` gives:
+  it returns the function itself, or one that returns `f(...)`.
 - **Python: a call on what a task or `asyncio.gather` gives is linked.** After `user, page = await asyncio.gather(get_user(), get_page())`, calls on `user`
   and `page` had no link, nor had those on the result of `asyncio.create_task`, `ensure_future`, `shield` and `wait_for`, awaited or by `.result()`.
 - **Python: a parameter that is assigned again has its new type.** After `timeout = Timeout(timeout)` or `if isinstance(url, str): url = URL(url)`,
