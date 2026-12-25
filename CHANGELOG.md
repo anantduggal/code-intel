@@ -1664,6 +1664,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The first answer after an edit comes a little sooner.** Such a question asked git three times for the list of all files, and looked at each
+  file as often: to compare the graph with them, to look for an older graph that fits, and to update. Now it hands on what it has seen.
 - Tests only: the forms that a Rust macro can have in front of an arrow (`hashmap! { helper(1) => 2 }`) are tested at the
   top of a file alone, no longer in a function as well, and the ten that were right before the cure they came with are gone.
 - **`impact` answers sooner for a name that is a common word in a large data file.** For `url` and `search`, which stand 97,000 and 48,000 times in one file,
