@@ -1174,6 +1174,20 @@ class _UsesOf(NamedTuple):
     globs: list[Use]
 
 
+@dataclass(slots=True)
+class _Globs:
+    """The globs of a module, and for a name those whose module or enum has it (`Resolver._look_behind`)."""
+
+    uses: list[Use]
+    in_vain: int = 0  # how many were asked for a name that they do not give
+    look_at: int = 0  # so many it takes before what is behind them is read
+    of_name: dict[str, list[int]] | None = None  # places in ``uses``, once that was read
+    always: list[int] = field(default_factory=list)  # those of which it cannot be said: what they lead to hangs on a `cfg`, or is not known
+
+    def to_ask(self, name: str) -> list[Use]:
+        return self.uses if self.of_name is None else [self.uses[at] for at in sorted({*self.of_name.get(name, ()), *self.always})]
+
+
 class Resolver:
     """Rust path resolution over the workspace's module tree.
 
@@ -1198,6 +1212,8 @@ class Resolver:
         self.features = {c.package: c.features for c in st.crates}
         self._together: dict[tuple, bool] = {}
         self._uses: dict[int, _UsesOf] = {}
+        self._globs: dict[tuple[int, _Asker | None], _Globs] = {}
+        self._is_looking = False  # `_look_behind` asks
         self.cfgs = 0  # goes up with each answer that has a `cfg` on the way to it
         self._behind_a_cfg: set[tuple] = set()  # the questions with such an answer
         self._always: dict[tuple, tuple | None] = {}  # the answers that met no name with several meanings
@@ -1492,8 +1508,10 @@ class Resolver:
             items = module.items.get(name + "!") or module.items.get(name + "#")  # `use crate::some_macro;`
             if items:
                 return ("item", items[0])
-        globs = (use for use in brought_in.globs if self._counts(use, module.crate) and use.visible_from(requester))
-        for use in self._globs_beside(found, globs, module.crate):
+        globs = self._globs_of(module)
+        asked = (use for use in globs.to_ask(name) if self._counts(use, module.crate) and use.visible_from(requester))
+        for use in self._globs_beside(found, asked, module.crate):
+            before = len(found)
             t = yield from self._path(use.module, use.path, ns="type")
             if t is not None and t[0] == "module":
                 member = yield t[1], name, requester, macro, ns
@@ -1501,6 +1519,9 @@ class Resolver:
                     found.append((member, use))
             elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                 found.append((("variant", t[1], name), use))
+            globs.in_vain += len(found) == before
+        if globs.of_name is None and globs.in_vain > globs.look_at and not self._is_looking:
+            self._look_behind(module, globs)
         return self._of_globs((id(module), name), module.crate, found)
 
     def _uses_of(self, module: Module) -> _UsesOf:
@@ -1510,6 +1531,52 @@ class Resolver:
             for use in module.uses:
                 (uses.globs if use.glob else uses.named[use.name]).append(use)
         return self._uses[id(module)]
+
+    def _globs_of(self, module: Module) -> _Globs:
+        key = id(module), self.asked_by if self.only_built else None
+        if key not in self._globs:
+            self._globs[key] = _Globs(self._uses_of(module).globs)
+        return self._globs[key]
+
+    def _look_behind(self, module: Module, globs: _Globs) -> None:
+        """Read which names the globs of a module can give, those behind further globs too, so that a name asks no others.
+
+        A module of N globs and N files that each name something from another one took N steps a name. To read it all at once can cost more than it
+        saves: a thousand files that bring in one prelude would each keep its names. So no more is read than was asked in vain, and where that is
+        not enough, it is tried again after twice as many. It is asked apart from the question that is open, which has no answer yet: for that one
+        `mod shapes` beside a crate `shapes` would be the crate. A glob brings in what can be seen from where it stands (Rust Reference, use
+        declarations)."""
+        met, cfgs, left = self.met, self.cfgs, globs.in_vain
+        of_name: dict[str, list[int]] = defaultdict(list)
+        always: list[int] = []
+        self.met, self._is_looking = {}, True
+        try:
+            for at, glob in enumerate(globs.uses):
+                todo, seen = [glob], set[int]()
+                while todo:
+                    use, before = todo.pop(), self.cfgs
+                    target = self.resolve(use.module, use.path, ns="type")
+                    if target is None or self.cfgs != before:
+                        always.append(at)
+                        break
+                    names: set[str] = set()
+                    if target[0] == "module" and id(target[1]) not in seen:
+                        seen.add(id(target[1]))
+                        brought_in = self._uses_of(target[1])
+                        names = {name.rstrip("!#") for name in target[1].items} | target[1].children.keys() | brought_in.named.keys()
+                        todo += [further for further in brought_in.globs if further.visible_from(module)]
+                    elif target[0] == "item" and target[1].kind == "enum":
+                        names = {*target[1].variants}
+                    left -= 1 + len(names)
+                    if left < 0:
+                        globs.look_at = 2 * globs.in_vain
+                        return
+                    for name in names:
+                        if at not in of_name[name][-1:]:
+                            of_name[name].append(at)
+        finally:
+            self.met, self.cfgs, self._is_looking = met, cfgs, False
+        globs.of_name, globs.always = dict(of_name), always
 
     def _globs_beside(self, found: list[tuple[tuple, Item | Module | Use]], globs: Iterable[Use], crate: Crate) -> Iterator[Use]:
         """The globs that may bring a name in beside its declarations: a declaration wins over a glob (Rust Reference, glob imports), but
