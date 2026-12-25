@@ -594,7 +594,7 @@ def test_graphs_from_when_all_names_shared_one_state(tmp_path: Path) -> None:
     for repo, db in dbs.items():
         _grows(repo, "more")
         built = _build(repo, db, "--incremental", "--verbose")
-        assert "There is no stored graph -- falling back to full build" in built.output, built.output  # none that is this name's own
+        assert "falling back to full build" in built.output, built.output  # none that is this name's own
         assert "more" in _seen(db)[1]
         assert {each: (_beside(at)[0], _beside(at)[1] - {"more"}) for each, at in dbs.items()} == before
     assert list((folder / GRAPHS_DIR).iterdir()) == []  # both have a state of their own, so nothing waits here

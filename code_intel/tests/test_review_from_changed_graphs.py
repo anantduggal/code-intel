@@ -239,7 +239,7 @@ def test_a_graph_that_the_branch_brings_is_not_believed(git_repo, tmp_path: Path
     repo.git("commit", "-qm", "a rate, and a graph")
     repo.git("clone", "-q", str(repo.path), str(tmp_path / "clone"))
     said = _as_alone(tmp_path / "clone", "HEAD~1", "HEAD")
-    assert len(_whole_builds(said)) == 1 and said[0].startswith("No graph kept in .code-intel/ is used"), said
+    assert len(_whole_builds(said)) == 1 and said[0].startswith("Not used, for it was not made here: "), said
 
 
 @pytest.mark.parametrize("how", [QUESTION, UPDATE, ()], ids=["a question", "an update", "a whole build"])
@@ -265,13 +265,13 @@ def test_what_is_made_of_such_a_graph_is_not_believed_either(git_repo, how: tupl
     [("100644", ".code-intel/graphs/x"), ("100644", ".Code-Intel/x"), ("120000", ".code-intel"), ("160000", ".code-intel")],
     ids=["a file in it", "in other letters", "a link", "another repository"],
 )
-def test_no_kept_graph_is_used_where_git_holds_the_folder(git_repo, mode: str, name: str) -> None:
+def test_an_own_graph_is_taken_also_where_git_holds_the_folder(git_repo, mode: str, name: str) -> None:
     repo = _made(git_repo, {"box.py": BOX})
     _build(repo)
     assert _whole_builds(_as_alone(repo.path, "HEAD")) == []
     held = repo.git("rev-parse", "HEAD" if mode == "160000" else "HEAD:box.py").strip()
     repo.git("update-index", "--add", "--cacheinfo", f"{mode},{held},{name}")
-    assert len(_whole_builds(_as_alone(repo.path, "HEAD"))) == 1
+    assert _whole_builds(_as_alone(repo.path, "HEAD")) == []
 
 
 @pytest.mark.parametrize(
@@ -302,7 +302,7 @@ def test_a_symbol_of_no_kind_ends_no_review(git_repo) -> None:
     assert len(_whole_builds(_as_alone(repo.path, "HEAD"))) == 1
 
 
-@pytest.mark.parametrize("text", ["[]", '{"read_files": 3}', '{"looked_for": []}', "\udcff"])
+@pytest.mark.parametrize("text", ["[]", '{"read_files": 3}', "\udcff"])
 def test_a_manifest_that_is_none_ends_no_review(git_repo, text: str) -> None:
     repo = _made(git_repo, {"box.py": BOX})
     _build(repo)

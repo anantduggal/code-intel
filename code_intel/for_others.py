@@ -31,6 +31,7 @@ import click
 
 from code_intel.db import GraphStore
 from code_intel.freshness.ask import Saw, Tell, UpdateFailed, is_gone, up_to_date
+from code_intel.freshness.made_here import MadeHere, digests_of
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.revisions import DATABASE, RevisionStore, graph_dir, resolve_graph
 from code_intel.freshness.unreadable import last_text, not_readable_now, place
@@ -285,7 +286,11 @@ class _Second:
         asked = self._options(self.options)
         store = RevisionStore(self.db.parent)
         if store.input_dir() is None:
-            store.publish(store.stage(seed_from=beside, seed_db=True))  # so that only the hidden files are read again
+            made_here = MadeHere(self.repo)
+            of_our_own = made_here.files_of(beside)
+            staging = store.stage(seed_from=beside, seed_db=True, only=of_our_own)  # so that only the hidden files are read again
+            written = digests_of(staging) if of_our_own is not None else {}
+            made_here.note_build(store.publish(staging).rev, written)
         self._build(asked)
         self._made_from = self.stored, hidden, files
 

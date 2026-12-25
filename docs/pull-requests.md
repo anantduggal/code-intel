@@ -60,7 +60,8 @@ jobs:
 ```
 
 The action restores the graph cached for the pull request's base commit and builds the head incrementally over it.
-With no cache it builds in full. A fork's token cannot comment: the action then prints a warning, writes the report to
+With no cache it builds in full. An action that is named by a commit from before the notes on graphs (`.git/code-intel/`) restores none of them, so
+each run builds in full with the newest program: name a newer commit, or `@main`. A fork's token cannot comment: the action then prints a warning, writes the report to
 the job summary and still passes, so a fork's pull request is never red over a permission it cannot have.
 
 `will-break-outside` fails for a caller outside the diff that will break, and for one of which nobody can tell whether its call fits the new

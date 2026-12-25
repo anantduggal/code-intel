@@ -179,17 +179,28 @@ def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:32]
 
 
-def _load_cache(path: Path, key: str) -> tuple[list[str], list[str], np.ndarray]:
-    """(ids, text hashes, vectors) of the last build, row-aligned; empty when it was another model or dimension."""
+def are_vectors(matrix: np.ndarray, count: int, dim: int) -> bool:
+    """Whether a stored *matrix* is what a build stores: *count* rows of *dim* numbers."""
+    return matrix.dtype == np.float32 and matrix.shape == (count, dim) and bool(np.isfinite(matrix).all())
+
+
+def _load_cache(path: Path, key: str, dim: int) -> tuple[list[str], list[str], np.ndarray]:
+    """(ids, text hashes, vectors) of the last build, row-aligned; empty when it was another model or dimension, and when the file is damaged."""
     empty: tuple[list[str], list[str], np.ndarray] = ([], [], np.zeros((0, 0), np.float32))
+    if not path.exists():
+        return empty
     try:
         with np.load(path, allow_pickle=False) as data:
             if str(data["key"]) != key:
                 logger.info("Embedding cache was built for %s, not %s: embedding everything again", data["key"], key)
                 return empty
-            return data["ids"].tolist(), data["hashes"].tolist(), data["vectors"]
-    except (OSError, KeyError, ValueError):
-        return empty
+            ids, hashes, vectors = data["ids"], data["hashes"], data["vectors"]
+        if ids.shape == hashes.shape == (len(ids),) and are_vectors(vectors, len(ids), dim):
+            return ids.tolist(), hashes.tolist(), vectors
+        logger.info("Embedding cache %s does not hold a vector for each symbol: embedding everything again", path)
+    except Exception as exc:  # noqa: BLE001 - it only saves work, and each part of its format fails in a way of its own
+        logger.info("Embedding cache %s cannot be read (%s): embedding everything again", path, exc)
+    return empty
 
 
 def _save_cache(path: Path, key: str, ids: list[str], hashes: list[str], matrix: np.ndarray) -> None:
@@ -222,7 +233,7 @@ def build_local_embedding_index(
     start = time.perf_counter()
     output_dir = Path(output_dir)
     wanted = list(doc_ids)
-    prev_ids, prev_hashes, prev_vectors = _load_cache(output_dir / CACHE_FILE, embedder.key)
+    prev_ids, prev_hashes, prev_vectors = _load_cache(output_dir / CACHE_FILE, embedder.key, embedder.spec.dim)
     prev_row = {i: n for n, i in enumerate(prev_ids)}
     prev_by_hash = {h: n for n, h in enumerate(prev_hashes)}
     clean = set(unchanged)

@@ -11,6 +11,7 @@ from sqlite3 import DatabaseError
 
 from code_intel.constants import EdgeType
 from code_intel.db import GraphStore, UnreadableDatabase
+from code_intel.freshness.made_here import MANIFEST, MadeHere
 from code_intel.freshness.revisions import DATABASE, RevisionStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.link_order import in_order
@@ -24,9 +25,12 @@ from pipeline.ts_real_paths import ts_source
 Loaded = tuple[KnowledgeGraph, RepoReads]
 
 
-def kept_builds(state_dir: Path, root: Path, files: list[str]) -> Iterator[tuple[str, set[str], Callable[[], Loaded | None]]]:
-    """For each graph kept in *state_dir* that was made as a review makes one: its name, which *files* of the commit under *root* differ
-    from what it read, those that are gone included, and what reads it; None where it went meanwhile."""
+def kept_builds(
+    state_dir: Path, root: Path, files: list[str], made_here: MadeHere, refuse: Callable[[str], None]
+) -> Iterator[tuple[str, set[str], Callable[[], Loaded | None]]]:
+    """For each graph kept in *state_dir* that was made here, and as a review makes one: its name, which *files* of the commit under *root* differ
+    from what it read, those that are gone included, and what reads it; None where it went meanwhile. ``refuse`` hears of the others that
+    were not made here."""
     if not state_dir.is_dir():
         return
     from pipeline import GRAPH_FORMAT  # read at call time, as `inputs_digest` does
@@ -37,6 +41,9 @@ def kept_builds(state_dir: Path, root: Path, files: list[str]) -> Iterator[tuple
     off = disabled_languages(scan, {plugin.id for plugin in plugins})
     typescript = ts_source(root, None, plugins, off, scan)[0].real_paths
     for path in RevisionStore(state_dir).reuse_order():
+        if not made_here.holds_file(path / MANIFEST):
+            refuse(path.name)
+            continue
         manifest = BuildManifest.load(path)
         if (
             manifest is None
@@ -57,6 +64,9 @@ def kept_builds(state_dir: Path, root: Path, files: list[str]) -> Iterator[tuple
         differ = {name for change in apart for name in (*change.added, *change.modified, *change.removed)} | {*manifest.as_before}
 
         def load(path: Path = path, notes: RepoReads = manifest.looked_for) -> Loaded | None:
+            if not made_here.holds_file(path / DATABASE):
+                refuse(path.name)
+                return None
             graph = _read(path / DATABASE)
             return (graph, notes) if graph is not None else None
 

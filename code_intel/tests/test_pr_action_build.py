@@ -8,11 +8,13 @@ under graphs/<rev>/ behind CURRENT, so that file never existed and every pull re
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from code_intel.tests.graph_fixture import write_repo
@@ -79,6 +81,34 @@ def _run_build_step(repo: Path, bindir: Path, output: Path) -> dict[str, str]:
     )
     assert res.returncode == 0, res.stderr[-2000:]
     return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+
+
+def _carried() -> list[str]:
+    """What the action saves on the default branch, and restores for a pull request: GitHub finds it again by the same paths alone."""
+    steps = yaml.safe_load(ACTION.read_text(encoding="utf-8"))["runs"]["steps"]
+    restore, save = (
+        [s["with"]["path"] for s in steps if s.get("uses", "").startswith(f"actions/cache/{what}@")] for what in ("restore", "save")
+    )
+    assert restore == save and len(save) == 1
+    return save[0].replace("${{ inputs.graph-dir }}", INPUTS["${{ inputs.graph-dir }}"]).split()
+
+
+@pytest.mark.parametrize("carried", [True, False], ids=["the graph of the default branch", "a graph that the pull request brings"])
+def test_a_pull_request_is_built_on_the_graph_of_the_default_branch_alone(tmp_path: Path, carried: bool) -> None:
+    repo = write_repo(tmp_path / "shop", SHOP)
+    _commit(repo, "shop")
+    bindir = _bin(tmp_path)
+    assert _run_build_step(repo, bindir, tmp_path / "out1")["mode"] == "full"
+    if not carried:
+        subprocess.run(["git", "add", "-f", ".code-intel"], cwd=repo, check=True, env={**os.environ, **_GIT})
+    (repo / "shop" / "cart.py").write_text("def total(items):\n    return sum(items) + 0\n", encoding="utf-8")
+    _commit(repo, "cart: total")
+    runner = tmp_path / "runner"
+    subprocess.run(["git", "clone", "-q", str(repo), str(runner)], check=True, env={**os.environ, **_GIT})
+    if carried:
+        for path in _carried():
+            shutil.copytree(repo / path, runner / path)
+    assert _run_build_step(runner, bindir, tmp_path / "out2")["mode"] == ("incremental" if carried else "full")
 
 
 def test_a_later_build_runs_incrementally_on_the_cached_graph(tmp_path: Path) -> None:

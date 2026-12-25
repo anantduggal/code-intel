@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from code_intel.extras import MissingExtraError, has_extra, require
+from search.local_embed import are_vectors
 
 if TYPE_CHECKING:
     from google import genai
@@ -145,6 +146,10 @@ def _embed_texts_parallel(
 # ---------------------------------------------------------------------------
 
 
+#: The files of a cache of vectors, in the folder of a graph.
+CACHE_FILES = ("embedding_cache_manifest.json", "embedding_cache_matrix.npy", "embedding_cache_ids.json")
+
+
 def default_cache_key() -> str:
     """What a cached vector depends on besides its text: the model and the output dimension."""
     return f"{MODEL}:{EMBEDDING_DIM}"
@@ -170,8 +175,17 @@ class _EmbeddingCache:
 
     @classmethod
     def load(cls, cache_dir: Path, key: str | None = None) -> _EmbeddingCache:
-        """Load cache from disk. Returns an empty cache if files don't exist or were made for another key."""
+        """Load cache from disk. Returns an empty cache if files don't exist, were made for another key or are damaged: it only saves
+        requests, and a build that stopped at a damaged one would leave it to the next."""
         key = key or default_cache_key()
+        try:
+            return cls._read(cache_dir, key)
+        except Exception as exc:  # noqa: BLE001 - each of its files fails in a way of its own
+            logger.info("Embedding cache in %s cannot be read (%s): embedding everything again", cache_dir, exc)
+            return cls(hashes={}, vectors={}, key=key)
+
+    @classmethod
+    def _read(cls, cache_dir: Path, key: str) -> _EmbeddingCache:
         manifest_path = cache_dir / "embedding_cache_manifest.json"
         matrix_path = cache_dir / "embedding_cache_matrix.npy"
         ids_path = cache_dir / "embedding_cache_ids.json"
@@ -185,17 +199,18 @@ class _EmbeddingCache:
             stored_key, hashes = manifest.get("key", _LEGACY_CACHE_KEY), manifest["hashes"]
         else:
             stored_key, hashes = _LEGACY_CACHE_KEY, manifest
+        if not isinstance(hashes, dict):
+            raise ValueError(f"{manifest_path.name} holds no hashes")
         if stored_key != key:
             logger.info("Embedding cache was built for %s, not %s: embedding everything again", stored_key, key)
             return cls(hashes={}, vectors={}, key=key)
         matrix = np.load(str(matrix_path))
         with open(ids_path) as f:
             doc_ids = json.load(f)
+        if not are_vectors(matrix, len(doc_ids), EMBEDDING_DIM):
+            raise ValueError(f"{matrix_path.name} does not hold a vector for each symbol")
 
-        vectors: dict[str, np.ndarray[Any, np.dtype[np.float32]]] = {}
-        for i, nid in enumerate(doc_ids):
-            if i < len(matrix):
-                vectors[nid] = matrix[i]
+        vectors: dict[str, np.ndarray[Any, np.dtype[np.float32]]] = dict(zip(doc_ids, matrix, strict=True))
 
         logger.info("Loaded embedding cache: %d vectors", len(vectors))
         return cls(hashes=hashes, vectors=vectors, key=key)

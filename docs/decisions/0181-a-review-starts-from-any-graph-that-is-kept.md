@@ -1,6 +1,6 @@
 # 0181. A review starts from any graph that is kept for the repository
 
-**Status:** Accepted (`code_intel/review/built.py`, `code_intel/review/snapshot.py`, `code_intel/review/link_order.py`). Refines
+**Status:** Accepted (`code_intel/review/built.py`, `code_intel/freshness/made_here.py`, `code_intel/review/snapshot.py`, `code_intel/review/link_order.py`). Refines
 [0087](0087-refresh-review-snapshots.md).
 
 ## Context
@@ -24,11 +24,20 @@ single calls.
   ancestor: an update goes in any direction.
 - Another graph format, other languages, filters or checkers, a graph of several repositories and one with the calls of an index (`--scip`) are
   not taken. Nor is one from before the project's first TypeScript: it does not know of these files.
-- **Where git holds anything of `.code-intel/`, no graph in it is used**, of builds or of reviews. The folder is then the branch's, and a graph
-  without one link would hide what the change breaks. That holds for a link or another repository in its place, and for the name in other letters: git
-  is asked by the names in its list, before any path is followed. Nor does an update start from a graph that git holds: what it makes of that git does
-  not hold, and the next review would believe it. So the first question or update after such a graph came is a whole build, also without an edit: the
-  commit that brings it is a newer one than the commit that it was built on. The updates after that one start from a graph that was made here.
+- **A review uses only graphs that were made here** (`code_intel/freshness/made_here.py`). What a review says rests on its graphs, and what lies in
+  `.code-intel/` need not have been made by the user. A build and a review note each graph that they made in the git folder that all worktrees of the
+  repository share, where nothing that is checked out can write. What git holds of the folder does not say who made it. A note binds the name of a
+  graph to its content. The note on a build holds each file that it wrote.
+- **A build takes over from an earlier one only what the note of that one names, as it was written.** Apart from stored vectors and the answers of
+  services, nothing of a graph without a note goes into a build: it starts from the last noted graph that is kept, else it is a whole one. The rule
+  names what may come in, not what may not: such a list would never be whole. Vectors and answers are handed on by the names that a build gives them:
+  a service would be paid for each again, and no link of the code comes from them. They only save work, so a file of vectors that is not what a build
+  stores, a row of numbers for each symbol, counts as none.
+- **Where nothing can be noted**, as in a `.git` that is read-only, builds update what is there and reviews build their own. Where one program may not
+  write in `.git` and another may, as in a sandbox and beside it, the second updates from the last noted graph, which stays for that. A copy of a noted
+  graph is noted. A cache folder that a caller names is the caller's.
+- **The GitHub Action carries the notes in the same cache as the graph.** GitHub lets no run for a pull request write a cache of the default branch,
+  unless a workflow allows it with `cache-mode`.
 - **Which code is not used, a review finds out itself**, on a graph that it takes as it is, too. A build asks joined links, where one that names a
   method and one that may run it are the same link, and can come to another answer; what a review says must not depend on the graph that was there.
 - **Where no update leads from the base to the changed side, the nearest kept graph is asked** before the changed side is built whole.

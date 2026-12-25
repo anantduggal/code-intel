@@ -22,6 +22,7 @@ import click
 from click.core import ParameterSource
 
 from code_intel.db import GraphStore, UnreadableDatabase
+from code_intel.freshness.made_here import MadeHere, digests_of
 from code_intel.freshness.revisions import (
     CURRENT_FILE,
     DATABASE,
@@ -155,7 +156,14 @@ def up_to_date(
             home = _private(db, root)
         elif not store.wait() and _update(home, root, options, before if home == db else current, files, apart=apart):
             made = store.input_dir()
-            left = _still_left(left, current, made) | _cannot_be_read(made, root, options)
+            if made is not None and current is not None and MadeHere(root).newest_of([current]) is None:
+                # it was made from another graph than the one that this list is of, which may have had an edit that this one lacks
+                of_made = dict[str, str]()
+                matching_revision(root, [made], *_given(options), worktree_status(root), left=of_made)
+                left = {path: why for path, why in of_made.items() if not why}
+            else:
+                left = _still_left(left, current, made)
+            left |= _cannot_be_read(made, root, options)
             _tell_what_is_left(left, tell)
             if made is not None:
                 _note(look, store, made, root, options, repo, left)
@@ -289,9 +297,12 @@ def _private(db: Path, root: Path) -> Path:
     def start(own: RevisionStore) -> None:
         published, database = before.input_dir(), before.database()
         if published is not None and database is not None and database.exists():
-            staging = own.stage(seed_from=published)
+            of_our_own = MadeHere(root).files_of(published)
+            staging = own.stage(seed_from=published, only=of_our_own)
             clone_or_copy(database, staging / DATABASE)
-            own.publish(staging, current.sha if (current := before.current()) else "")
+            written = digests_of(staging) if of_our_own is not None else {}
+            made = own.publish(staging, current.sha if (current := before.current()) else "")
+            MadeHere(root).note_build(made.rev, written)
 
     return _kept(root, _name_of(db), start)
 

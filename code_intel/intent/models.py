@@ -48,7 +48,7 @@ SOURCE_TYPE_NOTION = "notion_doc"
 # Enrichment state file
 # ---------------------------------------------------------------------------
 
-_ENRICHMENT_STATE_FILE = ".enrichment_state.json"
+ENRICHMENT_STATE_FILE = ".enrichment_state.json"
 
 
 @dataclass
@@ -145,7 +145,7 @@ class EnrichmentState:
     @staticmethod
     def load(output_dir: Path) -> EnrichmentState:
         """Load enrichment state from disk, or return defaults if not found."""
-        state_path = output_dir / _ENRICHMENT_STATE_FILE
+        state_path = output_dir / ENRICHMENT_STATE_FILE
         if state_path.exists():
             try:
                 data = json.loads(state_path.read_text())
@@ -160,7 +160,7 @@ class EnrichmentState:
 
     def save(self, output_dir: Path) -> None:
         """Persist enrichment state to disk."""
-        state_path = output_dir / _ENRICHMENT_STATE_FILE
+        state_path = output_dir / ENRICHMENT_STATE_FILE
         state_path.parent.mkdir(parents=True, exist_ok=True)
         state_path.write_text(
             json.dumps(
