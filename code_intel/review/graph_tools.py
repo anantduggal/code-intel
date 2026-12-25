@@ -322,8 +322,8 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any]) -> str:
         return f"No tool `{tool}`. The tools: {', '.join(TOOLS)}."
     try:
         return calls[tool](**args)
-    except (TypeError, ValueError, subprocess.TimeoutExpired) as exc:
-        return f"{tool} could not answer: {exc}"
+    except Exception as exc:  # noqa: BLE001 -- the relay would say that there is no graph, and the model would ask nothing more
+        return f"{tool} could not answer: {type(exc).__name__}: {exc}"
 
 
 def _each(symbol: str | list[str], ask: Callable[[str, int], str]) -> str:

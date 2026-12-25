@@ -375,6 +375,18 @@ def test_a_name_that_git_holds_in_other_bytes_is_found_by_its_folder(index):
     assert "in 3 files: src/cafe\u0301.py (1), src/caf\ufffd.py (1), src/pay.py (1)" in code_of.search(ix, "total", "src/*.py")
 
 
+def test_a_value_in_a_file_that_nothing_but_the_search_can_read_is_named_with_its_line(index):
+    """The search finds it by git's own bytes, and no path of ours leads there. The question ended with an IndexError, and the review with it."""
+    ix = index({"limits.toml": "LIMIT_OF_ALL = 1\n"})
+    folder = ix.snap.repo
+    held = subprocess.run(["git", "rev-parse", "HEAD:limits.toml"], cwd=folder, capture_output=True, check=True).stdout.strip()
+    rows = b"0 " + b"0" * 40 + b"\tlimits.toml\n" + b"100644 " + held + b"\tcaf\xe9.toml\n"
+    subprocess.run(["git", "update-index", "--add", "--index-info"], cwd=folder, input=rows, check=True)
+    ix.snap.sha = subprocess.run(["git", "write-tree"], cwd=folder, capture_output=True, text=True, check=True).stdout.strip()
+    text = code_of.context(ix, "LIMIT_OF_ALL")
+    assert "(caf\ufffd.toml:1)  LIMIT_OF_ALL = 1" in text and "It is given its value" not in text, text
+
+
 def test_braces_that_stand_for_too_many_paths_are_said_to_be_ours(index):
     said = code_of.search(index({"a/b.py": "total = 1\n"}), "total", "{a,b}" * 13)
     assert said == "The braces of this path stand for more than 100 paths: name fewer."

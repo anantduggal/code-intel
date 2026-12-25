@@ -183,6 +183,14 @@ def test_a_call_by_name_takes_the_servers_arguments_and_answers_bad_calls_with_t
     assert gt.answer(report, repo.path, "review_context", {})  # the flags, or where to start without review_context
 
 
+def test_a_question_that_ends_with_an_error_of_ours_does_not_say_that_there_is_no_graph(change, monkeypatch):
+    repo, report = change
+    monkeypatch.setattr(code_of, "callers", lambda *_a, **_k: [][0])
+    with gt.GraphTools(report, repo.path) as tools:
+        said = [gt._ask(str(tools.socket), 1, tool, {"symbol": "total"}) for tool in ("callers", "context")]
+    assert said[0].startswith("callers could not answer: IndexError: list index out of range") and "total" in said[1], said
+
+
 def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_review_context_is_above():
     assert set(gt.DESCRIPTIONS) == set(gt.TOOLS)
     assert all("call it" in gt.DESCRIPTIONS[t].lower() for t in gt.TOOLS)

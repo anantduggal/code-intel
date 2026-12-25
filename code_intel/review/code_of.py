@@ -60,7 +60,8 @@ def no_symbol(ix: Index, symbol: str, side: str) -> str:
     found = _lines_with(ix, name)
     if not found:
         return f"{head} The name stands in no line of the project."
-    defined = [(path, line) for path, line, text in found if re.search(_DEFINES.format(name=re.escape(name)), text)][:3]
+    given = ((path, line) for path, line, text in found if re.search(_DEFINES.format(name=re.escape(name)), text))
+    defined = [(path, line) for path, line in given if line <= len(ix.snap.lines(path))][:3]  # none of a file that this side does not hold
     head += "".join(f"\n{_statement(ix, path, line)}" for path, line in defined) + ("\n" if defined else " ")
     said = f"`{name}` stands in {len(found)} lines (a field, key, column, setting or text)"
     begins = {(path, line): _word_at(text, name) for path, line, text in found}
