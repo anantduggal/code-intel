@@ -327,3 +327,13 @@ def test_a_command_is_the_projects_own_where_its_settings_declare_it() -> None:
     assert by_form([Match("package.json", 1, other.index("nightly"), other, "nightly"), run], home)[0] == []
     by_the_package = Match("pyproject.toml", 1, 0, 'nightly = "shop:nightly"', "nightly")
     assert by_form([by_the_package, run], {Home.of("shop/inner/jobs.py", "nightly", "Function")}) == ([by_the_package, run], [])
+
+
+def test_each_file_that_declares_the_command_is_named() -> None:
+    """In the second one a key with another value stands before the one that declares it, on the same line."""
+    first, second = '{"bin": {"pay": "./till.js"}}', '{"scripts": {"pay": "sh all.sh"}, "bin": {"pay": "./till.js"}}'
+    places = [
+        Match(f"{n}/package.json", 1, at.start(), text, "pay") for n, text in enumerate((first, second)) for at in re.finditer("pay", text)
+    ]
+    uses, _ = by_form(places, {Home.of("till.js", "pay", "Function")})
+    assert {m.path for m in uses} == {"0/package.json", "1/package.json"}

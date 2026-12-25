@@ -87,7 +87,7 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
     for place in places:
         if (is_named := told.get(line := (place.path, place.line))) is not None:
             key = _KEY_AFTER.match(place.text, place.col + len(place.name))
-            can_declare = key is not None and not is_ours and any(word in key[1] for word in of_home)
+            can_declare = key is not None and not (is_named and is_ours) and any(word in key[1] for word in of_home)
             if not can_declare and (is_named or (key is not None and not of_a_field and _is_a_key(place))):
                 continue  # it says nothing that the line has not said
         m = _near(place)
