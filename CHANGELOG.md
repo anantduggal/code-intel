@@ -398,6 +398,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An edit of a value that Python code names inside a sum at the top of a file is seen by the files that import it.** After `n = 1 + len([cart := Cart()])`
+  became `cart := Order()`, who imports `cart` kept the links to `Cart` until it was edited itself.
+  - Your next build builds the graph once in full.
 - **Rust: a review tells a field, a method and a function of one name apart.** A function `iter` was removed, and `aliases.iter()` was told as a call of it
   that will fail. Behind a dot stands a method if it is called and a field if it is not, and never a function.
 - **Python: a build ends where a name is set from its own call.** `task = task().then`, also in a loop, by two names in turns or in a field, ended the build with
