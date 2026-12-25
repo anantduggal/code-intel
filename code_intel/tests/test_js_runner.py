@@ -13,6 +13,8 @@ import pytest
 
 from code_intel.advanced.js_runner import commands
 from code_intel.advanced.tests_for import Source
+from code_intel.review import ts_names
+from pipeline.ts_modules import ModuleResolver
 
 TEST = "src/cart.test.ts"
 UNSAID = f"npx vitest run {TEST}   # or: npx jest {TEST}"
@@ -24,7 +26,8 @@ def _project(root: Path, files: dict[str, str]) -> Source:
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text)
-    return Source({"": root})
+    modules = ModuleResolver(root, [name for name in files if name.endswith(".ts")])  # what the build writes into the graph
+    return Source({"": root}, follow=lambda path, module: found.path if (found := modules.resolve(module, path)) is not None else None)
 
 
 def _scripts(**scripts: str) -> str:
@@ -87,6 +90,106 @@ def test_a_test_of_playwright_runs_with_it_where_the_script_starts_another_progr
     }
     for script, wanted in scripts.items():
         assert commands([*files], _project(tmp_path, {"package.json": _scripts(test=script), **files})) == wanted
+
+
+OF_PLAYWRIGHT = "import { test } from '@playwright/test'\n"
+OF_ITS_OWN = {
+    "tests/api/fixtures.ts": "import { test as base } from '@playwright/test'\nexport const test = base.extend({})\n",
+    "tests/api/links.spec.ts": "import { expect, test } from './fixtures'\n",
+}
+
+
+def _settings(*folders: str) -> str:
+    return "\n".join(
+        ["import { defineConfig } from '@playwright/test'", *(f"export default defineConfig({{ testDir: {f} }})" for f in folders)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("files", "command"),
+    [
+        (
+            {
+                "a.spec.ts": "import { expect, test } from '@shop/e2e'\nimport type { Page } from '@playwright/test'\ntest('a', expect)\n",
+                "playwright.config.ts": "",
+            },
+            "npx playwright test a.spec.ts",
+        ),
+        (
+            {
+                "base.ts": "import { test } from '@playwright/test'\nexport const base = test.extend({})\n",
+                "a.spec.ts": "import { base } from './base'\nconst it = base.extend({})\n",
+                "playwright.config.ts": "",
+            },
+            "npx playwright test a.spec.ts",
+        ),
+        (
+            {**OF_ITS_OWN, "playwright.config.ts": _settings("'./tests/e2e'"), "playwright.api.config.ts": _settings("'./tests/api'")},
+            "npx playwright test -c playwright.api.config.ts tests/api/links.spec.ts",
+        ),
+        (
+            {"apps/web/e2e/a.spec.ts": OF_PLAYWRIGHT, "apps/web/package.json": "{}", "playwright.config.js": _settings("'./apps/web/e2e'")},
+            "npx playwright test apps/web/e2e/a.spec.ts",
+        ),
+        (
+            {
+                "base.ts": "export { expect } from '@playwright/test'\n",
+                "a.spec.ts": "import { expect } from './base'\nimport { signedIn } from './session'\nsignedIn('a', expect)\n",
+                "playwright.config.ts": "",
+            },
+            "npx playwright test a.spec.ts",
+        ),
+        (
+            {
+                "e2e/a.spec.ts": OF_PLAYWRIGHT,
+                "playwright.config.ts": "export default { projects: [{ testDir: './setup' }, { name: 'all' }] }",
+                "playwright-ct.config.ts": "",
+            },
+            "npx playwright test e2e/a.spec.ts",
+        ),
+        # nobody can read which files these take
+        ({"e2e/a.spec.ts": OF_PLAYWRIGHT, "e2e/playwright.config.ts": _settings("E2E")}, "npx playwright test e2e/a.spec.ts"),
+    ],
+    ids=[
+        "a test of a package that is not read",
+        "a test made in the file",
+        "two settings",
+        "settings above the package",
+        "a test under a name of its own",
+        "a project without a folder",
+        "a folder that is worked out",
+    ],
+)
+def test_playwright_starts_beside_the_settings_that_take_the_file(tmp_path: Path, files: dict[str, str], command: str) -> None:
+    spec = next(path for path in files if path.endswith(".spec.ts"))
+    assert commands([spec], _project(tmp_path, {"package.json": _scripts(test="vitest run"), **files})) == [command]
+
+
+@pytest.mark.parametrize(
+    "above",
+    [
+        "import { chromium } from '@playwright/test'\n",
+        "import { test } from 'vitest'\n" + OF_PLAYWRIGHT,
+    ],
+    ids=["beside a global", "beside a test of vitest"],
+)
+def test_a_unit_test_stays_one_that_takes_something_from_playwright(tmp_path: Path, above: str) -> None:
+    files = {TEST: above + "test('it', () => 1)\n", "playwright.config.ts": ""}
+    assert commands([TEST], _project(tmp_path, {"package.json": _scripts(test="jest"), **files})) == [OWN]
+
+
+def test_the_fixtures_of_many_tests_are_read_once_in_the_repository_that_has_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two repositories in one graph: the build says where an import leads from the top of its own one."""
+    files = {**OF_ITS_OWN, "tests/api/pay.spec.ts": OF_ITS_OWN["tests/api/links.spec.ts"], "playwright.config.ts": ""}
+    alone = _project(tmp_path / "shop", {"package.json": _scripts(test="vitest run"), **files})
+    follow, read, read_file = alone.follow, list[str](), ts_names._read_file
+    both = Source(
+        {"": tmp_path, "web/": tmp_path / "shop"}, follow=lambda path, module: follow(path.removeprefix("web/"), module) if follow else None
+    )
+    monkeypatch.setattr(ts_names, "_read_file", lambda path, source: (read.append(path), read_file(path, source))[1])
+    tests = [f"web/{path}" for path in files if path.endswith(".spec.ts")]
+    assert commands(tests, both) == ["(cd web && npx playwright test tests/api/links.spec.ts tests/api/pay.spec.ts)"]
+    assert sorted(read) == ["web/tests/api/fixtures.ts", *tests]
 
 
 SCRIPTS = {"unit": "jest", "plain": "node test.js", "loop": "npm run test"}

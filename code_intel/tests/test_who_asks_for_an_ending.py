@@ -189,7 +189,7 @@ TS_WHY = {
     "pipeline/languages/java.py:parse": OWN,
     "pipeline/languages/kotlin.py:parse": OWN,
     "pipeline/languages/rust.py:parse": OWN,
-    "code_intel/advanced/js_runner.py:_imported": IS_ASKED,
+    "code_intel/advanced/js_runner.py:_tree": IS_ASKED,
     "code_intel/advanced/spans.py:_SOURCE_EXTS": IS_ASKED,
     "code_intel/advanced/tests_for.py:_JS_EXTS": "what the runners of tests collect: files with an ending",
     "code_intel/explorer/looked_at.py:looked_at": IS_ASKED,

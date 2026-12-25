@@ -7,7 +7,7 @@ from itertools import islice
 from pathlib import Path
 
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.advanced.tests_for import SelectedTest, is_test_case, is_test_file, run_commands, select_tests
+from code_intel.advanced.tests_for import Leads, SelectedTest, imports_of, is_test_case, is_test_file, run_commands, select_tests
 from code_intel.contextpack.callers import Call, direct_callers
 from code_intel.contextpack.history import Fix, past_fixes
 from code_intel.contextpack.suites import suite_hints
@@ -146,19 +146,21 @@ def _django_label(path: str) -> str:
     return ".".join(parts) if all(part.isidentifier() for part in parts) else ""
 
 
-def _plan_commands(hits: list[SelectedTest], roots: dict[str, Path]) -> list[str]:
+def _plan_commands(hits: list[SelectedTest], roots: dict[str, Path], follow: Leads | None) -> list[str]:
     suites = [h for h in hits if h.node.file_path.startswith("tests/") and h.node.file_path.endswith(".py")]
     if not suites or "" not in roots or not _has_django_runner(roots[""]):
-        return run_commands(hits, roots=roots)
+        return run_commands(hits, roots=roots, follow=follow)
 
     # An example can belong to a mixin. Let the runner collect its module,
     # separately so a missing backend in one suite doesn't block the others.
     labels = dict.fromkeys(label for h in suites if (label := _django_label(h.node.file_path)))
     commands = [f"python tests/runtests.py --verbosity 2 --parallel 1 {label}" for label in labels]
-    return commands + run_commands([h for h in hits if h not in suites], roots=roots)
+    return commands + run_commands([h for h in hits if h not in suites], roots=roots, follow=follow)
 
 
-def _checks(hits: list[SelectedTest], roots: dict[str, Path], files: Iterable[str] = ()) -> tuple[list[Check], list[str]]:
+def _checks(
+    hits: list[SelectedTest], roots: dict[str, Path], files: Iterable[str] = (), follow: Leads | None = None
+) -> tuple[list[Check], list[str]]:
     # One example per file gives distinct suites a turn. Runner commands interpolate paths and identifiers.
     distinct: dict[str, SelectedTest] = {}
     for hit in hits:
@@ -172,7 +174,7 @@ def _checks(hits: list[SelectedTest], roots: dict[str, Path], files: Iterable[st
     safe = [h for h in distinct.values() if _safe_id(h)]
     if "frontend/" in roots:
         safe = [replace(hit, node=replace(hit.node, file_path=hit.node.file_path.removeprefix("frontend/"))) for hit in safe]
-    return checks, _plan_commands(safe, roots)
+    return checks, _plan_commands(safe, roots, follow)
 
 
 def _quote(text: str) -> str:
@@ -262,7 +264,7 @@ def make_plan(adapter: GraphStore, index: Path, repo: Path, issue: str, limit: i
     targets = _targets(adapter, nodes, results)
     roots = load_source_roots(index, repo)
     hits = select_tests(adapter, nodes, max_depth=2, roots=roots)
-    checks, commands = _checks(hits or _adjacent_tests(roots, nodes), roots, (node.file_path for node in nodes))
+    checks, commands = _checks(hits or _adjacent_tests(roots, nodes), roots, (node.file_path for node in nodes), imports_of(adapter))
     return _with_context(issue, targets, checks, commands, roots, index, repo)
 
 

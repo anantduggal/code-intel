@@ -33,7 +33,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any
 
@@ -53,10 +53,14 @@ from code_intel.db import GraphStore
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from pipeline.languages.of_file import suffix
 from pipeline.py_imports import bound_by
+from pipeline.ts_import_resolver import files_behind
 from search.text_repr import resolve_source_path
 
 #: Reads a repository file's text by its graph path (None, or "", when it is absent).
 ReadText = Callable[[str], "str | None"]
+ListFiles = Callable[[], "list[str]"]
+#: (file, the module as it writes it) -> the file of the project that an import of TypeScript or JavaScript leads to, None for a package.
+Leads = Callable[[str, str], "str | None"]
 
 DEFAULT_MAX_DEPTH = 6
 # The first tests to run: the closest ones by hop distance. On click, the first 10 listed are right for 0.39 of
@@ -272,11 +276,21 @@ def _rust_target(path: str, crate: str, source: Source) -> str:
 class Source:
     """The text of the repository's files, by graph path: read from folders on disk (``roots``: graph path prefix
     -> folder) or through ``read_text``, for a caller that serves files another way (``review`` reads a side of a
-    change with ``git show``). Without either there is no source: steps that read code fall back or are skipped."""
+    change with ``git show``). Without either there is no source: steps that read code fall back or are skipped.
+    ``listed`` gives the paths of all files beside ``read_text``, for who asks what is in a folder; ``follow`` is what the graph says of
+    imports (:func:`imports_of`)."""
 
-    def __init__(self, roots: dict[str, Path] | None = None, read_text: ReadText | None = None) -> None:
+    def __init__(
+        self,
+        roots: dict[str, Path] | None = None,
+        read_text: ReadText | None = None,
+        listed: ListFiles | None = None,
+        follow: Leads | None = None,
+    ) -> None:
         self.roots = roots or {}
         self.read_text = read_text
+        self.listed = listed
+        self.follow = follow
         self._lines: dict[str, list[str]] = {}
 
     def __bool__(self) -> bool:
@@ -306,6 +320,39 @@ class Source:
             return any(path.startswith(prefix) and (base / path[len(prefix) :]).is_file() for prefix, base in self.roots.items())
         return bool(self._text(path))
 
+    @cached_property
+    def _by_folder(self) -> dict[str, list[str]]:
+        out: defaultdict[str, list[str]] = defaultdict(list)
+        for path in self.listed() if self.listed is not None else ():
+            folder, _, name = path.rpartition("/")
+            out[folder].append(name)
+        return out
+
+    def beside(self, folder: str) -> list[str]:
+        """The names of the files in a folder."""
+        if self.read_text is not None:
+            return self._by_folder.get(folder, [])
+        at = f"{folder}/" if folder else ""
+        there = [base / at[len(prefix) :] for prefix, base in self.roots.items() if at.startswith(prefix)]
+        return [each.name for one in there if one.is_dir() for each in one.iterdir() if each.is_file()]
+
+    def leads(self, path: str, specifier: str) -> str | None:
+        """The file of the project that an import leads to. The build says it from the top of the repository that has the file."""
+        found = self.follow(path, specifier) if self.follow is not None else None
+        return max((at for at in self.roots if path.startswith(at)), key=len, default="") + found if found is not None else None
+
+
+def imports_of(graph: GraphView | GraphStore) -> Leads:
+    """Where the imports of the TypeScript and JavaScript files lead, as the build found it."""
+    view = as_view(graph)
+
+    @cache
+    def of(path: str) -> dict[str, str]:
+        kept = view.field(view.in_files([path], ["File"]), "metadata").values()
+        return {module: file for notes in kept for module, file in files_behind(json.loads(notes)).items()}
+
+    return lambda path, specifier: of(path).get(specifier)
+
 
 def _folder_with(name: str, path: str, source: Source) -> str:
     """The folder of the nearest file *name* above ``path`` (relative), or "" for the repository root."""
@@ -320,12 +367,17 @@ def _folder_with(name: str, path: str, source: Source) -> str:
 
 
 def run_commands(
-    hits: list[SelectedTest], limit: int = 25, roots: dict[str, Path] | None = None, read_text: ReadText | None = None
+    hits: list[SelectedTest],
+    limit: int = 25,
+    roots: dict[str, Path] | None = None,
+    read_text: ReadText | None = None,
+    listed: ListFiles | None = None,
+    follow: Leads | None = None,
 ) -> list[str]:
     """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target); of a Go or Rust file
-    that is given as a whole, its package or target. The source (``roots`` or ``read_text``) tells which Go module or Rust crate a
-    test is in, and how a JS/TS project runs its tests."""
-    source = Source(roots, read_text)
+    that is given as a whole, its package or target. The source (``roots``, or ``read_text`` with ``listed``) tells which Go module or
+    Rust crate a test is in, and how a JS/TS project runs its tests; ``follow`` (:func:`imports_of`) where such a test has its ``test`` from."""
+    source = Source(roots, read_text, listed, follow)
     py = [h for h in hits if h.node.file_path.endswith(".py")]
     go = [h for h in hits if h.node.file_path.endswith(".go")]
     rs = [h for h in hits if h.node.file_path.endswith(".rs")]
@@ -371,6 +423,8 @@ def commands_for_files(
     limit: int = CLOSEST_N,
     roots: dict[str, Path] | None = None,
     read_text: ReadText | None = None,
+    listed: ListFiles | None = None,
+    follow: Leads | None = None,
 ) -> tuple[list[str], list[str]]:
     """For who lists test files: the commands that run them, each by the runner of its language, and the files in a language that has none
     here. pytest takes the files as they are. Of the others the tests among *hits* run by name; a file whole where it has none (the diff
@@ -385,7 +439,7 @@ def commands_for_files(
         if path not in {h.node.file_path for h in named}
     ]
     commands = [f"python -m pytest {' '.join(map(shlex.quote, python))}"] if python else []
-    commands += run_commands([*named, *whole], roots=roots, read_text=read_text)
+    commands += run_commands([*named, *whole], roots=roots, read_text=read_text, listed=listed, follow=follow)
     return commands, [path for path in files if path not in {*python, *others}]
 
 
@@ -1149,10 +1203,11 @@ def tests_for(
     result.targets = targets
     if targets:
         result.hits = select_tests(adapter, targets, max_depth=max_depth, roots=roots)
-        result.commands = run_commands(result.hits, roots=roots)
+        follow = imports_of(adapter)
+        result.commands = run_commands(result.hits, roots=roots, follow=follow)
         near = sum(h.depth is not None and h.depth <= 1 and not h.may for h in result.hits) if len(targets) > 1 else 0
         result.closest = max(CLOSEST_N, near)
-        result.closest_commands = run_commands(result.hits[: result.closest], limit=CLOSEST_N, roots=roots)
+        result.closest_commands = run_commands(result.hits[: result.closest], limit=CLOSEST_N, roots=roots, follow=follow)
     result.elapsed_ms = (time.perf_counter() - start) * 1000
     return result
 

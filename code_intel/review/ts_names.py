@@ -9,8 +9,9 @@ can set what it exports in ways that no text shows.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
@@ -36,6 +37,8 @@ _DECLARES = frozenset({
 })  # fmt: skip
 #: Values that no call can be made of.
 _NO_FUNCTION = frozenset({"number", "string", "template_string", "null", "undefined", "true", "false", "array", "object", "regex"})
+#: What stands around a value and changes nothing of it.
+_AROUND = frozenset({"parenthesized_expression", "await_expression", "as_expression", "satisfies_expression", "non_null_expression"})
 #: Nodes that hold patterns: every plain name in one is declared.
 _PATTERNS = frozenset({"object_pattern", "array_pattern", "required_parameter", "optional_parameter", "catch_clause", "rest_pattern"})
 
@@ -64,6 +67,7 @@ class _File:
     handed_on: list[tuple[int, str, bool]] = field(
         default_factory=list
     )  # (line, specifier, under a key) of ``lazy(() => import("./run"))``
+    set_to: dict[str, Any] = field(default_factory=dict)  # exported name -> the value in ``exports.f = ...``
     used: dict[str, list[tuple[Any, str | None]]] = field(default_factory=lambda: defaultdict(list))  # name -> (where, object)
     says_all: bool = False  # it has an ``export`` or ``import`` statement: then those say all that others can take (ECMAScript modules)
     sets_more: bool = False  # ... but for ``module.exports``, ``exports.price`` and ``export = run``
@@ -303,6 +307,78 @@ class TsFiles:
         if path not in self._read:
             self._read[path] = _read_file(path, self.text(path).encode())
         return self._read[path]
+
+
+OthersRead = Callable[[str], _File]
+
+
+def files_once(read: Callable[[str], str]) -> OthersRead:
+    """What files import, export and declare, each read once for as long as the answer is kept. *read*: the text of one."""
+    return cache(lambda at: _read_file(at, read(at).encode()))
+
+
+def packages_behind(path: str, text: str, names: Collection[str], others: OthersRead, leads: Callable[[str, str], str | None]) -> set[str]:
+    """The packages that a file has its *names* from, by one of them or as one of them, ``{ test as setup }``, and "" for a global: a name that it
+    uses and nothing in it gives. *leads*: (file, specifier) -> the file of the project that an import is, None for a package. So ``test`` of
+    ``./fixtures`` is ``base.extend({})`` there, and ``base`` is of ``@playwright/test``. *others*: :func:`files_once`, since a hundred tests share
+    their fixtures."""
+    out: set[str] = set()
+    seen: set[tuple[str, str, bool]] = set()
+    first = _read_file(path, text.encode())
+
+    def is_new(at: str, name: str, given: bool) -> bool:
+        is_first = (at, name, given) not in seen
+        seen.add((at, name, given))
+        return is_first
+
+    def in_file(at: str, name: str) -> None:
+        """What a *name* in a file is."""
+        file = first if at == path else others(at)
+        if name in file.imports:
+            onward(at, *file.imports[name])
+        elif is_new(at, name, False):
+            for each in file.declared.get(name, ()):
+                in_file(at, _starts_with(_value(each), file))
+
+    def onward(at: str, specifier: str, name: str) -> None:
+        """What the module *specifier* gives a file as *name*."""
+        target = leads(at, specifier)
+        if target is None:
+            out.add(specifier)
+        if target is None or not is_new(target, name, True):
+            return
+        file = first if target == path else others(target)
+        if name in file.exports:
+            module, there = file.exports[name]
+            onward(target, module, there) if module else in_file(target, there)
+        elif name in file.set_to or (name == DEFAULT and file.default is not None):
+            in_file(target, _starts_with(file.set_to.get(name, file.default), file))
+        elif name in file.given:
+            in_file(target, name)
+        else:
+            for star in file.stars:
+                onward(target, star, name)
+
+    for name in {*names, *(local for local, (_, there) in first.imports.items() if there in names)}:
+        in_file(path, name)
+    for name in names:
+        used = {on for _, on in first.used.get(name, ())}
+        if None in used and not any(name in given for given in (first.imports, first.declared, first.required)):
+            out.add("")
+        for on in {on for on in used if on is not None and on in first.imports}:  # ``pw.test(...)``
+            onward(path, first.imports[on][0], name)
+    return out
+
+
+def _starts_with(value: Any, file: _File) -> str:
+    """The name that a value is made from: ``base`` in ``base.extend<Shop>({})``, "" where there is none."""
+    while value is not None and value.type != "identifier" and _text(value) not in file.imports:
+        value = (
+            value.child_by_field_name("function")
+            or value.child_by_field_name("object")
+            or (next(iter(value.named_children), None) if value.type in _AROUND else None)
+        )
+    return _text(value)
 
 
 def _bound_in(pattern: Any) -> Iterator[Any]:
@@ -617,6 +693,7 @@ def _give(name: str, value: Any, out: _File) -> None:
         out.exports[name] = (specifier, _text(value.child_by_field_name("property")))
     else:
         out.given.add(name)
+        out.set_to[name] = value
 
 
 def _read_export(node: Any, specifier: str, out: _File) -> None:
