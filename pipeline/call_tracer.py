@@ -6425,11 +6425,11 @@ class _ClassResolver:
             assigned = self._assigned(node).get(attr) if node is not None and not by_getter else None
             if node is not None and assigned is not None:  # the parser's hint does not tell of a value that it cannot read
                 if hint is None or assigned[0] == "one_of" or not self._reads_module(hint, node.file_path):
-                    return self._as_field(*assigned, node), node.file_path
+                    return self._as_field(assigned[0], assigned[1], node), node.file_path
             if not hint or node is None:
                 return None
             in_def = "." in cid.rsplit(":", 2)[1]  # the functions around the class may define the one it names
-            how, text = self._as_field(*hint, node)
+            how, text = self._as_field(hint[0], hint[1], node)
             text = names_in_full(self.graph, text, node, inside=True) if in_def else text
             return [how, self.own_imports.placed(text, node, inside=True)], node.file_path
 
