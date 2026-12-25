@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from code_intel.constants import BUILTIN_BLOCKLIST, RUNS, USED_ON_VALUE, EdgeType, NodeKind
+from code_intel.graph import places_of
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -1174,8 +1175,9 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if path in ctx.diff.by_old():  # in a file that nobody touched each line means what it meant
             left = set(_uses_now(ctx, bn, hpath, "", "\n".join(ctx.base.lines(path))))
             there = [i for i in there if i in left]
+        known = {ctx.diff.map_line(path, line)[1] for line in _of_another_definition(ctx, bn, path)}
         for i in there:
-            if (hpath, i) in seen:
+            if (hpath, i) in seen or i in known:
                 continue
             out.append(Evidence(hpath, i, f"still uses `{name}`", lines[i - 1].strip()[:160], "RIGHT",
                                 "text: identifier in a file that imported its module (the graph did not resolve it)",
@@ -1184,6 +1186,15 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
             if len(out) >= 10:
                 return out
     return out
+
+
+def _of_another_definition(ctx: Context, bn: Node, path: str) -> set[int]:
+    """The lines of a file of the base that have the name of *bn* once, for another definition of that name: a link leads there."""
+    others = (other.id for other in ctx.bix.by_name.get(bn.name, ()) if other.id != bn.id)
+    links = [e for sid in others for e in ctx.bix.used_by(sid) if ctx.bix.file_of(e.source_id) == path and not by_name_alone(e)]
+    at = {place[0] for e in links for place in places_of(e.metadata)}
+    at |= {_base_ref_line(ctx, e, bn.name) for e in links if e.type == EdgeType.IMPORTS and not places_of(e.metadata)}  # the import line
+    return {line for line in at if line is not None and len(_word(bn.name).findall(ctx.base.line(path, line))) == 1}
 
 
 def _left_inside(ctx: Context, bn: Node, around: str, seen: set[tuple[str, int]]) -> list[Evidence]:
