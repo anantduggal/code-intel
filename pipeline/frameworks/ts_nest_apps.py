@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import re
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -171,9 +171,10 @@ class NestApps:
                     out[at].append(module)
         return dict(out)
 
-    def _calls(self, *words: str) -> Iterator[tuple[str, tsast.Call]]:
+    def _calls(self, *words: str, files: Iterable[str] | None = None) -> Iterator[tuple[str, tsast.Call]]:
         """Each call ``x.word(..)`` or ``word.x(..)``."""
-        for file in self.ctx.files(LANG):  # ``export const setup = (app) => app.setGlobalPrefix("api")`` needs nothing of Nest
+        # any file: ``export const setup = (app) => app.setGlobalPrefix("api")`` needs nothing of Nest
+        for file in self.ctx.files(LANG) if files is None else files:
             for word in self.origins.places(file, {*words}):
                 around = word.parent
                 call = tsast.as_call(calling(around)) if around is not None and around.type == "member_expression" else None
@@ -219,14 +220,25 @@ class NestApps:
                     self.nobodys.add(bool(self.ctx.loaded_by_tests(file)))
                 for app in loading:
                     app.unsure.add(call.method)
+            started = self._started_above(file, call.node) if apps else set[_App]()
             for app in apps or ():
+                may_be_without = app in started or in_one_case_only(call.node)
                 if call.method == "setGlobalPrefix":
-                    app.prefixes |= {self._prefix(file, call.args), *([Prefix()] if in_one_case_only(call.node) else [])}
+                    app.prefixes |= {self._prefix(file, call.args), *([Prefix()] if may_be_without else [])}
                 else:
-                    app.versionings |= {
-                        self._versioning(file, call.args[:1]),
-                        *([Versioning(False)] if in_one_case_only(call.node) else []),
-                    }
+                    app.versionings |= {self._versioning(file, call.args[:1]), *([Versioning(False)] if may_be_without else [])}
+
+    def _started_above(self, file: str, node: Any) -> set[_App]:
+        """The apps that the same function starts before it comes to this, ``if (x) { await app.listen(1); return }``: Nest puts the addresses
+        together as an app starts. ``app.get(Cache).init()`` does not start it."""
+        found = set[_App]()
+        for _, call in self._calls("listen", "init", files=[file]):
+            if call.method in ("listen", "init") and call.node.end_byte < node.start_byte and _function_of(call.node) == _function_of(node):
+                for origin in self.origins.of(file, call.receiver):
+                    made = tsast.as_call(origin.at[1]) if origin.at is not None else None
+                    if origin.at is not None and made is not None:
+                        found |= {*self.made.get((origin.at[0], made.node.end_byte), ())}
+        return found
 
     def _said_of(self, file: str, call: tsast.Call) -> list[_App] | None:
         """The apps that a call is made on; None where nobody can say."""
@@ -317,6 +329,8 @@ class NestApps:
             if ANY in text or len(places) > 2 or not all(place.isdecimal() for place in places):
                 return ANY
             start, end = [*map(int, places), len(text)][:2]
+            if call is not None and call.method == "substring":  # it turns them round where the end is the smaller one
+                start, end = sorted((start, end))
             return text[start:end]
 
         return self.idx.text(file, node, declared, beyond)
@@ -578,10 +592,8 @@ class _Origins:
 
     def ways_to(self, file: str, node: Any) -> list[frozenset[CallAt]]:
         """For each call of the function that an expression stands in, if any: that call."""
-        around = node.parent
-        while around is not None and around.type not in FUNCTIONS:
-            around = around.parent
-        callers = self._calls_of(file, around) if around is not None else []
+        function = _function_of(node)
+        callers = self._calls_of(file, function) if function is not None else []
         return [frozenset({(at, call.node.end_byte)}) for at, call, _ in callers] or [frozenset()]
 
     def _calls_of(self, file: str, function: Any) -> list[tuple[str, tsast.Call, frozenset[CallAt]]]:
@@ -658,6 +670,14 @@ class _Origins:
             root: Any = self.idx.tree(file)
             self._marks[file] = Marks(root)
         return self._marks[file]
+
+
+def _function_of(node: Any) -> Any | None:
+    """The function that a node stands in."""
+    around = node.parent
+    while around is not None and around.type not in FUNCTIONS:
+        around = around.parent
+    return around
 
 
 def _name_of(function: Any) -> str:
