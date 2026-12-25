@@ -1890,6 +1890,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- For contributors: a pull request may write in the short version of `CHANGELOG.md`, the part above "Unreleased", beside
+  its own entry. The check refused every edit of that file. The full list below is still written by the release script
+  alone.
 - **Each case of the tests for an update has a repository of its own.** In the one that they shared, a case could do the work that
   another was there to ask for, and hide what is wrong with it. Nothing changes in how code-intel behaves.
 - **A test asks again that a test run which kept every trace says nothing of the trace limit.** That question got lost when the
