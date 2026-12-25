@@ -19,7 +19,7 @@ from code_intel.cli_graph.queries import dead_data
 from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, DEFINITION_KINDS, RUNS, SCOPE_KINDS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among, by_place
 from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import Place, places_at
+from code_intel.graph import CONFIDENT, Place, joined_places, places_at
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _CUMULATIVE_USES_IT_THRESHOLD, _is_test_path, places_between, values_set
 from search.build import load_source_roots
@@ -66,11 +66,11 @@ class Symbol:
 
 
 class Touch(NamedTuple):
-    """That somebody reads a value or sets it (``ASIDE_EDGES``): in which lines, and what is written there."""
+    """That somebody reads a value or sets it (``ASIDE_EDGES``): where, each place as sure as it is, and what is written there."""
 
     kind: str
     sure: float
-    lines: list[int]
+    places: list[Place]
     values: list[tuple[int, str]]
 
 
@@ -207,9 +207,12 @@ class Project:
         for (user, _, kind), places in sorted(places_between(self.graph, [symbol]).items(), reverse=True):
             if kind in ASIDE_EDGES and self.knows(user):
                 sure = max((confidence for *_, confidence in places), default=1.0)
-                found[user].append(
-                    Touch(kind, sure, [line for line, *_ in places], values.get(user, []) if kind == EdgeType.WRITES else [])
+                set_to = values.get(user, []) if kind == EdgeType.WRITES else []
+                # one line is named once, as sure as its surest place; where all of it is only possible, that is said of the whole
+                lines = joined_places(
+                    ((line, None, confidence) for line, _, confidence in places), below=CONFIDENT if sure >= CONFIDENT else 0
                 )
+                found[user].append(Touch(kind, sure, lines, set_to))
         return found
 
     def beside(self, thing: Symbol) -> dict[str, list[str]]:

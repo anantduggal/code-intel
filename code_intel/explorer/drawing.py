@@ -107,8 +107,9 @@ def _how(kind: str, sure: float, places: Sequence[Place], touches: Iterable[Touc
     said = [] if kind in ASIDE_EDGES else [how(kind, sure, places)]
     for touch in touches:
         written = [(line, f": {textwrap.shorten(value, LONGEST_VALUE, placeholder=' …')}") for line, value in touch.values]
-        bare = sorted(set(touch.lines) - {line for line, _ in written})
-        each = [*(f"in line {line}{value}" for line, value in written), *in_lines([[line] for line in bare])]
+        at, set_to = {place[0]: place for place in touch.places}, {line for line, _ in written}
+        bare = [place for line, place in at.items() if line not in set_to]
+        each = [*(f"in line {format_places([at.get(line, [line])])}{value}" for line, value in written), *in_lines(bare)]
         said.append(f"{how(touch.kind, touch.sure)} {'; '.join(each)}".rstrip())
     return "; ".join(said)
 
