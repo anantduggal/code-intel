@@ -1424,7 +1424,8 @@ class GoPlugin(BaseLanguagePlugin):
         tables.asks = {path: tuple(asks) for path, asks in self._asks.items() if asks}
         tables.brought = frozenset(ask for asks in tables.asks.values() for ask in asks if self._brought_by(ask))
         tables.always = frozenset(self._always)
-        read_from = self._read_from._asked if self._read_from is not None else ()
+        # what this project asked of other modules, and what these asked of others in their turn, by the name of the package alone, too
+        read_from = {*self._read_from._asked, *self._read_from._names_outside} if self._read_from is not None else ()
         said = self._said_outside.keys() - self._packages.keys() - std_declarations().keys()
         asked = {*self._names_outside, *read_from, *said, *(kept.others if kept is not None else ())}
         tables.others = {path: self._found(path) for path in sorted(asked)}

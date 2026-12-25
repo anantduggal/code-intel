@@ -25,6 +25,12 @@ CART = """
 OPEN, NOT_IT = "no link says what is meant there", "Not it: "
 
 
+def asked(repo: Repo, db: Path, symbol: str) -> str:
+    said = asyncio.run(create_mcp_server(db, repo_path=repo.path).call_tool("callers", {"symbol": symbol}))
+    blocks = said[0] if isinstance(said, tuple) else said
+    return "".join(block.text for block in blocks if isinstance(block, TextContent))
+
+
 def answer(root: Path, symbol: str, files: dict[str, str] | None = None, **code: str) -> str:
     """What `callers` says of a symbol of a project with this code, each in a file of its name, and these files."""
     repo = Repo(root / "repo")
@@ -37,9 +43,7 @@ def answer(root: Path, symbol: str, files: dict[str, str] | None = None, **code:
     repo.commit("shop")
     db = repo.path / ".code-intel" / "graph.db"
     build(repo.path, db, incremental=False)
-    asked = asyncio.run(create_mcp_server(db, repo_path=repo.path).call_tool("callers", {"symbol": symbol}))
-    blocks = asked[0] if isinstance(asked, tuple) else asked
-    return "".join(block.text for block in blocks if isinstance(block, TextContent))
+    return asked(repo, db, symbol)
 
 
 def open_lines(said: str) -> list[str]:
@@ -342,6 +346,34 @@ def test_which_types_can_be_a_function_or_have_one_in_them(tmp_path: Path) -> No
     assert {name: how for name, (how, *_places) in found.items()} == dict.fromkeys([*can, "Body"], "value") | dict.fromkeys(cannot, "fixed")
     assert found["Run"][2] == ["use.go:Run:Function"]
     assert found["Body"][2] == sorted(f"use.go:{name}.Body:Field" for name in ("Call", "Calls", "Open", "Reads", "Lost", "Gone"))
+
+
+@pytest.mark.parametrize("where", ["vendor", "the download folder"])
+def test_what_a_library_leans_on_arrives_after_the_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str) -> None:
+    """`mid.Mux` embeds a type of a package that is not here, and whose name its path does not say: it may bring a function. Then it is here."""
+    monkeypatch.setenv("GOMODCACHE", str(tmp_path / "downloads"))
+    repo, db = Repo(tmp_path / "repo"), tmp_path / "repo" / ".code-intel" / "graph.db"
+    listed = "# example.net/mid v1.0.0\n## explicit\nexample.net/mid\n"
+    late = "# example.net/go-hooks v1.0.0\n## explicit\nexample.net/go-hooks\n"
+
+    def arrives(module: str, text: str, modules: str) -> None:
+        folder = repo.path / "vendor" / module if where == "vendor" else tmp_path / "downloads" / f"{module}@v1.0.0"
+        folder.mkdir(parents=True)
+        (folder / "a.go").write_text(text)
+        if where == "vendor":
+            repo.write("vendor/modules.txt", modules)
+
+    needs = "require (\n\texample.net/go-hooks v1.0.0\n\texample.net/mid v1.0.0\n)\n"
+    repo.write("go.mod", f"module shop\n\ngo 1.24\n\n{needs}")
+    repo.write("use.go", 'package shop\n\nimport "example.net/mid"\n\nfunc Wide() {}\n\nfunc Use(s mid.Srv) { _ = s.Wide }\n')
+    mid = 'package mid\n\nimport "example.net/go-hooks"\n\ntype Mux struct{ hooks.Handler }\n\ntype Srv struct{ Wide Mux }\n'
+    arrives("example.net/mid", mid, listed)
+    repo.commit("shop")
+    build(repo.path, db, incremental=False)
+    assert open_lines(asked(repo, db, "Wide")) == ["func Use(s mid.Srv) { _ = s.Wide }"]
+    arrives("example.net/go-hooks", "package hooks\n\ntype Handler int\n", listed + late)
+    said = asked(repo, db, "Wide")
+    assert open_lines(said) == [] and "example.net/mid.Srv.Wide 1" in not_it(said)
 
 
 CLOSER = """
