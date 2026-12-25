@@ -606,13 +606,15 @@ class CallTracer:
         return tuple((node.metadata or {}).get("cfg") or ())
 
     def _alike(self, item: Item) -> list[Item]:
-        """An item and its twins under other `cfg`s, without those that cannot be built with what is read; all of them if that leaves none."""
-        twins = self.twins.get(id(item))
-        if twins is None:
-            return [item]
+        """An item and its twins under other `cfg`s, without those that cannot be built with what is read; all the twins if that leaves none. A
+        value gets its type where it is bound: in a block under a narrower `cfg` a method of that type can be one that is not there. Code that no
+        build has at all, two `cfg`s on the way to it shut each other out, keeps what it names."""
+        twins = self.twins.get(id(item), [item])
+        tests_of, package, gates = self.asker
         fit = [twin for twin in twins if (node := self.graph.get_node(twin.node_id)) is None
-               or self.res.fits((self.asker[1], self.asker[2]), (twin.module.crate.package, self._gates_of(node)))]
-        return fit or twins
+               or self.res.fits((package, gates), (twin.module.crate.package, self._gates_of(node)),
+                                apart=tests_of is not None and not twin.module.is_part_of(tests_of.root))]
+        return fit or (twins if len(twins) > 1 or not self.res.fits((package, gates), (package, gates)) else [])
 
     def _under_a_cfg(self, attribute, src: bytes, w: _Walk) -> None:
         """What an attribute in a function stands on is read as code under its `cfg`, too: a statement, an arm, a field, an element of a list."""
@@ -1212,7 +1214,10 @@ class CallTracer:
         item, variant = self._type_of_value(named.segs, frame, fields=named.fields)
         if item is None or (item.kind != "enum" and named.no_struct):
             return None
-        types = [target.node_id for target in self._alike(item) if target.node_id]
+        alike = self._alike(item)
+        if not alike:
+            return None
+        types = [target.node_id for target in alike if target.node_id]
         for target in types:
             lines, building = self.type_uses.setdefault((user, target), (set(), set()))
             lines.add(named.line)

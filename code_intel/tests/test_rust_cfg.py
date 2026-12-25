@@ -44,6 +44,8 @@ FEATURES = {"p": features_of(TABLE)}
         ("cfg(any(a, b))", "cfg(all(not(a), not(b),))", False),
         ("cfg(all())", "cfg(any())", False),
         ("cfg(true)", "cfg(false)", False),
+        ('cfg(all(a, // for "c", see https://a.b/c, not(a)\n /* b, */ c))', "cfg(not(b))", True),  # comments are none of it
+        ('cfg(all(a, // for "c"\n c))', "cfg(not(c))", False),
         ("cfg(a(b", "cfg(not(a))", True),  # not to be read: nothing is left out for it
         ("cfg(any(a,b,c,d,e,f,g,h,i,j,k))", "cfg(not(any(a,b,c,d,e,f,g,h,i,j,k)))", False),
         ("cfg(all(a,b,c,d,e,f,g,h,i,j,k))", "cfg(any(not(k),l,m))", True),
@@ -70,6 +72,13 @@ def test_a_question_without_an_end_is_answered_with_may_be() -> None:
 def test_a_cfg_of_very_many_options_is_answered() -> None:
     many = ", ".join(f"o{n}" for n in range(1000))
     assert can_hold_together(("p", (f"cfg(all({many}))",)), ("p", ("cfg(o1)",)), {})
+
+
+def test_a_library_is_built_without_its_tests_for_those_of_another_crate() -> None:
+    asks, real, mock = ("p", ("cfg(test)",)), ("p", ("cfg(not(test))",)), ("p", ("cfg(test)",))
+    assert [can_hold_together(asks, each, {}) for each in (real, mock)] == [False, True]
+    assert [can_hold_together(asks, each, {}, apart=True) for each in (real, mock)] == [True, False]
+    assert not can_hold_together(("p", ()), mock, {}, apart=True)  # a file in tests/ has no `cfg` of its own
 
 
 def test_a_feature_belongs_to_its_package_and_the_target_to_all() -> None:

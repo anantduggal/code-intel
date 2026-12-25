@@ -91,6 +91,22 @@ mod picks;
 impl Mocked {{
     fn held(&self) {{}}
 }}
+{A}struct Pipe;
+{B}struct Pipe;
+{A}
+impl Pipe {{
+    fn shut(&self) {{}}
+}}
+{B}mod pipe;
+{A}type Shape = ty_1::Ty;
+{B}type Shape = ty_2::Ty;
+{A}#[cfg(c)] use ty_1::One as Three;
+{A}#[cfg(not(c))] type Three = u8;
+{B}struct Three;
+{B}
+impl Three {{
+    fn read(&self) {{}}
+}}
 
 struct Holds {{ ty: Ty, list: Vec<Ty> }}
 impl Ty {{
@@ -115,6 +131,20 @@ fn by_a_use_beside_a_glob_in_a_function() {{  // -> plain:only_plain* picks:chos
     chosen()
 }}
 {A}fn by_a_glob_that_is_not_there(m: &Mix) {{ m.mix_go() }}  // -> main:Mix.mix_go
+fn by_two_aliases(s: &Shape) {{ s.ty_go() }}  // -> ty_1:Ty.ty_go* ty_2:Ty.ty_go*
+{A}fn by_the_first_alias(s: &Shape) {{ s.ty_go() }}  // -> ty_1:Ty.ty_go
+{B}fn by_the_second_alias(s: &Shape) {{ s.ty_go() }}  // -> ty_2:Ty.ty_go
+{B}fn by_the_last_of_three(t: &Three) {{ t.read() }}  // -> main:Three.read
+{A}#[cfg(c)] fn by_the_first_of_three(t: &Three) {{ t.read() }}  // -> ty_1:One.read
+fn in_a_block(t: &Ty, s: &Shape, h: &Holds) {{  // -> ty_2:Ty.ty_go
+    {B}{{ t.ty_go(); s.ty_go(); h.ty.ty_go(); }}
+}}
+fn in_a_statement() {{  // -> ty_1:Ty.new* ty_2:Ty.new* ty_1:Ty.ty_go
+    let t = Ty::new();
+    {A}t.ty_go();
+}}
+fn in_a_block_by_methods_of_two_modules(p: &Pipe) {{ {A}{{ p.shut(); }} }}  // -> main:Pipe.shut
+fn by_methods_of_two_modules(p: &Pipe) {{ p.shut() }}  // -> main:Pipe.shut* pipe:Pipe.shut*
 fn by_field(h: &Holds) {{ h.ty.ty_go(); }}  // -> ty_1:Ty.ty_go* ty_2:Ty.ty_go*
 fn by_element(h: &Holds) {{ for t in &h.list {{ t.ty_go(); }} }}  // -> ty_1:Ty.ty_go* ty_2:Ty.ty_go*
 fn by_shared(t: &Ty) {{ t.shared() }}  // -> main:Ty.shared
@@ -175,6 +205,7 @@ FILES = {
     "src/plain.rs": "pub fn only_plain() {}\npub fn glob_unused() {}\npub struct Space {}\n",
     "src/real.rs": REAL,
     "src/mixed.rs": "pub fn mixed_go() {}\npub struct Mix;\nimpl Mix {\n    pub fn mix_go(&self) {}\n}\n",
+    "src/pipe.rs": "impl super::Pipe {\n    pub fn shut(&self) {}\n}\n",
     "src/picks.rs": "pub fn picked() {}\npub fn chosen() {}\n",
     "src/renamed_1.rs": "pub fn first() {}\n",
     "src/renamed_2.rs": "pub fn second() {}\n",
@@ -201,22 +232,81 @@ def graph(tmp_path_factory: pytest.TempPathFactory):
     return build_graph(tmp_path_factory.mktemp("doubles"), FILES)
 
 
-def test_a_call_leads_to_each_thing_that_its_name_is_under_a_cfg(graph) -> None:
+def _calls(graph) -> dict[str, set[str]]:
     calls: dict[str, set[str]] = {}
     for e in graph.get_edges(edge_type=EdgeType.CALLS):
         calls.setdefault(_short(e.source_id), set()).add(_short(e.target_id) + "*" * bool((e.metadata or {}).get("cfg_twin")))
         assert e.confidence == (0.8 if (e.metadata or {})["resolution_tier"] == "receiver_method" else 1.0)
+    return calls
+
+
+def test_a_call_leads_to_each_thing_that_its_name_is_under_a_cfg(graph) -> None:
+    calls = _calls(graph)
     want, refs = {}, {}
     for path, text in FILES.items():
         owner = ""
         for line in text.splitlines():
             owner = m[1] + "." if (m := re.match(r"impl (\w+)", line)) else "" if line.startswith("}") else owner
-            if m := re.match(r"\s*(?:pub )?fn (\w+).*// (->|refs) (.*)", line):
+            if m := re.match(r"\s*(?:#\[cfg\(.*?\)\] )*(?:pub )?fn (\w+).*// (->|refs) (.*)", line):
                 (want if m[2] == "->" else refs)[f"{Path(path).stem}:{owner}{m[1]}"] = set(m[3].split())
+    assert {"main:by_the_second_alias", "main:under_two"} <= want.keys()  # those under a `cfg` are read, too
     assert {name: calls.get(name, set()) for name in want} == want
     for name, used in refs.items():
         node = next(n for n in graph.iter_nodes() if n.id.startswith("src/") and _short(n.id) == name)
         assert used == {_short(r) for r in (node.metadata or {}).get("dead_code_refs", ())}
+
+
+def test_the_tests_of_a_crate_and_the_two_bodies_of_a_mod(tmp_path: Path) -> None:
+    """What stands around a name counts for a `use` and a `mod` as for a function. A library is built without `cfg(test)` for the tests of
+    another crate, also of its own package. A file that two `mod`s bring in stands under what both have."""
+    lib = """\
+pub mod sys { pub fn go() {} }
+#[cfg(a)] pub mod x { pub use crate::sys::go; }
+#[cfg(not(a))] pub mod x { pub fn go() {} }
+#[cfg(a)] pub fn under_a() { x::go() }
+#[cfg(not(a))] pub fn under_the_other() { x::go() }
+#[cfg(not(test))] pub fn now() {}
+#[cfg(test)] pub fn now() {}
+#[cfg(not(test))] pub fn real() {}
+#[cfg(a)] #[path = "imp.rs"] pub mod first;
+#[cfg(not(a))] #[path = "imp.rs"] pub mod second;
+#[cfg(not(a))] pub fn side() {}
+#[cfg(a)] pub mod never { #[cfg(not(a))] pub fn first() { second() } #[cfg(not(a))] fn second() {} }
+#[cfg(a)] pub mod shared;
+#[cfg(test)]
+mod tests {
+    #[cfg(a)] use crate::sys::go;
+    #[cfg(not(a))] fn go() {}
+    #[test] fn by_a_use_or_a_function() { go(); }
+    #[test] fn of_its_own_crate() { crate::now(); }
+}
+"""
+    other = "#[test] fn of_another_crate() { t::now(); t::real(); }\n"
+    files = {
+        "Cargo.toml": FILES["Cargo.toml"],
+        "src/lib.rs": lib,
+        "src/imp.rs": "pub fn run() { #[cfg(not(a))] crate::side(); }\n",
+        "src/shared.rs": "pub fn both() {}\n",
+        "src/main.rs": f"mod shared;\nfn main() {{ #[cfg(not(a))] shared::both(); }}\n#[cfg(test)]\nmod tests {{\n    {other}}}\n",
+        "tests/whole.rs": f"mod utils;\n{other}#[cfg(test)]\nmod inner {{\n    {other}    #[test] fn by_a_helper() {{ super::utils::command::run(); }}\n}}\n",
+        "tests/more.rs": "mod utils;\n#[test] fn by_a_helper() { utils::command::run(); }\n",
+        "tests/utils/mod.rs": "#[cfg(test)] pub mod command;\n",
+        "tests/utils/command.rs": "pub fn run() {}\n",
+    }
+    assert _calls(build_graph(tmp_path, files)) == {
+        "lib:under_a": {"lib:sys.go"},
+        "lib:under_the_other": {"lib:x.go"},
+        "lib:tests.by_a_use_or_a_function": {"lib:sys.go*", "lib:tests.go*"},
+        "lib:tests.of_its_own_crate": {"lib:now#2"},
+        "main:tests.of_another_crate": {"lib:now", "lib:real"},
+        "whole:of_another_crate": {"lib:now", "lib:real"},
+        "whole:inner.of_another_crate": {"lib:now", "lib:real"},
+        "whole:inner.by_a_helper": {"command:run"},
+        "more:by_a_helper": {"command:run"},
+        "imp:run": {"lib:side"},
+        "lib:never.first": {"lib:never.second"},
+        "main:main": {"shared:both"},
+    }
 
 
 def test_an_impl_belongs_to_the_type_that_is_built_with_it(graph) -> None:

@@ -1,0 +1,1 @@
+In Rust a call, a type and an impl that use a name which one module defines more than once, each under its own cfg, lead to each definition that some build has together with them, not to the first in the file.
