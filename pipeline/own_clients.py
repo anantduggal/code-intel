@@ -12,7 +12,7 @@ import re
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from itertools import islice, product
-from typing import NamedTuple, TypeAlias, TypedDict
+from typing import NamedTuple, NotRequired, TypeAlias, TypedDict
 
 from code_intel.constants import SENDS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -54,6 +54,9 @@ class SendNotes(TypedDict):
     calls: list[SentCall]
     texts: dict[str, list[Said]]  # function -> each text that it gives back
     fields: dict[str, dict[str, Said]]  # class -> field -> what it gives that itself, an empty list for nothing
+    read: NotRequired[
+        dict[str, dict[str, list[str]]]
+    ]  # each of these -> ``api.ts:API`` that it is read from -> the files that write into it
 
 
 _OPEN = "\2"  # a parameter of the function around, whose callers say what it is
@@ -90,6 +93,7 @@ class OwnRequest(NamedTuple):
     sent: SentRequest
     way: Way
     unsure: bool  # it is one of several, or changed
+    changed: bool  # something unknown is done to it: it says less than one of several that are read
 
 
 class _Env(NamedTuple):
@@ -251,12 +255,16 @@ class _Project:
                     yield from self._follow(file, sent, caller.call["of"], [*chain, caller], is_sure=is_sure and caller.is_sure)
         elif chain:  # else it is the request in the middle, which says itself where it goes
             last = chain[-1]
-            to_one: dict[str, Way] = {}  # ``id ? `/teams/${id}/items` : "/items"``: each leads to its own
-            for way in ways:
-                if len(leads[way].routes) == 1:
-                    to_one.setdefault(next(iter(leads[way].routes)), way)
-            for way in to_one.values() or ways[:1]:
-                yield OwnRequest(last.file, last.call, sent, way, not is_sure or len(different) > 1 or way.changed)
+            # ``id ? `/teams/${id}/items` : "/items"``: each leads to its own. One that can lead to several, ``/x/${args[0]}``, stays beside them where
+            # one of its routes is not among those.
+            chosen, led = list[Way](), set[str]()
+            for way in sorted(ways, key=lambda way: len(leads[way].routes)):
+                if not leads[way].routes <= led:
+                    chosen.append(way)
+                    led |= leads[way].routes
+            for way in chosen or ways[:1]:
+                changed = not is_sure or way.changed
+                yield OwnRequest(last.file, last.call, sent, way, changed or len(different) > 1, changed)
 
     def _changes(self, sent: SentRequest, chain: list[_Caller], caller: _Caller, addresses: list[str]) -> bool:
         """Whether a function that calls itself does so with another address: ``get = (url, n) => n ? get(`${url}/1`, 0) : fetch(url)``."""
