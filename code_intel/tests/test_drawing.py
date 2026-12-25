@@ -23,6 +23,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph, serving_graph
 from code_intel.mcp.tools.impact_answer import UNSEEN
 from code_intel.models import Edge, Node
+from code_intel.tests.graph_fixture import build_graph
 
 CALLS = EdgeType.CALLS
 
@@ -294,6 +295,48 @@ def test_a_field_is_found_behind_the_functions_and_its_page_says_who_reads_and_w
     (tmp_path / "without").mkdir()
     with _project(tmp_path / "without", without) as project:
         assert draw(project, {}, {}) == drawn
+
+
+def test_the_page_of_a_python_field_marks_them_too(tmp_path: Path) -> None:
+    till = "class Price:\n    amount: int = 0\n\n\nclass Cost:\n    amount: int = 0\n"
+    code = """from till import Cost, Price
+
+def read(p: Price, either: Price | Cost):
+    a = p.amount
+    return [a, either.amount]
+
+def put(p: Price, either: Price | Cost):
+    p.amount = 1
+    either.amount = 2
+
+def twice(p: Price, either: Price | Cost):
+    return [p.amount, either.amount]
+"""
+    with _project(tmp_path, build_graph(tmp_path / "code", {"till.py": till, "use.py": code})) as project:
+        page = draw(project, {"at": "till.py:Price.amount:Field"}, {})
+    assert {row["label"]: row["names"][0]["why"] for row in page["rows"] if row["names"]} == {
+        "read": "reads it in lines 4, 5 (uncertain)",
+        "put": "sets it in line 8: 1; in line 9 (uncertain): 2",
+        "twice": "reads it in line 12",
+    }
+
+
+def test_the_page_of_a_field_marks_the_lines_where_it_is_only_possibly_used(tmp_path: Path) -> None:
+    code = """import type { Cost, Price } from "./till"
+export function read(p: Price, either: Price | Cost) { const a = p.amount
+  return [a, either.amount] }
+export function set(p: Price, either: Price | Cost) { p.amount = 1
+  either.amount = 2 }
+export function may(either: Price | Cost) { return either.amount }
+"""
+    till = "export interface Price { amount: number }\nexport interface Cost { amount: number }\n"
+    with _project(tmp_path, build_graph(tmp_path / "code", {"till.ts": till, "use.ts": code})) as project:
+        page = draw(project, {"at": "till.ts:Price.amount:Field"}, {})
+    assert {row["label"]: row["names"][0]["why"] for row in page["rows"] if row["names"]} == {
+        "read": "reads it in lines 2, 3 (uncertain)",
+        "set": "sets it in line 4: 1; in line 5 (uncertain): 2",
+        "may": "may read it in line 6",
+    }
 
 
 def test_the_page_of_a_constant_names_who_sets_it(tmp_path: Path) -> None:
