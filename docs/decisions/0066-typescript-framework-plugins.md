@@ -110,4 +110,4 @@ built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --
   remove it.
 - Route quality depends on the build's TS import resolution: a path constant behind an unresolved import gives
   `prefix_dynamic`, not a guess.
-- NestJS `RouterModule` trees, versioning and a Next.js `basePath` are not read yet.
+- A Next.js `basePath` is not read yet.
