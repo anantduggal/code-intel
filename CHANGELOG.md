@@ -438,6 +438,7 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- The steps in `docs/precise-mode.md` that use an empty repository work as written: that repository needs one commit.
 - **A new function that only has the name of a deleted one is not told as still using its methods.** A file with `createWSContext(ws)` was deleted and
   another package got a function of that name; its `socket.close()`, on a socket of the browser, was told as a call of the removed `close`.
 - **Python: `if lambda: ...:` at the top level of a file no longer ends the whole build.** A lambda without parentheses as the condition of an `if`, `elif` or `while`, or as what a `for`, a `match` or an
