@@ -56,15 +56,20 @@ MADE_UP = {
 }
 
 
-@pytest.fixture
-def shop(git_repo):
-    repo = git_repo("shop")
+@pytest.fixture(scope="module")
+def shop_template(git_template):
+    repo = git_template("shop")
     repo.write("shop/cart.py", CART)
     repo.write("shop/api.py", API)
     repo.commit("cart")
     repo.write("shop/cart.py", CART_HEAD)
     repo.commit("an empty cart has no total")
     return repo
+
+
+@pytest.fixture
+def shop(git_repo, shop_template):
+    return git_repo(shop_template)
 
 
 @pytest.fixture
@@ -435,15 +440,20 @@ def test_a_finding_that_cites_only_the_projects_docs_stays_minor_and_says_so(sho
 README = "# Shop\n\nAn empty cart has an order_total of 0, never None.\n"
 
 
-@pytest.fixture
-def documented(git_repo):
-    repo = git_repo("shop")
+@pytest.fixture(scope="module")
+def documented_template(git_template):
+    repo = git_template("shop")
     repo.write("shop/cart.py", CART.replace("total", "order_total"))
     repo.write("README.md", README)
     repo.commit("cart")
     repo.write("shop/cart.py", CART_HEAD.replace("total", "order_total"))
     repo.commit("an empty cart has no total")
     return repo
+
+
+@pytest.fixture
+def documented(git_repo, documented_template):
+    return git_repo(documented_template)
 
 
 def _doc_ids(data):
@@ -539,14 +549,20 @@ def test_no_listed_caller_passing_the_input_is_evidence_only_where_the_graph_kno
     assert all("UNREACHABLE INPUT" not in i["why"] for i in data["issues"])  # both functions accept external calls
 
 
-@pytest.mark.parametrize("proof, expected", [("items = [1]", 1), ("return None", 0)])
-def test_a_private_input_demotion_needs_a_quote_from_the_callers(git_repo, model, proof, expected):
-    repo = git_repo("shop")
+@pytest.fixture(scope="module")
+def private_cart_template(git_template):
+    repo = git_template("shop")
     repo.write("shop/cart.py", CART.replace("total", "_total"))
     repo.write("shop/api.py", "from shop.cart import _total\n\ndef checkout():\n    items = [1]\n    return _total(items)\n")
     repo.commit("cart")
     repo.write("shop/cart.py", CART_HEAD.replace("total", "_total"))
     repo.commit("an empty cart has no total")
+    return repo
+
+
+@pytest.mark.parametrize("proof, expected", [("items = [1]", 1), ("return None", 0)])
+def test_a_private_input_demotion_needs_a_quote_from_the_callers(git_repo, private_cart_template, model, proof, expected):
+    repo = git_repo(private_cart_template)
     model["issues"] = [ON_CHANGE | {"symbol": "_total"}]
     model["reachable"] = lambda _k: "no"
     model["proof"] = lambda _k: proof
@@ -556,13 +572,8 @@ def test_a_private_input_demotion_needs_a_quote_from_the_callers(git_repo, model
     assert ("UNREACHABLE INPUT" in data["issues"][0]["why"]) == bool(expected)
 
 
-def test_the_default_review_grounds_the_input_claim_without_a_checker(git_repo, model, monkeypatch, tmp_path):
-    repo = git_repo("shop")
-    repo.write("shop/cart.py", CART.replace("total", "_total"))
-    repo.write("shop/api.py", "from shop.cart import _total\n\ndef checkout():\n    items = [1]\n    return _total(items)\n")
-    repo.commit("cart")
-    repo.write("shop/cart.py", CART_HEAD.replace("total", "_total"))
-    repo.commit("an empty cart has no total")
+def test_the_default_review_grounds_the_input_claim_without_a_checker(git_repo, private_cart_template, model, monkeypatch, tmp_path):
+    repo = git_repo(private_cart_template)
     model["issues"] = [ON_CHANGE | {"symbol": "_total", "input_claim": {"parameter": "items", "condition": "empty"}}]
     monkeypatch.setattr(backend, "checker", lambda _: None)
     data = json.loads(run(repo, "--checker", "none", "--format", "json")[1])
@@ -1360,18 +1371,24 @@ FOLDERS = {
 }
 
 
-@pytest.mark.parametrize("backend_name", ["codex", "claude", "claude-agent"])
-@pytest.mark.parametrize("linked", [False, True], ids=["repository", "worktree of git"])
-@pytest.mark.parametrize("folder", FOLDERS)
-def test_the_plain_command_reviews_the_folder_as_it_is(git_repo, monkeypatch, tmp_path, folder, linked, backend_name):
-    done, spec, shown, held = FOLDERS[folder]
-    repo = git_repo("notes")
+@pytest.fixture(scope="module")
+def notes_template(git_template):
+    repo = git_template("notes")
     repo.write("pyproject.toml", '[project]\nname = "notes"\nversion = "0.1"\n')
     repo.write(".gitignore", "secret.txt\n")
     repo.commit("start")
     repo.write("shop/__init__.py", "")
     repo.write("shop/notes.py", NOTES)
     repo.commit("notes")
+    return repo
+
+
+@pytest.mark.parametrize("backend_name", ["codex", "claude", "claude-agent"])
+@pytest.mark.parametrize("linked", [False, True], ids=["repository", "worktree of git"])
+@pytest.mark.parametrize("folder", FOLDERS)
+def test_the_plain_command_reviews_the_folder_as_it_is(git_repo, notes_template, monkeypatch, tmp_path, folder, linked, backend_name):
+    done, spec, shown, held = FOLDERS[folder]
+    repo = git_repo(notes_template)
     if linked:
         repo.git("worktree", "add", "-q", str(tmp_path / "linked"))
         repo = type(repo)(tmp_path / "linked")
