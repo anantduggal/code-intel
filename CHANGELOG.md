@@ -438,6 +438,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review by the `claude` program says when its answer was cut.** An answer that reached the model's limit just behind an issue was read as a whole
+  one, with the issues that came by then and no word of the rest. It ends with "the review reached its output token limit" now, as with an API key.
 - **The first TypeScript of a project is in the graph before you commit it.** In a project without any, a new `price.ts`, `price.js`, `Price.vue` or program of
   Node.js was left out of every answer, and `build --incremental` said that nothing had changed, until the file was committed or something else was edited.
 - **`impact` in Go no longer names the address of a package, or a comment of an assembler file, as a line that may use your function.** For a method `sort`
