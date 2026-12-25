@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A caller is no longer said to break for what it hands to a value that the changed function made.** With `const { log } = { log: createLogger("a") }`, a function that calls
+  `log("x")` and passes `createLogger` on was told as "will break" once `createLogger` took one argument more. Now only the places that name the function are asked
+  what they give it: this one "may not fit". `code-intel pr`, `diff-impact` and `prepush` say so.
 - **The MCP server always ends when its window sends it a signal.** A SIGINT, SIGTERM or SIGHUP that came at the very moment in which the process of the connection went back to waiting was noted and never
   handled: both processes stayed until the pipe was closed or another signal came.
 - **A search for many names is quick on a Mac with Apple's git, too.** `diff-impact` and `review` ask git where the names of a change stand. Apple's git does
