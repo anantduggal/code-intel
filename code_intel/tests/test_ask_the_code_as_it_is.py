@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -1009,11 +1010,11 @@ def test_questions_that_come_together_are_compared_once(repo: Repo, monkeypatch:
     assert isinstance(server, FollowingFastMCP)
     compared, begun, go_on = [], threading.Event(), threading.Event()
 
-    def compare(db: Path, repo: Path | None, *, apart: bool, tell: Callable[[str], None]) -> Path:
-        compared.append(apart)
+    def compare(*asked: Any, **more: Any) -> Path:
+        compared.append(more["apart"])
         begun.set()
         assert go_on.wait(30)
-        return up_to_date(db, repo, apart=apart, tell=tell)
+        return up_to_date(*asked, **more)
 
     monkeypatch.setattr("code_intel.mcp.graph_state.up_to_date", compare)
     first = threading.Thread(target=server.graph_follower.ask)
