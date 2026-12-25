@@ -459,54 +459,6 @@ class TestIncrementalFallbacks:
         assert isinstance(result, Fallback)
         assert 'commits behind (>100)' in result.reason
 
-    def test_more_than_500_files_to_re_resolve_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Changed plus cascade files over 500."""
-        import json
-
-        from code_intel.freshness.refresh import Fallback, refresh
-
-        graph = self._make_minimal_graph()
-        SymbolTable()
-        store(graph, tmp_path / "graph.db")
-
-        manifest_data = {
-            "be_commit_sha": "aaa111",
-            "fe_commit_sha": "",
-            "build_timestamp": "2026-01-01T00:00:00Z",
-            "graph_format": GRAPH_FORMAT,
-            "languages_off": [],
-            "node_count": 10,
-            "edge_count": 0,
-            "read_files": {},
-        }
-        (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
-
-        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 5)
-
-        from pipeline.fingerprint import ChangedFileSet
-
-        monkeypatch.setattr(
-            "code_intel.freshness.refresh.changed_sources",
-            lambda *args, **kwargs: ChangedFileSet(modified=["file0.py"]),
-        )
-
-        # 501 files import a removed symbol
-        monkeypatch.setattr(
-            "code_intel.freshness.refresh.cascade_files",
-            lambda *args, **kwargs: {f"cascade{i}.py" for i in range(501)},
-        )
-
-        result = refresh(
-            repo_path=tmp_path,
-            db_path=tmp_path / "graph.db",
-            frontend_root=None,
-            log=lambda msg: None,
-        )
-        assert isinstance(result, Fallback)
-        assert 'Cascade set too large (' in result.reason
-
 
 # ---------------------------------------------------------------------------
 # TestCascadeSet

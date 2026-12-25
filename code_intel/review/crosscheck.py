@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
+from code_intel.review.replies import plain_escapes
 from code_intel.review.snapshot import WORKTREE, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import about, room
@@ -422,7 +423,7 @@ def _excerpt(repo: Path, sha: str, path: str, line: int | None, files: frozenset
 
 
 def _verdicts(answer: str) -> dict[int, Verdict]:
-    m = re.search(r"\{.*\}", answer or "", re.DOTALL)
+    m = re.search(r"\{.*\}", plain_escapes(answer), re.DOTALL)
     try:
         rows = json.loads(m.group(0)).get("verdicts", []) if m else []
     except (json.JSONDecodeError, AttributeError):

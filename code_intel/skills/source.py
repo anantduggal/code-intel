@@ -126,7 +126,7 @@ def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None)
 
 def _in_text(rel: str, text: str, names: Sequence[str]) -> Iterator[Match]:
     number, start, end, line = 1, 0, -1, ""  # of the line that was last looked at
-    also = _also_in_a_name(rel)
+    also = also_in_a_name(rel)
     for at, name in sorted((at, word) for word in names for at in _words(text, word, also)):
         if at > end:
             if (begins := text.rfind("\n", start, at) + 1) > start:  # "\n" only: the parser counts no other line break
@@ -143,17 +143,17 @@ def is_a_name(word: str) -> bool:
 
 def has_a_name(line: str, names: Iterable[str], path: str) -> bool:
     """Whether one of the names stands in this line of the file."""
-    return any(True for name in names for _ in _words(line, name, _also_in_a_name(path)))
+    return any(True for name in names for _ in _words(line, name, also_in_a_name(path)))
 
 
 def hands_it_on(line: str, names: Iterable[str], path: str) -> bool:
     """Whether a line with a link to something of these names takes it as a value (``{"a": price}``, ``key=price``): each line does that does
     not show every one of the names called, or something looked up on it."""
-    at = [Match(path, 0, col, line, name) for name in names for col in _words(line, name, _also_in_a_name(path))]
+    at = [Match(path, 0, col, line, name) for name in names for col in _words(line, name, also_in_a_name(path))]
     return not at or any(use_shape(m) is Shape.OTHER and not line[m.col + len(m.name) :].lstrip().startswith(".") for m in at)
 
 
-def _also_in_a_name(path: str) -> str:
+def also_in_a_name(path: str) -> str:
     """What belongs to a name in this file beside letters, digits and "_": there ``price`` is another name than ``$price``."""
     return "$" if os.path.splitext(path)[1] in _DOLLAR_IN_A_NAME else ""
 
@@ -174,7 +174,7 @@ def _in_big_file(root: Path, rel: str, names: Sequence[bytes], pattern: re.Patte
     path = root / rel
     try:
         if path.stat().st_size <= MAX_FILE_BYTES:
-            return  # binary, or not to be read
+            return  # it cannot be read now
         with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
             if b"\0" in data[:8192] or all(data.find(name) == -1 for name in names):
                 return
@@ -229,13 +229,13 @@ def _walk(root: Path) -> list[str]:
 
 
 def _read(path: str) -> bytes | None:
-    """The bytes of a text file, or None when it is too big, unreadable or binary (a NUL byte in its first 8 KiB)."""
+    """The bytes of a text file, none of a binary one (a NUL byte in its first 8 KiB). None when it is too big, or cannot be read now."""
     try:
         with open(path, "rb", buffering=0) as file:
             data = file.read() if os.fstat(file.fileno()).st_size <= MAX_FILE_BYTES else None
     except OSError:
         return None
-    return None if data is None or b"\0" in data[:8192] else data
+    return b"" if data is not None and b"\0" in data[:8192] else data
 
 
 # ------------------------------------------------------------------------------------------------ one line
@@ -392,8 +392,9 @@ def _keyword_before(m: Match) -> bool:
     return m.text[_line(m.text).last(r"\W", end) + 1 : end] in _DEFINING_KEYWORDS
 
 
-def _first_on_line(m: Match) -> bool:
-    letter = rf"[\w{re.escape(_also_in_a_name(m.path))}]"
+def first_on_line(m: Match) -> bool:
+    """The match is the first place of its name on the line."""
+    letter = rf"[\w{re.escape(also_in_a_name(m.path))}]"
     return _line(m.text).next(rf"(?<!{letter}){re.escape(m.name)}(?!{letter})", 0) == m.col
 
 
@@ -490,7 +491,7 @@ class LineView:
     def defines(self, m: Match) -> bool:
         """A defining keyword right before the match, or the graph has a def of this name starting on this line and
         the match is the name's first whole-word occurrence on it."""
-        return _keyword_before(m) or (m.name in self.def_starts.get(m.line, ()) and _first_on_line(m))
+        return _keyword_before(m) or (m.name in self.def_starts.get(m.line, ()) and first_on_line(m))
 
     def imports(self, m: Match) -> bool:
         """The line starts like an import or re-export: ``import``, ``from x import``, ``export {``, ``export *``,

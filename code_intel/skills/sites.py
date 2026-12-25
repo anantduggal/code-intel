@@ -38,6 +38,7 @@ from code_intel.skills.source import (
     Shape,
     SourceView,
     Span,
+    first_on_line,
     innermost,
     is_a_name,
     names_itself,
@@ -47,9 +48,10 @@ from code_intel.skills.source import (
     use_shape,
     view_of,
 )
+from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
-from pipeline.languages.of_file import LANGUAGE, with_ending
+from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
 from pipeline.test_paths import is_test_path
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
@@ -294,16 +296,17 @@ def find_sites_of_each(
         each.append(_Question(Sites(target, names, notes=notes, mounts=mounts), _Edges(target.id, target.kind == "Method")))
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
     files = _Files(adapter, root, mounts)
-    found = files.search({name for q in each for name in q.sites.names})
+    holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names})
+    if most is not None:  # before a file is opened, as far as that is known
+        _leave_out(each, holding, most)
+    names = {name for q in each if not q.sites.too_many for name in q.sites.names}
+    found = files.search(names, unknown.union(*(holding[name] for name in names)))
     if most is not None:
         files_of: dict[str, set[str]] = defaultdict(set)
         for path, by_name in found.items():
             for name in by_name:
                 files_of[name].add(path)
-        taken = set[str]()
-        for q in each:
-            wanted = taken.union(*(files_of[name] for name in q.sites.names))
-            taken, q.sites.too_many = (wanted, False) if len(wanted) <= most else (taken, True)
+        _leave_out(each, files_of, most)
     looked_for = [q for q in each if not q.sites.too_many]
     for file, matches in files.each(found, {name for q in looked_for for name in q.sites.names}):
         for q in looked_for:
@@ -312,12 +315,23 @@ def find_sites_of_each(
     if renamed := [(q, set().union(*q.other_names.values())) for q in each if q.other_names]:
         where = {path for q, _ in renamed for path in (*q.other_names, *q.linked)}
         others = {name for _, names in renamed for name in names}
-        for file, matches in files.each(files.search(others, where), others):
+        for file, matches in files.each(files.search(others, where), others, names):
             for q, names in renamed:
                 if file.path in q.linked:
                     q.note_imported_names(file, matches, names)
                 q.take(file, matches, q.other_names.get(file.path, ()))
     return [q.answer(files.indexed) for q in each]
+
+
+def _leave_out(each: list[_Question], files_of: Mapping[str, Collection[str]], most: int) -> None:
+    """Marks the questions whose files do not fit into ``most`` any more, beside those of the ones before."""
+    taken = set[str]()
+    for q in each:
+        wanted = taken.union(*(files_of.get(name, ()) for name in q.sites.names))
+        if q.sites.too_many or len(wanted) > most:
+            q.sites.too_many = True
+        else:
+            taken = wanted
 
 
 _Found = dict[str, dict[str, list[Match]]]  # by file and name
@@ -330,19 +344,22 @@ class _Files:
         self._adapter, self._root = adapter, root
         self.indexed = _graph_files(adapter, mounts)
 
-    def search(self, names: Collection[str], where: Collection[str] | None = None) -> _Found:
-        """The places of the names in the text of all files, or of these."""
+    def search(self, names: Collection[str], where: Collection[str]) -> _Found:
+        """The places of the names in the text of these files."""
         found: _Found = {}
-        for m in search(self._root, sorted(names), sorted(where) if where is not None else None) if names else ():
+        for m in search(self._root, sorted(names), sorted(where)) if names else ():
             found.setdefault(m.path, {}).setdefault(m.name, []).append(m)
         return found
 
-    def each(self, found: _Found, names: Collection[str]) -> Iterator[tuple[_File, dict[str, list[Match]]]]:
-        """Each file that has one of these names, in path order, read when it is its turn."""
+    def each(self, found: _Found, names: Collection[str], known: Collection[str] = ()) -> Iterator[tuple[_File, dict[str, list[Match]]]]:
+        """Each file that has one of these names, in path order, read when it is its turn. ``known``: the names whose places there were found
+        before, and are judged once more."""
         paths = sorted(path for path, by_name in found.items() if not by_name.keys().isdisjoint(names))
         spans = _graph_spans(self._adapter, {self.indexed[path] for path in paths if path in self.indexed})
+        fields = _fields_of_a_name(self._adapter, {*names, *known})
         for path in paths:
-            yield _File.open(self._root, path, spans.get(self.indexed.get(path, ""), []), path in self.indexed), found[path]
+            stored = self.indexed.get(path, "")
+            yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, fields.get(stored, {})), found[path]
 
 
 @dataclass
@@ -544,14 +561,15 @@ class _File:
     is_test: bool
     view: SourceView
     graph_spans: list[Span]  # the graph's defs in this file
+    fields: Mapping[int, Collection[str]]  # the names of the fields that begin on a line, of those that are looked for
 
     @classmethod
-    def open(cls, root: Path, path: str, spans: list[Span], indexed: bool) -> _File:
-        """Read the file. ``spans``: the graph's defs in it, where the graph parsed it (``indexed``)."""
+    def open(cls, root: Path, path: str, spans: list[Span], indexed: bool, fields: Mapping[int, Collection[str]]) -> _File:
+        """Read the file. ``spans`` and ``fields``: the graph's defs in it, where the graph parsed it (``indexed``)."""
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
-        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans)
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans, fields)
 
     def classify(self, matches: list[Match], edges: _Edges) -> tuple[list[Hit], set[str]]:
         """One hit per (line, class), and the graph defs (or ``file:<path>`` at module level) whose code uses can
@@ -586,6 +604,10 @@ class _File:
             enclosing = _scope_around_definition(enclosing, m.name)
         nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
         use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "")
+        if use.cls in OPEN_CLASSES and edges.target and m.name in self.fields.get(m.line, ()) and first_on_line(m):
+            use = _Use(
+                "definition"
+            )  # of a field. What else the line has of the name stands for itself: ``self.price = getattr(shop, "price")``
         if use.cls in _SHADOWABLE and edges.target and self.view.local(m):  # open, but scope rules settle it: not
             use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
         if use.cls in _SHADOWABLE or (use.cls == "import" and edges.of_method):  # what the grammar can call text, or no method
@@ -651,8 +673,12 @@ def _is_code(path: str) -> bool:
 def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
     """Source files the graph parsed, path under the searched root -> path in the graph: a File node in a parsed
     language (a YAML or Markdown file can have a File node too, but no symbols or edges, so its hits are text)."""
-    rows = adapter.query("SELECT file_path, metadata FROM CodeNode WHERE kind = 'File'")
-    return {mounts.to_text(r[0]): r[0] for r in rows if r[0] and _is_code(with_ending(r[0], json.loads(r[1] or "{}").get(LANGUAGE)))}
+    paths = [path for (path,) in adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'") if path]
+    # What a file has beside its path can be long, all its imports: it is read only where the path does not say the language.
+    programs = [path for path in paths if not suffix(path)]
+    beside = f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND file_path {among('programs')}"
+    named = {path: json.loads(more or "{}").get(LANGUAGE) for path, more in adapter.query(beside, {"programs": programs})}
+    return {mounts.to_text(path): path for path in paths if _is_code(with_ending(path, named.get(path)))}
 
 
 def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[Span]]:
@@ -664,6 +690,15 @@ def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[
     found: dict[str, list[Span]] = defaultdict(list)
     for path, start, end, node_id in rows:
         found[path].append(Span(int(start), int(end), node_id))
+    return found
+
+
+def _fields_of_a_name(adapter: GraphStore, names: Collection[str]) -> dict[str, dict[int, set[str]]]:
+    """By file and line, which of these names a field has that begins there."""
+    asked = f"SELECT file_path, start_line, name FROM CodeNode WHERE name {among('names')} AND kind {among('fields')} AND start_line IS NOT NULL"
+    found: dict[str, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for path, line, name in adapter.query(asked, {"names": sorted(names), "fields": [kind.value for kind in ASIDE_KINDS]}):
+        found[path][int(line)].add(name)
     return found
 
 

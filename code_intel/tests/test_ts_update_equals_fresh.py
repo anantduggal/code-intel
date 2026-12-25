@@ -151,6 +151,24 @@ def test_an_update_equals_a_fresh_build(tmp_path: Path, names: list[str], layout
         assert diff.empty, f"{[(path, texts[step]) for path, texts in versions.items() if step < len(texts)]}\n{diff}"
 
 
+def test_a_file_that_hundreds_import(tmp_path: Path) -> None:
+    """Where they can see the edit, all of them are read again. That costs no more than a full build however many they are, and less
+    where others stay."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("src/date.ts", "export function day() { return 1 }\n")
+    repo.write("src/alone.ts", "export function alone() { return 1 }\n")
+    for n in range(505):
+        repo.write(f"src/use{n}.ts", f'import {{ day }} from "./date"\n\nexport function use{n}() {{ return day() }}\n')
+    repo.commit("base")
+    updated, fresh = (tmp_path / name / "graph.db" for name in ("updated", "fresh"))
+    _build(repo, "its own", updated)
+    repo.write("src/date.ts", "export function day(): number { return week() }\n\nexport function week() { return 7 }\n")
+    again = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(updated), "--incremental", "--verbose"])
+    assert again.exit_code == 0 and "505 need parsing" in again.output and "falling back" not in again.output
+    _build(repo, "its own", fresh)
+    assert not stored_db_diff(updated, fresh)
+
+
 def test_an_import_whose_file_goes_and_comes_back(tmp_path: Path) -> None:
     """The file that imports it does not change. What it keeps in use goes and comes back all the same."""
     price = "export function bill() { return 1 }\n"
@@ -605,7 +623,7 @@ def test_an_update_reads_the_changed_file_and_those_that_import_it(tmp_path: Pat
         tmp_path,
         layout,
         files,
-        [lambda web: web.write("src/price.ts", "export function bill() { return 1 + 1 }\n\nexport const tax = 1\n")],
+        [lambda web: web.write("src/price.ts", "export function bill(): number { return 1 }\n\nexport const tax = 1\n")],
     )
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
     assert "Cascade: 2 additional files" in log, log

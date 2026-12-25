@@ -1,0 +1,2 @@
+A TypeScript or JavaScript file's File symbol holds a digest of what other files can see of it ("outside"), by which an update knows
+whether those that import it have to be read again.

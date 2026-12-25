@@ -32,6 +32,10 @@ Maturity = Literal["L0", "L1", "L2", "L3", "L4"]
 
 PHASES: tuple[str, ...] = ("parse", "resolve_imports", "trace_calls")
 
+#: The languages of which an update does the changed files again and those that depend on them. It runs the phases of any
+#: other as a build does, over all of that language's files.
+UPDATED_BY_FILE = frozenset({"python", "typescript"})
+
 
 @dataclass
 class RepoCtx:
@@ -70,6 +74,7 @@ class LanguagePlugin(Protocol):
     # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was
     # measured under 2 s on a large project, not merely where there is an update file by file.
     quick_update: bool
+    heritage_phase: str  # the phase that adds its EXTENDS and IMPLEMENTS
 
     def available(self) -> bool:
         """True when the grammar and anything else the plug-in needs can be imported."""
@@ -115,6 +120,7 @@ class BaseLanguagePlugin:
     maturity: Maturity = "L0"
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False
+    heritage_phase: str = "parse"
     grammar_module: str | None = None
     import_statements: frozenset[str] = frozenset()  # what the grammar calls the statements that bring names into a file
 

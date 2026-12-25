@@ -1,0 +1,2 @@
+The node of a package from outside the repository is one for all languages (``os`` in Python and in Go), so it no longer says
+which language wrote it last: that depended on the order of the builds. The links to it still say their language.

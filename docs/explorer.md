@@ -50,7 +50,7 @@ build looked at and why nothing came of it.
 - **Open a route, a field, a constant or a package.** Search for `/members`, `Till.total`, `MAX_SIZE` or `requests`. A route stands
   between the functions that send a request to it, each with its line, and its handler. Above a field stands who reads it and who sets
   it, each time with the line and with what is written there. Above a constant stands who refers to it in Python, Go,
-  TypeScript and JavaScript; above a package variable of Go who sets it, too. For TypeScript and JavaScript the build records no
+  TypeScript and JavaScript; in Python, and above a package variable of Go, who sets it, too. For TypeScript and JavaScript the build records no
   packages from outside.
 - **Changes** (`c`): what a diff changes and what that can break, your uncommitted work or any ref that `diff_impact` takes
   (`HEAD~1`, `main...HEAD`). It is the `diff_impact` tool's answer, drawn.

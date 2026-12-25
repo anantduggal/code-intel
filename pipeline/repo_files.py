@@ -22,7 +22,7 @@ import os
 import subprocess
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -81,7 +81,9 @@ class RepoReads:
     to find where a TypeScript import leads (``package.json``, ``tsconfig.json``): an update looks all of them up again.
     ``python``: asked to find how Python projects are installed (``pyproject.toml``), of which the graph depends on three
     answers alone: ``python_names``, the import names that they declare, and by project ``python_folders``, what it installs from, and
-    ``python_tests``, what pytest takes for a test (``pipeline.package_names``)."""
+    ``python_tests``, what pytest takes for a test (``pipeline.package_names``).
+    ``languages``: by the id of a language that an update does whole, what its own stages asked for (``go.mod``, a C header): a
+    change needs that language again, and nothing else."""
 
     links: LookedFor = field(default_factory=LookedFor)
     whole_graph: LookedFor = field(default_factory=LookedFor)
@@ -89,6 +91,7 @@ class RepoReads:
     python: LookedFor = field(default_factory=LookedFor)
     python_names: frozenset[str] | None = None
     python_folders: dict[str, frozenset[str]] = field(default_factory=dict)
+    languages: dict[str, LookedFor] = field(default_factory=dict)
     states: dict[Path, FileState | None] = field(default_factory=dict)  # taken before the file was read
     scanner: Scanner | None = None  # the build's scan, which knows where the links among its files lead
     since: int = field(default_factory=time.time_ns)  # when the build began
@@ -102,25 +105,34 @@ class RepoReads:
     python_tests: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def includes(self, path: str, in_git: bool = True) -> bool:
-        return any(notes.asks_whether_exists(path, in_git) for notes in self._by_kind().values())
+        return any(notes.asks_whether_exists(path, in_git) for notes in self._all())
 
     def reads(self, path: str, in_git: bool = True) -> bool:
-        return any(notes.reads(path, in_git) for notes in self._by_kind().values())
+        return any(notes.reads(path, in_git) for notes in self._all())
+
+    def _all(self) -> list[LookedFor]:
+        return [*self._by_kind().values(), *self.languages.values()]
 
     def _by_kind(self) -> dict[Kind, LookedFor]:
         return {"links": self.links, "whole_graph": self.whole_graph, "ts_imports": self.ts_imports, "python": self.python}
 
     def to_json(self) -> dict[str, dict[str, list[str]]]:
-        """The names by kind, and under ``folders`` those by their state. The answers for Python projects have a key each: a project's own
-        is ``python_folders/`` and its path."""
+        """The names by kind, a language's under ``languages/`` and its id, and under ``folders`` those by their state. The answers for
+        Python projects have a key each: a project's own is ``python_folders/`` and its path."""
         answers = {f"{_FOLDERS}{project}": {"in": sorted(folders)} for project, folders in self.python_folders.items()}
         if self.python_names is not None:
             answers[_NAMES] = {"in": sorted(self.python_names)}
+        languages = {f"{_LANGUAGES}{language}": notes.to_json() for language, notes in self.languages.items()}
         folders: dict[str, list[str]] = {}
         for folder, state in sorted(self.folders.items()):
             folders.setdefault(state, []).append(folder)
         tests = {project: sorted(told) for project, told in sorted(self.python_tests.items())}
-        return {kind: notes.to_json() for kind, notes in self._by_kind().items()} | {"folders": folders, "python_tests": tests} | answers
+        return (
+            {kind: notes.to_json() for kind, notes in self._by_kind().items()}
+            | languages
+            | {"folders": folders, "python_tests": tests}
+            | answers
+        )
 
     @classmethod
     def from_json(cls, stored: Mapping[str, Mapping[str, Iterable[str]]]) -> RepoReads:
@@ -129,13 +141,16 @@ class RepoReads:
         )
         names = frozenset(stored[_NAMES]["in"]) if _NAMES in stored else None
         projects = {key.removeprefix(_FOLDERS): frozenset(answer["in"]) for key, answer in stored.items() if key.startswith(_FOLDERS)}
+        languages = {
+            key.removeprefix(_LANGUAGES): LookedFor.from_json(notes) for key, notes in stored.items() if key.startswith(_LANGUAGES)
+        }
         folders = {folder: state for state, those in stored.get("folders", {}).items() for folder in those}
         tests = {project: frozenset(told) for project, told in stored.get("python_tests", {}).items()}
-        return cls(links, whole_graph, ts_imports, python, names, projects, folders=folders, python_tests=tests)
+        return cls(links, whole_graph, ts_imports, python, names, projects, languages, folders=folders, python_tests=tests)
 
     def notes(self) -> RepoReads:
         """What was looked for, without what the running build knows of the files: to keep beside a graph in memory."""
-        kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders)
+        kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders, self.languages)
         return replace(kept, folders=self.folders, python_tests=self.python_tests)
 
     def changed_folder(self) -> str | None:
@@ -153,6 +168,10 @@ class RepoReads:
             python=self.python.merge(other.python),
             python_names=self.python_names if self.python_names is not None else other.python_names,
             python_folders={**other.python_folders, **self.python_folders},
+            languages={
+                language: self.languages.get(language, LookedFor()).merge(other.languages.get(language, LookedFor()))
+                for language in self.languages.keys() | other.languages.keys()
+            },
             states={**other.states, **self.states},
             folders={**other.folders, **self.folders},
             python_tests={**other.python_tests, **self.python_tests},
@@ -160,9 +179,10 @@ class RepoReads:
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
-_NAMES, _FOLDERS = "python_names", "python_folders/"
+_NAMES, _FOLDERS, _LANGUAGES = "python_names", "python_folders/", "languages/"
 Kind = Literal["links", "whole_graph", "ts_imports", "python"]
 _kind: ContextVar[Kind] = ContextVar("kind_of_stage", default="links")
+_language: ContextVar[str | None] = ContextVar("language_done_whole", default=None)
 
 
 def noting_reads(build: Callable[P, R]) -> Callable[P, R]:
@@ -206,14 +226,24 @@ ts_import_lookup = _noting_in("ts_imports")
 python_settings = _noting_in("python")
 
 
+@contextlib.contextmanager
+def noting_for(language: str) -> Iterator[None]:
+    """What is looked for inside is noted for this language alone, which an update does whole."""
+    token = _language.set(language)
+    try:
+        yield
+    finally:
+        _language.reset(token)
+
+
 def noted() -> RepoReads:
     """The running build's notes; empty ones outside a build."""
     return _build.get() or RepoReads()
 
 
 def _notes() -> LookedFor:
-    reads = noted()
-    return reads._by_kind()[_kind.get()]
+    reads, language = noted(), _language.get()
+    return reads._by_kind()[_kind.get()] if language is None else reads.languages.setdefault(language, LookedFor())
 
 
 def look_for(*names: str, endings: Iterable[str] = ()) -> None:
