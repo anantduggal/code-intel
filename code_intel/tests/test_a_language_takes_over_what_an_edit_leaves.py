@@ -58,18 +58,33 @@ class CartLang(BaseLanguagePlugin):
         return graph
 
 
+class BoxLang(CartLang):
+    """The same for ``.box`` files, but that its phases ask ``box.mod`` again in each update."""
+
+    id = "boxlang"
+    extensions = frozenset({".box"})
+    asks_settings_again = True
+    read: ClassVar[list[str]] = []
+
+    def parse(self, graph: KnowledgeGraph, symtab: SymbolTable, ctx: RepoCtx) -> KnowledgeGraph:
+        repo_files.look_for("box.mod")
+        return super().parse(graph, symtab, ctx)
+
+
 class _Installed:
-    name = "cartlang"
     dist = None
 
-    @staticmethod
-    def load() -> type[CartLang]:
-        return CartLang
+    def __init__(self, language: type[CartLang]) -> None:
+        self.name, self._language = language.id, language
+
+    def load(self) -> type[CartLang]:
+        return self._language
 
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
-    monkeypatch.setattr(languages, "declared", lambda group: [_Installed] if group == languages.ENTRY_POINT_GROUP else [])
+    installed = [_Installed(CartLang), _Installed(BoxLang)]
+    monkeypatch.setattr(languages, "declared", lambda group: installed if group == languages.ENTRY_POINT_GROUP else [])
     CartLang.read.clear()
     repo = Repo(tmp_path / "repo")
     for path, text in {
@@ -117,6 +132,35 @@ def test_an_update_reads_only_what_changed_and_equals_a_fresh_build(repo: Repo, 
         build(repo.path, fresh, incremental=False)
         assert not stored_db_diff(updated, fresh)
         assert load(updated).kept == load(fresh).kept
+
+
+@pytest.mark.parametrize(
+    ("settings", "carts", "boxes"),
+    [
+        ({"box.mod"}, [], []),
+        ({"cart.mod"}, ["pay.cart", "rate.cart", "tax.cart"], []),
+        ({"box.mod", "cart.mod"}, ["pay.cart", "rate.cart", "tax.cart"], []),
+    ],
+)
+def test_a_language_that_asks_its_settings_again_starts_from_the_last_build(
+    repo: Repo, tmp_path: Path, settings: set[str], carts: list[str], boxes: list[str]
+) -> None:
+    """Whatever the other languages of the same update get."""
+    for path, text in {"box.mod": "1\n", "one.box": "two\n", "two.box": "\n"}.items():
+        repo.write(path, text)
+    repo.commit("boxes")
+    updated, fresh = tmp_path / "updated" / "graph.db", tmp_path / "fresh" / "graph.db"
+    build(repo.path, updated, incremental=False)
+    for path in settings:
+        repo.write(path, "2\n")
+    repo.commit("settings")
+    CartLang.read.clear()
+    BoxLang.read.clear()
+    assert "Incremental build complete" in build(repo.path, updated, incremental=True)
+    assert (sorted(CartLang.read), sorted(BoxLang.read)) == (carts, boxes)
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
+    assert load(updated).kept == load(fresh).kept
 
 
 def test_a_review_reads_only_what_changed(repo: Repo) -> None:

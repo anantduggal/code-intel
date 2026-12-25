@@ -176,6 +176,22 @@ def test_a_type_can_come_through_a_second_module(tmp_path: Path, downloads: Path
     assert shop(tmp_path, use, needs).calls("use.go:use") == ["row.go:Row.add"]
 
 
+def test_a_method_can_come_from_a_type_that_a_vendored_one_embeds(tmp_path: Path, downloads: Path) -> None:
+    """Asking for `Store` leads to `Table`, in another package, and that to `node`, in another file of it."""
+    head, node = textwrap.dedent(TABLE).lstrip().split("type node[V any]")
+    vendored = {
+        "modules.txt": "# example.com/store v0.1.0\n## explicit\nexample.com/store\nexample.com/store/table\n",
+        "example.com/store/store.go": 'package store\nimport tables "example.com/store/table"\ntype Shop[V any] = Store[V]\ntype Store[V any] struct{ *tables.Table[V] }\n',
+        "example.com/store/table/table.go": head,
+        "example.com/store/table/node.go": f"package table\n\ntype node[V any]{node}",
+    }
+    (tmp_path / "shop").mkdir()
+    put(tmp_path, {f"shop/vendor/{path}": text for path, text in vendored.items()})
+    use = 'package shop\nimport "example.com/store"\nfunc use(s store.Shop[*Row]) { r, _ := s.Get("a"); r.add() }\n'
+    graph = link_module(tmp_path / "shop", {"row.go": ROW, "use.go": use}, needs="require example.com/store v0.1.0")
+    assert graph.calls("use.go:use") == ["row.go:Row.add"]
+
+
 def test_a_link_out_of_the_module_is_not_followed(tmp_path: Path, downloads: Path) -> None:
     put(tmp_path, {"private/table.go": TABLE})
     (downloads / "example.com/table@v1.2.0").mkdir(parents=True)

@@ -355,6 +355,20 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer names a Rust function that is handed on as a value.** `Some(done::<u8>)`, `callback as *const ()`, the last
+  expression of a function, a match arm, `const F: fn() = start;`, `S { callback }`, `vec![callback]`: in these forms, most of them callbacks
+  for C, the function was listed as confirmed dead. Now a function is in use wherever the language has an expression, in the tokens of a
+  macro, and by a path in an attribute (`value_parser = super::port`). A local variable of the same name keeps nothing.
+  - **`code-intel dead` asks each language what a test is.** In Rust that is `#[cfg(test)]`, `#[test]` and the `tests` folder beside `src`, in Go a
+    file `*_test.go`. Before, a Rust file `src/test_seeder.rs` or a folder `src/spec/` or `test/` with ordinary code counted as tests: what only
+    it uses was "only reachable through test files", and what nobody uses in it was missing from the list.
+- **A Go file of another module that has a declaration above its imports does not end the build.** Go refuses such a file, but it can lie in
+  `vendor`. The project around it is built.
+- **The routes of a Fastify server with a type provider are found.** `app.withTypeProvider<Zod>().get("/orders", …)`, also where the app gets it when
+  it is made, a chain behind `register` or another route, and a plug-in that is declared as `FastifyPluginAsync` had no route: `callers` and `impact`
+  of a handler did not name it, and no request led there.
+- **Python: a build looks up what a file imports, it no longer goes through all its imports for each name in a call.** The same for the fixtures of
+  each test. The answers are the same.
 - **A project with a class in a function that looks for its own kind builds again.** `function make() { class Own { constructor(it) { while (it instanceof
   Own) { it = it.inner } this.inner = it } } ... }` in a TypeScript or JavaScript file ended the build in a `RecursionError` and left no graph. TypeScript's own
   compiler is written so, so every project that keeps a copy of `typescript.js` was hit, such as Deno.
@@ -1365,6 +1379,24 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An edit in a Python project with routes or many tests is answered sooner.** After every edit code-intel read each Python file again to find
+  its routes and the tests that request them. What a file says of that is kept with it now, and only the changed file is read again.
+  - Your next build builds the graph once in full.
+- **An answer about a Python field, or a variable of a module, knows where in the line the name stands.** In `return total(self.total)` nothing told the field from the
+  function of that name: the link had the line alone. Each place has the column of the name now, also in `Order(total=4)`; a value that gets in by its position,
+  `Order(4)`, has its line. Existing graphs are rebuilt once.
+- **A Go project with its `vendor` folder in git is reviewed and updated without building everything again.** Every review of one built all its Go anew, half a minute
+  for a project of 1,600 Go files, since the folder was noted by the place where that one review had unpacked it. And a dependency that you upgrade now makes only
+  those files be followed again that can reach the packages which changed; the other languages of the project are left alone.
+- **You edit Go, and the next answer has it.** A question on the command line, in the explorer or from an agent now waits for the update after a Go edit, as it
+  does for Python, TypeScript and JavaScript. Before, it answered from the last build and named the file that had changed. The update takes
+  about as long as in these languages: under a second for gin, two for caddy, three to five for GitHub's CLI (18,700 symbols).
+- **A line more in `go.mod` no longer builds all of Go anew.** After `go get`, an update of GitHub's CLI took 14 seconds, whatever the line said. Now Go
+  asks its settings again and takes over all that has the same answers: for a module that no file imports, no Go file is read. Another name of the module,
+  another version of one that is imported, another Go release or a `vendor` folder still bring what they change.
+- **A build of a Go project reads only what it asks for of other modules.** One question about a package of another module had all that it
+  declares read: 43,140 names in a build of GitHub's CLI, of which it asks for at most 1,991. Now the names are looked up, and a declaration
+  is read when a call, a type or an alias leads to it. The graph is the same.
 - **Builds, updates and reviews of a large project take less time.** What asks the graph for all links of one kind went through every link
   each time, 47 times for dead code alone. They are sorted by kind once now.
 - **Dead code in a large Python project takes less time.** Whether a function is a fixture of pytest was looked up in a list of all fixtures of

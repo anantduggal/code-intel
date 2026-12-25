@@ -46,7 +46,7 @@ from pipeline.package_names import pyproject, read_small, table
 from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
-from pipeline.test_paths import is_test_path
+from pipeline.test_paths import is_test_path, is_test_place
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
@@ -134,7 +134,7 @@ def _in_test_code(node: Node) -> bool:
 
 def _is_test_site(node: Node) -> bool:
     """Whether a use from *node* is a test's: test code, or a helper in a test folder."""
-    return _in_test_code(node) or "/test_" in node.file_path or "/tests/" in node.file_path
+    return _in_test_code(node) or is_test_place(node.file_path)
 
 
 def _classify_test(node: Node, graph: KnowledgeGraph) -> str | None:

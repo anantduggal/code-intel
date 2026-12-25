@@ -288,7 +288,7 @@ def _plans(
     scan = build_scan_context(root)
     if files is not None:
         scan.scanner._cache[root.resolve()] = list(files)
-    noted().scanner = scan.scanner
+    noted().scanner, noted().root = scan.scanner, root
     plugins = load_plugins()
     disabled = disabled_languages(scan, {p.id for p in plugins})
     ts, scan = ts_source(root, None, plugins, disabled, scan)

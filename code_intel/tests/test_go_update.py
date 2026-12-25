@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping
@@ -13,19 +14,22 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.constants import NodeKind
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.freshness.ask import up_to_date
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from code_intel.review.snapshot import SnapshotBuilder
-from code_intel.tests.differential import Repo, build, stored_db_diff
+from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from pipeline.fingerprint import ChangedFileSet
 from pipeline.languages import go, go_tables
 from pipeline.languages.base import RepoCtx
 from pipeline.languages.go import GoPlugin
 from pipeline.languages.go_parse import parse_go
 from pipeline.languages.go_types import GoType, InterfaceOf, TypeRef
+from pipeline.parser import extract_file_symbols
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
+from pipeline.ts_parser import parse_file
 
 pytest.importorskip("tree_sitter_go")
 
@@ -57,10 +61,18 @@ def built(root: Path, before: KnowledgeGraph | None = None, changed: ChangedFile
 
 def assert_equal(graph: KnowledgeGraph, fresh: KnowledgeGraph) -> None:
     """In every node, link, metadata and their order, and in what is kept for the next update; this may know of more packages that were
-    looked for outside than are needed now."""
+    looked for outside than are needed now, and of more names of one."""
     kept, wanted = (json.loads(json.dumps(each.kept["go"])) for each in (graph, fresh))
-    for outside in ("others", "outside"):
-        assert kept.pop(outside).items() >= wanted.pop(outside).items()
+    assert kept.pop("others").items() >= wanted.pop("others").items()
+    of_names, wanted_of_names = (
+        {
+            (path, name): (key, texts[at] if at >= 0 else "")
+            for path, (key, names, texts) in each.pop("outside").items()
+            for name, at in names.items()
+        }
+        for each in (kept, wanted)
+    )
+    assert of_names.items() >= wanted_of_names.items()
     assert [vars(n) for n in graph.iter_nodes()] == [vars(n) for n in fresh.iter_nodes()]
     assert [vars(e) for e in graph.iter_edges()] == [vars(e) for e in fresh.iter_edges()]
     assert kept == wanted
@@ -381,6 +393,294 @@ def test_what_an_edit_changes_for_other_files(tmp_path: Path, what: str) -> None
     edited = {path for path, text in edit.items() if text is not None}
     assert updated(tmp_path, {**before, "z/z.go": Z}, edit) >= edited | others
     assert "z/z.go" not in updated(tmp_path, edit={path: before.get(path) for path in edit}, before={}), "and back again"
+
+
+MOD = "module shop\n\ngo 1.24\n"
+TABLE = "example.com/table"
+#: A package of another module gives back one of two types of the project; its text has the same size for both.
+PICK = "package {0}\nfunc Pick[T, U any](t T, u U) {1} {{ panic(1) }}\n"
+PAINTS = {
+    "red/red.go": "package red\ntype Red struct{}\nfunc (Red) Paint() {}\n",
+    "tan/tan.go": "package tan\ntype Tan struct{}\nfunc (Tan) Paint() {}\n",
+}
+ROW = 'package shop\nimport "{0}"\nimport "shop/red"\nimport "shop/tan"\nfunc row() {{ {1}.Pick(red.Red{{}}, tan.Tan{{}}).Paint() }}\n'
+RED, TAN = "red/red.go:Red.Paint:Method", "tan/tan.go:Tan.Paint:Method"
+#: A change of what go.mod and its like say: (the project beside SHOP, the change, the files that are followed again).
+SETTINGS: dict[str, tuple[Files, Files, set[str]]] = {
+    "a require line that no file imports": ({}, {"go.mod": MOD + "\nrequire example.com/nobody v1.2.0\n"}, set()),
+    "another name of the module": ({}, {"go.mod": MOD.replace("shop", "store")}, {"cart/cart.go", "other/other.go", "till/till.go"}),
+    "another version of a module, two folders deep in it": (
+        {
+            "go.mod": MOD + f"\nrequire {TABLE} v1.2.0\n",
+            "row.go": ROW.format(f"{TABLE}/a/b", "b"),
+            **PAINTS,
+        },
+        {"go.mod": MOD + f"\nrequire {TABLE} v1.3.0\n"},
+        {"row.go"},
+    ),
+    "a module is replaced by a folder of the project": (
+        {
+            "go.mod": MOD + f"\nrequire {TABLE} v1.2.0\n",
+            "own/go.mod": f"module {TABLE}\n",
+            "own/a/b/b.go": PICK.format("b", "U"),
+            "row.go": ROW.format(f"{TABLE}/a/b", "b"),
+            **PAINTS,
+        },
+        {"go.mod": MOD + f"\nrequire {TABLE} v1.2.0\n\nreplace {TABLE} => ./own\n"},
+        set(),
+    ),
+    "a folder becomes a module of its own": ({}, {"cart/go.mod": "module example.com/cart\n\ngo 1.24\n"}, {"cart/cart.go", "till/till.go"}),
+    "an older Go": (
+        {
+            "new.go": "//go:build go1.21\n\npackage shop\nfunc pick() int { return 1 }\n",
+            "old.go": "//go:build !go1.21\n\npackage shop\nfunc pick() int { return 2 }\n",
+            "use.go": "package shop\nfunc Use() int { return pick() }\n",
+        },
+        {"go.mod": MOD.replace("1.24", "1.18")},
+        {*SHOP, "new.go", "old.go", "use.go"},
+    ),
+    "a go.work comes": (
+        {"lib/go.mod": "module example.com/lib\n\ngo 1.24\n", "lib/l.go": "package lib\nfunc Lib() {}\n"},
+        {"go.work": "go 1.24\n\nuse (\n\t.\n\t./lib\n)\n"},
+        set(),
+    ),
+    "a vendor folder comes": (
+        {
+            "go.mod": MOD + f"\nrequire {TABLE} v1.9.0\n",
+            "row.go": ROW.format(f"{TABLE}/a/b", "b"),
+            **PAINTS,
+        },
+        {
+            "vendor/modules.txt": f"# {TABLE} v1.9.0\n## explicit\n{TABLE}/a/b\n",
+            f"vendor/{TABLE}/a/b/b.go": PICK.format("b", "T"),
+        },
+        {"row.go"},
+    ),
+}
+
+
+#: Whom `row` calls before and after such a change.
+PAINTED: dict[str, tuple[str | None, str | None]] = {
+    "another version of a module, two folders deep in it": (RED, TAN),
+    "a module is replaced by a folder of the project": (TAN, TAN),
+    "a vendor folder comes": (None, RED),
+}
+
+
+def _painted(graph: KnowledgeGraph, user: str = "row.go:row:Function") -> str | None:
+    return next((e.target_id for e in graph.get_edges(EdgeType.CALLS, user) if e.target_id in (RED, TAN)), None)
+
+
+@pytest.mark.parametrize("what", SETTINGS)
+def test_what_go_mod_says_is_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str) -> None:
+    """Go gets what the last build kept also after such a change, for each run asks these files again."""
+    downloads, root = tmp_path / "downloads", tmp_path / "shop"
+    monkeypatch.setenv("GOMODCACHE", str(downloads))
+    for version, given in (("v1.2.0", "T"), ("v1.3.0", "U")):
+        write(downloads / f"{TABLE}@{version}", {"a/b/b.go": PICK.format("b", given)})
+    before, edit, followed = SETTINGS[what]
+    again = updated(root, {**SHOP, **before}, edit)
+    assert again == followed
+    back = {path: {"go.mod": MOD, **before}.get(path) for path in edit}
+    after = _painted(built(root)[0])
+    updated(root, {**SHOP, **before, **edit}, back)
+    assert (_painted(built(root)[0]), after) == PAINTED.get(what, (None, None))
+
+
+def test_a_build_after_a_require_line_that_nobody_imports_follows_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, followed, read = Repo(tmp_path / "repo"), [], []
+    write(repo.path, {"go.mod": MOD, **SHOP})
+    repo.commit("shop")
+    updated, fresh = tmp_path / "updated" / "graph.db", tmp_path / "fresh" / "graph.db"
+    build(repo.path, updated, incremental=False)
+    trace, parse_file = GoPlugin.trace_calls, GoPlugin._parse_file
+
+    def noted(plugin: GoPlugin, *args: object) -> KnowledgeGraph:
+        graph = trace(plugin, *args)
+        followed.append(plugin.followed)
+        return graph
+
+    def parsed(plugin: GoPlugin, folder: go.FolderRead, item: go.Item) -> None:
+        read.append(item.path)
+        parse_file(plugin, folder, item)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GoPlugin, "trace_calls", noted)
+        patch.setattr(GoPlugin, "_parse_file", parsed)
+        repo.write("go.mod", MOD + "\nrequire example.com/nobody v1.2.0\n")
+        build(repo.path, updated, incremental=True)
+        assert (followed, read) == ([[]], [])
+        repo.write("go.mod", MOD.replace("shop", "store"))
+        build(repo.path, updated, incremental=True)
+        assert len(followed[1]) == len(read) == len(SHOP)
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
+
+
+@pytest.mark.parametrize(
+    "what", ["the settings of Go and of Rust in one save", "a folder beside the project that takes the place of a module"]
+)
+def test_a_build_after_other_settings_equals_one_from_nothing(tmp_path: Path, what: str) -> None:
+    repo, beside = Repo(tmp_path / "repo"), tmp_path / "own"
+    own = 'package b\nimport "shop/{0}"\nfunc New() {0}.{1} {{ return {0}.{1}{{}} }}\n'
+    write(beside, {"go.mod": f"module {TABLE}\n", "a/b/b.go": own.format("red", "Red")})
+    write(
+        repo.path,
+        {
+            "go.mod": MOD + (f"\nrequire {TABLE} v1.2.0\n\nreplace {TABLE} => ../own\n" if what.startswith("a folder") else ""),
+            "row.go": f'package shop\nimport "{TABLE}/a/b"\nfunc row() {{ b.New().Paint() }}\n',
+            "red/red.go": "package red\ntype Red struct{}\nfunc (Red) Paint() {}\n",
+            "tan/tan.go": "package tan\ntype Tan struct{}\nfunc (Tan) Paint() {}\n",
+            "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": "pub fn total() -> u32 { 1 }\n",
+            "tests/all.rs": "use shop::total;\n\nfn all() -> u32 { total() }\n",
+            **SHOP,
+        },
+    )
+    repo.commit("shop")
+    updated, fresh = tmp_path / "updated" / "graph.db", tmp_path / "fresh" / "graph.db"
+    build(repo.path, updated, incremental=False)
+    if what.startswith("a folder"):
+        write(beside, {"a/b/b.go": own.format("tan", "Tan")})  # of the same size
+    else:
+        write(
+            repo.path,
+            {"go.mod": MOD.replace("shop", "store"), "Cargo.toml": '[package]\nname = "store"\nversion = "0.1.0"\nedition = "2021"\n'},
+        )
+    build(repo.path, updated, incremental=True)
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
+
+
+CAN = "package d\ntype Can[T, U any] struct{{}}\nfunc (Can[T, U]) Open() {0} {{ panic(1) }}\n"
+VENDORED: dict[str, str] = {
+    "go.mod": MOD + f"\nrequire {TABLE} v1.9.0\n",
+    "vendor/modules.txt": f"# {TABLE} v1.9.0\n## explicit\n{TABLE}/a\n{TABLE}/b\n{TABLE}/c\n{TABLE}/d\n",
+    f"vendor/{TABLE}/a/a.go": PICK.format("a", "T"),
+    f"vendor/{TABLE}/b/b.go": PICK.format("b", "T"),
+    f"vendor/{TABLE}/c/c.go": f'package c\nimport "{TABLE}/d"\nfunc Get[T, U any](t T, u U) d.Can[T, U] {{ return d.Can[T, U]{{}} }}\n',
+    f"vendor/{TABLE}/d/d.go": CAN.format("T"),
+    "can.go": ROW.format(f"{TABLE}/c", "c").replace("row()", "can()").replace("c.Pick(", "c.Get(").replace(").Paint", ").Open().Paint"),
+    **PAINTS,
+    "row.go": ROW.format(f"{TABLE}/a", "a"),
+    "lone.go": "package shop\nfunc lone() int { return 1 }\n",
+    "py/one.py": "def one():\n    return 1\n",
+    "web/two.ts": "export function two() {\n  return 2\n}\n",
+}
+#: What changes in a project with a `vendor` folder, the Go files that are followed again, and whom `row` and `can` call then.
+VENDOR_EDITS: dict[str, tuple[Files, set[str], str | None, str | None]] = {
+    "a file of the project": ({"lone.go": "package shop\nfunc lone() int { return 2 }\n"}, {"lone.go"}, RED, RED),
+    "a type in a package that a file asks for": ({f"vendor/{TABLE}/a/a.go": PICK.format("a", "U")}, {"row.go"}, TAN, RED),
+    "a package that no file asks for": ({f"vendor/{TABLE}/b/b.go": PICK.format("b", "U")}, set(), RED, RED),
+    "a package that a file reaches through another one": ({f"vendor/{TABLE}/d/d.go": CAN.format("U")}, {"can.go"}, RED, TAN),
+    "a package goes": ({f"vendor/{TABLE}/a/a.go": None}, {"row.go"}, None, RED),
+}
+
+
+def _followed(monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], list[str]]:
+    """The Go files that are followed from now on, and the files of other languages that are parsed."""
+    followed: list[str] = []
+    parsed: list[str] = []
+    trace = GoPlugin.trace_calls
+
+    def noted(plugin: GoPlugin, *args: object) -> KnowledgeGraph:
+        graph = trace(plugin, *args)
+        followed.extend(plugin.followed)
+        return graph
+
+    monkeypatch.setattr(GoPlugin, "trace_calls", noted)
+    for run in (extract_file_symbols, parse_file):
+        for module in [m for m in sys.modules.values() if getattr(m, run.__name__, None) is run]:
+            monkeypatch.setattr(module, run.__name__, lambda *args, run=run, **kwargs: parsed.append(str(args[0])) or run(*args, **kwargs))
+    return followed, parsed
+
+
+@pytest.mark.parametrize("how", ["a review", "a build", "a question"])
+@pytest.mark.parametrize("what", VENDOR_EDITS)
+def test_a_vendor_folder_is_no_reason_to_begin_anew(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str, how: str) -> None:
+    repo, (edit, again, row, can) = Repo(tmp_path / "repo"), VENDOR_EDITS[what]
+    write(repo.path, VENDORED)
+    first = repo.commit("shop")
+    db, fresh, cache = repo.path / ".code-intel" / "graph.db", tmp_path / "fresh" / "graph.db", tmp_path / "cache"
+    if how == "a review":
+        with SnapshotBuilder(repo.path, cache_dir=cache) as builder:  # its folder is gone when the next one begins
+            builder.at(first)
+    else:
+        build(repo.path, db, incremental=False)
+    write(repo.path, edit)
+    second = repo.commit("edit")
+    with monkeypatch.context() as patch:
+        followed, parsed = _followed(patch)
+        if how == "a review":
+            with SnapshotBuilder(repo.path, cache_dir=cache) as builder:
+                graph = builder.at(second).graph
+        elif how == "a build":
+            assert "Incremental build complete" in build(repo.path, db, incremental=True)
+        else:
+            up_to_date(db)
+        assert (set(followed), parsed) == (again, [])
+    if how == "a review":
+        with SnapshotBuilder(repo.path) as builder:
+            anew = builder.at(second).graph
+        links, wanted = (Counter(json.dumps(vars(e), sort_keys=True) for e in each.iter_edges()) for each in (graph, anew))
+        assert links == wanted
+    else:
+        graph = load(db)
+        build(repo.path, fresh, incremental=False)
+        assert not stored_db_diff(db, fresh)
+        with monkeypatch.context() as patch:
+            followed, _nothing = _followed(patch)
+            build(repo.path, db, incremental=True)
+            up_to_date(db)
+            assert not followed, "nothing has changed since"
+    assert (_painted(graph), _painted(graph, "can.go:can:Function")) == (row, can)
+
+
+@pytest.mark.parametrize("named", ["by its own path", "through a link"])
+@pytest.mark.parametrize("how", ["a review", "a build"])
+def test_a_project_behind_a_link_keeps_its_vendor_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, named: str) -> None:
+    """Asked once by one name and once by the other, and with the scratch folder of a review behind a link, too."""
+    repo, link, scratch = Repo(tmp_path / "repo"), tmp_path / "link", tmp_path / "scratch"
+    write(repo.path, VENDORED)
+    first = repo.commit("shop")
+    link.symlink_to(repo.path)
+    (tmp_path / "real").mkdir()
+    scratch.symlink_to(tmp_path / "real")
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    one, other = (link, repo.path) if named == "through a link" else (repo.path, link)
+    cache, db = tmp_path / "cache", repo.path / ".code-intel" / "graph.db"
+    if how == "a review":
+        with SnapshotBuilder(one, cache_dir=cache) as builder:
+            builder.at(first)
+    else:
+        build(one, db, incremental=False)
+    write(repo.path, {"lone.go": "package shop\nfunc lone() int { return 2 }\n"})
+    second = repo.commit("edit")
+    followed, _parsed = _followed(monkeypatch)
+    if how == "a review":
+        with SnapshotBuilder(other, cache_dir=cache) as builder:
+            builder.at(second)
+        assert followed == ["lone.go"]
+    else:
+        build(one, db, incremental=True)
+        assert followed == ["lone.go"]
+
+
+@pytest.mark.parametrize("how", ["a build", "a question"])
+def test_a_package_that_comes_into_a_vendor_folder_which_git_ignores_is_seen(tmp_path: Path, how: str) -> None:
+    repo, late = Repo(tmp_path / "repo"), f"vendor/{TABLE}/a/a.go"
+    write(repo.path, {path: text for path, text in VENDORED.items() if path != late} | {".gitignore": "vendor/\n.code-intel/\n"})
+    repo.commit("shop")
+    db, fresh = repo.path / ".code-intel" / "graph.db", tmp_path / "fresh" / "graph.db"
+    build(repo.path, db, incremental=False)
+    write(repo.path, {late: VENDORED[late]})
+    if how == "a build":
+        build(repo.path, db, incremental=True)
+    else:
+        up_to_date(db)
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(db, fresh)
+    assert _painted(load(db)) == RED
 
 
 def test_an_edit_back_and_forth_keeps_what_it_needs(tmp_path: Path) -> None:

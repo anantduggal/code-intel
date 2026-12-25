@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -18,6 +18,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline import repo_files
+from pipeline.frameworks.pynotes import PyFile
 from pipeline.languages.of_file import LANGUAGE
 from pipeline.source import read_source
 from pipeline.ts_components import code_of
@@ -26,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 # Component / Hook: the TypeScript parser's kinds for React function components and hooks (a Next.js page's
 # default export is a Component). Python graphs have neither, so their plug-ins see the same symbols as before.
+#: File node metadata: what the readers of ``pynotes.py`` have found in the file, by the reader.
+FRAMEWORK_NOTES = "framework_notes"
+
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT, NodeKind.COMPONENT,
                           NodeKind.HOOK})
 _TS_PLAIN = (".ts", ".mts", ".cts")  # parsed with the TypeScript grammar; .tsx / .js / .jsx with TSX (JSX allowed)
@@ -100,6 +104,7 @@ class FrameworkCtx:
         self._sources, self._trees = self.file_cache.sources, self.file_cache.trees
         self._files_by_lang: dict[str, list[str]] = {}
         self._symbols_by_langs: dict[frozenset[str], list[Node]] = {}
+        self._asked: dict[str, dict[str, Any]] = defaultdict(dict)  # file -> reader -> what it found
 
     # -- files ---------------------------------------------------------------------------------------------
 
@@ -391,6 +396,28 @@ class FrameworkCtx:
         """What the parser has noted about a file: its ``imports``, and the names that it reads (``name_reads``)."""
         node = self.graph.get_node(f"{graph_path}:{PurePosixPath(graph_path).name}:File")
         return (node.metadata or {}) if node is not None else {}
+
+    def note(self, graph_path: str, read: Callable[[PyFile], Any]) -> Any:
+        """What a reader of ``pynotes.py`` finds in a Python file: taken from the File node, where the last build has noted it and
+        the file is as it was (a changed file has a new node), else read now. It is kept under the reader's module and name, as a plug-in from
+        outside may have a reader of the same name."""
+        asked, reader = self._asked[graph_path], f"{read.__module__}.{read.__qualname__}"
+        if reader not in asked:
+            kept = self.noted(graph_path).get(FRAMEWORK_NOTES, {})
+            if reader in kept:
+                asked[reader] = kept[reader]
+            else:
+                tree = partial(self.tree, graph_path, "python")
+                asked[reader] = read(PyFile(graph_path, self.source(graph_path) or b"", lambda: t.root_node if (t := tree()) else None))
+        return asked[reader]
+
+    def keep_notes(self) -> None:
+        """Note what was asked with each File node, and nothing else: so an update leaves what a build from nothing does."""
+        for node in self.graph.iter_nodes():
+            if node.kind == NodeKind.FILE and (node.file_path in self._asked or FRAMEWORK_NOTES in (node.metadata or {})):
+                notes = {k: v for k, v in (node.metadata or {}).items() if k != FRAMEWORK_NOTES}
+                asked = self._asked.get(node.file_path)
+                node.metadata = notes | ({FRAMEWORK_NOTES: dict(sorted(asked.items()))} if asked else {})
 
     @cached_property
     def _file_set(self) -> frozenset[str]:

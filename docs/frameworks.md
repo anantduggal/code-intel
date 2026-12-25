@@ -113,6 +113,11 @@ fails the build. To write a plug-in, subclass `BaseFrameworkPlugin` (`pipeline/f
 it in `_builtins()` (`pipeline/frameworks/__init__.py`), or ship it under the `code_intel.frameworks` entry-point
 group (see `CONTRIBUTING.md`).
 
+Every update looks for routes in every file, since a prefix set in one moves the routes of another. So a plug-in for Python
+reads a file through `ctx.note(path, reader)`: the reader gets that one file (`pipeline/frameworks/pynotes.py`) and returns plain
+data, which is kept until the file changes. What needs another file is worked out from these notes each time. A reader that reads something
+else than before finds its old notes in the graphs that are there: give it another name, or build once in full.
+
 ## API calls across the stack
 
 A request that TypeScript or JavaScript code sends is linked to the route it reaches, in any project layout. The function

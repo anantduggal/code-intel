@@ -98,7 +98,10 @@ class RepoReads:
     since: int = field(default_factory=time.time_ns)  # when the build began
     late: set[Path] = field(default_factory=set)  # of the files in ``states``, those that changed or came after that
     at_start: Mapping[str, FileState] | None = None  # by graph path, what an update found when it looked for changes
-    folders: dict[str, str] = field(default_factory=dict)  # folder that no scan lists -> its state, see `look_in`
+    # (language, folder) -> the state of a folder that no scan lists and that the language has looked into, see `look_in`. One in the
+    # repository goes by its path there: a review unpacks each side elsewhere, and a project can be moved.
+    folders: dict[tuple[str, str], str] = field(default_factory=dict)
+    root: Path | None = None  # of the repository that is built; None where there are several
     unparsed: set[Path] = field(default_factory=set)  # the Python files that have a syntax error
     as_before: dict[str, FileState | None] = field(
         default_factory=dict
@@ -131,14 +134,15 @@ class RepoReads:
         if self.python_names is not None:
             answers[_NAMES] = {"in": sorted(self.python_names)}
         languages = {f"{_LANGUAGES}{language}": notes.to_json() for language, notes in self.languages.items()}
-        folders: dict[str, list[str]] = {}
-        for folder, state in sorted(self.folders.items()):
-            folders.setdefault(state, []).append(folder)
+        folders: dict[str, dict[str, list[str]]] = {}
+        for (language, folder), state in sorted(self.folders.items()):
+            folders.setdefault(language, {}).setdefault(state, []).append(folder)
         tests = {project: sorted(told) for project, told in sorted(self.python_tests.items())}
         return (
             {kind: notes.to_json() for kind, notes in self._by_kind().items()}
             | languages
-            | {"folders": folders, "python_tests": tests}
+            | {"python_tests": tests}
+            | {f"{_LOOKED_IN}{language}": states for language, states in folders.items()}
             | answers
         )
 
@@ -152,7 +156,13 @@ class RepoReads:
         languages = {
             key.removeprefix(_LANGUAGES): LookedFor.from_json(notes) for key, notes in stored.items() if key.startswith(_LANGUAGES)
         }
-        folders = {folder: state for state, those in stored.get("folders", {}).items() for folder in those}
+        folders = {
+            (key.removeprefix(_LOOKED_IN), folder): state
+            for key, states in stored.items()
+            if key.startswith(_LOOKED_IN)
+            for state, those in states.items()
+            for folder in those
+        }
         tests = {project: frozenset(told) for project, told in stored.get("python_tests", {}).items()}
         routes = LookedFor.from_json(stored.get("routes", {}))
         return cls(links, whole_graph, ts_imports, python, names, projects, languages, folders=folders, python_tests=tests, routes=routes)
@@ -162,10 +172,16 @@ class RepoReads:
         kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders, self.languages)
         return replace(kept, folders=self.folders, python_tests=self.python_tests, routes=self.routes)
 
-    def changed_folder(self) -> str | None:
-        """A folder of ``folders`` that is not in the state noted."""
-        now = ((folder, state, _folder_state(Path(folder), fixed=state == _THERE)) for folder, state in self.folders.items())
-        return next((folder for folder, state, found in now if found != state), None)
+    def changed_folders(self, root: Path | None) -> list[tuple[str, str]]:
+        """Those of ``folders`` that are not in the state noted. ``root``: where the repository is now."""
+        return [
+            (language, folder)
+            for (language, folder), state in self.folders.items()
+            if _folder_state(_on_disk(root, folder), fixed=state == _THERE) != state
+        ]
+
+    def folders_on_disk(self, root: Path | None) -> set[str]:
+        return {str(_on_disk(root, folder)) for _language, folder in self.folders}
 
     def merge(self, other: RepoReads) -> RepoReads:
         """These notes, and what ``other`` looked for."""
@@ -183,13 +199,14 @@ class RepoReads:
                 for language in self.languages.keys() | other.languages.keys()
             },
             states={**other.states, **self.states},
-            folders={**other.folders, **self.folders},
+            # a language whose phases ran has looked again into every folder that it needs
+            folders={each: state for each, state in other.folders.items() if each[0] not in self.languages} | self.folders,
             python_tests={**other.python_tests, **self.python_tests},
         )
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
-_NAMES, _FOLDERS, _LANGUAGES = "python_names", "python_folders/", "languages/"
+_NAMES, _FOLDERS, _LANGUAGES, _LOOKED_IN = "python_names", "python_folders/", "languages/", "looked_in/"
 Kind = Literal["links", "whole_graph", "routes", "ts_imports", "python"]
 _kind: ContextVar[Kind] = ContextVar("kind_of_stage", default="links")
 _language: ContextVar[str | None] = ContextVar("language_done_whole", default=None)
@@ -241,6 +258,7 @@ python_settings = _noting_in("python")
 @contextlib.contextmanager
 def noting_for(language: str) -> Iterator[None]:
     """What is looked for inside is noted for this language alone, which an update does whole."""
+    noted().languages.setdefault(language, LookedFor())
     token = _language.set(language)
     try:
         yield
@@ -365,10 +383,16 @@ _THERE, _MISSING = "there", "missing"
 def look_in(folder: Path, *, fixed: bool) -> bool:
     """Whether a folder that no scan lists is there. ``fixed``: its name says what is in it, as a version does; of any other
     the content of its files is noted."""
-    folders = noted().folders
-    if str(folder) not in folders:
-        folders[str(folder)] = _folder_state(folder, fixed=fixed)
-    return folders[str(folder)] != _MISSING
+    reads = noted()
+    inside = reads.root is not None and folder.is_relative_to(reads.root)
+    each = _language.get() or "", folder.relative_to(reads.root).as_posix() if inside and reads.root is not None else str(folder)
+    if each not in reads.folders:
+        reads.folders[each] = _folder_state(folder, fixed=fixed)
+    return reads.folders[each] != _MISSING
+
+
+def _on_disk(root: Path | None, folder: str) -> Path:
+    return root / folder if root is not None else Path(folder)  # a whole path stays what it is
 
 
 def _folder_state(folder: Path, *, fixed: bool) -> str:

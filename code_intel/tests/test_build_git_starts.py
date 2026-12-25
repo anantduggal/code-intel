@@ -72,7 +72,7 @@ def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monke
 def test_the_comparison_before_an_answer_asks_git_once_for_each_thing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Where a question waits only for some languages the commit makes no difference."""
     repo, db = _project(tmp_path), tmp_path / "state" / "graph.db"
-    repo.write("a.go", "package a\n\nfunc A() {}\n")
+    repo.write("a.rs", "pub fn a() {}\n")
     repo.commit("one more")
     build(repo.path, db, incremental=False)
     started: list[str] = []
