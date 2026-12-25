@@ -438,6 +438,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Vue or Svelte component that changes to `<script setup>` is no lost default.** `review` and `diff-impact` said of its file that it "has no default
+  export any more", an error with every file that imports it, though nothing breaks: a component is the default of its file, whatever its script says. The
+  same for a file that says `export * as default from "./all"` now. And a deleted component without an
+  `export default` that others still import is told now, too.
 - The steps in `docs/precise-mode.md` that use an empty repository work as written: that repository needs one commit.
 - **A new function that only has the name of a deleted one is not told as still using its methods.** A file with `createWSContext(ws)` was deleted and
   another package got a function of that name; its `socket.close()`, on a socket of the browser, was told as a call of the removed `close`.
