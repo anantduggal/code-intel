@@ -168,14 +168,6 @@ def test_a_wrapper_is_ended_with_the_program_that_it_started(tmp_path, limit):
     assert not (tmp_path / "outlived").exists()  # its child holds the output: to end the wrapper alone would wait for it
 
 
-def test_a_system_without_process_groups_ends_the_program_itself(tmp_path, monkeypatch, limit):
-    (tmp_path / "codex").write_text(f"#!/bin/sh\nexec '{sys.executable}' -c \"{WAITS}\" '{limit}' '{tmp_path / 'outlived'}'\n")
-    (tmp_path / "codex").chmod(0o755)
-    monkeypatch.delattr(os, "killpg")  # as on Windows
-    assert ASK_THE_SERVICE({"PATH": f"{tmp_path}:{os.environ['PATH']}"}, str(tmp_path)) is False
-    assert not (tmp_path / "outlived").exists()
-
-
 @pytest.mark.parametrize("how", [["--backend", "claude"], ["--model", "claude-sonnet-5-6"], ["--reach"]])
 def test_a_review_that_has_no_use_for_codex_does_not_ask_for_its_login(shop, how):
     res = _run(shop, *how, "--checker", "none")

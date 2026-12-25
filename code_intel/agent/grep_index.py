@@ -22,7 +22,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
-from code_intel.agent.grep_hook import MISSING, SCHEMA, files_of, hold, names_digest, with_endings
+from code_intel.agent.grep_hook import MISSING, SCHEMA, files_of, names_digest, with_endings
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.current import waited_for, waits_for
 from code_intel.freshness.revisions import DATABASE, LinkedState, refuse_links, resolve_graph, state_of
@@ -194,8 +194,6 @@ def main(argv: list[str] | None = None) -> int:
         refuse_links(lock.parent)
     except LinkedState as exc:
         ap.error(str(exc))
-    if os.name == "nt" and hold(str(lock)) is None:  # elsewhere the hook gives it to this process, which has it to its end
-        return 0
     try:
         with for_reading():
             folder = up_to_date(Path(a.db)).parent

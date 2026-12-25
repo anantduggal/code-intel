@@ -812,8 +812,6 @@ def _account_is_gone(env: dict[str, str], cwd: str) -> bool:
     )
 
     def end() -> None:  # with all that it started: the codex of npm is a program that runs another one
-        if not hasattr(os, "killpg"):  # Windows has no process groups
-            return server.kill()
         with suppress(ProcessLookupError, PermissionError):
             os.killpg(server.pid, signal.SIGKILL)
 

@@ -427,7 +427,6 @@ def pay_all(carts: list[Cart]):
 
 
 @pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed")
-@pytest.mark.skipif(sys.platform == "win32", reason="the program that is killed here is a shell script")
 def test_a_type_checker_that_never_answers_holds_up_one_question(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     program = tmp_path / "killed"
     program.write_text("#!/bin/sh\nkill -9 $$\n")
@@ -586,7 +585,7 @@ def test_the_first_question_builds_the_first_graph_outside_of_the_project(
     assert up_to_date(_db(repo)) == graph_dir(_db(repo)) / "graph.db"  # the project's own, once there is one
 
 
-@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder that this user may not write")
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a folder that this user may not write")
 @pytest.mark.parametrize("reason", ["read only", "read only with all that is in it", "a link"])
 def test_a_graph_beside_which_nothing_may_be_written(repo: Repo, tmp_path: Path, reason: str) -> None:
     build(repo.path, _db(repo), incremental=False)
@@ -671,7 +670,7 @@ def test_the_user_says_where_the_project_is_now(repo: Repo, tmp_path: Path, monk
     assert _callers("shop/cart.py:total", "--db", str(db), "--repo", str(tmp_path / "there")) == {"quote"}
 
 
-@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder that this user may not write")
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a folder that this user may not write")
 @pytest.mark.parametrize("edited", [False, True])
 def test_where_neither_the_project_nor_the_home_may_be_written(
     repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: bool

@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import math
 import os
+import pwd
 import re
 import secrets
 import selectors
@@ -30,9 +31,6 @@ from typing import IO, BinaryIO
 from code_intel.advanced.gitutil import git_env
 from code_intel.review.snapshot import hidden_files
 from code_intel.review.sources import WORKTREE, as_lines, stored
-
-if os.name == "posix":
-    import pwd
 
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _ID = re.compile(r"[0-9a-f]{64}")
@@ -255,8 +253,8 @@ class _Source:
 
     def _pack_worktree(self, files: list[str]) -> None:
         """Freeze the same file list used by SnapshotBuilder. Never traverse a link on the host."""
-        if os.name != "posix" or len(files) > _MAX_FILES:
-            raise Unavailable("the working copy needs a Unix host and a tree within the file limit")
+        if len(files) > _MAX_FILES:
+            raise Unavailable("the working copy has more files than the limit")
         total = 0
         links = {}
         hidden = hidden_files(self.repo)
@@ -461,8 +459,8 @@ class Sandbox:
         working = head == WORKTREE and working_files is not None
         if not (_SHA.fullmatch(base) and (_SHA.fullmatch(head) or working)) or base != self.base_sha or base == head:
             raise Unavailable("use a reviewed head and an image for the exact base commit")
-        if not 0 < self.seconds <= PAIRED_SECONDS or os.name != "posix":
-            raise Unavailable("use a local Unix worker with a bounded test budget")
+        if not 0 < self.seconds <= PAIRED_SECONDS:
+            raise Unavailable("use a bounded test budget")
         with ExitStack() as stack:
             deadline = time.monotonic() + self.seconds
             # The client needs no writable home. Never leave a config directory behind on caller death.

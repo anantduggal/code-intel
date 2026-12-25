@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import resource
 import sys
 from contextvars import ContextVar
 from functools import wraps
@@ -12,12 +13,8 @@ from time import perf_counter
 import click
 
 
-def peak_rss_bytes() -> int | None:
+def peak_rss_bytes() -> int:
     """Return the process high-water mark, in bytes (not a per-stage delta)."""
-    try:
-        import resource
-    except ImportError:
-        return None
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss if sys.platform == "darwin" else rss * 1024
 

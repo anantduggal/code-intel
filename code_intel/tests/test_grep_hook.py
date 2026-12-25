@@ -330,7 +330,6 @@ def test_greps_that_run_together_share_one_update(built: tuple[Repo, Path], star
     assert said == [True] * 4 and len(started) == 1
 
 
-@pytest.mark.skipif(os.name == "nt", reason="there the update takes the lock itself")
 @pytest.mark.parametrize("dies", [True, False], ids=["it is killed", "it ends without having done anything"])
 def test_whoever_waits_for_an_update_that_leaves_shares_the_next_one(
     built: tuple[Repo, Path], started: list[subprocess.Popen], dies: bool
