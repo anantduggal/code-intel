@@ -435,6 +435,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A method that a class still gives by a field is not told as gone.** After `createMiddleware = this.defineMiddleware`, the old name kept for its callers,
+  a review said that each call of `factory.createMiddleware()` will fail. The same in Python for `create = define`. The other
+  method has to be declared as the old one was, and the field may not be more private.
 - **A review no longer ends at a file whose name is no UTF-8.** An old test file can have such a name. On a Mac, whose disk cannot hold it,
   the review stopped with "Illegal byte sequence"; where the change itself touched the file, it stopped on every system. On a Mac that file
   alone is left out now, as by git's own checkout, and is named; what the change says of it is reviewed.
