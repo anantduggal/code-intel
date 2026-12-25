@@ -223,6 +223,10 @@ class TsIndex:
     def field(self, at: str, member: Any) -> tuple[str, Any] | None:
         return None
 
+    @property
+    def sees_writes_alone(self) -> bool:
+        return False
+
     def importers(self, at: str, literal: Any) -> Iterator[tuple[str, str, tuple[str, ...]]]:
         """Also through files that hand it on. What a test does to it says nothing of the application."""
         info, wanted = self.module(at), (at, literal)

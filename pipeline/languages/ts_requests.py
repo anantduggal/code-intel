@@ -8,27 +8,35 @@ of this file or another, and the base address a client was made with. What is co
 
 from __future__ import annotations
 
+import functools
 import weakref
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from collections import defaultdict
+from collections.abc import Callable, Collection, Container, Iterator, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, overload
 
-from code_intel.constants import INSIDE, SET_BASES, UNLISTED_CLIENTS, UNREAD_REQUESTS
+from code_intel.constants import INSIDE, OBJECTS_READ, SET_BASES, UNLISTED_CLIENTS, UNREAD_REQUESTS, EdgeType, NodeKind
 from pipeline.api_client_mapper import ADDRESS_STARTS, Address, Request, joined, may_be_address
 from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
 from pipeline.languages.ts_changed import Changes
+from pipeline.test_paths import is_test_path
 from pipeline.ts_modules import is_node_module
 from pipeline.ts_parser import unwrap_expression
-from pipeline.ts_texts import NAMES, constants, may_have, member, text_of
+from pipeline.ts_texts import NAMES, constants, is_number, may_have, member, text_of
 
 if TYPE_CHECKING:
     from tree_sitter import Node
 
     from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
+    from pipeline.ts_flow import Held
 
 _INNER = {"member_expression": "object", "call_expression": "function", "new_expression": "constructor"}
 _INNER |= dict.fromkeys(("parenthesized_expression", "non_null_expression"), "")
+_WHOLE = ("http://", "https://", "//")  # an address with its host: no base stands before it
+_MOST_WAYS = 8  # addresses of one request
+_MOST_TRIED = 200  # of the ways to put one together
+_FRONTEND = "frontend/"
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
 Beyond = Callable[["Module", "Node", int], str]
 
@@ -80,12 +88,23 @@ class Requests:
         self._foreign: dict[tuple[str, str], bool] = {}  # (file, specifier) -> whether it means a package
         self._constants: dict[tuple[str, int, int], dict[str, Node]] = {}  # a block -> what each ``const`` in it is given
         self._counted: dict[tuple[str, str], bool] = {}  # (file, name at its top) -> whether something counts it on
-        self.changes = Changes(_NamesOfTheTracer(self))
+        self.objects: dict[
+            str, dict[str, list[str]]
+        ] = {}  # file -> ``api.ts:API`` that an address of it is read from -> who writes into it
+        self.names = _NamesOfTheTracer(self)
+        self.changes = Changes(self.names)
         self._unsure: set[str] = set()  # of the call that is read now: "address", "method", where an object that says it may change
 
     def notes(self) -> dict[str, Mapping[str, object]]:
         """What the File nodes have to say for ``place_requests``."""
-        return {UNLISTED_CLIENTS: self.unlisted, SET_BASES: self.bases, INSIDE: self.inside, UNREAD_REQUESTS: self.unread}
+        read = {path: dict(sorted(objects.items())) for path, objects in self.objects.items()}
+        return {
+            UNLISTED_CLIENTS: self.unlisted,
+            SET_BASES: self.bases,
+            INSIDE: self.inside,
+            UNREAD_REQUESTS: self.unread,
+            OBJECTS_READ: read,
+        }
 
     def file(self, path: str) -> None:
         """A file that the walk begins with."""
@@ -100,8 +119,9 @@ class Requests:
         self._unsure = set()
         opened = self._opened(walker, call, arguments)
         if opened is not None:
-            self._note(walker, call, *opened)
-            if opened[0] == "ANY" or ANY in opened[1]:
+            texts = self.texts(walker.m, arguments[1])
+            self._note(walker, call, opened, texts)
+            if opened == "ANY" or any(ANY in text for text in texts):
                 method, address = (partial(self.text, walker.m, given) for given in arguments[:2])
                 self.tr.sends.request(walker, call, lambda r: (method(beyond=r.beyond), address(beyond=r.beyond)), (), self._unsure)
             return
@@ -113,8 +133,8 @@ class Requests:
         alone = first.type == "object"  # axios({ url, method })
         address = self.option(walker.m, first, "url") if alone else first
 
-        text = self.text(walker.m, address) if address is not None else ANY
-        if package and not text.startswith(ADDRESS_STARTS):
+        texts = self.texts(walker.m, address) if address is not None else [ANY]
+        if package and not any(text.startswith(ADDRESS_STARTS) for text in texts):
             return
         origin = walker.origin(call) or self._origin_of_field(walker, call)
         if origin is None:
@@ -124,7 +144,7 @@ class Requests:
         sent = client.sends(way if package else "") if client is not None else None
         if client is None or sent is None:
             unknown = package and client is None and not is_node_module(package)  # ``path.join("/x")`` sends nothing
-            if unknown and not alone and text.startswith(ADDRESS_STARTS):
+            if unknown and not alone and any(text.startswith(ADDRESS_STARTS) for text in texts):
                 counts = self.unlisted.setdefault(walker.m.path, {})
                 counts[package] = counts.get(package, 0) + 1
             return
@@ -134,12 +154,12 @@ class Requests:
         place = 0 if alone else 2 if way.rsplit(".", 1)[-1] in client.bodied else 1
         options = arguments[place] if len(arguments) > place else None
         base, clients = _NO_BASE, tuple[str, ...]()
-        if client.base and not text.startswith(("http://", "https://", "//")):
+        if client.base and not all(text.startswith(_WHOLE) for text in texts):
             base, settable = self._base_of(walker, call, client, options, made)
             clients = tuple(f"{package}{kind}" for kind in settable) if client.defaults else ()
 
         verb = method or self._method(walker.m, options)
-        self._note(walker, call, verb, joined(base[0], text, base[1]), clients)
+        self._note(walker, call, verb, [text if text.startswith(_WHOLE) else joined(base[0], text, base[1]) for text in texts], clients)
 
         def read(reader: Reader) -> tuple[str, str]:
             given = (
@@ -147,7 +167,7 @@ class Requests:
             )
             return method or self._method_text(walker.m, options, reader), joined(base[0], given, base[1])
 
-        if ANY in text or verb == "ANY":  # a function around it may be given the rest
+        if any(ANY in text for text in texts) or verb == "ANY":  # a function around it may be given the rest
             self.tr.sends.request(walker, call, read, clients, self._unsure)
 
     def _begins_with(self, walker: _Walker, fn: Node | None) -> str | None:
@@ -200,23 +220,23 @@ class Requests:
         """``new EventSource(address)`` sends a GET (https://html.spec.whatwg.org/multipage/server-sent-events.html)."""
         if arguments and walker.origin(node) == ("", "EventSource"):
             self._unsure = set()
-            text = self.text(walker.m, arguments[0])
-            self._note(walker, node, "GET", text)
-            if ANY in text:
+            texts = self.texts(walker.m, arguments[0])
+            self._note(walker, node, "GET", texts)
+            if any(ANY in text for text in texts):
                 self.tr.sends.request(walker, node, lambda r: ("GET", self.text(walker.m, arguments[0], beyond=r.beyond)), (), self._unsure)
 
-    def _note(self, walker: _Walker, call: Node, method: str, text: str, settable: tuple[str, ...] = ()) -> None:
+    def _note(self, walker: _Walker, call: Node, method: str, texts: list[str], settable: tuple[str, ...] = ()) -> None:
+        """A request for each address that it may have."""
         line = walker.line_of(call)
-        if not text.strip(ANY):
+        if not any(text.strip(ANY) for text in texts):
             lines = self.unread.setdefault(walker.m.path, [])
             lines += [line] if line not in lines else []
-        if not may_be_address(text):
-            return
         place = (walker.m.path, line, walker.written_at(call)[1] + 1, walker.owner(line))
-        self.found.append(Request(method, Address.read(text), *place, settable, tuple(sorted(self._unsure))))
+        unsure = tuple(sorted(self._unsure | ({"address"} if len(texts) > 1 else set())))
+        self.found += [Request(method, Address.read(text), *place, settable, unsure) for text in texts if may_be_address(text)]
 
-    def _opened(self, walker: _Walker, call: Node, arguments: list[Node]) -> tuple[str, str] | None:
-        """(method, address) of ``x.open("GET", address)`` on an XMLHttpRequest (https://xhr.spec.whatwg.org/#the-open()-method)."""
+    def _opened(self, walker: _Walker, call: Node, arguments: list[Node]) -> str | None:
+        """The method of ``x.open("GET", address)`` on an XMLHttpRequest (https://xhr.spec.whatwg.org/#the-open()-method)."""
         fn = _unwrap(walker.callee(call))
         if fn is None or fn.type != "member_expression" or _text(fn.child_by_field_name("property")) != "open" or len(arguments) < 2:
             return None
@@ -229,7 +249,7 @@ class Requests:
         before, self._unsure = self._unsure, set()
         method = _verb(self.text(walker.m, arguments[0]))
         self._unsure = before | ({"method"} if self._unsure else set())
-        return method, self.text(walker.m, arguments[1])
+        return method
 
     # -- values ----------------------------------------------------------------------------------------------------
 
@@ -278,6 +298,84 @@ class Requests:
     def text(self, m: Module, node: Node | None, steps: int = 0, beyond: Beyond | None = None) -> str:
         """The text an expression gives, with ANY for each part that is computed when the code runs. *beyond*: what else can be read."""
         return text_of(m, node, self.declared, beyond, steps)
+
+    def texts(self, m: Module, node: Node | None) -> list[str]:
+        """Each text that an expression may give when the request is sent: with ``API.orders = "/api/v2/orders"`` somewhere that one as well as the
+        one that ``API`` is declared with, and with ``if (old) url = "/v1"`` what ``url`` was before it, too."""
+        found: dict[str, None] = {}
+        todo: list[dict[int, int]] = [{}]  # which of its values each name or member of the expression has
+        for chosen in todo:
+            open_one: list[tuple[int, int]] = []
+
+            def declared(at: Module, name: Node, chosen: dict[int, int] = chosen, open_one: list[tuple[int, int]] = open_one):
+                ways = self._ways(m, at, name)
+                if ways is None:
+                    return self.declared(at, name)
+                if name.id not in chosen and len(ways) > 1:
+                    open_one.append((name.id, len(ways)))
+                return ways[chosen.get(name.id, 0)]
+
+            text = text_of(m, node, declared)
+            if open_one:
+                todo += [{**chosen, open_one[0][0]: nth} for nth in range(open_one[0][1])]
+            else:
+                found[text] = None
+            if len(found) == _MOST_WAYS or len(todo) > _MOST_TRIED:
+                break
+        return [*found] or [ANY]
+
+    def _ways(self, asking: Module, m: Module, node: Node) -> list[tuple[Module, Node] | None] | None:
+        """(module, expression) of each value that a variable or a key may have where it is read, None for one that cannot be read; and None in place of
+        the list for what has one value, or none that is known. The file that is *asking* notes the object."""
+        if node.type == "member_expression":
+            held = self.declared(m, _unwrap(node.child_by_field_name("object")))
+            if held is None or held[1].type != "object":
+                return None
+            if (of := self.names.name_of(*held)) is not None:
+                self.objects.setdefault(asking.path, {})[of] = [_plain(path) for path in self.changes.writers(*held)]
+            name = _text(node.child_by_field_name("property"))
+            own, given = member(held[1], name), self.changes.given(*held, name)
+            ways = [*([(held[0], own)] if own is not None else []), *((at, value) if value is not None else None for at, value in given)]
+            return self._any_number(ways) if given else None
+        at, name, scope = m, _text(node), self.tr.scope_of(m, node)
+        if scope is None:
+            bound = self.tr.bind_module_name(m, name)
+            if bound is None or bound[0] != "local" or bound[2] not in bound[1].assigned:
+                return None
+            _, at, name = bound
+        elif self.declared(m, node) is not None:
+            return None
+        flow = self.tr.variable(at, name, scope if scope is not None else at.tree.root_node)
+        values = (flow.at(node) if at is m else flow.at_last()) or ()
+        ways = [
+            _value_of(at, held)
+            for held in sorted(values, key=lambda held: held.node.start_byte if held.node is not None else -1)
+            if held.how != "nothing"
+        ]
+        return self._any_number(ways) if any(ways) else None
+
+    def _any_number(self, ways: list[tuple[Module, Node] | None]) -> list[tuple[Module, Node] | None]:
+        """Of several values a number is counted on, ``i++``: which one it is nobody can say."""
+        return [None if way is not None and len(ways) > 1 and is_number(*way, self.declared) else way for way in ways]
+
+    def asking_again(self, files: Collection[str] | None) -> set[str]:
+        """The files that an update leaves as they are, and of which an address may be another one now: who wrote into an object that they read it
+        from has changed or is gone, or a changed file writes into it now."""
+        noted = {
+            path: objects
+            for path in self.tr.nodes_by_file
+            if files is not None and path not in files
+            if (objects := self.names.noted(path))
+        }
+        now, changed = dict[str, list[str]](), {_plain(path) for path in files or ()}
+        for name in {name for objects in noted.values() for name in objects}:
+            held = self.names.object_named(name)
+            now[name] = [_plain(path) for path in self.changes.writers(*held)] if held is not None else []
+        return {
+            path
+            for path, objects in noted.items()
+            if any(now[name] != writers or not changed.isdisjoint(writers) for name, writers in objects.items())
+        }
 
     def _spread(self, m: Module, options: Node | None, name: str, reader: Reader) -> str:
         """The text of a key that an object literal has from the one object that it spreads."""
@@ -426,6 +524,7 @@ class _NamesOfTheTracer:
     def __init__(self, requests: Requests) -> None:
         self.requests: Requests = weakref.proxy(requests)  # as there: the two would hold each other
         self.tr = requests.tr
+        self.files: Collection[str] | None = None  # those that this update reads; None for a build, which reads all
 
     def place(self, at: Module) -> tuple[str, Node]:
         return at.path, at.tree.root_node
@@ -463,8 +562,104 @@ class _NamesOfTheTracer:
         named = around.parent if around is not None else None
         return self.requests.field_of(at.classes.get(_text(named.child_by_field_name("name"))) if named is not None else None, member)
 
-    def importers(self, at: Module, literal: Node) -> Iterable[tuple[Module, str, tuple[str, ...]]]:
-        return ()
+    @property
+    def sees_writes_alone(self) -> bool:
+        return True
+
+    def importers(self, at: Module, literal: Node) -> Iterator[tuple[Module, str, tuple[str, ...]]]:
+        """Also through files that hand it on. What a test does to it says nothing of the application. An update knows who writes into an object that
+        a file asked for before, and asks besides those only the files that it reads."""
+        name = self.name_of(at, literal)
+        if name is None:  # a constant of a function: no other file can name it
+            return
+        known, constant = self._known.get(name) if self.files is not None else None, name.rpartition(":")[2]
+        exported = [one for one, step in at.exports.items() if step[0] == "local" and step[-1] == constant]
+        todo, seen = [at.path], {at.path}
+        while todo:
+            for path in self._importing.get(todo.pop(), ()):
+                if path in seen or (is_test_path(path) and not is_test_path(at.path)):
+                    continue
+                seen.add(path)
+                if path in self._handing_on:
+                    todo.append(path)
+                is_asked = known is None or _plain(path) in known or path in (self.files or ())
+                m = self.tr.module(path) if is_asked else None
+                if m is None:
+                    continue
+                for local in m.imports:
+                    bound = self.tr.bind_module_name(m, local)
+                    if bound is not None and bound[0] == "ns":  # import * as paths, const paths = require("./paths")
+                        each = ((one, self.tr.resolve_export(bound[1], one)) for one in exported)
+                        yield from ((m, local, (one,)) for one, found in each if self._holds(found, at, literal))
+                    elif self._holds(bound, at, literal):
+                        yield m, local, ()
+
+    @staticmethod
+    def _holds(bound: tuple | None, at: Module, literal: Node) -> bool:
+        return (
+            bound is not None and bound[0] == "local" and bound[1] is at and _unwrap(at.variables.get(bound[2], (None, None))[1]) == literal
+        )
+
+    @functools.cached_property
+    def _importing(self) -> dict[str, list[str]]:
+        """A file -> those that import something of it, or hand it on."""
+        found: dict[str, set[str]] = defaultdict(set)
+        for edge in self.tr.graph.get_edges(EdgeType.IMPORTS):
+            source, target = self.tr.graph.get_node(edge.source_id), self.tr.graph.get_node(edge.target_id)
+            if source is not None and target is not None and source.file_path != target.file_path:
+                found[target.file_path].add(source.file_path)
+        return {path: sorted(files) for path, files in found.items()}
+
+    @functools.cached_property
+    def _handing_on(self) -> set[str]:
+        """The files with a line such as ``export * from "./api"``."""
+        files = (node for nodes in self.tr.nodes_by_file.values() for node in nodes if node.kind == NodeKind.FILE)
+        return {node.file_path for node in files if any(item.get("reexport") for item in (node.metadata or {}).get("imports", ()))}
+
+    @functools.cached_property
+    def _known(self) -> dict[str, set[str]]:
+        """Of each object that a file reads an address from, and that this update leaves as it is: who wrote into it in the build before."""
+        found: dict[str, set[str]] = {}
+        for path in self.tr.nodes_by_file:
+            for name, writers in self.noted(path).items() if path not in (self.files or ()) else ():
+                found.setdefault(name, set()).update(writers)
+        return found
+
+    def name_of(self, at: Module, literal: Node) -> str | None:
+        """``api.ts:API`` for the constant at the top of a file, or its default export, that holds an object, also one inside it."""
+        around: Node | None = literal
+        while around is not None and around.type != "variable_declarator":
+            around = around.parent
+        name = _text(around.child_by_field_name("name")) if around is not None else "default"
+        value = at.variables.get(name, (None, None))[1]
+        is_in_it = value is not None and value.start_byte <= literal.start_byte and literal.end_byte <= value.end_byte
+        return f"{_plain(at.path)}:{name}" if is_in_it else None
+
+    def object_named(self, name: str) -> tuple[Module, Node] | None:
+        path, _, constant = name.rpartition(":")
+        path = path if path in self.tr.nodes_by_file else f"{_FRONTEND}{path}"
+        m = self.tr.module(path) if path in self.tr.nodes_by_file else None
+        value = _unwrap(m.variables.get(constant, (None, None))[1]) if m is not None else None
+        return (m, value) if m is not None and value is not None and value.type == "object" else None
+
+    def noted(self, path: str) -> dict[str, list[str]]:
+        """``Requests.objects`` of a file, from the build before."""
+        node = next((node for node in self.tr.nodes_by_file[path] if node.kind == NodeKind.FILE), None)
+        return ((node.metadata or {}).get(OBJECTS_READ) if node is not None else None) or {}
+
+
+def _plain(path: str) -> str:
+    """Without the folder that the tracer reads all under."""
+    return path.removeprefix(_FRONTEND)
+
+
+def _value_of(at: Module, held: Held) -> tuple[Module, Node] | None:
+    """The expression that gives a variable what it holds; None where that is no plain ``x = value``."""
+    node = held.node
+    if held.how == "declared" and node is not None:
+        name = node.child_by_field_name("name")
+        node = node.child_by_field_name("value") if name is not None and name.type == "identifier" else None
+    return (at, node) if node is not None and held.how in ("declared", "set") else None
 
 
 def _given(constructor: Node) -> Iterator[tuple[str, Node]]:

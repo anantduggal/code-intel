@@ -20,6 +20,7 @@ from pipeline.languages.http_clients import GLOBALS, PACKAGES
 from pipeline.languages.ts_builtins import ARRAY_READS, GIVE_WHAT_IT_HOLDS, ONLY_READ
 from pipeline.ts_recover import called
 from pipeline.ts_scopes import CLASSES, FUNCTIONS, NO_CALLS
+from pipeline.ts_texts import member
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -229,12 +230,18 @@ class Names(Protocol[At]):
         """(where, name, way) of each name under which another file has an object: ``paths`` and ``("SHOP",)`` for ``import * as paths``."""
         ...
 
+    @property
+    def sees_writes_alone(self) -> bool:
+        """Whether an object that another file hands on, ``start(SHOP)``, counts as it is written."""
+        ...
+
 
 class _Change(NamedTuple):
-    """The way to a key that is uncertain, and whether a place writes it; else the object goes on, and nobody sees what is done to it."""
+    """The way to a key that is uncertain, and whether a place writes it, and what; else the object goes on, and nobody sees what is done to it."""
 
     way: Path
     written: bool = False
+    value: Node | None = None  # None for one that is not written there: ``x.a += 1``
 
 
 class _Ways:
@@ -259,6 +266,7 @@ class Changes(Generic[At]):
         self.names = names
         self._uncertain: dict[tuple[str, int], tuple[_Ways, _Ways]] = {}  # (file, place of a variable or an exported literal) -> its
         # keys that are uncertain, and those of them that are written
+        self._put: dict[tuple[str, int], list[tuple[At, _Change]]] = {}  # the same -> where each is written
         self._named: dict[tuple[str, str], dict[int, list[Node]]] = {}  # (file, name) -> its places, by what declares it
 
     def may_differ(self, at: At, literal: Node, name: str) -> bool:
@@ -269,7 +277,29 @@ class Changes(Generic[At]):
         """Whether a place gives a key, or any part of a list, another value: not so where the object only goes on to who may."""
         return self._is_in(at, literal, name, 1)
 
+    def given(self, at: At, literal: Node, name: str) -> list[tuple[At, Node | None]]:
+        """(where, expression) of each value that a place gives a key of an object literal; None for one that cannot be read."""
+        key, wanted = self._place(at, literal, name)
+        found: list[tuple[At, Node | None]] = []
+        for there, (way, _, value) in self._put.get(key, ()) if key is not None else ():
+            if len(way) > len(wanted) or any(one not in (other, _ANY) for one, other in zip(way, wanted, strict=False)):
+                continue
+            for more in wanted[len(way) :]:  # ``API.v1 = { orders: "/api/v1/orders" }``
+                value = member(value, more)
+            found.append((there, value if _ANY not in way else None))
+        return found
+
+    def writers(self, at: At, literal: Node) -> list[str]:
+        """The files that write into an object."""
+        key, _ = self._place(at, literal, _ANY)
+        return sorted({self.names.place(there)[0] for there, _ in self._put.get(key, ())}) if key is not None else []
+
     def _is_in(self, at: At, literal: Node, name: str, which: int) -> bool:
+        key, wanted = self._place(at, literal, name)
+        return key is not None and any(len(way) <= len(wanted) for way in self._uncertain[key][which].near(wanted))
+
+    def _place(self, at: At, literal: Node, name: str) -> tuple[tuple[str, int] | None, Path]:
+        """What the ways to the uncertain keys of an object are noted under, and the way to one of its keys from there."""
         wanted: Path = (name,)
         around: Node | None = literal
         whole = literal
@@ -281,15 +311,14 @@ class Changes(Generic[At]):
             elif _is_exported(around):  # ``export default { api: "/api" }``: only other files can name it, and its own functions
                 break
             else:
-                return False  # written where it is used, so nothing else can name it
+                return None, wanted  # written where it is used, so nothing else can name it
             around = around.parent
-        if around is None:
-            return False
-        variable = around.child_by_field_name("name") if around.type == "variable_declarator" else None
-        if variable is not None and variable.type != "identifier":
-            return False
-        ways = self._ways(at, around.child_by_field_name("value") if variable is not None else whole, variable)
-        return any(len(way) <= len(wanted) for way in ways[which].near(wanted))
+        variable = around.child_by_field_name("name") if around is not None and around.type == "variable_declarator" else None
+        if around is None or (variable is not None and variable.type != "identifier"):
+            return None, wanted
+        named = variable or _unwrap(whole)
+        self._ways(at, around.child_by_field_name("value") if variable is not None else whole, variable)
+        return ((self.names.place(at)[0], named.start_byte) if named is not None else None), wanted
 
     def _ways(self, at: At, literal: Node | None, variable: Node | None = None) -> tuple[_Ways, _Ways]:
         """The ways to the uncertain keys of an object, and to the written ones among them."""
@@ -300,11 +329,12 @@ class Changes(Generic[At]):
         if key not in self._uncertain:
             self._uncertain[key] = _Ways(()), _Ways(())  # an object that is exported in itself
             found = [*self._uncertain_in(at, literal, variable)]
-            self._uncertain[key] = _Ways(c.way for c in found), _Ways(c.way for c in found if c.written)
+            self._uncertain[key] = _Ways(c.way for _, c in found), _Ways(c.way for _, c in found if c.written)
+            self._put[key] = [(there, c) for there, c in found if c.written]
         return self._uncertain[key]
 
-    def _uncertain_in(self, at: At, literal: Node | None, variable: Node | None = None) -> Iterator[_Change]:
-        """The ways to the keys of an object literal that some place may change: one that names its *variable*, here or in another file, or
+    def _uncertain_in(self, at: At, literal: Node | None, variable: Node | None = None) -> Iterator[tuple[At, _Change]]:
+        """(where, change) of the ways to the keys of an object literal that some place may change: one that names its *variable*, here or in another file, or
         a ``this``."""
         if literal is None:
             return
@@ -345,19 +375,20 @@ class Changes(Generic[At]):
                 if put is None or self._function(at, put) is None:
                     others.add(to)
         if () in others:
-            yield _Change((_ANY,), True)
+            yield at, _Change((_ANY,), True)
         values = {way: value for way, value in values.items() if way not in others}
         for before, node in named:
-            for way, written in self._what_happens(at, node, before, values):
-                yield _Change((*before, *way), written)
+            for way, written, value in self._what_happens(at, node, before, values):
+                yield at, _Change((*before, *way), written, value)
         for there, name, inside in self.names.importers(at, whole) if whole is not None else ():
             held = {(*inside, *way): value for way, value in values.items()}
             for node in self._places(there, name)[0]:
                 if node.parent is not None and node == node.parent.child_by_field_name("name"):  # ``const paths = require("./paths")``
                     continue
-                for way, written in self._what_happens(there, node, (), held):
-                    if way[: len(inside)] == inside or way[0] == _ANY:  # not what else ``import * as paths`` has
-                        yield _Change(way[len(inside) :] or (_ANY,), written)
+                for way, written, value in self._what_happens(there, node, (), held):
+                    is_of_it = way[: len(inside)] == inside or way[0] == _ANY  # not what else ``import * as paths`` has
+                    if is_of_it and (written or not self.names.sees_writes_alone):
+                        yield there, _Change(way[len(inside) :] or (_ANY,), written, value)
 
     def _function(self, at: At, value: Node) -> Node | None:
         """The function that a value is, written there or declared in the same file under a name."""
@@ -410,7 +441,8 @@ class Changes(Generic[At]):
         if around is None:
             return
         if _is_written(value, around):
-            yield _Change(way or (_ANY,), True)
+            is_plain = way and around.type == "assignment_expression" and value == around.child_by_field_name("left")
+            yield _Change(way or (_ANY,), True, around.child_by_field_name("right") if is_plain else None)
             return
         if _is_copied(value, around):
             yield from (_Change((*way, *taken, _ANY)) for taken in _taken_out(around))
@@ -423,13 +455,13 @@ class Changes(Generic[At]):
             return
         inside, given = _holder(value)  # ``console.log({ init })``
         if given.parent is not None and given.parent.type == "arguments" and given.parent.parent is not None:
-            left = self._left_by(at, given.parent.parent, given)
-            if left is not None:
-                yield _Change((*way, *(left.way if given == value else left.way[:1])), left.written and given == value)
+            for left in self._left_by(at, given.parent.parent, given):
+                is_it = given == value
+                yield _Change((*way, *(left.way if is_it else left.way[:1])), left.written and is_it, left.value if is_it else None)
             return
         if given.parent is not None and _is_exported(given.parent):
             if given != value:
-                yield from (_Change((*way, *changed), written) for changed, written in self._by_functions_beside(at, given, inside))
+                yield from (_Change((*way, *changed), written) for changed, written, _ in self._by_functions_beside(at, given, inside))
             return
         reads = around.type in _READS or (around.type.endswith("_statement") and around.type not in _GO_ON)
         if around.type == "template_substitution":
@@ -448,21 +480,20 @@ class Changes(Generic[At]):
             elif way[-1] == _ANY:
                 yield _Change((_ANY,), way in sure)
 
-    def _left_by(self, at: At, call: Node, given: Node) -> _Change | None:
-        """The way to what is uncertain in an object after a call that is *given* it; None where the function is known to read it only:
+    def _left_by(self, at: At, call: Node, given: Node) -> Iterable[_Change]:
+        """The ways to what is uncertain in an object after a call that is *given* it; none where the function is known to read it only:
         one of the platform, or of a client."""
         function = _called(call)
         root = _first_name(function)
         if root is not None and root.type == "identifier" and self._is_free(at, root):
             name = re.sub(r"^(?:window|self|globalThis)\.|\s", "", _text(function))
             if name in GLOBALS or name in ONLY_READ or name.startswith("console."):
-                return None
+                return ()
             if name == "Object.assign":  # writes to the first, reads the others
-                arguments = given.parent.named_children if given.parent is not None else []
-                is_first = given == next((a for a in arguments if a.type != "comment"), None)
-                return _Change((_ANY,), True) if is_first else _Change((_ANY, _ANY))
-            return _Change((_ANY, _ANY)) if name in GIVE_WHAT_IT_HOLDS else _Change((_ANY,))
-        return None if self._is_client(at, function) else _Change((_ANY,))
+                arguments = [a for a in given.parent.named_children if a.type != "comment"] if given.parent is not None else []
+                return _put_by(arguments[1:]) if given == arguments[0] else (_Change((_ANY, _ANY)),)
+            return (_Change((_ANY, _ANY)) if name in GIVE_WHAT_IT_HOLDS else _Change((_ANY,)),)
+        return () if self._is_client(at, function) else (_Change((_ANY,)),)
 
     def _is_free(self, at: At, name: Node) -> bool:
         """Whether nothing in the file declares or imports a name: it is one of the platform, or of nobody we know."""
@@ -494,6 +525,19 @@ class Changes(Generic[At]):
             else:
                 return False
         return False
+
+
+def _put_by(others: Iterable[Node]) -> Iterator[_Change]:
+    """What ``Object.assign(it, ...others)`` puts into an object: each key of a literal, else nobody knows what."""
+    for other in others:
+        if (literal := _unwrap(other)) is None or literal.type != "object":
+            yield _Change((_ANY,), True)
+            continue
+        for part in literal.named_children:
+            if part.type != "comment":
+                key = _key(part.child_by_field_name("key") if part.type == "pair" else part)
+                value = part.child_by_field_name("value") if part.type == "pair" else part
+                yield _Change((key,), True, value if key != _ANY else None)
 
 
 def _first_name(node: Node | None) -> Node | None:

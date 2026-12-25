@@ -1119,8 +1119,8 @@ def _redo_own_typescript(
     stage("resolve_imports")
     graph = resolve_ts_imports(graph, symbols, root, changed_files=mounted)
     stage("ts_trace_calls")
-    trace_ts_calls(graph, root, changed_files=mounted)
-    put_ts_back(work.graph, work.symbols, graph, symbols, files)
+    asked_again = trace_ts_calls(graph, root, changed_files=mounted).get("asked_again", ())
+    put_ts_back(work.graph, work.symbols, graph, symbols, files, {path.removeprefix(f"{FRONTEND}/") for path in asked_again})
 
 
 def _resolve_python_imports(
