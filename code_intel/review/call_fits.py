@@ -110,6 +110,10 @@ class Declared:
             return count >= len(self.parameters) - 1
         return count == len(self.parameters)
 
+    def has_place(self, index: int) -> bool:
+        """Whether an argument of a call goes anywhere there."""
+        return any(self.takes(n) for n in range(index + 1, _MOST))
+
     def in_words(self) -> str:
         fitting = [n for n in range(_MOST) if self.takes(n)]
         if not fitting:
@@ -231,6 +235,9 @@ def fits(
     if old.receiver != new.receiver:
         return "open", "how it takes `self` changed"
     for i, ((was, its_type), (now, type_now)) in enumerate((old.slot(i), new.slot(i)) for i in range(count)):
+        if not old.has_place(i):  # only JavaScript ran such a call, and the change puts it right everywhere else
+            said = f"argument {i + 1} of this call had no parameter before, and {f'goes to `{now}`' if now else 'has one'} now"
+            return ("open", said) if runs_anyway else ("fits", "")
         if was and now and was != now:
             return "open", f"what this call gives for `{was}` goes to `{now}` now"
         if its_type != type_now and not new.widens(i, old, types):
