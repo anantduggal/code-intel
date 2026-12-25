@@ -105,6 +105,9 @@
   build again.
 
 ### Added
+- **Rust: `callers` and `impact` of a procedural macro name who uses it.** In a workspace with a crate of macros nobody was linked to `#[proc_macro]`,
+  `#[proc_macro_attribute]` and `#[proc_macro_derive(Show)]` functions. Now `seven!()`, `#[traced]` and `#[derive(Show)]` lead to them with their
+  line, by a path, a `use`, a glob, another name, and through the crates that hand them on.
 - **A changed constant names who reads it, in Python, TypeScript, JavaScript and Go.** You change a limit, a timeout or a table at
   the top of a file, and `diff-impact`, the MCP tool and the explorer now say where its value is read, in the
   files that your diff does not touch, too: `conf.py:BASE changed: read at conf.py:2, pay.py:6, pay.py:10 (through TIMEOUT)`.
