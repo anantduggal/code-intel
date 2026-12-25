@@ -412,3 +412,31 @@ def test_a_class_with_many_builders_hides_no_user_from_outside(tmp_path):
     assert len(callers) < 40_000
     [line] = [line for line in callers.splitlines() if line.startswith("In the class itself")]
     assert line.endswith(", 147, 150 and 350 more")
+
+
+OWN = "class Other: ...\n\n\nclass Shop:\n    count = 0\n\n    def go(self, o=None):\n        {}\n\n    def turn(self):\n        {}\n"
+SETS = "def turn(self, to): self.__class__ = to"
+
+
+@pytest.mark.parametrize("elsewhere", ["", f"class Box:\n    {SETS}\n"], ids=["alone", "beside a class that sets its own"])
+@pytest.mark.parametrize(
+    ("says", "turns", "links"),
+    [
+        # it takes another class, and makes no object of its own
+        ("self.__class__ = Other", "pass", {("WRITES", "Shop.__class__"), ("REFERENCES", "Other")}),
+        ("self.__class__, x = Other, 1", "pass", {("WRITES", "Shop.__class__"), ("REFERENCES", "Other")}),
+        ("for self.__class__ in [Other]: pass", "pass", {("WRITES", "Shop.__class__"), ("REFERENCES", "Other")}),
+        # it is only named, and it is read where another method sets it
+        ("return self.__class__.__name__", "pass", set()),
+        ("return o.__class__ is self.__class__", "pass", set()),
+        ("return self.__class__", "self.__class__ = Other", {("READS", "Shop.__class__")}),
+        # it is called
+        ("return self.__class__()", "pass", {("CALLS", "Shop")}),
+        ("return type(self)()", "pass", {("CALLS", "Shop")}),
+    ],
+)
+def test_a_class_is_built_where_it_is_called_and_not_where_it_is_named(tmp_path, elsewhere, says, turns, links):
+    """What a file says does not hang on whether some other class of the project sets its ``__class__``."""
+    graph = build_graph(tmp_path, {"shop.py": OWN.format(says, turns), "elsewhere.py": elsewhere})
+    found = {(str(e.type), e.target_id.split(":")[1]) for e in graph.iter_edges() if e.source_id == "shop.py:Shop.go:Method"}
+    assert {one for one in found if one[0] != "MEMBER_OF"} == links

@@ -2505,7 +2505,7 @@ def _add_value_ref(
     sets_own = read is None and in_a_function and _is_set_alone(node)
     if read is None and not sets_own:
         return
-    raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id)
+    raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id, is_called=False)
     if raw is not None and sets_own:
         use = use_of(node)
         raw.as_value, raw.sets_own, raw.only_sets, raw.sets = True, True, not use.reads, use.value
@@ -7305,11 +7305,14 @@ def _parse_callee(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
+    *,
+    is_called: bool = True,
 ) -> RawCall | None:
-    """Build a RawCall from the callee expression of a call, with the place of the called name where it has one."""
+    """Build a RawCall from the callee expression of a call, with the place of the called name where it has one. *is_called*: not so for what is
+    only named, ``self.__class__ = Other``: that makes no object of the class."""
     while func_node.type == "parenthesized_expression" and func_node.named_children:
         func_node = func_node.named_children[0]
-    raw = _read_callee(func_node, call_line, arg_count, source_node_id, file_path, enclosing_class_id)
+    raw = _read_callee(func_node, call_line, arg_count, source_node_id, file_path, enclosing_class_id, is_called=is_called)
     name = func_node if func_node.type == "identifier" else func_node.child_by_field_name("attribute")
     if raw is None and func_node.type == "attribute" and name is not None:
         raw = RawCall(
@@ -7338,6 +7341,8 @@ def _read_callee(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
+    *,
+    is_called: bool,
 ) -> RawCall | None:
     """What our own rules make of the callee expression; None when they cannot tell what a method is called on."""
     if func_node.type == "identifier":
@@ -7355,7 +7360,7 @@ def _read_callee(
             enclosing_class_id=enclosing_class_id,
         )
 
-    if (read := _class_read(func_node)) is not None and enclosing_class_id:
+    if is_called and enclosing_class_id and (read := _class_read(func_node)) is not None:
         return RawCall(
             caller_node_id=source_node_id, caller_file=file_path, call_name=read[0], call_line=call_line, call_type="own_class",
             arg_count=arg_count, receiver=read[1], attr_chain=None, enclosing_class_id=enclosing_class_id,
