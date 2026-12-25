@@ -175,6 +175,28 @@ def test_the_tools_name_who_sets_it_and_who_reads_it(built: Path, tool: str) -> 
     assert "also a field" not in _tool(built, "check", tool)
 
 
+#: A field that has the name of its type. Only Go embeds, and there ``Item Item`` is a field like any other, too.
+NAMED_AS_ITS_TYPE = {
+    "one.py": "class Item:\n    id: int = 1\n\n\nclass Page:\n    Item: Item\n\n\ndef use(page: Page):\n    return page.Item.id\n",
+    "two.ts": "export class Item { id = 1 }\nexport interface Page { Item: Item }\nexport const use = (page: Page) => page.Item.id\n",
+    "three.go": "package shop\n\ntype Item struct{ id int }\ntype Page struct{ Item Item }\n\nfunc use(p Page) int { return p.Item.id }\n",
+    "go.mod": "module shop\n\ngo 1.21\n",
+}
+
+
+@pytest.mark.parametrize("file", ["one.py", "two.ts", "three.go"])
+def test_a_field_with_the_name_of_its_type_gives_none_of_its_own(tmp_path: Path, file: str) -> None:
+    repo = Repo(tmp_path / "repo")
+    for path, text in NAMED_AS_ITS_TYPE.items():
+        repo.write(path, text)
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    assert "declared as" not in (told := _tool(repo.path, f"{file}:Page.id")) and "No symbol" in told
+    assert {user for user, *_ in _users(repo.path, f"{file}:Item.id")} == {"use"}
+    said = _command(repo.path, "callers", f"{file}:Page.id")
+    assert "declared as" not in said[0] and "No symbol" in "".join(said)
+
+
 def test_the_answer_has_the_lines_of_code_and_what_no_link_explains(built: Path) -> None:
     told = _tool(built, "shop.py:Cart.total")
     assert "## Field Cart.total [shop.py:2]: 1 sets it, 2 read it" in told

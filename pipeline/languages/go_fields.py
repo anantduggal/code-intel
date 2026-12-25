@@ -11,7 +11,7 @@ from collections import defaultdict
 from itertools import chain
 from typing import TYPE_CHECKING
 
-from code_intel.constants import MAY_RUN, EdgeType, NodeKind
+from code_intel.constants import EMBEDDED, MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import joined_places, without_the_name
 from code_intel.models import Edge, Node
 from pipeline.languages.engine import text
@@ -48,10 +48,12 @@ def fields_of(spec: SyntaxNode, source: bytes, gf: GoFile, type_id: str) -> Iter
             if decl.type != "field_declaration":
                 continue
             written = decl.child_by_field_name("type")
-            for name in [text(n, source) for n in decl.children_by_field_name("name")] or [embedded_name(written, source)]:
+            names = [text(n, source) for n in decl.children_by_field_name("name")]
+            about: dict[str, str | bool] = {"owner": type_id} if names else {"owner": type_id, EMBEDDED: True}
+            for name in names or [embedded_name(written, source)]:
                 if name != "_":
                     at = f"{type_id.rsplit(':', 1)[0]}.{name}"
-                    yield _symbol(at, NodeKind.FIELD, name, decl, source, gf, {"owner": type_id}, type=written)
+                    yield _symbol(at, NodeKind.FIELD, name, decl, source, gf, about, type=written)
 
 
 def value_of(name: str, spec: SyntaxNode, source: bytes, gf: GoFile, value: SyntaxNode | None) -> Node:
@@ -62,7 +64,7 @@ def value_of(name: str, spec: SyntaxNode, source: bytes, gf: GoFile, value: Synt
 
 
 def _symbol(
-    at: str, kind: NodeKind, name: str, decl: SyntaxNode, source: bytes, gf: GoFile, more: dict[str, str], **said: SyntaxNode | None
+    at: str, kind: NodeKind, name: str, decl: SyntaxNode, source: bytes, gf: GoFile, more: dict[str, str | bool], **said: SyntaxNode | None
 ) -> Node:
     owner = at.rsplit(":", 1)[1]
     metadata = more | {key: _short(n, source) for key, n in said.items() if n is not None}
