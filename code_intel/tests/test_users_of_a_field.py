@@ -376,7 +376,13 @@ def test_a_value_that_gets_into_a_field_by_its_position_is_no_use_of_its_name(
         }
         only = {name: [(link.caller.split(":")[1], link.line) for link in sites.graph_only] for name, sites in found.items()}
         assert lines["lib.py:Row.a"] >= {4, 9, 11, 15} and 17 in lines["lib.py:Pair.a"] and 7 in lines["row.go:Row.Host"]
-        assert only == {"lib.py:Row.a": [("number", 18)], "lib.py:Pair.a": [], "row.go:Row.Host": [], "row.ts:Row.a": [("given", 3)]}
+        by_the_link = {
+            "lib.py:Row.a": [("number", 18)],
+            "lib.py:Pair.a": [],
+            "row.go:Row.Host": [("given", 7)],
+            "row.ts:Row.a": [("given", 3)],
+        }
+        assert only == by_the_link  # of `x.Host` in Go it is known that it is the one of `url.URL`
         repo.write("app.py", BY_POSITION["app.py"] + "\n\nLATER = 1\n")
         repo.write("row.go", BY_POSITION["row.go"] + "\nvar later = 1\n")
         repo.write("row.ts", BY_POSITION["row.ts"] + "export const later = 1\n")

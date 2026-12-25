@@ -372,6 +372,12 @@ def _other_ways(users: list[Rows]) -> str:
     return f"\n{len(users)} refer{'s' if len(users) == 1 else ''} to it in other ways: {each}"
 
 
+def _named(symbol: str) -> str:
+    """A symbol and its file; what belongs to a library has its whole name, and no file."""
+    file = symbol.partition(":")[0]
+    return qualified_name_of(symbol) if file.startswith("<") else f"{qualified_name_of(symbol)} [{file}]"
+
+
 @dataclass
 class _Enough:
     """Whether the hits of one file after the other leave more lines open than an answer can hold: then it is not whole, whatever the others say."""
@@ -514,7 +520,7 @@ class _InText:
         namesakes = Counter(symbol for place, symbol in self.other.items() if place not in said)
         not_it = []
         if namesakes:
-            each = ", ".join(f"{qualified_name_of(symbol)} [{symbol.split(':')[0]}] {n}" for symbol, n in namesakes.most_common(5))
+            each = ", ".join(f"{_named(symbol)} {n}" for symbol, n in namesakes.most_common(5))
             more = f", and {len(namesakes) - 5} more symbols" if len(namesakes) > 5 else ""
             lines = "line" if namesakes.total() == 1 else "lines"
             not_it.append(f"{namesakes.total()} {lines} with another symbol of that name ({each}{more})")
