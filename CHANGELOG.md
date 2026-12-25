@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: `callers` no longer asks you to read the lines where a library has the same name.** For a method `Context.Header` it listed every
+  `req.Header` and `w.Header()` as a line that no link explains. Now it says whose name it is: "Not it: 123 net/http.Request.Header".
 - **NestJS: a route has its version and the path of its module.** With `app.enableVersioning()` or `RouterModule.register([...])` a route stood at
   `/orders/latest`, as certain, that Nest serves at `/api/v1/admin/orders/latest`, so no page's request reached it. Both parts are read where Nest
   puts them; what cannot be read leaves the end that is known, marked `prefix_dynamic`. An optional part, `{/:lang}`,
