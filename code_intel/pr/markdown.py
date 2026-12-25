@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from code_intel.mcp.formatting import format_places
+from code_intel.mcp.formatting import format_places, users_of_values, with_values
 from code_intel.mcp.tools.impact import tier_limits
 
 MARKER = "<!-- code-intel:pr-report -->"
@@ -93,7 +93,7 @@ def _render(r: dict[str, Any], links: _Links, top: list[str], footer: str, limit
     lines = list(top)
     if r.get("notes"):
         lines += [*(f"> {note}" for note in r["notes"]), ""]
-    if r["changed"] or r.get("removed"):
+    if r["changed"] or r.get("removed") or r.get("fields"):
         for section in _SECTIONS:
             lines += section(r, links, limit)
         if details and r["counts"]["affected"]:
@@ -124,9 +124,11 @@ _FLAGS = (
 def _headline(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     c = r["counts"]
     tiers = " · ".join(f"{TIER_ICON[k]} {c[k]} {TIER_LABEL[k]}" for k in TIER_LABEL)
+    changed = with_values(_n(c["changed"], "changed symbol"), r.get("fields") or [])
+    used = users_of_values(r.get("fields") or [])
     lines = [
-        f"**{_n(c['changed'], 'changed symbol')}** in {_n(c['files'], 'file')} → **{_n(c['affected'], 'dependent')}** "
-        f"({tiers}) · **{_n(c['outside_callers'], 'caller')} outside the diff**"
+        f"**{changed}** in {_n(c['files'], 'file')} → **{_n(c['affected'], 'dependent')}** "
+        f"({tiers}) · **{_n(c['outside_callers'], 'caller')} outside the diff**{f' · **{used}**' if used else ''}"
     ]
     flags = [text.format(c[key]) for key, text in _FLAGS if c.get(key)]
     if flags:
@@ -202,7 +204,7 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 
 
 def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
-    fields = r.get("fields") or []
+    fields = [x for x in r.get("fields") or [] if x["class"]]  # who reads a constant is no problem by itself: ``diff-impact`` has them
     if not fields:
         return []
     kinds = ("set_at", "read_at", "named_at")
@@ -219,6 +221,8 @@ def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 
 
 def _changed_symbols(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    if not r["changed"]:
+        return []
     changed = sorted(r["changed"], key=lambda s: (-(s.get("callers") or 0), s["file_path"], s["start_line"] or 0))
     rows = [
         [f"`{_label(s)}`", s["kind"], links.loc(s["file_path"], s["start_line"]), s["change"], s.get("callers", 0)] for s in changed[:limit]

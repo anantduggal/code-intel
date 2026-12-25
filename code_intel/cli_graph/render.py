@@ -9,7 +9,16 @@ from typing import Any
 
 from code_intel.cli_graph.queries import TIER_KEYS
 from code_intel.constants import ASIDE_KINDS
-from code_intel.mcp.formatting import MAY_BE_LOADED, field_places, files_not_imported_heading, format_places
+from code_intel.mcp.formatting import (
+    MAY_BE_LOADED,
+    by_title,
+    field_label,
+    field_places,
+    files_not_imported_heading,
+    format_places,
+    users_of_values,
+    with_values,
+)
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 from code_intel.models import is_unnamed
 
@@ -256,15 +265,17 @@ def _named_in(refs: list[dict[str, Any]]) -> str:
 
 def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     c = r["counts"]
+    changed = with_values(f"{c['changed']} changed symbols", r.get("fields") or [])
+    used = users_of_values(r.get("fields") or [])
     out.styled(("Diff impact", "bold"), " ", (r["spec"], "dim"),
-               f": {c['changed']} changed symbols in {c['files']} files; {c['affected']} dependents (",
+               f": {changed} in {c['files']} files; {c['affected']} dependents (",
                (f"{c['will_break']} will break", "bold red"), ", ", (f"{c['may_not_fit']} may not fit", "yellow"), ", ",
                f"{c['uses_it']} use it directly, ", (f"{c['likely_affected']} likely", "yellow"), ", ",
-               (f"{c['may_need_testing']} may need testing", "cyan"), f"); {c['outside_callers']} callers outside the diff")
+               (f"{c['may_need_testing']} may need testing", "cyan"), f"); {c['outside_callers']} callers outside the diff{f'; {used}' if used else ''}")
     for note in r.get("notes", []):
         out.line(f"Note: {note}", style="yellow")
     out.line()
-    if not r["changed"] and not r.get("removed"):
+    if not r["changed"] and not r.get("removed") and not r.get("fields"):
         out.line("No changed functions, methods or classes in the graph (is the graph built at this commit?).", style="dim")
         return
     # Most-called first: what survives the row limit is what matters most.
@@ -284,12 +295,13 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                   ["name", "was defined", "used at"],
                   [[x["name"], f"{x['file_path']}:{x['old_line']} (old)", _named_in(x["unclear"])] for x in unclear[:limit]],
                   styles=["yellow"] * min(limit, len(unclear)), more=max(0, len(unclear) - limit))
-    fields = r.get("fields") or []
-    if fields:
-        kinds = ("set_at", "read_at", "named_at")
-        out.table(f"Changed fields ({len(fields)}): by the links of the graph, and where else code has the name, which proves nothing",
-                  ["field", "change", "set at", "read at", "only named at"],
-                  [[f"{x['class']}.{x['name']}", x["change"], *("not known" if x[kind] is None else _first(field_places(x, kind)) for kind in kinds)]
+    for title, fields in by_title(r.get("fields") or []):
+        of_class = bool(fields[0]["class"])  # for the name of a value nobody searched
+        kinds = ("set_at", "read_at", *(["named_at"] if of_class else []))
+        named = ", and where else code has the name, which proves nothing" if of_class else ""
+        out.table(f"{title} ({len(fields)}): by the links of the graph{named}",
+                  ["field" if of_class else "value", "change", "set at", "read at", *(["only named at"] if of_class else [])],
+                  [[field_label(x), x["change"], *("not known" if x[kind] is None else _first(field_places(x, kind)) for kind in kinds)]
                    for x in fields[:limit]], more=max(0, len(fields) - limit))
     shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
     out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
