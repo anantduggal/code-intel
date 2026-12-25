@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact` no longer ends with an error where a function that took nothing takes a parameter now and a call gives one already.** `list()` became
+  `list(n: number)`, and `list(1)` stood in another file: `IndexError`, and no answer at all. A call in JavaScript that gave more than the function
+  took is told as "may not fit": the argument had no parameter before, and has one now.
 - **`diff-impact` and the pull request comment say who breaks also where a script, a test or a page uses, at the top of its file, a function,
   class or type that you deleted.** `price(1)` outside of every function, `export const three = price(3)`, and an import of `price` that
   nothing else in the file goes with are told under "will break" with their line, and `--fail-on will-break-outside` fails for them. Before,
