@@ -66,6 +66,7 @@ _AROUND = 200  # bytes of a big file's line shown on each side of a match
 _ABOVE = 4_000  # characters above a line that a match begins: whether the line goes on from there
 _IN_A_WORD = re.compile(rb"\w")
 _PART = 1_000_000  # bytes of a big file that are held at one time
+_AS = re.compile(r"\s+as\s+(\w+)")
 _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|export\s+\*|use\s|#include\b|require\()")
 #: What the line of an import has that names a module: ``"a/set"`` alone or behind a name of its own, ``from "a/set"``.
 _IMPORTS_FROM = {
@@ -602,7 +603,7 @@ class LineView:
     def import_alias(self, m: Match) -> str | None:
         """On an import line, ``y`` when ``<name> as y`` stands at the match; otherwise None. ``default`` is none: JavaScript
         reserves the word (ECMA-262, 12.7.2), so what is exported as that has another name where it is used."""
-        alias = re.compile(re.escape(m.name) + r"\s+as\s+(\w+)").match(m.text, m.col)
+        alias = _AS.match(m.text, m.col + len(m.name))
         if alias is None or alias.group(1) == "default" or not (self.imports(m) or self.stands(m) is Stands.IMPORT):
             return None
         return alias.group(1)
