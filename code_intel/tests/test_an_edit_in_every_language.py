@@ -41,6 +41,11 @@ SHOP = {
     "py/fast.py": "import json, os, string, time\nfrom py import _speedups\n\n\ndef fast():\n    return _speedups.run(os, json, string, time)\n",
     "py/__init__.py": "",
     "py/jobs.py": 'from temporalio import activity\n\n\n@activity.defn(name="send")\ndef send():\n    return 1\n',
+    "py/bill.py": (
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Bill:\n    n: int\n\n    def __post_init__(self): ...\n\n\n"
+        "class Key(str):\n    def __new__(cls, n): return str.__new__(cls, n)\n\n    def __init__(self, n): ...\n\n\n"
+        "def make():\n    return Bill(1), Key('a')\n"
+    ),
     "py/web.py": 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/health")\ndef health():\n    return True\n',
     "py/box.py": "LIMIT = 3\n\n\nclass Base:\n    size = 0\n\n\nclass Box(Base):\n    size = 1\n\n\ndef job():\n    global LIMIT\n    LIMIT = 4\n",
     "py/till.py": (

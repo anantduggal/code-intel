@@ -7,16 +7,20 @@ called there, and a reader decides what to make of it. Only names bound the way 
 own defs, imports, ``self``'s class) count, never a fuzzy match on the name alone; a parameter or a local of the same
 name is not the function. A property read (``self.size``) runs its getter: it is not a value.
 
-A constructor call ``Worker(3)`` reaches the class, as before; the class, called, reaches the ``__init__`` it runs,
-its own or the nearest base's, as a ``CALLS`` edge of the ``constructor_init`` tier. The caller's own calls are
-unchanged, and a walk along ``CALLS`` goes on through the class into the ``__init__``.
+A constructor call ``Worker(3)`` reaches the class, as before; the class, called, reaches what makes the object, ``__new__``,
+``__init__`` and a dataclass's ``__post_init__``, its own or the nearest base's, as ``CALLS`` edges of the ``constructor_init``
+tier. The caller's own calls are unchanged, and a walk along ``CALLS`` goes on through the class into these.
 """
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
-from code_intel.constants import EdgeType
+from code_intel.constants import CONSTRUCTOR_INIT, EdgeType
+from code_intel.tests.differential import run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.invariants import check_invariants
 
@@ -281,6 +285,82 @@ def test_a_constructed_class_reaches_the_init_it_runs(tmp_path: Path) -> None:
     assert set(_edges(graph, EdgeType.CALLS, f"{JOBS_ID}:Own:Class")) == {f"{JOBS_ID}:Own.__init__:Method"}  # its own
     assert _edges(graph, EdgeType.CALLS, f"{JOBS_ID}:Plain:Class") == {}  # no __init__ in the repository
     assert _edges(graph, EdgeType.CALLS, f"{JOBS_ID}:Base:Class") == {}  # never constructed here
+
+
+OF_DATACLASS = "from dataclasses import dataclass\n\n\n@dataclass\nclass Base:\n    n: int\n\n    def __post_init__(self): ...\n\n\n"
+OF_BASE = "class Base:\n    def __new__(cls, n): return object.__new__(cls)\n    def __init__(self, n): ...\n    def __post_init__(self): ...\n\n\n"
+MADE = {
+    "init": "class Box:\n    def __init__(self, n): ...\n    def __post_init__(self): ...\n",
+    "new": "class Box:\n    def __new__(cls, n): return object.__new__(cls)\n",
+    "both": "class Box:\n    def __new__(cls, n): return object.__new__(cls)\n    def __init__(self, n): ...\n",
+    "new_of_the_base": OF_BASE + "class Box(Base):\n    def __init__(self, n): ...\n",
+    "dataclass": OF_DATACLASS.replace("Base", "Box"),
+    "frozen": OF_DATACLASS.replace("Base", "Box").replace("@dataclass", "@dataclass(\n    frozen=True,\n)"),
+    "by_its_module": "import dataclasses\n\n\n@dataclasses.dataclass\nclass Box:\n    n: int\n    def __post_init__(self): ...\n",
+    "under_another_name": "from dataclasses import dataclass as made\n\n\n@made\nclass Box:\n    n: int\n    def __post_init__(self): ...\n",
+    "of_two_dataclasses": OF_DATACLASS + "@dataclass\nclass Box(Base):\n    m: int = 0\n",
+    "below_a_dataclass": OF_DATACLASS + "class Box(Base): ...\n",
+    "its_own_below_one": OF_DATACLASS + "class Box(Base):\n    def __post_init__(self): ...\n",
+    "init_below_one": OF_DATACLASS + "class Box(Base):\n    def __init__(self, n): ...\n",
+    "from_a_class_beside": "from dataclasses import dataclass\n" + OF_BASE + "@dataclass\nclass Box(Base):\n    n: int\n",
+    "dataclass_with_init": OF_DATACLASS.replace("Base", "Box") + "    def __init__(self, n): ...\n",
+    "without_init": "from dataclasses import dataclass\n" + OF_BASE + "@dataclass(init=False)\nclass Box(Base):\n    n: int\n",
+    "member_of_an_enum": "from enum import IntEnum\n\n\nclass Box(IntEnum):\n    ONE = 1\n    def __new__(cls, n):\n        made = int.__new__(cls, n)\n"
+    "        made._value_ = n\n        return made\n    def __init__(self, n): ...\n",
+}  # fmt: skip
+
+
+def _run_by_python(code: str) -> set[str]:
+    """The methods that ``Box(1)`` runs."""
+    scope: dict[str, Any] = {"__name__": __name__}  # ``dataclass`` asks for the module of the class
+    exec(compile(code, "shop.py", "exec"), scope)
+    seen: set[str] = set()
+
+    def note(frame: FrameType, event: str, _: object) -> None:
+        if event == "call" and frame.f_code.co_filename == "shop.py":
+            seen.add(frame.f_code.co_qualname)
+
+    before = sys.getprofile()
+    sys.setprofile(note)
+    try:
+        scope["Box"](1)
+    finally:
+        sys.setprofile(before)
+    return seen
+
+
+def test_a_class_reaches_each_method_that_python_runs_to_make_an_object(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, {f"{name}.py": f"{code}\n\ndef use():\n    return Box(1)\n" for name, code in MADE.items()})
+    made: dict[str, set[str]] = {name: set() for name in MADE}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        if edge.metadata.get("resolution_tier") == CONSTRUCTOR_INIT and edge.source_id.endswith(":Box:Class"):
+            assert edge.confidence == 1.0
+            made[edge.source_id.partition(".")[0]].add(edge.target_id.split(":")[1])
+    assert made == {name: _run_by_python(code) for name, code in MADE.items()}
+
+
+def test_an_update_gives_the_methods_of_a_full_build(tmp_path: Path) -> None:
+    """Only the file of the base changes: its decorator goes and comes, and its method goes to the class above it."""
+
+    def set_base(code: str):
+        return lambda repo: repo.write("base.py", code)
+
+    above = "from dataclasses import dataclass\n\n\nclass Top:\n    def __post_init__(self): ...\n\n\n@dataclass\nclass Base(Top):\n    n: int\n"
+    files = {
+        "base.py": OF_DATACLASS,
+        "box.py": "from base import Base\n\n\nclass Box(Base): ...\n",
+        "app.py": "from box import Box\n\n\ndef use():\n    return Box(1)\n",
+    }
+    changes = [
+        ("no dataclass", set_base(OF_DATACLASS.replace("@dataclass\n", ""))),
+        ("one again", set_base(OF_DATACLASS)),
+        ("from above", set_base(above)),
+    ]
+    steps = run_replay(tmp_path, changes, initial_files=files)
+    assert [step.name for step in steps if step.db_diff] == []
+    assert [[*_edges(step.full, EdgeType.CALLS, "box.py:Box:Class")] for step in steps] == [
+        [], ["base.py:Base.__post_init__:Method"], ["base.py:Top.__post_init__:Method"],
+    ]  # fmt: skip
 
 
 def test_a_graph_with_constructor_edges_passes_code_intel_check(tmp_path: Path) -> None:
