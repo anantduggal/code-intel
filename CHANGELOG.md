@@ -362,6 +362,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a call on what a task or `asyncio.gather` gives is linked.** After `user, page = await asyncio.gather(get_user(), get_page())`, calls on `user`
+  and `page` had no link, nor had those on the result of `asyncio.create_task`, `ensure_future`, `shield` and `wait_for`, awaited or by `.result()`.
 - **Python: a parameter that is assigned again has its new type.** After `timeout = Timeout(timeout)` or `if isinstance(url, str): url = URL(url)`,
   calls on the name went to the type that the function's signature says, or had no link. Now each place takes the assignment that reaches it. Where
   only some runs come through one, both links are possible. The same holds for `self.url = url` and for what the function returns. Of a list or a dict
