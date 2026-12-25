@@ -36,7 +36,9 @@ RULES: tuple[tuple[tuple[str, ...], str | dict[str, str]], ...] = (
     (
         ("impact",),
         "**What a change of X reaches beyond its direct users (the callers of its callers), and which tests to run**: call "
-        "`{tool}` on X, instead of following callers one grep at a time.",
+        "`{tool}` on X, once. It has followed every name that it lists, to the depth you asked for: no call and no Grep for those names, but the commands that it gives itself. "
+        '"Whole" means that no user is missing. Without it, or after "Whole, but", read the lines that it names, and only those; where one '
+        "is a use and the function around it is not in the list, call `{tool}` on that function, too.",
     ),
     (("context",), "**What a symbol does and what it touches**: call `{tool}` on it for its signature, callees and types."),
     (

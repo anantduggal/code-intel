@@ -19,15 +19,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
+import threading
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
 
 from code_intel import question
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
 from code_intel.freshness.delta import RowChanges
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph, one_for_each_pair
@@ -60,6 +61,8 @@ _COLUMNS = {
 #: Every column of a symbol, in the order :meth:`GraphStore.find_node` gives them.
 SYMBOL_COLUMNS = ", ".join(_COLUMNS)
 
+T = TypeVar("T")
+
 _TABLES = (
     f"CREATE TABLE CodeNode (num INTEGER PRIMARY KEY, {', '.join(f'{name} {kind}' for name, kind in _COLUMNS.items())})",
     "CREATE TABLE Link (source INTEGER NOT NULL REFERENCES CodeNode(num), target INTEGER NOT NULL REFERENCES CodeNode(num), "
@@ -70,12 +73,15 @@ _TABLES = (
     "CREATE TABLE FileWords (path TEXT PRIMARY KEY, cut TEXT NOT NULL, stamp TEXT, words BLOB) WITHOUT ROWID",
     "CREATE TABLE Kept (name TEXT PRIMARY KEY, value TEXT NOT NULL)",  # what the next update needs beside the graph
 )
+#: The files of Rust with a module that gives a name out, for ``WHERE``: written like this it is found in an index of these files alone.
+GIVES_NAMES_OUT = f"kind = '{NodeKind.FILE}' AND instr(metadata, '\"{GIVES_OUT}\"') > 0"
 #: Made after the rows are in, which is faster than keeping them up to date row by row.
 _INDEXES = (
     "CREATE UNIQUE INDEX symbol_id ON CodeNode (id)",
     "CREATE INDEX symbols_in_file ON CodeNode (file_path)",
     "CREATE INDEX symbols_of_a_name ON CodeNode (name)",
     "CREATE INDEX symbols_of_a_name_in_any_letters ON CodeNode (name COLLATE NOCASE)",
+    f"CREATE INDEX files_that_give_names_out ON CodeNode (kind) WHERE {GIVES_NAMES_OUT}",
     "CREATE INDEX links_into ON Link (target, type)",
 )
 
@@ -256,6 +262,8 @@ class GraphStore:
         # dir, and the legacy layout, resolve to themselves.
         self._path = resolve_graph(db_path)
         self.read_only = False
+        self._kept: dict[Hashable, Any] = {}  # see `once`
+        self._making = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._held: _Held | None = None  # for :meth:`update`
 
@@ -310,6 +318,7 @@ class GraphStore:
         if self._conn is not None:
             self._conn.close()
         self._conn = None
+        self._kept.clear()
 
     def __enter__(self) -> GraphStore:
         return self
@@ -333,6 +342,16 @@ class GraphStore:
             raise
 
     # -- asking ---------------------------------------------------------------------------------------------------
+
+    def once(self, what: Hashable, make: Callable[[], T]) -> T:
+        """What is worked out from the rows of a graph is kept while it is open: ``make`` runs once for ``what``, however many ask at a time.
+        Only of one that is open for reading alone, which nobody changes; of another it is made each time."""
+        if not self.read_only:
+            return make()
+        with self._making:
+            if what not in self._kept:
+                self._kept[what] = make()
+            return self._kept[what]
 
     def query(self, sql: str, parameters: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
         """The rows of one question. A parameter that is a list is read with :func:`among`."""

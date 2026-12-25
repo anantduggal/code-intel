@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **A JavaScript or TypeScript program without a file ending is in the graph.** A command such as `bin/www` that begins with `#!/usr/bin/env node` was left out: nobody
+  called what it calls, and a review that saw a function removed did not say that the command still uses it. Its first line now says how it is read, with `node`, `deno`,
+  `bun`, `tsx`, `ts-node` or `zx`, also behind `npx`, `npm exec`, `pnpm exec`, `yarn` or `bunx`. Existing graphs are rebuilt once.
 - **Python: who reads and who sets `router = APIRouter()`.** Only a name in capitals at the top of a file was known, so `callers router` found
   nothing, though each route of the file is made with it. Every name that a statement at the top of a file sets is there now, with who reads
   it and who sets it, to what, also through an import under another name. As a field, it is found by its name, `router` or
@@ -355,6 +358,18 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A file that a package loads by its path is no longer called dead after an edit in another file.** One file says `migrator("migrations/*.ts")`,
+  another one has the function, `migrator(dir)`, that gives the path to a package: `new Umzug({ migrations: { glob: dir } })`. When an edit made
+  that function begin to give it on, `code-intel build --incremental` did not look at who calls it, and the migrations stood there as dead until
+  the next whole build. A function that gives it on through a third file is followed as well.
+  - Your next build builds the graph once in full.
+- **A Rust symbol is found by the path that its crate gives it out under.** `callers` with `axum::Router`, which is written in `axum::routing` and given out by a
+  `pub use`, said "No symbol named", to an agent as in the terminal. The path is followed as the compiler does it: through `pub use inner::total as sum`,
+  `pub use inner as api`, `pub use inner::*`, through other crates of the workspace and a crate that `Cargo.toml` renames. `State::Open` finds its enum.
+- **A long TypeScript or JavaScript file builds in a time that grows with its length.** Five things were gone through anew for each thing in a file:
+  its symbols for each value that a function gives back, its declarations for each function that is asked for, its symbols for each call outside
+  of a function, a list for each place that fills or reads it, and the names of a long `export { ... }`. A project with a copy of TypeScript's own
+  compiler took minutes.
 - **`code-intel dead` no longer names a function that a settings file names by its path.** The handlers of Serverless and AWS SAM
   (`handler: src/orders.create`), the graphs in `langgraph.json`, the factory in `uvicorn shop.web:create_app`, tasks, plug-ins and classes in
   packaging or logging settings, a handler named by its compiled file (`dist/orders.create`), and the commands in a `setup.py` or in the `pyproject.toml` of a project in a subfolder were listed as confirmed
@@ -1404,6 +1419,17 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Your agent asks `impact` once.** The rules and the procedures told it to look up each name of the answer again, with `sites` or `callers`.
+  `impact` has followed these names, and it says what is left to read: lines that no link explains, settings and scripts, and places that hand
+  a function on as a value. The procedure says what to do with each. Where the answer is not whole only because a file outside the graph has the
+  name, though in no line that can use it, it says so and names the file.
+- **A function in React's `useCallback` is a symbol, as the same function without it.** `const save = useCallback(() => …, [])` and
+  `return { get: useCallback(async (url) => …, []) }` had none, so nobody could see who calls `save`, and a page that takes `get` out of a hook had
+  no link to it. Your next build builds the graph once in full.
+- **The second question to a running server is faster than the first.** `callers`, `impact` and `sites` did the same work for each question: they read the
+  graph's list of files and words, and took the stamp of every file a second time. A server now keeps what it read from a graph until the next one is
+  there, and takes each file's stamp once for a question. `impact` no longer opens a file where the graph has a link for each place of the name. An edit,
+  a new file or another branch is in the very next answer, as before.
 - **`impact` names the lines that ask for a route by its path, and for an event by its text.** `app.get("/orders/:id", (req, res) => …)` has no name
   that another line could say. The lines with `/orders/` in a request that is put together, on a page, in YAML or in the settings of a proxy are told
   now, and those with `emit("done")` for `socket.on("done", …)`. Anybody outside of the project can ask, too: the answer says that it is whole of

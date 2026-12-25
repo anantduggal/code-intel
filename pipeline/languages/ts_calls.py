@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Literal, NotRequired, TypedDict, overload
+from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
@@ -50,7 +50,7 @@ from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
-from pipeline.ts_parser import is_hook_name
+from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
 from pipeline.ts_parser import unwrap_expression as _unwrap
 from pipeline.ts_recover import POSTFIX, marked, prefixed
 from pipeline.ts_recover import called as _called
@@ -285,6 +285,16 @@ class Module:
     bound: dict[str, tuple | None] = field(default_factory=dict)  # what ``bind_module_name`` answered
 
 
+class _Symbols(NamedTuple):
+    """The symbols of one file, as its walkers look for them."""
+
+    lines: list[bytes] | None  # of the file, where a column is not the same in bytes and in characters
+    spans: list[tuple[int, int, str]]  # first line, last line, symbol
+    around: dict[int, str]  # line -> the innermost symbol there, filled by ``symbol_at``
+    kinds: dict[str, NodeKind]
+    functions_at: dict[tuple[int, str], str]  # (line, name) -> symbol
+
+
 class TsCallTracer:
     """Resolves the call sites of TS/JS files of one frontend root (graph paths under ``frontend/``)."""
 
@@ -304,6 +314,8 @@ class TsCallTracer:
         self._in_hand: dict[tuple, int] = {}  # what is being worked out, outermost first
         self._open: dict[tuple, int] = {}  # found, but part of a circle with one that is still being worked out
         self._low = _MAX_ASKED  # the outermost of those that something asked for since
+        self._tables: dict[str, _Symbols] = {}  # file -> what its walkers ask about its symbols
+        self._declared: dict[str, dict[str, Any]] = {}  # file -> the functions and variables that it declares at its top
         self._given: dict[str, Any] = {}  # path of a component -> the type of what it is given
         self.namesakes: dict[str, list[str]] = {}  # method -> all of its name in the same class, where it is not the only one
         self._set_on_this: dict[ClassInfo, dict[str, list[Any]]] = {}
@@ -313,6 +325,7 @@ class TsCallTracer:
         self._bound: dict[tuple, dict[str, int | None]] = {}
         self._annotated: dict[tuple[str, int, int, str], Any] = {}  # place of a written type -> the type
         self._added: dict[tuple, list[Any]] = {}  # (path, scope, name of a list) -> the types of what is put into it
+        self._filled: dict[tuple, tuple[Any, Any]] = {}  # the same key -> the type of the list alone, and with what is put into it
         self._class_nodes: dict[str, dict[str, Any]] = {}  # path -> node id -> the class, or its place inside a function
         self._function_types: dict[tuple, list[tuple[Module, Any]]] = {}
         self._shapes: dict[tuple[Any, ...], ClassInfo] = {}
@@ -1053,8 +1066,9 @@ class TsCallTracer:
         how, inner = self.holds(at, end)
         if name is None:
             if end.type == "tuple_type":
-                parts, position = [c for c in end.named_children if c.type != "comment"], _position(element)
-                part = parts[position] if position is not None and position < len(parts) else None
+                parts = [c for c in end.named_children if c.type != "comment"]
+                position = _position(element, len(parts))
+                part = parts[position] if position is not None else None
                 return (at, part.child_by_field_name("type") or part) if part is not None and part.type != "rest_type" else None
             return (at, inner) if how == "elem" else None
         if how == "map":
@@ -1608,9 +1622,14 @@ class TsCallTracer:
         if key not in self._added:
             self._added[key] = []  # ``queue.push(queue.shift())`` adds nothing new
             self._added[key] = self._added_to(m, home, name)
+            self._filled.pop(key, None)
+        elif key in self._filled and self._filled[key][0] == ty:
+            return self._filled[key][1]
         item = _agreed([*(option[1] for option in lists), *self._added[key]])
         others = [option for option in _options(ty) if option[0] != "elem"]
-        return _agreed([*others, ("elem", item)]) if item is not None and item != _NOTHING else _agreed(others) if others else None
+        filled = _agreed([*others, ("elem", item)]) if item is not None and item != _NOTHING else _agreed(others) if others else None
+        self._filled[key] = (ty, filled)
+        return filled
 
     def _added_to(self, m: Module, home: Any, name: str) -> list[Any]:
         """The types of what is put into a list, None for one that is not known."""
@@ -1852,20 +1871,23 @@ class TsCallTracer:
         b = self.bind_module_name(m, _text(value))
         return b[1].decls.get(b[2]) if b is not None and b[0] == "local" and b[2] in b[1].functions else None
 
-    @staticmethod
-    def _decl_node(m: Module, name: str) -> Any:
-        for child in m.tree.root_node.children:
-            d = child.child_by_field_name("declaration") if child.type == "export_statement" else child
-            if d is None:
-                continue
-            if d.type in ("function_declaration", "generator_function_declaration") and _text(d.child_by_field_name("name")) == name:
-                return d
-            if d.type in ("lexical_declaration", "variable_declaration"):
-                for v in d.named_children:
-                    if v.type == "variable_declarator" and _text(v.child_by_field_name("name")) == name:
-                        fn = _unwrap(v.child_by_field_name("value"))
-                        return fn if fn is not None and fn.type in _FUNCTIONS else None
-        return None
+    def _decl_node(self, m: Module, name: str) -> Any:
+        """The function that a file declares at its top by this name."""
+        if m.path not in self._declared:
+            found = self._declared[m.path] = {}
+            for child in m.tree.root_node.children:
+                d = child.child_by_field_name("declaration") if child.type == "export_statement" else child
+                if d is None:
+                    continue
+                named = d.named_children if d.type in ("lexical_declaration", "variable_declaration") else [d]
+                for one in named:
+                    if one.type in ("function_declaration", "generator_function_declaration", "variable_declarator"):
+                        found.setdefault(_text(one.child_by_field_name("name")), one)
+        declared = self._declared[m.path].get(name)
+        if declared is None or declared.type != "variable_declarator":
+            return declared
+        fn = _unwrap(declared.child_by_field_name("value"))
+        return fn if fn is not None and fn.type in _FUNCTIONS else None
 
     # -- run -------------------------------------------------------------------------------------------------------
 
@@ -1892,6 +1914,7 @@ class TsCallTracer:
                     self.graph.remove_nodes({f"{node.id.rsplit(':', 1)[0]}:{NodeKind.FIELD}"})  # one symbol for it: it is no value
                     self.graph.add_edge(Edge(source_id=owner.id, target_id=node.id, type=EdgeType.DEFINES))
                     self.nodes_by_file[path].append(node)
+                    self._tables.pop(path, None)
                     info.methods[name] = node.id
 
     def run(self, files: set[str] | None = None) -> int:
@@ -2047,6 +2070,32 @@ class TsCallTracer:
             if found is not None:
                 metadata = {"resolution_tier": "constructor_init", "call_kind": "constructor", "language": "typescript"}
                 self.graph.add_edge(Edge(source_id=class_id, target_id=found[1], type=EdgeType.CALLS, metadata=metadata))
+
+    def symbols_of(self, m: Module) -> _Symbols:
+        """What the walkers of a file ask about its symbols. There is one for each value that a function gives back, so it is made once."""
+        if m.path not in self._tables:
+            nodes, source = self.nodes_by_file.get(m.path, ()), m.source if m.code is None else m.code.file
+            spans = [n for n in nodes if n.kind in _SPAN_KINDS]
+            self._tables[m.path] = _Symbols(
+                lines=None if source.isascii() else source.split(b"\n"),
+                spans=[  # one that a call gets is found by its place
+                    (n.start_line, n.end_line or n.start_line, n.id) for n in spans if n.start_line and (n.metadata or {}).get("handed") is None
+                ],
+                around={},
+                kinds={n.id: n.kind for n in nodes},
+                functions_at={
+                    (n.start_line, n.name): n.id for n in spans if n.kind != NodeKind.CLASS and not (n.metadata or {}).get("member")
+                },
+            )
+        return self._tables[m.path]
+
+    def symbol_at(self, m: Module, line: int) -> str | None:
+        """The innermost symbol around a line, or the first of those that are as long."""
+        symbols = self.symbols_of(m)
+        if symbols.spans and not symbols.around:  # the longest first, and what stands in it is written over it
+            for first, last, symbol in sorted(symbols.spans, key=lambda span: span[1] - span[0])[::-1]:
+                symbols.around.update(dict.fromkeys(range(first, last + 1), symbol))
+        return symbols.around.get(line)
 
     def given_to(self, m: Module) -> Any:
         """The type of what a component gets, by ``defineProps`` in its script."""
@@ -2524,15 +2573,16 @@ def _arguments(call: Any) -> list[Any]:
     return [a for a in args.named_children if a.type != "comment"] if args is not None else []
 
 
-def _position(element: Any) -> int | None:
-    """The place of an element in the list that is written around it, ``[, second]``. None behind a spread one: it stands for any number."""
+def _position(element: Any, most: int) -> int | None:
+    """The place of an element in the list that is written around it, ``[, second]``, if it is one of the first so many. None behind a spread
+    one: it stands for any number."""
     place = 0
     for other in element.parent.children:
         if other == element:
             return place
-        if other.type == "spread_element":
-            return None
         place += other.type == ","
+        if other.type == "spread_element" or place >= most:
+            return None
     return None
 
 
@@ -2907,23 +2957,13 @@ class _Walker:
         self.names: list[str | None] = []  # constants whose name the current call uses for the function they hold
         self.typed_names: list[str | None] = []  # those of them that have a type of their own: called as well as what they hold
         self.possible: list[tuple[_Place, str, str]] = []  # (where, caller, target) where only the compiler can choose
-        source = m.source if m.code is None else m.code.file
-        self.lines = None if source.isascii() else source.split(b"\n")
-        spans = []
-        for n in tracer.nodes_by_file.get(m.path, ()):
-            if n.kind in _SPAN_KINDS and n.start_line and (n.metadata or {}).get("handed") is None:  # that one is found by its place
-                spans.append((n.start_line, n.end_line or n.start_line, n.id))
-        self.spans = spans
+        symbols = tracer.symbols_of(m)
+        self.lines, self.kinds, self.functions_at = symbols.lines, symbols.kinds, symbols.functions_at
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
         self.receiver: tuple[Any, Any] | None = None  # see `type_of_receiver`
         self.fields = FieldUses(self)
-        self.kinds = {n.id: n.kind for n in tracer.nodes_by_file.get(m.path, ())}
-        self._owner_cache: dict[tuple[int, bool], str] = {}
-        self.functions_at = {
-            (n.start_line, n.name): n.id
-            for n in tracer.nodes_by_file.get(m.path, ())
-            if n.kind in _SPAN_KINDS - {NodeKind.CLASS} and not (n.metadata or {}).get("member")
-        }
+        self.places: dict[int, dict[int, int]] = {}  # the arguments of a call -> each of them, by its place, up to the first spread one
+        self.accepted: dict[tuple[int, str, int], bool] = {}  # (the arguments of a call, a function) -> whether it can take them
         self.holders: list[str] = []  # the symbols of the functions the walk is inside, innermost last
         self.building: set[str] = set()  # the module-level names whose value the walk is in
         self._bound: dict[tuple[str, str], tuple | None] = {}  # (name, member of a namespace or "") -> its binding
@@ -2949,17 +2989,8 @@ class _Walker:
         function) belongs to the module: it runs at import time, so the File node is its caller."""
         if self.holders:
             return self.holders[-1]
-        key = (line, bool(self.functions))
-        if key not in self._owner_cache:
-            best = None
-            for s, e, nid in self.spans:
-                if s <= line <= e and (best is None or (e - s) < (best[1] - best[0])):
-                    best = (s, e, nid)
-            nid = best[2] if best else self.outside
-            if not self.functions and self.kinds.get(nid) == NodeKind.CONSTANT:
-                nid = self.outside
-            self._owner_cache[key] = nid
-        return self._owner_cache[key]
+        symbol = self.tr.symbol_at(self.m, line)
+        return self.outside if symbol is None or (not self.functions and self.kinds.get(symbol) == NodeKind.CONSTANT) else symbol
 
     def line_of(self, site: Any) -> int:
         """The line a call starts on, without an operator that the grammar puts inside it."""
@@ -3573,12 +3604,16 @@ class _Walker:
             if (c.named_child_count or c.type in _READS) and c.type not in _NO_CALLS:
                 self.walk(c, depth + 1)
 
+    def handed(self, function: Any) -> str | None:
+        """The symbol of a function that a call gets with a text, ``app.get("/x", (c) => ...)``."""
+        return self.m.handed.get((function.start_point.row + 1, function.start_point.column))
+
     def symbol_of(self, function: Any) -> str | None:
         """The graph node of a function: a declaration, a method, the variable or field that holds it, or the call that gets it."""
-        if function.parent is not None and function.parent.type == "arguments":
-            return self.m.handed.get((function.start_point.row + 1, function.start_point.column))
+        if (handed := self.handed(function)) is not None:
+            return handed
         named = function
-        while named is not None and named.type in _UNNAMED:
+        while named is not None and (named.type in _UNNAMED or named.type == "arguments" or handed_back(named) is not None):
             named = named.parent
         if named is None:
             return None
@@ -3591,7 +3626,7 @@ class _Walker:
         holder = self.symbol_of(node)
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
-            if in_a_symbol and node.parent.type == "arguments":  # ``app.get("/x", (c) => ...)`` in a function: that hands it on
+            if in_a_symbol and self.handed(node) is not None:  # ``app.get("/x", (c) => ...)`` in a function: that hands it on
                 self.hand_on(node, holder)
             self.holders.append(holder)
         try:
@@ -3835,11 +3870,9 @@ class _Walker:
             ann = p.child_by_field_name("type")
             return [(self.m, ann)] if ann is not None else []
         if t == "arguments":
-            args = _arguments(p.parent)
-            index = args.index(node)
-            if any(a.type == "spread_element" for a in args[:index]):
-                return []  # it may stand for any number of arguments
-            functions = [(m, f) for m, f in self.callee_functions(p.parent) if _accepts(self.tr, m, f, args)]
+            if (index := self.place_in_call(node)) is None:
+                return []
+            functions = [(m, f) for m, f in self.callee_functions(p.parent) if self.accepts(m, f, p)]
             types = [(m, _parameter_type(f, index) if f is not None else None) for m, f in functions]
             given = p.parent.child_by_field_name("type_arguments") is not None
             return [(m, None if given and _names_own_parameter(ann) else ann) for m, ann in types]
@@ -3857,6 +3890,26 @@ class _Walker:
         if t in _ASSIGNS and p.child_by_field_name("right") == node:
             return self.written_for(p.child_by_field_name("left"))
         return []
+
+    def place_in_call(self, argument: Any) -> int | None:
+        """Which one of a call's arguments this is. None behind a spread one, which may stand for any number."""
+        around = argument.parent
+        if around.id not in self.places:
+            places = self.places[around.id] = {}
+            for place, one in enumerate(_arguments(around.parent)):
+                places[one.id] = place
+                if one.type == "spread_element":
+                    break
+        return self.places[around.id].get(argument.id)
+
+    def accepts(self, m: Module, function: Any, arguments: Any) -> bool:
+        """Whether a function can take the arguments of a call. Each of them asks that."""
+        if function is None:
+            return True
+        key = (arguments.id, m.path, function.start_byte)
+        if key not in self.accepted:
+            self.accepted[key] = _accepts(self.tr, m, function, _arguments(arguments.parent))
+        return self.accepted[key]
 
     def written_for(self, place: Any) -> list[tuple[Module, Any]]:
         """The type that is written for a variable, for a field, or for a member of what one of these holds."""
@@ -4229,6 +4282,8 @@ class _Walker:
         fn = self.callee(call)
         if fn is None:
             return None
+        if (function := handed_back(call)) is not None:
+            return self.infer(function, depth + 1)
         args = _arguments(call)
         if fn.type == "import":
             specifier = _fixed_text(args[0]) if args else None
@@ -4527,7 +4582,7 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     finally:
         PARSED.clear()  # trees are only shared within one build
         TsCallTracer.is_shadowed.cache_clear()  # they hold the trees, too
-        for kept in (_parameters, _type_parameter, _type_parameters_in):
+        for kept in (_parameters, _type_parameter, _type_parameters_in, names_from_react):
             kept.cache_clear()
         from pipeline import ts_import_resolver as tsr
 

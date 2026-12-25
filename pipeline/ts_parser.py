@@ -22,13 +22,14 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import ts_shown
+from pipeline.languages.of_file import LANGUAGE, as_text_says, suffix
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import Places, read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
-from pipeline.ts_file_walker import _TS_EXTENSIONS, TS_ONLY_EXTENSIONS, is_ts_test_path
+from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts, is_ts_test_path
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
 from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, member_key, parameters
@@ -61,9 +62,9 @@ def _parser(language: Language) -> Parser:
 def parse_file(path: str, source: bytes) -> Parsed:
     """A TypeScript or JavaScript file, or the code of a component file, by the grammar that it is written in."""
     code = code_of(path, source)
-    suffix = Path(path).suffix
-    plain = suffix in _TS_GRAMMAR_EXTENSIONS if code is None else code.language == "ts"
-    typed = suffix in TS_ONLY_EXTENSIONS if code is None else code.language != "js"
+    ending = suffix(as_text_says(path, source))
+    plain = ending in _TS_GRAMMAR_EXTENSIONS if code is None else code.language == "ts"
+    typed = ending in TS_ONLY_EXTENSIONS if code is None else code.language != "js"
     text = source if code is None else code.source
     return Parsed(text, parse_ts(_parser(TS_LANGUAGE if plain else TSX_LANGUAGE), text), typed, code)
 
@@ -221,7 +222,7 @@ def _find_inner_function(args_node: Any) -> Any | None:
 
 def tree_of(path: str, source: bytes) -> Tree:
     """The syntax tree of one file, as a build reads it."""
-    return parse_ts(Parser(TS_LANGUAGE if Path(path).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE), source)
+    return parse_ts(Parser(TS_LANGUAGE if suffix(as_text_says(path, source)) in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE), source)
 
 
 def parse_ts_repo(
@@ -250,7 +251,7 @@ def parse_ts_repo(
 
     for node in frontend_files(graph, changed_files):
         file_path = node.file_path
-        if Path(file_path).suffix not in _TS_EXTENSIONS:
+        if not is_ts(node):
             continue
         real_path = frontend_root / file_path.removeprefix("frontend/")
 
@@ -266,13 +267,14 @@ def parse_ts_repo(
         found = found_in(tree)
         _update_file_metadata(node, tree, source, found)
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found)
+        _of_a_program(file_path, symbol_nodes)
         own: dict[str, bool] = {}
         for sym_node in symbol_nodes:
             own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
         facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
-        for field in fields_of(tree, file_path, symbol_nodes, typed=parsed.typed):
+        for field in _of_a_program(file_path, fields_of(tree, file_path, symbol_nodes, typed=parsed.typed)):
             graph.add_node(field)
         if parsed.code is not None:
             component = _component(file_path, parsed.code)
@@ -318,6 +320,14 @@ def read_symbols(file_path: str, source: bytes) -> tuple[Parsed, list[Node]]:
     parsed = parse_file(file_path, source)
     symbols = _extract_ts_symbols(parsed.tree, parsed.source, file_path, found_in(parsed.tree))[0]
     return parsed, symbols if parsed.code is None else [*symbols, _component(file_path, parsed.code)]
+
+
+def _of_a_program(file_path: str, symbols: Iterable[Node]) -> list[Node]:
+    """The symbols of a file, which hold its language where it has no ending that says it."""
+    found = list(symbols)
+    for symbol in found if not suffix(file_path) else ():
+        symbol.metadata = {**(symbol.metadata or {}), LANGUAGE: "typescript"}
+    return found
 
 
 def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:
@@ -1162,13 +1172,57 @@ _TRANSPARENT_EXPRESSIONS = frozenset(
 
 
 def unwrap_expression(node: Any) -> Any:
-    """The expression inside ``(x)``, ``x as T``, ``x satisfies T``, ``x!`` and ``<T>x`` (type-only wrappers)."""
-    while node is not None and node.type in _TRANSPARENT_EXPRESSIONS:
-        inner = [c for c in node.named_children if c.type not in ("type_arguments", "comment")]
-        if not inner:
+    """The expression inside ``(x)``, ``x as T``, ``x satisfies T``, ``x!`` and ``<T>x`` (type-only wrappers), and the function that
+    ``useCallback(x, [])`` gives back."""
+    while node is not None:
+        if node.type in _TRANSPARENT_EXPRESSIONS:
+            inner = [c for c in node.named_children if c.type not in ("type_arguments", "comment")]
+            if not inner:
+                break
+            node = inner[-1] if node.type == "type_assertion" else inner[0]
+        elif (given := handed_back(node)) is not None:
+            node = given
+        else:
             break
-        node = inner[-1] if node.type == "type_assertion" else inner[0]
     return node
+
+
+def handed_back(call: Any) -> Any:
+    """The first argument of React's ``useCallback``, which gives back the function that it gets: https://react.dev/reference/react/useCallback.
+    None for any other call or expression."""
+    fn = call.child_by_field_name("function") if call.type == "call_expression" else None
+    of = fn.child_by_field_name("object") if fn is not None and fn.type == "member_expression" else None
+    named = fn.child_by_field_name("property") if fn is not None and of is not None else fn
+    if named is None or named.text != b"useCallback" or not _is_from_react(of or named):
+        return None
+    given = call.child_by_field_name("arguments")
+    return next((a for a in given.named_children if a.type != "comment"), None) if given is not None else None
+
+
+def _is_from_react(name: Any) -> bool:
+    """Whether an import of the file takes this name from React: ``{ useCallback }``, or ``React`` with all that it has."""
+    root = name
+    while root.parent is not None:
+        root = root.parent
+    return name.text in names_from_react(root)
+
+
+@functools.lru_cache(maxsize=16)  # a file asks for each of its callbacks, more than once
+def names_from_react(root: Any) -> frozenset[bytes]:
+    """The names that the imports of a file take from React."""
+    found: set[bytes] = set()
+    for line in root.named_children:
+        source = line.child_by_field_name("source") if line.type == "import_statement" else None
+        if source is None or _node_text(source).strip("'\"") != "react":
+            continue
+        for part in (part for clause in line.named_children if clause.type == "import_clause" for part in clause.named_children):
+            if part.type == "named_imports":
+                specs = (spec for spec in part.named_children if spec.type == "import_specifier")
+                names = [spec.child_by_field_name("alias") or spec.child_by_field_name("name") for spec in specs]
+            else:  # ``React`` or ``* as React``
+                names = [part, *part.named_children]
+            found |= {name.text for name in names if name is not None and name.type == "identifier"}
+    return frozenset(found)
 
 
 def _capture_source(node: Any, source: bytes) -> str:

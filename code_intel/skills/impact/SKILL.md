@@ -3,44 +3,52 @@ name: code-intel-impact
 description: Finds what breaks if a function, method or class changes - its callers one to three levels up and the tests that reach it. Use before editing X, or when asked what depends on X.
 ---
 
-# Impact of changing X: who is affected, level by level, and which tests to run
+# Impact of changing X: who is affected, step by step, and which tests to run
 
-**Rule:** check every level with `code-intel sites`; `impact` alone is a lower bound.
+**Rule:** ask `code-intel impact <X>` once. It has followed every name that it lists, to the depth you asked for; do what it says is left, and only that.
 
-The graph walks callers level by level in one call. But a caller it could not resolve is also missing from every
-level above it, and a call inside a nested function is credited to the outer function. So: take the graph's levels,
-then check each level with `code-intel sites`, which joins the graph with a word search.
+One call walks the graph to the depth you ask for. Then it searches the files for X and for each name whose users it lists, and
+prints the lines of code, settings and scripts that name one of these and that no link explains. So what the list may lack stands
+in the answer: no second call for the names in it, neither `callers` nor `sites` nor Grep, but where the answer itself gives the command. The server's `impact` tool says the same
+as the command: use one of the two.
 
 ## Steps
 
-1. **Graph levels:** `code-intel impact <X> --depth 2` (use the depth the question asks for). Note each dependent's
-   depth, and the "Tests that reach it" line. An ambiguous name lists candidates: rerun with `--pick N`.
-2. **Level 1, checked:** `code-intel sites <X>`. Its graph-confirmed callers, plus every open line you read and
-   decide (unresolved calls, references, strings, graph-only), are level 1. Where `sites` names a nested def
-   (`outer.inner`), it replaces `outer`.
-3. **Level 2, checked:** for EACH level-1 caller `C`, run `code-intel sites <C>`, all of them in one message (use `path:line` of one of its call lines from step 2 if the name is
-   common; for a nested def `outer.inner` with no graph node, use `--name inner`). Its callers are level 2. Go one
-   level further only if the question asks for depth 3.
-4. **Tests to run:** the impact line "Tests that reach it", plus `--tests` hits from step 2. Run the narrowest first.
-5. **Answer:** level 1 first, then level 2, each item as `path:Qualified.name` (the def that contains the call; a method defined more than once in its
+1. **Ask once:** `code-intel impact <X> --depth 2` (the depth that the question asks for; without `--depth` to the end). An ambiguous
+   name lists candidates: rerun with `--pick N`. "...and N more" under a table: rerun with a larger `--limit`.
+2. **It says "Whole":** no user is missing. Go to step 4. "Whole, but for who asks for a route or an event by its text": only the lines
+   with that text are left, see step 3.
+3. **Else decide what it says is left, and only that.** Read 3-5 lines around each line that it names.
+   - "no link says what is meant there": the receiver's type, the object passed or the string decides.
+   - "in settings, scripts or pages": a use if it means X (`"module:X"`). There is no def to list: name the file and line.
+   - "hands one of these on as a value" (a table, a registry, a callback): is the name it is kept under in the list, then who reads that is
+     there, too. Else `code-intel sites <that name>` shows who runs it from there. Add `--name` if the graph has no symbol of that name (a
+     key of an object); write a field with its type (`Type.field`).
+   - "A route is asked for by its path and an event by its text": read these lines, too. One is a use if it asks for this route or event.
+     Others may ask from outside of the project: say so.
+   - What had no room is one command away, and the answer says which. "Not looked at", or "N lines for M more names": `code-intel callers` for
+     each name that it gives there. "N more lines in M files (`...` has them all)": the command that stands there. For no other names.
+   - "outside the graph with one of these names, but in no line that can use it": nothing to read there.
+   - **A line that is a use puts the def around it on the list.** If the answer has that def already, it has its users, too. Else ask
+     `code-intel impact` for it, for the steps that are left.
+4. **Users marked `possible`** are in the list, also under "Whole". Read the def at `where`: keep it if its receiver can be X's type,
+   else leave it out.
+5. **"Inside itself"** names the lines in which X uses itself, a class in its own methods. They are no users, and change with X.
+6. **Tests to run:** the line "Tests that reach it", and the tests among the lines you decided. Run the narrowest first.
+7. **Answer:** level 1 first, then level 2, each item as `path:Qualified.name` (the def that contains the call; a method defined more than once in its
    file, a Java overload or several Rust trait impls, adds its parameter types: `Counter.add(String)`).
    Leave out the target itself and anything the question excludes (tests, examples).
 
 ## Graph gap or real absence
-- A level-1 caller found by `sites` but missing from `impact`: the graph missed it, so its own callers are missing
-  from impact's level 2 too. Step 3 covers them.
-- `impact` lists a function at level 2 that `sites` at step 3 does not confirm: keep it only if you read its call.
-- A caller reached only through an untyped receiver (`self._adapter.init_db()`, `obj.run()`): `sites` lists it as
-  an unresolved call. Read the attribute's assignment to decide.
-- Zero callers at level 1 for a public name: not "nothing breaks". See the strings and references sections, and
-  look for registration (decorators, entry points, URL routes, plug-in tables).
+- No user at all, also with "Whole": not "nothing breaks". Look for registration (decorators, entry points, URL routes, plug-in
+  tables): who calls X from there does not name it.
+- The receiver of an open line has no type (`self._adapter.init_db()`, `obj.run()`): read the attribute's assignment to decide.
 
 ## Do this (each fixes a measured loss)
-- Answer from `impact` plus the `sites` checks: `impact` alone is a lower bound wherever `sites` has open lines.
 - Go to the depth the question asks for: two levels means level 2 as well.
 - Credit a call inside a nested function to the nested def.
 
 ## Before you answer (gate)
-- [ ] `sites` ran on X and on every level-1 caller.
-- [ ] Every open line was decided.
+- [ ] Every line that it left open was read and decided, and every possible user; "Whole" without a "but" leaves no line open.
+- [ ] Each line that proved to be a use has its def in the list, with that def's own users as far as the question goes.
 - [ ] Each item is the innermost def containing a call, ranked by level.

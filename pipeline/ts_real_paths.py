@@ -19,7 +19,7 @@ from pipeline.api_client_mapper import ASKED_ANEW, put_notes
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
 from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import SourceFiles, has_source, is_ts_path, source_files
+from pipeline.ts_file_walker import SourceFiles, has_source, is_ts, source_files
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
 
 if TYPE_CHECKING:
@@ -164,4 +164,4 @@ def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph,
 
 def _ts_nodes(graph: KnowledgeGraph) -> list[Node]:
     """The files and symbols of the TS/JS. An endpoint and a request in it have an id of their own."""
-    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and is_ts_path(n.file_path) and n.id.startswith(f"{n.file_path}:")]
+    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and is_ts(n) and n.id.startswith(f"{n.file_path}:")]

@@ -27,6 +27,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.globs import Glob, fixed_start, literal
+from pipeline.languages.of_file import is_written_in
 from pipeline.languages.ts_loads import with_endings
 from pipeline.test_paths import is_test_path
 
@@ -116,6 +117,11 @@ def _taken(item: Mapping[str, Any], exports: Collection[str]) -> set[str]:
     return {*exports} if item.get("whole") or any(name.startswith("*") for name in names) else names
 
 
+def is_module(node: Node) -> bool:
+    """Whether a file can be loaded by a path that is handed over."""
+    return is_written_in(node, "typescript", (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"))
+
+
 def _files(graph: KnowledgeGraph) -> dict[str, _File]:
     """The source files of TypeScript and JavaScript that are no tests."""
 
@@ -125,11 +131,7 @@ def _files(graph: KnowledgeGraph) -> dict[str, _File]:
     nodes = {n.id: n for n in graph.iter_nodes()}
     files: dict[str, _File] = {}
     for node in nodes.values():
-        if (
-            node.kind == NodeKind.FILE
-            and node.file_path.endswith((".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"))
-            and not is_test(node)
-        ):
+        if node.kind == NodeKind.FILE and is_module(node) and not is_test(node):
             files[node.file_path] = _File(takes={str(item["source"]) for item in _imports(node)})
     for node in nodes.values():
         marks = node.metadata or {}

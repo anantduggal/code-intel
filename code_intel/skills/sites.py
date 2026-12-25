@@ -20,15 +20,16 @@ import functools
 import json
 import os
 from collections import defaultdict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeType
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
+from code_intel.freshness.seen import Seen
 from code_intel.graph import Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
@@ -53,7 +54,7 @@ from code_intel.skills.source import (
 from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
-from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
+from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
@@ -289,6 +290,7 @@ def find_sites_of_each(
     mounts: Mounts = NO_MOUNTS,
     most: int | None = None,
     alike: Sequence[Sequence[str]] | None = None,
+    seen: Seen | None = None,
 ) -> list[Sites]:
     """`find_sites` of several symbols at the cost of little more than one: the graph is asked once for all of them, and each file is
     read and parsed once, one after the other, so that never more than one is held. ``most``: so many files are looked at for all,
@@ -307,7 +309,7 @@ def find_sites_of_each(
         )
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
     files = _Files(adapter, root, mounts)
-    holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names})
+    holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names}, seen)
     if most is not None:  # before a file is opened, as far as that is known
         _leave_out(each, holding, most)
     names = {name for q in each if not q.sites.too_many for name in q.sites.names}
@@ -319,6 +321,8 @@ def find_sites_of_each(
                 files_of[name].add(path)
         _leave_out(each, files_of, most)
     looked_for = [q for q in each if not q.sites.too_many]
+    if most is not None:  # who asks so wants the lines that no link explains
+        found = {path: by_name for path, by_name in found.items() if not _is_explained(by_name, looked_for)}
     for file, matches in files.each(found, {name for q in looked_for for name in q.sites.names}):
         for q in looked_for:
             if q.take(file, matches, q.sites.names) and follow_import_aliases and not aliases:
@@ -332,6 +336,18 @@ def find_sites_of_each(
                     q.note_imported_names(file, matches, names)
                 q.take(file, matches, q.other_names.get(file.path, ()))
     return [q.answer(files.indexed) for q in each]
+
+
+def _is_explained(by_name: Mapping[str, Collection[Match]], each: Iterable[_Question]) -> bool:
+    """Whether at each place of the names in a file stands a use with a link to the very symbol, or its definition: then there is nothing to
+    read in it. An import is no such use, for it can give the symbol another name there."""
+    return all(
+        ((m.path, m.line, m.col) in q.edges.used or (m.path, m.line) == (q.sites.target.file_path, q.sites.target.start_line))
+        and not any(one.asks_its_file and one.target.file_path == m.path for one in q.reach)
+        for q in each
+        for name in q.sites.names
+        for m in by_name.get(name, ())
+    )
 
 
 def _leave_out(each: list[_Question], files_of: Mapping[str, Collection[str]], most: int) -> None:
@@ -353,7 +369,7 @@ class _Files:
 
     def __init__(self, adapter: GraphStore, root: Path, mounts: Mounts) -> None:
         self._adapter, self._root = adapter, root
-        self.indexed = _graph_files(adapter, mounts)
+        self.indexed = adapter.once(("files of the graph", mounts), lambda: _graph_files(adapter, mounts))
 
     def search(self, names: Collection[str], where: Collection[str]) -> _Found:
         """The places of the names in the text of these files."""
@@ -467,6 +483,7 @@ class _Edges:
     #: (file, call line) -> the symbols it reaches, each with its columns
     at_line: dict[tuple[str, int], dict[str, set[int | None]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     at_word: dict[tuple[str, int, int], set[str]] = field(default_factory=lambda: defaultdict(set))  # the same by the column of the name
+    used: set[tuple[str, int, int]] = field(default_factory=set)  # those of them where a use of the target stands, imports left out
     #: caller id -> same-name symbol it calls -> the edge's recorded lines
     by_caller: dict[str, dict[str, set[int]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     into_target: dict[str, GraphOnly] = field(default_factory=dict)  # caller id -> its first edge into the target itself
@@ -508,6 +525,8 @@ class _Edges:
             self.at_line[(path, line)][callee].add(column)
             if column is not None:
                 self.at_word[(path, line, column)].add(callee)
+                if callee == self.target and user.via != EdgeType.IMPORTS:
+                    self.used.add((path, line, column))
         for line in lines if path else ():
             self.by_caller[caller][callee].add(line)
         if callee == self.target:
@@ -588,6 +607,7 @@ class _File:
     view: SourceView
     graph_spans: list[Span]  # the graph's defs in this file
     fields: Mapping[int, Collection[str]]  # the names of the fields that begin on a line, of those that are looked for
+    ending: str = ""  # also of a program without one, by its first line
 
     @classmethod
     def open(cls, root: Path, path: str, spans: list[Span], indexed: bool, fields: Mapping[int, Collection[str]]) -> _File:
@@ -595,7 +615,8 @@ class _File:
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
-        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans, fields)
+        view, ending = view_of(root, path, def_starts), suffix(as_file_says(root, path))
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, fields, ending)
 
     def classify(self, matches: list[Match], edges: _Edges, reach: Sequence[Reach]) -> tuple[list[Hit], dict[int, str]]:
         """One hit per (line, class), and by line the graph def around it (or ``file:<path>`` at module level): a code use there can stand for
@@ -636,7 +657,7 @@ class _File:
             use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
         if use.cls in _SHADOWABLE or (use.cls == "import" and edges.of_method):  # what the grammar can call text, or no method
             stands = self.view.stands(m)
-            if stands is Stands.IMPORT and edges.of_method and suffix(self.path) in THROUGH_ITS_OWNER:
+            if stands is Stands.IMPORT and edges.of_method and self.ending in THROUGH_ITS_OWNER:
                 stands = Stands.ALONE  # what an import brings in is no method there
             if stands not in (Stands.CODE, Stands.ALONE) or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)
