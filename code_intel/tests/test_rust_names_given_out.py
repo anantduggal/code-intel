@@ -46,6 +46,23 @@ pub mod join {
     pub fn join() -> u32 { crate::inside() + crate::mine() }
 }
 
+pub mod one {
+    pub mod two {
+        pub use super::*;
+        pub fn same() -> u32 { 3 }
+    }
+    pub mod same {}
+    pub use two::*;
+}
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod sys;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod sys;
+pub use sys::handle;
+
 pub mod left {
     pub use super::right::*;
     pub fn west() -> u32 { 1 }
@@ -56,6 +73,8 @@ pub mod right {
     pub fn east() -> u32 { crate::Sack::open(2).t }
 }
 """,
+    "shop-core/src/unix.rs": "pub fn handle() -> u32 { 1 }\n",
+    "shop-core/src/windows.rs": "pub fn handle() -> u32 { 2 }\n",
     "shop-core/src/hidden.rs": "pub fn shown() -> u32 { secret() }\nfn secret() -> u32 { 1 }\npub(crate) fn mine() -> u32 { 1 }\n",
     "shop-core/src/inner.rs": """pub trait Rated {
     fn rated(&self) -> u32;
@@ -112,6 +131,7 @@ OUTSIDE = {
     "shop_core::prelude::join": f"{LIB}:join.join:Function",  # a module has that name, too
     "shop_core::left::east": f"{LIB}:right.east:Function",  # each of the two gives out all of the other one
     "shop_core::right::west": f"{LIB}:left.west:Function",
+    "shop_core::one::same": f"{LIB}:one.two.same:Function",  # not the module of that name
     "shop_core::priced!": f"{INNER}:priced!:Function",
     "shop::Price::new": NEW,  # through two crates
     "shop::inner::total": TOTAL,
@@ -163,6 +183,11 @@ def test_a_path_through_a_name_that_is_given_out(shop: Path, path: str, found: s
     symbol = json.loads(by_command(shop, path)).get("symbol")
     assert symbol is not None and symbol["id"] == found
     assert f"**File:** {symbol['file_path']}:{symbol['start_line']}\n" in by_server(shop, path)
+
+
+def test_a_name_that_is_another_one_under_another_cfg_leads_to_each(shop: Path) -> None:
+    each = [f"shop-core/src/{system}.rs:handle:Function" for system in ("unix", "windows")]
+    assert all(one in told for one in each for told in (by_server(shop, "shop_core::handle"), by_command(shop, "shop_core::handle")))
 
 
 @pytest.mark.parametrize("path", REFUSED)

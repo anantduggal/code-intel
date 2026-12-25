@@ -3,7 +3,7 @@
 (``code_intel/mcp/given_out.py``), as the compiler does: ``axum::Router`` is defined in ``axum::routing``.
 
 It is kept on the node of the file that the module stands in, as ``{module: {name: [what stands there, with its whole path]}}``: once for what
-all may use, once for what only the same crate may (``pub(crate) use``). A crate that ``Cargo.toml`` renames is a name of its own, too.
+all may use, once for what only the same crate may (``pub(crate) use``). The path of a module ends in ``::``: a function can have the same one. A crate that ``Cargo.toml`` renames is a name of its own, too.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pipeline.languages.rust import _TYPE_KINDS, Crate, Module
 
 if TYPE_CHECKING:
     from code_intel.graph import KnowledgeGraph
-    from pipeline.languages.rust import Item, Resolver, _RepoState
+    from pipeline.languages.rust import Item, Resolver, Use, _RepoState
 
 #: (name, the namespace it is in: a module and a function can have one name) -> what stands there, with its whole path
 _Names = defaultdict[tuple[str, str], set[str]]
@@ -42,7 +42,9 @@ def note_names_given_out(graph: KnowledgeGraph, st: _RepoState, resolver: Resolv
             kept[m.file][IN_CRATE][m.qual] = only
     for root in resolver.root_of.values():
         libs = {name: resolver.extern(root, name) for name in root.crate.deps}
-        if named := {name: [lib[1].qual] for name, lib in sorted(libs.items()) if lib and lib[0] == "module" and lib[1].qual != name}:
+        if named := {
+            name: [f"{lib[1].qual}::"] for name, lib in sorted(libs.items()) if lib and lib[0] == "module" and lib[1].qual != name
+        }:
             kept[root.file][OTHER_CRATES][root.qual] = named
     for file, names in kept.items():
         node = graph.get_node(f"{file}:{file.rsplit('/', 1)[-1]}:File")
@@ -62,7 +64,9 @@ def _with_all_below(root: Module) -> Iterator[Module]:
     while todo:
         module = todo.pop()
         yield module
-        below = [m for m in module.children.values() if id(m) not in seen]  # a file can be two modules, by ``#[path]``
+        below = [
+            m for name in module.children for m in module.named(name) if id(m) not in seen
+        ]  # a file can be two modules, by ``#[path]``
         seen |= {id(m) for m in below}
         todo += below
 
@@ -93,20 +97,18 @@ def _given(
         hidden[id(m)] = {*own[id(m)]}
         for use in m.uses:
             if use.glob:
-                target = resolver.resolve(use.module, use.path, ns="type") if use.visible_from(there) else None
-                if target is not None and target[0] == "module" and id(target[1]) in own:
-                    other = of_other_crates is not None and target[1].crate is not m.crate
-                    globs[id(m)].append((of_other_crates if other else shown)[id(target[1])])
-                elif target is not None and target[0] == "item" and target[1].kind == "enum":
-                    for name in target[1].variants:
-                        variants[id(m)][name, "value"] |= {f"{path}::{name}" for path in _path_of(graph, target[1])}
+                for target in _targets(resolver, use, "type") if use.visible_from(there) else ():
+                    if target[0] == "module" and id(target[1]) in own:
+                        others = shown if of_other_crates is None or target[1].crate is m.crate else of_other_crates
+                        globs[id(m)].append(others[id(target[1])])
+                    elif target[0] == "item" and target[1].kind == "enum":
+                        for name in target[1].variants:
+                            variants[id(m)][name, "value"] |= {f"{path}::{name}" for path in _path_of(graph, target[1])}
                 continue
-            for space in ("type", "value", "macro"):
-                target = resolver.resolve(use.module, use.path, macro=space == "macro", ns="any" if space == "macro" else space)
-                for kind, path in _paths(graph, target):
-                    hidden[id(m)].add((use.name, kind))
-                    if use.name != "_" and use.visible_from(there) and path != f"{m.qual}::{use.name}":
-                        named[use.name, kind].add(path)
+            for kind, path in (found for target in _targets(resolver, use, "type", "value", "macro") for found in _paths(graph, target)):
+                hidden[id(m)].add((use.name, kind))
+                if use.name != "_" and use.visible_from(there) and path.removesuffix("::") != f"{m.qual}::{use.name}":
+                    named[use.name, kind].add(path)
         for key, paths in shown[id(m)].own.items():  # ``#[macro_export]`` puts a macro into the crate's first module
             if key[1] == "macro":
                 named[key] |= paths - {f"{m.qual}::{key[0]}!"}
@@ -126,6 +128,22 @@ def _given(
     return shown
 
 
+def _targets(resolver: Resolver, use: Use, *spaces: str) -> list[tuple]:
+    """What the path of a `use` is in each of these namespaces, and under each `cfg`."""
+    found: list[tuple] = []
+
+    def ask() -> None:
+        for space in spaces:
+            target = resolver.resolve(use.module, use.path, macro=space == "macro", ns="any" if space == "macro" else space)
+            if target is not None and not any(
+                target[0] == other[0] and target[1] is other[1] and target[2:] == other[2:] for other in found
+            ):
+                found.append(target)
+
+    resolver.with_each_choice(ask)
+    return found
+
+
 def _own(graph: KnowledgeGraph, m: Module, seen_from: Module | None) -> _Names:
     """What is written in the module itself, and seen from there; all of it for None."""
     names: _Names = defaultdict(set)
@@ -139,7 +157,7 @@ def _own(graph: KnowledgeGraph, m: Module, seen_from: Module | None) -> _Names:
                 names[written.rstrip("!"), _space(item)] |= _path_of(graph, item)
     for name, child in m.children.items():
         if seen_from is None or name in m.public_children or m.lets_see(m.child_scopes.get(name, ()), seen_from):
-            names[name, "type"].add(child.qual)
+            names[name, "type"].add(f"{child.qual}::")
     return names
 
 
@@ -152,12 +170,12 @@ def _path_of(graph: KnowledgeGraph, item: Item) -> set[str]:
     return {node.qualified_name} if node is not None and node.qualified_name else set()
 
 
-def _paths(graph: KnowledgeGraph, target: tuple | None) -> Iterator[tuple[str, str]]:
+def _paths(graph: KnowledgeGraph, target: tuple) -> Iterator[tuple[str, str]]:
     """The namespace and the whole path of what a `use` leads to; nothing for what is in none of the project's crates."""
-    if target is None or target[0] == "external":
+    if target[0] == "external":
         return
     if target[0] == "module":
-        yield "type", target[1].qual
+        yield "type", f"{target[1].qual}::"
     elif target[0] == "variant":
         yield from (("value", f"{path}::{target[2]}") for path in _path_of(graph, target[1]))
     else:

@@ -15,7 +15,7 @@ class Given(NamedTuple):
     module: list[str]  # the module that gives the name out, from its crate on; for the name that a crate has for another one: nothing
     crate: str  # whose it is
     in_crate: bool  # only code of that crate may use it
-    stands: list[str]  # the whole paths of what it is
+    stands: list[str]  # the whole paths of what it is; a module's ends in ``::``
 
 
 class Way(NamedTuple):
@@ -53,5 +53,6 @@ def standing_for(parts: list[Any], way: Way, given: dict[str, list[Given]]) -> I
             if one.in_crate and asks != one.crate:
                 continue
             for path in one.stands:
-                stands = path.split("::")
-                yield stands, parts[end:], Way(0, len(stands), asks)
+                if parts[end:] or not path.endswith("::"):  # of a module only what is in it is a symbol
+                    stands = path.removesuffix("::").split("::")
+                    yield stands, parts[end:], Way(0, len(stands), asks)

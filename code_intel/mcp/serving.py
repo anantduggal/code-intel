@@ -203,11 +203,9 @@ class ServingGraph:
     @functools.cached_property
     def given_out(self) -> dict[str, list[Given]]:
         """What the modules of Rust give out, by name; read once, when a path asks for it."""
-        import pyarrow.compute as pc
-
         metadata = self.columns[METADATA]
-        found = pc.and_(pc.equal(self.columns[_KIND], "File"), pc.match_substring(metadata, f'"{GIVES_OUT}"'))
-        return names_given_out([metadata[i].as_py() for i in pc.indices_nonzero(found).to_pylist()])
+        files = [metadata[i].as_py() or "" for i, kind in enumerate(self.columns[_KIND].to_pylist()) if kind == "File"]
+        return names_given_out([said for said in files if f'"{GIVES_OUT}"' in said])
 
     def _called(self, name: str) -> list[tuple[str, str]]:
         import pyarrow.compute as pc
