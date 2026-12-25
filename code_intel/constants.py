@@ -125,6 +125,8 @@ class EdgeType(_Stored):
 #: callers, no group and no dead code meets them. So such a symbol has no other edge: a field has no DEFINES edge from its class
 #: (its metadata ``owner`` names it). A further kind goes in here with its edges, and nowhere else.
 ASIDE_KINDS = frozenset({NodeKind.FIELD, NodeKind.VARIABLE})
+#: What can be run from where it was handed to; a type is only named there, and a constant is a value like any other.
+CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
 ASIDE_EDGES = (EdgeType.READS, EdgeType.WRITES)
 
 #: On a file of Rust: what its modules give out. In it, by module: the names for everybody, those for its own crate alone, and what the

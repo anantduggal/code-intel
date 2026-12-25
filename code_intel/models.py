@@ -1,7 +1,8 @@
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import ASIDE_KINDS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_KINDS, CAN_BE_RUN, EdgeType, NodeKind
 
 
 def is_nested_def(node_id: str, kind: str) -> bool:
@@ -60,6 +61,11 @@ def is_aside(node_id: str) -> bool:
     return node_id.rpartition(":")[2] in ASIDE_KINDS
 
 
+def can_be_run(node_id: str) -> bool:
+    """Whether it is the id of one of `CAN_BE_RUN`."""
+    return node_id.rpartition(":")[2] in CAN_BE_RUN
+
+
 def is_variable(node_id: str) -> bool:
     """Whether it is the id of a variable of a module."""
     return node_id.rpartition(":")[2] == NodeKind.VARIABLE
@@ -74,3 +80,12 @@ class Edge(metaclass=Sealed):
     type: EdgeType
     confidence: float = 1.0  # 0.0-1.0, defaults to 1.0
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+#: How Python writes that a function is read as an attribute (Built-in Functions, property; functools.cached_property), of any module.
+_PROPERTY_DECORATORS = frozenset({"property", "cached_property", "getter", "setter", "deleter"})
+
+
+def is_property(decorators: Iterable[str] | None) -> bool:
+    """``@property``, ``@cached_property``, or a property's getter, setter or deleter."""
+    return any(d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in _PROPERTY_DECORATORS for d in decorators or ())

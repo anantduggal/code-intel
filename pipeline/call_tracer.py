@@ -47,7 +47,7 @@ from code_intel.constants import (
     NodeKind,
 )
 from code_intel.graph import KnowledgeGraph, is_derived, outranks
-from code_intel.models import Edge, Node, is_nested_def
+from code_intel.models import Edge, Node, is_nested_def, is_property
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
 from pipeline.class_scope import class_in_scope, names_in_full
@@ -650,7 +650,6 @@ _MADE_UNLESS = "made_unless"
 #: [caller, class, [[x, line, argument count, place], ...]]. Override dispatch reads them on every build, for a subclass that
 #: comes later answers one.
 _OPEN_SELF_CALLS = "open_self_calls"
-_PROPERTY_DECORATORS = frozenset({"property", "cached_property", "getter", "setter", "deleter"})
 
 
 def _through_aliases(calls: list[RawCall], classes: _ClassResolver) -> Iterator[RawCall]:
@@ -818,10 +817,8 @@ def _on_class_object(call: RawCall, classes: _ClassResolver) -> bool:
 
 
 def _is_property(node: Node | None) -> bool:
-    """Whether *node* is read as an attribute: ``@property``, ``@cached_property`` (any module's), or a property's
-    getter, setter or deleter."""
-    decorators = (node.decorators or ()) if node is not None else ()
-    return any(d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in _PROPERTY_DECORATORS for d in decorators)
+    """Whether *node* is read as an attribute."""
+    return node is not None and is_property(node.decorators)
 
 
 def _keeps_what_is_set(prop: Node | None) -> bool:
@@ -6113,7 +6110,7 @@ class _ClassResolver:
             expr = _unparenthesized(each.named_children[0]) if each.type == "decorator" and each.named_children else None
             called = expr is not None and expr.type == "call"
             name = name_text(expr.child_by_field_name("function") if called else expr) if expr is not None else ""
-            if expr is None or name.rpartition(".")[2] in _PROPERTY_DECORATORS or not all(part.isidentifier() for part in name.split(".")):
+            if expr is None or is_property([name]) or not all(part.isidentifier() for part in name.split(".")):
                 continue
             if self.fixtures.makes_fixtures(fn.file_path, name):  # a test gets what the def gives, and calls nothing
                 continue

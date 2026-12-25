@@ -1115,7 +1115,7 @@ def _build_method_node(
     )
 
 
-_DECLARED = "alive_declared: its code is written elsewhere"
+DECLARED = "alive_declared: its code is written elsewhere"
 
 
 def declared_method(member: Any, source: bytes, owner: Node) -> Node:
@@ -1126,13 +1126,13 @@ def declared_method(member: Any, source: bytes, owner: Node) -> Node:
     assert node is not None and node.metadata is not None  # a field always has a name
     node.is_test = owner.is_test
     if _field_function(member) is None:
-        node.metadata["dead_code_root"] = _DECLARED
+        node.metadata["dead_code_root"] = DECLARED
     return node
 
 
 def is_declared(method: Node | None) -> bool:
     """Whether a Method node has no code of its own: one of an interface, or an abstract one."""
-    return method is not None and (method.metadata or {}).get("dead_code_root") == _DECLARED
+    return method is not None and (method.metadata or {}).get("dead_code_root") == DECLARED
 
 
 def _build_interface_node(

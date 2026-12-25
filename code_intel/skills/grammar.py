@@ -38,6 +38,46 @@ _FUNCTIONS = frozenset(
 #: What finds a local name by a string or hands all of them on (Python, Built-in Functions and Frame objects; ECMA-262, eval).
 _ALL_NAMES = re.compile(rb"\b(?:(?:locals|vars|dir|eval|exec)\s*\(|f_locals\b)")
 
+#: How the grammars name ``x.price`` where that can be a function. In Rust and Java ``x.price`` without a call is a field, and the function is
+#: ``X::price`` (Rust reference, Field access expressions; Java specification, 15.13).
+_LOOK_UP = frozenset({"attribute", "selector_expression", "member_expression", "scoped_identifier", "method_reference"})
+#: The same for a path that goes on behind the name, ``price::Table``: there it is a module or a type.
+_LOOK_INTO = _LOOK_UP | {"scoped_type_identifier", "subscript", "index_expression", "subscript_expression"}
+#: What gives the value of a part of it on, so that the place around it says what becomes of that.
+_GIVES_ON = frozenset(
+    {
+        *(
+            "parenthesized_expression",
+            "conditional_expression",
+            "boolean_operator",
+            "ternary_expression",
+            "expression_list",
+            "pattern_list",
+        ),
+        *("non_null_expression", "as_expression", "satisfies_expression"),
+    }
+)
+#: What only looks at a value, runs it, runs over it or throws it away: a comparison, a condition, a text, ``@price``.
+_ONLY_LOOKS = frozenset(
+    {
+        *("comparison_operator", "not_operator", "unary_operator", "binary_operator", "augmented_assignment", "interpolation"),  # Python
+        *("elif_clause", "assert_statement", "for_in_clause", "with_item", "raise_statement", "decorator"),
+        *("binary_expression", "augmented_assignment_expression", "update_expression", "template_substitution"),  # and TypeScript
+        *("inc_statement", "dec_statement", "range_clause", "expression_switch_statement", "expression_case"),  # Go
+        *(
+            "if_statement",
+            "while_statement",
+            "for_statement",
+            "for_in_statement",
+            "do_statement",
+            "expression_statement",
+            "switch_statement",
+        ),
+    }
+)
+#: What each function has that holds no function: Python, Data model, Callable types; ECMA-262, Function Instances.
+_SAYS_OF_A_FUNCTION = {"attribute": {"__name__", "__qualname__", "__doc__", "__module__"}, "member_expression": {"name", "length"}}
+
 
 class Stands(Enum):
     TEXT = "text"  # in a string or a comment, also one that began lines above
@@ -281,3 +321,63 @@ def _is_behind(source: bytes, node: Node) -> bool:
     while source[end - 1 : end].isspace():
         end -= 1
     return source.endswith((b".", b"::"), 0, end)
+
+
+def takes_the_member(node: Node | None) -> bool:
+    """Whether what is found under the name at this node, on something else, goes anywhere: ``Box(x.price)``, ``return x.price``, ``y = x.price``, and in
+    Python ``getattr(x, "price")`` in place of it (Built-in Functions). Not where it is called, set, compared or looked into. True where the
+    grammar does not know the place."""
+    if node is None:
+        return True
+    value = next((around for around in _up(node) if around.type in _LOOK_UP), None)
+    if value is not None and value.type == "attribute" and value.child_by_field_name("attribute") is None:
+        return False  # of Rust, ``#[price]``: that looks nothing up
+    if value is None or value.end_byte != node.end_byte:
+        value = _got_by_its_name(node)
+    while value is not None and (around := value.parent) is not None:
+        if around.type in _GIVES_ON or (
+            around.type == "binary_expression" and _word(around.child_by_field_name("operator")) in ("||", "&&", "??")
+        ):
+            value = around
+        elif around.type in ("assignment", "assignment_expression", "assignment_statement", "short_var_declaration"):
+            return around.child_by_field_name("left") != value
+        elif around.type == "unary_expression":
+            return _word(around.child_by_field_name("operator")) == "&"  # Go: whoever has the address reads it there
+        elif around.type in _LOOK_INTO:
+            return (
+                around.children[0] != value or _word(around.child_by_field_name("property")) == "bind"
+            )  # ECMA-262, Function.prototype.bind
+        else:
+            return around.type not in _ONLY_LOOKS and not is_called(value)
+    return False
+
+
+def only_looks_at_it(node: Node | None) -> bool:
+    """Whether the word of a function at this node, alone or behind what it belongs to, gives it to nobody: it is called, compared or decorates,
+    or what is looked up on it is set, ``Price.displayName = "x"``, or thrown away, ``price.cache_clear()``. False for every other place, for
+    there it can go on, also in what such a call gives: ``self.price = price.s(3)``."""
+    value = next((around for around in _up(node) if around.type in _LOOK_UP), None)
+    if value is None or node is None or value.end_byte != node.end_byte:
+        value = node
+    is_itself = True
+    while value is not None and (around := value.parent) is not None:
+        if around.type in ("attribute", "member_expression") and around.children[0] == value:
+            asked = around.child_by_field_name("property") or around.child_by_field_name("attribute")
+            if is_itself and _word(asked) in _SAYS_OF_A_FUNCTION[around.type]:
+                return True
+            is_itself = False
+        elif (is_called(value) and around.type != "generic_function") or around.child_by_field_name("constructor") == value:
+            if is_itself:
+                return True  # it runs, and what it gives is something else
+        elif around.type not in ("parenthesized_expression", "non_null_expression", "await", "await_expression"):
+            compares = around.type == "binary_expression" and _word(around.child_by_field_name("operator")) in _COMPARES
+            is_set = "assignment" in around.type and around.child_by_field_name("left") == value
+            return compares or is_set or around.type in ("comparison_operator", "decorator", "expression_statement")
+        value = around
+    return False
+
+
+def _got_by_its_name(node: Node) -> Node | None:
+    """Python: ``getattr(x, "price")``, of the text in it."""
+    call = next((around for around in _up(node) if around.type == "call"), None)
+    return call if call is not None and _word(call.child_by_field_name("function")) == "getattr" else None

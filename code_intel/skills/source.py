@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, AnyStr, NamedTuple, Protocol
 
 from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
-from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, stands_at
+from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, only_looks_at_it, stands_at, takes_the_member
 from pipeline.languages.of_file import as_file_says, as_text_says, is_python_text, suffix
 from pipeline.scan import leads_out
 from pipeline.ts_file_walker import _TS_EXTENSIONS
@@ -545,6 +545,14 @@ class SourceView(Protocol):
         """The function that alone can name the function defined on these lines (see `home_of`)."""
         ...
 
+    def takes_the_member(self, m: Match) -> bool:
+        """The line takes what it finds under the name on something else, and neither calls nor only looks at it: ``Box(x.price)``."""
+        ...
+
+    def only_looks_at_it(self, m: Match) -> bool:
+        """The line surely gives the function of the name to nobody: ``given is price`` (see `only_looks_at_it`)."""
+        ...
+
     @property
     def source(self) -> bytes:
         """The text of the file."""
@@ -644,6 +652,17 @@ class LineView:
         """TypeScript."""
         tree = _tree(self.source, self._extension) if self._extension in _TS_EXTENSIONS else None
         return home_of(tree, self.source, first, last, name) if tree is not None else None
+
+    def takes_the_member(self, m: Match) -> bool:
+        """By the file's grammar."""
+        return takes_the_member(self._node_at(m))
+
+    def only_looks_at_it(self, m: Match) -> bool:
+        """By the file's grammar."""
+        return only_looks_at_it(self._node_at(m))
+
+    def _node_at(self, m: Match) -> Node | None:
+        return node_at(self.source, self._extension, m.line, _line(m.text).byte_column(m.col), m.name)
 
     @functools.cached_property
     def _extension(self) -> str:
@@ -752,6 +771,14 @@ class PythonView:
     def home(self, first: int, last: int, name: str) -> Home | None:
         """Of a function in a function, as `home_of` has it."""
         return home_of(self.root, self.source, first, last, name)
+
+    def takes_the_member(self, m: Match) -> bool:
+        """``x.price``, and ``getattr(x, "price")``."""
+        return takes_the_member(next(self._around(m), None))
+
+    def only_looks_at_it(self, m: Match) -> bool:
+        """``price.cache_clear()``."""
+        return only_looks_at_it(next(self._around(m), None))
 
     def local(self, m: Match) -> bool:
         """The use at the match is local by Python's scoping rule (see `SourceView.local`). What a name is in a statement of the file is
