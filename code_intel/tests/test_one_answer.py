@@ -315,6 +315,30 @@ def test_impact_is_whole_only_where_every_line_of_code_is_explained(
     assert json.loads(_printed(repo.path, "impact", asked[0], "--json"))["whole"]
 
 
+def test_a_file_outside_the_graph_that_names_it_and_cannot_use_it_is_the_reason_why_the_answer_is_not_whole(tmp_path: Path) -> None:
+    """It said neither that nobody is missing nor what to read, and the agent began to search."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("cart.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n")
+    repo.write("made/night.py", "")
+    repo.commit("shop")
+    made = CliRunner().invoke(
+        cli, ["build", "--repo", str(repo.path), "--db", str(repo.path / ".code-intel" / "graph.db"), "--exclude", "made/"]
+    )
+    assert made.exit_code == 0, made.output
+    why = "1 file outside the graph with one of these names, but in no line that can use it: `made/night.py`."
+    for text in ("# runs price once a night\ndef night():\n    return 0\n", "import shop.price\n"):  # a comment, and a module of that name
+        repo.write("made/night.py", text)
+        said, printed = _told(repo.path, "cart.py:price:Function", "impact"), _printed(repo.path, "impact", "cart.py:price:Function")
+        assert why in said and why in printed and "Whole" not in said + printed
+        said = _told(repo.path, "cart.py:total:Function", "impact")  # nobody calls it, and nothing names it
+        assert "No line of code, settings or scripts in the project names it, but for imports." in said and "grep" not in said
+    repo.write("made/night.py", "# total\nfrom cart import price\n\n\ndef night():\n    return price()\n")
+    said = _told(repo.path, "cart.py:total:Function", "impact")
+    assert why in said and "no callers found" in said and "grep" not in said
+    said = _told(repo.path, "cart.py:price:Function", "impact")  # a file that is to be read for one name is not told for another
+    assert "`price`: made/night.py: 2, 6" in said and "outside the graph" not in said
+
+
 def test_a_route_and_an_event_are_named_as_they_are_written(tmp_path: Path) -> None:
     """Their functions have no name, and their ids only a turn, ``app.get#1``."""
     repo = Repo(tmp_path / "repo")
@@ -380,6 +404,10 @@ def test_impact_names_what_it_did_not_look_at_and_is_not_whole(tmp_path: Path, m
     monkeypatch.setattr(unexplained, limit, 1)
     said = _told(repo.path, "price", "impact")
     assert "\nNot looked at for lines without a link: `total`, `pay`. `callers` has them for each." in said and "Whole" not in said
+    monkeypatch.setattr(unexplained, "_ROOM_OF_NAMES", 9)
+    assert "without a link: `total` and 1 more (`code-intel impact --json` has them all). `callers` has" in _told(
+        repo.path, "price", "impact"
+    )
 
 
 def test_the_names_whose_lines_have_no_room_are_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

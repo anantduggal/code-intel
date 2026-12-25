@@ -1,6 +1,6 @@
 ---
 name: code-intel-call-sites
-description: Finds every caller or use of a function, method or class (who calls X, all call sites, usages). Use before renaming X or changing its signature, and whenever an answer lists callers.
+description: Finds every caller or use of a function, method or class (who calls X, all call sites, usages). Use before renaming X or changing its signature. Not for the names in an answer of `impact`, which has followed them as deep as asked.
 ---
 
 # Every call site of a symbol: graph ∪ grep, reconciled

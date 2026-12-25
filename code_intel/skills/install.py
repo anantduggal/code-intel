@@ -179,10 +179,10 @@ ISSUE_LINE = (
 )
 #: Behind each procedure.
 RULES = (
-    "Rules: (1) Call a caller list complete only on `Open: 0` from `code-intel sites`, or once every open line is "
-    "decided. (2) Credit a call inside a nested function to that function. (3) Find literal text (messages, keys) "
-    "with Grep. (4) When graph, grep and source disagree, the source wins: say so. (5) Run commands that do not "
-    "depend on each other in one message."
+    "Rules: (1) A caller list is complete when it says so (`Whole`, or `Open: 0` from `code-intel sites`), or once every line it "
+    "leaves open is decided. Never look up the names in an answer of `impact` again: it has followed them as deep as you asked; run only a command that it gives itself. (2) "
+    "Credit a call inside a nested function to that function. (3) Find literal text (messages, keys) with Grep. (4) When graph, grep "
+    "and source disagree, the source wins: say so. (5) Run commands that do not depend on each other in one message."
 )
 
 
