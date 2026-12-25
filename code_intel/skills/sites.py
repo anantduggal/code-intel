@@ -20,7 +20,7 @@ import functools
 import json
 import operator
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -708,8 +708,10 @@ class _File:
                 stands = Stands.ALONE  # what an import brings in is no method there
             if stands not in (Stands.CODE, Stands.ALONE) or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)
-        if use.cls in _SHADOWABLE and edges.target and (owners := self.owners.get(m.line)) and is_bare(m):
-            # ``func (s *Shelf) Put()``, ``next *Node`` in Node: the graph knows whose method or field it is, and the type can name itself so
+        owners = [i for i in self.owners.get(m.line, ()) if short_name(i).rsplit(".", 1)[-1] == m.name]
+        if use.cls in _SHADOWABLE and edges.target and owners and is_bare(m):
+            # ``func (s *Shelf) Put()``, ``next *Node`` in Node: the graph knows whose method or field it is, and the type can name itself so.
+            # ``first: Twig`` in Bough is no such line.
             its = any(one.target.id in owners for one in reach)
             use = _Use("itself") if its else _Use("calls-other", min(owners), AT_LINE)
         if edges.target and use.cls in ("import", "name-string") and all(one.is_no_module for one in reach) and self.view.names_a_module(m):
@@ -806,10 +808,19 @@ def _fields_of_a_name(adapter: GraphStore, names: Collection[str]) -> dict[str, 
 
 
 def _owners_of_members(adapter: GraphStore, names: Collection[str]) -> dict[str, dict[int, set[str]]]:
-    """By file and line, the types of these names of which a method or a field begins there. In Go a method can be in another file than its type."""
+    """By file and line, the types of these names of which a method or a field begins there.
+
+    In Go a method can be in another file than its type, and a type can be declared once for each system. The graph has the method at one of
+    these alone, so of a method in the file of none of them nobody knows whose it is."""
     given = {"names": sorted(names), "types": [kind.value for kind in _TYPES]}
     of_the_names = f"a.name {among('names')} AND a.kind {among('types')}"
-    methods = adapter.query(f"SELECT b.file_path, b.start_line, a.id FROM {LINKS} WHERE {of_the_names} AND r.type = 'DEFINES'", given)
+    declared = Counter(
+        (name, os.path.dirname(path)) for name, path in adapter.query(f"SELECT name, file_path FROM CodeNode a WHERE {of_the_names}", given)
+    )
+    linked = adapter.query(
+        f"SELECT b.file_path, b.start_line, a.id, a.file_path, a.name FROM {LINKS} WHERE {of_the_names} AND r.type = 'DEFINES'", given
+    )
+    methods = [(path, line, owner) for path, line, owner, its, name in linked if path == its or declared[name, os.path.dirname(its)] == 1]
     fields = adapter.query(  # no link leads to a field, it says itself whose it is
         "SELECT b.file_path, b.start_line, a.id FROM CodeNode a JOIN CodeNode b ON b.file_path = a.file_path "
         f"WHERE {of_the_names} AND b.kind = 'Field' AND json_extract(b.metadata, '$.owner') = a.id",
