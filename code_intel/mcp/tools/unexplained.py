@@ -15,6 +15,7 @@ from code_intel.mcp.tools.asked_by_text import Asked
 from code_intel.mcp.tools.callers import open_lines
 from code_intel.mcp.tools.impact import _seed_members
 from code_intel.mcp.tools.users import users_of
+from pipeline.doc_paths import is_docs
 
 #: What a whole answer says of the text, for the tool and the command.
 NO_OTHER_LINE = "no other line of code{} names one of these, but for imports in these files"
@@ -24,6 +25,8 @@ OF_SETTINGS = ", settings or scripts"
 _MOST_SYMBOLS, _MOST_FILES = 100, 200
 #: The characters for the lines found, of one name and of all, and for the names and files that have no line here.
 _ROOM_OF_A_NAME, _ROOM_OPEN, _ROOM_OF_NAMES = 400, 3_000, 1_500
+#: The forms by which a line only has a word, :func:`code_intel.skills.beside.by_form`.
+_AS_WHAT = "as a command of its own, a key, in a comment, or as a part of a path, an option or a longer word"
 #: How many routes and events are told for which no line was found.
 _NOT_FOUND = 8
 
@@ -38,7 +41,7 @@ class Unexplained(NamedTuple):
     not_looked_at: list[str]  # the names of the symbols that are too many
     not_in_the_graph: list[str]  # the files that the graph does not have, and that name one in no line that can use it: in a comment
     asked_by_text: dict[str, Asked]  # of each function without a name, that of a route or an event, the lines with its text
-    only_have_its_name: dict[str, int]  # by name of the symbol: how many lines beside the code have it as a command, a key or in a sentence
+    only_have_its_name: dict[str, int]  # by name of the symbol: how many lines beside the code only have the word, by its form
     only_have_a_users_name: dict[str, int]  # the same for the names of its users
     whole: bool  # of those with a name nothing was left out, and there is no such line: all their users are here, though some can be only possible
 
@@ -61,21 +64,21 @@ class Unexplained(NamedTuple):
         return told + self._by_text() + self._only_the_word()
 
     def _only_the_word(self) -> list[str]:
-        """Such a line gives the symbol nothing and takes nothing from it: it counts where the name itself changes, or goes."""
+        """By its form such a line does not run the symbol: it counts where the name itself changes, or goes."""
         its, theirs = self.only_have_its_name, self.only_have_a_users_name
         told = list[str]()
         if its:
             of = f"`{next(iter(its))}`" if len(its) == 1 else f"one of these ({_counts(its)})"
-            as_what = f"ha{'s' if sum(its.values()) == 1 else 've'} the word as a command, a key, a path or in a sentence"
+            as_what = f"ha{'s' if sum(its.values()) == 1 else 've'} the word {_AS_WHAT}"
+            named = sum(not is_docs(path) for name in its for path, _ in self.lines_beside_the_code.get(name, ()))
+            there = sum(its.values()) + named  # the command lists the named ones, too
             shown = " and ".join(f"`code-intel sites --name {name} --beside`" for name in [*its][:_NOT_FOUND])
             told.append(
                 f"\nBefore you rename or delete {of}: {counted(sum(its.values()), 'more line')} in settings and scripts {as_what}, "
-                f"{shown} show{'s' if len(its) == 1 else ''} them."
+                f"{shown} show{'s' if len(its) == 1 else ''} {f'all {there} there' if named else 'them'}."
             )
         if theirs:
-            told.append(
-                f"\nThe names of users in this list stand there so, too, in {counted(sum(theirs.values()), 'line')}: {_counts(theirs)}."
-            )
+            told.append(f"\nThe same for the names of its users: {_counts(theirs)}.")
         return told
 
     def _by_text(self) -> list[str]:

@@ -1,8 +1,8 @@
 """Which places in files that the graph does not read may use a symbol: settings, scripts, pages, and programs in other languages.
 
-Most lines there that have the word mean something else: the shell's ``set -e``, the key ``test:``, a sentence. What tells is how the word
-stands on the line. A line is one that may use the symbol unless its form shows another meaning: who runs a function by its name from a script,
-``nox -s lint``, ``gulp styles``, has a form of its own for it, and nobody knows them all.
+Many lines there that have the word mean something else: the shell's ``set -e``, the key ``test:``, a path. What tells is how the word stands
+on the line. A line is one that may use the symbol unless its form shows another meaning: who runs a function by its name from a script,
+``nox -s lint``, ``gulp styles``, has a form of its own for it, and nobody knows them all. So a sentence is told as well: it has no form.
 """
 
 from __future__ import annotations
@@ -25,9 +25,8 @@ _BY_NAME_ALONE = frozenset(
     | {".rb", ".php", ".lua", ".cs", ".vb", ".fs", ".dart", ".zig", ".nim", ".cu", ".y", ".l", ".sql", ".graphql"}
 )
 _ASSEMBLER = frozenset({".s", ".S", ".asm"})  # it reaches also what no other file outside a Go package can
-#: Where a line that is one word is a command, and elsewhere a value: scripts, files without an ending, Makefile or a hook of git, and YAML,
-#: where a value follows ``key:`` or ``-``, and such a line belongs to a text of several, mostly a script: ``done``.
-_OF_COMMANDS = frozenset({"", ".sh", ".bash", ".zsh", ".ksh", ".fish", ".bat", ".cmd", ".ps1", ".mk", ".cmake", ".yml", ".yaml"})
+#: Whether each line is a command: in scripts, files without an ending, Makefile or a hook of git, and in YAML, below ``run: |``.
+_LINES = frozenset(("", ".sh", ".bash", ".zsh", ".ksh", ".fish", ".bat", ".cmd", ".ps1", ".mk", ".yml", ".yaml"))
 
 #: What stands before a word that is all of a value: ``x: name``, ``x = "name"``, ``- name``, ``[a, name``, a line with one text, and
 #: ``"$ref": "#/$defs/name"``. With its quote.
@@ -43,29 +42,26 @@ _SECTION = re.compile(r"\s*\[+[^\[\]]*\]+\s*(?:#.*)?")
 #: In XML and its kin, whatever the file is called: the name of an element, and all of its text, ``<hook>name</hook>``. An attribute is a key.
 _ELEMENT = re.compile(r"(?<!<)</?(?:[\w.-]+:)?$"), re.compile(r"[\s/>]|$")
 _TEXT = (re.compile(r"<[^<]*>\s*$"), re.compile(r"\s*(?:<|$)")), (re.compile(r"(?:^|>)\s*$"), re.compile(r"\s*</"))
-#: The first word of a command: of the line, behind the five times of a crontab, behind ``&&``, ``|`` or ``$(``, and behind what runs one.
+#: What a command begins behind, beside the beginning of a line: a prompt, the five times of a crontab, ``&&``, ``;``, a pipe, ``$(``, and the
+#: keys and words by which the settings of a workflow, of containers and of a Dockerfile give one.
 _COMMAND_BEFORE = re.compile(
-    r"(?:^\s*(?:[@$-]\s*)?|^\s*(?:[\d*/,-]+\s+){5}|(?:&&|[|;(`])\s*|\b(?:run|exec|script|command|entrypoint|npx|uvx|RUN|CMD):?\s+)$"
+    r"(?:^\s*\$\s+|^\s*(?:[\d*/,-]+\s+){5}|(?:&&|[|;])\s+|\$\(\s*|^\s*(?:-\s+)?(?:run|script|command|entrypoint):\s+|^\s*(?:RUN|CMD|ENTRYPOINT)\s+)$"
 )
+_DEFINED = re.compile(r"\(\s*\)\s*\{")  # ``pay() {``, a function of the shell
+_LIST_IS_OPEN = re.compile(r"=\([^()]*$")
+_TEXT_IS_OPEN = re.compile(r"""(?<!<)<<-?\s*["']?(\w+)""")
+_LITERAL = re.compile(r"(?:^|\s)\|[-+\d]*\s*(?:#.*)?$")  # of YAML: below it each line is one
 
-#: A part of a longer word or of an option, ``pre-commit``, ``--release``; and what belongs to something else by the word before it,
-#: ``matrix.version``, ``other:pay``: that can be a method or a field, for an object has any name.
-_PART_OF_A_WORD = re.compile(r"(?:\w-|(?<![\w-])--?)$"), re.compile(r"-\w")
-_OF_ANOTHER = re.compile(r"[\w)\]}][.:]{1,2}$")
+_PART_OF_A_WORD = re.compile(r"(?:\w-|(?<![\w-])--?)$"), re.compile(r"-\w")  # or of an option: ``pre-commit``, ``--release``
+_WRITTEN = re.compile(r"(?:^|\s)[\d&]?>{1,2}\s*$")
 _COMMENT_BEFORE = re.compile(r"(?:^|\s)(?:\#|//|/\*)|^\s*;|<!--")
-#: What a sentence can begin behind: the mark of a list, and a key.
-_LEADS_IN = re.compile(r"^\s*(?:[-*]\s+)?(?:[\"']?[\w.$-]+[\"']?\s*(?::\s|=(?!=)))?\s*")
-_RUNS = re.compile(r"\b(?:run|script|command|cmd|exec|entrypoint|args|RUN|CMD|ENTRYPOINT)\b[\"']?\s*[:=]?\s*[|>]?-?\s*[\"']?$")
-#: An option, a path, a variable, one command behind another: no sentence has these.
-_OF_A_COMMAND = re.compile(r"(?:^|\s)(?:--?\w|\.{0,2}/\w|\$|\w+=)|&&|\|\||\$[({]")
 _AROUND = 400  # characters on each side of a word by which its form is told
-_ENDS_A_PART = re.compile(r"[\w)\"'][.,!?:;…](?:\s|$)")
 
 _ELEMENTS = frozenset({NodeKind.FIELD, NodeKind.CLASS, NodeKind.COMPONENT})  # what an element can be: ``<rate>4</rate>``, ``<Cart/>``
 
 
 class Home(NamedTuple):
-    """Where a symbol is defined, in the words by which others call that: its file, its folder and its class."""
+    """Where a symbol is defined, in the words by which others call that: its file, its folders and its class."""
 
     words: frozenset[str]
     in_go: bool  # where only its own package reaches a small name. The linker sets a variable of any name: ``-X main.version=1``
@@ -74,7 +70,7 @@ class Home(NamedTuple):
     @classmethod
     def of(cls, path: str, qualified: str, kind: str) -> Home:
         at = PurePosixPath(path)
-        around = {at.name.split(".")[0], at.parent.name, *qualified.split(".")[:-1]}
+        around = {at.name.split(".")[0], *at.parent.parts, *qualified.split(".")[:-1]}
         return cls(frozenset(around - {"", "src", "__init__"}), at.suffix == ".go" and kind != NodeKind.CONSTANT, kind)
 
 
@@ -104,14 +100,13 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
             may_be = any(home.kind in _ELEMENTS for home in reached)
         elif before.endswith("/") and after[:1] in ("/", ".", "@"):  # a folder or a file of the name, an action of a workflow
             may_be = False
-        elif _names_all_of_a_value(m.name, before, after) or (ending not in _OF_COMMANDS and not (before + after).strip()):
+        elif _names_all_of_a_value(m.name, before, after):
             may_be = True
-        elif _COMMAND_BEFORE.search(before) and not (after.startswith("(") and ending not in _OF_COMMANDS):
+        elif _begins_a_command(m, before, after, ending):
             commands.append(place)
             continue
         else:
-            belongs = any(home.kind in (NodeKind.METHOD, NodeKind.FIELD) for home in reached)
-            may_be = behind_home or after.startswith("(") or not _means_another(m, before, after, ending, belongs)
+            may_be = behind_home or after.startswith("(") or not _means_another(m, before, after)
         (uses if may_be else others).append(place)
     (uses if is_ours else others).extend(commands)
     return uses, others
@@ -125,34 +120,45 @@ def _near(m: Match) -> Match:
     cut = ("…" if first else "") + (
         '"' if first and is_in_a_text(m.text, first) else ""
     )  # no beginning of a line, and the text that is open
-    return m.__class__(m.path, m.line, m.col - first + len(cut), cut + m.text[first : m.col + len(m.name) + _AROUND], m.name)
+    return m.__class__(m.path, m.line, m.col - first + len(cut), cut + m.text[first : m.col + len(m.name) + _AROUND], m.name, m.above)
 
 
-def _means_another(m: Match, before: str, after: str, ending: str, belongs: bool) -> bool:
-    """Whether the form shows that the word is no name of a function here. ``belongs``: it can be a member of an object."""
-    if before.endswith("/") or before.rstrip().endswith(">") or _PART_OF_A_WORD[0].search(before) or _PART_OF_A_WORD[1].match(after):
-        return True  # an address, a file that is written, another word
-    if (_OF_ANOTHER.search(before) and not belongs) or (m.name.lower() in _NO_TEXT and _VALUE_BEFORE.search(before)):
+def _means_another(m: Match, before: str, after: str) -> bool:
+    """Whether the form shows that the word is no name of a function here: an address, a file that is written, a part of another word, a value
+    that is no text, a comment."""
+    if before.endswith("/") or _WRITTEN.search(before) or _PART_OF_A_WORD[0].search(before) or _PART_OF_A_WORD[1].match(after):
         return True
-    return _COMMENT_BEFORE.search(before) is not None or _is_in_a_sentence(m, before, ending)
+    if m.name.lower() in _NO_TEXT and _VALUE_BEFORE.search(before):
+        return True
+    return any(not (is_in_a_text(m.text, mark.end()) or before.count("'", 0, mark.end()) % 2) for mark in _COMMENT_BEFORE.finditer(before))
 
 
-def _is_in_a_sentence(m: Match, before: str, ending: str) -> bool:
-    """A sentence has several words, and begins with a large letter, has a comma or a full stop, or is long. Outside of quotes a script has
-    commands, and so has what follows ``run:``."""
-    quote = next((q for q in "\"'`" if (at := before.rfind(q)) != -1 and before.count(q) % 2 and not before[at - 1 : at].isalnum()), "")
-    lead = _LEADS_IN.match(m.text)
-    begin = before.rfind(quote) + 1 if quote else lead.end() if lead is not None else 0
-    if ">" in before[begin:] and "<" in before:  # the text of an element
-        begin = before.rfind(">") + 1
-    if (not quote and ending in _OF_COMMANDS and ending not in (".yml", ".yaml")) or _RUNS.search(m.text[:begin]):
-        return False
-    end = m.text.find(quote, m.col) if quote else m.text.find("<", m.col)
-    said = m.text[begin : end if end != -1 else len(m.text)].strip()
-    words = said.split()
-    if len(words) < 2 or _OF_A_COMMAND.search(said):
-        return False
-    return said[0].isupper() or (len(words) > 2 and _ENDS_A_PART.search(said) is not None) or len(words) > 3
+def _begins_a_command(m: Match, before: str, after: str, ending: str) -> bool:
+    """Whether the word is the first one of a command of the shell, ``pay --now``, ``cd till && pay``, and not a call, ``pay()``."""
+    if (
+        (after.startswith("(") and not _DEFINED.match(after))
+        or before.rfind("{{") > before.rfind("}}")
+        or before.rfind("{%") > before.rfind("%}")
+    ):
+        return False  # in a template "|" is no pipe
+    if before.strip() in ("", "@") and ending in _LINES:
+        return not _goes_on(m, ending)
+    return _COMMAND_BEFORE.search(before) is not None
+
+
+def _goes_on(m: Match, ending: str) -> bool:
+    """Whether the line belongs to what stands above it, so that its first word is one like the others: behind a backslash, in a list
+    ``JOBS=(``, in a text for another program, ``<<EOF``, and in YAML where the lines are one: everywhere but below ``|``."""
+    above = m.above.removesuffix("\n").removesuffix("\r")
+    if above.endswith(("\\", "^", "`")) or _LIST_IS_OPEN.search(above):
+        return True
+    if any(re.search(rf"^\s*{text[1]}\s*$", above[text.end() :], re.M) is None for text in _TEXT_IS_OPEN.finditer(above)):
+        return True
+    indent, literal = m.col, ending not in (".yml", ".yaml")
+    for line in reversed(above.split("\n")) if not literal else ():
+        if line.strip() and (at := len(line) - len(line.lstrip())) < indent:
+            indent, literal = at, literal or _LITERAL.search(line) is not None
+    return not literal
 
 
 def _stands_between(before: str, after: str, form: tuple[re.Pattern[str], re.Pattern[str]]) -> bool:
