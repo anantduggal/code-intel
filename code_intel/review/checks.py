@@ -769,7 +769,7 @@ def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
     a, b = (1, len(lines)) if src.kind == NodeKind.FILE else span(src)
     rx = _word(name)
     for i in range(max(a, 1), min(b, len(lines)) + 1):
-        if rx.search(lines[i - 1]):
+        if rx.search(_without_a_path(lines[i - 1])):
             return i
     return None
 
@@ -1170,6 +1170,14 @@ def _defined_in(ix: Index, n: Node, kinds: Iterable[NodeKind] = (NodeKind.CLASS,
 _DEFINED = re.compile(r"^(?:(?:function|def|class)\s+|func\s+(?:\([^)]*\)\s*)?)[\w$]+")
 
 
+#: The path of another file in a line that takes something from it: ``from './Card'``, ``import('./Card')``, ``require("./Card")``.
+_FROM_A_PATH = re.compile(r"""\b(from|import|require)\b(\s*\(?\s*)(['"])[^'"]*\3""")
+
+
+def _without_a_path(line: str) -> str:
+    return _FROM_A_PATH.sub(r"\1\2", line)
+
+
 def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
     """Lines where *name* is used as code: called, read as an attribute, or imported (not defined, not in a string
     or comment). Python is tokenized; other languages use a line regex that skips comment lines."""
@@ -1205,7 +1213,8 @@ def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
         s = text.lstrip()
         if s.startswith(("//", "#", "*", "/*")):  # comments
             continue
-        if rx.search(_DEFINED.sub("", s)):  # what a line defines is no use, what stands behind it can be one
+        # what a line defines is no use, what stands behind it can be one; nor is the name of a file, which often is that of what it holds
+        if rx.search(_without_a_path(_DEFINED.sub("", s))):
             hits.append(i)
     return hits
 

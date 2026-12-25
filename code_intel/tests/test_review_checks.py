@@ -1916,6 +1916,21 @@ def test_a_removed_class_still_used_is_one_finding_on_the_class(git_repo):
     assert [f.symbol for f in _by_rule(report, "removed-still-referenced")] == ["tz/utc.py:UTC:Class"]
 
 
+def test_the_name_of_a_file_in_an_import_is_no_use_of_the_function_with_that_name(git_repo):
+    """``Card`` goes from Card.ts. Who takes something else from there, or from a file with that name in its own, uses nothing of it."""
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    size = "export const size = 1\n"
+    repo.write("src/Card.ts", size + "export function Card(n: number) { return n }\n")
+    repo.write("src/Tile.Card.ts", "export const tile = 1\n")
+    use = "import { size } from './Card'\nimport * as all from './Card'\nimport { tile } from './Tile.Card'\nexport const far = import('./Card')\n"
+    repo.write("src/use.ts", use + "import { Card } from './Card'\nexport const one = Card(size + tile)\nexport const two = all.Card(2)\n")
+    repo.commit("start")
+    repo.write("src/Card.ts", size)
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert sorted(e.line or 0 for f in findings for e in f.evidence) == [5, 6, 7]
+
+
 def test_a_new_unreached_class_is_one_dead_code_finding_with_its_methods(shop):
     _change(shop, "shop/orders.py", "def refund(items):",
             "class _Ledger:\n    def send(self, x):\n        return x\n\n    def receive(self):\n        return 1\n\n\n"
