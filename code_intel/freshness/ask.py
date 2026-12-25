@@ -73,6 +73,10 @@ class UpdateFailed(RuntimeError):
     """The graph that a question needs cannot be built, for the reason that this holds."""
 
 
+def is_gone(graph: Path) -> UpdateFailed:
+    return UpdateFailed(f"the graph {graph} is not there any more, or says nothing of how it was built. Build it again as it was built.")
+
+
 def from_the_code_as_it_is(command: Callable[P, R]) -> Callable[P, R]:
     """Decorator for the function of a click command with ``--db``: it gets the database file of a graph that is up to date,
     in the folder of one revision, so all that it reads there is of the same moment."""
@@ -100,6 +104,7 @@ def up_to_date(
     apart: bool = False,
     tell: Tell = _on_stderr,
     saw: Saw = lambda seen: None,
+    first: bool = True,
 ) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
@@ -110,9 +115,12 @@ def up_to_date(
     the user's own, as nobody asked for one in the project. So does a graph that nothing may be written beside.
     ``apart``: an update runs in a process of its own, for a server, which holds the graph open and lives on. ``tell`` gets a line
     for who asks when a changed file is not in the graph (:func:`~code_intel.freshness.current.waited_for`). ``saw`` gets what the look at
-    the disk found where nothing moved, so that the question need not look again.
+    the disk found where nothing moved, so that the question need not look again. ``first``: whether a project may get its first graph.
+    That one knows of no option of a graph that was there, so it would have what this left out.
     """
     db = Path(db).absolute()
+    if not first and not resolve_graph(db).is_file():
+        raise is_gone(db)
     if state_dir_of(db) != state_of(db):
         return _in_this_version(db)
     if _nothing_moved(db, repo, tell, saw):
@@ -124,7 +132,7 @@ def up_to_date(
     from code_intel.freshness.current import git_answers, matching_revision
     from pipeline.git_head import worktree_status
 
-    root, options = _origin(db, repo)
+    root, options = _origin(db, repo, first)
     there = resolve_graph(db).exists()
     status = worktree_status(root) if root is not None else None
     if root is None or (there and not git_answers(status, root, *_given(options))):
@@ -257,14 +265,16 @@ def leaving_a_note(db: Path, root: Path, options: BuildOptions) -> Iterator[None
             _note(look, store, made, root, options, root, _cannot_be_read(made, root, options))
 
 
-def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:
-    """The project on this machine that the graph is of, or would be of, and what it is built with. ``repo`` as above."""
+def _origin(db: Path, repo: str | Path | None, first: bool = True) -> tuple[Path | None, BuildOptions]:
+    """The project on this machine that the graph is of, or would be of, and what it is built with. ``repo`` and ``first`` as above."""
     from code_intel.freshness.options import BuildOptions, project_of
     from pipeline.fingerprint import BuildManifest
 
     for graph in RevisionStore(state_of(db)).reuse_order() or [graph_dir(db)]:  # a kept one says it for one that is torn
         if BuildManifest.load(graph) is not None:
             return project_of(graph / DATABASE, repo), BuildOptions.of(graph)
+    if not first:
+        raise is_gone(db)
     return project_of(db, repo), BuildOptions()
 
 

@@ -30,9 +30,9 @@ from typing import Protocol
 import click
 
 from code_intel.db import GraphStore
-from code_intel.freshness.ask import Saw, Tell, UpdateFailed, up_to_date
+from code_intel.freshness.ask import Saw, Tell, UpdateFailed, is_gone, up_to_date
 from code_intel.freshness.options import BuildOptions
-from code_intel.freshness.revisions import DATABASE, RevisionStore, graph_dir, resolve_graph, state_dir_of
+from code_intel.freshness.revisions import DATABASE, RevisionStore, graph_dir, resolve_graph
 from code_intel.freshness.unreadable import last_text, not_readable_now, place
 from code_intel.repo_config import CONFIG_FILENAME, find_config
 from code_intel.repo_top import git_env, top_of
@@ -110,14 +110,17 @@ def for_others(
     frontend: Path | None = None,
     asked: BuildOptions | None = None,
     search: bool = False,
+    named: str | Path | None = None,
 ) -> Iterator[Handed]:
     """The *repo* and the graph at *db* for a command that hands on *what*: themselves, or where the user hides an edit from git a
     second folder and its graph, for as long as this lasts. *frontend*: one that the command is told of. *asked*: the options of a build
-    that is not finished, else the graph says them. *search*: with the local search by meaning."""
+    that is not finished, else the graph says them. *search*: with the local search by meaning. *named*: what the user calls the graph,
+    for a server, which asks for the newest one of that name at each question."""
     repo, db = Path(repo).resolve(), Path(db)
+    named = db if named is None else Path(named)
     mounts = (_mounts(repo, db) if asked is None else {"": repo}) | ({FRONTEND_MOUNT: frontend.resolve()} if frontend is not None else {})
-    if not (hidden := _hidden_in(mounts) | (_still_told(db, mounts) if asked is None else frozenset())):
-        yield Handed(repo, db, _while_nothing_is_hidden(mounts), mounts.get(FRONTEND_MOUNT))
+    if not (hidden := _hidden_in(mounts) | (_still_told(BuildManifest.load(graph_dir(db)), mounts) if asked is None else frozenset())):
+        yield Handed(repo, db, _while_nothing_is_hidden(mounts, _newest_of(named)), mounts.get(FRONTEND_MOUNT))
         return
     click.echo(
         f"Note: {len(hidden)} file(s) have changes that you hide from git: {what} from git's version of them, on a second graph "
@@ -126,8 +129,8 @@ def for_others(
     )
     scratch = ScratchDir.create()
     try:
-        second = _Second(repo, db, mounts, scratch.path, asked, search)
         try:
+            second = _Second(repo, db, mounts, scratch.path, asked, search, named)
             second.make()
         except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
             raise click.ClickException(
@@ -142,9 +145,8 @@ def _hidden_in(mounts: Mapping[str, Path]) -> frozenset[str]:
     return frozenset(f"{mount}{name}" for mount, root in mounts.items() for name in hidden_edits(root))
 
 
-def _still_told(db: Path, mounts: Mapping[str, Path]) -> frozenset[str]:
+def _still_told(manifest: BuildManifest | None, mounts: Mapping[str, Path]) -> frozenset[str]:
     """The files that the graph has as they were read while their changes were hidden, though something else is on the disk now."""
-    manifest = BuildManifest.load(graph_dir(db))
     if manifest is None or manifest.read_files is None:
         return frozenset()
 
@@ -157,7 +159,22 @@ def _still_told(db: Path, mounts: Mapping[str, Path]) -> frozenset[str]:
     return frozenset(p for p, state in read.items() if state not in (MISSING, FOLDER, UNREAD) and not is_on_the_disk(p, state))
 
 
-def _while_nothing_is_hidden(mounts: Mapping[str, Path]) -> Now:
+def _newest_of(named: Path) -> Now:
+    """:func:`up_to_date` for a server. Once the graph of that name has said how it was built, no first one takes its place: who deletes it
+    gets no answer until it is built again, for the options that left files out went with it."""
+    has_said = BuildManifest.load(graph_dir(named)) is not None
+
+    def newest(
+        db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
+    ) -> Path:
+        nonlocal has_said
+        has_said = has_said or BuildManifest.load(graph_dir(db)) is not None
+        return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=not has_said)
+
+    return newest
+
+
+def _while_nothing_is_hidden(mounts: Mapping[str, Path], newest: Now) -> Now:
     """For a server that began on the project itself: it reads the files there, so it cannot go on once an edit in them is hidden."""
 
     def look() -> None:
@@ -170,9 +187,9 @@ def _while_nothing_is_hidden(mounts: Mapping[str, Path]) -> Now:
         db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
     ) -> Path:
         look()
-        graph = up_to_date(db, repo, apart=apart, tell=tell, saw=saw)
+        graph = newest(db, repo, apart=apart, tell=tell, saw=saw)
         look()  # an update takes its time, and one can be hidden meanwhile
-        if told := _still_told(graph, mounts):
+        if told := _still_told(BuildManifest.load(graph_dir(graph)), mounts):
             raise UpdateFailed(
                 f"{min(told)} was hidden from git when it was read last, and the graph still has it so. Start the server again: it then "
                 "leaves that out."
@@ -196,12 +213,24 @@ class _Second:
     """The second folder and its graph. Each folder has the same place under *scratch* as it has on the disk, so a path that leads from
     one to another still does."""
 
-    def __init__(self, repo: Path, db: Path, mounts: dict[str, Path], scratch: Path, asked: BuildOptions | None, search: bool) -> None:
-        self.repo, self.stored, self.mounts, self.asked, self.search = repo, resolve_graph(db), mounts, asked, search
+    def __init__(
+        self, repo: Path, db: Path, mounts: dict[str, Path], scratch: Path, asked: BuildOptions | None, search: bool, named: Path
+    ) -> None:
+        self.repo, self.named, self.mounts, self.asked, self.search = repo, named, mounts, asked, search
+        self._newest = _newest_of(named)
+        self._take(resolve_graph(db))
         self.files, self.gits = scratch / "files", scratch / "git"
         self.db = scratch / "graph" / DATABASE
         self.frontend = self.of(mounts[FRONTEND_MOUNT]) if FRONTEND_MOUNT in mounts else None
         self._made_from: object = None
+
+    def _take(self, stored: Path) -> None:
+        """The user's graph to make this one of, with what it says of itself. Builds delete old revisions, also while this one is made: so its
+        options are read here once, and :meth:`_build` holds them against its notes. Without these nobody knows what it leaves out."""
+        self.stored, self.options = stored, self.asked or BuildOptions.of(graph_dir(stored))
+        self.manifest = BuildManifest.load(graph_dir(stored)) if stored.is_file() else None
+        if self.manifest is None and self.asked is None:
+            raise is_gone(stored)
 
     def of(self, folder: Path) -> Path:
         return self.files / folder.resolve().relative_to(folder.resolve().anchor)
@@ -213,14 +242,13 @@ class _Second:
         one, any file or what is hidden changed. Who asks names this one, and means the user's. ``saw`` gets nothing: a look at the
         user's own folder says nothing of this one."""
         del db, repo, saw
-        latest = state_dir_of(self.stored) / DATABASE  # a revision that the user names by its own path stays that one
-        self.stored = up_to_date(latest if resolve_graph(latest) == self.stored else self.stored, self.repo, apart=apart, tell=tell)
+        self._take(self._newest(self.named, self.repo, apart=apart, tell=tell))  # a revision that is named by its own path stays that one
         if (self.stored, self._hidden(), self._files()) != self._made_from:
             self.make()
         return resolve_graph(self.db)
 
     def _hidden(self) -> frozenset[str]:
-        return _hidden_in(self.mounts) | (_still_told(self.stored, self.mounts) if self.asked is None else frozenset())
+        return _hidden_in(self.mounts) | (_still_told(self.manifest, self.mounts) if self.asked is None else frozenset())
 
     def _files(self) -> frozenset[tuple[str, object]]:
         """The user's own files as they lie there: an answer names a place in a text, too, of which no graph knows. Asked at every question,
@@ -249,7 +277,7 @@ class _Second:
             self._as_the_answers_have_them(beside, hidden)
         for n, top in enumerate(sorted({top_of(root) for root in self.mounts.values()})):
             _read_history_of(top, self.of(top), self.gits / str(n))
-        asked = self._options(self.asked or BuildOptions.of(beside))
+        asked = self._options(self.options)
         store = RevisionStore(self.db.parent)
         if store.input_dir() is None:
             store.publish(store.stage(seed_from=beside, seed_db=True))  # so that only the hidden files are read again
@@ -259,7 +287,7 @@ class _Second:
     def _as_the_answers_have_them(self, beside: Path, hidden: frozenset[str]) -> None:
         """A file in the middle of an edit cannot be read: here it lies as the stored graph read it last, and as the answers from that one
         have it. Of the *hidden* ones what git holds: what was read of those is the hidden edit."""
-        manifest = BuildManifest.load(beside)
+        manifest = self.manifest
         if manifest is None or manifest.read_files is None:
             return
         here = {mount: self.of(root) for mount, root in self.mounts.items()}
@@ -314,7 +342,7 @@ class _Second:
             )
         if beyond := [str(root) for root in _mounts(self.of(self.repo), self.db).values() if not root.is_relative_to(self.files)]:
             raise click.ClickException(f"nothing is handed on: {', '.join(beyond)} would be read as it stands on the disk")
-        before, now = (BuildManifest.load(graph_dir(db)) for db in (self.stored, self.db))
+        before, now = self.manifest, BuildManifest.load(graph_dir(self.db))
         if (
             self.asked is None
             and before is not None

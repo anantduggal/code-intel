@@ -188,7 +188,8 @@ def serve(
     # a name that is let in beside this machine's own is that of a tunnel: others ask there, though the address is a local one
     outside = host not in _LOOPBACK_BINDS or bool(set(allowed_hosts) - _LOOPBACK_BINDS)
     root = resolve_repo_root(Path(db), repo)
-    with for_others(root, db_path, "other machines are answered", search=True) if outside else contextlib.nullcontext() as handed:
+    others = for_others(root, db_path, "other machines are answered", search=True, named=Path(db)) if outside else contextlib.nullcontext()
+    with others as handed:
         app = create_serve_app(
             handed.db if handed and handed.hidden else Path(db),
             verbose=verbose,
