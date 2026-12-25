@@ -108,6 +108,12 @@ def qual_of(node_id: str) -> str:
     return parts[1] if len(parts) == 3 else node_id
 
 
+def is_named(node_id: str, name: str) -> bool:
+    """Whether *name*, with or without its owners, names the node: ``Cart.total`` is ``shop.Cart.total``, and never
+    ``WishCart.total``, which only ends with the same letters."""
+    return f".{qual_of(node_id)}".endswith(f".{name}")
+
+
 def class_id_of(method: Node) -> str | None:
     q = qual_of(method.id)
     if "." not in q:
