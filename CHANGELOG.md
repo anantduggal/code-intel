@@ -410,6 +410,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A question no longer undoes the options of a build that ran beside it.** A command or an agent that asked while `code-intel build
+  --exclude vendored/` ran could build over that graph right after it, with the options of the one before: the excluded files were back
+  until the next build. A question looks at the graph again now when another build has published one.
 - **Of several base classes the one that answers is asked.** `class Cart(First, Log)` loses its own `log()`: `diff-impact` read the call
   against `Log.log` where `First` stands for another class (`from shop import A as First`, or `First = A`), and said "will break" of a call
   that fits. And a base that comes before the others, or two that change places, let another method answer, and nobody was told: such a call
