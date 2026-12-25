@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from code_intel.constants import ASKED_OF_SETTINGS, INSIDE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, add_places
@@ -236,6 +236,12 @@ def taken_from(node: Node, file: str) -> dict[str, set[str]]:
             all_of_it = "loaded_by" in item or (item.get("reexport") and not names)
             found.setdefault(item["source"], set()).update({EVERYBODY} if all_of_it else names)
     return found
+
+
+def files_behind(notes: Mapping[str, Any]) -> dict[str, str]:
+    """By what the graph keeps of a file, its *notes*: the module, as the file writes it -> the file of the project that it is."""
+    imports: list[_Import] = notes.get("imports", [])
+    return {item["source"]: path for item in imports if (path := _leads_to(item))}
 
 
 def unknown_packages(node: Node) -> frozenset[str]:

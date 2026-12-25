@@ -32,7 +32,7 @@ from typing import Any
 
 from code_intel.advanced.graphview import MemoryView
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.advanced.tests_for import SelectedTest, Selector, commands_for_files, is_test_file
+from code_intel.advanced.tests_for import Leads, SelectedTest, Selector, commands_for_files, imports_of, is_test_file
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
@@ -47,6 +47,7 @@ from code_intel.pr.diff import (
     line_in_diff,
     read_diff,
 )
+from code_intel.review.snapshot import tracked_at
 from code_intel.review.sources import WORKTREE, read_text
 from pipeline.languages import all_extensions
 from pipeline.languages.of_file import suffix
@@ -96,14 +97,15 @@ def tests_reaching(selector: Selector, target: NodeInfo) -> list[str]:
     return _test_files(selector.select([target]))
 
 
-def _test_commands(tests: list[str], hits: list[SelectedTest], repo: Path, head: str) -> dict[str, Any]:
+def _test_commands(tests: list[str], hits: list[SelectedTest], repo: Path, head: str, follow: Leads) -> dict[str, Any]:
     """The report's ``test_commands``. What tells how a project runs its tests is read where the diff ends, at the commit *head* or in the
-    working tree."""
+    working tree, and where an import leads in the graph, which is of that side."""
     given = tests[:TESTS_IN_COMMANDS]
     if head == WORKTREE:
-        run, by_hand = commands_for_files(given, hits, roots={"": repo})
+        run, by_hand = commands_for_files(given, hits, roots={"": repo}, follow=follow)
     else:
-        run, by_hand = commands_for_files(given, hits, read_text=partial(read_text, repo, head))
+        source, listed = partial(read_text, repo, head), partial(tracked_at, repo, head)
+        run, by_hand = commands_for_files(given, hits, read_text=source, listed=listed, follow=follow)
     return {"run": run, "by_hand": by_hand, "left_out": len(tests) - len(given)}
 
 
@@ -157,7 +159,7 @@ def build_report(
         "dead_code": dead,
         "hubs": hubs,
         "tests": tests,
-        "test_commands": _test_commands(tests, hits, Path(repo), change.head),
+        "test_commands": _test_commands(tests, hits, Path(repo), change.head, imports_of(selector.view)),
         "removed": removed.listed,
         "fields": change.fields,
         "notes": change.notes,

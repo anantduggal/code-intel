@@ -3,8 +3,11 @@
 The files stand behind the script then, and so behind its last command. That is right only where this command is a test program that
 takes files, by its own documentation (`_TAKES_FILES`). Of any other nobody knows what it does with them: it could leave them out and
 be green. There a file that imports ``node:test`` or ``bun:test`` runs by itself, as every such file can, and for others it is the whole
-script, which the command says. One that imports ``@playwright/test`` runs by itself where the script starts another test program. What a
-script means is not read: only which command is its last one, through ``npm run unit``, too.
+script, which the command says. What a script means is not read: only which command is its last one, through ``npm run unit``, too.
+
+A test that has its ``test`` or ``expect`` from ``@playwright/test``, through files of the project, too, runs with Playwright where the script
+starts another test program; where an import leads is what the graph says. Playwright takes its settings from the folder where it is started,
+and only the files below their ``testDir``: so it is started beside the settings that take this file, the nearest first.
 """
 
 from __future__ import annotations
@@ -15,13 +18,16 @@ import re
 import shlex
 from collections.abc import Iterable
 from pathlib import PurePosixPath
-from typing import NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from tree_sitter import Parser
 
 from pipeline.frameworks.tsast import as_call, string_value, walk
 from pipeline.languages.of_file import as_text_says
 from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+
+if TYPE_CHECKING:
+    from code_intel.review.ts_names import OthersRead
 
 #: Program, and the word that it needs behind it -> where its documentation says that test files can be given as arguments.
 _TAKES_FILES = {
@@ -63,7 +69,10 @@ _WITH_VALUE = frozenset(
 )
 _CODE = frozenset({"-e", "--eval", "-p", "--print", "-pe"})
 #: The module that a test file imports -> what runs it by itself.
-_BY_IMPORT = {"node:test": "node --test", "bun:test": "bun test", "@playwright/test": "npx playwright test"}
+_BY_IMPORT = {"node:test": "node --test", "bun:test": "bun test"}
+_UNIT_TESTS = frozenset({*_BY_IMPORT, "vitest", "@jest/globals"})  # who imports one of these is for no other program
+_PLAYWRIGHT = "npx playwright test"
+_SETTINGS = re.compile(r"playwright(?P<other>.*)\.config\.[cm]?[jt]s")
 _LOCKS = (("pnpm-lock.yaml", "pnpm test"), ("yarn.lock", "yarn test"), ("bun.lock", "bun run test"), ("package-lock.json", "npm test --"))
 _NONE = 'echo "Error: no test specified" && exit 1'  # what ``npm init`` writes
 
@@ -74,6 +83,10 @@ class Files(Protocol):
     def lines(self, path: str) -> list[str]: ...
 
     def has(self, path: str) -> bool: ...
+
+    def beside(self, folder: str) -> list[str]: ...
+
+    def leads(self, path: str, specifier: str) -> str | None: ...
 
 
 class Way(NamedTuple):
@@ -89,9 +102,12 @@ class Way(NamedTuple):
 
 def commands(paths: Iterable[str], files: Files) -> list[str]:
     """The commands that run these test files, one for each package and way to run them."""
+    from code_intel.review.ts_names import files_once  # review imports this module
+
     groups: dict[tuple[Way, str], list[str]] = {}
+    others = files_once(lambda at: "\n".join(files.lines(at)))
     for path in paths:
-        way = _way(path, files)
+        way = _way(path, files, others)
         name = path[len(way.folder) + 1 :] if way.folder else path
         groups.setdefault((way, "" if way.together else name), []).append(name)
     out = []
@@ -118,11 +134,13 @@ def _given(names: list[str], program: str) -> str:
     return " ".join(map(shlex.quote, names))
 
 
-def _way(path: str, files: Files) -> Way:
+def _way(path: str, files: Files, others: OthersRead) -> Way:
     folders = [folder for folder in _folders(path) if files.has(_in(folder, "package.json"))]
     imported = _imported(path, "\n".join(files.lines(path)))
     own = next((command for name, command in _BY_IMPORT.items() if name in imported), "")
     by_itself = Way((folders or [""])[0], own, program=_takes_files(own.split())) if own else Way("", "")
+    if not _UNIT_TESTS & imported and _is_for_playwright(path, files, others, by_name="@playwright/test" in imported):
+        by_itself = _with_settings(path, files) or Way((folders or [""])[0], _PLAYWRIGHT, program="playwright")
     for folder in folders:
         scripts = _scripts(_in(folder, "package.json"), files)
         if (script := scripts.get("test", "")) in ("", _NONE):
@@ -154,6 +172,53 @@ def _way(path: str, files: Files) -> Way:
         why = "a name with [ in it is a pattern to it" if by_glob else "it takes no names of files"
         return whole._replace(note=f"   # the whole test script: {why}, so it says nothing of a file that it does not run")
     return by_itself
+
+
+def _is_for_playwright(path: str, files: Files, others: OthersRead, *, by_name: bool) -> bool:
+    """Whether what the file calls ``test``, ``it`` or ``expect`` is Playwright's; one of them is enough. *by_name*: the file imports something of
+    Playwright itself. That says it, too, where a package brings them that is not read here, but not where one of them is a global, which
+    Playwright has none of (https://playwright.dev/docs/writing-tests), or is of a program for unit tests."""
+    from code_intel.review.ts_names import packages_behind  # review imports this module
+
+    behind = packages_behind(path, "\n".join(files.lines(path)), ("test", "it", "expect"), others, files.leads)
+    return "@playwright/test" in behind or (by_name and not behind & {"", *_UNIT_TESTS})
+
+
+def _with_settings(path: str, files: Files) -> Way | None:
+    """Playwright beside the settings that take the file. None where there are none, or nobody can read which files they take."""
+    for folder in _folders(path):
+        found = [said for name in sorted(files.beside(folder)) if (said := _SETTINGS.fullmatch(name))]
+        for said in sorted(found, key=lambda one: one["other"] != ""):  # the one that Playwright finds by itself first
+            dirs = _test_dirs(_in(folder, said[0]), files)
+            if dirs is None:
+                return None
+            if any(f"{path}/".startswith(_below(folder, each)) for each in dirs):
+                return Way(folder, _PLAYWRIGHT + (f" -c {shlex.quote(said[0])}" if said["other"] else ""), program="playwright")
+    return None
+
+
+def _below(folder: str, given: str) -> str:
+    """How the path of what lies in the folder *given* begins, which is written from *folder*."""
+    whole = posixpath.normpath(posixpath.join(folder, given))
+    return "" if whole == "." else f"{whole}/"
+
+
+def _test_dirs(settings: str, files: Files) -> list[str] | None:
+    """Every ``testDir`` of the settings (https://playwright.dev/docs/api/class-testconfig#test-config-test-dir): their own folder where they name
+    none, None where one is no plain text."""
+    root, language = _tree(settings, "\n".join(files.lines(settings)))
+    pairs = [(_text(n.child_by_field_name("key")).strip("'\""), n.child_by_field_name("value")) for n in walk(root, {"pair"}, language)]
+    said = [value for key, value in pairs if key == "testDir"]
+    short = any(_text(n) == "testDir" for n in walk(root, {"shorthand_property_identifier"}, language))
+    dirs = [string_value(value) for value in said]
+    if short or None in dirs:
+        return None
+    projects = [
+        one for key, value in pairs if key == "projects" and value.type == "array" for one in value.named_children if one.type != "comment"
+    ]
+    by_project = [[value for value in said if one.start_byte <= value.start_byte < one.end_byte] for one in projects]
+    is_left_out = sum(map(len, by_project)) == len(said) and [] in by_project  # one that says none takes the folder of the settings
+    return [*(["."] if is_left_out or not dirs else []), *(each for each in dirs if each is not None)]
 
 
 def _last_command(scripts: dict[str, str], name: str = "test", through: tuple[str, ...] = ()) -> list[str]:
@@ -220,14 +285,23 @@ def _quoted(word: str) -> str:
 
 def _imported(path: str, text: str) -> set[str]:
     """The modules that a file imports by name."""
-    language = TS_LANGUAGE if PurePosixPath(as_text_says(path, text)).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
+    root, language = _tree(path, text)
     out = set[str | None]()
-    for node in walk(Parser(language).parse(text.encode()).root_node, {"import_statement", "call_expression"}, language):
+    for node in walk(root, {"import_statement", "call_expression"}, language):
         if node.type == "import_statement":
             out.add(string_value(node.child_by_field_name("source")))
         elif (call := as_call(node)) and call.name in ("require", "import") and call.args:
             out.add(string_value(call.args[0]))
     return {name for name in out if name}
+
+
+def _tree(path: str, text: str) -> tuple[Any, Any]:
+    language = TS_LANGUAGE if PurePosixPath(as_text_says(path, text)).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
+    return Parser(language).parse(text.encode()).root_node, language
+
+
+def _text(node: Any) -> str:
+    return node.text.decode("utf-8", "replace") if node is not None else ""
 
 
 def _folders(path: str) -> list[str]:

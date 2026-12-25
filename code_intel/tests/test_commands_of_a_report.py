@@ -73,6 +73,18 @@ def _under(folder: str, files: dict[str, str]) -> dict[str, str]:
 #: The files, the one that changes, the edit, and the command.
 RUNNERS = {
     "go": ({"go.mod": "module shop\n\ngo 1.22\n", **GO}, "pay/pay.go", ("x * 2", "x * 3"), "go test ./pay -run '^(TestPrice)$'"),
+    "typescript, a test of Playwright with settings of its own": (
+        {
+            "package.json": '{"scripts": {"test": "vitest run"}, "imports": {"#api/*": "./tests/api/*"}}',
+            "pay.ts": TS["pay.ts"],
+            "playwright.api.config.ts": "export default { testDir: './tests/api' };\n",
+            "tests/api/fixtures.ts": "import { test as base } from '@playwright/test';\n\nexport const test = base.extend({});\n",
+            "tests/api/pay.spec.ts": "import { price } from '../../pay';\nimport { test } from '#api/fixtures.ts';\n\ntest('doubles', () => {\n  price(1);\n});\n",
+        },
+        "pay.ts",
+        ("x * 2", "x * 3"),
+        "npx playwright test -c playwright.api.config.ts tests/api/pay.spec.ts",
+    ),
     "go, a module in a folder": (
         _under("server", {"go.mod": "module shop\n\ngo 1.22\n", **GO}),
         "server/pay/pay.go",
