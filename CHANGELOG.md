@@ -1454,6 +1454,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A review reads a file once for a removed name, however many lines have it.** Since programs without a file ending are in the graph, it
+  went through the whole file again for each line that it asked about. The answers are the same.
 - **An edit of something that a Python file lists in `__all__` is quicker to be in the answers.** An update took such an edit for one of every name
   in the list, so a package with a long list had all its users read again. In pytest one more class in `__all__` read 143 other files again.
   - Your next build builds the graph once in full.
