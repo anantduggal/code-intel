@@ -1428,6 +1428,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An edit of something that a Python file lists in `__all__` is quicker to be in the answers.** An update took such an edit for one of every name
+  in the list, so a package with a long list had all its users read again. In pytest one more class in `__all__` read 143 other files again.
+  - Your next build builds the graph once in full.
 - **Your agent asks `impact` once.** The rules and the procedures told it to look up each name of the answer again, with `sites` or `callers`.
   `impact` has followed these names, and it says what is left to read: lines that no link explains, settings and scripts, and places that hand
   a function on as a value. The procedure says what to do with each. Where the answer is not whole only because a file outside the graph has the
