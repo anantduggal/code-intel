@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`impact` and `callers` name each line that hands a function on, whatever other lines there are.** After `const up = new Upload()`, the line
+  `up.pipe(res)` was left out as soon as another file had a line such as `{ upload: Upload }`. And a project's own function called `isinstance`,
+  `issubclass` or `callable` is no longer taken for Python's.
 - **A field with the name of its type is not taken for an embedded one.** With `class Page: Item: Item`, `callers`, `impact` and `context` of
   `Page.id` answered with the users of `Item.id` and said that `Page` has it from there. Only Go embeds, and there only a field without a name
   of its own. Existing graphs are rebuilt once.
