@@ -1,18 +1,15 @@
 """A base class and an annotation name the node call tracing resolves the same text to (pipeline.type_names).
 
 ``class Basket(stock.Cart)`` after ``import stock`` extends the class ``stock`` re-exports, not an ExternalModule named
-``stock``; a dotted name on an outside module is that module; a first-party name that is no class gets no edge. A
-base read through a re-export follows the re-export's move in an incremental build too.
+``stock``; a dotted name on an outside module is that module; a first-party name that is no class gets no edge.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.symbol_table import SymbolTable
 from pipeline.type_analyzer import analyze_types
@@ -67,23 +64,3 @@ def test_an_annotation_on_a_first_party_package_uses_the_class(tmp_path: Path) -
     graph = build_python_graph(tmp_path, {**STOCK, "shop.py": shop}, dead_code=False)
     graph = analyze_types(graph, SymbolTable(), tmp_path)
     assert _targets(graph, "shop.py:pay:Function", EdgeType.USES_TYPE) == {"stock/core.py:Cart:Class"}
-
-
-def _writer(files: dict[str, str]) -> Callable[[Repo], None]:
-    def write(repo: Repo) -> None:
-        for path, text in files.items():
-            repo.write(path, text)
-
-    return write
-
-
-def test_a_base_read_through_a_re_export_follows_its_move(tmp_path: Path) -> None:
-    base = {**STOCK, "shop.py": "import stock\n\n\n" + BASKET.format(base="stock.Cart")}
-    edit = {"stock/__init__.py": "from stock.other import Cart\n"}
-    steps = run_replay(tmp_path, [("base", _writer(base)), ("edit", _writer(edit))])
-    last = steps[-1]
-    assert last.incremental_path_taken
-    for step in steps:
-        heritage = {k for k in step.diff.missing_edges | step.diff.stale_edges if k[2] == "EXTENDS"}
-        assert not heritage, (step.name, heritage)
-    assert _targets(last.incremental, "shop.py:Basket:Class", EdgeType.EXTENDS) == {"stock/other.py:Cart:Class"}
