@@ -8,6 +8,7 @@ top-level ``frontend/`` folder of the repository never mixes with it.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING
 from code_intel.constants import NodeKind
 from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
-from pipeline.api_client_mapper import ASKED_ANEW, put_notes
+from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, put_notes
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
 from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.languages.ts_sends import take_over_notes
@@ -142,25 +143,35 @@ def ts_alone(graph: KnowledgeGraph) -> KnowledgeGraph:
     return alone.graph
 
 
-def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph, ts_symbols: SymbolTable, files: set[str]) -> None:
+def put_ts_back(
+    graph: KnowledgeGraph,
+    symbols: SymbolTable,
+    ts: KnowledgeGraph,
+    ts_symbols: SymbolTable,
+    files: set[str],
+    asked_again: Collection[str] = (),
+) -> None:
     """Take the files that an update did again, and all links of the TS/JS, from ``ts`` (``ts_alone``) into ``graph``. Every
-    other file keeps the nodes it has, which ``symbols`` holds too."""
+    other file keeps the nodes it has, which ``symbols`` holds too, but for the requests of those *asked_again*."""
     moved = WorkspaceGraph(stamp_repo=False)
     moved.add(RepoGraph("", "", ts, ts_symbols, ts_under_frontend=True))
     before = _ts_nodes(graph)
     graph.remove_edges_for_sources({node.id for node in before})
     requests = [node for node in graph.iter_nodes() if node.kind == NodeKind.API_CALL]  # the call tracer found them, too
-    graph.remove_nodes({node.id for node in (*before, *requests) if node.file_path in files})
+    of_requests = {*files, *asked_again}
+    gone = {node.id for node in before if node.file_path in files} | {node.id for node in requests if node.file_path in of_requests}
+    graph.remove_nodes(gone)
     for node in moved.graph.iter_nodes():
-        if node.file_path in files:
+        if node.file_path in (of_requests if node.kind == NodeKind.API_CALL else files):
             graph.add_node(node)
     for edge in moved.graph.iter_edges():
         graph.add_edge(edge)
     take_over_marks(graph, moved.graph)
+    keys = (*ASKED_ANEW, *OF_REQUESTS)
     for node in moved.graph.iter_nodes():
         own = graph.get_node(node.id) if node.kind == NodeKind.FILE and node.file_path not in files else None
-        if own is not None and any((own.metadata or {}).get(key) != (node.metadata or {}).get(key) for key in ASKED_ANEW):
-            put_notes(own, {key: (node.metadata or {}).get(key) for key in ASKED_ANEW})
+        if own is not None and any((own.metadata or {}).get(key) != (node.metadata or {}).get(key) for key in keys):
+            put_notes(own, {key: (node.metadata or {}).get(key) for key in keys})
     for node in moved.graph.iter_nodes():  # whether another method takes a method's place is said by any file
         own = graph.get_node(node.id) if node.kind == NodeKind.METHOD else None
         if own is not None and (own.metadata or {}).get(DISPATCHES) != (mark := (node.metadata or {}).get(DISPATCHES)):
