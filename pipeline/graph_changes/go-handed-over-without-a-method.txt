@@ -1,0 +1,2 @@
+In Go the link from a place that hands a value over as an interface to a method that this asks for names the type that surely does not have it
+(`lacks`).

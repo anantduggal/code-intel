@@ -162,6 +162,8 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
             marked = [e for e in joined if _dispatched(e.metadata)]
             some = joined_places((at for e in marked for at in sure_places(e.confidence, _dispatched(e.metadata))), below=kept.confidence)
             more = {"places": each} | ({"dispatch_places": some} if some and some != each else {}) | _marks(kept, joined)
+        if lacking := {name for e in joined for name in (e.metadata or {}).get("lacks", "").split(", ") if name}:
+            more["lacks"] = ", ".join(sorted(lacking))
         own = [e for e in joined if not is_derived(e)]
         if 0 < len(own) < len(joined):
             [link] = one_for_each_pair(own, node_ids)[0].values()

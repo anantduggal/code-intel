@@ -146,7 +146,18 @@ class NewSignature:
     """A Go function or method that stays where it is and takes or gives something else now."""
 
     now: Spelled
+    was: Spelled | None  # None where there was nothing of it before
     written: tuple[str, str]  # as the files say it, before and after
+
+
+def signature(ctx: Context, node: Node) -> NewSignature | None:
+    """What those have to give who call a definition that was not there before."""
+    head = sides(ctx)[1]
+    has = head.meanings(head.seen_from(_folder(node.file_path), _called(ctx, node), node.file_path), _name(node)).get(
+        _condition(ctx.head.lines(node.file_path), node.file_path)
+    )
+    now = head.spelled(*has) if has is not None else None
+    return NewSignature(now, None, ("", _written(head, node))) if now is not None and now.kind == "function" else None
 
 
 def new_signature(ctx: Context, before: Node, after: Node) -> NewSignature | None:
@@ -160,14 +171,20 @@ def new_signature(ctx: Context, before: Node, after: Node) -> NewSignature | Non
     was, now = head.spelled(own, had[1]), head.spelled(*has)
     if was is None or now is None or was == now or was.kind != "function" or now.kind != "function":
         return None
-    return NewSignature(now, (_written(base, before), _written(head, after)))
+    return NewSignature(now, was, (_written(base, before), _written(head, after)))
 
 
 def refused(ctx: Context, change: NewSignature, function: Node, path: str, at: list[int]) -> bool:
     """Whether Go surely refuses the call whose name begins at a place (``call_at`` of its link), as it stands after the change."""
+    return refuses(ctx, change, function, path, at) is True
+
+
+def refuses(ctx: Context, change: NewSignature, function: Node, path: str, at: list[int]) -> bool | None:
+    """The same, with None where the text does not say."""
     calls, (line, before) = _calls_in(ctx, path), at
-    found = (use for use in _uses(ctx, function, path).get(line, ()) if calls.characters_before(use) == before)
-    return any(calls.refuses(use, change.now) is True for use in found)
+    uses = [use for use in _uses(ctx, function, path).get(line, ()) if calls.characters_before(use) == before]
+    said = [calls.refuses(use, change.now, change.was) for use in uses]
+    return True if True in said else False if said and None not in said else None
 
 
 def _written(side: Surface, function: Node) -> str:
@@ -402,7 +419,8 @@ class _Calls:
             return True
         if call is None or now.kind != "function":
             return call is not None
-        if len(call.types) > len(now.bounds) or not self._takes(call.at, len(now.gives)):
+        is_taken = self._takes(call.at, len(now.gives))
+        if len(call.types) > len(now.bounds) or is_taken is False:
             return True
         given, takes = call.given, tuple(self._with_types(each, call.types) for each in now.takes)
         old = was.takes if was is not None and was.kind == "function" else ()
@@ -414,7 +432,7 @@ class _Calls:
         types = [self._type_of(each) for each in given]
         if len(given) == 1 and given[0].type == "call_expression" and not whole:  # `f(g())` hands on all that g gives
             if (gives := settled(self._results(given[0]))) is None:
-                return False
+                return None
             types = list(gives.gives)
         if (use.start_point[0] + 1, self.characters_before(use)) in self.through_type:  # `Cart.Bill(c, 1)`: the receiver comes first
             if not types:
@@ -426,7 +444,7 @@ class _Calls:
             self._does_not_fit(given[i] if len(types) == len(given) else None, kind, _parameter(takes, i), _parameter(old, i))
             for i, kind in enumerate(types)
         ]
-        return True if True in said else None if None in said else False
+        return True if True in said else None if None in said or is_taken is None else False
 
     def _call(self, use: Tree) -> _Call | None:
         """The call whose function a name is: `Price(x)`, `shop.Price(x)`, `(Price)(x)`, `Price[int](x)`."""
@@ -490,8 +508,9 @@ class _Calls:
             kind = with_arguments(said.bounds[0], arguments(kind[1:])[0])
         return ()
 
-    def _takes(self, call: Tree, results: int) -> bool:
-        """Whether the place where a call stands may take that many results (Go spec, "Assignment statements", "Return statements")."""
+    def _takes(self, call: Tree, results: int) -> bool | None:
+        """Whether the place where a call stands may take that many results (Go spec, "Assignment statements", "Return statements"). None where
+        another call is handed several: that one's parameters decide."""
         at = call
         while at.parent is not None and at.parent.type == "parenthesized_expression":
             at = at.parent
@@ -499,7 +518,7 @@ class _Calls:
         if around is None or around.type in ("expression_statement", "go_statement", "defer_statement"):
             return True
         if around.type == "argument_list" and len(_each(around)) == 1:  # `print(f())` takes as many as there are
-            return results > 0
+            return results > 0 if results < 2 else None
         if around.type != "expression_list" or len(_each(around)) > 1:
             if around.type in ("var_spec", "const_spec"):  # a grammar without a list around a single value
                 return results == len(around.children_by_field_name("name"))
@@ -544,7 +563,9 @@ class _Calls:
             return None if fits is None else not fits
         own = self._underlying(kind)
         if is_interface:  # which other types have what an interface asks for is not told here
-            return _asks_for_more(made, own) if own[:1] == made[:1] == ((SIGN, "interface"),) else False
+            if own[:1] == made[:1] == ((SIGN, "interface"),):
+                return _asks_for_more(made, own)
+            return False if now == was or len(made) == 3 or made == ((BASIC, "any"),) else None
         if not kind and now == was:
             return False
         if not own or not made:
@@ -1031,10 +1052,10 @@ def _package(ctx: Context, gone: Node, path: str) -> Package:
 
 
 def _called(ctx: Context, gone: Node) -> str:
-    """The name of the package that the definition stood in: `main` for a program."""
+    """The name of the package that the definition stood in: `main` for a program. Of a file that was not there before, what it says now."""
     called, path = kept(ctx).called, gone.file_path
     if path not in called:
-        called[path] = head_of("\n".join(ctx.base.lines(path)))[1]
+        called[path] = head_of("\n".join(ctx.base.lines(path) or ctx.head.lines(path)))[1]
     return called[path]
 
 

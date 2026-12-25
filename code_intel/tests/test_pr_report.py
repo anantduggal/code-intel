@@ -252,7 +252,7 @@ def test_a_caller_edited_only_in_a_comment_is_not_outside_the_diff(tmp_path):
     base = {**PRICING, "shop/cart.py": user}
     report = _report(tmp_path, base, {**base, **PRICE_CHANGED, "shop/cart.py": user.rstrip() + "  # rounded\n"})
     assert "total" not in {r["name"] for r in report["outside_callers"]} and len(report["outside_callers"]) == 8
-    assert {r["name"]: r["in_diff"] for r in report["tiers"]["will_break"]}["total"]
+    assert {r["name"]: r["in_diff"] for r in report["tiers"]["uses_it"]}["total"]
 
 
 def test_the_diff_of_one_commit_can_be_named_as_git_names_it(tmp_path):

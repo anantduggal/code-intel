@@ -123,9 +123,9 @@ def test_the_two_links_are_one_step(store):
     assert {s["id"]: s["depth"] for tier in _batch_bfs(store, TAPE, 2).values() for s in tier}[MAIN] == 2
 
 
-def test_no_call_through_an_interface_will_break(store):
+def test_no_call_through_an_interface_is_a_direct_use(store):
     tiers = {s["id"]: tier for tier, rows in _batch_bfs(store, DISK, 3).items() for s in rows}
-    assert tiers.pop(DIRECT) == "WILL BREAK"
+    assert tiers.pop(DIRECT) == "USE IT DIRECTLY"
     assert set(tiers.values()) == {"LIKELY AFFECTED"}
 
 
@@ -425,7 +425,7 @@ def test_a_method_that_is_replaced_itself_still_runs(tmp_path: Path) -> None:
 def test_the_only_one_that_can_fit_is_run_for_sure(sure):
     assert _callers(sure, BOX) == {("s.go:Close:Function", BOX): (1.0, KEEP), ("s.go:Guess:Function", BOX): (0.5, KEEP)}
     tiers = {s["id"]: tier for tier, rows in _batch_bfs(sure, BOX, 2).items() for s in rows}
-    assert tiers["s.go:Close:Function"] == "WILL BREAK"
+    assert tiers["s.go:Close:Function"] == "USE IT DIRECTLY"
     assert "through Vault.keep" in format_callers(BOX, sure)
     assert [line for line in format_callers(BOX, sure).splitlines() if "Close" in line and "possible" in line] == []
 
