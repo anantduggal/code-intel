@@ -82,8 +82,6 @@ class Given:
         self._calls: dict[str, list[tuple[_Walker, SyntaxNode]]] = defaultdict(list)  # function of the project -> its calls
         self._known: dict[str, set[str]] = {}  # file -> its names that hold something from a package
         self._tests: dict[str, bool] = {}
-        self._folders: dict[str, set[str]] = {}  # folder -> the names of those in it
-        self._near: dict[str, set[str]] = {}  # file -> the names of the folders that a word in it may mean
 
     # -- what the walk meets -------------------------------------------------------------------------------------------
 
@@ -95,7 +93,7 @@ class Given:
         # What a name holds takes long to find out, and is asked only where a package is in sight.
         known, function = self._from_packages(walker.m), call.child_by_field_name("constructor") or call.child_by_field_name("function")
         names = bool(known) and (_first_name(function) in known or any(a.type == "identifier" and _text(a) in known for a in arguments))
-        if (not names and kinds <= _NAMES_ONLY) or not any(self._may_hold_one(walker.m, a, 0, names) for a in arguments):
+        if (not names and kinds <= _NAMES_ONLY) or not any(self._may_hold_one(walker, walker.m, a, 0, names) for a in arguments):
             return  # nearly every other call
         if package := self._package(walker, call, arguments):
             for argument in arguments:
@@ -112,7 +110,7 @@ class Given:
             return
         for child in walker.m.tree.root_node.named_children:
             value = _exported_value(child)
-            if value is not None and self._may_hold_one(walker.m, value, 0):
+            if value is not None and self._may_hold_one(walker, walker.m, value, 0):
                 self._notes(walker)["settings"] += [one for one in self._texts(walker, value, child, "") if not one["of"]]
 
     def finish(self) -> list[str]:
@@ -228,15 +226,15 @@ class Given:
             self._known[m.path] = known
         return self._known[m.path]
 
-    def _may_hold_one(self, m: Module, value: SyntaxNode | None, depth: int, names: bool = True) -> bool:
+    def _may_hold_one(self, walker: _Walker, m: Module, value: SyntaxNode | None, depth: int, names: bool = True) -> bool:
         """Whether an argument can hold a path, by a look at its shape; *names*: also at what its names hold."""
         node = unwrap_expression(value)
         if node is None or depth > _MAX_DEPTH:
             return False
-        again = partial(self._may_hold_one, depth=depth + 1, names=names)
+        again = partial(self._may_hold_one, walker, depth=depth + 1, names=names)
         if node.type in ("string", "template_string", "binary_expression"):
             text = node.text or b""
-            return b"/" in text or b"dirname" in text or (node.type == "string" and _written(node) in self._folders_near(m))
+            return b"/" in text or b"dirname" in text or (node.type == "string" and _written(node) in self._folders_near(walker, m))
         if node.type in ("call_expression", "new_expression"):
             function = node.child_by_field_name("constructor") or node.child_by_field_name("function")
             return function is not None and _text(function).rpartition(".")[2] in _MAKES_A_PATH
@@ -260,19 +258,12 @@ class Given:
         held = self.tr.requests.declared(m, node)
         return held is not None and again(*held)
 
-    def _folders_near(self, m: Module) -> set[str]:
-        """The names of the folders that a word in a file may mean: beside it, in its package or in the root."""
-        if not self._folders:
-            self._folders[""] = set()
-            for folder in filter(None, self.tr.resolver.folders):
-                self._folders.setdefault(posixpath.dirname(folder), set()).add(posixpath.basename(folder))
-        if m.path in self._near:
-            return self._near[m.path]
+    def _folders_near(self, walker: _Walker, m: Module) -> frozenset[str]:
+        """The names of the folders that a word in a file may mean, noted as asked by the file that is walked: a folder that comes later
+        is nothing that anybody imports. The word may stand in another file, ``export const DIR = "migrations"``."""
         file = m.path.removeprefix("frontend/")
-        self._near[m.path] = set().union(
-            *(self._folders.get(base, ()) for base in {"", posixpath.dirname(file), self.tr.resolver.package_around(file)})
-        )
-        return self._near[m.path]
+        self.tr.of_settings(walker.m.path, "folders", "" if m.path == walker.m.path else file)
+        return self.tr.resolver.folders_near(file)
 
     # -- the paths in an expression --------------------------------------------------------------------------------------
 
@@ -313,7 +304,7 @@ class Given:
             # ``path.resolve("src/jobs")`` and ``${process.cwd()}/src/jobs``: from where the program is started
             text = self.tr.requests.text(m, node, beyond=partial(self._beyond, walker, of)).removeprefix(f"{ANY}/")
             for one in (text, *self._sources_of(walker, m, text)) if len(of) < 2 else ():
-                if self._may_be_a_path(m, one):
+                if self._may_be_a_path(walker, m, one):
                     yield one, names, next(iter(of), "")
 
     def _beyond(self, walker: _Walker, of: set[str], m: Module, node: SyntaxNode, steps: int) -> str:
@@ -347,7 +338,7 @@ class Given:
         inside = sorted(path for path in paths if not path.startswith(".."))
         return sorted({f"{HERE}{source}" for path in inside for source in self.tr.of_settings(walker.m.path, "sources", path)})
 
-    def _may_be_a_path(self, m: Module, text: str) -> bool:
+    def _may_be_a_path(self, walker: _Walker, m: Module, text: str) -> bool:
         """Whether it leads somewhere in the project, or says that it is a path. Where it leads, the first folder is known already."""
         if not text.strip(f"{HERE}{ANY}./") or len(text) > _MAX_LENGTH or _NO_PATH.search(text):
             return False
@@ -355,7 +346,7 @@ class Given:
             return True
         if text.startswith((ANY, "/", "#", "@")) or SCHEME.match(text):
             return False
-        return text.partition("/")[0] in self._folders_near(m)
+        return text.partition("/")[0] in self._folders_near(walker, m)
 
 
 def _with_a_note_too_many(held: Mapping[str, _Notes], asked: Set[str]) -> list[str]:

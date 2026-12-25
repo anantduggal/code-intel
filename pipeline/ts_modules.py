@@ -9,6 +9,7 @@ the source it is built from, found through the package's tsconfig. Without one t
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
@@ -80,6 +81,7 @@ class ModuleResolver:
         self.root = Path(os.path.abspath(root))  # links kept: one may lead out
         self.files = frozenset(files)
         self.folders = {folder for f in self.files for folder in _parents(f)}
+        self._near: dict[frozenset[str], frozenset[str]] = {}
         self._folders_in: dict[str, list[str]] = defaultdict(list)  # folder -> those that lie in it, for a package's many entries
         for folder in sorted(self.folders - {""}):
             self._folders_in[posixpath.dirname(folder)].append(folder)
@@ -132,9 +134,12 @@ class ModuleResolver:
         return self._depends_on(name[0], folder)
 
     def of_settings(self, question: str, text: str, importing: str) -> bool | list[str]:
-        """The answer to one of three questions about a text that is no import. A file notes what it asked, and an update asks it again."""
+        """The answer to one of four questions about a text that is no import. A file notes what it asked, and an update asks it again.
+        ``folders``: which stand near the file *text*, or near the one that asks, as one digest."""
         if question == "package":
             return self.is_dependency(text, importing)
+        if question == "folders":
+            return [hashlib.blake2b("/".join(sorted(self.folders_near(text or importing))).encode(), digest_size=6).hexdigest()]
         return self.places(text, importing) if question == "places" else self.sources_of(text)
 
     @repo_files.ts_import_lookup
@@ -576,6 +581,14 @@ class ModuleResolver:
         home = next(self._around(posixpath.dirname(path)), ("", {}))[0]
         inside = path[len(home) + 1 :] if home else path
         return [posixpath.join(source, inside[len(out) + 1 :]) for out, source in self._layout(home)[0] if inside.startswith(f"{out}/")]
+
+    @repo_files.ts_import_lookup
+    def folders_near(self, file: str) -> frozenset[str]:
+        """The names of the folders beside a file, in its package and in the root."""
+        around = frozenset({"", posixpath.dirname(file), self.package_around(file)})
+        if around not in self._near:
+            self._near[around] = frozenset(posixpath.basename(folder) for base in around for folder in self._folders_in.get(base, ()))
+        return self._near[around]
 
     @repo_files.ts_import_lookup
     def package_around(self, path: str) -> str:

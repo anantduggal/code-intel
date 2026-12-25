@@ -331,8 +331,9 @@ def _update_sources(
     if ts_root and (changes.ts_settings or not changes.fe.is_empty):
         stage("walk")
         ts_walk = walk_ts_repo(ts_root, **scan.walk_kwargs("fe", ts_root), counted=_counted(work) if ts_real_paths else None)
-        moved = _moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
+        moved, asked = _moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
         typescript = _ts_importers(work.graph, changes, moved, ts_root if ts_real_paths else None)
+        typescript = replace(typescript, importers=typescript.importers | asked - changes.fe_paths)
         changes = replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *(moved - changes.fe_paths)})))
     before = _stored_part(work.graph, changes.whole) if changes.whole.files and changes.whole.told != changes.whole.languages else None
     cascade = _invalidate(work, changes, typescript, repo_path, log)
@@ -595,15 +596,18 @@ def _python_among(paths: set[str], graph: KnowledgeGraph) -> set[str]:
     return {node.file_path for node in files if node is not None and is_python(node)}
 
 
-def _moved_imports(graph: KnowledgeGraph, changes: _Changes, ts_walk: KnowledgeGraph, ts_root: Path, ts_real_paths: bool) -> set[str]:
-    """The TypeScript files with an import that leads elsewhere now. An import leads where it led in the stored graph, unless a file
+def _moved_imports(
+    graph: KnowledgeGraph, changes: _Changes, ts_walk: KnowledgeGraph, ts_root: Path, ts_real_paths: bool
+) -> tuple[set[str], set[str]]:
+    """The TypeScript files with an import that leads elsewhere now, and those that asked for a folder near them and get another answer. An import leads where it led in the stored graph, unless a file
     came or went or a project setting changed: then all are looked up again."""
     stored = ts_alone(graph) if ts_real_paths else graph
     before, now = ({node.file_path for node in frontend_files(each, None)} for each in (stored, ts_walk))
     if before == now and not changes.ts_settings:
-        return set()
+        return set(), set()
     mount = f"{FRONTEND}/" if ts_real_paths else ""  # what the TS stages put before a path of the graph
-    return {path.removeprefix(mount) for path in imports_that_move(stored, ts_walk, ts_root)}
+    moved, asked = imports_that_move(stored, ts_walk, ts_root)
+    return {path.removeprefix(mount) for path in moved}, {path.removeprefix(mount) for path in asked}
 
 
 @dataclass(frozen=True)
