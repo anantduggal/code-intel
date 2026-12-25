@@ -316,6 +316,35 @@ def test_a_review_goes_by_the_first_line_of_each_side(git_repo, base: str, head:
         assert ("bin/www" in _files(side.graph)) == (runs != "sh")
 
 
+def test_a_review_names_a_program_where_it_names_a_file_with_an_ending(git_repo) -> None:
+    """Of many users a review shows the first ones, after an edit and in a whole build."""
+    uses = WWW + "const all = [1].map(listen);\nclass Own extends Shop { price() { return RATE; } }\n"
+    uses = uses.replace("{ listen }", "{ listen, RATE, Shop }")
+    said = []
+    for path in ("bin/www", "bin/www.js"):
+        repo = git_repo(path.replace("/", "+"))
+        repo.write("package.json", PLAIN)
+        repo.write("app.js", APP.replace("{ listen,", "{ RATE, Shop, listen,") + "const RATE = 3;\nclass Shop {}\n")
+        for user in ("admin/start.js", path, "web/start.js"):
+            repo.write(user, uses.replace("'../app'", "'../app.js'"))
+        repo.write("tool.py", "def tool():\n    return 1\n")
+        first = repo.commit("first")
+        repo.write(path, uses.replace("'../app'", "'../app.js'").replace("return listen(port);", "return listen(port + 1);"))
+        second = repo.commit("second")
+        with SnapshotBuilder(repo.path) as builder:
+            updated, whole = builder.at(second, seed=builder.at(first)).graph, builder.at(second).graph
+        links = [
+            [(e.source_id, e.target_id, e.type) for e in graph.iter_edges() if e.type != EdgeType.CONTAINS] for graph in (updated, whole)
+        ]
+        assert links[0] == links[1]
+        said.append([str(link).replace("bin/www.js:www.js:", "bin/www:www:").replace("bin/www.js", "bin/www") for link in links[0]])
+        users = [
+            source.partition(":")[0] for source, target, type_ in links[0] if target == "app.js:listen:Function" and type_ == EdgeType.CALLS
+        ]
+        assert users == ["admin/start.js", path, "web/start.js"]
+    assert said[0] == said[1]
+
+
 def test_a_review_tells_what_a_program_still_calls(git_repo) -> None:
     from code_intel.review.engine import review  # the whole engine: only this test needs it
 

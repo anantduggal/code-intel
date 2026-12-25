@@ -248,6 +248,7 @@ def laid_out(snap: Snapshot) -> Path:
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
     """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
     TS/JS at its real paths, as ``code-intel build --repo`` builds it."""
+    from code_intel.review.link_order import in_order
     from pipeline.api_client_mapper import match_api_calls
     from pipeline.dead_code import detect_dead_code
     from pipeline.entry_points import detect_entry_points
@@ -262,6 +263,7 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     graph = analyze_heritage(graph, symtab, root)
     graph = analyze_types(graph, symtab, root)
     release_build_trees()
+    in_order(graph)  # as an update ends, so that both name the same first users
     graph = detect_dead_code(graph, root)
     return graph
 
@@ -300,7 +302,7 @@ def _plans(
 #: share one cached build of the same tree: a paired comparison of a review change costs no second build.
 _GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/repo_config.py",
                "code_intel/models.py", "code_intel/constants.py", "code_intel/review/snapshot.py",
-               "code_intel/review/refresh.py", "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
+               "code_intel/review/link_order.py", "code_intel/review/refresh.py", "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
 
 
 def _code_version() -> str:
