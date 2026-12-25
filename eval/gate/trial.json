@@ -1,0 +1,149 @@
+{
+ "at_once": 14,
+ "pairs": [
+  {
+   "base": "f40edd3798ad2d3a3ee56504852d47df6b33b294",
+   "new": "f40edd3798ad2d3a3ee56504852d47df6b33b294",
+   "shown": "main beside itself",
+   "projects": [
+    "poetry-core-2020",
+    "starlette",
+    "two-repositories",
+    "nebula"
+   ]
+  },
+  {
+   "base": "1dd4123ef912a300ae9c5d706de44154f37ce44c",
+   "new": "759971fcf169e640141a36690362b4574ea800d4",
+   "shown": "#711",
+   "projects": [
+    "excalidraw",
+    "directus"
+   ]
+  },
+  {
+   "base": "8d9a23c3e32067fc38c3a55427014024664c83dc",
+   "new": "dded264e11ed68e001b59dd0f489350d3e0efec0",
+   "shown": "#722",
+   "projects": [
+    "two-repositories"
+   ]
+  },
+  {
+   "base": "91516315777e47519cbf5486e84b432b12817a3a",
+   "new": "146a77149659a8aa3308d51921c02a425ab4bd15",
+   "shown": "#743",
+   "projects": [
+    "lemmy",
+    "axum"
+   ]
+  },
+  {
+   "base": "3cc2bc4450f2517f4219b07212ae7ecb838571f8",
+   "new": "758b86a0c9adc056d2d764dfd6eb22ec3e82489d",
+   "shown": "#754",
+   "projects": [
+    "freeCodeCamp",
+    "excalidraw"
+   ]
+  },
+  {
+   "base": "5f15a2291d4d8fbd461ace56225ede0af0023d38",
+   "new": "e1aa231596281245fc6d830754446fd62fea1a3d",
+   "shown": "#792",
+   "projects": [
+    "open-webui",
+    "ghostfolio"
+   ]
+  },
+  {
+   "base": "afb826712601d7206fdc0f8239a164ad33d25604",
+   "new": "a63ca060092fc6617216bedccfa8248f07ce8558",
+   "shown": "#810",
+   "projects": [
+    "pylint",
+    "starlette"
+   ]
+  },
+  {
+   "base": "514dd0fcf7eaffd2cf04012704354bedee40d819",
+   "new": "c622e580a99b5bc34503a02488a5aab7d6900112",
+   "shown": "#821",
+   "projects": [
+    "pylint",
+    "open-webui"
+   ]
+  },
+  {
+   "base": "10494a30e0f8904dfc10447488e6d5da602a3589",
+   "new": "2560dcce02d811eb85eb23b1a9ecdf2b52285420",
+   "shown": "#826",
+   "projects": [
+    "poetry-core-2020"
+   ]
+  },
+  {
+   "base": "2697ae0f60eab1707b9632690dd8b78068eeefae",
+   "new": "5e2e851909b5d990f24f06533abb32b7e0b97895",
+   "shown": "#845",
+   "projects": [
+    "excalidraw",
+    "ghostfolio"
+   ]
+  },
+  {
+   "base": "3dfd6227daad51aa09f0ce43175a65e86d8d019c",
+   "new": "7897d8e7a34c54b6b866df33b5385f016d6cd00c",
+   "shown": "#850",
+   "projects": [
+    "atuin",
+    "tokio"
+   ]
+  },
+  {
+   "base": "f3a546b5aeb6c029ea7cb917c74cf190a95b23f7",
+   "new": "346a64e86a7b5c6f8e437f97030ed45363b1d975",
+   "shown": "#851",
+   "projects": [
+    "caddy",
+    "nebula"
+   ]
+  },
+  {
+   "base": "7bced15f2823ba4dccf8fc3ea7f426312c6bd2ca",
+   "new": "971d0ab85bfb9b1d5d8783990e14ace1106ca38f",
+   "shown": "#879",
+   "projects": [
+    "open-webui",
+    "directus"
+   ]
+  },
+  {
+   "base": "0e9551d71552a874c6cc10c058b82f423a192477",
+   "new": "e8d3f44f275328f8d98b43092f7848920dfc15db",
+   "shown": "#880",
+   "projects": [
+    "axum",
+    "tokio"
+   ]
+  },
+  {
+   "base": "0b8d4a48c772dee9ef4f58efbb7dbc212cf11ffa",
+   "new": "360a8971ae38c4c253f82eca5f7b98db63662496",
+   "shown": "#934",
+   "projects": [
+    "ghostfolio",
+    "open-webui"
+   ]
+  },
+  {
+   "base": "18aeb453f065f8d34d6f26cbb2f5093e5a5a3651",
+   "new": "0e23d9aedeba5d82400e7809381a29e673a19e4b",
+   "shown": "#988",
+   "projects": [
+    "starlette",
+    "excalidraw"
+   ]
+  }
+ ]
+}
