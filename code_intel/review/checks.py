@@ -1084,10 +1084,12 @@ class _Names:
         language, lines = self._does[path]
         if lines is None or line not in lines:
             return True
-        a_variable = {Does.BOUND, Does.NOTED}
-        if self._gone.kind == NodeKind.METHOD and language in ONLY_BEHIND:
-            a_variable.add(Does.READ)
-        return not lines[line] <= a_variable
+        another = {Does.BOUND, Does.NOTED, Does.FIELD}
+        if self._gone.kind != NodeKind.METHOD:
+            another.add(Does.CALLED)
+        elif language in ONLY_BEHIND:
+            another.add(Does.READ)
+        return not lines[line] <= another
 
 
 def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:

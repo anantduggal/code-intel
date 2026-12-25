@@ -3001,6 +3001,21 @@ def test_a_file_that_imports_the_other_module_has_its_name_from_there(git_repo):
     assert not any(e.path == "pkg/basic.py" for f in found for e in f.evidence)  # its `any` comes from ext.configobj
 
 
+def test_in_rust_what_stands_behind_a_dot_is_no_removed_function_and_a_field_no_removed_method(git_repo):
+    repo = git_repo("shop")
+    repo.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\n')
+    repo.write("src/lib.rs", "pub mod names;\npub mod show;\n")
+    names = "pub struct Names { pub first: u8 }\n\nimpl Names {\n    pub fn new() -> Names { Names { first: 1 } }\n"
+    repo.write("src/names.rs", f"pub fn listed() -> Vec<u8> {{ vec![1] }}\n\n{names}    pub fn sorted(&self) -> u8 {{ 1 }}\n}}\n")
+    show = "use crate::names;\n\npub struct Row { sorted: u8, listed: u8 }\n\npub fn show(row: &Row, all: &names::Names) -> u8 {\n"
+    repo.write("src/show.rs", f"{show}    let first = names::listed();\n    first[0] + all.sorted() + row.sorted\n}}\n")
+    repo.commit("start")
+    repo.write("src/names.rs", f"{names}}}\n")
+    repo.write("src/show.rs", f"{show}    let first = [row.listed];\n    first[0] + all.sorted()\n        + row.sorted\n}}\n")
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert [e.snippet.strip() for f in findings for e in f.evidence] == ["first[0] + all.sorted()"]
+
+
 #: A method goes with its last call, and the line that called it sets a variable of its own by that name. By language: the file of the class
 #: with the method and without it, and the file that used it: as it was, with the variable alone, and with the variable and a call left over.
 NAMED_ALIKE = {
