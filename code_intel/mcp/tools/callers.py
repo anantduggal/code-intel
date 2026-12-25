@@ -22,6 +22,7 @@ from code_intel.mcp.tools.users import users_of
 from code_intel.models import is_aside, is_unnamed
 from code_intel.skills.beside import Home, by_form
 from code_intel.skills.grammar import under_a_decorator
+from code_intel.skills.handed import Goes, names_go_on, reads_all_of, word_goes
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Hit, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
 from pipeline.languages.of_file import as_text_says, suffix
@@ -182,14 +183,7 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
             beside[name] = sorted(text.in_settings)
         if text.only_the_word:
             only_the_word[name] = len(text.only_the_word)
-    shape, handed_on = only_shape(adapter, as_a_value), dict[str, set[Place]]()
-    lines = source.lines_of({row["file_path"] for on in as_a_value.values() for row in on.values()})
-    for i, row in ((i, row) for user, on in as_a_value.items() for i, row in on.items() if (user, i) not in shape):
-        name, path = nodes[i][1], row["file_path"]
-        for line, *_ in row["places"]:
-            text_there = lines[path][line - 1] if line <= len(lines.get(path, ())) else ""
-            if hands_it_on(text_there, names.get((name, path), [name]), path):
-                handed_on.setdefault(name, set()).add((path, line))
+    handed_on = _handed_on(as_a_value, nodes, names, adapter, source)
     for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in CAN_BE_RUN}, source, store):
         handed_on.setdefault(nodes[i][1], set()).add(place)
     by_name = {name: sorted(places) for name, places in handed_on.items()}
@@ -200,6 +194,43 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     asked = asking_lines(unnamed, source, store, most)
     inside = sorted({place for text, by_links in zip(texts, explained, strict=True) for place in text.inside(by_links)})
     return Open(found, beside, only_the_word, by_name, unjudged, inside, ids_of, sorted(outside), nameless, asked)
+
+
+def _handed_on(
+    as_a_value: dict[str, dict[str, Any]],
+    nodes: Mapping[str, Any],
+    names: Mapping[tuple[str, str], list[str]],
+    adapter: Any,
+    source: Source,
+) -> dict[str, set[Place]]:
+    """By name, the lines from which somebody can run one of these symbols who need not name it. ``as_a_value``: who has which one in another way
+    than by a call. A line that proves to hand nothing on is left out; one that only runs something made with the symbol, where another line stays."""
+    shape, found, run_there = only_shape(adapter, as_a_value), dict[str, set[Place]](), dict[str, set[Place]]()
+    rows = sorted((row["file_path"], i, user) for user, on in as_a_value.items() for i, row in on.items() if (user, i) not in shape)
+    text = {path: ("\n".join(lines).encode(), lines) for path, lines in source.lines_of({path for path, _, _ in rows}).items()}
+    named = dict[tuple[str, int, str], bool | None]()  # one line can have a name, and links, thousands of times
+    for path, i, user in rows:
+        whole, lines = text.get(path, (b"", []))
+        called, ending = names.get((nodes[i][1], path), [nodes[i][1]]), suffix(as_text_says(path, whole))
+        for line, *more in as_a_value[user][i]["places"]:
+            row = lines[line - 1] if line <= len(lines) else ""
+            column = more[0] if more else None
+            if (
+                column is None or not row or not reads_all_of(ending)
+            ):  # nothing says which word of the line it is: ``run(class Cart {})``, a text
+                on, how = hands_it_on(row, called, path), Goes.NOT
+            else:
+                if (path, line, i) not in named:
+                    named[path, line, i] = names_go_on(whole, ending, line, row.encode(), called)
+                on, how = named[path, line, i], word_goes(whole, ending, line, column, called)
+            if on or how in (Goes.ON, Goes.A_PART, Goes.TAKEN):
+                found.setdefault(i, set()).add((path, line))
+            elif how is not Goes.NOT:
+                run_there.setdefault(i, set()).add((path, line))
+    by_name = dict[str, set[Place]]()
+    for i, there in {**run_there, **found}.items():
+        by_name.setdefault(nodes[i][1], set()).update(there)
+    return by_name
 
 
 def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
