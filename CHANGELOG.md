@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Python package that moves into `src/` breaks nobody, and `review`, `diff-impact` and `pr` say so.** With `shop/` moved to `src/shop/`, or `shop.py` to
+  `src/shop/__init__.py`, `from shop.tax import rate` finds it as before. `review` called that an error at each import, `diff-impact` "will break" for each
+  name that a file passed on. What really goes on the way, and what moves under another name, is told as before.
 - **`diff-impact` and the pull request comment count a call that stands at the top of a file.** When a parameter of `price` or of the constructor
   of `Cart` changes, `price(1)`, `cart = Cart(1)` and a test in `it("...", () => { ... })` are told with their file and line under "may not fit".
   Before, such a file was left out as one that only imports the function, unless its call surely breaks, so the answer could be "0 affected".
