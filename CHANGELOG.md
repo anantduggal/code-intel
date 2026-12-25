@@ -1404,6 +1404,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The second question to a running server is faster than the first.** `callers`, `impact` and `sites` did the same work for each question: they read the
+  graph's list of files and words, and took the stamp of every file a second time. A server now keeps what it read from a graph until the next one is
+  there, and takes each file's stamp once for a question. `impact` no longer opens a file where the graph has a link for each place of the name. An edit,
+  a new file or another branch is in the very next answer, as before.
 - **`impact` names the lines that ask for a route by its path, and for an event by its text.** `app.get("/orders/:id", (req, res) => …)` has no name
   that another line could say. The lines with `/orders/` in a request that is put together, on a page, in YAML or in the settings of a proxy are told
   now, and those with `emit("done")` for `socket.on("done", …)`. Anybody outside of the project can ask, too: the answer says that it is whole of
