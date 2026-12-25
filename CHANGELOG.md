@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- For contributors: the tables of Python call cases are built once for each table, with a file for each case, and no longer
+  once for each case.
 - For contributors: what an update does to the links of files that nobody edited is one test with fifteen small stories. Two
   older tests of it compared only full builds and never looked at the update.
 - **A server for other machines sees every edit, also where a change of yours is hidden from git.** It then answers from a second folder
