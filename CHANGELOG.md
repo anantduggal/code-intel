@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A search for many names is quick on a Mac with Apple's git, too.** `diff-impact` and `review` ask git where the names of a change stand. Apple's git does
+  not compile that pattern: it tried each name at each word of the project. With 1,150 names one search took 100 seconds, and one that takes 120 ends the
+  command with an error. What the names begin with is written once now, so git is done with most of them at the first letter.
 - **An address that is written later is found through the project's own function, too.** With `get(API.orders)`, where `get` sends the request, and
   `API.orders = "/api/v2/orders"` in some file, nobody was found to ask for `/api/v2/orders`, and `let url = "/a"; if (beta) url = "/b"` before
   `get(url)` gave no request at all. Each value counts now, as it does for `fetch(API.orders)`. Existing graphs are rebuilt once.
