@@ -18,7 +18,7 @@ Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `
 **Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
 a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
 all of them when there are several, and `metadata.built` those that build a value. A type that is only named, as in `fn f(t: &Twig)` or
-`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`). In the body of a
+`schema_for!(Twig)`, has no link. In the body of a
 `macro_rules!` the macro is the user, and the name is looked up where the macro is used; where nobody uses it, the link is possible only.
 
 **Fields.** Each named, tuple and variant field is a node (`src/lib.rs:Order.paid:Field`, `State.Open.since`, `Pair.0`) that names its type in
@@ -105,8 +105,15 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 
 For a macro invoked in a module, trait or impl, `callers` names the file once per macro,
 however many times the file invokes it. A generated function with its own node owns its
-invocation instead. Only the macro itself is called at an item site. Its arguments may be
-declarations or data.
+invocation instead.
+
+**Items in a macro call.** Where the words between the brackets of such a call are items and nothing else (`cfg_fs! { pub mod fs; }`,
+`pin_project! { pub struct Take<T> { .. } }`, `lazy_static! { static ref TABLE: T = make(); }`), they are read like any other item, at their own
+place, also in a call in a call; so is each branch of `if #[cfg(X)] { .. } else { .. }`, the form of `cfg_if!`, under its `cfg`. No macro is known
+by its name. Where the project itself writes the macro, the `cfg` that it puts in front of each item counts, and one that writes nothing of what it gets
+stays closed. A function that a macro gets and nobody uses is suspected at most, never told dead: the macro may make a test of it, or
+hand it out. A call that holds anything else (`bitflags!`, a table of cases) stays as it is.
+
 An unqualified macro from a dependency needs an import, including a matching `#[macro_use]`.
 Rust keeps imports and exports inside `cfg_attr` across build configurations.
 

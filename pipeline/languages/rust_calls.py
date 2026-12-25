@@ -45,7 +45,6 @@ from pipeline.languages.rust_fields import (
     names_a_value,
 )
 from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
-from pipeline.source import read_source
 
 _QUERY = """
 (call_expression) @call
@@ -533,7 +532,7 @@ class CallTracer:
             if rf is None or rf.module is None:
                 continue
             try:
-                src = read_source(rf.abs_path)
+                src = rf.read()
             except OSError:
                 continue
             spans: dict[tuple[int, int], str] = {}
@@ -544,6 +543,8 @@ class CallTracer:
             units: list[_Unit] = []
             self.walk(tree.root_node, src, 0, spans, None, units)
             self._under_other_cfgs(units, src, spans)
+            for at, macro in {call.at: call.macro for call in rf.in_calls}.items():
+                self._macro_edge(macro, at, src.count(b"\n", 0, at) + 1, self._of_the_file(*self.st.item_macros[path, at]))
         self._ask_as((None, "", ()))
         self._link_body_types()
         self._link_type_uses()
@@ -639,8 +640,8 @@ class CallTracer:
                 mac = node.child_by_field_name("macro")
                 if site and mac is not None:
                     file_id, module = site
-                    owner = Frame(file_id, None, module, Scope(module), [], {}, -neg_end, None)
-                    self._macro_edge(mac, src, line0 + node.start_point[0] + 1, owner)
+                    owner = self._of_the_file(file_id, module, -neg_end)
+                    self._macro_edge(_t(mac, src), mac.start_byte, line0 + node.start_point[0] + 1, owner)
                     self._keep_names_in(node, file_id)
         for _end, let, fr in w.pending:
             self._bind_in_block(w, root.end_byte, let, src, fr)
@@ -847,7 +848,7 @@ class CallTracer:
         """A macro call: an edge to the macro, then the calls in its arguments, re-parsed as a body."""
         mac = node.child_by_field_name("macro")
         if mac is not None:
-            self._macro_edge(mac, src, line0 + node.start_point[0] + 1, frame)
+            self._macro_edge(_t(mac, src), mac.start_byte, line0 + node.start_point[0] + 1, frame)
         tt = next((c for c in node.named_children if c.type == "token_tree"), None)
         if tt is None or tt.end_byte - tt.start_byte < 4:
             return
@@ -971,12 +972,17 @@ class CallTracer:
                 return asked
         return None
 
-    def _macro_edge(self, mac, src: bytes, line: int, frame: Frame) -> None:
-        target = self.resolve_macro(_t(mac, src), frame)
+    @staticmethod
+    def _of_the_file(file_id: str, module: Module, end: int = 0) -> Frame:
+        """What stands in no function belongs to the file."""
+        return Frame(file_id, None, module, Scope(module), [], {}, end, None)
+
+    def _macro_edge(self, macro: str, at: int, line: int, frame: Frame) -> None:
+        target = self.resolve_macro(macro, frame)
         if target is not None and target.node_id:
             place = (id(frame.module), frame.caller if frame.uses or frame.locals else "")
             self.macro_users[target.node_id].setdefault(place, frame)
-            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, mac.start_byte)
+            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, at)
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -2245,6 +2251,8 @@ class CallTracer:
             return converted
         if recv.kind == "bound" and recv.path and name in ("as_ref", "borrow", "into"):
             return recv.arg(0)
+        if recv.kind == "item" and name in ("as_mut", "as_ref"):
+            return recv  # a type without one of its own, or this would be resolved: it stands behind a `Pin`, by `pin!(x)`, whose own it is
         return self._iterator_method(self._as_iter(recv, name), name, args, src, frame, cache, depth)
 
     def _iterator_method(self, recv: Ty, name: str, args, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:

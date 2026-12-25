@@ -40,6 +40,7 @@ from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.rust_cfg import Gates, can_hold_together, features_of
 from pipeline.languages.rust_fields import field_id, one_line
+from pipeline.languages.rust_unfold import Blank, InCall, Unfolder, without
 from pipeline.source import read_source
 from pipeline.symbol_names import DefinitionIds
 
@@ -207,6 +208,19 @@ class RustFile:
     mod_rs: bool = True
     orphan: bool = False
     is_test: bool = False
+    blanks: list[Blank] = field(default_factory=list)  # what is taken out of its text, so that the items in macro calls stand like the others
+    in_calls: list[InCall] = field(default_factory=list)  # those items
+
+    def gates_at(self, byte: int) -> tuple[str, ...]:
+        """The `cfg`s that a macro call puts on the item there."""
+        return tuple(gate for call in self.in_calls if call.start <= byte < call.end for gate in call.gates)
+
+    def macro_at(self, byte: int) -> str | None:
+        """The macro that gets the item there: of a call in a call the inner one."""
+        return next((call.macro for call in reversed(self.in_calls) if call.start <= byte < call.end), None)
+
+    def read(self) -> bytes:
+        return without(read_source(self.abs_path), self.blanks)
 
 
 def _gates(attributes: Iterable[str]) -> tuple[str, ...]:
@@ -409,6 +423,9 @@ class RustPlugin(BaseLanguagePlugin):
                 continue
             trees[path] = self._grammar.parse(sources[path])
             st.files[path] = RustFile(path, ctx.root / rel, rel)
+        unfolder = Unfolder(self._grammar.parse, trees)
+        for path, rf in st.files.items():
+            sources[path], trees[path], rf.blanks, rf.in_calls = unfolder.unfold(path, sources[path], trees[path])
         self._place_files(st, trees, sources, mount)
         self._collect_fn_macros(st, trees, sources)
         for path in sorted(st.files):
@@ -496,7 +513,7 @@ class RustPlugin(BaseLanguagePlugin):
             queue = [rf]
             while queue:
                 cur = queue.pop(0)
-                for name, path_attr, inline, cfg_test, cfgs, macro_use in self._mod_decls(trees[cur.path].root_node,
+                for name, path_attr, inline, cfg_test, cfgs, macro_use in self._mod_decls(cur, trees[cur.path].root_node,
                                                                                           sources[cur.path]):
                     child = self._child_file(st, cur, name, path_attr, inline)
                     if child is None:
@@ -545,7 +562,7 @@ class RustPlugin(BaseLanguagePlugin):
             rf.mod_rs = rf.path.endswith(("/mod.rs", "/lib.rs", "/main.rs")) or rf.path in ("mod.rs", "lib.rs", "main.rs")
             st.modules[rf.path] = rf.module
 
-    def _mod_decls(self, root, source: bytes) -> list[
+    def _mod_decls(self, rf: RustFile, root, source: bytes) -> list[
             tuple[str, str | None, tuple[tuple[str, str | None], ...], bool, tuple[str, ...], bool]]:
         """``mod x;`` declarations of a file: (name, #[path] value, enclosing inline modules with theirs, under
         cfg(test), cfgs, #[macro_use])."""
@@ -561,6 +578,7 @@ class RustPlugin(BaseLanguagePlugin):
                     name_node = child.child_by_field_name("name")
                     if name_node is not None:
                         name = text(name_node, source)
+                        attrs += [f"#[{gate}]" for gate in rf.gates_at(child.start_byte)]
                         test = cfg_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in attrs)
                         path_attr = next((m.group(1) for a in attrs
                                           if (m := re.search(r'#\[\s*path\s*=\s*"([^"]+)"', a))), None)
@@ -1411,7 +1429,7 @@ class _Emitter:
             sib = sib.prev_named_sibling
         attrs.reverse()
         docs.reverse()
-        return attrs, ("\n".join(docs) or None)
+        return [*attrs, *(gate for gate in self.rf.gates_at(node.start_byte) if gate not in attrs)], ("\n".join(docs) or None)
 
     def _around(self, decl) -> list[tuple[str, list[str]]]:
         """(kind, attributes) of the items around an item, innermost first."""
@@ -1469,6 +1487,8 @@ class _Emitter:
         test = is_test or _any(_TEST_ATTRS.match, attrs) or _any(_CFG_TEST.fullmatch, cfgs)
         if cfgs:
             meta = {**meta, "cfg": cfgs}
+        if (macro := self.rf.macro_at(decl.start_byte)) is not None:
+            meta = {**meta, "in_macro_call": macro}
         anc = decl.parent
         while anc is not None and anc.type not in ("function_item", "source_file"):
             anc = anc.parent
@@ -1510,6 +1530,9 @@ class _Emitter:
     def items(self, container, module: Module, *, prefix: str, parent_id: str, is_test: bool) -> None:
         for child in container.named_children:
             self.item(child, module, prefix=prefix, parent_id=parent_id, is_test=is_test)
+        for call in self.rf.in_calls:  # its items stand in the open now, and the call still uses the macro; an inner module has said so before
+            if container.parent is None or container.start_byte <= call.at < container.end_byte:  # a file's tree begins at its first word
+                self.st.item_macros.setdefault((self.rf.path, call.at), (self.fnode.id, module))
 
     def item(self, child, module: Module, *, prefix: str, parent_id: str, is_test: bool, in_fn: bool = False) -> None:
         t = child.type
