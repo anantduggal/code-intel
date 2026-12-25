@@ -693,7 +693,9 @@ class _Head:
             return False
         if ref.imported is None:
             return True  # what has the name today is no definition: `rate = None`
-        name, bound = next((n, by) for n, by in module.bound_in(ref.at.scopes[-1]).items() if ref.imported in by)
+        # after a ``global`` the import gives the name to the file, and not to the function that it stands in
+        around = (each for scope in reversed(ref.at.scopes) for each in module.bound_in(scope).items())
+        name, bound = next((n, by) for n, by in around if ref.imported in by)
         if self.all_of(module.path, bound, gone, defined=name in module.defined) is not _Found.HERE:
             return True
         return None if self._given_as_before(module, {name}, ref.at) else False
