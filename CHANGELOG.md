@@ -1664,6 +1664,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Tests only: the forms that a Rust macro can have in front of an arrow (`hashmap! { helper(1) => 2 }`) are tested at the
+  top of a file alone, no longer in a function as well, and the ten that were right before the cure they came with are gone.
 - **`impact` answers sooner for a name that is a common word in a large data file.** For `url` and `search`, which stand 97,000 and 48,000 times in one file,
   a fifth and two fifths of the time of the processor went into three questions asked of each place at more than they cost.
 - **`impact` names a line of settings, a script or a page only where it may use the symbol, and counts the others.** For a function `set` it named each
