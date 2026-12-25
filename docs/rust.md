@@ -96,7 +96,8 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   other bounds and the return type may still rule it out.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
-- **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
+- **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on
+  the function counts, and so does one on the statement, arm, field or element that the call stands in.
 - **So does a call by a name that a `use`, a glob or a `mod` gives to two things, each under a `cfg`** (`#[cfg(unix)] use unix::open;` beside
   `#[cfg(windows)] use windows::open;`), and what is called on the types behind such a name. A path that names one of the two leads to that one alone.
   What stands under `cfg(test)` is what the tests of its crate get, and nobody else. What can never be built together with the caller is left out: a function under
