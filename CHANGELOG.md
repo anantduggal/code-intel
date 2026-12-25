@@ -1471,6 +1471,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- For contributors: tests hold what `code-intel review` says of a Go name that several packages have: two packages of one name, an import
+  that leads to another package now, and a function that is gone while others of its name stay. Nothing changes in how code-intel behaves.
 - **The tests of our own measuring programs for Go, Rust and TypeScript stand in files of their own**, apart from the tests of what
   code-intel does. Nothing changes in how code-intel behaves.
 - For contributors: the 470 cases of `test_go_uses.py` are reviewed from two folders in place of two commits, in about a quarter of the time.
