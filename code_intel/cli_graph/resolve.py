@@ -27,7 +27,7 @@ from typing import Any
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
 from code_intel.db import LINKS, among, in_any_letters
 from code_intel.dispatch import StoredFits, groups_through
-from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_beside, fields_meant, in_file, with_versions
+from code_intel.mcp.resolve import also_fields, are_versions, by_path, elsewhere, fields_beside, fields_meant, in_file, with_versions
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -256,13 +256,16 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
         return Resolution(None, ranked, how=how, message=f"--pick {pick} is out of range (1-{len(ranked)}).")
     if len(ranked) == 1:
         return Resolution(ranked[0]["id"], ranked, how=how, message=beside, beside=fields_beside(q, adapter) if how != "field" else [])
-    best, second = ranked[0], ranked[1]
-    clear = not best["is_test"] and (
+    best = ranked[0]
+    versions = [each for each in ranked if each is best or are_versions((best["id"], each["id"]))]
+    second = next((each for each in ranked if each not in versions), None)
+    clear = second is not None and not best["is_test"] and (
         second["is_test"] or _kind_rank(best) < _kind_rank(second)
     )
-    if clear:
+    if clear and len(versions) == 1:
         return Resolution(best["id"], ranked, how=how, message=beside)
+    left = versions if clear else ranked  # the versions of the best one come first, and `--pick` counts them as it counts all
     return Resolution(
-        None, ranked, how=how,
-        message=f"`{q}` names {len(ranked)} symbols. Re-run with one of the ids below, or --pick N.",
+        None, left, how=how,
+        message=f"`{q}` names {len(left)} symbols. Re-run with one of the ids below, or --pick N.",
     )

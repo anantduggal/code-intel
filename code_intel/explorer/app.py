@@ -88,6 +88,7 @@ from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from code_intel.mcp.tools.sql import DEFAULT_ROWS, answer_sql
+from code_intel.models import is_aside
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
@@ -416,7 +417,7 @@ def register_tools(
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
         whole, names = _resolve(symbol), [name for name in map(str.strip, symbol.split(",")) if name]
-        if are_versions(whole.candidates):
+        if are_versions([i for i in whole.candidates if not is_aside(i)] or whole.candidates):  # with the field of the name, if it has one
             found = {i: Resolution(i) for i in whole.candidates}
         elif whole.node_id is not None or whole.candidates or len(names) < 2:
             return _about(whole, include)

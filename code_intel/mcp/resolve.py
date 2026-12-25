@@ -105,9 +105,11 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if len(ids) == 1:
         both = fields_beside(q, adapter)
         return Resolution(ids[0], also, [*ids, *both] if both else [])
+    fields = fields_beside(q, adapter) if are_versions(ids) else []
     if symbols is not None and _clear_best(q, ids, symbols):
-        return _resolved_with_alternatives(q, ids, symbols, also)
-    return _listed(q, ids + groups, symbols)
+        best = _resolved_with_alternatives(q, ids, symbols, also)
+        return Resolution(best.node_id, best.message, best.candidates + fields)
+    return _listed(q, ids + fields + groups, symbols)
 
 
 def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:

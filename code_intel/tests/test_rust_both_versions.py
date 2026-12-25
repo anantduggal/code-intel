@@ -118,6 +118,50 @@ def test_a_number_an_id_and_what_stands_once_mean_one(shop: Path, asked: str) ->
         assert "names 2" not in _told(shop, command, asked)
 
 
+CLOCK = """\
+#[cfg(unix)]
+pub fn now() -> u8 { 1 }
+#[cfg(windows)]
+pub fn now() -> u8 { 2 }
+pub struct Clock { pub age: u8 }
+impl Clock {
+    pub fn now(&self) -> u8 { now() }
+    #[cfg(unix)]
+    pub fn age(&self) -> u8 { self.age }
+    #[cfg(windows)]
+    pub fn age(&self) -> u8 { self.age + 1 }
+}
+pub fn asks(c: &Clock) -> u8 { c.now() + c.age() }
+"""
+
+
+def test_the_versions_of_the_best_one_are_told_where_another_has_the_name(tmp_path: Path) -> None:
+    """`src/clock.rs:now` is the function, before the method `Clock.now`, also where the file has the function twice."""
+    repo = Repo(tmp_path / "repo")
+    for path, text in {"Cargo.toml": FILES["Cargo.toml"], "src/lib.rs": "pub mod clock;\n", "src/clock.rs": CLOCK}.items():
+        repo.write(path, text)
+    repo.commit("clock")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    here = "src/clock.rs:"
+    for command in ("callers", "impact"):
+        said = json.loads(_printed(repo.path, command, f"{here}now", "--json"))
+        assert [each["symbol"]["id"] for each in (said, *said["versions"])] == [f"{here}now:Function", f"{here}now#2:Function"], command
+        for number, meant in ((1, "now"), (2, "now#2")):
+            assert (
+                json.loads(_printed(repo.path, command, f"{here}now", "--json", "--pick", str(number)))["symbol"]["id"]
+                == f"{here}{meant}:Function"
+            )
+        said = json.loads(_printed(repo.path, command, "Clock.age", "--json"))  # a method twice, and the field of its name
+        assert [each["symbol"]["id"] for each in (said, *said["versions"])] == [f"{here}Clock.age:Method", f"{here}Clock.age#2:Method"], (
+            command
+        )
+        assert [each["symbol"]["id"] for each in said["fields"]] == [f"{here}Clock.age:Field"], command
+        told = _told(repo.path, command, "Clock.age")
+        assert all(f"[src/clock.rs:{line}]" in told for line in (5, 9, 11)), (command, told)
+    about = _told(repo.path, "context", "Clock.age")
+    assert all(each in about for each in ("{ self.age }", "{ self.age + 1 }", "pub age: u8")), about
+
+
 def test_types_of_two_modules_are_still_two_symbols(shop: Path) -> None:
     for asked, kind in (("Handle", "Class"), ("Handle::new", "Method")):
         said = json.loads(_printed(shop, "callers", asked, "--json"))
