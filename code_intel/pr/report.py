@@ -13,7 +13,8 @@ Sections:
 - ``dead_code``: changed symbols the graph finds unreachable (``new`` when the diff added them)
 - ``hubs``: changed symbols with many callers, and the tests that reach them (``tests_for``, any signal)
 - ``tests``: test files to run: tests with a direct path to the change (``tests_for``), then test files the diff edits
-- ``test_commands``: how to run them (``run``), each language by its own runner; ``by_hand``: those of a language that has none here;
+- ``test_commands``: how to run them (``run``), each language by its own runner; ``notes``: by the command what its reader has to know;
+  ``by_hand``: those of a language that has none here;
   ``left_out``: how many the commands do not run, since they are more than :data:`TESTS_IN_COMMANDS`
 - ``removed``: definitions the diff deletes that the graph no longer has or that code still uses: where that code breaks
   (``referenced_by``), where another definition of the name answers now (``rebound``; the symbols around both are in the
@@ -106,7 +107,8 @@ def _test_commands(tests: list[str], hits: list[SelectedTest], repo: Path, head:
     else:
         source, listed = partial(read_text, repo, head), partial(tracked_at, repo, head)
         run, by_hand = commands_for_files(given, hits, read_text=source, listed=listed, follow=follow)
-    return {"run": run, "by_hand": by_hand, "left_out": len(tests) - len(given)}
+    notes = {command: note for command, note in run.items() if note}
+    return {"run": [*run], "notes": notes, "by_hand": by_hand, "left_out": len(tests) - len(given)}
 
 
 def _edited_tests(diffs: list[FileDiff]) -> list[str]:

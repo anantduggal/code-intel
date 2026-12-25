@@ -46,6 +46,9 @@ Closest first (hops from the code; "may" = through an object of a class whose me
 
 - **Two commands.** The closest 25 give fast feedback. "All" is the safe set to run before merging. For a diff, the first
   command holds every test at most one hop from a change, also when they are more than 25.
+- **What to know of a command** stands on a line below it: that it is the whole test script, or how the other test program is started where no
+  script says which one it is. A command is alone on its line, so you can copy it. `--json` has these lines in `notes`, by the command, and
+  `--command` prints them to stderr.
 - **Each line** gives the hops from the code and how the test reaches it: a direct call, a pytest fixture, a
   method called on a fixture's object, an object of a class whose method reaches the code ("may"), or a name
   match.

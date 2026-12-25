@@ -302,7 +302,7 @@ def test_a_path_with_brackets_is_printed_as_it_is(rich: bool, monkeypatch: pytes
     counts = {"changed": 1, "files": 1, "affected": 1, "will_break": 1, "may_not_fit": 0, "uses_it": 0, "likely_affected": 0, "may_need_testing": 0, "outside_callers": 0}
     changed = {**symbol, "change": "modified", "lines_changed": 2, "callers": 1}
     report = {"counts": counts, "spec": page, "changed": [changed], "outside_callers": [], "dead_code": [], "hubs": [], "tests": [user],
-              "test_commands": {"run": [f"npm test -- {user}"], "by_hand": [], "left_out": 0},
+              "test_commands": {"run": [f"npm test -- {user}"], "notes": {}, "by_hand": [], "left_out": 0},
               "tiers": {"will_break": [], "may_not_fit": [], "uses_it": [], "likely_affected": [], "may_need_testing": []}}
     render.render_report(render.Out(), report, 20)
     out = capsys.readouterr().out

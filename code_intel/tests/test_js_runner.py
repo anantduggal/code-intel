@@ -7,19 +7,25 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
 
-from code_intel.advanced.js_runner import commands
+from code_intel.advanced import js_runner
 from code_intel.advanced.tests_for import Source
 from code_intel.review import ts_names
 from pipeline.ts_modules import ModuleResolver
 
 TEST = "src/cart.test.ts"
-UNSAID = f"npx vitest run {TEST}   # or: npx jest {TEST}"
+UNSAID = f"npx vitest run {TEST}"
 OWN = f"CI=true npm test -- {TEST}"
-WHOLE = "CI=true npm test   # the whole test script: it takes no names of files, so it says nothing of a file that it does not run"
+WHOLE = "CI=true npm test"
+
+
+def commands(paths: Iterable[str], source: Source) -> list[str]:
+    """Without what their reader has to know, which stands beside them."""
+    return [*js_runner.commands(paths, source)]
 
 
 def _project(root: Path, files: dict[str, str]) -> Source:
@@ -226,7 +232,22 @@ def test_each_package_of_a_workspace_has_its_own(tmp_path: Path) -> None:
 def test_a_script_that_starts_those_of_the_packages_does_not_test_one_without(tmp_path: Path, script: str) -> None:
     files = {"package.json": _scripts(test=script), "packages/a/package.json": "{}", "packages/a/x.test.js": ""}
     source = _project(tmp_path, files)
-    assert commands(["packages/a/x.test.js"], source) == ["npx vitest run packages/a/x.test.js   # or: npx jest packages/a/x.test.js"]
+    assert commands(["packages/a/x.test.js"], source) == ["npx vitest run packages/a/x.test.js"]
+
+
+@pytest.mark.parametrize(
+    ("script", "note"),
+    [
+        (None, f"Or, if the project uses jest: `npx jest {TEST}`"),
+        ("sh a.sh `b`", "This is the whole test script: it takes no names of files, so it says nothing of a file that it does not run"),
+        ("sh a.sh && make `b`", "It runs by itself, without the rest of the test script: `` sh a.sh && make `b` ``"),
+    ],
+    ids=["another program", "the whole script", "by itself"],
+)
+def test_what_the_reader_has_to_know_stands_beside_the_command(tmp_path: Path, script: str | None, note: str) -> None:
+    files = {TEST: "import 'node:test'" if note.startswith("It") else "", **({"package.json": _scripts(test=script)} if script else {})}
+    ((command, said),) = js_runner.commands([TEST], _project(tmp_path, files)).items()
+    assert said == note and "#" not in command
 
 
 #: Scripts with node alone.
@@ -325,8 +346,7 @@ CHOSEN = {"one": "test/one.test.js", "two": "test/two.test.js"}
 def test_where_nobody_knows_that_the_names_arrive_each_file_runs_by_itself(tmp_path: Path, shape: str) -> None:
     scripts, before, _ = NO_NAMES[shape]
     source = _project(tmp_path, {"package.json": _scripts(**scripts), **dict.fromkeys(CHOSEN.values(), "import 'node:test'")})
-    said = f"   # by itself: without the rest of the test script, {scripts['test']!r}"
-    assert commands([*CHOSEN.values()], source) == [f"{before} {name}{said}" for name in CHOSEN.values()]
+    assert commands([*CHOSEN.values()], source) == [f"{before} {name}" for name in CHOSEN.values()]
 
 
 @pytest.mark.skipif(not (shutil.which("node") and shutil.which("npm")), reason="node or npm is not installed")

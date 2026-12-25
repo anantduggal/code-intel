@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from code_intel.mcp.formatting import format_symbol_ref
+from code_intel.mcp.formatting import flat, format_symbol_ref, in_code
 from code_intel.mcp.hints import query_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType, filter_results_by_scope
 from search.hybrid import SearchResult
@@ -43,20 +43,6 @@ def _parse_node_id(node_id: str) -> tuple[str, str, str]:
     return node_id, node_id, ""
 
 
-def _flat(text: str) -> str:
-    """``text`` on one line: a name or path from the repository must not start an answer row of its own."""
-    return " ".join(text.split())
-
-
-def _inline(text: str) -> str:
-    """A name from the repository, on one line and inert: a code span, so markdown in it shows as text. The fence is
-    one backtick longer than the longest run of backticks inside it (CommonMark)."""
-    text = _flat(text)
-    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
-    pad = " " if text.startswith("`") or text.endswith("`") else ""
-    return f"{fence}{pad}{text}{pad}{fence}"
-
-
 def _ref_and_kind(result: SearchResult) -> tuple[str, str]:
     """How a result is named in the answer: ``name [file:line]`` and its kind; a group (it has no file of its own, and
     its id holds a key) by its own name and kind, a process also by its entry point's id, since two can share a name.
@@ -65,9 +51,9 @@ def _ref_and_kind(result: SearchResult) -> tuple[str, str]:
     kind = result.kind or kind
     if kind in GROUP_KINDS:
         if kind == "Process" and result.node_id.startswith("process:"):
-            kind += f", entry {_inline(result.node_id.removeprefix('process:'))}"
-        return _inline(result.name or name), kind
-    return _flat(format_symbol_ref(name, file_path, result.start_line)), kind
+            kind += f", entry {in_code(flat(result.node_id.removeprefix('process:')))}"
+        return in_code(flat(result.name or name)), kind
+    return flat(format_symbol_ref(name, file_path, result.start_line)), kind
 
 
 def _format_single_result(result: SearchResult, rank: int | None = None) -> str:
@@ -259,7 +245,7 @@ def _body_lines(results: list[SearchResult], groups: dict[str, set[str]], view: 
 
 def _section_lines(placed: list[tuple[int, SearchResult]], groups: dict[str, set[str]], view: _View) -> list[str]:
     """The results as one list, or with a ``###`` section for each process that has one of them, then the others."""
-    sections = [(_inline(name), [(rank, r) for rank, r in placed if r.node_id in ids]) for name, ids in groups.items()]
+    sections = [(in_code(flat(name)), [(rank, r) for rank, r in placed if r.node_id in ids]) for name, ids in groups.items()]
     if not any(here for _, here in sections):
         return [*(view.line(r, rank) for rank, r in placed), ""]
     sections.append(("Other Results", [(rank, r) for rank, r in placed if not any(r.node_id in ids for ids in groups.values())]))

@@ -27,11 +27,10 @@ import functools
 import json
 import os
 import re
-import shlex
 import subprocess
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cache, cached_property
 from pathlib import Path
@@ -50,6 +49,7 @@ from code_intel.advanced.resolve import (
 from code_intel.advanced.trace import EdgeInfo
 from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
 from code_intel.db import GraphStore
+from code_intel.mcp.formatting import notes_of, shell_word
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from pipeline.languages.of_file import suffix
 from pipeline.py_imports import bound_by
@@ -120,8 +120,8 @@ class SelectionResult:
     resolution: Resolution | None = None
     diff_ref: str | None = None
     hits: list[SelectedTest] = field(default_factory=list)
-    commands: list[str] = field(default_factory=list)  # every selected test
-    closest_commands: list[str] = field(default_factory=list)  # the first ``closest`` hits
+    commands: dict[str, str] = field(default_factory=dict)  # every selected test: each command, and what its reader has to know
+    closest_commands: dict[str, str] = field(default_factory=dict)  # the first ``closest`` hits
     closest: int = 0
     unmapped_files: list[str] = field(default_factory=list)
     error: str = ""
@@ -134,8 +134,9 @@ class SelectionResult:
             "diff_ref": self.diff_ref,
             "targets": [t.as_dict() for t in self.targets],
             "tests": [h.as_dict() for h in self.hits],
-            "commands": self.commands,
-            "closest_commands": self.closest_commands,
+            "commands": [*self.commands],
+            "closest_commands": [*self.closest_commands],
+            "notes": {command: note for command, note in (self.closest_commands | self.commands).items() if note},
             "unmapped_files": self.unmapped_files,
             "error": self.error,
             "elapsed_ms": round(self.elapsed_ms, 1),
@@ -270,7 +271,7 @@ def _rust_target(path: str, crate: str, source: Source) -> str:
     name, _, deeper = rest.partition("/")
     if tests != "tests" or not name or (deeper and source and not source.has(path.removesuffix(deeper) + "main.rs")):
         return ""
-    return f"--test {shlex.quote(name if deeper else name.removesuffix('.rs'))}"
+    return f"--test {shell_word(name if deeper else name.removesuffix('.rs'))}"
 
 
 class Source:
@@ -373,8 +374,8 @@ def run_commands(
     read_text: ReadText | None = None,
     listed: ListFiles | None = None,
     follow: Leads | None = None,
-) -> list[str]:
-    """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target); of a Go or Rust file
+) -> dict[str, str]:
+    """Shell commands that run the selected tests, each with what its reader has to know (:func:`~code_intel.mcp.formatting.notes_of`), one per runner (and per Go package or Rust test target); of a Go or Rust file
     that is given as a whole, its package or target. The source (``roots``, or ``read_text`` with ``listed``) tells which Go module or
     Rust crate a test is in, and how a JS/TS project runs its tests; ``follow`` (:func:`imports_of`) where such a test has its ``test`` from."""
     source = Source(roots, read_text, listed, follow)
@@ -382,23 +383,23 @@ def run_commands(
     go = [h for h in hits if h.node.file_path.endswith(".go")]
     rs = [h for h in hits if h.node.file_path.endswith(".rs")]
     js = [h for h in hits if h.node.file_path.endswith(_JS_EXTS)]
-    out: list[str] = []
+    out: dict[str, str] = {}
     if py:
         ids = list(dict.fromkeys(h.node_id for h in py))
         files = list(dict.fromkeys(h.node.file_path for h in py))
-        out.append("pytest " + " ".join(ids) if len(ids) <= limit else "pytest " + " ".join(files))
+        out["pytest " + " ".join(map(shell_word, ids if len(ids) <= limit else files))] = ""
     if go:
         packages: dict[tuple[str, str], list[NodeInfo]] = {}
         for h in go:
             module = _folder_with("go.mod", h.node.file_path, source)
             packages.setdefault((module, os.path.dirname(h.node.file_path)[len(module) :].strip("/")), []).append(h.node)
         for (module, folder), tests in packages.items():
-            cmd = f"go test {shlex.quote(f'./{folder}') if folder else '.'}"
+            cmd = f"go test {shell_word(f'./{folder}') if folder else '.'}"
             names = list(dict.fromkeys(t.name for t in tests if _GO_TEST.match(t.name)))
             # -run chooses functions, and a method is a test of the suite that one of them starts
             if names and all(t.kind == "Function" for t in tests):
                 cmd += f" -run '^({'|'.join(names)})$'"
-            out.append(f"(cd {shlex.quote(module)} && {cmd})" if module else cmd)  # go looks for the module from where it is started
+            out[f"(cd {shell_word(module)} && {cmd})" if module else cmd] = ""  # go looks for the module from where it is started
     if rs:
         groups: dict[tuple[str, str], list[NodeInfo]] = {}
         for h in rs:
@@ -406,14 +407,12 @@ def run_commands(
             groups.setdefault((crate, _rust_target(h.node.file_path, crate, source)), []).append(h.node)
         for (crate, target), tests in groups.items():
             cmd = (
-                "cargo test"
-                + (f" --manifest-path {shlex.quote(f'{crate}/Cargo.toml')}" if crate else "")
-                + (f" {target}" if target else "")
+                "cargo test" + (f" --manifest-path {shell_word(f'{crate}/Cargo.toml')}" if crate else "") + (f" {target}" if target else "")
             )
             named = "" if any(t.kind == "File" for t in tests) else " -- " + " ".join(dict.fromkeys(t.name for t in tests))
-            out.append(cmd + named)  # libtest takes several name filters
+            out[cmd + named] = ""  # libtest takes several name filters
     if js:
-        out += js_runner.commands(dict.fromkeys(h.node.file_path for h in js), source)
+        out |= js_runner.commands(dict.fromkeys(h.node.file_path for h in js), source)
     return out
 
 
@@ -425,7 +424,7 @@ def commands_for_files(
     read_text: ReadText | None = None,
     listed: ListFiles | None = None,
     follow: Leads | None = None,
-) -> tuple[list[str], list[str]]:
+) -> tuple[dict[str, str], list[str]]:
     """For who lists test files: the commands that run them, each by the runner of its language, and the files in a language that has none
     here. pytest takes the files as they are. Of the others the tests among *hits* run by name; a file whole where it has none (the diff
     edits it), and all of them where there are more than *limit* names."""
@@ -438,8 +437,8 @@ def commands_for_files(
         for path in others
         if path not in {h.node.file_path for h in named}
     ]
-    commands = [f"python -m pytest {' '.join(map(shlex.quote, python))}"] if python else []
-    commands += run_commands([*named, *whole], roots=roots, read_text=read_text, listed=listed, follow=follow)
+    commands = {f"python -m pytest {' '.join(map(shell_word, python))}": ""} if python else {}
+    commands |= run_commands([*named, *whole], roots=roots, read_text=read_text, listed=listed, follow=follow)
     return commands, [path for path in files if path not in {*python, *others}]
 
 
@@ -1230,6 +1229,10 @@ def _count(n: int, noun: str) -> str:
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
 
+def _in_lines(commands: Mapping[str, str]) -> str:
+    return "\n".join([*(f"  {command}" for command in commands), *notes_of(commands)])
+
+
 def format_tests_for(result: SelectionResult, *, token_budget: int = DEFAULT_TOKEN_BUDGET, max_tests: int = 25) -> str:
     """Plain text: the targets, then at most ``max_tests`` tests closest first, then the commands. Fits
     ``token_budget``."""
@@ -1280,10 +1283,10 @@ def format_tests_for(result: SelectionResult, *, token_budget: int = DEFAULT_TOK
         f"{_count(len(hits), 'test')} in {_count(files, 'file')}: " + "; ".join(p for p in parts if p) + f" ({result.elapsed_ms:.0f} ms)."
     )
     if len(hits) > result.closest:
-        budget.add(f"\nRun the closest {result.closest} first:\n" + "\n".join(f"  {c}" for c in result.closest_commands))
-        budget.add(f"Then all {len(hits)}:\n" + "\n".join(f"  {c}" for c in result.commands))
+        budget.add(f"\nRun the closest {result.closest} first:\n" + _in_lines(result.closest_commands))
+        budget.add(f"Then all {len(hits)}:\n" + _in_lines(result.commands))
     else:
-        budget.add("\nRun:\n" + "\n".join(f"  {c}" for c in result.commands))
+        budget.add("\nRun:\n" + _in_lines(result.commands))
     budget.add('\nClosest first (hops from the code; "may" = through an object of a class whose method reaches it):')
     shown = 0
     for i, h in enumerate(hits[:max_tests], 1):

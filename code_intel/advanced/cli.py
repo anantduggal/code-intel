@@ -155,6 +155,7 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
     go test, cargo test or npm script command for the closest 25, and for all of them.
     """
     from code_intel.advanced.tests_for import format_tests_for, tests_for
+    from code_intel.mcp.formatting import notes_of
     from search.build import load_source_roots
 
     if not target and diff is None:
@@ -167,6 +168,8 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
     elif command_only:  # every selected test: the safe set for CI
         for command in result.commands:
             click.echo(command)
+        for note in notes_of(result.commands):  # not for who runs what is printed
+            click.echo(note, err=True)
     else:
         click.echo(format_tests_for(result, token_budget=token_budget, max_tests=max_tests))
     if result.error and not result.hits:

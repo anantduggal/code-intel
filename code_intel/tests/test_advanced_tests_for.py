@@ -167,8 +167,8 @@ def test_graph_hits_rank_above_name_guesses(shop) -> None:
 def test_run_command_uses_pytest_node_ids(shop) -> None:
     adapter, repo, _ = shop
     result = select_for(adapter, "Cart.total", roots={"": repo})
-    assert result.commands[0].startswith("pytest ")
-    assert "tests/test_cart.py::test_total_of_empty_cart" in result.commands[0]
+    (command,) = result.commands
+    assert command.startswith("pytest ") and "tests/test_cart.py::test_total_of_empty_cart" in command
     text = format_tests_for(result)
     assert "Run:" in text and estimate_tokens(text) <= 1500
 
@@ -207,7 +207,7 @@ def test_a_large_diff_leaves_no_changed_symbol_out(tmp_path) -> None:
     assert not result.error
     assert result.hits[0].node_id == "tests/test_other.py::test_it"
     assert result.hits[0].via == "last"
-    assert "tests/test_other.py" in result.closest_commands[0]
+    assert "tests/test_other.py" in next(iter(result.closest_commands))
 
 
 def test_each_changed_symbol_has_its_nearest_test_before_any_has_two(tmp_path) -> None:
@@ -246,7 +246,7 @@ def test_a_go_module_in_a_folder_is_entered_and_what_rust_tests_share_is_no_targ
     files = {"server/go.mod": "module shop", "Cargo.toml": "[package]", "tests/pay/main.rs": "mod more;"}
     asked = [("TestTotal", "server/pay/pay_test.go"), ("adds", "tests/common/mod.rs"), ("sums", "tests/pay/more.rs")]
     hits = [SelectedTest(NodeInfo(name, name, "Function", path, 5, 9, True), 1.0, "calls") for name, path in asked]
-    assert run_commands(hits, read_text=files.get) == [
+    assert [*run_commands(hits, read_text=files.get)] == [
         "(cd server && go test ./pay -run '^(TestTotal)$')",
         "cargo test -- adds",
         "cargo test --test pay -- sums",
