@@ -113,13 +113,15 @@ class CliPlugin(BaseFrameworkPlugin):
         ("alive_framework", r"@[\w.]+\.(command|group|result_callback)\b"),
         ("alive_framework", r"@\w+\.callback\s*\("),
     )
+    # Each with the words that all of its matches hold: a search for those takes no time, one of the pattern goes through every place of a
+    # file, and "fire" is in "firefox". The large files of one project took 2 of the 22 seconds of its dead-code pass.
     _REFS = (
-        re.compile(rb"\btyper\.run\(\s*([A-Za-z_]\w*)"),
-        re.compile(rb"\bfire\.Fire\(\s*([A-Za-z_]\w*)"),
-        re.compile(rb"\.add_command\(\s*([A-Za-z_][\w.]*)"),
-        re.compile(rb"\.add_typer\(\s*([A-Za-z_][\w.]*)"),
-        re.compile(rb"\bset_defaults\([^)]*?\b(?:func|handler|command)\s*=\s*([A-Za-z_][\w.]*)"),
-        re.compile(rb"\bapp\.command\([^)]*\)\(\s*([A-Za-z_]\w*)"),
+        (b"typer.run(", re.compile(rb"\btyper\.run\(\s*([A-Za-z_]\w*)")),
+        (b"fire.Fire(", re.compile(rb"\bfire\.Fire\(\s*([A-Za-z_]\w*)")),
+        (b".add_command(", re.compile(rb"\.add_command\(\s*([A-Za-z_][\w.]*)")),
+        (b".add_typer(", re.compile(rb"\.add_typer\(\s*([A-Za-z_][\w.]*)")),
+        (b"set_defaults(", re.compile(rb"\bset_defaults\([^)]*?\b(?:func|handler|command)\s*=\s*([A-Za-z_][\w.]*)")),
+        (b"app.command(", re.compile(rb"\bapp\.command\([^)]*\)\(\s*([A-Za-z_]\w*)")),
     )
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
@@ -129,8 +131,8 @@ class CliPlugin(BaseFrameworkPlugin):
             src = ctx.source(fp)
             if src is None or not any(k in src for k in (b"typer", b"fire", b"add_command", b"set_defaults", b"add_typer")):
                 continue
-            for rx in self._REFS:
-                for m in rx.finditer(src):
+            for words, rx in self._REFS:
+                for m in rx.finditer(src) if words in src else ():
                     ref = m.group(1).decode()
                     node = idx.resolve(fp, ref)
                     if node is not None and node.kind in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.CONSTANT):

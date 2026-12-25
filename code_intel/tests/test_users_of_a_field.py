@@ -229,6 +229,21 @@ def test_an_update_answers_as_a_full_build(built: Path, tmp_path: Path) -> None:
     assert updated[2] == {("owed", "READS", (22,), ())}
 
 
+def test_beside_a_function_of_the_name_a_variable_settles_only_its_own_words(tmp_path: Path) -> None:
+    """``price = getattr(shop, "price")`` hands the function on, by its name. A read of the variable ``fee`` is no use of the function ``fee``."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("shop.py", "def price(n):\n    return n\n\n\ndef fee(n):\n    return n\n")
+    repo.write("till.py", 'import shop\n\nprice = getattr(shop, "price")\nfee = 3\n')
+    repo.write("desk.py", "from till import fee\n\n\ndef use():\n    return fee\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    left = {
+        name: _tool(repo.path, name).partition("no link says what is meant there")[2].partition("Not it")[0] for name in ("price", "fee")
+    }
+    assert 'till.py:3 | price = getattr(shop, "price")' in left["price"]
+    assert left["fee"] == ""
+
+
 @pytest.mark.parametrize("name", ["Bill.cost", "Late.cost"])
 def test_a_method_of_the_type_hides_the_field_of_its_base(built: Path, name: str) -> None:
     """Also where the name finds no method: with no symbol index, or through a class below."""

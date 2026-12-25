@@ -40,6 +40,8 @@ class _File:
     declared: set[str] = field(default_factory=set)  # every name a statement or a parameter declares, in any scope
     named: list[tuple[int, str, str]] = field(default_factory=list)  # (line, name, the import, export or specifier it is in)
     used: dict[str, list[tuple[int, str | None]]] = field(default_factory=lambda: defaultdict(list))  # name -> (line, object)
+    says_all: bool = False  # it has an ``export`` or ``import`` statement: then those say all that others can take (ECMAScript modules)
+    sets_more: bool = False  # ... but for ``module.exports``, ``exports.price`` and ``export = run``
 
 
 @dataclass
@@ -50,9 +52,10 @@ class TsFiles:
     extensions: frozenset[str] = _TS_EXTENSIONS
     _read: dict[str, _File] = field(default_factory=dict)
 
-    def uses(self, path: str, gone: Node, home: str) -> Iterator[tuple[int, Answer]]:
-        """The lines of the file at *path* that use *gone*, which the file *home* lost, or have what took its place."""
-        name = gone.name
+    def uses(self, path: str, gone: Node, home: str, had_it: frozenset[str] = frozenset()) -> Iterator[tuple[int, Answer]]:
+        """The lines of the file at *path* that use *gone*, which the file *home* lost, or have what took its place. *had_it*: the files that
+        passed the name on and do no more."""
+        name, homes = gone.name, had_it | {home}
         if PurePosixPath(path).suffix not in self.extensions:
             return
         file = self._file(path)
@@ -60,12 +63,12 @@ class TsFiles:
         if not member:
             for line, there, specifier in file.named:
                 if there == name:
-                    yield from self._answer(line, self._follow(path, specifier, name, home))
+                    yield from self._answer(line, self._follow(path, specifier, name, homes))
         for local, (specifier, there) in file.imports.items():
             if there == name and not member:
                 for line, on in file.used.get(local, []):
                     if on is None:
-                        found = self._follow(path, specifier, name, home)
+                        found = self._follow(path, specifier, name, homes)
                         yield from self._answer(line, "unclear" if found == "broken" and local in file.declared else found)
         for line, on in file.used.get(name, []):
             if on is not None:
@@ -73,25 +76,34 @@ class TsFiles:
                 if member or not specifier:
                     yield from self._answer(line, "unclear" if member else None)
                 elif there == "*":
-                    found = self._follow(path, specifier, name, home)
+                    found = self._follow(path, specifier, name, homes)
                     yield from self._answer(line, "unclear" if found == "broken" and on in file.declared else found)
             elif name not in file.imports and not member and path == home and name not in file.declared:
                 yield line, "unclear"  # the platform or a declaration file may give a global of that name
+
+    def exported_no_more(self, path: str, old_path: str, before: str) -> Iterator[tuple[str, int]]:
+        """The names that the file exported when it was *before*, at *old_path*, and does not now, each with its old line."""
+        old = _read_file(old_path, before.encode())
+        new = self._file(path) if path in self.files and path == old_path else _File()
+        lines = {name: line for line, name, _ in reversed(old.named)}
+        for name, (_, there) in old.exports.items():
+            if name != "default" and name not in new.exports and name not in new.given:
+                yield name, lines.get(there) or min((line for line, _ in old.used.get(there, ())), default=1)
 
     @staticmethod
     def _answer(line: int, found: Answer | None) -> Iterator[tuple[int, Answer]]:
         if found is not None:
             yield line, found
 
-    def _follow(self, path: str, specifier: str, name: str, home: str, seen: frozenset[str] = frozenset()) -> Answer | None:
+    def _follow(self, path: str, specifier: str, name: str, homes: frozenset[str], seen: frozenset[str] = frozenset()) -> Answer | None:
         """What *name* is in the module that *specifier* names in *path*: "found" where it leads to a definition or out of the
-        repository, "broken" where it came from *home* and nothing gives it any more, None where neither is known."""
+        repository, "broken" where it came from one of *homes* and nothing gives it any more, None where neither is known."""
         if specifier.startswith("."):
             target = relative_import(specifier, path, self.files)
         elif (target := self.leads(path, specifier)) is None:
             return "found" if self._outside(specifier) else "unclear"
         if target is None:
-            return "broken" if self._meant(path, specifier, home) else None
+            return "broken" if any(self._meant(path, specifier, home) for home in homes) else None
         if target in seen:
             return None
         file, seen = self._file(target), seen | {target}
@@ -100,15 +112,17 @@ class TsFiles:
             if not onward and there in file.imports:
                 onward, there = file.imports[there]
             if onward:
-                return "found" if there == "*" else self._follow(target, onward, there, home, seen)
+                return "found" if there == "*" else self._follow(target, onward, there, homes, seen)
             return "found" if there in file.declared else None
         if name in file.given:
             return "found"
-        found = [self._follow(target, star, name, home, seen) for star in file.stars]
+        found = [self._follow(target, star, name, homes, seen) for star in file.stars]
         if "found" in found:
             return "found"
-        if target == home:
-            return "unclear" if name in file.declared or name in file.used or "unclear" in found else "broken"
+        if target in homes:
+            here = name in file.declared or any(on is None for _, on in file.used.get(name, ()))  # ``tax.rate`` is no name of this file
+            here = here and (file.sets_more or not file.says_all)
+            return "unclear" if here or "unclear" in found else "broken"
         return "broken" if "broken" in found else "unclear" if "unclear" in found else None
 
     def _outside(self, specifier: str) -> bool:
@@ -151,9 +165,12 @@ def _read_file(path: str, source: bytes) -> _File:
         kind = node.type
         specifier = _text(node.child_by_field_name("source")).strip("'\"`") if kind in ("import_statement", "export_statement") else ""
         if kind == "import_statement":
+            out.says_all = True
             _read_import(node, specifier, out)
             continue
         if kind == "export_statement":
+            out.says_all = True
+            out.sets_more = out.sets_more or any(part.type == "=" for part in node.children)
             _read_export(node, specifier, out)
             if specifier:
                 continue
@@ -236,8 +253,10 @@ def _read_module_exports(node: Any, out: _File) -> None:
     if written != "module.exports":
         on, _, name = written.rpartition(".")
         if on in ("module.exports", "exports"):
+            out.sets_more = True
             _give(name, right, out)
         return
+    out.sets_more = True
     if specifier := _required(right):
         out.stars.append(specifier)
     for part in right.named_children if right.type == "object" else ():

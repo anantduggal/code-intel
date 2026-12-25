@@ -133,11 +133,12 @@ class _Work(SourceState):
 @dataclass(frozen=True)
 class DoneWhole:
     """The languages whose phases an update runs again as a build does, by id, and all their files, before and now; of these,
-    the ``changed`` ones."""
+    the ``changed`` ones. ``told``: another file changed that their phases asked for (``go.mod``)."""
 
     languages: frozenset[str] = frozenset()
     files: frozenset[str] = frozenset()
-    changed: frozenset[str] = frozenset()
+    changed: ChangedFileSet = field(default_factory=ChangedFileSet)
+    told: bool = False
 
 
 @dataclass(frozen=True)
@@ -187,7 +188,8 @@ class _Changes:
     @cached_property
     def edited(self) -> set[str]:
         """The files whose text is another one: for the search index, which holds the text of each symbol."""
-        return self.be_paths | self.fe_paths | self.whole.changed
+        whole = self.whole.changed
+        return self.be_paths | self.fe_paths | {*whole.added, *whole.modified, *whole.removed}
 
     @property
     def count(self) -> int:
@@ -329,8 +331,9 @@ def _update_sources(
         moved = _moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
         typescript = _ts_importers(work.graph, changes, moved, ts_root if ts_real_paths else None)
         changes = replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *(moved - changes.fe_paths)})))
+    before = _stored_part(work.graph, changes.whole) if changes.whole.files and not changes.whole.told else None
     cascade = _invalidate(work, changes, typescript, repo_path, log)
-    _reparse(work, changes, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
+    _reparse(work, changes, before, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
     if ts_real_paths and (changes.ts_settings or not changes.fe.is_empty):  # the settings also say what a package gives its users
         _redo_own_typescript(work, changes, cascade.reparse, typescript.quiet, repo_path, log)
@@ -505,15 +508,15 @@ def done_whole(
         if p.id not in UPDATED_BY_FILE
     ]
     paths = {*changed.added, *changed.modified, *changed.removed}
-    hit = {
-        p.id
-        for p in plugins
-        if any(is_of(p, path) for path in paths)
-        or any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))
-    }
+    told = {p.id for p in plugins if any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))}
+    hit = told | {p.id for p in plugins if any(is_of(p, path) for path in paths)}
     again = [p for p in plugins if p.id in hit or not hit.isdisjoint(p.shares_code_with)]
-    of_these, changed_ones = (frozenset(path for path in some if any(is_of(p, path) for p in again)) for some in (files | paths, paths))
-    return DoneWhole(frozenset(p.id for p in again), of_these, changed_ones)
+
+    def theirs(some: Iterable[str]) -> list[str]:
+        return [path for path in some if any(is_of(p, path) for p in again)]
+
+    ones = ChangedFileSet(added=theirs(changed.added), modified=theirs(changed.modified), removed=theirs(changed.removed))
+    return DoneWhole(frozenset(p.id for p in again), frozenset(theirs(files | paths)), ones, bool(told))
 
 
 def by_language(changed: ChangedFileSet, programs: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet]:
@@ -810,6 +813,7 @@ def _field_cascade(changes: _Changes, old_fields: set[str], candidates: set[str]
 def _reparse(
     work: SourceState,
     changes: _Changes,
+    before: KnowledgeGraph | None,
     cascade: set[str],
     repo_path: Path,
     frontend_root: Path | None,
@@ -823,7 +827,7 @@ def _reparse(
     # Also without a changed source file: the sizes of the other files change too.
     walk = _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths, ts_walk if ts_real_paths else None)
     if changes.whole.files:
-        _redo_whole(work, changes.whole, walk, repo_path, scan, log, disabled)
+        _redo_whole(work, changes.whole, before, walk, repo_path, scan, log, disabled)
     if not changes.be.is_empty:
         stage("parse")
         python = (changes.be_paths | _python_among(cascade, work.graph)) - changes.be_gone
@@ -859,14 +863,29 @@ def _resync_structure(
     return root_walk
 
 
+def _stored_part(graph: KnowledgeGraph, whole: DoneWhole) -> KnowledgeGraph:
+    """What the graph holds of the languages that are done whole, before it is taken out."""
+    nodes = {node.id: node for node in graph.iter_nodes() if node.file_path in whole.files}
+    links = [edge for edge in graph.iter_edges() if edge.source_id in nodes]
+    return KnowledgeGraph(nodes, links, kept={language: graph.kept[language] for language in whole.languages if language in graph.kept})
+
+
 def _redo_whole(
-    work: SourceState, whole: DoneWhole, walk: KnowledgeGraph, repo_path: Path, scan: ScanContext, log: Log, disabled: AbstractSet[str]
+    work: SourceState,
+    whole: DoneWhole,
+    before: KnowledgeGraph | None,
+    walk: KnowledgeGraph,
+    repo_path: Path,
+    scan: ScanContext,
+    log: Log,
+    disabled: AbstractSet[str],
 ) -> None:
     """Languages with no phases for single files: a build's own phases, for these languages alone, and what they make put in the
     place of what the graph had. Every other language keeps its nodes and links."""
     [plan] = legacy_plans(
         repo_path, None, load_plugins(), disabled=set(disabled), scan=scan, log=log, root_languages=sorted(whole.languages)
     )
+    plan.ctx.changed, plan.ctx.before = None if whole.told else whole.changed, before
     built = language_phases([plan], walk_root=lambda _plan: walk)
     for node in built.graph.iter_nodes():
         if node.file_path in whole.files or work.graph.get_node(node.id) is None:  # the second: a package from outside
@@ -875,6 +894,8 @@ def _redo_whole(
         source = built.graph.get_node(edge.source_id)
         if source is not None and source.file_path in whole.files:
             work.graph.add_edge(edge)
+    others = {language: data for language, data in work.graph.kept.items() if language not in whole.languages}
+    work.graph.kept = {**others, **built.graph.kept}
     work.symbols.merge(built.symtab)
 
 
