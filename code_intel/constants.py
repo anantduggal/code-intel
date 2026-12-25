@@ -136,6 +136,14 @@ TO_ALL, IN_CRATE, OTHER_CRATES = "to_all", "in_crate", "other_crates"
 #: to the target (passes it on, extends it, imports it).
 RUNS = (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK)
 
+#: On a USES_TYPE link: the line of each place where a value of the type is built (Go's ``Leaf{..}`` and ``new(Leaf)``, Rust's
+#: ``Twig { .. }`` and ``Kind::Leaf(1)``), of all that name it.
+#: On a class: those of its own fields (TypeScript's ``static readonly ZERO = new Vec(0)``).
+BUILT = "built"
+#: On a function of a Rust type: it takes no ``self`` and returns one, which is what Rust has for a constructor (Rust API
+#: Guidelines, C-CTOR).
+MAKES_SELF = "makes_self"
+
 
 # A bare Python call binds only to a definition in one of these files: call tracing's global fuzzy tier looks the
 # name up among every language's definitions (a full build's Go, a refresh's TypeScript too).

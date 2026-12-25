@@ -128,7 +128,7 @@ class RawCall:
     caller_file: str  # file_path of source file
     call_name: str  # Resolved callable name
     call_line: int  # 1-indexed source line
-    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text; whole in receiver), "named" (``"total"``, as text)
+    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text; whole in receiver), "named" (``"total"``, as text), "own_class" (``type(self)()``)
     arg_count: int  # Number of arguments at the call site
     receiver: str | None  # For attribute calls: object name
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
@@ -2033,7 +2033,7 @@ def _apply_closure(raws: list[RawCall], closure: _Closure, there: Callable[[RawC
         raw.local_defs = closure.defs or None
         if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
             raw.receiver_hint = hints.get(raw.receiver)
-        raw.on_own = raw.call_type in ("attribute", "self_method", "named") and raw.receiver == closure.own != ""
+        raw.on_own = raw.call_type in ("attribute", "self_method", "named", "own_class") and raw.receiver == closure.own != ""
 
 
 @dataclass(frozen=True)
@@ -2511,7 +2511,7 @@ def _add_value_ref(
     sets_own = read is None and in_a_function and _is_set_alone(node)
     if read is None and not sets_own:
         return
-    raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id)
+    raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id, is_called=False)
     if raw is not None and sets_own:
         use = use_of(node)
         raw.as_value, raw.sets_own, raw.only_sets, raw.sets = True, True, not use.reads, use.value
@@ -7328,11 +7328,14 @@ def _parse_callee(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
+    *,
+    is_called: bool = True,
 ) -> RawCall | None:
-    """Build a RawCall from the callee expression of a call, with the place of the called name where it has one."""
+    """Build a RawCall from the callee expression of a call, with the place of the called name where it has one. *is_called*: not so for what is
+    only named, ``self.__class__ = Other``: that makes no object of the class."""
     while func_node.type == "parenthesized_expression" and func_node.named_children:
         func_node = func_node.named_children[0]
-    raw = _read_callee(func_node, call_line, arg_count, source_node_id, file_path, enclosing_class_id)
+    raw = _read_callee(func_node, call_line, arg_count, source_node_id, file_path, enclosing_class_id, is_called=is_called)
     name = func_node if func_node.type == "identifier" else func_node.child_by_field_name("attribute")
     if raw is None and func_node.type == "attribute" and name is not None:
         raw = RawCall(
@@ -7340,8 +7343,12 @@ def _parse_callee(
             arg_count=arg_count, receiver="<expr>", attr_chain=None, enclosing_class_id=enclosing_class_id, unread=True,
         )
     if raw is not None and name is not None:
-        raw.at = (name.start_point[0] + 1, name.start_point[1])
-        raw.span = _span(func_node) if name is not func_node else None
+        place = (name.start_point[0] + 1, name.start_point[1])
+        if raw.call_type == "own_class":  # a checker would tell what the word ``type`` is
+            raw.written = place
+        else:
+            raw.at = place
+            raw.span = _span(func_node) if name is not func_node else None
     return raw
 
 
@@ -7357,6 +7364,8 @@ def _read_callee(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
+    *,
+    is_called: bool,
 ) -> RawCall | None:
     """What our own rules make of the callee expression; None when they cannot tell what a method is called on."""
     if func_node.type == "identifier":
@@ -7374,6 +7383,12 @@ def _read_callee(
             enclosing_class_id=enclosing_class_id,
         )
 
+    if is_called and enclosing_class_id and (read := _class_read(func_node)) is not None:
+        return RawCall(
+            caller_node_id=source_node_id, caller_file=file_path, call_name=read[0], call_line=call_line, call_type="own_class",
+            arg_count=arg_count, receiver=read[1], attr_chain=None, enclosing_class_id=enclosing_class_id,
+        )
+
     if func_node.type == "attribute":
         return _parse_attribute_callee(func_node, call_line, arg_count, source_node_id, file_path, enclosing_class_id)
     hint = _receiver_expr_hint(func_node)
@@ -7383,6 +7398,19 @@ def _read_callee(
         caller_node_id=source_node_id, caller_file=file_path, call_name=_NO_NAME, call_line=call_line, call_type="simple",
         arg_count=arg_count, receiver=None, attr_chain=None, enclosing_class_id=enclosing_class_id, receiver_hint=hint,
     )
+
+
+def _class_read(func_node: Any) -> tuple[str, str] | None:
+    """What reads the class of an object, and the name of the object, in ``type(self)`` and ``self.__class__``."""
+    if func_node.type == "attribute":
+        read, of = func_node.child_by_field_name("attribute"), func_node.child_by_field_name("object")
+        named = read is not None and of is not None and read.text == b"__class__" and of.type == "identifier"
+        return ("__class__", name_text(of)) if named else None
+    fn, args = (func_node.child_by_field_name(part) if func_node.type == "call" else None for part in ("function", "arguments"))
+    given = args.named_children if args is not None else []
+    if fn is None or fn.text != b"type" or [one.type for one in given] != ["identifier"]:
+        return None
+    return "type", name_text(given[0])
 
 
 def _parse_attribute_callee(
@@ -7569,6 +7597,23 @@ def _resolve_call(
             type=EdgeType.CALLS,
             confidence=1.0,
             metadata=_build_edge_metadata(call, "same_file"),
+        )
+
+    # ``type(self)(...)``, ``self.__class__(...)``: a constructor call on the class of the object, the enclosing one or one below
+    if call.call_type == "own_class":
+        bound = call.local_names | call.local_imports | call.file_defs
+        if not call.on_own or call.enclosing_class_id is None:  # another object, whose class is not known here
+            return None
+        if call.call_name in bound or import_name_index.get((call.caller_file, call.call_name)):  # another ``type``
+            return None
+        stats.resolved += 1
+        stats.receiver_method += 1
+        return Edge(
+            source_id=call.caller_node_id,
+            target_id=call.enclosing_class_id,
+            type=EdgeType.CALLS,
+            confidence=0.8,
+            metadata=_build_edge_metadata(call, "receiver_method"),
         )
 
     # ``cls(...)`` in a classmethod (or ``__new__``): a constructor call on the enclosing class

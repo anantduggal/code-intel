@@ -461,7 +461,8 @@ def _seed_members(adapter: GraphStore | ServingGraph, symbol_id: str) -> list[st
 
 
 def _members_of(adapter: GraphStore | ServingGraph, symbol_ids: Collection[str]) -> dict[str, list[str]]:
-    """The members of each of the symbols that has any (``_seed_members``)."""
+    """The members of each of the symbols that has any (``_seed_members``). What stands in a method of a class, a function of its own
+    too, is in the class."""
     owners = {s: [s] for s in symbol_ids if s.rsplit(":", 1)[-1] in (*_METHOD_OWNERS, "File")}  # a symbol -> whose members count
     members: dict[str, list[str]] = {s: [] for s in owners}
     while owners:
@@ -479,9 +480,13 @@ def _members_of(adapter: GraphStore | ServingGraph, symbol_ids: Collection[str])
         deeper: dict[str, list[str]] = {}
         for symbol, found in owners.items():
             new = [row for owner in found for row in defined.get(owner, ())]
-            members[symbol] += [member for member, _ in new]
-            if found == [symbol] and symbol.endswith(":File") and (classes := [m for m, kind in new if kind in _METHOD_OWNERS]):
-                deeper[symbol] = classes
+            is_deeper = found != [symbol] and not symbol.endswith(":File")
+            members[symbol] += [member for member, kind in new if not is_deeper or kind == "Function"]  # a class in a method is one of its own
+            if symbol.endswith(":File"):
+                if found == [symbol] and (classes := [m for m, kind in new if kind in _METHOD_OWNERS]):
+                    deeper[symbol] = classes
+            elif inside := [m for m, kind in new if kind in ("Method", "Function")]:
+                deeper[symbol] = inside
         owners = deeper
     return members
 

@@ -23,6 +23,7 @@ from code_intel.mcp.formatting import (
     with_values,
 )
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
+from code_intel.mcp.tools.own_uses import outside_of, own_uses_line
 from code_intel.models import is_unnamed
 
 _DIRECT = ("will_break", "may_not_fit", "uses_it")
@@ -186,8 +187,10 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     is_field = s.get("kind") in ASIDE_KINDS
     title = f"{'Users' if is_field else 'Callers'} of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}"
     out.styled((title, "bold"), "  ", (loc(s), "dim"))
+    if d["own_uses"]:
+        out.line(own_uses_line(s["id"], d["own_uses"]))
     if not d["callers"]:
-        none = "Nobody in the graph sets or reads it" if is_field else "No callers in the graph"
+        none = "Nobody in the graph sets or reads it" if is_field else f"No callers{outside_of(s['id'], bool(d['own_uses']))} in the graph"
         out.line(f"{none} (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
     title = f"{d['count']} {'set or read it' if is_field else 'callers'}" + (f", {d['may_call']} of them only may call it" if d["may_call"] else "")
     _dependents(out, s, title, ("user" if is_field else "caller", "calls"), d["callers"], limit)

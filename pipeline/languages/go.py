@@ -36,7 +36,7 @@ from itertools import count
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, ClassVar
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import BUILT, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -2228,6 +2228,7 @@ class _CallWalker:
         self.file_id = f"{gf.path}:{gf.path.rsplit('/', 1)[-1]}:File"
         self.scopes = _Scopes()
         self.used: dict[tuple[str, str], tuple[list[Edge], set[tuple[int, int]]]] = {}  # (user, type) -> the links made, and the places
+        self.builds: dict[tuple[str, str], set[tuple[int, int]]] = {}  # (user, type) -> the places where it builds a value of the type
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
         self._of_package: dict[tuple[int, int], tuple[object, tuple[str, str]]] = {}  # the same for `pkg.Name`, see _qualified
         self.handover, self.uses, self.of_a_library = Handover(self), Uses(self), OfALibrary(self)
@@ -2261,12 +2262,14 @@ class _CallWalker:
                     if spec.type in ("type_spec", "type_alias"):
                         self.scopes = _Scopes()
                         self._walk_type(spec)
-        for links, places in self.used.values():
+        for key, (links, places) in self.used.items():
             first, *more = in_order(places)
             for link in links:
                 link.metadata["call_at"] = first
                 if more:
                     link.metadata["places"] = [first, *more]
+                if key in self.builds:
+                    link.metadata[BUILT] = [line for line, _ in sorted(self.builds[key])]
         self.uses.give()
 
     def _node_at(self, decl) -> str | None:
@@ -2410,6 +2413,12 @@ class _CallWalker:
                 self.graph.add_edge(link)
             self.used[user, target] = links, set()
         self.used[user, target][1].add((line, column))
+
+    def built(self, t: GoType | None, n, user: str) -> None:
+        """``n`` builds a value of the type ``t``, or a pointer to one."""
+        target = self.p.type_node(t.pkg, t.name) if isinstance(t, TypeRef) else None
+        if target is not None:
+            self.builds.setdefault((user, target), set()).add((n.start_point[0] + 1, n.start_point[1]))
 
     def _bind_params(self, decl) -> None:
         """Declare the parameters and named results of a function. They begin with its body (Go spec, "Declarations and

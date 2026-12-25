@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypeGuard,
 
 from tree_sitter import Node
 
-from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.constants import BUILT, MAY_RUN, EdgeType
 from code_intel.graph import KnowledgeGraph, in_order, joined_places
 from code_intel.models import Edge
 from pipeline.languages.rust import (
@@ -1821,7 +1821,7 @@ class CallTracer:
         """One USES_TYPE link for a user and a type, with all its lines, and in ``built`` those that build a value."""
         for (user, target), (lines, building) in self.type_uses.items():
             meta = {"context": "body", "language": "rust", "source_line": min(lines),
-                    **({"places": in_order([line] for line in lines)} if len(lines) > 1 else {}), **({"built": sorted(building)} if building else {})}
+                    **({"places": in_order([line] for line in lines)} if len(lines) > 1 else {}), **({BUILT: sorted(building)} if building else {})}
             self.graph.add_edge(Edge(source_id=user, target_id=target, type=EdgeType.USES_TYPE,
                                      confidence=MAY_RUN if (user, target) in self.possible_types else 1.0, metadata=meta))
         self.stats["type_uses"] = len(self.type_uses)

@@ -15,6 +15,7 @@ from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.asked_by_text import Asked
 from code_intel.mcp.tools.callers import INSIDE, open_lines
 from code_intel.mcp.tools.impact import _seed_members
+from code_intel.mcp.tools.own_uses import own_uses
 from code_intel.mcp.tools.users import users_of
 from pipeline.doc_paths import is_docs
 
@@ -186,6 +187,7 @@ def unexplained(
     own = [node_id, *_seed_members(adapter, node_id)]
     by_itself = [row for rows in users_of(adapter, node_id, own[1:]) for row in rows if row["id"] in own and node_id in row["targets"]]
     inside = {(row["file_path"], line) for row in by_itself for line, *_ in row["targets"][node_id]["places"]}
+    inside |= {(row["file_path"], line) for row in own_uses(adapter, node_id) for line, *_ in row["called_at"]}
     ids = [*dict.fromkeys([*own, *(s["id"] for s in listed)])]
     found = open_lines(ids[:_MOST_SYMBOLS], adapter, source, store, _MOST_FILES)
     names = [str(node[1]) for i in ids if (node := adapter.find_node(i))]

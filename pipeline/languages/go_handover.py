@@ -201,6 +201,7 @@ class Handover:
 
     def _elements(self, t: GoType | None, body, user: str) -> None:
         """What a composite literal's braces hold; a nested one may leave its type out."""
+        self.w.built(t, body, user)
         shape = self.p.underlying(t)
         fields = shape.fields if isinstance(shape, StructOf) else ()
         if not fields and not isinstance(shape, ListOf):
@@ -237,6 +238,8 @@ class Handover:
             return self._values(args, converted, user)
         if fn.type == "identifier" and self.w.is_builtin(fn):
             name = text(fn, self.w.src)
+            if name == "new" and args and args[0].type != "pointer_type":  # ``new(*Leaf)``: room for a pointer, and no Leaf
+                self.w.built(self.w.type_of(args[0]), n, user)
             first = self.p.underlying(self.w.infer(args[0])) if name in ("append", "delete") and args else None
             if isinstance(first, ListOf):
                 self._values(args[1:], [first.elem if name == "append" else first.key] * (len(args) - 1), user)
