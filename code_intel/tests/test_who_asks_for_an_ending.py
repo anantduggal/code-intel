@@ -25,6 +25,7 @@ WHY = {
     "code_intel/review/llm.py:_python_lines": IS_ASKED,
     "code_intel/skills/source.py:view_of": IS_ASKED,
     "code_intel/synthesis/module_docs.py:module_doc": IS_ASKED,
+    "code_intel/intent/comment_extractor.py:take_back_hidden": "of the files whose comments are uploaded, and these have the ending",
     "pipeline/coupling.py:parse_log": IS_ASKED,
     "pipeline/fingerprint.py:_is_python_source": IS_ASKED,
     "code_intel/advanced/tests_for.py:referrers": OF_SYMBOLS,
