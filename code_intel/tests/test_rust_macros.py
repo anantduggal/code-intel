@@ -183,8 +183,9 @@ dictionary Line { u64 n; };
 
 def test_what_a_uniffi_interface_file_names_is_in_use(tmp_path: Path) -> None:
     code = (
-        "pub(crate) fn total(a: u64, b: u64) -> u64 { a + b }\nfn old() {}\nstruct Cart;\nstruct Listener;\n"
-        "impl Cart { fn new() -> Self { Cart }\nfn from_file(p: String) -> Self { Cart }\nfn add(&self, n: u64) {}\nfn spare(&self) {} }\n"
+        "pub(crate) fn total(a: u64, b: u64) -> u64 { a + b }\nfn old() {}\npub(crate) struct Cart;\nstruct Listener;\n"
+        "impl Cart { pub(crate) fn new() -> Self { Cart }\npub(crate) fn from_file(p: String) -> Self { Cart }\n"
+        "pub(crate) fn add(&self, n: u64) {}\nfn spare(&self) {} }\n"
         "impl Listener { fn heard(&self) {} }\n"
     )
     files = {

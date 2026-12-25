@@ -91,6 +91,9 @@ a type are listed at the first one.
   `use` brings in, the named ones before the globs, and only then what the module says. This goes for types too:
   `use model::*; let p: Pt = load(); p.show()` calls `model::Pt::show`, also where the module has a `Pt` of its own.
   A glob does not bring in a type or module that is private to where it comes from.
+- **A glob of a module** gives what can be seen from there: with `pub use t::*` in `m`, `m::go` is no private `fn go` of `t` and nothing that `t` brings
+  in by a private `use`, for a caller inside `t` either. What a macro writes counts as `pub` where its text is not read, since nobody can say it.
+  So does what stands in a file that several `mod` lines bring in, `tests/common/mod.rs`.
 
 ## How method calls are resolved
 

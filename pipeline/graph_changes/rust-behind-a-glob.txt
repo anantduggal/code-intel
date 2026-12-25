@@ -1,0 +1,1 @@
+Rust: a call through a glob leads to what the module with the glob can see, no longer to a private item of the other module or to what that one brings in by a private `use`.
