@@ -111,3 +111,77 @@ def test_a_name_with_two_imports_in_a_result_and_a_parameter(tmp_path, use):
     )
     graph = build_python_graph(tmp_path, {"app.py": code})
     assert "Client.request" in {e.target_id.split(":")[1] for e in graph.get_edges(edge_type=EdgeType.CALLS)}
+
+
+GENERIC = """from typing import Generic, TypeVar
+
+
+class Base:
+    def common(self): ...
+
+    @property
+    def value(self): ...
+
+
+class Text(Base):
+    @property
+    def value(self): ...
+
+
+class Rds(Base):
+    @property
+    def value(self): ...
+
+    def describe(self): ...
+
+    def find(self, x):
+        backend = stores["1"]["us"] if x else self
+        backend.describe()
+
+
+T = TypeVar("T", bound=Base)
+W = TypeVar("W", bound=Base)
+
+
+class Elements(Generic[T]):
+    first: T
+
+    def __getitem__(self, at: int) -> T: ...
+
+
+class Widgets(Elements[W], Generic[W]): ...
+
+
+class Store(dict[str, T]):
+    def __getitem__(self, name: str) -> T: ...
+
+
+class Stores(dict[str, Store[T]]):
+    def __init__(self, kind: type[T]): ...
+
+    def __getitem__(self, name: str) -> Store[T]: ...
+
+
+stores = Stores(Rds)
+
+
+class Page:
+    widgets: Widgets[Text]
+
+
+def by_place(page: Page): page.widgets[0].value
+
+
+def by_name(page: Page): page.widgets.first.value
+
+
+def inside(each: T): each.common()
+"""
+
+
+def test_what_the_class_was_made_with_is_not_the_bound(tmp_path):
+    """Streamlit: ``at.time_input[0].value``, of ``WidgetList[TimeInput]``, is no other element's; Moto: ``backends[account][region]`` or ``self``."""
+    graph = build_python_graph(tmp_path, {"app.py": GENERIC})
+    links = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.get_edges(edge_type=EdgeType.CALLS)}
+    assert {target for user, target in links if user in ("by_place", "by_name") and target.endswith(".value")} <= {"Text.value"}
+    assert ("Rds.find", "Rds.describe") in links and ("inside", "Base.common") in links

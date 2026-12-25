@@ -4268,6 +4268,7 @@ class _ClassResolver:
         self._import_names: dict[str, frozenset[str]] = {}
         self._naming: dict[str, dict[str, list[tuple[PyImport, str]]]] = {}  # file -> what its imports call something, see ``_naming_it``
         self._typing_names: dict[tuple[str, str], str | None] = {}
+        self._class_heads: dict[str, str] = {}
         self._return_types: dict[str, str | None] = {}
         self._star_cache: dict[tuple[str, str], _Kept] = {}
         self._ways_cache: dict[tuple[str, str], _Kept] = {}
@@ -6025,23 +6026,43 @@ class _ClassResolver:
         self._doubt_what_wraps(fn)
         if fn.id not in self._return_types:
             ret: str = (fn.metadata or {}).get("return_type") or ""
-            # What is kept here asks nothing of the run that comes by first: a name that two imports bind (``httpx.Response``) may be either.
-            said, _ = self.ways.answers(lambda ret=ret: self._said_by_an_argument(fn, ret))
-            for name in sorted(set(itertools.chain.from_iterable(said))):
-                ret = re.sub(rf"(?<![\w.]){name}\b", "typing.Any", ret)
+            around = self._class_around(fn)
+            written = [*(text for _, (_, text, _) in self._parameters(fn) if text), *([self._class_head(around)] if around is not None else ())] if ret else []
+            ret = self._without_what_others_say(ret, written, fn)
             self._return_types[fn.id] = self.own_imports.placed(names_in_full(self.graph, ret, fn), fn, inside=False) if ret else None
         return self._return_types[fn.id]
 
-    def _said_by_an_argument(self, fn: Node, ret: str) -> list[str]:
-        """The type variables of a result that the call decides: ``T`` of ``def find(self, kind: type[T]) -> Iterator[T]``. Who calls it knows
-        more than what ``T`` is bound to. Not those of a ``Callable[[F], F]``, which is asked with what it is given (``_handed_over``), nor one
-        beside another class, ``T | Order``: there it is possible all the same."""
-        written = [text for _, (_, text, _) in self._parameters(fn) if text] if ret else []
-        members = _union_members(ret)
-        if not written or any(self._callable_parts(member, fn.file_path) is not None for member in members):
-            return []
-        names = sorted({name for name in re.findall(r"[^\W\d]\w*", ret) if any(re.search(rf"\b{name}\b", text) for text in written)})
-        return [name for name in names if (name not in members or len(members) == 1) and self._is_type_variable(name, fn)]
+    def _without_what_others_say(self, text: str, written: list[str], at: Node) -> str:
+        """A type without the type variables that stand in ``written``, too: the types of the arguments, ``def find(self, kind: type[T]) -> T``, or
+        the head of the class, ``class Bag(dict[str, T])``. Who calls it, or has the bag, knows more than what ``T`` is bound to. Not those of a
+        ``Callable[[F], F]``, which is asked with what it is given (``_handed_over``), nor one beside another class, ``T | Order``: there it is
+        possible all the same. It is kept, so it asks nothing of the run that comes by first: a name that two imports bind may be either."""
+        members = _union_members(text) if written else []
+        names = {name for name in re.findall(r"[^\W\d]\w*", text) if any(re.search(rf"\b{name}\b", each) for each in written)} if written else set()
+        for name in sorted(names):
+            if name in members and len(members) > 1:
+                continue
+            answers, _ = self.ways.answers(
+                lambda name=name: self._is_type_variable(name, at) and all(self._callable_parts(member, at.file_path) is None for member in members)
+            )
+            if any(answers):
+                text = re.sub(rf"(?<![\w.]){name}\b", "typing.Any", text)
+        return text
+
+    def _as_field(self, how: str, text: str, cls: Node) -> list[str]:
+        """The hint of an attribute of ``cls``: ``item: T`` of ``class Box(Generic[T])`` is what the box says."""
+        head = self._class_head(cls.id) if how == "annotation" else ""
+        return [how, self._without_what_others_say(text, [head], cls) if head else text]
+
+    def _class_head(self, class_id: str) -> str:
+        """What a class takes and what it stands on, as written: ``[T](dict[str, T])``; "" where no type variable can be in it."""
+        if class_id not in self._class_heads:
+            node = self.graph.get_node(class_id)
+            definition = self._defs(node.file_path).get(node.start_line or 0) if node is not None else None
+            parts = [definition.child_by_field_name(part) for part in ("type_parameters", "superclasses")] if definition is not None else []
+            head = " ".join(name_text(part) for part in parts if part is not None)
+            self._class_heads[class_id] = head if "[" in head else ""
+        return self._class_heads[class_id]
 
     def _doubt_what_wraps(self, fn: Node) -> None:
         """What ``fn`` says of its result is no more than possible under a decorator of the project that may give something else."""
@@ -6404,12 +6425,13 @@ class _ClassResolver:
             assigned = self._assigned(node).get(attr) if node is not None and not by_getter else None
             if node is not None and assigned is not None:  # the parser's hint does not tell of a value that it cannot read
                 if hint is None or assigned[0] == "one_of" or not self._reads_module(hint, node.file_path):
-                    return list(assigned), node.file_path
+                    return self._as_field(*assigned, node), node.file_path
             if not hint or node is None:
                 return None
             in_def = "." in cid.rsplit(":", 2)[1]  # the functions around the class may define the one it names
-            text = names_in_full(self.graph, hint[1], node, inside=True) if in_def else hint[1]
-            return [hint[0], self.own_imports.placed(text, node, inside=True)], node.file_path
+            how, text = self._as_field(*hint, node)
+            text = names_in_full(self.graph, text, node, inside=True) if in_def else text
+            return [how, self.own_imports.placed(text, node, inside=True)], node.file_path
 
         found = self._nearest(class_id, declared)
         if found is not None:
