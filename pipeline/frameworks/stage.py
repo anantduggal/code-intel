@@ -13,11 +13,12 @@ from __future__ import annotations
 import logging
 import time
 import weakref
+from collections import defaultdict
 from collections.abc import Mapping, Sequence, Set
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import MAY_RUN, EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, PATH_TEXTS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -96,7 +97,7 @@ def endpoint_node(hit: EndpointHit) -> Node:
     )
 
 
-@repo_files.whole_graph_stage
+@repo_files.route_stage
 def detect_framework_endpoints(
     graph: KnowledgeGraph,
     roots: Sequence[tuple[str, Path]],
@@ -119,15 +120,19 @@ def detect_framework_endpoints(
     ctx = FrameworkCtx(graph, roots, config=sections)
     _hand_over(graph, roots, ctx.file_cache)
     hits: list[EndpointHit] = []
+    path_texts: dict[str, set[tuple[int, str]]] = defaultdict(set)
     for plugin in plugins:
         t0 = time.perf_counter()
         try:
             hits.extend(plugin.endpoints(ctx))
+            for path, texts in plugin.path_texts(ctx).items():
+                path_texts[path].update(texts)
         except Exception as exc:  # one plug-in never breaks a build
             logger.warning("framework plug-in %s failed on endpoints: %s", plugin.id, exc, exc_info=True)
         _LAST_TIMINGS[f"endpoints:{plugin.id}"] = time.perf_counter() - t0
     hits.sort(key=lambda h: (h.file_path, h.line, h.method, h.path, h.handler_id or ""))
     _place_routes(graph, hits)
+    _note_path_texts(graph, path_texts)
     t0 = time.perf_counter()
     linked = link_test_clients(graph, ctx)  # tests that request a route reach its handler
     linked += link_wrapped_calls(graph, ctx)  # and those that call it past its decorators
@@ -139,11 +144,20 @@ def detect_framework_endpoints(
     return len(hits)
 
 
-@repo_files.whole_graph_stage
+@repo_files.route_stage
 def finds_routes_in(languages: Set[str], repo_path: Path) -> bool:
     """Whether a plug-in looks for routes in files of one of these languages."""
     plugins = load_frameworks(repo_sections(repo_path))
     return any(not languages.isdisjoint(getattr(plugin, "route_languages", plugin.languages)) for plugin in plugins)
+
+
+def _note_path_texts(graph: KnowledgeGraph, path_texts: Mapping[str, set[tuple[int, str]]]) -> None:
+    """Each file says where it writes the path of a route: who looks for the lines that ask for one leaves that out."""
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE and (path_texts.get(node.file_path) or PATH_TEXTS in (node.metadata or {})):
+            kept = {key: value for key, value in (node.metadata or {}).items() if key != PATH_TEXTS}
+            texts = [[line, text] for line, text in sorted(path_texts.get(node.file_path, ()))]
+            node.metadata = kept | ({PATH_TEXTS: texts} if texts else {})
 
 
 def _place_routes(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> None:

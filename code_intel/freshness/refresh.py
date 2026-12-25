@@ -157,6 +157,7 @@ class _Changes:
     fe: ChangedFileSet
     be_head: str
     whole_graph: bool = False  # another file changed that only the stages over the whole graph read
+    routes: bool = False  # another file changed that the search for routes read
     ts_settings: bool = False  # another file changed that says where TypeScript imports lead
     whole: DoneWhole = field(default_factory=DoneWhole)
     waits: frozenset[str] | None = None  # for a question that does not wait for all (``waited_for``)
@@ -296,7 +297,7 @@ def refresh_sources(
     python: ChangedFileSet,
     typescript: ChangedFileSet,
     ts_settings: bool,
-    whole_graph: bool,
+    routes: bool,
     whole: DoneWhole,
     root: Path,
     ts: TsSource,
@@ -308,7 +309,7 @@ def refresh_sources(
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(python, typescript, be_head="", whole_graph=whole_graph, ts_settings=ts_settings, whole=whole)
+    changes = _Changes(python, typescript, be_head="", routes=routes, ts_settings=ts_settings, whole=whole)
     done = _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
     return done if isinstance(done, Fallback) else None
 
@@ -440,6 +441,7 @@ def _find_changes(
         fe,
         be_head,
         whole_graph=any(asked(files, looked_for.whole_graph) for files in (changed, beside)),
+        routes=any(asked(files, looked_for.routes) for files in (changed, beside)),
         ts_settings=any(asked(files, looked_for.ts_imports) for files in (changed, beside)),
         whole=whole,
         waits=waits,
@@ -1150,7 +1152,7 @@ def _reanalyze_changed(
     log: Log,
 ) -> None:
     """Scoped analysis stages: only over the changed and cascade files. Routes are found again in every file, also when only
-    a file that is no source changed and a stage over the whole graph read it (``package.json`` tells a Next app)."""
+    a file that is no source changed and the search for them read it (``package.json`` tells a Next app)."""
     stage("entry_points")
     routes_can_move = _routes_can_move(work, changes, repo_path)
     if routes_can_move:
@@ -1175,7 +1177,7 @@ def _reanalyze_changed(
 
 def _routes_can_move(work: SourceState, changes: _Changes, repo_path: Path) -> bool:
     """Routes are in Python and TypeScript, or where a plug-in for a framework looks for them, and in files that the search asked for."""
-    if changes.be_paths or changes.fe_paths or changes.whole_graph or work.route_files:
+    if changes.be_paths or changes.fe_paths or changes.routes or work.route_files:
         return True
     return bool(changes.whole.languages) and finds_routes_in(changes.whole.languages, repo_path)
 
@@ -1207,7 +1209,7 @@ def _recompute_global(
     # Layer 2 (communities, processes, dead code) is recomputed from the final Layer-1 graph whenever anything
     # changed. A smart skip (edge delta <= 100) kept communities whose members had moved, lost memberships of
     # re-parsed symbols, and left dead-code marks stale until a full build. It costs about 3 s on a 50k-node graph.
-    if changes.count > 0 or changes.whole_graph or changes.ts_settings:
+    if changes.count > 0 or changes.whole_graph or changes.routes or changes.ts_settings:
         log("Recomputing graph-global stages (communities, processes, dead code)...")
         stage("layer2_prep")
         work.graph.clear_layer2()

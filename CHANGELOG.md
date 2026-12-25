@@ -355,6 +355,17 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer names a function that a settings file names by its path.** The handlers of Serverless and AWS SAM
+  (`handler: src/orders.create`), the graphs in `langgraph.json`, the factory in `uvicorn shop.web:create_app`, tasks, plug-ins and classes in
+  packaging or logging settings, a handler named by its compiled file (`dist/orders.create`), and the commands in a `setup.py` or in the `pyproject.toml` of a project in a subfolder were listed as confirmed
+  dead, since no code calls them. In the public `serverless/examples` that was so for 113 functions. The verdict now names the file and
+  the line. A path in a comment, in a sentence or in a test's data keeps nothing.
+- **Rust: a call that is compiled on Unix alone is not linked to the Windows function.** With two functions `open()`, one under `#[cfg(unix)]` and one under
+  `#[cfg(windows)]`, the statement `#[cfg(unix)] open();` had a certain link to both, and so had a whole function under `cfg(unix)`.
+- **Python: `Box(1)` runs the `__post_init__` of a dataclass, and a `__new__`.** Only `__init__` was linked to the class that it makes, so after a
+  change of one of the others `impact`, `callers` and `diff-impact` named nobody. Now each method that Python runs to make the object is
+  linked, inherited ones too. The `__init__` of a base that a dataclass hides with its own is linked no more, nor are those of an `Enum`:
+  `Color(1)` finds a member and makes none. Existing graphs are rebuilt once.
 - **Rust: a call by a name that means one thing on Unix and another on Windows leads to both.** With `#[cfg(unix)] use unix::open;` beside
   `#[cfg(windows)] use windows::open;` one of the two had all the calls, and the other was told dead with everything it calls. The same holds for two globs, two
   `mod`s of one name, a definition beside a `use` or a glob, and the methods of a type behind such a name.
@@ -1393,6 +1404,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` names the lines that ask for a route by its path, and for an event by its text.** `app.get("/orders/:id", (req, res) => …)` has no name
+  that another line could say. The lines with `/orders/` in a request that is put together, on a page, in YAML or in the settings of a proxy are told
+  now, and those with `emit("done")` for `socket.on("done", …)`. Anybody outside of the project can ask, too: the answer says that it is whole of
+  the functions with a name, and no longer of an event. `impact --json` has the lines as `asked_by_text`, and `whole` can be true there beside
+  them: it speaks of the functions with a name.
 - **`graph.db` has no table `Facts` any more.** It was always empty. Your next build builds the graph once in full.
 - **After an edit in a Python file you wait about half as long.** The files that use the edited one are read again only if they can see what
   changed. Before, every one of them was. One function more in pytest's `pathlib.py` read 23 other files again, and now none.

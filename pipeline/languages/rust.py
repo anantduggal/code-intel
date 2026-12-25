@@ -1068,7 +1068,7 @@ class Resolver:
     def ask_for(self, tests_of: Crate | None, package: str, gates: tuple[str, ...]) -> None:
         """What is asked from here on is asked by code under these `cfg`s, and by a test of the crate ``tests_of``."""
         self.asked_by = tests_of.root if tests_of is not None else None, (package, gates)
-        self._answers = self._of_asker[self.asked_by]
+        self._answers = {} if self.choice else self._of_asker[self.asked_by]
 
     def every(self, module: Module, segs: tuple[str, ...]) -> list[tuple]:
         """What a path is, under each `cfg`."""
@@ -1145,14 +1145,15 @@ class Resolver:
         """Of what a name is by several declarations, the one that is taken now. What cannot stand in one build with the code that asks is left
         out, and what stands under `cfg(test)` is what the tests of its crate get, and nobody else."""
         tests_of, asker = self.asked_by
-        held = [each for each in found if self._fits(asker, (crate.package, each[1].gates))] or found
+        held = [each for each in found if self.fits(asker, (crate.package, each[1].gates))] or found
         held = [each for each in held if _any(_CFG_TEST.fullmatch, each[1].gates) == (tests_of == crate.root)] or held
         first = held[0][0]
         self.met.setdefault(name, set()).update(id(by) for target, by in held if target[0] != "external" and not _same(target, first))
         chosen = self.choice.get(name)
         return next((target for target, by in held if id(by) == chosen), first)
 
-    def _fits(self, one: tuple, other: Gates) -> bool:
+    def fits(self, one: tuple, other: Gates) -> bool:
+        """Whether some build has the code that asks and the other."""
         if not one or (one, other) not in self._together:
             self._together[one, other] = not one or can_hold_together(one, other, self.features)
         return self._together[one, other]
@@ -1316,7 +1317,7 @@ class Resolver:
     def _globs_beside(self, found: list[tuple[tuple, Item | Module | Use]], globs: list[Use], crate: Crate) -> list[Use]:
         """The globs that may bring a name in beside its declarations: a declaration wins over a glob (Rust Reference, glob imports), but
         not in a build that has the glob alone."""
-        return [use for use in globs if not any(self._fits((crate.package, by.gates), (crate.package, use.gates)) for _target, by in found)]
+        return [use for use in globs if not any(self.fits((crate.package, by.gates), (crate.package, use.gates)) for _target, by in found)]
 
     def _of_globs(self, name: _Name, crate: Crate, found: list[tuple[tuple, Item | Module | Use]]) -> tuple | None:
         """What a name's declarations and the globs that bring it in say it is. Two that hold together give the same thing, or rustc refuses the

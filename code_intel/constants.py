@@ -66,7 +66,7 @@ USED_ON_VALUE = "used_on_value"
 #: In the metadata of a Python method that each of its definitions keeps for type checkers alone (``if TYPE_CHECKING:``).
 TYPING_ONLY = "typing_only"
 
-#: ``resolution_tier`` of the CALLS edge from a class to the constructor that building it runs.
+#: ``resolution_tier`` of the CALLS edge from a class to each method that building it runs.
 CONSTRUCTOR_INIT = "constructor_init"
 
 #: In a File node's metadata, package -> calls: packages the file gives an address that are not known as HTTP clients
@@ -82,6 +82,10 @@ ASKED_OF_SETTINGS = "asked_of_settings"
 LOADS = "loads"
 #: The paths of the project that the file gives to packages (pipeline/languages/ts_given.py).
 GIVEN = "given"
+#: Where the file writes the path of a route, or a prefix that it mounts routes under: the line, and the text as it stands there.
+PATH_TEXTS = "path_texts"
+#: The lines on which a TypeScript file sends a request of whose address nothing could be read: ``fetch(url)``.
+UNREAD_REQUESTS = "unread_requests"
 
 
 class EdgeType(_Stored):

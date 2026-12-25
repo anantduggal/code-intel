@@ -31,7 +31,7 @@ from typing import Any, ClassVar, Literal, NamedTuple, TypeGuard
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
-from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Module, Resolved, Use
+from pipeline.languages.rust import _EXTERN_PRELUDE, Crate, Item, Module, Resolved, Use
 from pipeline.languages.rust_fields import (
     FieldLinks,
     arguments,
@@ -76,6 +76,7 @@ _QUERY = """
 (index_expression . (identifier) @through)
 (field_expression value: (identifier) @through)
 (field_expression) @field
+(attribute_item) @attribute
 """
 # "matches!(expression, pattern)", with a guard, and for the last two a message (std and core documentation)
 _TAKES_A_PATTERN = frozenset({"matches", "assert_matches", "debug_assert_matches"})
@@ -484,6 +485,7 @@ class CallTracer:
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
         self.seen: dict[tuple[str, str, int], Edge] = {}
+        self.asker: tuple[Crate | None, str, tuple[str, ...]] = (None, "", ())  # what is read: the crate whose test it is, its package, its `cfg`s
         self.places: dict[tuple[str, int, int], set[str]] | None = None  # while a function is read under each `cfg`: a call's place -> where it leads
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
@@ -542,7 +544,7 @@ class CallTracer:
             units: list[_Unit] = []
             self.walk(tree.root_node, src, 0, spans, None, units)
             self._under_other_cfgs(units, src, spans)
-        self.res.ask_for(None, "", ())
+        self._ask_as((None, "", ()))
         self._link_body_types()
         self._link_type_uses()
         self.stats["field_links"] = self.fields.publish()
@@ -566,12 +568,45 @@ class CallTracer:
         item = self.st.items.get(spans.get((node.start_byte, node.end_byte), "")) if spans else None
         read = self.graph.get_node(item.node_id) if item is not None else None
         if item is not None and read is not None:
-            gates = tuple((read.metadata or {}).get("cfg") or ())
-            self.res.ask_for(item.module.crate if read.is_test else None, item.module.crate.package, gates)
+            self._ask_as((item.module.crate if read.is_test else None, item.module.crate.package, self._gates_of(read)))
         else:
-            self.res.ask_for(None, "", ())
+            self._ask_as((None, "", ()))
         self.res.met = {}
         return self.res.met
+
+    def _ask_as(self, asker: tuple[Crate | None, str, tuple[str, ...]]) -> None:
+        self.asker = asker
+        self.res.ask_for(*asker)
+
+    @staticmethod
+    def _gates_of(node) -> tuple[str, ...]:
+        return tuple((node.metadata or {}).get("cfg") or ())
+
+    def _alike(self, item: Item) -> list[Item]:
+        """An item and its twins under other `cfg`s, without those that cannot be built with what is read; all of them if that leaves none."""
+        twins = self.twins.get(id(item))
+        if twins is None:
+            return [item]
+        fit = [twin for twin in twins if (node := self.graph.get_node(twin.node_id)) is None
+               or self.res.fits((self.asker[1], self.asker[2]), (twin.module.crate.package, self._gates_of(node)))]
+        return fit or twins
+
+    def _under_a_cfg(self, attribute, src: bytes, w: _Walk) -> None:
+        """What an attribute in a function stands on is read as code under its `cfg`, too: a statement, an arm, a field, an element of a list."""
+        gate = _t(attribute, src)[2:-1].strip()
+        if not re.match(r"cfg\s*\(", gate):
+            return
+        on, first = attribute.next_named_sibling, attribute
+        while on is not None and on.type in ("attribute_item", "line_comment", "block_comment"):
+            on = on.next_named_sibling
+        while first.prev_sibling is not None and first.prev_sibling.type in ("attribute_item", "line_comment", "block_comment"):
+            first = first.prev_sibling
+        if first.prev_sibling is None:  # the attributes begin an arm or a field: they stand on the whole of it
+            on = attribute.parent
+        if on is not None:
+            crate, package, gates = self.asker
+            w.under.append((on.end_byte, self.asker))
+            self._ask_as((crate, package, (*gates, gate)))
 
     def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None, units: list[_Unit] | None = None) -> None:
         """Each call, macro and reference of a file, in source order, resolved in the frame of the function holding
@@ -584,6 +619,10 @@ class CallTracer:
             self._settle(w, start, src)
             if spans is not None and w.frame is not None:
                 w.frame.enter(start)
+            if name == "attribute":
+                if w.frame is not None:
+                    self._under_a_cfg(node, src, w)
+                continue
             if units is not None and w.frame is None:  # each with the names that it meets, from here on
                 units.append((node, self._begin(node, spans)))
             caller = spans.get((start, -neg_end)) if spans else None
@@ -607,6 +646,8 @@ class CallTracer:
             self._bind_in_block(w, root.end_byte, let, src, fr)
         for _end, fr, saved in reversed(w.scoped):
             _restore(fr, saved)
+        if w.under:
+            self._ask_as(w.under[0][1])
 
     def _captures_in_order(self, root) -> list:
         """The query's captures by position, an enclosing node before the nodes inside it."""
@@ -630,6 +671,8 @@ class CallTracer:
             w.pending = still
         while w.frame is not w.base and w.frame is not None and w.frame.end <= start:
             w.frame = w.frame.parent
+        while w.under and w.under[-1][0] <= start:
+            self._ask_as(w.under.pop()[1])
 
     def _bind_in_block(self, w: _Walk, at: int, let, src: bytes, frame: Frame) -> None:
         """Bind a `let` for a walk that stands at ``at``: its names end with the block around it (Rust Reference, `let` statements).
@@ -1005,7 +1048,7 @@ class CallTracer:
         item, variant = self._type_of_value(named.segs, frame, fields=named.fields)
         if item is None or (item.kind != "enum" and named.no_struct):
             return None
-        types = [target.node_id for target in self.twins.get(id(item), (item,)) if target.node_id]
+        types = [target.node_id for target in self._alike(item) if target.node_id]
         for target in types:
             lines, building = self.type_uses.setdefault((user, target), (set(), set()))
             lines.add(named.line)
@@ -1169,7 +1212,7 @@ class CallTracer:
         self.stats["type_uses"] = len(self.type_uses)
 
     def ref(self, caller: str, callee) -> None:
-        for target in self.twins.get(id(callee), (callee,)):
+        for target in self._alike(callee):
             if target.node_id and target.node_id != caller:
                 self.refs[caller].add(target.node_id)
 
@@ -1351,7 +1394,8 @@ class CallTracer:
             confidence = 0.5
         if extra.get("receiver") in ("likely", "unknown"):
             confidence = MAY_RUN
-        for target in self.twins.get(id(callee), (callee,)):
+        alike = self._alike(callee)
+        for target in alike:
             key = (caller, target.node_id, line)
             if target.node_id and self.places is not None:
                 self.places[caller, line, start].add(target.node_id)
@@ -1360,7 +1404,7 @@ class CallTracer:
                 continue
             self.stats[tier] += known is None
             meta = {"resolution_tier": tier, "call_line": line, "source_line": line, "language": "rust", **extra}
-            if target is not callee or id(callee) in self.twins:
+            if len(alike) > 1:
                 meta["cfg_twin"] = True
             if known is not None:  # of two calls on one line the surer one counts
                 known.confidence, known.metadata = confidence, meta
@@ -3171,10 +3215,11 @@ _CLOSURE_PARAMS: dict[str, Callable[[Ty, str], list | None]] = {
 class _Walk:
     """What CallTracer.walk carries from one capture to the next."""
 
-    __slots__ = ("base", "cache", "frame", "pending", "scoped")
+    __slots__ = ("base", "cache", "frame", "pending", "scoped", "under")
 
     def __init__(self, frame: Frame | None) -> None:
         self.frame = self.base = frame
         self.pending: list[tuple[int, object, Frame]] = []  # let declarations, bound once their initializer is walked
         self.scoped: list[tuple[int, Frame, dict]] = []  # bindings of closures, arms and loops, undone at their end
+        self.under: list[tuple[int, tuple]] = []  # the end of what stands under a `cfg`, and who asks behind it
         self.cache: dict = {}

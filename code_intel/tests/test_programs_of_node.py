@@ -14,6 +14,8 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph, call_pairs
+from code_intel.tests.test_asked_by_text import SERVER as ORDERS
+from code_intel.tests.test_asked_by_text import _asking
 from code_intel.tests.test_review_refresh import _clean, _shape
 from pipeline.invariants import strict_violations
 
@@ -360,6 +362,19 @@ def test_a_search_knows_a_comment_in_a_program(tmp_path: Path, monkeypatch: pyte
                 json.dumps(find_sites(store, "app.js:listen:Function", repo.path).as_dict(), sort_keys=True).replace(path, "PROGRAM")
             )
     assert said[0] == said[1] and "PROGRAM" in said[0]
+
+
+@pytest.mark.parametrize(
+    ("ending", "text"),
+    [
+        (".js", "#!/usr/bin/env node\nconst url = (id) => BASE + '/orders/' + id;\nconst n = 1; // asks /api/orders/5\n"),
+        (".py", "#!/usr/bin/env python3\nurl = BASE + '/orders/' + str(5)\nn = 1  # asks /api/orders/5\n"),
+    ],
+)
+def test_a_program_asks_for_a_route_where_a_file_with_an_ending_does(tmp_path: Path, ending: str, text: str) -> None:
+    """In its code, and not in a comment behind it."""
+    for path in ("bin/ask", f"bin/ask{ending}"):
+        assert _asking(tmp_path / path.replace("/", "+"), {"src/server.ts": ORDERS, path: text}) == {(path, 2)}
 
 
 def test_a_program_in_node_modules_and_a_link_to_one_are_left_out(tmp_path: Path) -> None:

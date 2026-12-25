@@ -22,10 +22,10 @@ from array import array
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, AnyStr, NamedTuple, Protocol
 
 from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
@@ -62,6 +62,7 @@ MAX_FILE_BYTES = 2_000_000
 _STAGED = re.compile(r"\d{6} [0-9a-f]+ [0-3]\t")  # what ``git ls-files --stage`` puts before a path that git holds
 _SUBMODULE = "160000"  # its mode for a submodule
 _AROUND = 200  # bytes of a big file's line shown on each side of a match
+_PART = 1_000_000  # bytes of a big file that are held at one time
 _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|export\s+\*|use\s|#include\b|require\()")
 #: What the line of an import has that names a module: ``"a/set"`` alone or behind a name of its own, ``from "a/set"``.
 _IMPORTS_FROM = {
@@ -124,22 +125,66 @@ def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None)
     for rel in source_files(root) if files is None else files:
         source = _read(f"{root}/{rel}")
         if source is None:
-            out.extend(_in_big_file(root, rel, spelled, pattern))
+            out.extend(_in_big_file(root, rel, functools.partial(_first_on_each_line, spelled, pattern)))
         elif any(name in source for name in spelled):  # most files hold none: they are not decoded
-            out.extend(_in_text(rel, source.decode("utf-8", errors="replace"), names))
+            text = source.decode("utf-8", errors="replace")
+            also = also_in_a_name(as_text_says(rel, text))
+            out.extend(_in_text(rel, text, ((at, name) for name in names for at in _words(text, name, also))))
     return out
 
 
-def _in_text(rel: str, text: str, names: Sequence[str]) -> Iterator[Match]:
+def pieces(root: Path, words: Collection[str]) -> list[Match]:
+    """Every place where one of these words, given in small letters, stands in the text files under ``root``, in any case, and also as a piece
+    of a longer one: ``update`` in ``lastUpdated``. One of signs alone, ``/`` or ``->``, where a text can end behind it. The ``name`` of a
+    match is the word as it is given."""
+    out: list[Match] = []
+    spelled = {word: word.encode() for word in words}
+    for rel in source_files(root) if words else ():
+        source = _read(f"{root}/{rel}")
+        if source is None:
+            out.extend(
+                replace(m, name=m.name.lower()) for m in _in_big_file(root, rel, functools.partial(_part_by_part, [*spelled.values()]))
+            )
+            continue
+        small = source.lower()  # of ASCII letters alone
+        if here := [word for word, bytes_of_it in spelled.items() if not word.isascii() or bytes_of_it in small]:
+            text = source.decode("utf-8", errors="replace")
+            in_small = text.lower()
+            if len(in_small) != len(text):  # "İ" has two characters in small letters, and each place has to stay
+                in_small = "".join(low if len(low := c.lower()) == 1 else c for c in text)
+            out.extend(_in_text(rel, text, ((at, word) for word in here for at in _each(in_small, word, _ends_of(word)))))
+    return out
+
+
+def _ends_of(word: str) -> str | None:
+    """What can stand behind a word of signs alone, a "/" is in every path; None for one with a letter, which counts everywhere."""
+    return None if any(c.isalnum() for c in word) else " \t\r\n\"'`?#&;,)|<\\"
+
+
+def _each(text: AnyStr, word: AnyStr, ends: AnyStr | None) -> Iterator[int]:
+    """Where a word stands in a text, with one of the ``ends`` or nothing behind it: a plain search is many times faster than one with a
+    pattern."""
+    at = text.find(word)
+    while at != -1:
+        end = at + len(word)
+        if ends is None or text[end : end + 1] in ends:
+            yield at
+        at = text.find(word, end)
+
+
+def _in_text(rel: str, text: str, places: Iterable[tuple[int, str]]) -> Iterator[Match]:
     number, start, end, line = 1, 0, -1, ""  # of the line that was last looked at
-    also = also_in_a_name(as_text_says(rel, text))
-    for at, name in sorted((at, word) for word in names for at in _words(text, word, also)):
+    for at, name in sorted(places):
         if at > end:
             if (begins := text.rfind("\n", start, at) + 1) > start:  # "\n" only: the parser counts no other line break
                 number, start = number + text.count("\n", start, begins), begins
             end = found if (found := text.find("\n", at)) != -1 else len(text)
             line = text[start:end]
         yield Match(rel, number, at - start, line, name)
+
+
+def is_a_comment_line(line: str) -> bool:
+    return _line(line).is_comment
 
 
 def is_a_name(word: str) -> bool:
@@ -175,25 +220,39 @@ def _words(text: str, name: str, also: str = "") -> Iterator[int]:
         at = text.find(name, end)
 
 
-def _in_big_file(root: Path, rel: str, names: Sequence[bytes], pattern: re.Pattern[bytes]) -> Iterator[Match]:
-    """The matches in a file that is too big to hold (generated, or data): of each line that has one its first, with the text around."""
+def _first_on_each_line(names: Sequence[bytes], pattern: re.Pattern[bytes], data: mmap.mmap) -> Iterator[tuple[int, int]]:
+    """Where a big file has one of these names, once a line."""
+    at = 0 if any(data.find(name) != -1 for name in names) else -1
+    while at != -1 and (m := pattern.search(data, at)) is not None:
+        yield m.start(), m.end()
+        at = data.find(b"\n", m.end())
+
+
+def _part_by_part(words: Sequence[bytes], data: mmap.mmap) -> Iterator[tuple[int, int]]:
+    """Where a big file has one of these words, in any case."""
+    beyond = max(map(len, words))  # a word can begin in one part and end in the next, and there is what stands behind it
+    ends = {word: end.encode() if (end := _ends_of(word.decode())) is not None else None for word in words}
+    for begin in range(0, len(data), _PART):
+        small = data[begin : begin + _PART + beyond].lower()
+        yield from sorted((begin + at, begin + at + len(word)) for word in words for at in _each(small, word, ends[word]) if at < _PART)
+
+
+def _in_big_file(root: Path, rel: str, places: Callable[[mmap.mmap], Iterator[tuple[int, int]]]) -> Iterator[Match]:
+    """The matches in a file that is too big to hold (generated, or data), at these ``places`` in the order of the file, with the text around."""
     path = root / rel
     try:
         if path.stat().st_size <= MAX_FILE_BYTES:
             return  # it cannot be read now
         with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            if b"\0" in data[:8192] or all(data.find(name) == -1 for name in names):
-                return
-            number, counted, m = 1, 0, pattern.search(data)
-            while m is not None:
-                while (end := data.find(b"\n", counted, m.start())) != -1:
+            number, counted = 1, 0
+            for first, last in places(data) if b"\0" not in data[:8192] else ():
+                while (end := data.find(b"\n", counted, first)) != -1:
                     number, counted = number + 1, end + 1
-                stop = data.find(b"\n", m.end())
+                stop = data.find(b"\n", last)
                 stop = len(data) if stop == -1 else stop
-                before = data[max(counted, m.start() - _AROUND) : m.start()].decode("utf-8", errors="replace")
-                after = data[m.start() : min(stop, m.end() + _AROUND)].decode("utf-8", errors="replace")
-                yield Match(rel, number, len(before), before + after, m.group(1).decode())
-                m = pattern.search(data, stop)
+                before = data[max(counted, first - _AROUND) : first].decode("utf-8", errors="replace")
+                after = data[first : min(stop, last + _AROUND)].decode("utf-8", errors="replace")
+                yield Match(rel, number, len(before), before + after, data[first:last].decode())
     except OSError:
         return
 
