@@ -119,6 +119,14 @@ def test_who_uses_what_has_other_parameters_or_another_result_is_told_what_chang
     assert _red(report) == []
 
 
+@pytest.mark.parametrize("given", ["-1", "!n", "*n"])
+def test_a_rust_call_with_a_sign_in_front_of_its_argument_is_judged(tmp_path: Path, given: str) -> None:
+    files, path, _, parameters, _ = LANGUAGES["rust"]
+    pay = {"src/pay.rs": files["src/pay.rs"].replace("pay()", "pay(n: &i32)").replace("price(3)", f"price({given})")}
+    _, report = _changed(tmp_path, files | pay, path, parameters)
+    assert _users(report)["pay"] == ("will_break", REASONS["rust"])
+
+
 def test_python_reads_each_call_and_says_why_it_breaks(tmp_path: Path) -> None:
     files, path, _, parameters, _ = LANGUAGES["python"]
     adapter, report = _changed(tmp_path, files, path, parameters)
