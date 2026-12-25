@@ -355,6 +355,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The routes of a Fastify server with a type provider are found.** `app.withTypeProvider<Zod>().get("/orders", …)`, also where the app gets it when
+  it is made, a chain behind `register` or another route, and a plug-in that is declared as `FastifyPluginAsync` had no route: `callers` and `impact`
+  of a handler did not name it, and no request led there.
 - **Python: a build looks up what a file imports, it no longer goes through all its imports for each name in a call.** The same for the fixtures of
   each test. The answers are the same.
 - **A project with a class in a function that looks for its own kind builds again.** `function make() { class Own { constructor(it) { while (it instanceof
