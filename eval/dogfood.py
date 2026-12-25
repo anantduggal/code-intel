@@ -12,6 +12,7 @@ are still being tuned, so a count would fail for reasons unrelated to the change
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -49,18 +50,19 @@ def _build(repo: Path, db: Path, *, incremental: bool = False) -> tuple[int, str
     return _run(args)
 
 
-def _build_base(repo: Path, ref: str, tree: Path, db: Path) -> tuple[int, str, float]:
+def _build_base(repo: Path, ref: str, tree: Path, db: Path, env: dict[str, str]) -> tuple[int, str, float]:
     """The graph of *ref*, from a worktree of its own at *tree*, which is gone afterwards. The command runs in a process of its own: two in
-    this one would share its sys.stdout, by which :func:`_run` catches what a command says."""
-    base = _base_worktree(repo, ref, tree)
+    this one would share its sys.stdout, by which :func:`_run` catches what a command says. *env* is the environment from before the other
+    build: that one sets git's variables one after the other, and a git that starts between two of them refuses to run."""
+    base = _base_worktree(repo, ref, tree, env)
     try:
         t = time.perf_counter()
         command = "import sys; sys.path.insert(0, sys.argv.pop(1)); from code_intel.cli import cli; cli()"
         args = [sys.executable, "-c", command, str(ROOT), "build", "--repo", str(base), "--db", str(db)]
-        done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+        done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False, env=env)
         return done.returncode, done.stdout, time.perf_counter() - t
     finally:
-        subprocess.run(["git", "worktree", "remove", "--force", str(base)], cwd=repo, capture_output=True)
+        subprocess.run(["git", "worktree", "remove", "--force", str(base)], cwd=repo, capture_output=True, env=env)
 
 
 def _load(db: Path) -> KnowledgeGraph:
@@ -84,11 +86,11 @@ def _dead_rows(graph: KnowledgeGraph) -> tuple[list[tuple[str, int, str, str]], 
     return sorted(rows), status
 
 
-def _base_worktree(repo: Path, ref: str, into: Path) -> Path:
+def _base_worktree(repo: Path, ref: str, into: Path, env: dict[str, str]) -> Path:
     sha = subprocess.run(
-        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repo, check=True, capture_output=True, text=True
+        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repo, check=True, capture_output=True, text=True, env=env
     ).stdout.strip()
-    subprocess.run(["git", "worktree", "add", "--detach", "-q", str(into), sha], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "worktree", "add", "--detach", "-q", str(into), sha], cwd=repo, check=True, capture_output=True, env=env)
     return into
 
 
@@ -109,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
         full_db = work / "full" / "graph.db"
         inc_db = work / "inc" / "graph.db"
         with ThreadPoolExecutor(1) as beside:  # neither build needs the other
-            base = beside.submit(_build_base, repo, args.base, work / "base", inc_db) if args.base else None
+            base = beside.submit(_build_base, repo, args.base, work / "base", inc_db, dict(os.environ)) if args.base else None
             rc, log, secs = _build(repo, full_db)
         if rc != 0:
             out += [f"**Full build failed** (exit {rc}):", "", "```", log[-4000:], "```"]
