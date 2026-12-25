@@ -39,7 +39,7 @@ from code_intel.review.checks import Index, class_id_of, code_uses, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
+from code_intel.review.py_names import FUNCTIONS, Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_names import DEFAULT, TsFiles, either
@@ -497,7 +497,8 @@ def _member_verdict(head: _Head, module: Module, ref: Ref, name: str, owner: str
         return Verdict.UNCLEAR
     if thing.what not in ("class", "instance", "super"):
         return None
-    return head.lookup(thing.id, name, owner, above=thing.what == "super")
+    made = head.made_here(module, ref.on, ref.at)  # ``c: Paper = Big()`` is a ``Big``, whatever type is written on it
+    return head.lookup(made or thing.id, name, owner, above=thing.what == "super", below=made is None)
 
 
 def _in_class_body(module: Module, ref: Ref, name: str, owner: str) -> Verdict | None:
@@ -1200,6 +1201,32 @@ class _Head:
         thing = self.type_of(module, stands_for, at) if stands_for is not None else None
         return _Thing("super", cid, of_class=thing is not None and thing.what == "class")
 
+    def made_here(self, module: Module, node: ast.expr, at: Place) -> str | None:
+        """The class of what a call of it by its name makes, on the spot or in a variable of a function that holds only that: ``Cart()`` is a
+        ``Cart`` and nothing below it, where a parameter ``c: Cart`` may be more. None where the class says itself what a call gives."""
+        if isinstance(node, ast.Name):
+            found, held = module.binding(node.id, at), _values(module, node, at)
+            if found is None or not isinstance(found[1].scopes[-1], FUNCTIONS) or len(held) != 1:
+                return None
+            node, at = held[0]
+        cid = self._class_by_name(module, node.func, at) if isinstance(node, ast.Call) else None
+        said = [self._statement(c) for c in self._line(cid)] if cid is not None else [None]
+        return cid if all(s is not None and "__new__" not in s[0].bound_in(s[1]) for s in said) else None
+
+    def _class_by_name(self, module: Module, name: ast.expr, at: Place) -> str | None:
+        """The class of the project whose statement a name leads to, through imports and variables that are set once; None for one that
+        is passed around: ``cls``, ``type(self)``, a parameter."""
+        seen: set[tuple[str, str]] = set()
+        while (home := self.home_of(module, name, at)) is not None and (home.module.path, home.name) not in seen:
+            seen.add((home.module.path, home.name))
+            if (qual := qualified(home.inside, home.name)) in home.module.classes:
+                return f"{home.module.path}:{qual}:{NodeKind.CLASS}"
+            held = _values(home.module, ast.Name(home.name, ast.Load()), home.inside)
+            if len(held) != 1:
+                return None
+            module, (name, at) = home.module, held[0]
+        return None
+
     def _made_by(self, module: Module, node: ast.expr, at: Place) -> str | None:
         """The full name of what a call makes it with, also when a variable that is set once holds the result."""
         held = _values(module, node, at)
@@ -1524,9 +1551,10 @@ class _Head:
         found = getattr(_ASKED.get(where), cls, None)
         return hasattr(found, name) if isinstance(found, type) else None
 
-    def lookup(self, cid: str, name: str, owner: str, *, above: bool = False) -> Verdict | None:
+    def lookup(self, cid: str, name: str, owner: str, *, above: bool = False, below: bool = True) -> Verdict | None:
         """What a use of *name* on the class *cid* finds now that the class *owner* lost it: FOUND when that is what it found
-        before, None when the use was never *owner*'s. *above*: the search starts past the class itself."""
+        before, None when the use was never *owner*'s. *above*: the search starts past the class itself. *below*: it may be on a class that
+        extends *cid*, which can have the name."""
         line = self._line(cid)
         if owner not in line:
             return self._through_subclasses(cid, name, owner)
@@ -1536,7 +1564,7 @@ class _Head:
             if has:
                 return (Verdict.UNCLEAR if unknown else Verdict.REBOUND) if i >= line.index(owner) else Verdict.FOUND
             unknown = unknown or has is None
-        if unknown or (not above and any(self._has(d, name) for d in self._below(cid))):
+        if unknown or (below and not above and any(self._has(d, name) for d in self._below(cid))):
             return Verdict.UNCLEAR
         return Verdict.BROKEN
 

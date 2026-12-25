@@ -531,6 +531,191 @@ print(json.dumps(fails))"""
     assert [name for name in fails if answers[name] != "unclear"] == [name for name, answer in answers.items() if answer == "broken"]
 
 
+PAPERS = """class Paper:
+    def log(self):
+        return 1
+
+    def other(self):
+        return 1
+
+
+class Cart(Paper):
+    def paint(self):
+        return type(self)().log()
+
+    @classmethod
+    def make(cls):
+        return cls().log()
+
+
+class Big(Cart):
+    def log(self):
+        return 2
+
+
+class Odd(Paper):
+    def __new__(cls):
+        return object.__new__(Heavy)
+
+
+class Heavy(Odd):
+    def log(self):
+        return 3
+
+
+class Chooses(type):
+    def __call__(cls):
+        return Big()
+
+
+class Chosen(Paper, metaclass=Chooses):
+    pass
+
+
+def swapped(cls):
+    return Big
+
+
+@swapped
+class Swapped(Paper):
+    pass
+"""
+ON_AN_OBJECT = """import lib.core
+from lib.core import Big, Cart, Chosen, Odd, Paper, Swapped
+
+Basket = Cart
+one = Cart()
+
+
+def breaks_made():
+    return Cart().log()
+
+
+def breaks_of_the_class_that_lost_it():
+    return Paper().log()
+
+
+def breaks_by_its_module():
+    return lib.core.Cart().log()
+
+
+def breaks_in_a_variable():
+    c = Cart()
+    return c.log()
+
+
+def breaks_by_another_name():
+    return Basket().log()
+
+
+def breaks_under_a_wider_type():
+    c: Paper = Cart()
+    return c.log()
+
+
+def fine_under_a_wider_type():
+    c: Paper = Big()
+    return c.log()
+
+
+def fine_as_a_default():
+    def use(c=Cart()):
+        return c.log()
+
+    return use(Big())
+
+
+def fine_as_an_argument():
+    def use(c: Cart):
+        return c.log()
+
+    return use(Big())
+
+
+def fine_by_a_class_that_is_given():
+    def use(kind: type[Cart]):
+        return kind().log()
+
+    return use(Big)
+
+
+def fine_set_by_another():
+    global one
+    one = Big()
+    return one.log()
+
+
+def fine_set_twice():
+    c = Cart()
+    c = Big()
+    return c.log()
+
+
+def fine_set_from_within():
+    c = Cart()
+
+    def change():
+        nonlocal c
+        c = Big()
+
+    change()
+    return c.log()
+
+
+def fine_either(small=False):
+    return (Cart() if small else Big()).log()
+
+
+def fine_of_the_same_type():
+    c = Big()
+    return type(c)().log()
+
+
+def fine_caught():
+    try:
+        return Cart().log()
+    except AttributeError:
+        return 0
+
+
+def fine_new_gives_another():
+    return Odd().log()
+
+
+def fine_metaclass_gives_another():
+    return Chosen().log()
+
+
+def fine_decorator_gives_another():
+    return Swapped().log()
+
+
+def fine_in_the_class():
+    return Big().paint() + Big.make()
+"""
+ASKS_PYTHON = """from app import use
+
+for name, function in list(vars(use).items()):
+    if name.startswith(("breaks_", "fine_")):
+        try:
+            function()
+        except AttributeError:
+            print(name)
+"""
+
+
+def test_an_object_that_is_made_on_the_spot_is_of_no_class_below(tmp_path):
+    """``Cart().log()`` breaks although ``Big(Cart)`` has a ``log``; a parameter ``c: Cart`` may be a ``Big``. Python runs each of them."""
+    gone = PAPERS.replace("    def log(self):\n        return 1\n\n", "")
+    files = {"lib/__init__.py": "", "app/__init__.py": "", "app/use.py": ON_AN_OBJECT}
+    report = _report(tmp_path, {**files, "lib/core.py": PAPERS}, {**files, "lib/core.py": gone})
+    here = tmp_path / "run"
+    write_repo(here, {**files, "lib/core.py": gone})
+    ran = subprocess.run([sys.executable, "-B", "-c", ASKS_PYTHON], cwd=here, capture_output=True, text=True, check=True).stdout.split()
+    assert ran == [name for name in re.findall(r"def (\w+)", ON_AN_OBJECT) if name.startswith("breaks_")]
+    assert sorted(_broken(report)) == sorted(ran)
+
+
 RATE, TOTAL = "def rate(x):\n    return x\n\n\n", "def total(x):\n    return x\n"
 
 
@@ -676,7 +861,7 @@ OF_TWO = "try:\n    from .fast import Cart\nexcept ImportError:\n    from .cart 
 #: What stands before the method in lib/shop.py and, without the method, in lib/shop/cart.py; the other new files; whether it surely breaks.
 SPLITS = {
     "plain": ("class Cart:\n", {}, True),
-    "a class below has one of its own": ("class Cart:\n", {"app/till.py": TILL}, False),
+    "a class below has one of its own": ("class Cart:\n", {"app/till.py": TILL}, True),
     "a class of a library above": ("from threading import Thread\n\n\nclass Cart(Thread):\n", {}, False),
     "one of two classes": ("class Cart:\n", {"lib/shop/__init__.py": OF_TWO, "lib/shop/fast.py": f"class Cart:\n{ADDS}"}, False),
 }
