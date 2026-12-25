@@ -24,7 +24,7 @@ from pipeline import ts_shown
 from pipeline.languages.ts_calls import trace_ts_calls
 from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_import_resolver import resolve_ts_imports, taken_from, unknown_packages
-from pipeline.ts_parser import PARSED, Parsed, parse_file, parse_ts_repo, tree_of
+from pipeline.ts_parser import PARSED, Parsed, parse_file, parse_ts_repo
 
 SHOP = {
     "src/shop.ts": """import { log } from "./log"
@@ -412,7 +412,7 @@ NOTHING_YET = {
 
 def _digest(text: str) -> list[str]:
     source = text.encode()
-    return ts_shown.digest(tree_of("src/a.ts", source), source)
+    return ts_shown.digest(parse_file("src/a.ts", source).tree, source)
 
 
 def test_a_file_is_taken_apart_once_however_many_ways_lead_to_it() -> None:
@@ -464,7 +464,7 @@ def test_what_a_return_tells_counts_however_it_is_written(given: str) -> None:
 
 def _changed(before: str, after: str) -> set[str]:
     source = after.encode()
-    return set(ts_shown.changed(_digest(before), tree_of("src/a.js", source), source))
+    return set(ts_shown.changed(_digest(before), parse_file("src/a.js", source).tree, source))
 
 
 @pytest.mark.parametrize(
@@ -731,7 +731,7 @@ def _links_with(
 
 def _with_text(path: str, parsed: Parsed, text: bytes) -> Parsed:
     grammar = path if parsed.code is None else f"src/a.{parsed.code.language}"
-    return parsed._replace(tree=tree_of(grammar, text))
+    return parsed._replace(tree=parse_file(grammar, text).tree)
 
 
 PROJECTS = {"bodies": BODIES, "shop": SHOP, "calls": CALLS, "oracle": ORACLE, "components": COMPONENTS}

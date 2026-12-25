@@ -61,9 +61,10 @@ class TypeScriptPlugin(BaseLanguagePlugin):
         return _is_ts_source(rel_path)
 
     def tree(self, path, source):
-        from pipeline.ts_parser import tree_of
+        from pipeline.ts_parser import parse_file
 
-        return tree_of(path, source)
+        parsed = parse_file(path, source)
+        return parsed.tree, parsed.source
 
     def walk(self, ctx):
         from pipeline.ts_file_walker import walk_ts_repo

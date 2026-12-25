@@ -169,10 +169,11 @@ class BaseLanguagePlugin:
         """True when the path's extension is one of ``extensions``."""
         return Path(rel_path).suffix in self.extensions
 
-    def tree(self, path: str, source: bytes) -> Tree | None:
-        """The syntax tree of one file. None for a plug-in that has no grammar of its own."""
+    def tree(self, path: str, source: bytes) -> tuple[Tree, bytes] | None:
+        """The syntax tree of one file, as a build reads it, and the text that it is of: of a page with a script that is the code in it, line for
+        line. None for a plug-in that has no grammar of its own."""
         grammar = getattr(self, "_grammar", None)
-        return grammar.parse(source) if grammar is not None else None
+        return (grammar.parse(source), source) if grammar is not None else None
 
     def walk(self, ctx: RepoCtx):
         """None: no skeleton of its own. In the root repository the full walk already lists this plug-in's files (its

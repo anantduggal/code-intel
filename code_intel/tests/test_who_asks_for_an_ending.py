@@ -158,7 +158,6 @@ TS_WHY = {
     "pipeline/ts_file_walker.py:_TS_EXTENSIONS": "the endings themselves",
     "pipeline/ts_parser.py:_TS_GRAMMAR_EXTENSIONS": "the endings themselves",
     "pipeline/ts_parser.py:parse_file": IS_ASKED,
-    "pipeline/ts_parser.py:tree_of": IS_ASKED,
     "pipeline/languages/typescript.py:extensions": "the endings themselves",
     "pipeline/languages/typescript.py:grammar_function": OF_A_LANGUAGE,
     "pipeline/languages/typescript.py:owns": "of a path alone; who has the file asks its first line, too",
