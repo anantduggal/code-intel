@@ -6,6 +6,7 @@ by `let`, by `for .. in`, by the parameters of a closure and of a function that 
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from itertools import pairwise
 from typing import TYPE_CHECKING
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
 
 A_NAME = frozenset({"identifier", "primitive_type"})  # a function can be called `char`
+_IN_A_PATTERN = {"identifier": "n", "::": ":", "token_tree": "t", "mutable_specifier": "m", "ref": "m", "&": "m"}
+_A_PATTERN = re.compile(r"m*(?:n(?::n)*t?|t)")  # `mut v`, `Some(v)`, `io::Kind { v }`, `(a, b)`
 _BEFORE_A_CLOSURE = frozenset({",", "=", "=>", "move", "return", ";", "&"})
 
 
@@ -26,16 +29,27 @@ def unbound_names(tree: SyntaxNode, bound: Counter[str] | None = None, *, sure: 
     tokens = tree.children
     here, arm = list[str](), frozenset[str]()  # what holds to the end of the tree, and to the end of an arm or an argument
     behind, inside = list[str](), frozenset[str]()  # of a `let`: from its `;` on; of an `if let`, a `for`: in the next `{ .. }`
+    # of `v = go(v) => ..`: `v`, and where the `=` and the `=>` stand; between the two it is none yet
+    own, asks = frozenset[str](), list[int]()
     i, begins = 1, True
     while i < len(tokens):
         kind = tokens[i].type
         if begins:
             bound.subtract(arm)
             begins, arm = False, _of_an_arm(tokens, i, sure=sure)
+            own = arm
             bound.update(arm)
+            equals = _next(tokens, i, ("=", "=>", ",", ";")) if own else 0
+            asks = [equals, _next(tokens, i, ("=>",))] if own and tokens[equals].type == "=" else []
+        if len(asks) == 2 and i >= asks[0]:
+            bound.subtract(own)
+            arm, asks = arm - own, asks[1:]
+        if len(asks) == 1 and i >= asks[0]:
+            bound.update(own - arm)
+            arm, asks = arm | own, []
         if kind in ("let", "for"):
             end = _next(tokens, i, ("=", ":", ";") if kind == "let" else ("in", ";"))
-            names = _names(tokens[i + 1 : end])
+            names = _bound_by(tokens[i + 1 : end])
             if kind == "for" or tokens[i - 1].type in ("if", "while", "&&"):
                 inside |= names
             else:
@@ -50,7 +64,7 @@ def unbound_names(tree: SyntaxNode, bound: Counter[str] | None = None, *, sure: 
             i = given
         elif kind == "|" and (i == 1 or tokens[i - 1].type in _BEFORE_A_CLOSURE):
             end = _next(tokens, i, ("|",))
-            names = _names(tokens[i + 1 : end]) - arm
+            names = _bound_by(tokens[i + 1 : end]) - arm
             bound.update(names)
             arm |= names
             i = end
@@ -65,7 +79,7 @@ def unbound_names(tree: SyntaxNode, bound: Counter[str] | None = None, *, sure: 
         elif kind == ";":
             bound.update(behind)
             here += behind
-            behind = []
+            behind, begins = [], True
         elif kind == ",":
             begins = True
         elif kind in A_NAME and not bound[_text(tokens[i])]:
@@ -86,10 +100,12 @@ def _of_an_arm(tokens: list[SyntaxNode], first: int, *, sure: bool) -> frozenset
     arrow = _next(tokens, first, ("=>", ",", ";"))
     if arrow + 1 >= len(tokens) or tokens[arrow].type != "=>":
         return frozenset()
+    if sure:  # in front of a `=>` alone can stand an expression, too: `hashmap! { go(1) => 2 }`
+        pattern = tokens[first : _next(tokens, first, ("=", "=>"))]
+        is_one = first + len(pattern) < arrow and _A_PATTERN.fullmatch("".join(_IN_A_PATTERN.get(token.type, "?") for token in pattern))
+        return _bound_by(pattern) if is_one else frozenset()
     if tokens[first + 1].type != "=>":
         return _names(tokens[first : min(arrow, _next(tokens, first, ("=", "=>")))])
-    if sure:
-        return frozenset()
     takes_up = arrow + 2 if tokens[arrow + 1].type == "token_tree" else _next(tokens, arrow, (",",))
     return _names(tokens[first:arrow]) & _names(tokens[arrow + 1 : takes_up])
 
@@ -98,6 +114,23 @@ def _next(tokens: list[SyntaxNode], after: int, kinds: tuple[str, ...]) -> int:
     """The place of the next token of one of these kinds. `in` is a name to the grammar."""
     at = (k for k in range(after + 1, len(tokens)) if tokens[k].type in kinds or (tokens[k].text == b"in" and "in" in kinds))
     return next(at, len(tokens))
+
+
+def _bound_by(pattern: list[SyntaxNode], *, in_braces: bool = False) -> frozenset[str]:
+    """The names that a pattern binds, `(mut a, Some(b))`, `Twig { leaf, bud: b }`, `x: Kind`: no constructor, no field and no type."""
+    found, is_type, before = set[str](), False, ""
+    for token, behind in zip(pattern, [*pattern[1:], None], strict=True):
+        after = behind.type if behind is not None else ""
+        if token.type in (",", ":"):
+            is_type = token.type == ":" and not in_braces
+        elif is_type:
+            continue
+        elif token.type == "token_tree":
+            found |= _bound_by(token.children, in_braces=_text(token).startswith("{"))
+        elif token.type in A_NAME and before != "::" and after not in ("::", "token_tree") and not (in_braces and after == ":"):
+            found.add(_text(token))
+        before = token.type
+    return frozenset(found)
 
 
 def _names(tokens: list[SyntaxNode]) -> frozenset[str]:

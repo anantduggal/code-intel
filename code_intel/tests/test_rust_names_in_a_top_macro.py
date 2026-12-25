@@ -34,6 +34,44 @@ CALLED = {
 }
 # an item that the macro's words write is the caller itself
 MADE_BY_THE_MACRO = {"a static": "src/lib.rs:T:Constant", "after the function with such a parameter": "src/lib.rs:two:Function"}
+# in front of a `=>` can stand an expression as well as a pattern
+CALLED |= {
+    form: form
+    for form in (
+        "hashmap! { helper(1) => 2 }",
+        "hashmap! { Some(helper(1)) => 2 }",
+        'hashmap! { format!("{}", helper(1)) => 2 }',
+        "hashmap! { helper(1) => helper(2) }",
+        "hashmap! { crate::helper(1) => 2 }",
+        "hashmap! { 1 => 2, helper(1) => 2 }",
+        "pick!(x if helper(x) > 1 => 2, _ => 3);",
+        "select! { v = other(), if helper(1) => { drop(v) } }",
+        "select! { v = helper(1) => { drop(v) } }",
+    )
+}
+USED_AT_LEAST = (
+    # what an arm binds holds behind its `=>` alone
+    "select! { helper = helper(rx) => { done(helper) } }",
+    "select! { helper = spawn(helper) => done(helper), }",
+    "select! { Some(helper) = helper(rx) => done(helper), }",
+    "select! { helper = next(), if helper(1) => done(helper), }",
+    "select! { helper = a.recv() => done(helper), _ = helper(rx) => {} }",
+    "rows!(helper = other() => go(helper); helper(1));",
+    "select! { v = all().map(|helper| helper.n) => { helper(v) } }",
+    "select! { r = rx.recv() => { let helper = helper(r); done(helper) } }",
+    "run!(@x { use a::go; helper(1) } => { helper(2) });",
+    "run!(match helper(1) { helper => done(helper) });",
+    "run!(if let Some(helper) = helper(1) { done(helper) });",
+    "rows!(k: helper v = other() => { v });",
+    "rows!(Some(helper(1)): 3 v = other() => { v });",
+    "rows!(go |x: helper| helper(1));",
+    "select! { Kind { helper: v } = other() => { helper(v) } }",
+    "select! { crate::helper(v) = other() => { helper(v) } }",
+    "route!(GET helper(1) => 2);",
+    "hashmap! { Some(1).map(helper) => 2 }",
+    "hashmap! { Some(helper) => 2 }",
+    "hashmap! { helper => 2 }",
+)
 NAMED = {
     "a word": "criterion_group!(benches, helper);",
     "targets": "criterion_group! { name = benches; config = conf(); targets = helper }",
@@ -53,6 +91,8 @@ NO_USE = {
     "locals of a pattern": "run!(let (helper, _b) = make(); helper(1));",
     "a local in a form of its own": "run!(go x: { let helper = |n: usize| n; helper(1) });",
     "if let in a form of its own": "run!(go x: { if let Some(helper) = f() { helper(1); } });",
+    "what an arm takes apart": "select! { Some(helper) = other() => { drop(helper) } }",
+    "what an arm binds": "select! { helper = other() => { drop(helper) } }",
     "a parameter": "proptest! { fn prop(helper: fn(usize)) { helper(1); } }",
     "a parameter in a form of its own": "proptest! { #[test] fn prop(helper in 0..9usize) { drop(helper); } }",
     "a closure's": "run!(|helper: fn(usize)| helper(1));",
@@ -106,6 +146,13 @@ def test_a_function_that_it_names_is_in_use(tmp_path: Path, form: str, place: st
     links = [(e.type, e.source_id, e.confidence) for e in graph.iter_edges() if e.target_id == helper and e.type != EdgeType.DEFINES]
     called = form == "a form of its own, before a local"  # no more is known of it than that the name is used
     assert links == ([] if called else [(EdgeType.REFERENCES, user, MAY_RUN)])
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("words", USED_AT_LEAST)
+def test_what_stands_in_front_of_an_arrow_keeps_the_function(tmp_path: Path, words: str, place: str) -> None:
+    graph, helper, _ = _built(tmp_path, words, place)
+    assert _said(graph, helper) == "alive"
 
 
 @pytest.mark.parametrize("place", PLACES)
