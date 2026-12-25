@@ -100,6 +100,10 @@ UNSAID = {
         {"shop.py": "def lonely(): return 1\n", "other.py": "def other(): return 1\n", "app/use.py": "def use(): return lonely()\n"},
         "other.py", "def other(): return 1\n", "def lonely(): return 1\n",
     ),
+    "a name for a part of a sum": (
+        {"shop.py": f"{A_AND_B}\n\nn = 1 + len([held := A()])\n", "app/use.py": "from shop import held\n\n\ndef use(): return held.run()\n"},
+        "shop.py", "held := A()", "held := B()",
+    ),
 }  # fmt: skip
 
 
