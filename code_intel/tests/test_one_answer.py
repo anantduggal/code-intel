@@ -22,6 +22,7 @@ from code_intel.mcp import room
 from code_intel.mcp.code import Source
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools import callers, unexplained
+from code_intel.skills import sites
 from code_intel.skills.grammar import under_a_decorator
 from code_intel.tests.differential import Repo, build
 from pipeline.ts_parser import read_symbols
@@ -394,22 +395,41 @@ def test_what_nobody_uses_by_the_graph_may_be_used_all_the_same(tmp_path: Path) 
     assert "No line of code, settings or scripts in the project names it, but for imports." in said and "grep" not in said
 
 
-@pytest.mark.parametrize("limit", ["_MOST_FILES", "_MOST_SYMBOLS"])
-def test_impact_names_what_it_did_not_look_at_and_is_not_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
-    """A name that stands in very many files would make the question take seconds. What was asked for comes first."""
+def test_impact_names_what_it_did_not_look_at_and_is_not_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What was asked for comes first."""
     repo = Repo(tmp_path / "repo")
     repo.write("lib.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n")
     repo.write("use.py", "from lib import total\n\n\ndef pay():\n    return total()\n")
     repo.commit("shop")
     build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
     assert "Whole to the end" in _told(repo.path, "price", "impact")
-    monkeypatch.setattr(unexplained, limit, 1)
+    monkeypatch.setattr(unexplained, "_MOST_SYMBOLS", 1)
     said = _told(repo.path, "price", "impact")
     assert "\nNot looked at for lines without a link: `total`, `pay`. `callers` has them for each." in said and "Whole" not in said
     monkeypatch.setattr(unexplained, "_ROOM_OF_NAMES", 9)
     assert "without a link: `total` and 1 more (`code-intel impact --json` has them all). `callers` has" in _told(
         repo.path, "price", "impact"
     )
+
+
+def test_a_name_that_stands_in_very_many_files_is_looked_at_in_each(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With 200 files for all names of an answer, one in five of a Go project and two in five of a Python project left names out. A file where a
+    link stands at each place of the name, to this symbol or to another one, is not opened."""
+    repo, opened, view_of = Repo(tmp_path / "repo"), list[str](), sites.view_of
+    repo.write("lib.py", "def price():\n    return 1\n")
+    repo.write("other.py", "def price():\n    return 2\n")
+    for n in range(210):
+        repo.write(
+            f"of_other/use_{n}.py",
+            "import other\n\n\ndef pay():\n    return other.price()\n" if n % 2 else "from other import price\n\nprice()\n",
+        )
+    repo.write("z/last.py", "def show(box):\n    return box.price\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    monkeypatch.setattr(sites, "view_of", lambda root, path, starts: opened.append(path) or view_of(root, path, starts))
+    said = _told(repo.path, "lib.py:price:Function", "impact")
+    assert "names one of these, and no link says what is meant there:\n- `price`: z/last.py: 2" in said and "Not looked at" not in said
+    assert "z/last.py" in opened and not [path for path in opened if path.startswith("of_other/")]
 
 
 def test_the_names_whose_lines_have_no_room_are_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

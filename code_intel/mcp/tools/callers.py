@@ -19,10 +19,10 @@ from code_intel.mcp.tools.asked_by_text import Asked, asking_lines
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.users import users_of
 from code_intel.models import is_aside, is_unnamed
+from code_intel.skills.beside import Home, by_form
 from code_intel.skills.grammar import under_a_decorator
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
-from pipeline.doc_paths import is_docs
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from search.symbols import GROUP_KINDS
@@ -125,37 +125,34 @@ class Open(NamedTuple):
     """What the text has of some symbols, by name, that the graph does not explain."""
 
     code: dict[str, list[Place]]  # the lines of code
-    beside: dict[str, list[Place]]  # the lines in files that are no code and no docs: settings, scripts, pages
+    beside: dict[str, list[Place]]  # the lines in files that are no code and no docs, settings, scripts, pages, that may use it
+    only_the_word: dict[str, int]  # how many other lines there have the name
     handed_on: dict[
         str, list[Place]
     ]  # the lines with a link that hand one that can be run on as a value: who runs it there need not name it
-    too_many: list[str]  # the names that were not looked at
     outside: list[str]  # the files that name one and are not in the graph, where ``code`` has no line of them: none there can use it
     nameless: bool  # one has a name that no search can find
     asked_by_text: dict[str, Asked]  # of each one without a name, a route or an event, the lines with its text
 
 
 def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphStore, most: int) -> Open:
-    """The lines that name one of these symbols and that no link explains, in ``most`` files, those of the first symbols first; one without a
-    name is asked for by the text of its call. The files are read once for all."""
+    """The lines that name one of these symbols and that no link explains. The files are read once for all. One without a name is asked for by
+    the text of its call, which is looked for in ``most`` files."""
     ids = list(ids)
     of_name: dict[str, list[str]] = {}
     all_nodes = {i: adapter.find_node(i) for i in ids}
     nodes = {i: node for i, node in all_nodes.items() if node and is_a_name(str(node[1]))}
     for i, node in nodes.items():
         of_name.setdefault(node[1], []).append(i)
-    found, beside, too_many, outside = dict[str, list[Place]](), dict[str, list[Place]](), list[str](), set[str]()
+    found, beside, only_the_word, outside = dict[str, list[Place]](), dict[str, list[Place]](), dict[str, int](), set[str]()
     unnamed = {i: node for i, node in all_nodes.items() if node and i not in nodes and is_unnamed(i, str(node[1]))}
     nameless = any(not node or (i not in nodes and i not in unnamed) for i, node in all_nodes.items())
-    texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, most)
+    texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, open_alone=True)
     as_a_value, names = (
         dict[str, dict[str, Any]](),
         dict[tuple[str, str], list[str]](),
     )  # who has which one as a value; and by file, what it is called there
     for (name, same), text in zip(of_name.items(), texts, strict=True):
-        if text.too_many:
-            too_many.append(name)
-            continue
         outside |= text.outside - {path for path, _ in text.code}
         explained = set(text.its_imports)
         names |= {(name, path): [name, *others] for path, others in text.aliases.items()}
@@ -169,6 +166,8 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
             found[name] = left
         if text.in_settings:
             beside[name] = sorted(text.in_settings)
+        if text.only_the_word:
+            only_the_word[name] = len(text.only_the_word)
     shape, handed_on = only_shape(adapter, as_a_value), dict[str, set[Place]]()
     lines = source.lines_of({row["file_path"] for on in as_a_value.values() for row in on.values()})
     for i, row in ((i, row) for user, on in as_a_value.items() for i, row in on.items() if (user, i) not in shape):
@@ -181,7 +180,7 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
         handed_on.setdefault(nodes[i][1], set()).add(place)
     by_name = {name: sorted(places) for name, places in handed_on.items()}
     outside -= {path for places in (*found.values(), *beside.values()) for path, _ in places}  # it is to be read, for another name
-    return Open(found, beside, by_name, too_many, sorted(outside), nameless, asking_lines(unnamed, source, store, most))
+    return Open(found, beside, only_the_word, by_name, sorted(outside), nameless, asking_lines(unnamed, source, store, most))
 
 
 def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
@@ -365,9 +364,9 @@ class _InText:
     no_use: dict[Place, str] = field(default_factory=dict)  # what else such a line is
     its_imports: set[Place] = field(default_factory=set)  # the imports in files whose links all lead to it
     no_code: set[Place] = field(default_factory=set)  # in a comment, in a longer string, in a file that is no code
-    in_settings: set[Place] = field(default_factory=set)  # those in a file that is no code and no docs: each may be a use
+    in_settings: set[Place] = field(default_factory=set)  # those in settings, scripts and pages that may use it
+    only_the_word: set[Place] = field(default_factory=set)  # the other ones there: a command, a key, a path, a sentence
     outside: set[str] = field(default_factory=set)  # the files that name it and are not in the graph
-    too_many: bool = False  # it was not looked at, for too many files have it
 
     @classmethod
     def of(cls, ids: list[str], nodes: list[Any], source: Source, store: GraphStore) -> Self:
@@ -375,15 +374,21 @@ class _InText:
         return cls.of_each([(ids, nodes)], source, store)[0]
 
     @classmethod
-    def of_each(cls, asked: list[tuple[list[str], list[Any]]], source: Source, store: GraphStore, most: int | None = None) -> list[Self]:
-        """The same for several names, each with its symbols: the files are read once for all. ``most``: as `find_sites_of_each` has it."""
+    def of_each(cls, asked: list[tuple[list[str], list[Any]]], source: Source, store: GraphStore, open_alone: bool = False) -> list[Self]:
+        """The same for several names, each with its symbols: the files are read once for all. ``open_alone``: only the lines of which no link
+        says what is meant are asked for."""
         each, by_shape = [cls() for _ in asked], ByShape(store)
-        one = [min(ids, key=lambda i: i.endswith(":Method")) for ids, _ in asked]  # what is no method can be used in more ways
+        of = {min(ids, key=lambda i: i.endswith(":Method")): ids for ids, _ in asked}  # what is no method can be used in more ways
+
+        def means(to: str, target: str) -> bool | None:
+            return True if to in of[target] else None if any(by_shape.may_run(to, i) for i in of[target]) else False
+
         for root, mounts in Mounts.by_root(source.roots):
-            found = find_sites_of_each(store, one, root, mounts=mounts, most=most, alike=[ids for ids, _ in asked], seen=source.seen)
+            found = find_sites_of_each(
+                store, [*of], root, mounts=mounts, alike=[*of.values()], means=means if open_alone else None, seen=source.seen
+            )
             for text, (ids, nodes), sites in zip(each, asked, found, strict=True):
                 text._take(ids, nodes, sites, mounts, by_shape)
-                text.too_many |= sites.too_many
         return each
 
     def _take(self, ids: list[str], nodes: list[Any], sites: Sites, mounts: Mounts, by_shape: ByShape) -> None:
@@ -406,10 +411,12 @@ class _InText:
                 self.no_use[place] = "other definition"
             elif hit.cls in ("text", "unindexed"):
                 self.no_code.add(place)
-                if hit.cls == "unindexed" and not is_docs(place[0]):
-                    self.in_settings.add(place)
             else:
                 self.no_use.setdefault(place, _IS_NO_USE[hit.cls])
+        homes = {Home.of(node[3], qualified_name_of(i), node[2]) for i, node in zip(ids, nodes, strict=True)}
+        named, others = ({(mounts.to_graph(m.path), m.line) for m in each} for each in by_form(sites.beside, homes))
+        self.in_settings |= named
+        self.only_the_word |= others - named
         self._sort_imports(set(ids), {mounts.to_graph(path): to for path, to in sites.leads.items()})
 
     def _sort_imports(self, ids: set[str], leads: Mapping[str, set[str]]) -> None:

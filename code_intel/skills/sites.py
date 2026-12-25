@@ -20,7 +20,7 @@ import functools
 import json
 import os
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -221,7 +221,7 @@ class Sites:
     notes: list[str] = field(default_factory=list)
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives the symbol there
     unknown: list[str] = field(default_factory=list)  # files that name it, in a language the graph parses, that are not in the graph
-    too_many: bool = False  # so many files have its name that they were not looked at (``most`` of `find_sites_of_each`)
+    beside: list[Match] = field(default_factory=list)  # the places in files of no language that the graph parses
     mounts: Mounts = field(default_factory=Mounts)  # how the report names a graph symbol's file
 
     def by_class(self, include_tests: bool = True) -> dict[str, list[Hit]]:
@@ -288,14 +288,14 @@ def find_sites_of_each(
     aliases: Sequence[str] = (),
     follow_import_aliases: bool = True,
     mounts: Mounts = NO_MOUNTS,
-    most: int | None = None,
     alike: Sequence[Sequence[str]] | None = None,
+    means: Callable[[str, str], bool | None] | None = None,
     seen: Seen | None = None,
 ) -> list[Sites]:
     """`find_sites` of several symbols at the cost of little more than one: the graph is asked once for all of them, and each file is
-    read and parsed once, one after the other, so that never more than one is held. ``most``: so many files are looked at for all,
-    those of the first symbols first; one whose files do not fit any more has no hits, and says so (`Sites.too_many`). ``alike``:
-    for each symbol all of its name that are asked for with it: a use of one of them is none of another thing."""
+    read and parsed once, one after the other, so that never more than one is held. ``alike``: for each symbol all of its name that are asked
+    for with it: a use of one of them is none of another thing. ``means``: for who wants only the places of which no link says what is meant,
+    whether a link to the one symbol means the other, None where it may; a file with no such place is not opened."""
     each = []
     for node_id, others in zip(node_ids, alike or [()] * len(node_ids), strict=True):
         target, *more = (Target.lookup(adapter, i) for i in (node_id, *(other for other in others if other != node_id)))
@@ -310,21 +310,12 @@ def find_sites_of_each(
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
     files = _Files(adapter, root, mounts)
     holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names}, seen)
-    if most is not None:  # before a file is opened, as far as that is known
-        _leave_out(each, holding, most)
-    names = {name for q in each if not q.sites.too_many for name in q.sites.names}
+    names = {name for q in each for name in q.sites.names}
     found = files.search(names, unknown.union(*(holding[name] for name in names)))
-    if most is not None:
-        files_of: dict[str, set[str]] = defaultdict(set)
-        for path, by_name in found.items():
-            for name in by_name:
-                files_of[name].add(path)
-        _leave_out(each, files_of, most)
-    looked_for = [q for q in each if not q.sites.too_many]
-    if most is not None:  # who asks so wants the lines that no link explains
-        found = {path: by_name for path, by_name in found.items() if not _is_explained(by_name, looked_for)}
-    for file, matches in files.each(found, {name for q in looked_for for name in q.sites.names}):
-        for q in looked_for:
+    if means is not None:
+        found = {path: by_name for path, by_name in found.items() if not _is_settled(by_name, each, means)}
+    for file, matches in files.each(found, names):
+        for q in each:
             if q.take(file, matches, q.sites.names) and follow_import_aliases and not aliases:
                 q.note_other_names(file)
     if renamed := [(q, set().union(*q.other_names.values())) for q in each if q.other_names]:
@@ -338,27 +329,20 @@ def find_sites_of_each(
     return [q.answer(files.indexed) for q in each]
 
 
-def _is_explained(by_name: Mapping[str, Collection[Match]], each: Iterable[_Question]) -> bool:
-    """Whether at each place of the names in a file stands a use with a link to the very symbol, or its definition: then there is nothing to
-    read in it. An import is no such use, for it can give the symbol another name there."""
-    return all(
-        ((m.path, m.line, m.col) in q.edges.used or (m.path, m.line) == (q.sites.target.file_path, q.sites.target.start_line))
-        and not any(one.asks_its_file and one.target.file_path == m.path for one in q.reach)
-        for q in each
-        for name in q.sites.names
-        for m in by_name.get(name, ())
-    )
+def _is_settled(by_name: Mapping[str, Collection[Match]], each: Iterable[_Question], means: Callable[[str, str], bool | None]) -> bool:
+    """Whether links say what is meant at each of the places of the names in a file, or the symbol is defined there: then there is nothing to
+    read in it. An import of the symbol says nothing, for it can give it another name there."""
 
+    def is_(m: Match, q: _Question) -> bool:
+        if any(one.asks_its_file and one.target.file_path == m.path for one in q.reach):
+            return False
+        here = m.path, m.line, m.col
+        said = {means(to, q.edges.target) for to in q.edges.at_word.get(here, ())}
+        if (True in said and here not in q.edges.imports) or said == {False}:
+            return True
+        return (m.path, m.line) == (q.sites.target.file_path, q.sites.target.start_line)
 
-def _leave_out(each: list[_Question], files_of: Mapping[str, Collection[str]], most: int) -> None:
-    """Marks the questions whose files do not fit into ``most`` any more, beside those of the ones before."""
-    taken = set[str]()
-    for q in each:
-        wanted = taken.union(*(files_of.get(name, ()) for name in q.sites.names))
-        if q.sites.too_many or len(wanted) > most:
-            q.sites.too_many = True
-        else:
-            taken = wanted
+    return all(is_(m, q) for q in each for name in q.sites.names for m in by_name.get(name, ()))
 
 
 _Found = dict[str, dict[str, list[Match]]]  # by file and name
@@ -438,6 +422,7 @@ class _Question:
             sites.notes.append("also searched import aliases, in the files that have them: " + ", ".join(others))
         sites.graph_only, sites.leads = self.edges.uncovered(covered), self.edges.leads
         sites.unknown = sorted(path for path in self.matches if _is_code(path) and path not in indexed)
+        sites.beside = [m for path, here in sorted(self.matches.items()) if not (_is_code(path) or path in indexed) for m in here]
         sites.notes += _coverage_notes(indexed, sites.unknown)
         return sites
 
@@ -483,7 +468,7 @@ class _Edges:
     #: (file, call line) -> the symbols it reaches, each with its columns
     at_line: dict[tuple[str, int], dict[str, set[int | None]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     at_word: dict[tuple[str, int, int], set[str]] = field(default_factory=lambda: defaultdict(set))  # the same by the column of the name
-    used: set[tuple[str, int, int]] = field(default_factory=set)  # those of them where a use of the target stands, imports left out
+    imports: set[tuple[str, int, int]] = field(default_factory=set)  # those of them where an import stands
     #: caller id -> same-name symbol it calls -> the edge's recorded lines
     by_caller: dict[str, dict[str, set[int]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     into_target: dict[str, GraphOnly] = field(default_factory=dict)  # caller id -> its first edge into the target itself
@@ -525,8 +510,8 @@ class _Edges:
             self.at_line[(path, line)][callee].add(column)
             if column is not None:
                 self.at_word[(path, line, column)].add(callee)
-                if callee == self.target and user.via != EdgeType.IMPORTS:
-                    self.used.add((path, line, column))
+                if user.via == EdgeType.IMPORTS:
+                    self.imports.add((path, line, column))
         for line in lines if path else ():
             self.by_caller[caller][callee].add(line)
         if callee == self.target:

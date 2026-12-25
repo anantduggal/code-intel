@@ -430,6 +430,11 @@ def names_itself(literal: str, name: str) -> bool:
     return v == name or v.endswith(("." + name, ":" + name, "/" + name))
 
 
+def is_in_a_text(line: str, col: int) -> bool:
+    """Whether a text in double quotes is open at this place of the line."""
+    return _line(line).in_quotes('"', col)
+
+
 def runs_as_text(m: Match) -> bool:
     """Whether the words around the match are code that runs the name, or brings it in, though they stand in a string: ``lib.pay(4)`` for
     ``python -c``, ``from lib import pay``, and ``pay(4)`` where ``eval`` gets it. A name in a sentence is none."""
