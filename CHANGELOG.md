@@ -377,6 +377,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` tells a caller that you renamed or moved and that still uses what you removed.** You removed `rate`, and in the same change
+  renamed the file or the function that calls it: the program is broken, and the review said nothing or only gave a warning. And a line is no
+  longer called broken for a comment, a text, a variable of its own or another object's member with that name, nor where a package or another
+  file gives the name now (`from taxes import rate`), whether you edited the line or not.
 - **A request leads to the application's route, not to a stand-in of a test.** `fetch("/members/7")` of a page was linked as certain to the fake server
   of a test that serves `/members/7`, and `callers` of the real handler of `/members/:id` did not name the page. The application is asked first now,
   however exact the other path is: before a server that tests alone load, and before one that stands in a test. A test asks what it loads itself
