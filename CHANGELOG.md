@@ -438,6 +438,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The first TypeScript of a project is in the graph before you commit it.** In a project without any, a new `price.ts`, `price.js`, `Price.vue` or program of
+  Node.js was left out of every answer, and `build --incremental` said that nothing had changed, until the file was committed or something else was edited.
 - **`impact` in Go no longer names the address of a package, or a comment of an assembler file, as a line that may use your function.** For a method `sort`
   the text `"example.com/kit/sort"` counted, and so did each comment in a `.s` file that has the word, so an answer that had every user was not whole.
 - **A model's answer that lacks only its last bracket is read.** A review ended with "the model's answer cannot be read" and lost all that it said. The same
