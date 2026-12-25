@@ -438,6 +438,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a call inside a macro at the top of a file no longer ends the whole build.** `once!(SUM, Price(1).total())`, where two traits
+  have a method `total`, stands in no function. Since the change that finds the method which Rust runs, its search asked for that
+  function's own trait, and the project got no graph at all. The call has its link now, as one in a function has.
 - **A review by the `claude` program says when its answer was cut.** An answer that reached the model's limit just behind an issue was read as a whole
   one, with the issues that came by then and no word of the rest. It ends with "the review reached its output token limit" now, as with an API key.
 - **The first TypeScript of a project is in the graph before you commit it.** In a project without any, a new `price.ts`, `price.js`, `Price.vue` or program of
