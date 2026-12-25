@@ -29,10 +29,10 @@ single calls.
   repository share, where nothing that is checked out can write. What git holds of the folder does not say who made it. A note binds the name of a
   graph to its content. The note on a build holds each file that it wrote.
 - **A build takes over from an earlier one only what the note of that one names, as it was written.** Apart from stored vectors and the answers of
-  services, nothing of a graph without a note goes into a build: it starts from the last noted graph that is kept, else it is a whole one. The rule
-  names what may come in, not what may not: such a list would never be whole. Vectors and answers are handed on by the names that a build gives them:
-  a service would be paid for each again. No link of the code comes from them, though a search ranks by them. They are kept to save work, so a file of
-  vectors that is not what a build stores, a row of numbers for each symbol, counts as none.
+  services, nothing of a graph without a note goes into a build: it starts from the last noted graph that is kept where it writes, else it is a whole
+  one. The rule names what may come in, not what may not: such a list would never be whole. Vectors and answers are handed on by the names that a
+  build gives them: a service would be paid for each again. No link of the code comes from them, though a search ranks by the vectors. They are kept
+  to save work, so a file of vectors that is not what a build stores, a row of numbers for each symbol, counts as none.
 - **Where nothing can be noted**, as in a `.git` that is read-only, builds update what is there, and reviews use only what was noted earlier, else they
   build their own. Where one program may not
   write in `.git` and another may, as in a sandbox and beside it, the second updates from the last noted graph, which stays for that. A copy of a noted
