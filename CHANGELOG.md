@@ -358,6 +358,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a parameter that is assigned again has its new type.** After `timeout = Timeout(timeout)` or `if isinstance(url, str): url = URL(url)`,
+  calls on the name went to the type that the function's signature says, or had no link. Now each place takes the assignment that reaches it. Where
+  only some runs come through one, both links are possible. The same holds for `self.url = url` and for what the function returns. Of a list or a dict
+  that is made anew (`items = [*items, Item()]`), what the code puts in it counts, and the written type for the rest.
 - **The first file in a folder that a package loads is in use at once.** With `new Umzug({ migrations: { glob: "migrations/*.ts" } })` written first
   and `migrations/one.ts` added later, in a new folder, `code-intel build --incremental` called the migration dead until the next whole build.
   - Your next build builds the graph once in full.
