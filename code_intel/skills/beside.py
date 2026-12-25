@@ -76,54 +76,76 @@ class Home(NamedTuple):
         return cls(frozenset(around - {"", "src", "__init__"}), at.suffix == ".go" and kind != NodeKind.CONSTANT, kind)
 
 
+class _File(NamedTuple):
+    """What all lines of a file share."""
+
+    ending: str
+    docs: bool
+    reached: list[Home]  # those that something in this file can use
+    words: frozenset[str]  # by which others call these
+
+    @classmethod
+    def of(cls, path: str, name: str, homes: Collection[Home]) -> _File:
+        ending = os.path.splitext(path)[1]
+        reached = [home for home in homes if not home.in_go or name[0].isupper() or ending in _ASSEMBLER]
+        return cls(ending, is_docs(path), reached, frozenset(word for home in reached for word in home.words))
+
+
 def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Match], list[Match]]:
     """Of the ``places`` of a name in files that the graph does not read: those that may use a symbol defined at one of these ``homes``, and
-    those that only have the word, for their form shows that it means something else there. Docs are neither."""
+    those that only have the word, for their form shows that it means something else there. Docs are neither.
+
+    A line can have the word a hundred thousand times. So the forms that a few characters tell come first, and what stands further before the
+    word is read only where they tell nothing."""
     uses, others, commands, is_ours = list[Match](), list[Match](), list[Match](), False
-    told = dict[
-        tuple[str, int], bool
-    ]()  # each line that was judged, and whether it is named: it can have the word a hundred thousand times
-    of_home, of_a_field = {word for home in homes for word in home.words}, any(home.kind == NodeKind.FIELD for home in homes)
+    files, named = dict[str, _File](), set[tuple[str, int]]()
     for place in places:
-        if (is_named := told.get(line := (place.path, place.line))) is not None:
-            key = _KEY_AFTER.match(place.text, place.col + len(place.name))
-            can_declare = key is not None and not (is_named and is_ours) and any(word in key[1] for word in of_home)
-            if not can_declare and (is_named or (key is not None and not of_a_field and _is_a_key(place))):
-                continue  # it says nothing that the line has not said
+        key = _KEY_AFTER.match(place.text, place.col + len(place.name))
+        if (place.path, place.line) in named and (key is None or is_ours):
+            continue  # only a key can say more: that the project declares a command
+        if (file := files.get(place.path)) is None:
+            file = files[place.path] = _File.of(place.path, place.name, homes)
         m = _near(place)
-        ending, before, after = os.path.splitext(m.path)[1], m.text[: m.col], m.text[m.col + len(m.name) :]
-        reached = [home for home in homes if not home.in_go or m.name[0].isupper() or ending in _ASSEMBLER]
-        words = {word for home in reached for word in home.words}
-        behind_home = any(word in words for word in re.findall(r"\w+", before))
-        if is_docs(m.path):  # but for commands in a file with an ending of docs, crontab.txt
-            if m.path.endswith(".txt") and behind_home and runs_as_text(m):
+        before, after = m.text[: m.col], m.text[m.col + len(m.name) :]
+        if file.docs:  # but for commands in a file with an ending of docs, crontab.txt
+            if m.path.endswith(".txt") and runs_as_text(m) and _has_one_of(file.words, before):
                 uses.append(place)
             continue
-        if not reached:
+        if not file.reached:
             may_be = False
-        elif ending in _BY_NAME_ALONE or ending in _ASSEMBLER:
+        elif file.ending in _BY_NAME_ALONE or file.ending in _ASSEMBLER:
             may_be = True
-        elif (key := _KEY_AFTER.match(after) if _KEY_BEFORE.search(before) else None) or (
-            ending not in _YAML and _SECTION.fullmatch(m.text)
-        ):
-            declares = key is not None and _is_home(key[1], m.name, words)
+        elif key is not None and _begins_a_key(before):
+            declares = _is_home(key[1], m.name, file.words)
             is_ours |= declares
-            may_be = declares or any(home.kind == NodeKind.FIELD for home in reached)
+            may_be = declares or any(home.kind == NodeKind.FIELD for home in file.reached)
+        elif file.ending not in _YAML and _SECTION.fullmatch(m.text):
+            may_be = any(home.kind == NodeKind.FIELD for home in file.reached)
         elif _stands_between(before, after, _ELEMENT):
-            may_be = any(home.kind in _ELEMENTS for home in reached)
+            may_be = any(home.kind in _ELEMENTS for home in file.reached)
         elif before.endswith("/") and after[:1] in ("/", ".", "@"):  # a folder or a file of the name, an action of a workflow
             may_be = False
         elif _names_all_of_a_value(m.name, before, after):
             may_be = True
-        elif _is_a_command(m, before, after, ending):
+        elif _is_a_command(m, before, after, file.ending):
             commands.append(place)
             continue
         else:
-            may_be = behind_home or after.startswith("(") or not _means_another(m, before, after, ending)
+            may_be = after.startswith("(") or not _means_another(m, before, after, file.ending) or _has_one_of(file.words, before)
         (uses if may_be else others).append(place)
-        told[line] = may_be or told.get(line, False)
+        if may_be:
+            named.add((place.path, place.line))
     (uses if is_ours else others).extend(commands)
     return uses, others
+
+
+def _has_one_of(words: Collection[str], before: str) -> bool:
+    return any(word in words for word in re.findall(r"\w+", before))
+
+
+def _begins_a_key(before: str) -> bool:
+    """The last characters tell it but in a long tag, ``<cart id="1" rate=``."""
+    return (_KEY_BEFORE.search(before, max(len(before) - 20, 0)) or _KEY_BEFORE.search(before)) is not None
 
 
 def _near(m: Match) -> Match:
@@ -135,11 +157,6 @@ def _near(m: Match) -> Match:
         '"' if first and is_in_a_text(m.text, first) else ""
     )  # no beginning of a line, and the text that is open
     return m.__class__(m.path, m.line, m.col - first + len(cut), cut + m.text[first : m.col + len(m.name) + _AROUND], m.name, m.above)
-
-
-def _is_a_key(place: Match) -> bool:
-    """Whether a key begins at the word, by the few characters before it: the line can be long."""
-    return _KEY_BEFORE.search(place.text, max(place.col - 20, 0), place.col) is not None
 
 
 def _means_another(m: Match, before: str, after: str, ending: str) -> bool:

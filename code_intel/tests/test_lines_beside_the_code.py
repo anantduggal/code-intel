@@ -283,24 +283,24 @@ def test_a_line_as_long_as_a_file_is_read_near_each_place(monkeypatch: pytest.Mo
     places = [Match("a.json", 1, at.start(), text, "pay") for at in re.finditer(r"\bpay\b", text)]
     monkeypatch.setattr(beside, "_COMMENT_BEFORE", _Short(beside._COMMENT_BEFORE))
     uses, others = by_form(places, {Home.of("shop/till.py", "pay", "Function")})
-    assert uses == [places[0]] and others == []  # the line is named
+    assert uses == [places[0]] and others == [places[1 + 4 * n] for n in range(200)]  # once it is named, only a key can say more
 
 
-def test_a_line_full_of_the_name_as_a_key_is_judged_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A data file has ``"pay":`` a hundred thousand times. Only a key that says where the symbol is can tell more than the first one."""
-    judged, classified, near, classify = list[Match](), list[Match](), beside._near, _File._classify
-    monkeypatch.setattr(beside, "_near", lambda m: judged.append(m) or near(m))
+@pytest.mark.parametrize("each", ['{"pay": "x"}, ', "<pay>x</pay>, ", "http://shop/pay/x, "], ids=["key", "element", "path"])
+def test_a_line_full_of_the_name_is_read_by_a_few_characters_of_each_place(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, each: str
+) -> None:
+    """A data file has ``"pay":`` or ``<pay>`` a hundred thousand times. Only a key that says where the symbol is can tell more than the first."""
+    read, classified, classify = list[str](), list[Match](), _File._classify
+    monkeypatch.setattr(beside, "_has_one_of", lambda words, before: bool(read.append(before)))
+    monkeypatch.setattr(beside, "_means_another", lambda *more: bool(read.append(more[1])))
     monkeypatch.setattr(_File, "_classify", lambda file, m, *more: classified.append(m) or classify(file, m, *more))
-    (tmp_path / "till.js").write_text("export function pay() {}\n")
-    (tmp_path / "a.json").write_text(
-        "[" + '{"pay": "x"}, ' * 300 + '{"pay": "./till.js"}, ' + '{"pay": "x"}, ' * 300 + '{"does": "pay"}]\n'
-    )
-    places = [m for m in search(tmp_path, ["pay"]) if m.path == "a.json"]
-    run = Match("a.sh", 1, 0, "pay --now", "pay")
+    (tmp_path / "a.json").write_text("[" + each * 300 + '{"pay": "./till.js"}, ' + each * 300 + '{"does": "pay"}]\n')
+    places = search(tmp_path, ["pay"])
+    run, declares = Match("a.sh", 1, 0, "pay --now", "pay"), next(m for m in places if m.text.startswith('"./till', m.col + 6))
     uses, others = by_form([*places, run], {Home.of("till.js", "pay", "Function")})
-    assert len(places) == 602 and len(judged) == 3 and uses == [places[300], run] and others == [places[0]]
-    file = _File.open(tmp_path, "a.json", [], False, {})
-    hits, _ = file.classify(places, _Edges("", False), [])
+    assert len(places) > 600 and read == [] and uses == [declares, run] and others == places[: places.index(declares)]
+    hits, _ = _File.open(tmp_path, "a.json", [], False, {}).classify(places, _Edges("", False), [])
     assert [(hit.line, hit.cls) for hit in hits] == [(1, "unindexed")] and len(classified) == 1
 
 
