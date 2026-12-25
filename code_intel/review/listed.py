@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass
 from typing import Protocol
 
+from pipeline.languages.of_file import is_python_text
+
 ROOTS = ("", "src/", "lib/")  # where a repository keeps its top-level packages
 MAX_READERS = 5  # the readers shown per collection: enough to find the check, few enough to stay a pointer
 MAX_PER_LIST = 5  # pointers per changed collection: a rewritten list is one change to review, not one per entry
@@ -162,7 +164,7 @@ def _changed_strings(view: ChangeView, side: str, by_file: dict[str, set[int]]) 
     return [
         (path, line, text, name)
         for path, lines in by_file.items()
-        if path.endswith(".py")
+        if is_python_text(path, view.read(side, path) or "")
         for line, text, name in listed_strings(view.read(side, path), lines)
     ]
 

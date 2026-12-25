@@ -28,6 +28,7 @@ import os
 import random
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -45,13 +46,15 @@ def _truth(src: Path, symbols: list[tuple[str, str, str, int]]) -> dict[str, set
     paths = [str(src)] + ([str(src / "src")] if (src / "src").is_dir() else [])
     stdlib = [p for p in sys.path if p and "site-packages" not in p]
     project = jedi.Project(path=str(src), sys_path=paths + stdlib, smart_sys_path=False)
-    scripts: dict[str, tuple[object, list[str]]] = {}
     out: dict[str, set[str]] = {}
+
+    @lru_cache(maxsize=1)  # a Script holds every module it has looked into, and the symbols come file by file
+    def read(file_path: str) -> tuple[jedi.Script, list[str]]:
+        text = (src / file_path).read_text(encoding="utf-8", errors="replace")
+        return jedi.Script(text, path=str(src / file_path), project=project), text.splitlines()
+
     for nid, name, file_path, start in symbols:
-        if file_path not in scripts:
-            text = (src / file_path).read_text(encoding="utf-8", errors="replace")
-            scripts[file_path] = (jedi.Script(text, path=str(src / file_path), project=project), text.splitlines())
-        script, lines = scripts[file_path]
+        script, lines = read(file_path)
         hit = None
         for ln in range(max(start, 1), min(start + 30, len(lines)) + 1):  # skip decorator lines
             m = re.search(rf"\b(?:def|class)\s+({re.escape(name)})\b", lines[ln - 1])

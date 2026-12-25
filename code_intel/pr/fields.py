@@ -26,6 +26,8 @@ from code_intel.review.sources import WORKTREE, read_blob
 from code_intel.review.touched import TouchedSymbol
 from code_intel.review.word_search import lines_naming
 from code_intel.skills.sites import NAME_MODE_PREFIX, Mounts, find_sites
+from pipeline.languages.of_file import suffix
+from pipeline.scan import read_file
 
 #: The classes of a hit that can be the field: not a definition, an import, prose, or a call that the graph links to another
 #: symbol of the name.
@@ -45,13 +47,14 @@ def changed_fields(adapter: Any, repo: Path, diff: Diff, touched: list[TouchedSy
         found = find_sites(
             adapter, NAME_MODE_PREFIX + names[0], root, aliases=names[1:], follow_import_aliases=False, mounts=_mounts(adapter, repo)
         )
-    for hit in found.hits:
-        if hit.cls in _USES:
-            hits.setdefault(hit.name, {}).setdefault(hit.path, {})[hit.line] = hit.code
+        for hit in found.hits:
+            if hit.cls in _USES:
+                hits.setdefault(hit.name, {}).setdefault(hit.path, {})[hit.line] = hit.code
+        texts = {hit.path: (read_file(root, hit.path) or b"").decode("utf-8", "replace") for hit in found.hits if not suffix(hit.path)}
     out = []
     for t in owners:
         for f in t.fields:
-            at = _related(hits.get(_word(f.name), {}), t.node.file_path)
+            at = _related(hits.get(_word(f.name), {}), t.node, texts.__getitem__)
             own = {(t.node.file_path, line) for line in t.field_lines.get(f.name, ())}
             set_at, read_at = _linked(adapter, t.node, f.name)
             own |= {(ref["file_path"], line) for ref in (*(set_at or ()), *(read_at or ())) for line in ref["lines"]}

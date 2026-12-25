@@ -25,7 +25,7 @@ from pathlib import Path
 from code_intel.agent.grep_hook import MISSING, SCHEMA, files_of, hold, names_digest, with_endings
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.current import waited_for, waits_for
-from code_intel.freshness.revisions import DATABASE, LinkedState, graph_dir, refuse_links, state_of
+from code_intel.freshness.revisions import DATABASE, LinkedState, refuse_links, resolve_graph, state_of
 from code_intel.git_settings import for_reading
 from code_intel.graph import places_at
 from code_intel.mcp.formatting import doubtful_lines
@@ -47,15 +47,10 @@ def default_index(db: Path) -> Path:
     return state_of(db) / INDEX_NAME
 
 
-def graph_pickle(db: Path) -> Path:
-    """The graph's pickle for a ``--db`` argument: in ``graphs/<CURRENT rev>/`` once builds publish revisions
-    (grep_hook.graph_pickle finds the same file without importing code_intel)."""
-    return graph_dir(db) / "graph.pickle"
-
-
 def graph_stamp(db: Path) -> str:
-    """Changes whenever the graph is rebuilt (every build writes a new pickle, in a new revision)."""
-    st = graph_pickle(db).stat()
+    """Changes whenever the graph is built again, as each build is a new revision (grep_hook.graph_file finds the same file
+    without importing code_intel)."""
+    st = resolve_graph(db).stat()
     return f"{st.st_size}:{st.st_mtime_ns}"
 
 
@@ -72,18 +67,17 @@ def _as_the_graph_read(rel: str, repo: Path, read: Mapping[str, FileState]) -> t
 
 
 def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
-    """Write the index for the graph at ``db`` (its published revision's ``graph.pickle``) and the checkout at
+    """Write the index for the graph at ``db`` (its published revision) and the checkout at
     ``repo``."""
     from code_intel.graph_diff import load_graph
 
     t0 = time.perf_counter()
     db, repo = Path(db).resolve(), Path(repo).resolve()
     out = Path(out) if out else default_index(db)
-    pickle_path = graph_pickle(db)
-    if not pickle_path.exists():
-        raise FileNotFoundError(f"no graph.pickle for {db} in {pickle_path.parent}: build the graph first (code-intel build)")
+    if not resolve_graph(db).exists():
+        raise FileNotFoundError(f"no graph at {resolve_graph(db)}: build it first (code-intel build)")
     stamp = graph_stamp(db)
-    graph = load_graph(pickle_path)
+    graph = load_graph(resolve_graph(db))
     nodes = {n.id: n for n in graph.iter_nodes()}
 
     defs, files = [], set()
@@ -93,7 +87,7 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
             files.add(n.file_path)
         elif kind in DEF_KINDS and n.start_line:
             defs.append((n.file_path, int(n.start_line), int(n.end_line or n.start_line), _qual(n.id, n.file_path), kind, n.id))
-    manifest = BuildManifest.load(pickle_path.parent)
+    manifest = BuildManifest.load(resolve_graph(db).parent)
     read = (manifest.read_files or {}) if manifest is not None else {}
     calls, n_callers = [], {}
     for e in graph.iter_edges():
@@ -135,7 +129,11 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
     try:
         con = sqlite3.connect(tmp)
         con.executescript(SCHEMA)
-        waited = {rel: manifest is None or waits is None or waits_for(rel, waits, manifest.looked_for) for rel, *_ in file_rows}
+        written = {rel: state.language for rel, state in read.items()}
+        waited = {
+            rel: manifest is None or waits is None or waits_for(rel, written.get(rel, ""), waits, manifest.looked_for)
+            for rel, *_ in file_rows
+        }
         con.executemany("INSERT INTO files VALUES (?,?,?,?,?)", [(*row, waited[row[0]]) for row in file_rows])
         con.executemany("INSERT INTO defs VALUES (?,?,?,?,?,?)", defs)
         con.executemany("INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)", calls)
@@ -146,7 +144,7 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
         con.executescript(INDEXES)
         meta = {
             "format": SCHEMA,
-            "db": os.path.relpath(state_of(db) / DATABASE, out.parent.resolve()),  # where grep_hook.graph_pickle looks
+            "db": os.path.relpath(state_of(db) / DATABASE, out.parent.resolve()),  # where grep_hook.graph_file looks
             "graph_stamp": stamp,
             "names": names_digest(names),
             "waits": json.dumps(endings),

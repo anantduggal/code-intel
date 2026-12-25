@@ -7,7 +7,7 @@ import json
 import pytest
 
 from code_intel.review.checks import ALL_CHECKS
-from code_intel.review.describe import check_description, parse, sentences, why_of_lines
+from code_intel.review.describe import Ancestry, check_description, parse, sentences, why_of_lines
 from code_intel.review.engine import review
 from code_intel.tests import test_review_checks as base
 from code_intel.tests.test_review_checks import _change
@@ -337,7 +337,7 @@ def test_why_looks_past_a_formatter_to_the_commit_that_wrote_the_line(shop):
 def test_plain_blame_names_the_formatter(shop):
     black = _guard_reformatted(shop, "style: run black")
     line = (shop.path / "shop/pricing.py").read_text().splitlines().index(GUARD.rstrip("\n")) + 1
-    [r] = why_of_lines(shop.path, "HEAD", "shop/pricing.py", [line], look_past_formatting=False)
+    [r] = why_of_lines(Ancestry(shop.path, "HEAD"), "shop/pricing.py", [line], look_past_formatting=False)
     assert r.sha == black and r.mechanical and not r.gives_a_reason
 
 

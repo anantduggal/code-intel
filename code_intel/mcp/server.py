@@ -8,65 +8,28 @@ Usage::
 The server communicates over stdin/stdout using the MCP JSON-RPC protocol.
 Claude Desktop and other MCP clients can connect via this stdio transport.
 
-Intent tools (query_intent, link_doc, query_feature) need the optional ``intent``
-extra and ``PINECONE_API_KEY``; without either they are skipped, with the reason and the command that adds
-the extra in the log, and the core tools still work.
+The process that the client starts keeps the connection, and the server (:mod:`code_intel.mcp.stdio_server`) runs behind it, so an open
+window goes on with the new program after an upgrade (:mod:`code_intel.mcp.renewing`). On Windows it is the server itself.
 """
 
 from __future__ import annotations
 
+import os
 import sys
-from pathlib import Path
-
-import click
-
-from code_intel.explorer.app import create_mcp_server
-from code_intel.freshness.options import project_of
-from code_intel.freshness.revisions import resolve_graph, state_dir_of
-from code_intel.git_settings import for_reading
-from code_intel.repo_top import graph_meant, how_to_build, refuse_another, repository_of
 
 
-@click.command("mcp-stdio")
-@click.option(
-    "--db",
-    envvar="CODE_INTEL_DB",
-    default=None,
-    help="Path to the graph database (env CODE_INTEL_DB; default: the graph of --repo, else of the repository one stands in).",
-)
-@click.option(
-    "--repo",
-    envvar="CODE_INTEL_REPO",
-    default=None,
-    help="Repository the graph was built from (env CODE_INTEL_REPO; default: the root recorded at build time).",
-)
-@click.option(
-    "--verbose",
-    is_flag=True,
-    default=False,
-    help="Enable verbose (DEBUG) logging.",
-)
-def cli(db: str | None, repo: str | None, verbose: bool) -> None:
-    """Start the code-intelligence MCP server over stdio transport."""
-    named = Path(repo).resolve() if repo else None
-    given, db = db, db or str(graph_meant(named or Path.cwd(), by_repo=True)[1])
-    db_path = resolve_graph(db)  # the published revision (or the legacy layout)
-    if not db_path.exists() and project_of(db, repo) is None:
-        click.echo(
-            f"Error: Database not found at '{db_path}', and that is no folder of a git repository.\n"
-            "Start the server in your project, or name a graph with --db.",
-            err=True,
-        )
-        sys.exit(1)
-    state = state_dir_of(db_path.resolve())
-    if given and state.name == ".code-intel" and (state.parent / ".git").exists():  # `code-intel setup` writes the path, no person
-        meant = repository_of(named) if named else state.parent
-        refuse_another(meant, db, how_to_build(state / "graph.db"), by_repo=True)
+def main() -> None:
+    if os.name == "nt":
+        from code_intel.mcp.stdio_server import cli  # its libraries: the process that keeps the connection does without
 
-    with for_reading():
-        mcp = create_mcp_server(Path(db), verbose=verbose, repo_path=repo)  # follows the published revision (hot reload)
-        mcp.run(transport="stdio")
+        cli()
+    from code_intel.mcp.renewing import Connection
+
+    kept = {"-P": sys.flags.safe_path, "-E": sys.flags.ignore_environment, "-s": sys.flags.no_user_site}  # -I is all three
+    flags = [flag for flag, is_set in kept.items() if is_set]
+    code = Connection([sys.executable, *flags, "-m", "code_intel.mcp.stdio_server", *sys.argv[1:]]).run()
+    os._exit(code)  # a thread may read the client's pipe still, and Python's own way out would wait for it
 
 
 if __name__ == "__main__":
-    cli()
+    main()

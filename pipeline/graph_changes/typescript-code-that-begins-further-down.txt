@@ -1,0 +1,2 @@
+In a TypeScript or JavaScript file that begins with blank lines, calls have their true columns, and the methods of interfaces and fields with a
+function type their true text.

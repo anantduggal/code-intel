@@ -15,7 +15,7 @@ MemoryView reads the graph the way the database loader stores it:
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Protocol
 
 from code_intel.advanced.resolve import NodeInfo, node_infos
@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 #: Node columns :meth:`GraphView.field` reads.
 FIELDS = ("decorators", "parameters", "metadata")
 _CALLABLES = ("Function", "Method")
+_Link = tuple[str, str, EdgeInfo]  # who, whom, how
 
 
 class GraphView(Protocol):
@@ -254,6 +255,7 @@ class MemoryView:
         for e in best.values():
             self._into.setdefault(e.target_id, []).append(e)
             self._out.setdefault(e.source_id, []).append(e)
+        self._found: dict[tuple[str | frozenset[str], ...], tuple[_Link, ...]] = {}  # see _each
         self._fits = HeldFits.of(graph)
         self._by_file: dict[str, list[Node]] = {}
         for n in self._nodes.values():
@@ -368,15 +370,27 @@ class MemoryView:
     def reverse_edges(self, ids: Iterable[str], types: tuple[str, ...], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
         """See :meth:`GraphView.reverse_edges`."""
         ids = list(dict.fromkeys(ids))
-        out = self._stored_into(ids, set(types), kinds)
+        out = self._each(self._stored_into, ids, kinds, frozenset(types))
         if "CALLS" in types:
-            out += self._overrides_into(ids, kinds) + self._nested_into(ids, kinds)
-        return out + self._constructions_into(ids, kinds)
+            out += self._each(self._overrides_into, ids, kinds) + self._each(self._nested_into, ids, kinds)
+        return out + self._each(self._constructions_into, ids, kinds)
 
-    def calls_through(self, ids: Iterable[str], kinds: dict[str, str]) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
+    def calls_through(self, ids: Iterable[str], kinds: dict[str, str]) -> tuple[list[_Link], dict[str, list[str]]]:
         """See :meth:`GraphView.calls_through`."""
         group, run, _asks, sure = groups_through(list(dict.fromkeys(ids)), self._fits)
-        return through_interfaces(self._stored_into(list(group), {"CALLS"}, kinds), group, sure), run
+        return through_interfaces(self._each(self._stored_into, group, kinds, frozenset({"CALLS"})), group, sure), run
+
+    def _each(self, find: Callable[..., Iterator[_Link]], ids: Iterable[str], kinds: dict[str, str], *types: frozenset[str]) -> list[_Link]:
+        """What *find* gives for each of *ids*, one after the other. It is asked once for a symbol in the life of the view: symbols that
+        changed together have many callers in common, and a review goes back from each of them."""
+        out: list[_Link] = []
+        for node_id in ids:
+            key = (find.__name__, node_id, *types)
+            if (links := self._found.get(key)) is None:
+                links = self._found[key] = tuple(find(node_id, *types))
+            out += links
+            kinds.update((src, self._kind(src)) for src, _, _ in links)
+        return out
 
     def _incoming(self, node_id: str, etype: str) -> Iterator[Edge]:
         return (e for e in self._into.get(node_id, ()) if _value(e.type) == etype)
@@ -384,58 +398,37 @@ class MemoryView:
     def _outgoing(self, node_id: str, etype: str) -> Iterator[Edge]:
         return (e for e in self._out.get(node_id, ()) if _value(e.type) == etype)
 
-    def _stored_into(self, ids: list[str], wanted: set[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
-        out: list[tuple[str, str, EdgeInfo]] = []
-        for dst in ids:
-            for e in self._into.get(dst, ()):
-                etype = _value(e.type)
-                if etype in wanted:
-                    kinds[e.source_id] = self._kind(e.source_id)
-                    conf = 1.0 if e.confidence is None else float(e.confidence)
-                    out.append((e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, places_at(conf, e.metadata))))
-        return out
+    def _stored_into(self, dst: str, types: frozenset[str]) -> Iterator[_Link]:
+        for e in self._into.get(dst, ()):
+            if (etype := _value(e.type)) in types:
+                conf = 1.0 if e.confidence is None else float(e.confidence)
+                yield e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, places_at(conf, e.metadata))
 
-    def _overrides_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
+    def _overrides_into(self, m2: str) -> Iterator[_Link]:
         """trace's dispatch hop, reversed: a call to a base method may run an override of it in a subclass."""
-        out: list[tuple[str, str, EdgeInfo]] = []
-        for m2 in ids:
-            name = self._nodes[m2].name if m2 in self._nodes else None
-            if name is None:
-                continue
-            for d2 in self._incoming(m2, "DEFINES"):
-                for ext in self._outgoing(d2.source_id, "EXTENDS"):
-                    for d in self._outgoing(ext.target_id, "DEFINES"):
-                        m = self._nodes[d.target_id]
-                        if m.name == name and m.id != m2:
-                            kinds[m.id] = _value(m.kind) or ""
-                            out.append((m.id, m2, EdgeInfo(_OVERRIDE, OVERRIDE_CONFIDENCE, None)))
-        return out
+        name = self._nodes[m2].name if m2 in self._nodes else None
+        if name is None:
+            return
+        for d2 in self._incoming(m2, "DEFINES"):
+            for ext in self._outgoing(d2.source_id, "EXTENDS"):
+                for d in self._outgoing(ext.target_id, "DEFINES"):
+                    if self._nodes[d.target_id].name == name and d.target_id != m2:
+                        yield d.target_id, m2, EdgeInfo(_OVERRIDE, OVERRIDE_CONFIDENCE, None)
 
-    def _nested_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
+    def _nested_into(self, b: str) -> Iterator[_Link]:
         """trace's nested hop, reversed: a def reaches the functions nested in it, so a nested function is reached
         from the def that holds it."""
-        weight = dependent_weight("DEFINES")
-        out: list[tuple[str, str, EdgeInfo]] = []
-        for b in ids:
-            if b not in self._nodes or self._kind(b) != "Function":
-                continue
+        if b in self._nodes and self._kind(b) == "Function":
             for d in self._incoming(b, "DEFINES"):
                 if self._kind(d.source_id) in _DEF_KINDS:
-                    kinds[d.source_id] = self._kind(d.source_id)
-                    out.append((d.source_id, b, EdgeInfo(_NESTED, weight, None)))
-        return out
+                    yield d.source_id, b, EdgeInfo(_NESTED, dependent_weight("DEFINES"), None)
 
-    def _constructions_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
+    def _constructions_into(self, b: str) -> Iterator[_Link]:
         """A call to a class reaches its constructor: reversed, the constructor is reached from the class."""
-        out: list[tuple[str, str, EdgeInfo]] = []
-        for b in ids:
-            if b not in self._nodes or self._nodes[b].name not in _CONSTRUCTORS:
-                continue
+        if b in self._nodes and self._nodes[b].name in _CONSTRUCTORS:
             for d in self._incoming(b, "DEFINES"):
                 if self._kind(d.source_id) in _CLASS_KINDS:
-                    kinds[d.source_id] = self._kind(d.source_id)
-                    out.append((d.source_id, b, EdgeInfo(_CONSTRUCTS, 1.0, None)))
-        return out
+                    yield d.source_id, b, EdgeInfo(_CONSTRUCTS, 1.0, None)
 
 
 def _via(etype: str, metadata: Any) -> str:

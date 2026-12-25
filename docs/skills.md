@@ -94,10 +94,14 @@ outside git). Every hit lands in exactly one class:
 |---|---|
 | calls-target | the graph resolves the call on this line to the symbol (or this def's call of it on the same receiver); `(uncertain)` where it may also reach another definition, such as an override |
 | calls-other | the graph resolves it to a different symbol with the same name, which is named |
+| linked | only with `--name`: a use that is not a call, and the graph knows which symbol it means |
 | unresolved-call | a call or a decoration the graph has no edge for: read the line |
 | decorator | `@name`, resolved by the graph to the symbol |
 | reference | a use that is not a call (passed, assigned, an attribute) |
-| name-string | a string literal that is exactly the name (`getattr`, a registry, a config key) |
+| name-string | a string that is exactly the name (`getattr`, a registry, a config key), or code that runs it (`lib.pay(4)` for `python -c` or `eval`) |
+| elsewhere | a word in code that the language keeps from naming the target: outside the function in which it is defined for a function in a function with which nothing is done but to call it; `<main>` in JSX. Never a string |
+| module | a word in the path of an import that says by name what it brings in: `from a.total import x`, `import "a/total"` in Go. `require("./total")` and `export * from "./total"` stay open |
+| closes | the end of an element, `</Total>`: its beginning is the use |
 | import, definition | an import or re-export; a `def` / `class` of the name |
 | local | Python: a parameter, a `name=` label, or a name its function assigns for itself; never the symbol (not with `--name`) |
 | text | prose in a string or a comment (in C-like languages, a trailing `//` or `/*` comment too) |

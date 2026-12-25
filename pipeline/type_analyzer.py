@@ -27,6 +27,7 @@ from tree_sitter import Node as SyntaxNode
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.languages.of_file import is_python
 from pipeline.parse_cache import cached_parse
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
@@ -72,7 +73,7 @@ def analyze_types(
     uses_type_count = 0
 
     for node in list(graph.iter_nodes()):  # snapshot: loop creates ExternalModule nodes
-        if node.kind not in _WRITE_TYPES or not node.file_path.endswith(".py"):  # annotations are read with the Python grammar only
+        if node.kind not in _WRITE_TYPES or not is_python(node):  # annotations are read with the Python grammar only
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
@@ -80,10 +81,15 @@ def analyze_types(
             written[node.file_path] = _written_types(node.file_path, repo_path, parser)
             if written[node.file_path]:
                 places[node.file_path] = Places(read_source(repo_path / node.file_path))
-        place = None if node.kind == NodeKind.FILE else (node.name, node.start_line, node.end_line)
+        path = node.id.removeprefix(f"{node.file_path}:").rpartition(":")[0]
+        place = None if node.kind == NodeKind.FILE else (path, node.kind == NodeKind.CLASS)
         links: dict[tuple[str, str, _At], float] = {}  # (target_id, context, its place) -> the surest of the ways there
         for context, type_node in written[node.file_path].get(place, ()):
-            for target_id, confidence, at in _named(names, node, type_node):
+            if context == "cast" and not names.is_cast(
+                _dotted_name(type_node.parent.parent.child_by_field_name("function")), node.file_path
+            ):
+                continue
+            for target_id, confidence, at in _named(names, node, type_node, inside=context in _IN_A_BODY):
                 if target_id != node.id:
                     links[target_id, context, at] = max(confidence, links.get((target_id, context, at), 0.0))
         for (target_id, context, at), confidence in links.items():
@@ -97,15 +103,19 @@ def analyze_types(
     return graph
 
 
-def _named(names: TypeNames, user: Node, type_node: SyntaxNode) -> Iterator[tuple[str, float, _At]]:
+def _named(names: TypeNames, user: Node, type_node: SyntaxNode, *, inside: bool) -> Iterator[tuple[str, float, _At]]:
     """What a type names where ``user`` writes it, and what is behind each variable in it: ``Order`` and ``Item`` for ``Reply | None`` after
-    ``Reply = Order | Item``. Each with the place of the name that leads there."""
+    ``Reply = Order | Item``. Each with the place of the name that leads there. ``inside``: its body writes it, no header."""
     for written, at in _names_written(type_node, functools.partial(names.wrapper, file_path=user.file_path)):
         followed: set[tuple[str, str]] = set()
         todo = [(user, written, True)]
         while todo:
             reader, name, sure = todo.pop(0)
-            for target, confidence in names.resolve(name, reader).items():
+            here = inside and reader is user
+            found = names.resolve(name, reader, inside=here)
+            if not found and "." in name:  # ``*args: P.args`` is written with ``P``
+                found = names.resolve(name.rpartition(".")[0], reader, inside=here)
+            for target, confidence in found.items():
                 yield target, confidence if sure else min(confidence, MAY_RUN), at
             module, there, types, once = names.behind(name, reader.file_path) or ("", "", [], True)
             if types and (module, there) not in followed:
@@ -120,28 +130,34 @@ def _named(names: TypeNames, user: Node, type_node: SyntaxNode) -> Iterator[tupl
 # ---------------------------------------------------------------------------
 
 _WRITE_TYPES = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.FILE})
-_Place = tuple[str, int | None, int | None] | None  # a definition's name and lines; None for the file itself
+#: A definition's names from the outside in, ``Order.send``, and whether it is a class: those of one name (``@overload``, one in each branch of
+#: an ``if``, a property and its setter) are one symbol of the graph. None for the file itself.
+_Place = tuple[str, bool] | None
+_IN_A_BODY = ("variable", "field", "cast")  # what is written there; a parameter and a result stand in a header
 _TYPED = (
     "(assignment type: (type) @variable) (function_definition return_type: (type) @return)"
     " (parameters [(typed_parameter type: (type) @param) (typed_default_parameter type: (type) @param)])"
 )
+#: ``cast("Order", x)``: without quotes the type is a name that is read, as any argument is.
+_CAST = "(call arguments: (argument_list . (string) @cast))"
 
 
 @functools.cache
-def _typed_query() -> Query:
-    return Query(PY_LANGUAGE, _TYPED)
+def _typed_query(casts: bool) -> Query:
+    return Query(PY_LANGUAGE, _TYPED + _CAST if casts else _TYPED)
 
 
 def _written_types(file_path: str, repo_path: Path, parser: Parser) -> dict[_Place, list[tuple[str, Any]]]:
     """Each definition of a file, and the file itself -> what it writes with a type: (context, the type), in source order."""
     try:
-        root = cached_parse(parser, read_source(repo_path / file_path)).root_node
+        source = read_source(repo_path / file_path)
     except OSError:
         return {}
+    root = cached_parse(parser, source).root_node
     if root.has_error:
         return {}
     found: dict[_Place, list[tuple[str, Any]]] = {}
-    captures = QueryCursor(_typed_query()).captures(root)
+    captures = QueryCursor(_typed_query(casts=b"cast" in source)).captures(root)
     for context, type_node in sorted(((c, n) for c, nodes in captures.items() for n in nodes), key=lambda each: each[1].start_byte):
         owner = _definition_around(type_node.parent)
         kind = "field" if context == "variable" and owner is not None and owner.type == "class_definition" else context
@@ -157,10 +173,16 @@ def _definition_around(node: Any) -> Any | None:
 
 
 def _place(definition: Any | None) -> _Place:
-    name = definition.child_by_field_name("name") if definition is not None else None
-    if definition is None or name is None:
+    if definition is None:
         return None
-    return name.text.decode("utf-8", errors="replace"), definition.start_point[0] + 1, definition.end_point[0] + 1
+    names, around = list[str](), definition
+    while around is not None:
+        name = around.child_by_field_name("name")
+        if name is None:
+            return None
+        names.append(name.text.decode("utf-8", errors="replace"))
+        around = _definition_around(around.parent)
+    return ".".join(reversed(names)), definition.type == "class_definition"
 
 
 # ---------------------------------------------------------------------------

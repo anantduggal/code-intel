@@ -13,6 +13,7 @@ import sys
 from typing import Any
 
 import click
+from click.core import ParameterSource
 
 from code_intel.freshness.ask import from_the_code_as_it_is
 from code_intel.repo_top import CODE, CODE_OR_FOLDER, how_to_build
@@ -34,19 +35,46 @@ def open_graph(db: str) -> Any:
     return adapter
 
 
+def _files_of(db: str, repo: str) -> Any:
+    """The files that the graph was built from, as the server reads them. ``repo`` is where they are now if the user says so: the folder in
+    which a question is typed can be another project."""
+    from code_intel.freshness.options import project_of
+    from code_intel.freshness.revisions import graph_dir
+    from code_intel.mcp.code import Source
+    from search.text_repr import load_source_roots
+
+    given = click.get_current_context().get_parameter_source("repo") is not ParameterSource.DEFAULT
+    index = graph_dir(db)
+    return Source(load_source_roots(index, project_of(db, repo if given else None)), index)
+
+
 def _emit_json(data: Any) -> None:
     click.echo(json.dumps(data, indent=2, default=str))
 
 
 def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> str:
+    """The one symbol that a command is about."""
+    res = _resolved_or_exit(adapter, symbol, pick, as_json)
+    if res.message:
+        click.echo(res.message.rstrip(), err=True)
+    return res.node_id
+
+
+def _with_its_field(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> tuple[str, list[str]]:
+    """The symbol, and the fields that the name means as well: `Price.rate` beside the method of that name."""
+    res = _resolved_or_exit(adapter, symbol, pick, as_json)
+    if res.message and not res.beside:
+        click.echo(res.message.rstrip(), err=True)
+    return res.node_id, res.beside
+
+
+def _resolved_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> Any:
     from code_intel.cli_graph.render import Out, render_candidates
     from code_intel.cli_graph.resolve import resolve
 
     res = resolve(adapter, symbol, pick=pick)
     if res.node_id:
-        if res.message:
-            click.echo(res.message.rstrip(), err=True)
-        return res.node_id
+        return res
     if as_json:
         _emit_json({"error": res.message, "candidates": res.candidates})
     elif res.candidates:
@@ -71,7 +99,7 @@ def _common(f: Any) -> Any:
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @_common
 def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str, repo: str, as_json: bool) -> None:
-    """What breaks if SYMBOL changes: dependents by tier, what it calls, tests that reach it.
+    """What breaks if SYMBOL changes: dependents by tier, lines that may use it and that no link explains, what it calls, tests that reach it.
 
     SYMBOL: a name, Class.method, file:line, a file path or a node id.
     """
@@ -79,12 +107,14 @@ def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str
     from code_intel.cli_graph.render import Out, render_impact
 
     adapter = open_graph(db)
-    node_id = _resolve_or_exit(adapter, symbol, pick, as_json)
-    data = impact_data(adapter, node_id, depth=depth)
+    node_id, beside = _with_its_field(adapter, symbol, pick, as_json)
+    source = _files_of(db, repo)
+    data, *fields = [impact_data(adapter, each, depth=depth, source=source) for each in (node_id, *beside)]
     if as_json:
-        _emit_json(data)
+        _emit_json(data | ({"fields": fields} if fields else {}))
         return
-    render_impact(Out(), data, limit)
+    for each in (data, *fields):
+        render_impact(Out(), each, limit)
 
 
 @click.command()
@@ -93,17 +123,26 @@ def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @_common
 def callers(symbol: str, limit: int, pick: int | None, db: str, repo: str, as_json: bool) -> None:
-    """Direct callers of SYMBOL, then who only refers to it (passes it on, extends, imports or type-references it)."""
+    """Direct callers of SYMBOL, then who only refers to it (passes it on, extends, imports or type-references it), and every other line of
+    the project's files that names it."""
     from code_intel.cli_graph.queries import callers_data
     from code_intel.cli_graph.render import Out, render_callers
+    from code_intel.mcp.tools.callers import beside_the_users
 
     adapter = open_graph(db)
-    node_id = _resolve_or_exit(adapter, symbol, pick, as_json)
-    data = callers_data(adapter, node_id)
+    node_id, beside = _with_its_field(adapter, symbol, pick, as_json)
+    data, fields = callers_data(adapter, node_id), [callers_data(adapter, field) for field in beside]
+    users = [row for each in (data, *fields) for row in (*each["callers"], *each["references"])]
+    shown = {(row["file_path"], line) for row in users for line, *_ in row["called_at"]}
+    data["lines_without_a_link"], told = beside_the_users(node_id, shown, adapter, _files_of(db, repo))
     if as_json:
-        _emit_json(data)
+        _emit_json(data | ({"fields": fields} if fields else {}))
         return
-    render_callers(Out(), data, limit)
+    out = Out()
+    render_callers(out, data, limit)
+    out.line("\n".join(told).strip("\n"))
+    for field in fields:
+        render_callers(out, field, limit)
 
 
 @click.command()
@@ -166,7 +205,7 @@ def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, lang
     """Unreachable code, optionally under PATH (a file or folder prefix), with the evidence for each verdict."""
     from code_intel.cli_graph.queries import dead_data
     from code_intel.cli_graph.render import Out, render_dead
-    from code_intel.mcp.tools.dead_code import BadArgument
+    from code_intel.mcp.tools.dead_code import BadArgument, NothingThere
 
     adapter = open_graph(db)
     try:
@@ -174,6 +213,9 @@ def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, lang
                          include_tests=include_tests, language=language, kind=kind)
     except BadArgument as exc:
         raise click.BadParameter(str(exc), param_hint="--language") from exc
+    except NothingThere as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
     if as_json:
         _emit_json(data)
         return

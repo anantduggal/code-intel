@@ -41,6 +41,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_intel.constants import RUNS
+
 if TYPE_CHECKING:
     from code_intel.review.checks import Index
     from code_intel.review.model import Report
@@ -52,7 +54,15 @@ DIR_ENV = "CODE_INTEL_GRAPH_TOOLS_DIR"
 MAX_SOCKET_PATH = 100
 #: The allowed tools, in the order the model sees them. Nothing else is served: no writes, no build, no network.
 TOOLS = ("review_context", "context", "callers", "impact", "coupling", "why")
-REF_EDGES = ("CALLS", "IMPORTS", "EXTENDS", "IMPLEMENTS", "USES_TYPE")
+REACHES = (
+    "CALLS",
+    "IMPORTS",
+    "EXTENDS",
+    "IMPLEMENTS",
+    "USES_TYPE",
+    "RENDERS",
+    "USES_HOOK",
+)  # as checks.REACHES, which the relay does not load
 MAX_LINES = 40
 MAX_CHARS = 4000
 MAX_DEPTH = 3
@@ -177,18 +187,20 @@ def _no_symbol(ix: Index, symbol: str, side: str) -> str:
 
 
 def _linked(ix: Index, sid: str, direction: str, types: tuple[str, ...]) -> list[tuple[str, str]]:
-    edges = ix.incoming.get(sid, []) if direction == "in" else ix.outgoing.get(sid, [])
+    edges = ix.used_by(sid) if direction == "in" else ix.uses(sid)
     ends = {(e.source_id if direction == "in" else e.target_id, str(e.type)) for e in edges if str(e.type) in types}
     return sorted((o for o in ends if o[0] != sid), key=lambda o: (ix.file_of(o[0]), o[0], o[1]))
 
 
 def callers(ix: Index, symbol: str) -> str:
-    """The functions that call *symbol*, with their files and lines."""
+    """The functions that call *symbol*, with their files and lines, then those that only may call it."""
     sid, why = resolve(ix, symbol)
     if sid is None:
         return why
-    rows = _linked(ix, sid, "in", ("CALLS",))
-    return capped([_where(ix, n) for n, _ in rows], f"{_where(ix, sid)}: {len(rows)} callers")
+    rows = _linked(ix, sid, "in", RUNS)
+    may = sorted({e.source_id for e in ix.may_call.get(sid, ())} - {sid, *(n for n, _ in rows)}, key=lambda n: (ix.file_of(n), n))
+    lines = [_where(ix, n) for n, _ in rows] + [f"{_where(ix, n)} may call it: nothing says what its value is" for n in may]
+    return capped(lines, f"{_where(ix, sid)}: {len(rows)} callers" + (f", {len(may)} that may call it" if may else ""))
 
 
 def context(ix: Index, symbol: str, include: list[str] | None = None) -> str:
@@ -200,8 +212,8 @@ def context(ix: Index, symbol: str, include: list[str] | None = None) -> str:
         return why
     lines = [*_code(ix, sid, 2 * CODE_LINES)]
     for label, direction, types in (
-        ("callers", "in", ("CALLS",)),
-        ("callees", "out", ("CALLS",)),
+        ("callers", "in", RUNS),
+        ("callees", "out", RUNS),
         ("subclasses", "in", ("EXTENDS", "IMPLEMENTS")),
         ("parents", "out", ("EXTENDS",)),
         ("used as a type by", "in", ("USES_TYPE",)),
@@ -236,12 +248,12 @@ def impact(ix: Index, symbol: str, max_depth: int = 3, direction: str = "callers
     depth = max(1, min(int(max_depth), MAX_DEPTH))
     parts = []
     if direction != "callees":
-        rows = _walk(ix, sid, depth, lambda n: [s for s, _ in _linked(ix, n, "in", REF_EDGES)])
+        rows = _walk(ix, sid, depth, lambda n: [s for s, _ in _linked(ix, n, "in", REACHES)])
         tests = sum(looks_like_test_path(ix.file_of(n)) for _, n in rows)
         lines = [f"{d}  {'test ' if looks_like_test_path(ix.file_of(n)) else ''}{_where(ix, n)}" for d, n in rows]
         parts.append(capped(lines, f"{_where(ix, sid)}: {len(rows)} dependents within {depth} ({tests} in tests)"))
     if direction != "callers":
-        rows = _walk(ix, sid, depth, lambda n: [t for t, _ in _linked(ix, n, "out", ("CALLS",))])
+        rows = _walk(ix, sid, depth, lambda n: [t for t, _ in _linked(ix, n, "out", RUNS)])
         lines = [entry for d, n in rows for entry in (f"{d}  {_where(ix, n)}", *_code(ix, n))]
         parts.append(capped(lines, f"{_where(ix, sid)}: calls {len(rows)} symbols within {depth}"))
     return "\n\n".join(parts)
@@ -432,6 +444,7 @@ class GraphTools:
             f"{key}.env={{PYTHONPATH={json.dumps(package_root)}}}",
             f"{key}.enabled_tools={json.dumps(list(TOOLS))}",
             f"{key}.default_tools_approval_mode={json.dumps(APPROVAL)}",
+            f"{key}.required=true",  # else codex asks the model before the relay is up, and also when it never comes up
             f"{key}.startup_timeout_sec={STARTUP_TIMEOUT_S}",
             f"{key}.tool_timeout_sec={TOOL_TIMEOUT_S}",
         ]

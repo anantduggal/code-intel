@@ -3,6 +3,8 @@ come to."""
 
 from __future__ import annotations
 
+import re
+
 from tree_sitter import Node
 
 FUNCTIONS = frozenset(
@@ -65,6 +67,7 @@ NO_CALLS = frozenset(
 )
 
 # The parts of a statement or expression that run whenever it does; its other parts may not. (``do`` runs its body at least once.)
+_IN_A_PATH = re.compile(r"[^\s:#.\\]+\Z")  # a name that can stand in ``Outer.inner``
 _RUNS_ANYWAY = {
     "if_statement": ("condition",),
     "ternary_expression": ("condition",),
@@ -79,6 +82,18 @@ _MAY_STOP = frozenset({"&&", "||", "??", "&&=", "||=", "??="})  # the right side
 
 def _text(node: Node | None) -> str:
     return (node.text or b"").decode("utf-8", errors="replace") if node is not None else ""
+
+
+def member_key(name: Node | None) -> str:
+    """The name of a member as symbols write it: ``~run`` for ``'~run'``, ``"~run"`` and ``["~run"]``. A name that would not be read
+    as one in ``Schema.name``, and one that only the run knows, stay as the code writes them."""
+    written = _text(name)
+    if name is not None and name.type == "computed_property_name" and name.named_child_count == 1:
+        name = name.named_children[0]
+    if name is None or name.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in name.children):
+        return written
+    inner = _text(name)[1:-1]
+    return inner if _IN_A_PATH.match(inner) else written
 
 
 def pattern_names(p: Node | None, out: set[str]) -> None:

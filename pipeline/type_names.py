@@ -51,22 +51,23 @@ class TypeNames:
         """(file, local name) -> node id: what each file's imports bind, as call tracing reads them."""
         return self._classes.imports
 
-    def resolve(self, text: str, user: Node, *, runs_in_order: bool = False) -> dict[str, float]:
+    def resolve(self, text: str, user: Node, *, runs_in_order: bool = False, inside: bool = False) -> dict[str, float]:
         """The node ``text`` names where ``user`` is defined, with the confidence of the link to it; none for a
         first-party name of no class, and all it may be, none of them certain, when imports in different branches bind
         the name. A variable that is another name for a class (``Old = Order``) is one of its users' types, and so is that class.
-        ``runs_in_order`` for a base class, which is read as the ``class`` statement runs."""
+        ``runs_in_order`` for a base class, which is read as the ``class`` statement runs; ``inside`` for what its body writes, where
+        the imports of the body count, too."""
 
         def target() -> str | None:
             if "." in text:
-                return self._dotted(text, user.file_path)
+                return self._dotted(text, user, runs_in_order)
             found = self._classes.in_scope(user, text, runs_in_order=runs_in_order)
             if found is None:
                 return self._external(text) if runs_in_order or self.behind(text, user.file_path) is None else None
             return None if found.endswith(f":{NodeKind.FILE}") else found
 
         imports = self._classes.imports
-        outer, imports.own = imports.own, self._classes.own_imports.seen_from(user.id, inside=False)
+        outer, imports.own = imports.own, self._classes.own_imports.seen_from(user.id, inside=inside)
         try:
             found, unsure = self._classes.ways.answers(target)
             links = {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
@@ -106,12 +107,17 @@ class TypeNames:
         found = self._classes.typing_name(file_path, text)
         return found if found in _SAYS_NOTHING else None
 
+    def is_cast(self, called: str | None, file_path: str) -> bool:
+        """Whether ``called`` is the ``cast`` of ``typing`` by the imports of the file."""
+        return called is not None and self._classes.typing_name(file_path, called) == "cast"
+
     def record_sources(self) -> None:
         """Add the files the resolutions read, per resolved file, to what call tracing recorded for it."""
         for path, read in self._read.items():
             self._graph.add_type_sources(path, read)
 
-    def _dotted(self, text: str, file_path: str) -> str | None:
+    def _dotted(self, text: str, user: Node, runs_in_order: bool) -> str | None:
+        file_path = user.file_path
         self._classes.reads = self._read.setdefault(file_path, set())
         try:
             cls = self._classes.class_ref(text, file_path)
@@ -121,8 +127,8 @@ class TypeNames:
             return cls
         root = text.split(".", 1)[0]
         bound = self.imports.get((file_path, root))
-        if bound is None:
-            return self._external(root)
+        if bound is None:  # ``P.args`` of its own ``P = ParamSpec("P")`` is nothing from outside
+            return self._external(root) if self._classes.in_scope(user, root, runs_in_order=runs_in_order) is None else None
         return bound if bound.endswith(f":{NodeKind.EXTERNAL_MODULE}") else None
 
     def _external(self, name: str) -> str:

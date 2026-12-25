@@ -130,3 +130,41 @@ def test_a_function_that_hands_only_itself_on_is_dead(tmp_path: Path) -> None:
     files = {"Cargo.toml": '[package]\nname = "x"\nversion = "0.1.0"\n', "src/main.rs": "fn go() -> usize { go as usize }\nfn main() {}\n"}
     node = build_graph(tmp_path, files).get_node("src/main.rs:go:Function")
     assert node is not None and (node.metadata or {})["dead_status"] == "dead"
+
+
+IN_TOKENS = """\
+macro_rules! route { ($m:ident $v:literal => $f:expr) => { $f() } }
+macro_rules! by_path { ($m:ident $v:literal => $f:path) => { $f() } }
+pub trait Conv { type Out; }
+impl Conv for u16 { type Out = A; }
+pub struct A;
+impl A {
+    fn not_known() -> i32 { 1 }  // suspected
+    fn known() -> i32 { 2 }  // dead
+    fn of_a_generic() -> i32 { 3 }  // dead
+    fn of_two() -> i32 { 4 }  // dead
+    fn of_a_trait() -> i32 { 5 }  // dead
+    fn in_its_type() -> i32 { 6 }  // alive
+}
+mod inner { pub fn known() -> i32 { 1 } }  // alive
+pub struct W<T>(T);
+impl<T> W<T> { fn of_a_generic() -> i32 { 1 } }  // alive
+impl<T> W<T> { fn of_two() -> i32 { 1 } }  // alive
+trait Has { fn of_a_trait() -> i32; }
+impl Has for A { fn of_a_trait() -> i32 { 1 } }  // alive
+
+pub fn user() -> i32 {
+    route!(GET "/" => inner::known) + route!(GET "/" => W::<A>::of_a_generic)
+        + by_path!(GET "/" => W<Vec<A>>::of_two) + route!(GET "/" => <A as Has>::of_a_trait) + route!(GET "/" => <A>::in_its_type)
+        + route!(GET "/" => <u16 as Conv>::Out::not_known)
+}
+"""
+
+
+def test_a_path_in_a_macros_own_form_keeps_what_it_may_mean_and_no_more(tmp_path: Path) -> None:
+    files = {"Cargo.toml": '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": IN_TOKENS}
+    said = {n.start_line: n.metadata or {} for n in build_graph(tmp_path, files).iter_nodes() if n.kind.value in ("Function", "Method")}
+    lines = {i: line.rsplit("// ", 1) for i, line in enumerate(IN_TOKENS.splitlines(), 1) if "// " in line}
+    assert {lines[i][0].strip(): said[i]["dead_status"] for i in lines} == {code.strip(): status for code, status in lines.values()}
+    line = IN_TOKENS[: IN_TOKENS.index("::Out::not_known")].count("\n") + 1
+    assert f"src/lib.rs:{line} calls `not_known`" in said[7]["dead_reason"]

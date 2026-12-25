@@ -27,6 +27,7 @@ from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.review.made_constructor import Constructors, changed_constructors
 from code_intel.review.removed_uses import is_dunder, unnoticed
 from code_intel.review.touched import range_diff, touched_symbols
+from pipeline.languages.of_file import is_python
 
 
 @dataclass
@@ -71,7 +72,7 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     code = [c for c in changed if c["change"] != "text" and c["id"] not in unseen]
     fields = changed_fields(adapter, root, diff, symbols, {c["id"] for c in changed})
     alone = {t.node.id for t in symbols if t.only_fields}
-    with_fields = [t.node.id for t in symbols if t.fields and t.node.file_path.endswith(".py")]
+    with_fields = [t.node.id for t in symbols if t.fields and is_python(t.node)]
     made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None
     removed = removed_impact(adapter, repo, diff, touched.removed)
     return Change(changed, code, removed, len(diff.files), touched.notes, fields, alone, made)

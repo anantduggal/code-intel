@@ -44,7 +44,8 @@ def test_the_graph_with_and_without_the_overlay(tmp_path: Path, git_repo) -> Non
     plain = graph(root)
     precise, stats = precise_graph(root, index)
     assert stats.added == 1
-    assert ("shop.checkout:checkout", "shop.cart:Cart.total") in label_names(precise) - label_names(plain)
+    assert ("shop.checkout:checkout", "shop.cart:Cart.total") in label_names(precise)
+    assert ("shop.checkout:checkout", "shop.cart:Invoice.total") in label_names(plain) - label_names(precise)
     edges, nameable = pycg_names(precise)
     assert ("shop.checkout.checkout", "shop.cart.Cart.total") in edges
     assert "shop.cart.Cart.total" in nameable and "shop.checkout" in nameable
@@ -56,7 +57,7 @@ def test_the_index_report_says_what_changed_and_why(tmp_path: Path, git_repo) ->
     root, index = _repo(tmp_path, git_repo)
     report = run_index(argparse.Namespace(repo=root, frontend=None, scip=index, sample=5, seed=0))
     assert report["outcomes"]["added"] == 1 and report["calls_edges"]["added"] == 1
-    assert report["added_by_cause"] == {"new pair FUNCTION -> METHOD": 1}
+    assert report["added_by_cause"] == {"new pair FUNCTION -> METHOD, possible before": 1}
     (new,) = report["sample_of_new_pairs"]
     assert new["callee"].endswith("Cart.total:Method") and new["source"] == "return cart.total()"
     assert set(report["seconds"]) == {"graph", "read_index", "overlay"}

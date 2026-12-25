@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.review.checks import is_test_path
 from code_intel.review.word_search import lines_with
+from pipeline.languages.of_file import suffix
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -296,7 +297,7 @@ def touched(ctx: Context, internal: frozenset[str]) -> dict[str, Touch]:
     for side, snap, by_file in (("head", ctx.head, ctx.added_by_file), ("base", ctx.base, ctx.removed_by_file)):
         for path in sorted(by_file):
             lines = by_file[path]
-            if not path.endswith(".py") or is_test_path(path) or not lines:
+            if not snap.is_python(path) or is_test_path(path) or not lines:
                 continue
             for u in uses_in(snap, path, internal):
                 if u.line in lines:
@@ -377,7 +378,8 @@ def _grep(snap: Snapshot, names: list[str]) -> dict[str, set[int]] | None:
     if snap.repo is None or not snap.sha or snap.sha.startswith("-"):
         return None
     hits: defaultdict[str, set[int]] = defaultdict(set)
-    for path, line, _ in lines_with(snap.repo, snap.sha, names, "*.py"):
+    programs = (f":(literal){path}" for path in snap.files if not suffix(path) and snap.is_python(path))
+    for path, line, _ in lines_with(snap.repo, snap.sha, names, "*.py", *programs):
         hits[path].add(line)
     return hits
 
@@ -389,7 +391,7 @@ def _scan(snap: Snapshot, names: list[str]) -> dict[str, set[int]]:
     word = re.compile(r"(?<![\w])(?:" + "|".join(map(re.escape, names)) + r")(?![\w])")
     hits: defaultdict[str, set[int]] = defaultdict(set)
     for path in snap.files:
-        if path.endswith(".py"):
+        if snap.is_python(path):
             hits[path] |= {n for n, text in enumerate(snap.lines(path), 1) if word.search(text)}
     return {p: lines for p, lines in hits.items() if lines}
 

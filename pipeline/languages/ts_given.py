@@ -227,7 +227,7 @@ class Given:
             return self._near[m.path]
         file = m.path.removeprefix("frontend/")
         self._near[m.path] = set().union(
-            *(self._folders.get(base, ()) for base in {"", posixpath.dirname(file), self.tr.resolver.app_of(file)})
+            *(self._folders.get(base, ()) for base in {"", posixpath.dirname(file), self.tr.resolver.package_around(file)})
         )
         return self._near[m.path]
 
@@ -269,7 +269,7 @@ class Given:
             of: set[str] = set()
             # ``path.resolve("src/jobs")`` and ``${process.cwd()}/src/jobs``: from where the program is started
             text = self.tr.requests.text(m, node, beyond=partial(self._beyond, walker, of)).removeprefix(f"{ANY}/")
-            for one in (text, *self._sources_of(m, text)) if len(of) < 2 else ():
+            for one in (text, *self._sources_of(walker, m, text)) if len(of) < 2 else ():
                 if self._may_be_a_path(m, one):
                     yield one, names, next(iter(of), "")
 
@@ -290,16 +290,19 @@ class Given:
         nodes = (n for n in self.tr.nodes_by_file.get(m.path, ()) if n.start_line == line and n.kind in _SYMBOLS)
         return next((n.id.partition(":")[2] for n in nodes), None)
 
-    def _sources_of(self, m: Module, text: str) -> list[str]:
+    def _sources_of(self, walker: _Walker, m: Module, text: str) -> list[str]:
         """A package runs the build: ``entities: ["dist/**/*.entity.js"]`` are the files of ``src``."""
-        file, resolver = m.path.removeprefix("frontend/"), self.tr.resolver
+        file = m.path.removeprefix("frontend/")
         if text.startswith(HERE):
             paths = {text[1:].lstrip("/")}
         elif "/" in text and not text.startswith((ANY, "/", _HOLE)) and not SCHEME.match(text):
-            paths = {posixpath.normpath(posixpath.join(base, text)) for base in (resolver.app_of(file), posixpath.dirname(file))}
+            paths = {
+                posixpath.normpath(posixpath.join(base, text)) for base in (self.tr.resolver.package_around(file), posixpath.dirname(file))
+            }
         else:
             return []
-        return sorted({f"{HERE}{source}" for path in paths if not path.startswith("..") for source in resolver.sources_of(path)})
+        inside = sorted(path for path in paths if not path.startswith(".."))
+        return sorted({f"{HERE}{source}" for path in inside for source in self.tr.of_settings(walker.m.path, "sources", path)})
 
     def _may_be_a_path(self, m: Module, text: str) -> bool:
         """Whether it leads somewhere in the project, or says that it is a path. Where it leads, the first folder is known already."""

@@ -52,7 +52,8 @@ def test_what_the_checker_says_is_the_link(tmp_path, said, links):
 
 
 def test_it_answers_for_a_call_that_our_rules_cannot_read(tmp_path):
-    assert _calls(tmp_path / "repo", Answers({SECOND: [BOX_TOTAL]})) == {"Box.total": 1.0}
+    calls = _calls(tmp_path / "repo", Answers({SECOND: [BOX_TOTAL]}))
+    assert calls == {"Box.total": 1.0, "Cart.total": 0.6}  # the second is what ``x``, of which nobody says anything, may be
 
 
 def test_our_rules_go_on_where_it_is_silent_or_names_no_symbol(tmp_path):

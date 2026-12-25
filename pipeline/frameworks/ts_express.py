@@ -371,7 +371,9 @@ class ExpressPlugin(BaseFrameworkPlugin):
                             if routes.match_key(path) in seen:
                                 continue
                             seen.add(routes.match_key(path))
-                            yield EndpointHit(r.method, path, handler.id if handler else None, fp, r.line, self.id, meta)
+                            yield EndpointHit(
+                                r.method, path, handler.id if handler else None, fp, r.line, self.id, meta, sure=idx.is_sure(r.handler)
+                            )
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots: dict[str, str] = {}

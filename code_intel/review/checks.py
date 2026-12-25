@@ -15,10 +15,10 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, partial
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, RUNS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -40,10 +40,12 @@ from code_intel.review.signatures import (
 )
 from code_intel.review.snapshot import Snapshot
 from code_intel.review.written import ONLY_BEHIND, Does, does, language_of
+from pipeline.languages.of_file import as_written, is_python, with_ending
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
+    from code_intel.review.describe import Ancestry
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
     from code_intel.review.removed_uses import Verdict, _Head
@@ -52,6 +54,11 @@ if TYPE_CHECKING:
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
+#: The other edges by which code uses code: it renders a component, uses a hook, hands a function on, asks an address, routes to a handler.
+#: They stand apart from :data:`REF_EDGES`, which the checks walk; :meth:`Index.used_by` gives both.
+OTHER_USES = (EdgeType.RENDERS, EdgeType.USES_HOOK, EdgeType.REFERENCES, EdgeType.CALLS_ENDPOINT, EdgeType.ROUTES_TO)
+#: What a change reaches: along these a break can travel.
+REACHES = (*REF_EDGES, EdgeType.RENDERS, EdgeType.USES_HOOK)
 # A hub is a function whose change reaches more call sites than most in ITS OWN repository (hub_threshold): its
 # fan-in is in the repository's top decile of the functions that have a caller, and more than one. The bar is read
 # from the repository under review, so it moves with it: a small library's hubs have a few callers, a large service's
@@ -116,6 +123,10 @@ class Index:
     symbols: dict[str, Node] = field(default_factory=dict)
     incoming: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     outgoing: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    other_in: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))  # of OTHER_USES, by their target
+    other_out: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    #: called method -> its calls on a value that nothing types: shown as possible, and no finding or count stands on one
+    may_call: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
@@ -150,15 +161,29 @@ class Index:
         if imported:
             ix.frameworks = frozenset(imported.difference(own_names(ix.walked)))
         for e in snap.graph.iter_edges():
-            if e.type in REF_EDGES:
+            if (e.metadata or {}).get("resolution_tier") == USED_ON_VALUE:
+                ix.may_call[e.target_id].append(e)
+            elif e.type in REF_EDGES:
                 ix.incoming[e.target_id].append(e)
                 ix.outgoing[e.source_id].append(e)
-            elif e.type == EdgeType.ROUTES_TO and e.source_id in ix.nodes:
-                ix.routes[e.target_id].append(ix.nodes[e.source_id])
+            elif e.type in OTHER_USES and e.source_id in ix.nodes:
+                ix.other_in[e.target_id].append(e)
+                ix.other_out[e.source_id].append(e)
+                if e.type == EdgeType.ROUTES_TO:
+                    ix.routes[e.target_id].append(ix.nodes[e.source_id])
         return ix
 
+    def used_by(self, sid: str) -> list[Edge]:
+        """Every edge to *sid*, a component that is rendered and a function that is handed on, too."""
+        return [*self.incoming.get(sid, ()), *self.other_in.get(sid, ())]
+
+    def uses(self, sid: str) -> list[Edge]:
+        """Every edge from *sid*, as :meth:`used_by`."""
+        return [*self.outgoing.get(sid, ()), *self.other_out.get(sid, ())]
+
     def callers(self, sid: str) -> list[Edge]:
-        return [e for e in self.incoming.get(sid, []) if e.type == EdgeType.CALLS and e.source_id != sid]
+        """The edges of what runs *sid*: a call, a component that renders it, a hook's user. Who only hands it on is none."""
+        return [e for e in self.used_by(sid) if e.type in RUNS and e.source_id != sid]
 
     def fan_in(self, sid: str) -> int:
         if sid not in self._fan_in:
@@ -256,9 +281,11 @@ class Index:
         return [h.node_id for h in self.selected_tests(sid)[:limit]]
 
     def hub_threshold(self) -> int:
-        """The fan-in a hub of this repository has: the top decile of its own fan-in, and at least ``HUB_FLOOR``."""
+        """The fan-in a hub of this repository has: the top decile of its own fan-in, and at least ``HUB_FLOOR``. Components and hooks are
+        measured against the bar and do not set it: a few of them stand on every page, and functions would lose the mark for it."""
         if self._hub_min is None:
-            fans = sorted(fan for sid in self.symbols if (fan := self.fan_in(sid)) > 0)
+            aside = (NodeKind.COMPONENT, NodeKind.HOOK)
+            fans = sorted(fan for sid, n in self.symbols.items() if n.kind not in aside and (fan := self.fan_in(sid)) > 0)
             self._hub_min = max(HUB_FLOOR, fans[int(len(fans) * 0.9)]) if fans else HUB_FLOOR
         return self._hub_min
 
@@ -328,6 +355,12 @@ def _word(name: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
 
 
+def by_name_alone(e: Edge) -> bool:
+    """A link that only an equal name makes: nothing in the code says that the name means that definition, so no finding that says
+    "this line fails" rests on it."""
+    return (e.metadata or {}).get("resolution_tier") == "global_fuzzy"
+
+
 def _ev_fact(e: Edge) -> str:
     tier = (e.metadata or {}).get("resolution_tier")
     t = str(e.type)
@@ -335,7 +368,7 @@ def _ev_fact(e: Edge) -> str:
 
 
 def _signature_checkable(n: Node, ix: Index) -> bool:
-    if not n.file_path.endswith(".py") or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+    if not is_python(n) or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
         return False
     for d in n.decorators or []:
         if decorator_base(d) not in SIGNATURE_KEEPING_DECORATORS:
@@ -361,7 +394,7 @@ _CTOR_SKIP_DECOS = ("dataclass", "dataclasses.dataclass", "attr.s", "attrs.defin
 
 def constructor_of(cls: Node, ix: Index) -> Node | None:
     """The ``__init__`` that a call of *cls* binds to, when the class's own source makes that certain."""
-    if not cls.file_path.endswith(".py") or cls.kind != NodeKind.CLASS:
+    if not is_python(cls) or cls.kind != NodeKind.CLASS:
         return None
     if any(decorator_base(d) in _CTOR_SKIP_DECOS for d in (cls.decorators or [])):
         return None
@@ -395,6 +428,13 @@ class Context:
     go_sides: tuple[Surface, Surface] | None = None  # see go_breaks.sides
     go_uses: GoUses | None = None  # see go_uses.kept
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
+    _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
+
+    def ancestry(self, repo: str | Path) -> Ancestry:
+        """The history behind the base in *repo*: one for all checks of this review, so that git is asked each thing once."""
+        from code_intel.review.describe import Ancestry  # here: that module reads this one
+
+        return self._ancestry.setdefault(Path(repo), Ancestry(repo, self.base.sha))
 
     @cached_property
     def names(self) -> _Head:
@@ -402,6 +442,13 @@ class Context:
         from code_intel.review.removed_uses import head_of  # here: that module reads this one
 
         return head_of(self.hix, self.bix, self.diff, self.removed_ids)
+
+    @cached_property
+    def names_before(self) -> _Head:
+        """What the names in the base's code lead to, in the base."""
+        from code_intel.review.removed_uses import head_of  # here: that module reads this one
+
+        return head_of(self.bix, self.hix, self.diff, set())
 
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)
@@ -507,7 +554,7 @@ def _class_level_change(ctx: Context, cls: Node) -> bool:
             continue
         a, b = own_span(n, snap)
         members = [own_span(m, snap) for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
-        comment = "#" if n.file_path.endswith(".py") else None  # in JS, "#count = 0" is a field
+        comment = "#" if is_python(n) else None  # in JS, "#count = 0" is a field
         for ln in lines_outside(by_file.get(n.file_path, set()), [(a, b)], members):
             text = snap.line(n.file_path, ln).strip()
             if text and not (comment and text.startswith(comment)):
@@ -785,7 +832,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
 
     findings: list[Finding] = []
     looked_up = (".py", *ctx.names.ts.extensions)
-    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if ctx.bix.symbols[sid].file_path.endswith(looked_up)])
+    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if as_written(ctx.bix.symbols[sid]).endswith(looked_up)])
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
@@ -793,7 +840,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         if _inherited_in_head(ctx, bn):
             continue
         in_go = bn.file_path.endswith(".go") and "#" not in qual_of(sid)  # with one it has no name of its own that others could write
-        if class_id_of(bn) in ctx.removed_ids and not (in_go and type_stays(ctx, bn)):
+        if class_id_of(bn) in ctx.removed_ids and sid not in left and not (in_go and type_stays(ctx, bn)):
             continue  # its class is gone too: a use of the class has its own finding, and its bare name is someone else's
         lost_where: set[str] = set()  # in Go: "" for every build
         new_id = ctx.moved.get(sid) or ctx.renamed.get(sid)
@@ -801,7 +848,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         said: dict[tuple[str, int], set[Verdict]] = defaultdict(set)
         for u in left.get(sid, []):
             said[u.path, u.line].add(u.verdict)
-        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and at[0].endswith(".py")}
+        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and ctx.head.is_python(at[0])}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
         names_it = _Names(ctx, bn, said if sid in left else None)
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
@@ -847,7 +894,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 lost_where.add(where)
             elif _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
                 continue
-            if conf == 0.95 and not hpath.endswith((".py", ".go")) and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
+            if conf == 0.95 and not (hpath.endswith(".go") or ctx.head.is_python(hpath)) and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
                 continue  # Python and Go have been asked by their own rules: a use can lead to what moved and no longer compile
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
@@ -917,21 +964,27 @@ class _Names:
     def __init__(self, ctx: Context, gone: Node, said: Mapping[tuple[str, int], set[Verdict]] | None) -> None:
         self._ctx, self._gone, self._said = ctx, gone, said
         self._does: dict[str, dict[int, set[Does]] | None] = {}
+        self._takes: dict[str, bool] = {}
 
     def at(self, path: str, line: int) -> bool:
-        if path.endswith(".py"):
+        if self._ctx.head.is_python(path):
             module = self._ctx.names.module(path)
             if self._said is None or module is None:
                 return True  # not looked for, or a file that cannot be parsed
+            if path not in self._takes:
+                self._takes[path] = self._ctx.names.surely_takes(path, self._gone.file_path)
+            if not self._takes[path]:
+                return False  # the build links an import to the file beside it, and it can be a library's
             there = self._said.get((path, line), set())  # what is loaded, read behind a dot or imported there, and no name that is set
             looked_up = there - {"unseen"} if class_id_of(self._gone) is not None else there
             return bool(looked_up) or line in module.said_otherwise(self._gone.name)
+        written = with_ending(path, self._ctx.head.language(path))
         if path not in self._does:
-            self._does[path] = does(path, "\n".join(self._ctx.head.lines(path)), self._gone.name)
+            self._does[path] = does(written, "\n".join(self._ctx.head.lines(path)), self._gone.name)
         if (lines := self._does[path]) is None or line not in lines:
             return True
         a_variable = {Does.BOUND, Does.NOTED}
-        if self._gone.kind == NodeKind.METHOD and language_of(path) in ONLY_BEHIND:
+        if self._gone.kind == NodeKind.METHOD and language_of(written) in ONLY_BEHIND:
             a_variable.add(Does.READ)
         return not lines[line] <= a_variable
 
@@ -955,7 +1008,7 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if not hpath:
             continue
         lines = ctx.head.lines(hpath)
-        for i in code_uses(lines, name, python=hpath.endswith(".py")):
+        for i in code_uses(lines, name, python=ctx.head.is_python(hpath)):
             if (hpath, i) in seen:
                 continue
             out.append(Evidence(hpath, i, f"still uses `{name}`", lines[i - 1].strip()[:160], "RIGHT",
@@ -1073,11 +1126,11 @@ def _place(e: Edge) -> tuple[int, int] | None:
 
 
 def _reached(edges: list[Edge], line_now: Callable[[int], int | None]) -> dict[tuple[int, int], set[str]]:
-    """The place of each call -> the definitions that it reaches. A link by an equal name alone (``global_fuzzy``) says nothing."""
+    """The place of each call -> the definitions that it reaches (not :func:`by_name_alone`)."""
     out: dict[tuple[int, int], set[str]] = defaultdict(set)
     for e in edges:
         at = _place(e)
-        if e.type != EdgeType.CALLS or at is None or (e.metadata or {}).get("resolution_tier") == "global_fuzzy":
+        if e.type != EdgeType.CALLS or at is None or by_name_alone(e):
             continue
         if (line := line_now(at[0])) is not None:
             out[line, at[1]].add(e.target_id)
@@ -1089,7 +1142,7 @@ def _handed_over(ctx: Context) -> Iterator[tuple[Edge, str]]:
     elsewhere, or a method went from a class whose base has one of that name."""
     for sid, edges in ctx.hix.outgoing.items():
         before = ctx.bix.outgoing.get(sid, [])
-        if not ctx.hix.file_of(sid).endswith(".py") or [e.target_id for e in before] == [e.target_id for e in edges]:
+        if not ctx.head.is_python(ctx.hix.file_of(sid)) or [e.target_id for e in before] == [e.target_id for e in edges]:
             continue
         was = _reached(before, partial(_line_now, ctx.diff, ctx.bix.file_of(sid)))
         now = _reached(edges, lambda line: line)
@@ -1138,7 +1191,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
     for sid in sig_changed:
         candidates[sid].extend(ix.callers(sid))
     for path in ctx.added_by_file:
-        if not path.endswith(".py") or not (touched := _touched_calls(ctx, path)):
+        if not ctx.head.is_python(path) or not (touched := _touched_calls(ctx, path)):
             continue
         for sid in (*(n.id for n in ix.by_file.get(path, [])), f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"):
             for e in ix.outgoing.get(sid, []):
@@ -1163,8 +1216,8 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         for e in edges:
             said = e.metadata or {}
             line, path, at = said.get("call_line"), ix.file_of(e.source_id), _place(e)
-            if not line or not path.endswith(".py") or at is None:
-                continue  # nothing is written there that calls it (a route that a test client asks for)
+            if not line or not ix.snap.is_python(path) or at is None or by_name_alone(e):
+                continue  # nothing is written there that calls it (a route that a test client asks for), or not for certain
             if (path, at) in seen:
                 continue
             seen.add((path, at))
@@ -1324,7 +1377,7 @@ def check_public_api(ctx: Context) -> list[Finding]:
         hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
         if not (ctx.bix.is_public(bn) or ctx.hix.is_public(hn)) or (hn.parameters or "") == (bn.parameters or ""):
             continue
-        if not hn.file_path.endswith(".py") or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+        if not is_python(hn) or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
             continue
         old, new = Signature.parse(bn.parameters), Signature.parse(hn.parameters)
         if old is None or new is None:
@@ -1366,7 +1419,7 @@ def check_override_drift(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     for sid in sorted(ctx.modified_ids):
         hn, bn = ix.symbols[sid], bix.symbols[sid]
-        if hn.kind != NodeKind.METHOD or not hn.file_path.endswith(".py") or hn.name.startswith("__"):
+        if hn.kind != NodeKind.METHOD or not is_python(hn) or hn.name.startswith("__"):
             continue
         if (hn.parameters or "") == (bn.parameters or ""):
             continue

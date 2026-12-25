@@ -21,7 +21,8 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.review import backend, folder_tools
+from code_intel.review import backend, folder_tools, graph_tools
+from code_intel.review.engine import review
 from code_intel.review.scratch import LOCK
 
 needs_codex = pytest.mark.program("codex")
@@ -261,6 +262,37 @@ def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp
     for call in (backend.codex_complete, backend.codex_review_complete(_head(folder))):
         scripted, *said = catcher.outputs(call, asks)
         assert ('"text": "1"' in scripted or "unsupported" in scripted) and len(said) == len(patches) and len(set(said)) == 1
+
+
+@needs_codex
+def test_the_model_is_asked_when_the_graph_tools_are_up_and_not_without_them(catcher, folder, git_repo, monkeypatch):
+    repo = git_repo("shop")
+    repo.write("cart.py", "def total(items):\n    return sum(items)\n\n\ndef checkout(cart):\n    return total(cart)\n")
+    repo.commit("a cart")
+    repo.write("cart.py", "def total(items):\n    return sum(items) + 1\n\n\ndef checkout(cart):\n    return total(cart)\n")
+    repo.commit("another total")
+    with graph_tools.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path) as tools:
+        settings = dict(one.split("=", 1) for one in tools.overrides(1))
+        key = f"mcp_servers.{graph_tools.SERVER}"
+        relay = shlex.join([json.loads(settings[f"{key}.command"]), *json.loads(settings[f"{key}.args"])])
+        ask = {"type": "function_call", "id": "c", "call_id": "c", "name": "callers", "namespace": f"mcp__{graph_tools.SERVER}"}
+        call = backend.codex_review_complete(_head(folder), graph_tools=tools)
+
+        def start(command: str) -> None:
+            changed = settings | {f"{key}.command": '"/bin/sh"', f"{key}.args": json.dumps(["-c", command])}
+            monkeypatch.setattr(tools, "overrides", lambda _draw: [f"{name}={value}" for name, value in changed.items()])
+
+        start(f"sleep 2; exec {relay}")  # as on a busy machine
+        done = {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]}
+        catcher.replies = [_stream(ask | {"arguments": json.dumps({"symbol": "total"})}), _stream(done)]
+        assert call(QUESTION, MODEL) == "{}"
+        [said] = [i["output"] for i in json.loads(catcher.bodies[-1])["input"] if i["type"] == "function_call_output"]
+        assert "checkout" in json.dumps(said)
+        catcher.bodies.clear()
+        start("exit 1")
+        with pytest.raises(RuntimeError, match=graph_tools.SERVER):
+            call(QUESTION, MODEL)
+        assert not catcher.bodies
 
 
 @needs_codex

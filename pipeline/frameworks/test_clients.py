@@ -45,6 +45,7 @@ from pipeline.frameworks import pyast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import PyIndex, py_index
 from pipeline.frameworks.route_match import ANY, Route, RouteTable, path_parts
+from pipeline.languages.of_file import is_python
 
 TIER = "test_client"
 _VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
@@ -90,7 +91,7 @@ def _routes(graph: KnowledgeGraph) -> list[_Route]:
     out = []
     for edge in graph.get_edges(EdgeType.ROUTES_TO):
         ep, handler = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
-        if ep is None or handler is None or ep.kind != NodeKind.ENDPOINT or not handler.file_path.endswith(".py"):
+        if ep is None or handler is None or ep.kind != NodeKind.ENDPOINT or not is_python(handler):
             continue
         method, _, path = ep.id.removeprefix("endpoint:").partition(":")
         if method != "WS":

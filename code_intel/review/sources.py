@@ -15,8 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
+from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
-from pipeline.repo_files import LookedFor
+from pipeline.languages.of_file import LANGUAGE
+from pipeline.repo_files import RepoReads
 from pipeline.scan import read_file
 
 WORKTREE = "WORKTREE"
@@ -89,7 +91,7 @@ class Snapshot:
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
     copied: Path | None = None  # for WORKTREE: the repository, where the root is a copy, since the user hides changes from git
     hidden: frozenset[str] = frozenset()  # ... in these files
-    asked: LookedFor = field(default_factory=LookedFor, repr=False)  # the files besides its source that decided links
+    asked: RepoReads = field(default_factory=RepoReads, repr=False)  # the files besides its source that decided links
     languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
@@ -99,6 +101,14 @@ class Snapshot:
         if rel_path not in self._lines:
             self._lines[rel_path] = self.source(rel_path).decode("utf-8", errors="replace").splitlines()
         return self._lines[rel_path]
+
+    def language(self, path: str | None) -> str | None:
+        """What a file of this side without an ending is written in, as the build read its first line."""
+        node = self.graph.get_node(f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}") if path else None
+        return (node.metadata or {}).get(LANGUAGE) if node is not None else None
+
+    def is_python(self, path: str | None) -> bool:
+        return path is not None and (path.endswith(".py") or self.language(path) == "python")
 
     @property
     def home(self) -> Path:
@@ -185,17 +195,22 @@ class _Blobs:
 
 def read_blob(repo: Path, sha: str, rel_path: str) -> bytes | None:
     """*rel_path*'s bytes at commit *sha*: None only when git says it is absent there or not a file. A reader that
-    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git show`` reads it."""
-    if "\n" in rel_path:  # the batch protocol is line-based
-        return None
-    for _ in range(2):
+    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git cat-file blob`` reads it."""
+    for _ in range(2 if "\n" not in rel_path else 0):  # the batch protocol is line-based
         reader = _reader(repo, sha)
         try:
             return reader.read(rel_path)
         except (OSError, ValueError):
             _drop(repo, sha, reader)
-    res = subprocess.run(["git", "show", f"{sha}:{rel_path}"], cwd=repo, capture_output=True, timeout=60, check=False)
+    res = subprocess.run(["git", "cat-file", "blob", f"{sha}:{rel_path}"], cwd=repo, capture_output=True, timeout=60, check=False)
     return res.stdout if res.returncode == 0 else None
+
+
+def read_text(repo: Path, sha: str, rel_path: str) -> str | None:
+    """:func:`read_blob` as text, with each line end as a newline and what is no UTF-8 replaced, as :func:`code_intel.review.snapshot.git` gives
+    its output."""
+    data = read_blob(repo, sha, rel_path)
+    return None if data is None else data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _reader(repo: Path, sha: str) -> _Blobs:

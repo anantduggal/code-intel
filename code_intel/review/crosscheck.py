@@ -41,8 +41,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
-from code_intel.review.snapshot import WORKTREE, git, working_files
-from code_intel.review.sources import read_listed
+from code_intel.review.replies import plain_escapes
+from code_intel.review.snapshot import WORKTREE, working_files
+from code_intel.review.sources import read_listed, read_text
 from code_intel.review.whole import about, room
 
 if TYPE_CHECKING:
@@ -409,12 +410,10 @@ def _excluded(view: CallerView | None, reachable: str, proof: str) -> str:
 def _excerpt(repo: Path, sha: str, path: str, line: int | None, files: frozenset[str]) -> str:
     """Numbered lines of *path* at *sha* around *line* (the file's start when there is no line). *files*: the working
     tree's, for that side."""
-    try:
-        text = (
-            (read_listed(repo, path, files) or b"").decode(errors="replace") if sha == WORKTREE else str(git(repo, "show", f"{sha}:{path}"))
-        )
-    except RuntimeError:
-        return ""
+    if sha == WORKTREE:
+        text = (read_listed(repo, path, files) or b"").decode(errors="replace")
+    else:
+        text = read_text(repo, sha, path) or ""
     lines = text.splitlines()
     at = max(1, line or 1)
     lo, hi = max(1, at - RADIUS), min(len(lines), at + RADIUS)
@@ -422,7 +421,7 @@ def _excerpt(repo: Path, sha: str, path: str, line: int | None, files: frozenset
 
 
 def _verdicts(answer: str) -> dict[int, Verdict]:
-    m = re.search(r"\{.*\}", answer or "", re.DOTALL)
+    m = re.search(r"\{.*\}", plain_escapes(answer), re.DOTALL)
     try:
         rows = json.loads(m.group(0)).get("verdicts", []) if m else []
     except (json.JSONDecodeError, AttributeError):

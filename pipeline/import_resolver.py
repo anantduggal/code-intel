@@ -7,6 +7,7 @@ ExternalModule placeholder nodes for third-party/stdlib imports.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import sys
@@ -22,10 +23,11 @@ from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.languages.of_file import is_python
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
-from pipeline.py_imports import OWN_IMPORTS, ImportChoice, import_bindings
+from pipeline.py_imports import OWN_IMPORTS, ImportChoice, PyImport, import_bindings, records
 from pipeline.scan import leads_out
 from pipeline.source import read_source, written_at
 from pipeline.symbol_table import SymbolTable
@@ -129,7 +131,7 @@ def resolve_imports(
     sources: dict[str, set[str]] = {}
     cache_hits = 0
     for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
@@ -549,8 +551,10 @@ class ModuleFiles:
         self._folders = _python_folders(self.files)
         self._holders = _package_holders(self.files)
         self._repo_path = repo_path
+        self._graph = graph
         files = (n for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
         self.with_stars = {n.file_path for n in files if any(rec.get("is_star") for rec in (n.metadata or {}).get("py_imports") or ())}
+        self.is_a_package = functools.cache(self._names_as_a_package)
 
     def may_be_taken_over(self, node: Node) -> bool:
         """Whether a star import stands after a constant of its module: it may bind the name to something else."""
@@ -569,6 +573,40 @@ class ModuleFiles:
         if own and not self._within_a_root(own, module, importing_file):
             return [own], True
         return self._installed(module, importing_file, name)
+
+    def beside(self, importing_file: str, module: str) -> str | None:
+        """The file that has the name of the absolute *module* in the importing file's own folder."""
+        folder = importing_file.rpartition("/")[0].replace("/", ".")
+        return self.files.get(f"{folder}.{module}") if folder else None
+
+    @functools.cached_property
+    def _imports(self) -> list[tuple[str, PyImport]]:
+        return [(path, rec) for path, found in self.imports_of.items() for rec in found]
+
+    @functools.cached_property
+    def imports_of(self) -> dict[str, list[PyImport]]:
+        return {n.file_path: found for n in self._graph.iter_nodes() if n.kind == NodeKind.FILE and (found := records(n))}
+
+    def takes_through(self, folder: str, path: str) -> bool:
+        """The file at *path* has the *folder* in the name of what it takes, or takes something relative to it."""
+        return any(self._goes_through(folder, path, rec) for rec in self.imports_of.get(path, ()))
+
+    def _names_as_a_package(self, folder: str) -> bool:
+        """Some import of the project has the *folder* (``src``, ``services.api``) in the name of what it takes, or is relative to it."""
+        return any(self._goes_through(folder, path, rec) for path, rec in self._imports)
+
+    def _goes_through(self, folder: str, importing_file: str, rec: PyImport) -> bool:
+        """What it takes stands in the *folder*: ``import click`` in ``examples/click/app.py`` has only the word."""
+        module = rec.get("module_path", "")
+        names = [module, *(f"{module}.{n[0]}".lstrip(".") for n in rec.get("names", ()))]
+        if dots := rec.get("dot_count", 0):
+            around = ".".join(importing_file.split("/")[:-dots])  # the package that the dots stand for
+            inside = [f"{around}.{name}" for name in names] if f"{folder}.".startswith(f"{around}.") else []
+            return any(name.startswith(f"{folder}.") for name in inside)
+        parts = folder.split(".")
+        ends = [f"{'.'.join(parts[n:])}." for n in range(len(parts))]  # any folder above it can be the one that Python looks in
+        inside = [f"{folder}.{name.removeprefix(end).partition('.')[0]}" for name in names for end in ends if name.startswith(end)]
+        return any(name in self.files or name in self._folders for name in inside)
 
     def name_by_name(self, imp: RawImport) -> list[RawImport]:
         """The import as it is; of names from a package that is only folders, one import for each: they may lie in different
@@ -778,7 +816,7 @@ def loaders(graph: KnowledgeGraph, files: Collection[str] | None = None) -> dict
     found: dict[str, str] = {}
     for edge in graph.get_edges(EdgeType.IMPORTS):
         reader, module = edge.source_id.rsplit(":", 2)[0], graph.get_node(edge.target_id)
-        if module is None or not module.file_path.endswith(".py") or (files is not None and reader not in files):
+        if module is None or not is_python(module) or (files is not None and reader not in files):
             continue
         folder = module.file_path.rpartition("/")[0]
         above = [f"{folder}/__init__.py"] if folder else []

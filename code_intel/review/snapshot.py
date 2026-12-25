@@ -12,11 +12,13 @@ has no folder: its lines are read from git, unless git writes a file otherwise t
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -24,23 +26,23 @@ import tarfile
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
 
-from code_intel.freshness.revisions import LinkedState, make_state_dir
+from code_intel.freshness.revisions import STATE_DIR, LinkedState, make_state_dir
 from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
-from code_intel.review.scratch import ScratchDir, stop_waits
+from code_intel.review.scratch import STALE_AFTER_S, ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline import checker
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
-from pipeline.repo_files import LookedFor, noted, noting_reads
+from pipeline.repo_files import RepoReads, noted, noting_reads
 from pipeline.scan import leads_out
 
 if TYPE_CHECKING:
@@ -58,6 +60,7 @@ _CACHE_VERSION = "review-snapshot-1"
 PLAIN_GIT = {
     "diff": ("--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
              "--inter-hunk-context=0", "--submodule=short", "--diff-algorithm=default"),
+    "blame": ("--no-textconv",),
     "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name", "--no-recurse-submodules"),
 }
 #: The same for a setting that has no option: with this one, git writes a blank line of the context without its sign.
@@ -314,8 +317,43 @@ def _code_version() -> str:
     return h.hexdigest()[:12]
 
 
-#: A graph, and what its build asked for besides source files (:class:`pipeline.repo_files.RepoReads`, ``links``).
-_Built = tuple[KnowledgeGraph, LookedFor]
+#: So many graphs the folder of a project keeps, those that were used last, whatever version of code-intel wrote them. A review uses two, so these
+#: are the last three reviews, or a base with five heads. One that is gone is built from the nearest that is there, for a sixth of a whole
+#: build (this project: 5 s and 31), and each takes 30 MB here and 280 in a large project.
+KEPT_GRAPHS = 6
+_KEPT_GRAPH = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{12}\.pickle")
+_OLD_WRITER = re.compile(r"tmp[a-z0-9_]{8}")  # the folder of a writer before it had the lock of a :class:`ScratchDir`
+
+
+def review_cache(repo: Path) -> Path:
+    """The folder in a project that its reviews keep graphs in. This one has a limit; one that a caller names is the caller's."""
+    return repo / STATE_DIR / "review-cache"
+
+
+def _has_a_limit(repo: Path, cache: Path) -> bool:
+    """Whether it is that folder itself: where a link leads, nothing may change, not even the time of a file."""
+    return cache.resolve() == review_cache(repo.resolve())
+
+
+def _end_old_graphs(cache: Path, used: Set[str]) -> None:
+    """Delete all graphs but the :data:`KEPT_GRAPHS` used last and the ``used`` ones, and what killed writers left. Nothing else."""
+    try:
+        with os.scandir(cache) as entries:
+            there = [(e.stat(follow_symlinks=False).st_mtime, e) for e in entries]
+        graphs = [e for _at, e in sorted(there, key=lambda each: -each[0]) if _KEPT_GRAPH.fullmatch(e.name) and e.is_file(follow_symlinks=False)]
+        for old in graphs[KEPT_GRAPHS:]:
+            if old.name not in used:
+                os.unlink(old)
+        for at, left in there:
+            day_old = _OLD_WRITER.fullmatch(left.name) and at < time.time() - STALE_AFTER_S[False]
+            if day_old and left.is_dir(follow_symlinks=False) and {*os.listdir(left)} <= {"graph"}:
+                shutil.rmtree(left)
+    except OSError as exc:  # another review did it in this moment, or the folder can only be read
+        logger.info("review cache not cleared (%s)", exc)
+
+
+#: A graph, and what its build asked for besides source files (:class:`pipeline.repo_files.RepoReads`).
+_Built = tuple[KnowledgeGraph, RepoReads]
 
 
 class _Kept(NamedTuple):
@@ -323,7 +361,7 @@ class _Kept(NamedTuple):
     a line of it can only be read from the folder. ``languages``: see :func:`parsed_languages`."""
 
     graph: KnowledgeGraph
-    asked: dict[str, list[str]]
+    asked: dict[str, dict[str, list[str]]]
     files: list[str] | None
     languages: list[str]
 
@@ -332,7 +370,7 @@ class _Kept(NamedTuple):
 class _Seed:
     sha: str
     graph: KnowledgeGraph
-    asked: LookedFor
+    asked: RepoReads
 
 
 class Side(NamedTuple):
@@ -341,8 +379,9 @@ class Side(NamedTuple):
     graph: KnowledgeGraph
     files: list[str]
     seconds: float
-    asked: dict[str, list[str]]
+    asked: dict[str, dict[str, list[str]]]
     languages: list[str] | None = None
+    kept_as: str = ""  # the name of its file in the cache
 
 
 class SnapshotBuilder:
@@ -353,6 +392,7 @@ class SnapshotBuilder:
         self.cache_dir = cache_dir
         self.log = log
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
+        self._used: set[str] = set()  # graphs in the cache
         self._version = _code_version()
 
     def close(self) -> None:
@@ -375,11 +415,17 @@ class SnapshotBuilder:
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
         side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
+        self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
+
+    def _end_old_graphs(self, *sides: Side) -> None:
+        self._used |= {side.kept_as for side in sides}
+        if self.cache_dir is not None and _has_a_limit(self.repo, self.cache_dir):
+            _end_old_graphs(self.cache_dir, self._used)
 
     def _snapshot(self, ref: str, sha: str, side: Side) -> Snapshot:
         languages = frozenset(side.languages) if side.languages is not None else None
-        return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=LookedFor.from_json(side.asked),
+        return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=RepoReads.from_json(side.asked),
                         languages=languages)
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
@@ -405,6 +451,7 @@ class SnapshotBuilder:
                         proc.kill()
                         proc.wait()
             raise
+        self._end_old_graphs(before, after)
         return (self._snapshot(base, shas[0], before), self._snapshot(head, shas[1], after),
                 {"base_graph_s": before.seconds, "head_graph_s": after.seconds, "graphs_at_once": 1})
 
@@ -456,12 +503,12 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
     then) and the seconds that took. A module function, so a worker process can run it for one side of a review."""
     t = time.perf_counter()
     path = cache_dir / f"{tree_id(repo, sha)}-{version}.pickle" if cache_dir is not None else None
-    kept, held = _load(path) if path is not None else None, _held(repo, sha)
+    kept, held = _load(path, repo) if path is not None else None, _held(repo, sha)
     if kept is not None:
         log(f"Review graph cache hit for {sha[:12]}")
         if kept.files is not None:
             there = set(kept.files)  # the cache lies in the repository, which may bring one of its own: nothing but what git holds
-            return Side(kept.graph, [f for f in held if f in there], round(time.perf_counter() - t, 3), kept.asked, kept.languages)
+            return Side(kept.graph, [f for f in held if f in there], round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
     written: dict[str, str] = {}
     if not root.exists():
         root.mkdir(parents=True)
@@ -474,15 +521,20 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
         if path is not None and not graph.unanswered:  # else the next review asks again
             _keep(kept, path)
-    return Side(kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages)
+    return Side(kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
 
 
-def _load(path: Path) -> _Kept | None:
+def _load(path: Path, repo: Path) -> _Kept | None:
     try:
         with path.open("rb") as f:
             kept = _Kept(*GraphReader(f).load())
-        LookedFor.from_json(kept.asked), frozenset(kept.files or ()), frozenset(kept.languages)  # one of another form ends here
-        if isinstance(kept.graph, KnowledgeGraph):
+        # one of another form ends here; notes that do not come back as they are would say that nothing was asked for
+        as_we_write_them = RepoReads.from_json(kept.asked).to_json() == kept.asked
+        frozenset(kept.files or ()), frozenset(kept.languages)
+        if isinstance(kept.graph, KnowledgeGraph) and as_we_write_them:
+            if _has_a_limit(repo, path.parent):
+                with contextlib.suppress(OSError):  # a folder that can only be read
+                    os.utime(path)  # by which the graphs used last are known
             return kept
     except FileNotFoundError:
         return None
@@ -512,8 +564,8 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
     cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
     if cached:
         for commit, tree in _ancestors(repo, sha):
-            if tree in cached and (kept := _load(cached.pop(tree))) is not None:
-                return _Seed(commit, kept.graph, LookedFor.from_json(kept.asked))
+            if tree in cached and (kept := _load(cached.pop(tree), repo)) is not None:
+                return _Seed(commit, kept.graph, RepoReads.from_json(kept.asked))
     return None
 
 
@@ -529,12 +581,12 @@ def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | No
         result = update(repo, seed.sha, sha, seed.graph, seed.asked, root, files, log)
         if isinstance(result, KnowledgeGraph):
             log(f"Review graph refreshed from {seed.sha[:12]} to {sha[:12]}")
-            return result, noted().links.merge(seed.asked)
+            return result, noted().notes().merge(seed.asked)
         reason = result.reason
     message = f"Full review build for {sha[:12]} ({reason})"
     logger.info(message)
     log(message)
-    return build_graph(root, files, log), noted().links
+    return build_graph(root, files, log), noted().notes()
 
 
 def _keep(kept: _Kept, path: Path) -> None:
@@ -542,11 +594,14 @@ def _keep(kept: _Kept, path: Path) -> None:
         make_state_dir(path.parent.parent)
         path.parent.mkdir(exist_ok=True)
         # Concurrent PRs can share a base. Never share a half-written temporary file.
-        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
-            tmp = Path(folder) / "graph"
+        scratch = ScratchDir.create(path.parent)  # which first removes those of writers that were killed
+        try:
+            tmp = scratch.path / "graph"
             with tmp.open("wb") as f:
                 pickle.dump(tuple(kept), f, protocol=5)
             tmp.replace(path)
+        finally:
+            scratch.remove()
     except LinkedState as exc:
         logger.warning("The review's graph is not kept for the next review: %s", exc)
     except OSError as exc:

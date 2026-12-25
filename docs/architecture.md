@@ -8,7 +8,7 @@ flowchart LR
     resolve --> sem["entry points, heritage,<br/>types, API calls"]
     sem --> global["communities, processes,<br/>dead code, coupling"]
   end
-  global --> store[("graph.db (SQLite)<br/>+ graph.pickle")]
+  global --> store[("graph.db (SQLite)")]
   global --> idx[("BM25, symbol and<br/>literal indexes")]
   store --> mcp["MCP server<br/>(stdio / HTTP)"]
   idx --> mcp
@@ -48,16 +48,17 @@ maps, the most-called symbols and dead code, generated from the current source.
    files; call resolution binds each call to a definition at a recorded tier, or leaves it out.
 3. **Whole-graph stages.** Entry points, heritage, types, communities (Leiden), processes, dead code (several
    passes from alive roots) and git co-change coupling.
-4. **Persist.** Write the graph to SQLite, pickle the in-memory graph for incremental builds and `code-intel docs`, write the
-   search indexes and the manifest.
+4. **Persist.** Write the graph to SQLite, the search indexes and the manifest. An update reads the graph from there and changes
+   the rows that differ.
 
 ## Incremental builds
 
 The manifest records each file's hash and the commit built. An incremental build:
 1. diffs the tree against the manifest;
 2. removes the changed files' nodes and edges;
-3. re-parses those files plus the files that import or call what changed;
+3. re-parses those files plus the files that import or call what changed (of a language other than Python, TypeScript and
+   JavaScript: all of its files);
 4. re-runs the whole-graph stages (communities, processes, dead code) after every change of a source file.
 
-It falls back to a full build when the change is too large, when a file that decides links changed (`pyproject.toml`,
-`tsconfig.json`, `go.mod`, ...), or when the manifest does not match.
+It falls back to a full build when the change is too large, when a file that decides links changed (a `pyproject.toml`
+that installs the project in another way), or when the manifest does not match.

@@ -13,6 +13,12 @@ def is_nested_def(node_id: str, kind: str) -> bool:
     return "." in node_id.rsplit(":", 2)[1]
 
 
+def is_unnamed(node_id: str, name: str) -> bool:
+    """A function without a name, ``app.get("/x", (c) => ...)``. Its id has the turn among such calls, ``app.get#1``; its name is that call as
+    it is written, and nothing else in the code can say it."""
+    return node_id.endswith(f":{NodeKind.FUNCTION}") and name not in node_id
+
+
 class Sealed(type):
     """The class of a class that a stored graph may hold objects of. A pickle can also give a state to the class itself, and
     that would stay in the process; it asks for ``__setstate__`` first, which objects of these classes do not have."""

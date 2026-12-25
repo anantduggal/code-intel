@@ -329,7 +329,7 @@ def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache:
     if cache and cached.exists():
         return load_flags(cached, tool)
     if tool in CODE_INTEL_TOOLS:
-        # one folder per build: `code-intel build` writes graph.pickle, the manifest and BM25 files NEXT TO the DB,
+        # one folder per build: `code-intel build` writes the graph, the manifest and BM25 files NEXT TO the DB,
         # so two builds sharing work/db/ raced on graph.pickle.tmp (a planted build died that way at 02:10)
         db = WORK / "db" / f"{tag}.{tool}" / "graph.db"
         log = WORK / "logs" / f"{tag}.{tool}.build.log"

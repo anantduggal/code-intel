@@ -23,7 +23,7 @@ from typing import Any
 from code_intel.constants import NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import places_of
-from code_intel.models import is_nested_def
+from code_intel.models import is_nested_def, is_unnamed
 
 #: Kinds a person means when they type a symbol name (not processes, communities, folders or flags).
 SYMBOL_KINDS: tuple[str, ...] = (
@@ -100,9 +100,9 @@ class Resolution:
 
 
 def qualified_name(node_id: str, file_path: str | None, name: str) -> str:
-    """The middle part of a ``path:qualified:Kind`` id, or ``name`` when the id has another shape."""
+    """The middle part of a ``path:qualified:Kind`` id, or ``name`` when the id has another shape or does not hold it."""
     left, _, kind = node_id.rpartition(":")
-    if kind in _KINDS and file_path and left.startswith(file_path + ":"):
+    if kind in _KINDS and file_path and left.startswith(file_path + ":") and not is_unnamed(node_id, name):
         return left[len(file_path) + 1 :] or name
     return name
 

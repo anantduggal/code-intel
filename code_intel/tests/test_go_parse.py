@@ -210,3 +210,28 @@ def test_what_is_left_out_changes_nothing_that_is_declared(own: bool) -> None:
 def test_a_file_that_cannot_be_read_so_is_read_whole() -> None:
     source = b"package p\n\nfunc F() {\n\tv := new(1)\n\t_ = v\n}\n\nfunc G( {\n"
     assert b"v := " in (declarations(Grammar(SPEC), source, own=True).root_node.text or b"")
+
+
+#: Text that ends a body, or a file, somewhere else than it seems.
+ENDS = {
+    "a string with a brace on a line of its own": ("func f() {\n\ts := `\n}\n`\n\tuse(s)\n}\n", ["\ts := `\n}\n`\n\tuse(s)\n"]),
+    "a comment with one": ("func f() {\n\t/*\n}\n*/\n\tuse()\n}\n", ["\t/*\n}\n*/\n\tuse()\n"]),
+    "a quote in a rune": ("func f() {\n\tuse('\"', '`', '\\'')\n}\nfunc g() {\n\tuse()\n}\n", ["\tuse('\"', '`', '\\'')\n", "\tuse()\n"]),
+    "a function in a string": ("var s = `\nfunc f() {\n\tuse()\n}\n`\nfunc g() {\n\tuse()\n}\n", ["\tuse()\n"]),
+    "a long signature": ("func f(\n\ta int,\n) {\n\tuse(a)\n}\n", ["\tuse(a)\n"]),
+    "nothing in it": ("func f() {\n}\nfunc g() {\n\n}\nfunc h() {\n\tuse()\n}\n", ["\n", "\tuse()\n"]),
+    "no line end after the last brace": ("func f() {\n\tuse()\n}", ["\tuse()\n"]),
+    "one that never ends": ("func f() {\n\tuse()\n", []),
+}
+
+
+@pytest.mark.parametrize(("text", "bodies"), ENDS.values(), ids=ENDS)
+def test_a_body_ends_where_its_function_does(text: str, bodies: list[str]) -> None:
+    found = [m["block"].decode() for m in go_parse._MAY_GO.finditer(f"package shop\n{text}".encode()) if m["block"]]
+    assert found == bodies
+
+
+def test_what_stands_behind_the_last_function_is_passed_over_once() -> None:
+    """A search that starts again at each letter of it would take hours for this file."""
+    source = b"package shop\nfunc f() {\n\tuse()\n}\n" + b"var x = 1 // the same again\n" * 40_000
+    assert [m["block"] for m in go_parse._MAY_GO.finditer(source) if m["block"]] == [b"\tuse()\n"]

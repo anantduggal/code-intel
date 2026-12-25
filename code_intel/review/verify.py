@@ -33,10 +33,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from code_intel.review.checks import REF_EDGES, Context, Index, is_test_path, qual_of, span
+from code_intel.review.checks import REACHES, Context, Index, is_test_path, qual_of, span
 from code_intel.review.model import ISSUES_SCHEMA, Report
 from code_intel.review.model import SCHEMA as REVIEW_SCHEMA
 from code_intel.review.reach import CALLEE_HOPS, CALLER_HOPS, changed_symbols, walk
+from code_intel.review.replies import plain_escapes
 
 SCHEMA = "code-intel.verify/1"
 NEAR_LINES = 3  # a model often cites the line before or after the one it means
@@ -74,7 +75,7 @@ class Claim:
 
 def load_findings(text: str) -> list[dict[str, Any]]:
     """Read the review's issues when present. Other reviewers retain their usual list precedence."""
-    data = json.loads(text)
+    data = json.loads(plain_escapes(text))
     if isinstance(data, dict):
         issues = data.get("issues")
         if data.get("schema") in (ISSUES_SCHEMA, REVIEW_SCHEMA) and isinstance(issues, list) and issues:
@@ -206,7 +207,9 @@ class Verifier:
             return ""
         line = c.line
         blocks = [b for b in _blocks(removed) if min(abs(ln - line) for ln in b) <= NEAR_LINES]
-        words = {w for b in blocks for w in code_names([self.ctx.base.line(c.path, ln) for ln in b], python=c.path.endswith(".py"))}
+        words = {
+            w for b in blocks for w in code_names([self.ctx.base.line(c.path, ln) for ln in b], python=self.ctx.base.is_python(c.path))
+        }
         named = sorted(w for w in words if re.search(rf"(?<![\w$]){re.escape(w)}(?![\w$])", c.text))
         if not named:
             return ""
@@ -285,7 +288,7 @@ class Verifier:
         node = ix.symbols.get(sid)
         if node is None:
             return False
-        if any(e.target_id in self.changed for e in ix.outgoing.get(sid, []) if e.type in REF_EDGES):
+        if any(e.target_id in self.changed for e in ix.uses(sid) if e.type in REACHES):
             return True
         a, b = span(node)
         snap = self.ctx.head if ix is self.ctx.hix else self.ctx.base

@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code_intel.advanced.budget import estimate_tokens
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import RUNS, EdgeType, NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import Context, Index, entry_point, is_test_path, qual_of, span
 from code_intel.review.cited import sides
@@ -58,6 +58,7 @@ from code_intel.review.linemap import Diff, FileDiff, git_diff
 from code_intel.review.model import Report
 from code_intel.review.package_contracts import Packages, called
 from code_intel.review.py_names import defers_annotations
+from pipeline.languages.of_file import is_python_text
 
 if TYPE_CHECKING:
     from code_intel.review.peers import Peers
@@ -269,7 +270,7 @@ def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
 
 def _not_reviewed(fd: FileDiff, new: Reader) -> str:
     path = fd.new_path or fd.old_path or ""
-    if not path.endswith(".py"):
+    if not is_python_text(path, "\n".join(new(fd.new_path)[:1]) if fd.new_path else ""):
         return "not a Python file"
     if is_test_path(path):
         return "a test file: its tests are items of the units they reach"
@@ -829,11 +830,11 @@ def _take(budget: list[int], unit: ReviewUnit, kind: str, found: list[dict[str, 
 
 
 def _links(ctx: Context, sid: str, ids: set[str]) -> list[tuple[str, str]]:
-    """(unit id, how) per other unit one CALLS edge away, at the head or the base."""
+    """(unit id, how) per other unit that calls or renders this one, or that this one calls or renders, at the head or the base."""
     out: dict[str, str] = {}
     for ix in (ctx.hix, ctx.bix):
-        for e in ix.outgoing.get(sid, []):
-            if e.type == EdgeType.CALLS and e.target_id in ids and e.target_id != sid:
+        for e in ix.uses(sid):
+            if e.type in RUNS and e.target_id in ids and e.target_id != sid:
                 out.setdefault(e.target_id, "calls")
         for e in ix.callers(sid):
             if e.source_id in ids:

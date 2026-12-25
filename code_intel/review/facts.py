@@ -40,7 +40,6 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.review.callees import Callees, Route
 from code_intel.review.checks import Context, Index, class_id_of, is_test_path, qual_of
 from code_intel.review.model import ChangedSymbol, Finding, Report, unseen_note
-from code_intel.review.snapshot import git
 
 KINDS = ("caller", "callee", "test", "history", "doc", "check", "body")  # body: what the change did inside the changed code
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
@@ -432,11 +431,12 @@ def history_facts(repo: Path, report: Report, days: int = RECENT_DAYS) -> list[F
         return []
     from code_intel.review.describe import _REASON, _REF, why_of_lines
 
-    base_time = int(str(git(repo, "show", "-s", "--format=%ct", report.base_sha)).strip() or 0)
+    ancestry = ctx.ancestry(repo)
+    base_time = said.time if (said := ancestry.commits([report.base_sha]).get(report.base_sha)) is not None else 0
     found: dict[str, tuple[int, Fact]] = {}
     for path, lines in ctx.removed_by_file.items():
-        for r in why_of_lines(repo, report.base_sha, path, sorted(lines)):
-            age = (base_time - int(str(git(repo, "show", "-s", "--format=%ct", r.sha)).strip() or 0)) // 86400
+        for r in why_of_lines(ancestry, path, sorted(lines)):
+            age = int(base_time - r.time) // 86400
             if r.mechanical or not (_REASON.search(r.subject) or _REF.search(r.subject)) or not 0 <= age <= days:
                 continue
             at_path, at_line = _head_anchor(ctx, path, min(r.lines))
@@ -553,7 +553,7 @@ def in_symbol(ctx: Context) -> tuple[list[Fact], list[Finding]]:
 def _changed_python(ctx: Context) -> Iterator[tuple[Any, str | None, list[str]]]:
     """Each changed non-test ``.py`` file with its base text (None when new) and its head lines."""
     for fd in ctx.diff.files:
-        if fd.new_path and fd.new_path.endswith(".py") and not is_test_path(fd.new_path):
+        if fd.new_path and ctx.head.is_python(fd.new_path) and not is_test_path(fd.new_path):
             yield fd, ("\n".join(ctx.base.lines(fd.old_path)) if fd.old_path else None), ctx.head.lines(fd.new_path)
 
 

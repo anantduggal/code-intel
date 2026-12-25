@@ -18,6 +18,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline import repo_files
+from pipeline.languages.of_file import LANGUAGE
 from pipeline.source import read_source
 from pipeline.ts_components import code_of
 
@@ -61,6 +62,11 @@ def language_for_path(path: str) -> str | None:
     if dot <= path.rfind("/"):
         return None
     return _EXT_LANG.get(path[dot:])
+
+
+def language_of_node(node: Node) -> str | None:
+    """The language of a node's file: by its ending, or by the first line of a program without one."""
+    return language_for_path(node.file_path) or (node.metadata or {}).get(LANGUAGE)
 
 
 @dataclass
@@ -149,7 +155,9 @@ class FrameworkCtx:
         """Graph paths of this language's files."""
         out = self._files_by_lang.get(language)
         if out is None:
-            out = self._files_by_lang[language] = [p for p in self.file_paths if language_for_path(p) == language]
+            out = self._files_by_lang[language] = sorted(
+                n.file_path for n in self.graph.iter_nodes() if n.kind == NodeKind.FILE and language_of_node(n) == language
+            )
         return out
 
     @staticmethod
@@ -170,7 +178,7 @@ class FrameworkCtx:
         key = frozenset(languages)
         out = self._symbols_by_langs.get(key)
         if out is None:
-            out = self._symbols_by_langs[key] = [n for n in self._symbols if language_for_path(n.file_path) in key]
+            out = self._symbols_by_langs[key] = [n for n in self._symbols if language_of_node(n) in key]
         return out
 
     @cached_property
@@ -180,6 +188,12 @@ class FrameworkCtx:
         for node in self._symbols:
             out.setdefault((node.file_path, local_name(node)), node)
         return out
+
+    @cached_property
+    def by_place(self) -> dict[tuple[str, int, int], Node]:
+        """(file path, line, column) -> the function that is written there without a name of its own."""
+        places = ((n, (n.metadata or {}).get("handed")) for n in self._symbols)
+        return {(n.file_path, n.start_line, column): n for n, column in places if n.start_line and column is not None}
 
     def symbol(self, file_path: str, local: str, kinds: Iterable[NodeKind] | None = None) -> Node | None:
         node = self.by_local.get((file_path, local))
@@ -304,7 +318,7 @@ class FrameworkCtx:
         for node in self._symbols:
             if node.kind != NodeKind.CLASS:
                 continue
-            if langs is not None and language_for_path(node.file_path) not in langs:
+            if langs is not None and language_of_node(node) not in langs:
                 continue
             anc = self.ancestry(node)
             if not anc:

@@ -1,0 +1,5 @@
+In TypeScript, a type alias, `typeof`, the library's `ReturnType`, `Awaited`, `Partial` and the like, a conditional type and the constraint
+of a type parameter lead to the type they stand for; calls on `A & B` and `A | B` lead to the parts that have the member, as possible where
+several may; a member whose name is written in quotes is a symbol, stored without them; the first overload that surely takes the arguments
+says what a call returns, and a type parameter of a signature is what the call gives it. A possible call has the confidence 0.6, and the types
+of a variable that is set from itself come to rest.

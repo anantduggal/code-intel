@@ -72,6 +72,8 @@ class Glob:
                 tests = ((i, self._steps[i]) for i in at if i < len(self._steps))
                 self._next[at, char] = self._reach([i + 1 for i, test in tests if callable(test) and test(char)])
             at = self._next[at, char]
+            if not at:
+                return False
         return len(self._steps) in at
 
     def _choice(self) -> list[int]:

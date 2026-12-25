@@ -21,15 +21,17 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import ts_shown
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import Places, read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_components import Code, code_of
-from pipeline.ts_file_walker import _TS_EXTENSIONS, TS_ONLY_EXTENSIONS
+from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
+from pipeline.ts_fields import fields_of
+from pipeline.ts_file_walker import _TS_EXTENSIONS, TS_ONLY_EXTENSIONS, is_ts_test_path
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
-from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, parameters
+from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, member_key, parameters
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
 # JSX) use the TSX grammar, which parses plain JavaScript as well.
@@ -99,7 +101,8 @@ _CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration"})
 _VALUE_HOLDERS = frozenset({"variable_declarator", "public_field_definition", "pair"})  # may hold a function
 _NAMED_HOLDERS = _CLASS_TYPES | _VALUE_HOLDERS | {"function_declaration", "generator_function_declaration", "method_definition"}
 _FUNCTION_NODES = _FUNCTION_VALUES | {"function_declaration", "generator_function_declaration", "method_definition"}
-_PLAIN_NAME_RE = re.compile(r"[\w$]+\Z")  # a name that can stand in ``outer.inner``
+_TEXTS = frozenset({"string", "template_string"})
+_LONGEST_TEXT = 60  # of what a call says beside the function that it gets, in that function's name
 _DEFINITION_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.COMPONENT, NodeKind.HOOK, NodeKind.CLASS, NodeKind.METHOD})
 _FUNC_BOUNDARY_TYPES = frozenset({"arrow_function", "function_declaration", "function_expression", "function"})
 
@@ -269,6 +272,8 @@ def parse_ts_repo(
         facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
+        for field in fields_of(tree, file_path, symbol_nodes, typed=parsed.typed):
+            graph.add_node(field)
         if parsed.code is not None:
             component = _component(file_path, parsed.code)
             symbol_nodes.append(component)
@@ -308,15 +313,21 @@ def _component(file_path: str, code: Code) -> Node:
     )  # fmt: skip
 
 
+def read_symbols(file_path: str, source: bytes) -> tuple[Parsed, list[Node]]:
+    """A file as a build reads it, and its symbols, without a graph."""
+    parsed = parse_file(file_path, source)
+    symbols = _extract_ts_symbols(parsed.tree, parsed.source, file_path, found_in(parsed.tree))[0]
+    return parsed, symbols if parsed.code is None else [*symbols, _component(file_path, parsed.code)]
+
+
 def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
+    node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source)}
     imports = _extract_imports(tree, source, found)
     if imports:
-        if node.metadata is None:
-            node.metadata = {}
         node.metadata["imports"] = imports
 
 
@@ -421,6 +432,7 @@ _NESTED = """[
   (class_declaration) @definition (abstract_class_declaration) @definition
   (variable_declarator name: (identifier) value: (_)) @definition
   (object (pair) @definition) (object (method_definition) @definition)
+  (call_expression arguments: (arguments [(arrow_function) (function_expression) (generator_function)] @definition))
 ]"""
 
 
@@ -432,19 +444,26 @@ def _add_nested_symbols(
     test's callback, belongs to the file and is named ``inner#1``, by its turn, because a file repeats such names.
     So is a second one of the same name in another block, ``outer.inner#2``. A function written in an object that a function returns
     (``make.save`` for ``return { save() {} }``) or a variable holds (``book.save``) is one of them, with ``member`` in
-    its metadata; in a file's own variable it belongs to that variable."""
+    its metadata; in a file's own variable it belongs to that variable. One that a call gets, ``app.get("/x", (c) => ...)``, is
+    named by that call, see ``_is_handed``; not in a test file, where the calls of each test are the file's."""
     at = {(n.start_line, n.name): n for n in nodes}
     constants = {n.name: n for n in nodes if n.kind == NodeKind.CONSTANT}
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
     turns: Counter[str] = Counter()
+    around = _Surroundings(at, constants)
+    is_test, given = is_ts_test_path(file_path), list[SyntaxNode]()
     for node in sorted(definitions, key=lambda n: n.start_byte):
         function = unwrap_expression(node.child_by_field_name("value")) if node.type in ("variable_declarator", "pair") else node
         if function is None or (function.type not in _FUNCTION_VALUES and function is not node):
             continue
         assert node.parent is not None  # a definition is never the root of the tree
+        if node.parent.type == "arguments":
+            if not is_test:  # a symbol for each ``it("adds", () => ...)`` makes a graph two or three times as large
+                given.append(node)
+            continue
         member = node.parent.type == "object"
         name = _member_name(node) if member else _node_text(node.child_by_field_name("name"))
-        inside, owner = _holder(node, at)
+        inside, owner = around.of(node)[:2]
         if name is None or (not member and (not inside or (node.start_point[0] + 1, name) in at)):
             continue
         path = name
@@ -458,7 +477,7 @@ def _add_nested_symbols(
                 if owner is None:
                     continue
             else:
-                inside, owner = _holder(holder, at)
+                inside, owner = around.of(holder)[:2]
                 owner = owner if inside else constants.get(names[0])
         if owner is not None and owner.kind != NodeKind.CONSTANT:
             qual = f"{owner.id.rsplit(':', 2)[1]}.{path}"
@@ -479,15 +498,152 @@ def _add_nested_symbols(
         edges.extend((Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES), *method_edges))
         for n in (symbol, *methods):
             at.setdefault((n.start_line, n.name), n)
+    is_component = PurePosixPath(file_path).suffix in COMPONENT_EXTENSIONS
+    for node in given:  # after all that have a name: each keeps its turn, ``on#1``, also where a call of that name gets a function
+        place, call = around.of(node), _call_around(node)
+        called = around.called(call)
+        if not _is_handed(node, call, called, place):
+            continue
+        holder = place.symbol
+        holder_id = holder.id if holder is not None else file_id
+        meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id, "handed": node.start_point[1]}
+        if not is_component and (holder is None or holder.kind == NodeKind.CONSTANT):  # in a function only when that runs
+            meta["dead_code_root"] = "alive_handed: a call that runs when the file is loaded gets it"
+        nodes.append(_handed_function(node, call, called, source, file_path, holder, taken, turns, meta))
+        edges.append(Edge(source_id=holder_id, target_id=nodes[-1].id, type=EdgeType.DEFINES))
+
+
+class _Place(NamedTuple):
+    """Where something stands: whether in a function, the nearest symbol that holds it, and that or the constant in whose value it is."""
+
+    inside: bool
+    owner: Node | None
+    symbol: Node | None
+
+
+class _Surroundings:
+    """What is around the functions of a file. Each place is looked at once: a chain of 1,000 routes, ``app.get("/a", f).get("/b", g)...``, is
+    a tree of 2,000 levels, and going up through them for each route took 40 seconds."""
+
+    def __init__(self, at: dict[tuple[int | None, str], Node], constants: dict[str, Node]) -> None:
+        self._at = at
+        self._constants = constants
+        self._in: dict[int, _Place] = {}  # node -> the place of what stands in it
+        self._left_out: dict[int, list[str]] = {}  # a call that gets a function -> what it is called on, see ``called``
+
+    def of(self, node: Any) -> _Place:
+        way: list[Any] = []
+        while (node := node.parent) is not None and node.id not in self._in:
+            way.append(node)
+        place = self._in[node.id] if node is not None else _Place(False, None, None)
+        for node in reversed(way):
+            place = self._in[node.id] = self._one_further_in(node, place)
+        return place
+
+    def _one_further_in(self, node: Any, place: _Place) -> _Place:
+        if node.type in _FUNCTION_VALUES:
+            return _Place(True, place.owner, place.symbol if place.owner is not None else None)
+        if node.type not in _NAMED_HOLDERS or (name := node.child_by_field_name("key" if node.type == "pair" else "name")) is None:
+            return place
+        said = member_key(name)
+        holder = self._at.get((node.start_point[0] + 1, said))
+        in_it = node.type not in _VALUE_HOLDERS and node.type not in _CLASS_TYPES
+        if holder is not None and holder.kind in _DEFINITION_KINDS:
+            return _Place(in_it, holder, holder)
+        constant = self._constants.get(said) if node.type == "variable_declarator" and place == (False, None, None) else None
+        return _Place(place.inside or in_it, place.owner, constant or (None if in_it and place.owner is None else place.symbol))
+
+    def called(self, call: Any) -> list[str]:
+        """What a call calls, in parts, with the texts that it says: ``app``, ``.route``, ``("/x")`` and ``.get`` for
+        ``app.route("/x").get(f)``. A call before it that gets a function itself is left out: in ``app.get("/x", f).post("/y", g)`` each adds
+        to the same ``app``."""
+        parts: list[str] = []
+        left_out: list[tuple[int, int]] = []  # (call, how many parts there were)
+        at = call.child_by_field_name("function")
+        while at is not None:
+            if at.type == "call_expression" and at.id in self._left_out:
+                parts += self._left_out[at.id]
+                break
+            if at.type == "call_expression":
+                given = _given(at)
+                at, before = at.child_by_field_name("function"), at
+                if any(c.type in _FUNCTION_VALUES for c in given):
+                    left_out.append((before.id, len(parts)))
+                    at = at.child_by_field_name("object") if at.type == "member_expression" else at
+                else:
+                    parts.append(f"({next((_node_text(c) for c in given if c.type in _TEXTS), '')})")
+            elif at.type == "member_expression":
+                parts.append(f".{_node_text(at.child_by_field_name('property'))}")
+                at = at.child_by_field_name("object")
+            elif at.type in ("parenthesized_expression", "non_null_expression"):
+                at = next(iter(at.named_children), None)
+            else:
+                parts += [_node_text(at)] if at.type in ("identifier", "this", "super") else []
+                break
+        for one, before in left_out:
+            self._left_out[one] = parts[before:]
+        return parts[::-1]
+
+
+def _given(call: Any) -> list[Any]:
+    arguments = call.child_by_field_name("arguments")
+    return [c for c in arguments.named_children if c.type != "comment"] if arguments is not None else []
+
+
+def _call_around(function: Any) -> Any:
+    """The call that a function is written in, through those that wrap it: ``app.get`` for ``app.get("/x", checked((c) => ...))``. A method
+    wraps nothing, it runs what it gets on its object: ``log("rows", rows.map((row) => ...))``."""
+    call = function.parent.parent
+    while (around := call.parent).type == "arguments" and call.child_by_field_name("function").type == "identifier":
+        call = around.parent
+    return call
+
+
+def _is_handed(function: Any, call: Any, called: list[str], place: _Place) -> bool:
+    """Whether a function that a call gets has a symbol of its own: only where a text of that call says what it is for, a path or an event,
+    ``app.get("/x", (c) => ...)``, or behind Express' ``router.route("/x")``. Any other is a part of what it stands in:
+    ``text.split(",").map((x) => ...)``, ``const load = cache((id) => ...)``."""
+    if place.owner is not None and not place.inside:
+        return False  # ``const Row = lazy("row", () => <tr />)``: that is ``Row`` itself
+    if any(c.type in _TEXTS for c in _given(call) if c.end_byte <= function.start_byte):
+        return True
+    return len(called) > 2 and called[-3] == ".route" and called[-2] != "()"  # https://expressjs.com/en/api.html#router.route
+
+
+def _handed_function(
+    function: Any,
+    call: Any,
+    called: list[str],
+    source: bytes,
+    file_path: str,
+    holder: Node | None,
+    taken: set[str],
+    turns: Counter[str],
+    meta: dict[str, Any],
+) -> Node:
+    """The symbol of a function that a call gets. Its name is the call as it is written with its first argument, ``app.get("/x")``; its id
+    has the turn among such calls in place of the texts, which may hold anything: not the line, or each line above would rename it. Of the
+    calls in between only the first is said: ``program.command("build").action()``."""
+    first_call = next((n for n, part in enumerate(called) if part[0] == "("), len(called))
+    parts = [*called[: first_call + 1], *called[max(first_call + 1, len(called) - 1) :]]
+    callee = "".join(part for part in parts if part[0] != "(").lstrip(".") or "call"
+    said = "".join(parts).lstrip(".") or callee
+    first = _given(call)[0]
+    given = " ".join(_node_text(first).split()) if first.end_byte <= function.start_byte else ""
+    title = f"{said if len(said) <= _LONGEST_TEXT else callee}({given if len(given) <= _LONGEST_TEXT else given[:_LONGEST_TEXT] + '…'})"
+    path = re.sub(r"[^\w$.]", "_", callee)
+    qual = by_turn(f"{holder.id.rsplit(':', 2)[1]}.{path}" if holder is not None else path, taken, turns, 1)
+    taken.add(qual)
+    return _nested_function(function, function, title, qual, source, file_path, meta)
 
 
 def _member_name(node: Any) -> str | None:
     """The name of a function in an object literal; None for a computed name, a getter and a setter."""
     key = node.child_by_field_name("key" if node.type == "pair" else "name")
-    if key is None or key.type not in ("property_identifier", "string") or any(c.type in ("get", "set") for c in node.children):
+    if key is None or any(c.type in ("get", "set") for c in node.children):
         return None
-    name = _node_text(key).strip("'\"")
-    return name if _PLAIN_NAME_RE.match(name) else None
+    name = member_key(key)
+    return name if key.type == "property_identifier" or name != _node_text(key) else None  # a name that can stand in ``outer.inner``
 
 
 def _object_place(obj: Any) -> tuple[list[str], Any]:
@@ -529,21 +685,7 @@ def _holder_of(function: Any, at: dict[tuple[int | None, str], Node]) -> Node | 
     if function is None or function.type not in _NAMED_HOLDERS:
         return None
     name = function.child_by_field_name("key" if function.type == "pair" else "name")
-    return at.get((function.start_point[0] + 1, _node_text(name).strip("'\""))) if name is not None else None
-
-
-def _holder(node: Any, at: dict[tuple[int | None, str], Node]) -> tuple[bool, Node | None]:
-    """Whether *node* is inside a function, and the nearest symbol that holds it."""
-    inside = False
-    while (node := node.parent) is not None:
-        if node.type in _FUNCTION_VALUES:
-            inside = True
-        elif node.type in _NAMED_HOLDERS and (name := node.child_by_field_name("key" if node.type == "pair" else "name")) is not None:
-            inside = inside or (node.type not in _VALUE_HOLDERS and node.type not in _CLASS_TYPES)
-            holder = at.get((node.start_point[0] + 1, _node_text(name).strip("'\"")))
-            if holder is not None and holder.kind in _DEFINITION_KINDS:
-                return inside, holder
-    return inside, None
+    return at.get((function.start_point[0] + 1, member_key(name))) if name is not None else None
 
 
 def _nested_function(node: Any, function: Any, name: str, qual: str, source: bytes, file_path: str, meta: dict[str, Any]) -> Node:
@@ -681,7 +823,7 @@ def _build_method_node(
     name_node = method_node.child_by_field_name("name")
     if not name_node:
         return None
-    method_name = name_node.text.decode("utf-8", errors="replace")
+    method_name = member_key(name_node)
     qualified_method_name = f"{class_name}.{method_name}"
     start_line = method_node.start_point[0] + 1
     end_line = method_node.end_point[0] + 1

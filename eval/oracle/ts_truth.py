@@ -204,7 +204,7 @@ def score_tests(graph, rows: list[dict], prefix: str) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--graph", required=True, help="graph directory (holding graph.pickle) or the pickle itself")
+    ap.add_argument("--graph", required=True, help="graph directory (holding graph.db) or the file itself")
     ap.add_argument("--truth", required=True, type=Path)
     ap.add_argument("--prefix", default="frontend/", help="graph path prefix of the analysed repo (default frontend/)")
     ap.add_argument("--kinds", default="call,new,jsx")

@@ -13,7 +13,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.qa.history import RULE, check_undoes_recent_fix
 from code_intel.review.checks import ALL_CHECKS
-from code_intel.review.describe import check_description, parse, why_of_lines
+from code_intel.review.describe import Ancestry, check_description, parse, why_of_lines
 from code_intel.review.engine import review, review_snapshots
 from code_intel.review.linemap import diff_texts
 from code_intel.review.snapshot import SnapshotBuilder
@@ -231,8 +231,8 @@ def test_a_line_that_was_formatted_after_the_cut_has_no_known_author_either(shop
     found, notes = _said(cut)
     assert found == [] and len(notes) == 1
     line = 1 + text.replace(GUARD, spaced).splitlines(keepends=True).index(spaced)
-    assert [r.sha for r in why_of_lines(shop.path, formatted, "shop/pricing.py", [line])] != [formatted]
-    assert why_of_lines(cut, formatted, "shop/pricing.py", [line]) == []
+    assert [r.sha for r in why_of_lines(Ancestry(shop.path, formatted), "shop/pricing.py", [line])] != [formatted]
+    assert why_of_lines(Ancestry(cut, formatted), "shop/pricing.py", [line]) == []
 
 
 def test_a_change_that_only_reformats_is_not_called_unchecked(shop):

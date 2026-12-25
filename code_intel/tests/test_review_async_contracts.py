@@ -105,6 +105,62 @@ def test_consumed_coroutines_are_silent(git_repo, use):
     assert not _async_findings(_review(git_repo, _SYNC, _ASYNC, client))
 
 
+_MORE = "def more():\n    return total()\n"
+_AGAIN = "def again(n):\n    return again(n - 1) if n else total()\n"
+
+
+@pytest.mark.parametrize("gives", ["return price()", "found = price()\n    return found"])
+@pytest.mark.parametrize(
+    ("between", "use", "fails"),
+    [
+        ("", "await total()", False),
+        ("", "total()", True),
+        (_MORE, "await more()", False),
+        (_MORE, "print(1 + more())", True),
+        (_AGAIN, "await again(1)", False),
+    ],
+)
+def test_who_hands_the_coroutine_on_breaks_nothing_himself(git_repo, gives, between, use, fails):
+    """``total`` gives its caller what ``price`` gives. The use that fails is the one that does not await it, however far up."""
+    client = _IMPORT + f"def total():\n    {gives}\n{between}async def now():\n    {use}\n"
+    found = [(e.path, e.line) for f in _async_findings(_review(git_repo, _SYNC, _ASYNC, client)) for e in f.evidence]
+    assert found == [("shop/cart.py", len(client.splitlines()))] * fails
+
+
+@pytest.mark.parametrize(
+    "users",
+    [
+        "def now(run):\n    return run(total)\n",
+        "due = lambda: total() + 1\n",
+        "",
+    ],
+    ids=["a value", "a lambda", "nobody"],
+)
+def test_who_hands_it_on_is_named_where_not_all_his_users_can_be_read(git_repo, users):
+    client = _IMPORT + "def total():\n    return price()\n" + users
+    [finding] = _async_findings(_review(git_repo, _SYNC, _ASYNC, client))
+    assert [e.snippet for e in finding.evidence] == ["return price()"]
+
+
+@pytest.mark.parametrize("name", ["price", "total"], ids=["itself", "handed on"])
+@pytest.mark.parametrize(
+    ("use", "fails"),
+    [("due = {}() + 1\n", True), ("if __name__ == '__main__':\n    print(1 + {}())\n", True), ("asyncio.run({}())\n", False)],
+)
+def test_the_code_of_a_module_is_a_user_too(git_repo, name, use, fails):
+    client = "import asyncio\n" + _IMPORT + "def total():\n    return price()\nasync def now():\n    await total()\n" + use.format(name)
+    found = [e.line for f in _async_findings(_review(git_repo, _SYNC, _ASYNC, client)) for e in f.evidence]
+    assert found == [len(client.splitlines())] * fails
+
+
+@pytest.mark.parametrize("head", ["@route\ndef total():", "def total() -> int:"], ids=["a decorator", "a declared result"])
+def test_a_function_that_says_what_it_gives_is_named_itself(git_repo, head):
+    """What a decorator does with the coroutine is not known, and a declared ``int`` is none."""
+    client = _IMPORT + f"from shop.web import route\n{head}\n    return price()\nasync def now():\n    await total()\n"
+    [finding] = _async_findings(_review(git_repo, _SYNC, _ASYNC, client))
+    assert [e.snippet for e in finding.evidence] == ["return price()"]
+
+
 @pytest.mark.parametrize(
     ("before", "after", "use"),
     [

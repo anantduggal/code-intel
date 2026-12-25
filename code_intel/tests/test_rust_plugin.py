@@ -1356,7 +1356,7 @@ def test_dead_code_keeps_rust_types_macros_and_orphans_out(built) -> None:
     of a file outside every module tree (docs/decisions/0012)."""
     _repo, _db, g = built
     rust = [n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "rust"
-            and n.kind not in (NodeKind.FILE, NodeKind.EXTERNAL_MODULE)]
+            and n.kind not in (NodeKind.FILE, NodeKind.EXTERNAL_MODULE, NodeKind.FIELD)]
     fns = [n for n in rust if n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and not n.metadata.get("macro")
            and not n.metadata.get("orphan")]
     assert fns and not [n.id for n in fns if "dead_code_roots" in n.metadata]
@@ -1743,7 +1743,7 @@ def test_grammar_missing_build_skips_rust(tmp_path: Path, monkeypatch: pytest.Mo
     assert "crates/cart/Cargo.toml:Cargo.toml:File" in g.node_ids()  # the rest of the repository is built
 
 
-def test_no_language_rust_and_incremental_falls_back_on_rust_changes(tmp_path: Path) -> None:
+def test_no_language_rust_and_an_update_after_rust_changes(tmp_path: Path) -> None:
     pytest.importorskip("tree_sitter_rust")
     from code_intel.graph_diff import load_graph
 
@@ -1758,7 +1758,7 @@ def test_no_language_rust_and_incremental_falls_back_on_rust_changes(tmp_path: P
                     "commit", "-qam", "markup"], cwd=repo, check=True)
     res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--incremental", "--verbose"])
     assert res.exit_code == 0, res.output
-    assert "without incremental support" in res.output
+    assert "Incremental build complete" in res.output
     assert "crates/cart/src/pricing/rules.rs:markup:Function" in load_graph(db.parent).node_ids()
 
 

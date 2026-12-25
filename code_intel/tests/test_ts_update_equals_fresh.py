@@ -1,5 +1,7 @@
 """An update gives the graph a fresh build gives, whichever file or declaration goes away or comes back."""
 
+import json
+import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -111,8 +113,11 @@ LAYOUTS = ("its own", "--frontend")  # a repository's TypeScript at its real pat
 
 def _build(repo: Repo, layout: str, db: Path, *mode: str) -> KnowledgeGraph:
     side = ["--frontend", str(repo.path)] if layout == "--frontend" else []
-    result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), *side, "--db", str(db), *mode], catch_exceptions=False)
-    assert result.exit_code == 0, result.output
+    result = CliRunner().invoke(
+        cli, ["build", "--repo", str(repo.path), *side, "--db", str(db), "--verbose", *mode], catch_exceptions=False
+    )
+    assert result.exit_code == 0 and "falling back" not in result.output, result.output
+    assert not mode or "Incremental:" in result.output, "a graph of an earlier build was taken, so this proves nothing"
     return load(db)
 
 
@@ -123,23 +128,45 @@ def _without_each(text: str) -> list[str | None]:
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("name", FILES)
-def test_an_update_equals_a_fresh_build(tmp_path: Path, name: str, layout: str) -> None:
+@pytest.mark.parametrize(
+    "names", [[name for name in FILES if not name.endswith(".py")], ["shop/cart.py"]], ids=["TypeScript", "Python alone"]
+)
+def test_an_update_equals_a_fresh_build(tmp_path: Path, names: list[str], layout: str) -> None:
+    """The project once for each of these files, in a folder of its own, and each folder's own file goes through its versions."""
     repo = Repo(tmp_path / "repo")
-    for path, text in FILES.items():
-        repo.write(path, text)
+    versions: dict[str, list[str | None]] = {}
+    for number, name in enumerate(names):
+        for path, text in FILES.items():
+            repo.write(f"p{number}/{path}", text)
+        versions[f"p{number}/{name}"] = [*_without_each(FILES[name]), FILES[name]]
     repo.commit("start")
-    updated = tmp_path / "updated" / "graph.db"
-    start = _build(repo, layout, updated)
-    for i, text in enumerate([*_without_each(FILES[name]), FILES[name]]):
-        if text is None:
-            repo.git("rm", "-q", name)
-        else:
-            repo.write(name, text)
-        repo.commit(f"version {i}")
-        fresh = start if text == FILES[name] else _build(repo, layout, tmp_path / f"fresh{i}" / "graph.db")
-        diff = diff_layer1(_build(repo, layout, updated, "--incremental"), fresh)
-        assert diff.empty, f"{name} as\n{text}\n{diff}"
+    _build(repo, layout, tmp_path / "updated" / "graph.db")
+    for step in range(max(map(len, versions.values()))):
+        for path, texts in versions.items():
+            if step < len(texts):
+                (repo.path / path).unlink(missing_ok=True) if (text := texts[step]) is None else repo.write(path, text)
+        repo.commit(f"version {step}")
+        fresh = _build(repo, layout, tmp_path / f"fresh{step}" / "graph.db")
+        diff = diff_layer1(_build(repo, layout, tmp_path / "updated" / "graph.db", "--incremental"), fresh)
+        assert diff.empty, f"{[(path, texts[step]) for path, texts in versions.items() if step < len(texts)]}\n{diff}"
+
+
+def test_a_file_that_hundreds_import(tmp_path: Path) -> None:
+    """Where they can see the edit, all of them are read again. That costs no more than a full build however many they are, and less
+    where others stay."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("src/date.ts", "export function day() { return 1 }\n")
+    repo.write("src/alone.ts", "export function alone() { return 1 }\n")
+    for n in range(505):
+        repo.write(f"src/use{n}.ts", f'import {{ day }} from "./date"\n\nexport function use{n}() {{ return day() }}\n')
+    repo.commit("base")
+    updated, fresh = (tmp_path / name / "graph.db" for name in ("updated", "fresh"))
+    _build(repo, "its own", updated)
+    repo.write("src/date.ts", "export function day(): number { return week() }\n\nexport function week() { return 7 }\n")
+    again = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(updated), "--incremental", "--verbose"])
+    assert again.exit_code == 0 and "505 need parsing" in again.output and "falling back" not in again.output
+    _build(repo, "its own", fresh)
+    assert not stored_db_diff(updated, fresh)
 
 
 def test_an_import_whose_file_goes_and_comes_back(tmp_path: Path) -> None:
@@ -209,13 +236,32 @@ def _kept_and_fresh(
         web.git("add", "-A")
         (log, updated), (_, fresh) = rows("kept", "--incremental"), rows(f"fresh{number}")
         assert fresh != known, "the step changes nothing, so this proves nothing"
-        assert "Database: patched" in log, "the whole graph was written anew, so the rows prove nothing"
+        assert "Rows changed: " in log, "the whole graph was written anew, so the rows prove nothing"
         assert stored_db_diff(tmp_path / "kept" / "graph.db", tmp_path / f"fresh{number}" / "graph.db") == ""
         known = fresh
         yield log, updated, fresh
 
 
-HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
+def _own(folder: str, text: str) -> str:
+    """The text with names that no other folder has: what is used in one folder counts as used in all, so a name in common
+    would hide that a symbol of this history stops or starts being used. A path keeps its words, as each stands behind a ``/``."""
+    return re.sub(r"(?<!/)\b(again|bill|first|make|other|pay|read|tax)\b", rf"\1_{folder}", text)
+
+
+class _Folder:
+    """A folder of the repository, for a history that was written for a whole one."""
+
+    def __init__(self, web: Repo, name: str) -> None:
+        self.web, self.name = web, name
+
+    def write(self, path: str, text: str) -> None:
+        self.web.write(f"{self.name}/{path}", _own(self.name, text))
+
+    def git(self, *words: str) -> None:
+        self.web.git(*(f"{self.name}/{word}" if "/" in word else word for word in words))
+
+
+HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo | _Folder], object]]]] = {
     "the reader of a value that is no symbol": (
         {**VALUES, "src/reads.ts": 'import { a } from "./parts"\n\nexport function read() { return a }\n'},
         [lambda web: web.write("src/reads.ts", 'import { a } from "./parts"\n\nexport function again() { return a }\n')],
@@ -271,6 +317,19 @@ HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
             lambda web: web.write("src/shop/price.ts", "export function bill() { return 2 }\n\nexport const more = 1\n"),
             lambda web: web.write("src/shop/tax.ts", "export function tax() { return 1 }\n"),
             lambda web: web.git("mv", "src/shop/price.ts", "src/shop/cost.ts"),
+        ],
+    ),
+    "a module imported by a name that Nuxt gives": (
+        {
+            "package.json": '{"dependencies": {"nuxt": "^4.0.0"}}\n',
+            "nuxt.config.ts": "export default defineNuxtConfig({ alias: { shop: './src/shop' } })\n",
+            "pages/list.vue": "<script setup>\nimport { bill } from '~/src/shop/price'\nimport { tax } from 'shop/tax'\nbill()\ntax()\n</script>\n",
+            "src/shop/price.ts": "import { tax } from './tax'\nexport function bill() { return tax() }\n",
+            "src/shop/tax.ts": "export function tax() { return 1 }\n",
+        },
+        [
+            lambda web: web.write("app/src/shop/price.ts", "export function bill() { return 3 }\n"),
+            lambda web: (web.git("rm", "-q", "-f", "app/src/shop/price.ts"), web.write("src/pad0.ts", "export const pad0 = 0\n")),
         ],
     ),
     "a package of the workspace": (
@@ -369,10 +428,188 @@ export function check(n: number) { return n }
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("name", HISTORIES)
-def test_files_that_an_update_leaves_as_they_are(tmp_path: Path, name: str, layout: str) -> None:
-    for _log, updated, fresh in _kept_and_fresh(tmp_path, layout, *HISTORIES[name]):
+def test_files_that_an_update_leaves_as_they_are(tmp_path: Path, layout: str) -> None:
+    """The histories side by side, each in a folder of its own, after an edit elsewhere: so it is known what each is like before."""
+    folders = {f"h{number}": history for number, history in enumerate(HISTORIES.values())}
+    files = {f"{folder}/{path}": _own(folder, text) for folder, (texts, _) in folders.items() for path, text in texts.items()}
+    before: dict[str, list[str]] = {}
+
+    def together(step: int) -> Callable[[Repo], object]:
+        return lambda web: [edits[step](_Folder(web, folder)) for folder, (_, edits) in folders.items() if step < len(edits)]
+
+    def elsewhere(web: Repo) -> None:
+        web.write("src/pad0.ts", "export const pad0 = 0\n")
+
+    steps = [elsewhere, *(together(step) for step in range(max(len(edits) for _, edits in folders.values())))]
+    for step, (_log, updated, fresh) in enumerate(_kept_and_fresh(tmp_path, layout, files, steps), -1):
         assert updated == fresh, sorted(set(updated) ^ set(fresh))
+        for name, (folder, (_, edits)) in zip(HISTORIES, folders.items(), strict=True):
+            rows = [row for row in fresh if re.match(rf"\w+\((source_)?id='(frontend/)?{folder}/", row)]  # its own files' alone
+            assert rows and (not 0 <= step < len(edits) or rows != before[folder]), (
+                f"step {step} of {name!r} changes nothing, so this proves nothing"
+            )
+            before[folder] = rows
+
+
+def _says(path: str, **settings: object) -> Callable[[Repo], object]:
+    """A step that puts settings into a JSON file, in place of those of the same name."""
+
+    def step(web: Repo) -> None:
+        file = web.path / path
+        web.write(path, json.dumps({**(json.loads(file.read_text()) if file.exists() else {}), **settings}) + "\n")
+
+    return step
+
+
+SHOP = {
+    "package.json": '{"name": "root", "private": true, "workspaces": ["packages/*"]}\n',
+    "packages/core/package.json": '{"name": "@shop/core", "version": "1.0.0", "main": "./dist/index.js"}\n',
+    "packages/core/src/index.ts": 'export { bill } from "./price"\n\nexport function price() { return 2 }\n',
+    "packages/core/src/price.ts": "export function bill() { return 1 }\n",
+    "packages/web/package.json": '{"name": "web", "dependencies": {"@shop/core": "1.0.0"}}\n',
+    "packages/web/src/entry.ts": 'import { bill } from "@shop/core"\n\nexport function pay() { return bill() }\n',
+    "packages/web/src/shop.ts": 'import { pay } from "./entry"\n\nexport function shop() { return pay() }\n',
+}
+
+#: An ordinary import reads the settings before any other question about them.
+READS_THE_SETTINGS_FIRST = {"src/a.ts": 'import { z } from "zod"\nimport { b } from "@/b"\n\nexport const shape = [z, b]\n'}
+
+#: What the settings of a project say: each in a repository of its own, for a ``package.json`` at the top speaks for all below it.
+SETTINGS: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
+    "what a package.json says of a package of the workspace": (
+        SHOP,
+        [
+            _says("packages/core/package.json", main="./src/price.ts"),
+            _says("packages/core/package.json", main="./src/price.ts", name="@shop/kernel"),
+            _says("packages/core/package.json", main="./dist/index.js", name="@shop/core", version="2.0.0"),
+            _says("packages/web/package.json", dependencies={"@shop/core": "^2.0.0"}),
+            _says("package.json", workspaces=["other/*"]),
+            _says("package.json", workspaces=["packages/*"], version="1.0.0"),  # a text of its own, or a kept graph serves
+        ],
+    ),
+    "a guess turns into a sure way": (
+        {**SHOP, "packages/core/tsconfig.json": "{}\n"},
+        [
+            _says("packages/core/tsconfig.json", include=["src"]),
+            _says("packages/core/tsconfig.json", include=["src"], compilerOptions={"outDir": "lib"}),
+        ],
+    ),
+    "the paths of a tsconfig.json": (
+        {
+            "tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/old/*"]}}}\n',
+            "src/old/price.ts": "export function bill() { return 1 }\n",
+            "src/new/price.ts": "export function bill() { return 2 }\n",
+            "src/entry.ts": 'import { bill } from "@/price"\n\nexport function pay() { return bill() }\n',
+            "src/shop.ts": 'import { pay } from "./entry"\n\nexport function shop() { return pay() }\n',
+        },
+        [
+            _says("tsconfig.json", compilerOptions={"paths": {"@/*": ["./src/new/*"]}}),
+            lambda web: (web.git("rm", "-q", "-f", "tsconfig.json"), web.write("src/pad0.ts", "export const pad0 = 0\n")),
+            _says("tsconfig.json", compilerOptions={"baseUrl": "src/old", "paths": {"@/*": ["*"]}}),
+        ],
+    ),
+    "which app a request comes from": (
+        {
+            "package.json": '{"name": "root", "private": true, "workspaces": ["apps/*"]}\n',
+            "apps/one/package.json": '{"name": "one"}\n',
+            "apps/two/package.json": '{"name": "two"}\n',
+            **{
+                f"apps/{app}/{name}": text
+                for app in ("one", "two")
+                for name, text in {
+                    "server.js": 'const express = require("express")\nconst app = express()\n\nfunction price(req, res) { res.end("1") }\n\n'
+                    'app.get("/api/price", price)\n',
+                    "page.ts": 'export function page() { return fetch("/api/price") }\n',
+                }.items()
+            },
+        },
+        [
+            lambda web: (web.git("rm", "-q", "-f", "apps/two/package.json"), web.write("src/pad0.ts", "export const pad0 = 0\n")),
+            _says("apps/two/package.json", name="two"),
+        ],
+    ),
+    "a name that an alias covers means a package once a package.json has it": (
+        {
+            "package.json": '{"name": "site"}\n',
+            "tsconfig.json": '{"compilerOptions": {"baseUrl": "."}}\n',
+            "src/api.ts": 'import { send } from "wire"\n\nexport function price() { return send("/api/price") }\n',
+        },
+        [_says("package.json", dependencies={"wire": "1.0.0"}), _says("package.json", dependencies={})],
+    ),
+    "a package that is a Next app, and is none": (
+        {
+            "package.json": '{"name": "site"}\n',
+            "pages/api/bill.ts": "export default function handler() { return 1 }\n",
+        },
+        [
+            _says("package.json", dependencies={"next": "15.0.0"}),
+            _says("package.json", dependencies={"react": "19.0.0"}),
+        ],
+    ),
+    "files that a glob means by an alias": (
+        {
+            "package.json": '{"name": "shop"}\n',
+            "tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/old/*"]}}}\n',
+            "src/old/pages/a.ts": "export function page() { return 1 }\n",
+            "src/new/pages/a.ts": "export function page() { return 2 }\n",
+            **READS_THE_SETTINGS_FIRST,
+            "src/main.ts": 'const pages = import.meta.glob("@/pages/*.ts")\n\nexport function all() { return pages }\n\nall()\n',
+        },
+        [_says("tsconfig.json", compilerOptions={"paths": {"@/*": ["./src/new/*"]}})],
+    ),
+    "a file that a computed path means by an alias": (
+        {
+            "package.json": '{"name": "shop"}\n',
+            "tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/old/*"]}}}\n',
+            "src/old/pages/a.ts": "export function page() { return 1 }\n",
+            "src/new/pages/a.ts": "export function page() { return 2 }\n",
+            **READS_THE_SETTINGS_FIRST,
+            "src/main.ts": 'export function open(name: string) { return import(`@/pages/${name}.ts`) }\n\nopen("a")\n',
+        },
+        [_says("tsconfig.json", compilerOptions={"paths": {"@/*": ["./src/new/*"]}})],
+    ),
+    "a computed path into a package, that is a folder once no package.json names it": (
+        {
+            "package.json": '{"name": "shop", "dependencies": {"jobs": "1.0.0"}}\n',
+            "tsconfig.json": '{"compilerOptions": {"baseUrl": "."}}\n',
+            "jobs/a.ts": "export function run() { return 1 }\n",
+            **READS_THE_SETTINGS_FIRST,
+            "src/main.ts": 'export function open(name: string) { return import(`jobs/${name}.ts`) }\n\nopen("a")\n',
+        },
+        [_says("package.json", dependencies={}), _says("package.json", dependencies={"jobs": "2.0.0"})],
+    ),
+    "a built path that a package gets, whose sources move": (
+        {
+            "package.json": '{"name": "shop", "main": "src/main.ts", "dependencies": {"umzug": "3.0.0"}}\n',
+            "tsconfig.json": '{"compilerOptions": {"outDir": "dist", "rootDir": "src"}}\n',
+            "src/migrations/a.ts": "export async function up(db: any) { return db }\n",
+            **READS_THE_SETTINGS_FIRST,
+            "src/main.ts": 'import { Umzug } from "umzug"\n\nexport const runner = new Umzug({ migrations: { glob: "dist/migrations/*.js" } })\n',
+        },
+        [_says("tsconfig.json", compilerOptions={"outDir": "build", "rootDir": "src"})],
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("name", SETTINGS)
+def test_an_update_follows_what_the_settings_say(tmp_path: Path, name: str, layout: str) -> None:
+    for _log, updated, fresh in _kept_and_fresh(tmp_path, layout, *SETTINGS[name]):
+        assert updated == fresh, sorted(set(updated) ^ set(fresh))
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_project_file_that_moves_no_import_has_no_file_read_again(tmp_path: Path, layout: str) -> None:
+    steps = [
+        _says("package.json", version="1.0.1", devDependencies={"vitest": "3.0.0"}, scripts={"test": "vitest"}),
+        _says("packages/core/package.json", version="1.0.0", exports=None),
+        _says("packages/web/package.json", dependencies={"@shop/core": "^1.0.0", "react": "19.0.0"}),
+        _says("tsconfig.json", compilerOptions={"strict": True}),
+    ]
+    files = {**SHOP, "tsconfig.json": "{}\n"}
+    for log, updated, fresh in _kept_and_fresh(tmp_path, layout, files, steps):
+        assert updated == fresh, sorted(set(updated) ^ set(fresh))
+        assert "Incremental: 0 files changed" in log and "Removed 0 nodes" in log and "Cascade" not in log, log
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -386,7 +623,7 @@ def test_an_update_reads_the_changed_file_and_those_that_import_it(tmp_path: Pat
         tmp_path,
         layout,
         files,
-        [lambda web: web.write("src/price.ts", "export function bill() { return 1 + 1 }\n\nexport const tax = 1\n")],
+        [lambda web: web.write("src/price.ts", "export function bill(): number { return 1 }\n\nexport const tax = 1\n")],
     )
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
     assert "Cascade: 2 additional files" in log, log

@@ -1,0 +1,2 @@
+What the settings of the Python projects give, the import names and the folders to install from, is kept beside the graph. An
+update compares it after an edit of ``pyproject.toml``; an older graph does not say it.

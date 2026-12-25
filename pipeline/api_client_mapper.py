@@ -14,7 +14,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from code_intel.constants import GIVEN, INSIDE, LOADS, SET_BASES, UNLISTED_CLIENTS, EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, INSIDE, LOADS, SET_BASES, UNLISTED_CLIENTS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.frameworks.route_match import ANY, OWN_TEXT, Route, RouteTable, path_parts, segment_score
@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 TIER = "request"  # of the CALLS links drawn here
 
-_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN)
+_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS)
 _FRONTEND = "frontend/"  # where the TS stages put a frontend beside the repository
 _COMPUTED = ":param"  # a computed part of an address, as url_path shows it
 _HOST_RE = re.compile(r"(?:https?:)?//([^/?#]*)")
@@ -150,10 +150,11 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
     calls = [n for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and "host" not in (n.metadata or {})]
     if not calls:
         return 0
+    calls.sort(key=lambda n: (n.file_path, n.start_line or 0, n.id))  # of requests that are as sure, a function's link names the first
     routes = RouteTable(_endpoints(graph.iter_nodes()))
-    handlers: dict[str, list[str]] = defaultdict(list)
+    handlers: dict[str, dict[str, float]] = defaultdict(dict)  # route -> its handlers, with how sure each is one
     for edge in graph.get_edges(EdgeType.ROUTES_TO):
-        handlers[edge.source_id].append(edge.target_id)
+        handlers[edge.source_id][edge.target_id] = edge.confidence
     files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
     # what a test sets counts for tests only
     by_any, by_app = (
@@ -172,7 +173,8 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
         node.metadata = {**call, "matched": bool(found)} if address.host is None else call
         for endpoint, sure in found:
             links.append(Edge(source_id=node.id, target_id=endpoint, type=EdgeType.CALLS_ENDPOINT, confidence=sure))
-            for handler, certain in _handlers(node, handlers[endpoint], sure, address.open_start, files):
+            for handler, certain in _handlers(node, list(handlers[endpoint]), sure, address.open_start, files):
+                certain = min(certain, handlers[endpoint][handler])
                 edge = _runs(node, handler, certain)
                 known = runs.get((edge.source_id, handler))
                 if edge.source_id != handler and (known is None or known.confidence < certain):

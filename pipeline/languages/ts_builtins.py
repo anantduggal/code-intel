@@ -13,6 +13,11 @@ ITERABLES = frozenset({
 # Generic interfaces whose ``get`` returns their second type argument.
 MAPS = frozenset({"Map", "ReadonlyMap", "WeakMap"})
 PROMISES = frozenset({"Promise", "PromiseLike"})
+# Aliases of the library for a type with the members of their first argument, or some of these.
+SAME_MEMBERS = frozenset({"NonNullable", "Omit", "Partial", "Pick", "Readonly", "Required"})
+
+# The library's types that have the members of the type they are given: ``Readonly<{ id: string }>``.
+SAME_MEMBERS = frozenset({"NonNullable", "Omit", "Partial", "Pick", "Readonly", "Required"})
 
 # Methods of Array: those that call their callback with an element first, return one element, or return the same array type.
 ARRAY_CALLBACKS = frozenset({

@@ -155,3 +155,74 @@ def test_a_generic_type_that_is_an_interface_in_one_build(tmp_path: Path) -> Non
         t="type T int",
     )
     assert all("b.go:base.Close" in sure for sure, _possible in found.values())
+
+
+#: Two names that each stand for the other on the other system: Go takes both files.
+BY_TURNS = {
+    "names": ("type X struct{}\ntype Rate X\ntype Shop Rate", "type Y struct{}\ntype Shop Y\ntype Rate Shop"),
+    "aliases": ("type X struct{}\ntype Rate = X\ntype Shop = Rate", "type Y struct{}\ntype Shop = Y\ntype Rate = Shop"),
+    "with a method each": (
+        "type X struct{}\ntype Rate X\nfunc (Rate) Close() {}\ntype Shop Rate\nfunc (Shop) Close() {}",
+        "type Y struct{}\ntype Shop Y\nfunc (Shop) Close() {}\ntype Rate Shop\nfunc (Rate) Close() {}",
+    ),
+    "aliases of a type with the method": (
+        "type X struct{}\nfunc (X) Close() {}\ntype Rate = X\ntype Shop = Rate",
+        "type Y struct{}\nfunc (Y) Close() {}\ntype Shop = Y\ntype Rate = Shop",
+    ),
+    "interfaces": (
+        "type X interface{ Close() }\ntype Rate X\ntype Shop Rate",
+        "type Y interface{ Close() }\ntype Shop Y\ntype Rate Shop",
+    ),
+    "three in a circle": (
+        "type X struct{}\ntype Rate X\ntype Till Rate\ntype Shop Till",
+        "type Y struct{}\ntype Shop Y\ntype Rate Shop\ntype Till Rate",
+    ),
+    "pointers": ("type X struct{}\ntype Rate *X\ntype Shop Rate", "type Y struct{}\ntype Shop *Y\ntype Rate Shop"),
+    "functions": ("type X func() int\ntype Rate X\ntype Shop Rate", "type Y func() string\ntype Shop Y\ntype Rate Shop"),
+    "with type arguments": (
+        "type X[T any] struct{}\ntype Rate X[int]\ntype Shop Rate",
+        "type Y[T any] struct{}\ntype Shop Y[int]\ntype Rate Shop",
+    ),
+}
+USES = """package app
+type closer interface{ Close() }
+func same(r Rate, s Shop) (Rate, Shop) { return r, s }
+func held(r Rate, s Shop) (any, bool) {
+	switch any(r).(type) {
+	case Shop:
+	}
+	return s, any(r) == any(s)
+}
+"""
+CLOSED = "func closed(r Rate, s Shop) (closer, closer) {\n\tvar c closer = r\n\treturn c, s\n}\n"
+
+
+def _links_of_uses(tmp_path: Path, files: dict[str, str]) -> set[tuple[str, str]]:
+    tmp_path.mkdir()
+    return {(e.source_id, e.target_id.partition(":")[2]) for e in link_module(tmp_path, files).added if e.source_id.startswith("u.go:")}
+
+
+@pytest.mark.parametrize("which", BY_TURNS)
+def test_two_names_that_stand_for_each_other_by_turns(tmp_path: Path, which: str) -> None:
+    linux, windows = (f"package app\n{text}\n" for text in BY_TURNS[which])
+    uses = {"u.go": USES + (CLOSED if "Close()" in linux else "")}
+    alone = [_links_of_uses(tmp_path / at, uses | {f"t_{at}.go": text}) for at, text in (("linux", linux), ("windows", windows))]
+    both = _links_of_uses(tmp_path / "both", uses | {"t_linux.go": linux, "t_windows.go": windows})
+    assert both == alone[0] | alone[1]
+    assert "Close()" not in linux or {target for _user, target in both if "Close" in target}
+
+
+def test_a_name_whose_type_arguments_grow_from_build_to_build(tmp_path: Path) -> None:
+    """Go refuses the two in one build, and takes them on two systems."""
+    linux = "package app\ntype X[T any] struct{}\ntype Rate[T any] Shop[[]T]\ntype Shop[T any] X[T]\n"
+    windows = "package app\ntype Y[T any] struct{}\ntype Shop[T any] Rate[[]T]\ntype Rate[T any] Y[T]\n"
+    uses = "package app\nfunc same(r Rate[int], s Shop[int]) (Rate[int], any) { return r, s }\n"
+    assert _links_of_uses(tmp_path / "both", {"u.go": uses, "t_linux.go": linux, "t_windows.go": windows})
+
+
+def test_one_generic_type_with_other_arguments_in_each_build(tmp_path: Path) -> None:
+    """Both count, though they have one name: no circle leads from one to the other."""
+    base = "package app\ntype Box[T any] struct{ item T }\nfunc (Box[T]) Close() {}\ntype closer interface{ Close() }\n"
+    files = {"b.go": base, "t_linux.go": "package app\ntype Rate = Box[int]\n", "t_windows.go": "package app\ntype Rate = Box[string]\n"}
+    found = _links_of_uses(tmp_path / "both", files | {"u.go": "package app\nfunc closed(r Rate) closer { return r }\n"})
+    assert ("u.go:closed:Function", "Box.Close:Method") in found

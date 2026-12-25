@@ -102,8 +102,8 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "0.95 address written out, 0.85 with a computed parameter, 0.6 where something could not be read",
     ),
     "READS": (
-        "Function/method takes the value of a Field (order.total); metadata lines holds every line. A read of a module-level "
-        "constant is REFERENCES",
+        "Function/method takes the value of a Field (order.total); metadata lines holds every line, possible those that are "
+        "less sure than the link. A read of a module-level constant is REFERENCES",
         "Created by each language from the written type of the object, or by following which objects can be there",
         "1.0 one class can be meant | 0.6 several can",
     ),

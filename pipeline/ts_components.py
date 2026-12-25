@@ -62,6 +62,7 @@ class Code:
     shown: frozenset[int]  # where the name of a component begins that the markup shows
     pieces: list[Piece]
     lines: list[int]  # where the lines of the file begin
+    markup: tuple[int, int] = (0, 0)  # from where to where the program is that of Vue's markup
 
     def written_at(self, place: int) -> tuple[int, int]:
         """Line and column in the file, both from 0, of a place of the program."""
@@ -80,7 +81,7 @@ def code_of(path: str, source: bytes) -> Code | None:
     page.read()
     page.go_to(len(source))
     pieces = page.pieces or [Piece(0, 0, 0)]
-    return Code(source, bytes(page.out), page.language, frozenset(page.shown), pieces, page.lines)
+    return Code(source, bytes(page.out), page.language, frozenset(page.shown), pieces, page.lines, page.marked)
 
 
 def markup_lines(file: bytes, program: bytes) -> set[int]:
@@ -125,6 +126,7 @@ class _Page:
     pieces: list[Piece] = field(default_factory=list)
     open: list[_Open] = field(default_factory=list)
     line: int = 0  # the line of the program that is written now
+    marked: tuple[int, int] = (0, 0)
 
     def __post_init__(self) -> None:
         self.lines = [0, *(m.end() for m in re.finditer(rb"\n", self.source))]
@@ -165,11 +167,16 @@ class _Page:
             self.say(b'import "')
             self.copy(elsewhere.start, elsewhere.end)
             self.say(b'";')
-        self.go_to(start)
-        self.pieces.append(Piece(len(self.out), start, end - start))
-        self.out += self.source[start:end]
-        self.line += self.source.count(b"\n", start, end)
+        for begins, stops in self.said(start, end):
+            self.go_to(begins)
+            self.pieces.append(Piece(len(self.out), begins, stops - begins))
+            self.out += self.source[begins:stops]
+            self.line += self.source.count(b"\n", begins, stops)
         self.say(b";")
+
+    def said(self, start: int, end: int) -> list[tuple[int, int]]:
+        """The parts of a script that the program has: all of it."""
+        return [(start, end)]
 
     def value(self, start: int, end: int) -> None:
         """An expression, as a statement of its own."""
@@ -378,13 +385,23 @@ class _Vue(_Page):
                 at = start
                 continue
             if tag[0] == b"template" and self.text(named.get(b"lang")) in (b"", b"html"):
+                begins = len(self.out)
                 at = self.markup(start)
+                self.marked = (begins, len(self.out))
                 continue
             end = self.source.find(b"</" + tag[0], start)
             end = end if end >= 0 else len(source)
             if tag[0] == b"script":
                 self.script(start, end, named)
             at = self.behind(b">", end)
+
+    def said(self, start: int, end: int) -> list[tuple[int, int]]:
+        """``export default defineComponent({...})`` gives back what it is given, so the program has the object alone."""
+        call = _DEFINES.search(self.source, start, end)
+        close = self.closing(call.end() - 1, end) if call is not None else end
+        if call is None or close >= end or not self.source.startswith(b"{", self.blank(call.end())):
+            return [(start, end)]
+        return [(start, call.start(1)), (call.end(), close), (close + 1, end)]
 
     def markup(self, at: int) -> int:
         """Reads a template up to its end, and gives the place behind it."""
@@ -505,6 +522,9 @@ class _Vue(_Page):
         self.say(b"}")
 
 
+_DEFINES = re.compile(
+    rb"^[ \t]*export\s+default\s+((?:defineComponent|defineNuxtComponent|Vue\.extend)\s*)(?:<[^>()]*>\s*)?\(", re.MULTILINE
+)
 _DIRECTIVES = frozenset(b"v-text v-html v-show v-if v-else v-else-if v-for v-on v-bind v-model v-slot v-pre v-once v-memo v-cloak".split())
 
 

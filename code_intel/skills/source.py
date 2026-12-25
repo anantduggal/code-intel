@@ -18,6 +18,8 @@ import mmap
 import os
 import re
 import subprocess
+from array import array
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -25,9 +27,12 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
-from code_intel.skills.grammar import Stands, stands_at
+from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, stands_at
+from pipeline.languages.of_file import is_python_text, suffix
 from pipeline.scan import leads_out
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -58,13 +63,18 @@ _STAGED = re.compile(r"\d{6} [0-9a-f]+ [0-3]\t")  # what ``git ls-files --stage`
 _SUBMODULE = "160000"  # its mode for a submodule
 _AROUND = 200  # bytes of a big file's line shown on each side of a match
 _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|export\s+\*|use\s|#include\b|require\()")
+#: What the line of an import has that names a module: ``"a/set"`` alone or behind a name of its own, ``from "a/set"``.
+_IMPORTS_FROM = {
+    ".go": re.compile(r"""^\s*(?:import\s*\(?\s*)?(?:[\w.]+\s+)?["`][^"`]*["`]\s*\)?\s*(?:;|//|/\*|$)"""),
+    **dict.fromkeys(_TS_EXTENSIONS, re.compile(r"""\bfrom\s*["']""")),
+}
 # Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows; a
 # ``/*`` only when it is not closed again on the line (``/* a */ total()`` is code).
 _COMMENT_LINE = re.compile(r"^\s*(//|/\*(?!.*\*/)|<!--|(#|--|\*)(\s|$)|\*/)")
-_DEFINING_KEYWORD = re.compile(r"(\b(def|class|func|fn|fun|function|interface|type|struct|enum|trait)|\bfunc\s*\([^)]*\))\s+$")
-_CALL_AFTER = re.compile(r"\s*(\(|<[^>]*>\s*\(|!?\s*\()")  # name( / name<T>( / name!( (a Rust macro)
-_DECORATOR_BEFORE = re.compile(r"^\s*@[\w.]*$")
-_RECEIVER_BEFORE = re.compile(r"([\w.()\[\]]*)\.\s*$")
+_DEFINING_KEYWORDS = frozenset({"def", "class", "func", "fn", "fun", "function", "interface", "type", "struct", "enum", "trait"})
+_GO_RECEIVER = re.compile(r"\bfunc\s*\(")
+_CALL_AFTER = re.compile(r"\s*(?:(?:!\s*)?\(|(<))")  # name( / name!( (a Rust macro) / name<T>(, whose end `use_shape` looks up
+_DECORATOR = re.compile(r"\s*@([\w.]*)")
 #: The quote characters that open a string, per file extension; Rust's ``'`` also starts a lifetime (``Foo<'a>``).
 _QUOTES: Mapping[str, tuple[str, ...]] = defaultdict(lambda: ('"', "'", "`"), {".rs": ('"',)})
 #: Languages where ``//`` and ``/*`` start a comment anywhere on a line (in Python ``//`` divides).
@@ -72,6 +82,11 @@ _SLASH_COMMENTS = frozenset(
     {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".java", ".rs", ".kt", ".kts", ".scala", ".c", ".h"}
     | {".cc", ".cpp", ".hpp", ".cs", ".swift", ".php", ".dart", ".vue", ".svelte"}
 )
+#: What stands before a name in code that is a text: what is given to ``eval``, and an import.
+_EVALUATED = re.compile(r"""\b(?:eval|exec|Function|setTimeout|setInterval)\(\s*[rbuf]*["'`][^"'`]*$""")
+_BROUGHT_IN = re.compile(r"\bfrom\s+[\w.]+\s+import\s+(?:[\w, ]+,\s*)?$")
+#: Languages where ``$`` is a letter like any other.
+_DOLLAR_IN_A_NAME = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".java"})
 
 
 @dataclass(frozen=True, order=True)
@@ -104,7 +119,7 @@ class Shape(Enum):
 def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None) -> list[Match]:
     """Every whole-word match of any of ``names`` in the text files under ``root``, or in these ``files`` of it alone, in line order."""
     spelled = [n.encode() for n in names]
-    pattern = re.compile(rb"\b(" + b"|".join(re.escape(n) for n in spelled) + rb")\b")
+    pattern = re.compile(rb"(?<!\w)(" + b"|".join(re.escape(n) for n in spelled) + rb")(?!\w)")
     out: list[Match] = []
     for rel in source_files(root) if files is None else files:
         source = _read(f"{root}/{rel}")
@@ -116,20 +131,46 @@ def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None)
 
 
 def _in_text(rel: str, text: str, names: Sequence[str]) -> Iterator[Match]:
-    number, start = 1, 0  # of the line that was last looked at
-    for at, name in sorted((at, word) for word in names for at in _words(text, word)):
-        if (begins := text.rfind("\n", start, at) + 1) > start:  # "\n" only: the parser counts no other line break
-            number, start = number + text.count("\n", start, begins), begins
-        end = text.find("\n", at)
-        yield Match(rel, number, at - start, text[start : end if end != -1 else None], name)
+    number, start, end, line = 1, 0, -1, ""  # of the line that was last looked at
+    also = also_in_a_name(rel)
+    for at, name in sorted((at, word) for word in names for at in _words(text, word, also)):
+        if at > end:
+            if (begins := text.rfind("\n", start, at) + 1) > start:  # "\n" only: the parser counts no other line break
+                number, start = number + text.count("\n", start, begins), begins
+            end = found if (found := text.find("\n", at)) != -1 else len(text)
+            line = text[start:end]
+        yield Match(rel, number, at - start, line, name)
 
 
-def _words(text: str, name: str) -> Iterator[int]:
-    """Where ``name`` stands as a whole word, as ``\b`` has it; a plain search is much faster than one with a pattern."""
+def is_a_name(word: str) -> bool:
+    """Whether a search for it as one word can find it: a name of one of our languages, and no route, no text."""
+    return re.fullmatch(r"#?[\w$]+", word) is not None
+
+
+def has_a_name(line: str, names: Iterable[str], path: str) -> bool:
+    """Whether one of the names stands in this line of the file."""
+    return any(True for name in names for _ in _words(line, name, also_in_a_name(path)))
+
+
+def hands_it_on(line: str, names: Iterable[str], path: str) -> bool:
+    """Whether a line with a link to something of these names takes it as a value (``{"a": price}``, ``key=price``): each line does that does
+    not show every one of the names called, or something looked up on it."""
+    at = [Match(path, 0, col, line, name) for name in names for col in _words(line, name, also_in_a_name(path))]
+    return not at or any(use_shape(m) is Shape.OTHER and not line[m.col + len(m.name) :].lstrip().startswith(".") for m in at)
+
+
+def also_in_a_name(path: str) -> str:
+    """What belongs to a name in this file beside letters, digits and "_": there ``price`` is another name than ``$price``."""
+    return "$" if os.path.splitext(path)[1] in _DOLLAR_IN_A_NAME else ""
+
+
+def _words(text: str, name: str, also: str = "") -> Iterator[int]:
+    """Where ``name`` stands as a whole word, as ``\b`` has it, and with ``also`` in a word; a plain search is much faster than one with a
+    pattern."""
     at = text.find(name)
     while at != -1:
         end = at + len(name)
-        if not any(c.isalnum() or c == "_" for c in (text[at - 1 : at], text[end : end + 1])):
+        if not any(c.isalnum() or c == "_" or (c and c in also) for c in (text[at - 1 : at], text[end : end + 1])):
             yield at
         at = text.find(name, end)
 
@@ -139,7 +180,7 @@ def _in_big_file(root: Path, rel: str, names: Sequence[bytes], pattern: re.Patte
     path = root / rel
     try:
         if path.stat().st_size <= MAX_FILE_BYTES:
-            return  # binary, or not to be read
+            return  # it cannot be read now
         with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
             if b"\0" in data[:8192] or all(data.find(name) == -1 for name in names):
                 return
@@ -194,37 +235,148 @@ def _walk(root: Path) -> list[str]:
 
 
 def _read(path: str) -> bytes | None:
-    """The bytes of a text file, or None when it is too big, unreadable or binary (a NUL byte in its first 8 KiB)."""
+    """The bytes of a text file, none of a binary one (a NUL byte in its first 8 KiB). None when it is too big, or cannot be read now."""
     try:
         with open(path, "rb", buffering=0) as file:
             data = file.read() if os.fstat(file.fileno()).st_size <= MAX_FILE_BYTES else None
     except OSError:
         return None
-    return None if data is None or b"\0" in data[:8192] else data
+    return b"" if data is not None and b"\0" in data[:8192] else data
+
+
+# ------------------------------------------------------------------------------------------------ one line
+
+
+class _Line:
+    """What stands where on a line, read once. A bundle is one line of up to `MAX_FILE_BYTES` with thousands of matches, so a
+    match looks its column up here and never reads the line again."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._places: dict[str, array[int]] = {}
+        self._comments: dict[tuple[str, ...], tuple[list[int], list[int]]] = {}
+        self._literals: dict[tuple[int, int], str] = {}
+
+    def places(self, pattern: str) -> array[int]:
+        """The columns where a pattern starts, in order."""
+        if pattern not in self._places:
+            self._places[pattern] = array("I", (found.start() for found in re.finditer(pattern, self.text)))
+        return self._places[pattern]
+
+    def last(self, pattern: str, end: int) -> int:
+        """The last column before ``end`` where the pattern starts, or -1."""
+        places = self.places(pattern)
+        i = bisect_left(places, end)
+        return places[i - 1] if i else -1
+
+    def next(self, pattern: str, start: int) -> int:
+        """The first column from ``start`` on where the pattern starts, or -1."""
+        places = self.places(pattern)
+        i = bisect_left(places, start)
+        return places[i] if i < len(places) else -1
+
+    def in_quotes(self, quote: str, col: int) -> bool:
+        """An odd number of these quotes, the escaped ones left out, before the column."""
+        return bisect_left(self.places(rf"(?<!\\){quote}"), col) % 2 == 1
+
+    def in_comment(self, col: int, quotes: tuple[str, ...]) -> bool:
+        """A ``//``, or a ``/*`` not closed again, outside any string before the column."""
+        if quotes not in self._comments:
+            line, block = ([i for i in self.places(p) if not any(self.in_quotes(q, i) for q in quotes)] for p in (r"/(?=/)", r"/(?=\*)"))
+            self._comments[quotes] = line, block
+        line, block = self._comments[quotes]
+        end = col - 1  # both characters of a marker stand before the column
+        opened = bisect_left(block, end)
+        return bool(line and line[0] < end) or bool(opened and self.last(r"\*(?=/)", end) < block[opened - 1])
+
+    def in_template_code(self, col: int) -> bool:
+        """Inside a JS template literal, but within a ``${...}`` substitution, which is code."""
+        return self.last(r"\$(?=\{)", col - 1) > max(self.last("`", col), self.last(r"\}", col))
+
+    def literal(self, col: int, quotes: Sequence[str]) -> str:
+        """The quoted literal around the column, or ``""``."""
+        for q in quotes:
+            i, j = self.last(q, col), self.next(q, col)
+            if i != -1 and j != -1 and not self.in_quotes(q, i):
+                if (i, j) not in self._literals:
+                    self._literals[i, j] = self.text[i + 1 : j]
+                return self._literals[i, j]
+        return ""
+
+    @functools.cached_property
+    def is_comment(self) -> bool:
+        return bool(_COMMENT_LINE.match(self.text))
+
+    @functools.cached_property
+    def is_import(self) -> bool:
+        return bool(_IMPORT_LINE.match(self.text))
+
+    @functools.cached_property
+    def decorator(self) -> range:
+        """The columns of a name that the line, up to there, only decorates with: ``@name``, ``@pkg.name``."""
+        found = _DECORATOR.match(self.text)
+        return range(found.start(1), found.end(1) + 1) if found else range(0)
+
+    @functools.cached_property
+    def _wide(self) -> tuple[list[int], list[int]]:
+        """The columns of the characters outside ASCII, and how many bytes more than characters there are up to each."""
+        at = [] if self.text.isascii() else [i for i, c in enumerate(self.text) if c > "\x7f"]
+        return at, list(itertools.accumulate((len(self.text[i].encode()) - 1 for i in at), initial=0))
+
+    def byte_column(self, col: int) -> int:
+        """The column in UTF-8 bytes, as Python's parser counts."""
+        at, more = self._wide
+        return col + more[bisect_left(at, col)]
+
+
+@functools.lru_cache(maxsize=1)  # the matches come line by line
+def _line(text: str) -> _Line:
+    return _Line(text)
 
 
 # ------------------------------------------------------------------------------------------------ what a match is
 
 
+def _end_before(m: Match) -> int:
+    """The column where the text before the match ends, blanks left out."""
+    end = m.col
+    while end and m.text[end - 1].isspace():
+        end -= 1
+    return end
+
+
 def use_shape(m: Match) -> Shape:
     """How the code use at ``m`` is written: a decoration, a call, or any other use."""
-    before = m.text[: m.col]
-    if before.rstrip().endswith("@") or _DECORATOR_BEFORE.match(before):
+    line, end = _line(m.text), _end_before(m)
+    if (end and m.text[end - 1] == "@") or m.col in line.decorator:
         return Shape.DECORATOR
-    return Shape.CALL if _CALL_AFTER.match(m.text[m.col + len(m.name) :]) else Shape.OTHER
+    after = _CALL_AFTER.match(m.text, m.col + len(m.name))
+    if after and after.group(1):  # ``<``: the first ``>`` has to stand before the bracket
+        closed = line.next(">", after.end())
+        return Shape.CALL if closed != -1 and closed == line.next(r">(?=\s*\()", after.end()) else Shape.OTHER
+    return Shape.CALL if after else Shape.OTHER
 
 
 def receiver(m: Match) -> str:
     """The expression the name is looked up on (``self``, ``self.ctx``, ``super()``); ``""`` for a bare name."""
-    found = _RECEIVER_BEFORE.search(m.text[: m.col])
-    return found.group(1) if found else ""
+    dot = _end_before(m) - 1
+    return m.text[_line(m.text).last(r"[^\w.()\[\]]", dot) + 1 : dot] if dot >= 0 and m.text[dot] == "." else ""
 
 
+@functools.lru_cache(maxsize=64)  # one literal can hold thousands of matches
 def names_itself(literal: str, name: str) -> bool:
     """A string literal that IS the name (``"total"``, ``"pkg.mod.total"``, ``"mod:total"``), as getattr, registries
     and config keys spell it."""
     v = literal.strip()
     return v == name or v.endswith(("." + name, ":" + name, "/" + name))
+
+
+def runs_as_text(m: Match) -> bool:
+    """Whether the words around the match are code that runs the name, or brings it in, though they stand in a string: ``lib.pay(4)`` for
+    ``python -c``, ``from lib import pay``, and ``pay(4)`` where ``eval`` gets it. A name in a sentence is none."""
+    called = m.text[m.col + len(m.name) :].lstrip().startswith("(")
+    before = m.text[max(m.col - _AROUND, 0) : m.col]
+    return (called and (before.endswith(".") or _EVALUATED.search(before) is not None)) or _BROUGHT_IN.search(before) is not None
 
 
 def innermost(spans: Sequence[Span], line: int) -> str:
@@ -238,12 +390,18 @@ def innermost(spans: Sequence[Span], line: int) -> str:
 
 def _keyword_before(m: Match) -> bool:
     """A defining keyword right before the match (``def total``, ``pub fn total``, ``func (s *S) total``)."""
-    return bool(_DEFINING_KEYWORD.search(m.text[: m.col]))
+    end = _end_before(m)
+    if end in (0, m.col):
+        return False
+    if m.text[end - 1] == ")":
+        return bool(_GO_RECEIVER.search(m.text, m.text.rfind(")", 0, end - 1) + 1, end - 1))
+    return m.text[_line(m.text).last(r"\W", end) + 1 : end] in _DEFINING_KEYWORDS
 
 
-def _first_on_line(m: Match) -> bool:
-    found = re.search(r"\b" + re.escape(m.name) + r"\b", m.text)
-    return found is not None and found.start() == m.col
+def first_on_line(m: Match) -> bool:
+    """The match is the first place of its name on the line."""
+    letter = rf"[\w{re.escape(also_in_a_name(m.path))}]"
+    return _line(m.text).next(rf"(?<!{letter}){re.escape(m.name)}(?!{letter})", 0) == m.col
 
 
 # ------------------------------------------------------------------------------------------------ per-file views
@@ -260,6 +418,10 @@ class SourceView(Protocol):
     def text_at(self, m: Match) -> str | None:
         """None when the match is code. In a string or comment: the string's value when the match sits in a one-line
         string literal, else ``""``."""
+        ...
+
+    def in_docs(self, m: Match) -> bool:
+        """The match is in a comment or in a docstring, which nothing runs. Asked where `text_at` says text."""
         ...
 
     def defines(self, m: Match) -> bool:
@@ -283,13 +445,27 @@ class SourceView(Protocol):
         """What stands there, asked of a use in code that nothing else explains."""
         ...
 
+    def names_a_module(self, m: Match) -> bool:
+        """The match is a word in the path of a module that an import names."""
+        ...
+
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """The function that alone can name the function defined on these lines (see `home_of`)."""
+        ...
+
+    @property
+    def source(self) -> bytes:
+        """The text of the file."""
+        ...
+
 
 def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) -> SourceView:
     """The exact view for a Python file that parses, the line-pattern view for anything else. ``def_starts``: the
     names of the graph's defs by first line, which tell a definition the line patterns cannot (a Java or JS method)."""
-    if path.endswith((".py", ".pyi")):
+    if suffix(path) in ("", *PYTHON_EXTENSIONS):
         try:
-            view = PythonView.parse((root / path).read_text(encoding="utf-8", errors="replace"))
+            text = (root / path).read_text(encoding="utf-8", errors="replace")
+            view = PythonView.parse(text) if path.endswith(".pyi") or is_python_text(path, text) else None
         except OSError:
             view = None
         if view is not None:
@@ -319,29 +495,35 @@ class LineView:
         ``""`` when the line has no closing quote or an escaped quote sits between the opening one and the match.
         None otherwise: code, which includes a backtick string's ``${...}`` (after the last backtick, a ``${`` with no
         ``}`` after it)."""
-        before = m.text[: m.col]
-        if _COMMENT_LINE.match(m.text) or (self.slash_comments and _comment_open(before, self.quotes)):
+        line = _line(m.text)
+        if line.is_comment or (self.slash_comments and line.in_comment(m.col, self.quotes)):
             return ""
-        open_quote = next((q for q in self.quotes if _unescaped(before, q) % 2 == 1), None)
-        if open_quote is None or (open_quote == "`" and _in_template_code(before)):
+        open_quote = next((q for q in self.quotes if line.in_quotes(q, m.col)), None)
+        if open_quote is None or (open_quote == "`" and line.in_template_code(m.col)):
             return None
-        return _quoted_value(m.text, m.col, self.quotes)
+        return line.literal(m.col, self.quotes)
+
+    def in_docs(self, m: Match) -> bool:
+        line = _line(m.text)
+        return line.is_comment or (self.slash_comments and line.in_comment(m.col, self.quotes))
 
     def defines(self, m: Match) -> bool:
         """A defining keyword right before the match, or the graph has a def of this name starting on this line and
         the match is the name's first whole-word occurrence on it."""
-        return _keyword_before(m) or (m.name in self.def_starts.get(m.line, ()) and _first_on_line(m))
+        return _keyword_before(m) or (m.name in self.def_starts.get(m.line, ()) and first_on_line(m))
 
     def imports(self, m: Match) -> bool:
         """The line starts like an import or re-export: ``import``, ``from x import``, ``export {``, ``export *``,
         ``use``, ``#include`` or ``require(``."""
-        return bool(_IMPORT_LINE.match(m.text))
+        return _line(m.text).is_import
 
     def import_alias(self, m: Match) -> str | None:
         """On an import line, ``y`` when ``<name> as y`` stands at the match; otherwise None. ``default`` is none: JavaScript
         reserves the word (ECMA-262, 12.7.2), so what is exported as that has another name where it is used."""
-        alias = re.compile(re.escape(m.name) + r"\s+as\s+(\w+)").match(m.text, m.col) if self.imports(m) else None
-        return alias.group(1) if alias and alias.group(1) != "default" else None
+        alias = re.compile(re.escape(m.name) + r"\s+as\s+(\w+)").match(m.text, m.col)
+        if alias is None or alias.group(1) == "default" or not (self.imports(m) or self.stands(m) is Stands.IMPORT):
+            return None
+        return alias.group(1)
 
     def local(self, m: Match) -> bool:
         """Always False: line patterns cannot see bindings, so every use stays open."""
@@ -351,41 +533,29 @@ class LineView:
     def _source(self) -> bytes:
         return (_read(os.fspath(self.file)) if self.file is not None else None) or b""
 
+    @property
+    def source(self) -> bytes:
+        """The text of the file; read once, and only when the grammar is asked."""
+        return self._source
+
     def stands(self, m: Match) -> Stands:
         """What stands there by the file's grammar. It is read only for a use that nothing else explains."""
-        extension = self.file.suffix if self.file is not None else ""
-        return stands_at(self._source, extension, m.line, len(m.text[: m.col].encode()), m.name)
+        return stands_at(self.source, self._extension, m.line, _line(m.text).byte_column(m.col), m.name)
 
+    def names_a_module(self, m: Match) -> bool:
+        """By the file's grammar, too, which is asked only where the line can be such an import."""
+        if self._extension in _IMPORTS_FROM and not _IMPORTS_FROM[self._extension].search(m.text):
+            return False
+        return names_a_module(node_at(self.source, self._extension, m.line, _line(m.text).byte_column(m.col), m.name))
 
-def _comment_open(before: str, quotes: Sequence[str]) -> bool:
-    """A ``//``, or a ``/*`` not closed again, outside any string before the match."""
-    for marker in ("//", "/*"):
-        i = before.find(marker)
-        while i != -1:
-            outside = all(_unescaped(before[:i], q) % 2 == 0 for q in quotes)
-            if outside and (marker == "//" or "*/" not in before[i:]):
-                return True
-            i = before.find(marker, i + 1)
-    return False
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """TypeScript."""
+        tree = _tree(self.source, self._extension) if self._extension in _TS_EXTENSIONS else None
+        return home_of(tree, self.source, first, last, name) if tree is not None else None
 
-
-def _unescaped(text: str, quote: str) -> int:
-    return text.count(quote) - text.count("\\" + quote)
-
-
-def _in_template_code(before: str) -> bool:
-    """Inside a JS template literal, but within a ``${...}`` substitution, which is code."""
-    literal = before[before.rfind("`") + 1 :]
-    return literal.rfind("${") > literal.rfind("}")
-
-
-def _quoted_value(line: str, col: int, quotes: Sequence[str]) -> str:
-    """The quoted literal around the column, or ``""``."""
-    for q in quotes:
-        i, j = line.rfind(q, 0, col), line.find(q, col)
-        if i != -1 and j != -1 and _unescaped(line[:i], q) % 2 == 0:
-            return line[i + 1 : j]
-    return ""
+    @property
+    def _extension(self) -> str:
+        return self.file.suffix if self.file is not None else ""
 
 
 @dataclass
@@ -395,7 +565,9 @@ class PythonView:
 
     root: Node
     source: bytes
-    locals_of: dict[tuple[int, str], set[tuple[int, int]]] = field(default_factory=dict)  # a statement, a name -> its local uses there
+    #: The first and the last line of a statement at the top of the file, and a name -> its local uses there.
+    locals_of: dict[tuple[int, int, str], set[tuple[int, int]]] = field(default_factory=dict)
+    values: dict[int, str] = field(default_factory=dict)  # where a one-line string begins -> its value
 
     @classmethod
     def parse(cls, text: str) -> PythonView | None:
@@ -404,9 +576,13 @@ class PythonView:
         root = _tree(source, ".py")
         return cls(root, source) if root is not None and not root.has_error else None
 
+    @functools.cached_property
+    def _lines(self) -> list[bytes]:
+        return self.source.split(b"\n")
+
     def _around(self, m: Match) -> Iterator[Node]:
         """What stands at the match, and then what is around that, from the inside."""
-        column = len(m.text[: m.col].encode())
+        column = _line(m.text).byte_column(m.col)
         node = self.root.descendant_for_point_range((m.line - 1, column), (m.line - 1, column + len(m.name.encode())))
         while node is not None:
             yield node
@@ -415,7 +591,7 @@ class PythonView:
     def enclosing(self, line: int) -> str | None:
         """The innermost def or class around ``line`` by the parser, decorators included; ``""`` at module level.
         Never None."""
-        text = self.source.split(b"\n", line)[line - 1]
+        text = self._lines[line - 1]
         at = line - 1, len(text) - len(text.lstrip())
         node, names, inner = self.root.descendant_for_point_range(at, at), list[str](), None
         while node is not None:
@@ -436,8 +612,15 @@ class PythonView:
             if node.type == "comment":
                 return ""
             if node.type == "string":
-                return _literal(_text_of(node)) if node.start_point.row == node.end_point.row else ""
+                if node.start_byte not in self.values:
+                    self.values[node.start_byte] = _literal(_text_of(node)) if node.start_point.row == node.end_point.row else ""
+                return self.values[node.start_byte]
         return None
+
+    def in_docs(self, m: Match) -> bool:
+        """A string that is a statement of its own is a docstring, wherever it stands."""
+        string = next((node for node in self._around(m) if node.type == "string"), None)
+        return string is None or (string.parent is not None and string.parent.type == "expression_statement")
 
     def defines(self, m: Match) -> bool:
         """The match is the name of a def or class."""
@@ -470,24 +653,25 @@ class PythonView:
             inner = outer
         return Stands.ALONE
 
-    @functools.cached_property
-    def _as_python_reads_it(self) -> ast.Module | None:
-        try:
-            return ast.parse(self.source)
-        except (SyntaxError, ValueError):
-            return None
+    def names_a_module(self, m: Match) -> bool:
+        """The match is in ``a.b`` of ``from a.b import x`` or of ``import a.b`` (reference, The import statement)."""
+        return names_a_module(next(self._around(m), None))
+
+    def home(self, first: int, last: int, name: str) -> Home | None:
+        """Of a function in a function, as `home_of` has it."""
+        return home_of(self.root, self.source, first, last, name)
 
     def local(self, m: Match) -> bool:
         """The use at the match is local by Python's scoping rule (see `SourceView.local`). What a name is in a statement of the file is
         found once, from that one alone: nothing around it is a function."""
         node, *around = self._around(m)
-        if _is_member(node, around) or (tree := self._as_python_reads_it) is None:  # ``x.name`` is looked up on x, never in a scope
+        if _is_member(node, around) or not around:  # ``x.name`` is looked up on x, never in a scope
             return False
-        statement = next((n for n, part in enumerate(tree.body) if _first_line(part) <= m.line <= (part.end_lineno or part.lineno)), -1)
-        if (statement, m.name) not in self.locals_of:
-            self.locals_of[statement, m.name] = _local_uses(tree.body[statement], m.name) if statement >= 0 else set()
-        byte_col = len(m.text[: m.col].encode("utf-8"))  # the parser's columns count UTF-8 bytes, a match's characters
-        return (m.line, byte_col) in self.locals_of[statement, m.name]
+        statement = [node, *around][-2]  # the last is the file
+        first, last = statement.start_point.row + 1, statement.end_point.row + 1
+        if (first, last, m.name) not in self.locals_of:
+            self.locals_of[first, last, m.name] = _local_uses(self._lines[first - 1 : last], first, m.name)
+        return (m.line, _line(m.text).byte_column(m.col)) in self.locals_of[first, last, m.name]
 
 
 _DEFINITIONS = frozenset({"function_definition", "class_definition"})  # as the grammar of Python names them
@@ -497,11 +681,6 @@ _IMPORTS = frozenset({"import_statement", "import_from_statement", "future_impor
 def _is_member(node: Node, around: Sequence[Node]) -> bool:
     """``name`` of ``x.name``."""
     return bool(around) and around[0].type == "attribute" and around[0].child_by_field_name("attribute") == node
-
-
-def _first_line(statement: ast.stmt) -> int:
-    """Its decorators stand above it."""
-    return min([statement.lineno, *(d.lineno for d in getattr(statement, "decorator_list", ()))])
 
 
 def _text_of(node: Node | None) -> str:
@@ -541,17 +720,40 @@ class _Binding(Enum):
     CLASS = "class"  # a class body: open there; skipped by the functions inside it
 
 
-def _local_uses(statement: ast.stmt, name: str) -> set[tuple[int, int]]:
-    """(line, UTF-8 byte column) of every local use of ``name`` in a statement of a file: parameters, keyword labels, names a function
-    binds for itself."""
+class _Name(NamedTuple):
+    """The name whose uses are looked for, and where."""
+
+    name: str
+    lines: list[int]  # that have it, in order
+
+    def is_in(self, node: ast.AST) -> bool:
+        """Whether a line of the node has it. What has none neither binds nor uses it: most of a long class need not be walked through."""
+        if (last := getattr(node, "end_lineno", None)) is None:  # arguments, a generator: these have no place of their own
+            return True
+        first = min([getattr(node, "lineno", 1), *(d.lineno for d in getattr(node, "decorator_list", ()))])  # they stand above it
+        at = bisect_left(self.lines, first)
+        return at < len(self.lines) and self.lines[at] <= last
+
+
+def _local_uses(statement: list[bytes], first: int, name: str) -> set[tuple[int, int]]:
+    """(line, UTF-8 byte column) of every local use of ``name`` in a statement at the top of a file, whose lines these are from line
+    ``first`` on: parameters, keyword labels, names a function binds for itself."""
+    try:
+        parts = ast.parse(b"\n".join(statement)).body
+    except (SyntaxError, ValueError):
+        return set()
     out: set[tuple[int, int]] = set()
-    _visit(statement, name, (), out)
-    return out
+    sought = _Name(name, [n for n, line in enumerate(statement, 1) if name.encode() in line])
+    for part in parts:
+        _visit(part, sought, (), out)
+    return {(line + first - 1, column) for line, column in out}
 
 
-def _visit(node: ast.AST, name: str, scopes: tuple[_Binding, ...], out: set[tuple[int, int]]) -> None:
+def _visit(node: ast.AST, name: _Name, scopes: tuple[_Binding, ...], out: set[tuple[int, int]]) -> None:
     """``scopes``: how each enclosing function, comprehension or class body binds ``name``, innermost last."""
-    if _is_local_use(node, name, scopes):
+    if not name.is_in(node):
+        return
+    if _is_local_use(node, name.name, scopes):
         out.add((getattr(node, "lineno", 0), getattr(node, "col_offset", 0)))
     if isinstance(node, _FUNCTION):
         _visit_function(node, name, scopes, out)
@@ -579,7 +781,7 @@ def _is_local_use(node: ast.AST, name: str, scopes: Sequence[_Binding]) -> bool:
     return isinstance(node, ast.Name) and node.id == name and _resolves_locally(scopes)
 
 
-def _visit_function(fn: _Function, name: str, scopes: tuple[_Binding, ...], out: set[tuple[int, int]]) -> None:
+def _visit_function(fn: _Function, name: _Name, scopes: tuple[_Binding, ...], out: set[tuple[int, int]]) -> None:
     """Decorators, defaults and annotations in the scope around ``fn``; parameters and body in its own."""
     for part in _outer_parts(fn):
         _visit(part, name, scopes, out)
@@ -612,10 +814,10 @@ def _resolves_locally(scopes: Sequence[_Binding]) -> bool:
     return False
 
 
-def _binding(scope: _Function | _Comprehension, name: str) -> _Binding:
+def _binding(scope: _Function | _Comprehension, name: _Name) -> _Binding:
     """How ``scope`` binds ``name`` in its own body; an import, def, class or ``global`` outranks an assignment."""
-    found = {_binding_of(node, name) for node in _own_nodes(scope)}
-    if isinstance(scope, _FUNCTION) and _is_param(scope.args, name):
+    found = {_binding_of(node, name.name) for node in _own_nodes(scope, name)}
+    if isinstance(scope, _FUNCTION) and _is_param(scope.args, name.name):
         found.add(_Binding.LOCAL)
     return next((b for b in (_Binding.MAYBE_TARGET, _Binding.NONLOCAL, _Binding.LOCAL) if b in found), _Binding.NONE)
 
@@ -663,8 +865,8 @@ def _body(scope: _Function) -> list[ast.AST]:
     return [scope.body] if isinstance(scope, ast.Lambda) else list(scope.body)
 
 
-def _own_nodes(scope: _Function | _Comprehension) -> list[ast.AST]:
-    """The nodes evaluated in ``scope`` itself: not inside a nested function, class or comprehension (their names are
+def _own_nodes(scope: _Function | _Comprehension, name: _Name) -> list[ast.AST]:
+    """The nodes evaluated in ``scope`` itself that ``name`` can stand in: not inside a nested function, class or comprehension (their names are
     their own), but each nested def or class node itself (its name binds here)."""
     if isinstance(scope, _COMPREHENSION):
         first, *rest = scope.generators
@@ -674,6 +876,8 @@ def _own_nodes(scope: _Function | _Comprehension) -> list[ast.AST]:
     out: list[ast.AST] = []
     while stack:
         node = stack.pop()
+        if not name.is_in(node):
+            continue
         out.append(node)
         if not isinstance(node, _NEW_SCOPE):
             stack.extend(ast.iter_child_nodes(node))

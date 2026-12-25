@@ -13,11 +13,11 @@ from __future__ import annotations
 import logging
 import time
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -30,11 +30,10 @@ logger = logging.getLogger(__name__)
 
 _LAST_TIMINGS: dict[str, float] = {}
 
-# One build's roots and file cache, handed from the endpoint stage to the alive stage (which releases them).
-# Keyed by id(graph) with a finalizer, so an abandoned build frees them too. Re-reading and re-parsing in the
-# alive stage cost Django 2,788 file reads (17.4 MB) a second time per build. The roots let dead-code detection,
-# which knows only the main repository, read the ``--frontend`` files the endpoint stage read.
-_BUILD_FILES: dict[int, tuple[tuple, FileCache, list[tuple[str, Path]]]] = {}
+# One build's file cache, handed from the endpoint stage to the alive stage (which releases it).
+# Keyed by id(graph) with a finalizer, so an abandoned build frees it too. Re-reading and re-parsing in the
+# alive stage cost Django 2,788 file reads (17.4 MB) a second time per build.
+_BUILD_FILES: dict[int, tuple[tuple, FileCache]] = {}
 
 
 _WATCHED: set[int] = set()  # graphs with a finalizer already (one per graph, not one per build)
@@ -50,7 +49,7 @@ def _hand_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]], cache: 
     if key not in _WATCHED:
         weakref.finalize(graph, _forget, key)
         _WATCHED.add(key)
-    _BUILD_FILES[key] = (_roots_key(roots), cache, list(roots))
+    _BUILD_FILES[key] = (_roots_key(roots), cache)
 
 
 def _take_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]]) -> FileCache | None:
@@ -58,14 +57,6 @@ def _take_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]]) -> File
     if entry is None or entry[0] != _roots_key(roots):
         return None
     return entry[1]
-
-
-def _handed_roots(graph: KnowledgeGraph, repo_path: Path) -> list[tuple[str, Path]]:
-    """The roots the endpoint stage read for this graph, if they include *repo_path* at the top; else just it."""
-    entry = _BUILD_FILES.get(id(graph))
-    if entry is not None and ("", str(Path(repo_path).resolve())) in entry[0]:
-        return entry[2]
-    return [("", repo_path)]
 
 
 def _roots_key(roots: Sequence[tuple[str, Path]]) -> tuple:
@@ -105,6 +96,7 @@ def endpoint_node(hit: EndpointHit) -> Node:
     )
 
 
+@repo_files.whole_graph_stage
 def detect_framework_endpoints(
     graph: KnowledgeGraph,
     roots: Sequence[tuple[str, Path]],
@@ -145,6 +137,13 @@ def detect_framework_endpoints(
     return len(hits)
 
 
+@repo_files.whole_graph_stage
+def finds_routes_in(languages: Set[str], repo_path: Path) -> bool:
+    """Whether a plug-in looks for routes in files of one of these languages."""
+    plugins = load_frameworks(repo_sections(repo_path))
+    return any(not languages.isdisjoint(getattr(plugin, "route_languages", plugin.languages)) for plugin in plugins)
+
+
 def _place_routes(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> None:
     """Make the framework endpoints and their ROUTES_TO edges exactly *hits* (sorted): a full build starts with none,
     an incremental one with those it stored. A route still there keeps its node and edges; a node another stage made
@@ -159,31 +158,38 @@ def _place_routes(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> None:
     for nid, node in nodes.items():
         if nid in ours or graph.get_node(nid) is None:
             graph.add_node(node)
-    for (nid, handler), framework in routes.items():
+    for (nid, handler), (framework, sure) in routes.items():
         if (nid, handler) not in holding:
-            graph.add_edge(Edge(source_id=nid, target_id=handler, type=EdgeType.ROUTES_TO, metadata={"framework": framework}))
+            metadata = {"framework": framework}
+            graph.add_edge(Edge(source_id=nid, target_id=handler, type=EdgeType.ROUTES_TO, confidence=sure, metadata=metadata))
 
 
-def _routes_of(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> tuple[dict[str, Node], dict[tuple[str, str], str]]:
-    """The endpoint node of each route (its first declaration's), and (endpoint, handler) -> framework for each
-    handler the graph has, in declaration order."""
+def _routes_of(
+    graph: KnowledgeGraph, hits: Sequence[EndpointHit]
+) -> tuple[dict[str, Node], dict[tuple[str, str], tuple[str, float]]]:
+    """The endpoint node of each route (its first declaration's), and (endpoint, handler) -> (framework, how sure) for
+    each handler the graph has, in declaration order."""
     nodes: dict[str, Node] = {}
-    routes: dict[tuple[str, str], str] = {}
+    routes: dict[tuple[str, str], tuple[str, float]] = {}
     for hit in hits:
         node = endpoint_node(hit)
         node = nodes.setdefault(node.id, node)
         if hit.handler_id is not None and graph.get_node(hit.handler_id) is not None:
-            routes.setdefault((node.id, hit.handler_id), hit.framework)
+            routes.setdefault((node.id, hit.handler_id), (hit.framework, 1.0 if hit.sure else MAY_RUN))
     return nodes, routes
 
 
 def _keep_holding_routes(
-    graph: KnowledgeGraph, ours: set[str], nodes: Mapping[str, Node], routes: Mapping[tuple[str, str], str]
+    graph: KnowledgeGraph, ours: set[str], nodes: Mapping[str, Node], routes: Mapping[tuple[str, str], tuple[str, float]]
 ) -> set[tuple[str, str]]:
     """Remove the stored ROUTES_TO edges of framework endpoints that no route draws any more; returns the
     (endpoint, handler) pairs whose stored edge still holds."""
     stored = [e for e in graph.get_edges(EdgeType.ROUTES_TO) if e.source_id in nodes]
-    holding = {(e.source_id, e.target_id) for e in stored if routes.get((e.source_id, e.target_id)) == e.metadata.get("framework")}
+    holding = {
+        (e.source_id, e.target_id)
+        for e in stored
+        if routes.get((e.source_id, e.target_id)) == ((e.metadata or {}).get("framework"), e.confidence)
+    }
     graph.remove_edges([e for e in stored if e.source_id in ours and (e.source_id, e.target_id) not in holding])
     return holding
 
@@ -211,7 +217,7 @@ def framework_alive_roots(
         sections = repo_sections(repo_path)
     plugins = plugins if plugins is not None else load_frameworks(sections)
     t_start = time.perf_counter()
-    roots = roots or _handed_roots(graph, repo_path)
+    roots = roots or [("", repo_path)]
     ctx = FrameworkCtx(graph, roots, config=sections, file_cache=_take_over(graph, roots))
     out: dict[str, str] = {}
     # Handlers of endpoints a framework plug-in found (legacy endpoints keep their own rules)

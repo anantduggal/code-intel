@@ -18,8 +18,16 @@ Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `
 **Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
 a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
 all of them when there are several, and `metadata.built` those that build a value. A type that is only named, as in `fn f(t: &Twig)` or
-`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`) or in the body of a
-`macro_rules!`.
+`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`). In the body of a
+`macro_rules!` the macro is the user, and the name is looked up where the macro is used; where nobody uses it, the link is possible only.
+
+**Fields.** Each named, tuple and variant field is a node (`src/lib.rs:Order.paid:Field`, `State.Open.since`, `Pair.0`) that names its type in
+`metadata.owner`. A function has a `READS` or `WRITES` link to a field, with its `lines` and, where it sets the field, `values`. Whose field
+`x.paid` is, the type of `x` says: where the plug-in cannot tell the type, there is no link. What is put into an entry of a field
+(`x.lines[0] = line`) is put into the field. Possible writes are `&mut x.paid`, `ref mut` in a pattern and `*x.count = 1`. A literal that is
+given to a macro which may take it for a pattern (`case![Open { since }]`) is a possible read and a possible write. A name that a pattern
+gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `impact` of `Order.paid` answer with who sets and who reads it, and
+where the type has a method of that name, with the callers of the method as well. Search and dead code leave fields out.
 
 ## How the crate and module structure is found
 
@@ -37,10 +45,17 @@ all of them when there are several, and `metadata.built` those that build a valu
   A private import is visible to the module and its descendants. A restricted import such as `pub(super) use`
   widens that scope to the named ancestor and its descendants. Lookup follows a shared route once and
   remembers the answer for this build, including when the name is absent.
+- **A `use` inside a function** holds in the block it is written in. A name there means what the innermost block's
+  `use` brings in, the named ones before the globs, and only then what the module says. This goes for types too:
+  `use model::*; let p: Pt = load(); p.show()` calls `model::Pt::show`, also where the module has a `Pt` of its own.
+  A glob does not bring in a type or module that is private to where it comes from.
 
 ## How method calls are resolved
 
-A method call links only when the receiver's type is known; there is no guessing by name.
+A method call is linked by the receiver's type; a name alone never makes a link. Where nobody here can say the type, since the value comes
+from another crate, the traits in scope decide, as in Rust: a call is a possible one (0.6, `metadata.receiver = "unknown"`) of the project's trait
+that alone has a method of that name with as many arguments, is implemented for a type of another crate or for a type parameter, and
+while no type of the project has such a method of its own.
 
 `impact` on a trait method lists both its callers and the impls a signature change breaks, through the IMPLEMENTS
 edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will break: the 9 impls and
@@ -73,6 +88,8 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
   an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
   trait's method.
+- **What a method of a generic type gives** is read with the arguments of the type that has the method, at the end of the way through
+  pointers and `Deref`: `Arc<Registry<User>>`'s `first()` gives a `User`.
 - **Function items** can receive methods from blanket implementations constrained by a callable
   trait and from traits that extend those implementations. The receiver must resolve to a function
   and the argument count must match. A unique visible candidate stays possible (0.5) because
@@ -102,6 +119,7 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | `#[no_mangle]`, `#[export_name]`, a declaration in an `extern` block | `alive_exported` |
 | A function that an attribute macro hands out of the crate, on the function, its `impl` or a `mod` around it: `#[pyfunction]`, `#[pymethods]`, `#[napi]`, `#[wasm_bindgen]`, `#[tauri::command]`, `#[uniffi::export]`, `#[cxx::bridge]`, `#[program]`, `#[Object]`, `#[interface]`, `#[OpenApi]`, `#[ctor]` and more | `alive_exported` |
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
+| `serialize` and `deserialize` of the module or type that `#[serde(with = "path")]` names on a field or a variant, each where the type derives its trait | `alive_reference` |
 
 Some uses are not calls: a function named wherever an expression may stand (`.map(Error::regex)`, `0 => stop`,
 `done as *const ()`) or in the tokens of a macro call, and a call written in a `macro_rules!` body. These keep a
@@ -113,6 +131,11 @@ dependency), and what it hands out by its own source: `#[napi] impl` only the me
 Macros such as `#[tracing::instrument]` leave the function to the crate, so it is judged as without them. What any other macro does with its
 function is not known: where nothing uses the function, it is `suspected` with `dead_detail: given_to_macro`, not dead, and what it calls is
 kept. The tables are in `pipeline/languages/rust_macros.py`.
+
+**Calls without a link.** `unsafe { node.as_ref().unlink() }` has no link where the type of `node` is not known. A method that such a call may mean
+is `suspected` with `dead_detail: unplaced_call`, not dead, and the reason names the place of the call. A call may mean a method with its name and with
+as many arguments. Where the type is known and has no such method, only a trait's method is meant: `vec.len()` says nothing about the `len` of a
+struct of the project. The rules are in `pipeline/languages/rust_unplaced.py`.
 
 ## What to expect
 
