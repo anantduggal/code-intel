@@ -1365,6 +1365,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Builds, updates and reviews of a large project take less time.** What asks the graph for all links of one kind went through every link
+  each time, 47 times for dead code alone. They are sorted by kind once now.
 - **Dead code in a large Python project takes less time.** Whether a function is a fixture of pytest was looked up in a list of all fixtures of
   the project, also for one without a decorator, which can be none.
 - **Dead code in a Python project with large files takes less time.** Six patterns for commands of Typer, Fire, Click and argparse went
