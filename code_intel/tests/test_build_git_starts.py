@@ -38,7 +38,7 @@ _APART = {
 
 
 @pytest.mark.parametrize("more", [{}, _APART], ids=["code alone", "a file apart from the code"])
-def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, more: dict[str, str]) -> None:
+def test_one_committed_edit_starts_git_at_most_eleven_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, more: dict[str, str]) -> None:
     repo = _project(tmp_path)
     for name, text in more.items():
         repo.write(name, text)
@@ -61,7 +61,7 @@ def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monke
         patch.setattr(subprocess, "Popen", observe)
         said = build(repo.path, db, incremental=True)
         assert "Writing what changed to the database..." in said and "Incremental build complete" in said, said
-        assert len(started) <= 7, started
+        assert len(started) <= 7 + 4, started  # four for the note of the next question; the look before it asks git nothing
         started.clear()
         assert "Nothing changed" in build(repo.path, db, incremental=True)
         assert "log" not in started

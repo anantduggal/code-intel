@@ -41,6 +41,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
         monkeypatch.setenv(name, str(tmp_path / folder))
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # the user's own settings count here
     (tmp_path / "home/.gitconfig").write_text("[user]\n\tname = t\n\temail = t@example.com\n[include]\n\tpath = more\n")
+    (tmp_path / "home/dotfiles").write_text("nothing\n")
     repo = Repo(tmp_path / "repo")
     repo.write(".gitignore", ".code-intel/\nout/\n*.log\n")
     repo.write("shop/tax.py", "def rate():\n    return 1\n")
@@ -84,6 +85,7 @@ CHANGES: dict[str, Callable[[Repo], object]] = {
     "the user names another list": lambda repo: repo.git("config", "--global", "core.excludesFile", "~/list"),
     "a commit": lambda repo: repo.git("commit", "-q", "--allow-empty", "-m", "nothing"),
     "another branch": lambda repo: repo.git("switch", "-q", "-c", "other"),
+    "what the user's list leads to": lambda repo: _in("HOME", "dotfiles").write_text("gift.py\n"),
     "settings of the build": lambda repo: repo.write(".code-intel.toml", "[exclude]\n"),
 }
 
@@ -92,6 +94,9 @@ CHANGES: dict[str, Callable[[Repo], object]] = {
 def test_every_change_that_can_count_is_seen(repo: Repo, tmp_path: Path, change: str) -> None:
     graph, file = tmp_path / "graph", repo.path / "shop/tax.py"
     graph.mkdir()
+    if change == "what the user's list leads to":
+        _in("HOME", ".gitignore").symlink_to("dotfiles")
+        repo.git("config", "--global", "core.excludesFile", "~/.gitignore")
     state = file_state.file_state(file)
     look = seen.Look.at([repo.path], [repo.path / ".code-intel.toml"], graph)
     assert look is not None and state is not None
@@ -122,6 +127,23 @@ def test_a_new_file_is_seen_where_a_folder_keeps_its_stamp(
     assert seen.what_is_left(graph) == {}
     repo.write("gift.py", "a = 1\n")
     assert seen.what_is_left(graph) is None
+
+
+@pytest.mark.parametrize("name", [".code-intel.toml", ".gitignore", "shop/.gitignore"])
+def test_what_a_link_out_of_the_project_leads_to_is_not_opened(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Neither by a build for its note, nor by the question after it."""
+    db, secret, opened, read = repo.path / ".code-intel/graph.db", tmp_path / "secret", list[str](), Path.read_bytes
+    secret.write_text("[exclude]\n")
+    (repo.path / name).unlink(missing_ok=True)
+    (repo.path / name).symlink_to(secret)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: opened.append(os.path.realpath(self)) or read(self))
+    build(repo.path, db, incremental=False)
+    up_to_date(db)
+    repo.write("shop/gift.py", "gift = 1\n")
+    up_to_date(db)
+    assert opened and os.path.realpath(secret) not in opened
 
 
 def test_a_worktree_has_an_index_and_a_branch_of_its_own(repo: Repo, tmp_path: Path) -> None:
