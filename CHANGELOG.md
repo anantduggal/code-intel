@@ -1572,6 +1572,12 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **After an edit in the body of a TypeScript function you wait about a third less for the answer in a large project.** Of a function without a
+  written return type its callers learn from the body what they get, so an update took any line of it for one that they can see, and read whoever
+  imports the file again, directly or through others. Now only what leads to the returned value counts. In umami one more line in `getWebsite`
+  read 1,059 files again.
+  - An edit inside a callback that fills or sets what the function around it returns was missed: whoever uses the result kept the links from before.
+  - Your next build builds the graph once in full.
 - **A model that reviews with code-intel's graph gets the code that it asks for.** With `code-intel review --graph-tools` a model that lacked a function
   to judge a place could name it, and got its first six lines. `context` now gives the whole code of a function, method, class or constant, then a
   line for each thing that it uses and for each that uses it. It takes a field, a key or a column, too (the lines where it stands), a file, a
