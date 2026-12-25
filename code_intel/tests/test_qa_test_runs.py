@@ -91,6 +91,7 @@ def test_a_review_runs_tests_only_when_it_is_asked_and_says_what_that_means(chan
     assert plain.exit_code == 0 and ran.exit_code == 0, plain.output + ran.output
     assert [f["rule"] for f in json.loads(plain.output)["findings"] if f["rule"] == RULE] == []
     assert [f["rule"] for f in json.loads(ran.stdout)["findings"] if f["rule"] == RULE] == [RULE, RULE]
+    assert not [note for note in json.loads(ran.stdout)["notes"] if "trace limit" in note]  # every trace of so few calls is kept
     said = "Note: --run-tests-here runs the change's own code on this machine, with your network and your tokens: use it only on changes you trust"
     assert ran.stderr.splitlines()[0] == said and said not in plain.stderr
 
