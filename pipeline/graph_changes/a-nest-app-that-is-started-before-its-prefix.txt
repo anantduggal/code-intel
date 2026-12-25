@@ -1,0 +1,2 @@
+The Endpoints of a Nest app that the same function may start before it sets a global prefix or versions have prefix_dynamic, for Nest puts the
+addresses together as an app starts. substring(7, 1) in an exclude is the text from 1 to 7.

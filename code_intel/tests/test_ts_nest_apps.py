@@ -179,6 +179,9 @@ def _told(what: str) -> dict[str, str]:
             },
             {"/v2/guests/me", "/guests/me", "/orders/me"},
         ),
+        # it may be started already, and Nest puts the addresses together then; what it gives may be, too, and that says nothing
+        ({**_module("[Guests]"), **_main(_start("App", f"if (process.env.X) {{ await app.listen(1); return }}\n  {API}"))}, {"/guests/me?", "/orders/me?"}),
+        ({**_module("[Guests, Orders]"), **_main(_start("App", f"await app.get(Cache).init()\n  {API}"))}, {"/api/guests/me", "/api/orders/me"}),
     ],
 )  # fmt: skip
 def test_the_app_that_a_prefix_is_of(tmp_path: Path, files: dict[str, str], routes: set[str]) -> None:
@@ -227,6 +230,7 @@ def test_the_modules_that_an_app_imports(tmp_path: Path, imports: str, more: str
         ("LANGUAGES.map((path) => ({ path, method: RequestMethod.ALL }))", {"/api/guests/me", "/api/orders/me"}),
         ("[...loaded().map((language) => `/${language}{/*rest}`)]", {"/guests/me?", "/orders/me?"}),
         ("[ROUTE.substring(START)]", {"/guests/me?", "/orders/me?"}),
+        ("[`${ROUTE.substring(7, 1)}{/*rest}`]", {"/guests/me", "/api/orders/me"}),
         # one that cannot be read may be any path
         ("['guests/me', process.env.OUT]", {"/guests/me", "/orders/me?"}),
         ("['guests/:id(\\\\d+)']", {"/guests/me?", "/orders/me?"}),
