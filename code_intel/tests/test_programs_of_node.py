@@ -53,6 +53,28 @@ def _without(metadata: dict | None) -> dict:
     return {key: value for key, value in (metadata or {}).items() if key != "language"}
 
 
+@pytest.mark.parametrize("path", ["bin/www", "bin/www.js"])
+@pytest.mark.parametrize(
+    ("name", "gives", "told"),
+    [("bill", "", True), ("invoice", "", True), ("bill", "const rate = String;", False), ("invoice", "const rate = String;", False)],
+)
+def test_a_program_that_may_still_use_what_is_gone(tmp_path: Path, path: str, name: str, gives: str, told: bool) -> None:
+    """Its own function is renamed in the same change, or has something else by the name."""
+    from code_intel.review.engine import review
+
+    program = "#!/usr/bin/env node\nconst { rate } = require('../shop');\nfunction bill(x) {\n  const total = x + 1;\n  console.log(total);\n  return rate(total);\n}\nbill(1);\n"
+    shop = "function rate(x) { return x * 2; }\nfunction other(x) { return x; }\nmodule.exports = { rate, other };\n"
+    repo = Repo(tmp_path / "repo")
+    for file, text in {"shop.js": shop, path: program, "package.json": PLAIN}.items():
+        repo.write(file, text)
+    before = repo.commit("before")
+    repo.write("shop.js", shop.replace("function rate(x) { return x * 2; }\n", "").replace("rate, ", ""))
+    after = program.replace("bill", name).replace("  console.log(total);", f"  {gives}") if gives else program.replace("bill", name)
+    repo.write(path, after.replace("const { rate } = require('../shop');", "") if gives else after)
+    found = [f for f in review(repo.path, base=before, head=repo.commit("after")).findings if f.rule == "removed-still-referenced"]
+    assert ((path, 6) in {(e.path, e.line) for f in found for e in f.evidence}) == told
+
+
 def test_a_program_calls_and_is_called(tmp_path: Path) -> None:
     test = "const www = require('../bin/www');\ntest('it starts', () => { www.start(1); });\n"
     others = {"bin/stop": "#!/bin/sh\necho listen\n", "bin/data": "\0\1\2", "LICENSE": "MIT\n"}

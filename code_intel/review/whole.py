@@ -25,6 +25,12 @@ from code_intel.review.linemap import parse_unified
 from code_intel.review.price import load_prices
 from code_intel.review.snapshot import WORKTREE, git
 
+
+def fence_for(text: str) -> str:
+    """The fence around *text* in a question, longer than any that stands in it: a change of a Markdown file has one, and it would end there."""
+    return "`" * max(3, 1 + max(map(len, re.findall("`+", text)), default=0))
+
+
 #: The names of lock files, in lower case, as GitHub knows them (github-linguist).
 LOCK_FILES = frozenset(tomllib.loads(Path(__file__).with_name("linguist.toml").read_text(encoding="utf-8"))["lock"])
 #: One part in how many of what a model holds is for the change. A review looks up about twice as much as the change is long

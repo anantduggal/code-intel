@@ -66,7 +66,14 @@ LONG = {
     "returns": (ROW + "export function f(k) {", "  if (k === {i}) return new A()", "  return null }"),
     "functions beside values": (ROW, "export const a{i} = new A()\nexport function f{i}() {{ return 1 }}", ""),
     "functions that set one name": (ROW + "let a = new A()", "export function f{i}() {{ a = new A(); return a }}", ""),
+    "classes that are values": (ROW, "export const C{i} = class extends A {{ go() {{ return super.go() }} }}\nnew C{i}().go()", ""),
+    "classes that a function makes": (
+        ROW + "function mix(X) { return class extends X { go() {} } }",
+        "class C{i} extends mix(A) {{ go() {{}} }}\nnew C{i}().go()",
+        "",
+    ),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
+    "addresses in a function": ("export function send(url) {", "  let u{i} = url\n  u{i} += '/a{i}'\n  fetch(u{i})", "}"),
     "callbacks": (
         "import { useCallback } from 'react'",
         "export function C{i}() {{ const save = useCallback(() => {i}, []); return save }}",

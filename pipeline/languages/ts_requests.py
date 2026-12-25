@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING, overload
+from functools import partial
+from typing import TYPE_CHECKING, Protocol, overload
 
 from code_intel.constants import INSIDE, SET_BASES, UNLISTED_CLIENTS, UNREAD_REQUESTS
-from pipeline.api_client_mapper import Address, Request, joined
+from pipeline.api_client_mapper import ADDRESS_STARTS, Address, Request, joined, may_be_address
 from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
 from pipeline.languages.ts_changed import Changes
@@ -25,12 +26,27 @@ if TYPE_CHECKING:
 
     from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
 
-_ADDRESS_STARTS = ("/", "http://", "https://")
 _NAMES = ("identifier", "shorthand_property_identifier")  # the second one is both key and value: ``{ baseURL }``
 _INNER = {"member_expression": "object", "call_expression": "function", "new_expression": "constructor"}
 _INNER |= dict.fromkeys(("parenthesized_expression", "non_null_expression"), "")
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
 Beyond = Callable[["Module", "Node", int], str]
+
+
+class Reader(Protocol):
+    """Reads what a function is given (pipeline/languages/ts_sends.py)."""
+
+    def beyond(self, m: Module, node: Node, steps: int) -> str: ...
+
+    def of_key(self, m: Module, node: Node, name: str) -> str:
+        """The text of a key of the object that a value is."""
+        ...
+
+    def with_later(self, m: Module, name: Node, key: str, text: str, steps: int = 0) -> str:
+        """The text of a key of an object, or what that is given later."""
+        ...
+
+
 _Base = tuple[str, bool]  # a base address, and whether an address is resolved against it
 _NO_BASE: _Base = ("", False)
 _UNREAD: _Base = (ANY, False)
@@ -62,6 +78,7 @@ class Requests:
         self.bases: dict[str, list[str]] = {}  # file -> clients whose base address it sets later
         self.inside: dict[str, str] = {}  # file -> its path inside its package
         self._foreign: dict[tuple[str, str], bool] = {}  # (file, specifier) -> whether it means a package
+        self._constants: dict[tuple[str, int, int], dict[str, Node]] = {}  # a block -> what each ``const`` in it is given
         self.changes = Changes(self)
         self._unsure: set[str] = set()  # of the call that is read now: "address", "method", where an object that says it may change
 
@@ -83,6 +100,9 @@ class Requests:
         opened = self._opened(walker, call, arguments)
         if opened is not None:
             self._note(walker, call, *opened)
+            if opened[0] == "ANY" or ANY in opened[1]:
+                method, address = (partial(self.text, walker.m, given) for given in arguments[:2])
+                self.tr.sends.request(walker, call, lambda r: (method(beyond=r.beyond), address(beyond=r.beyond)), (), self._unsure)
             return
         # Most calls end at these two questions. Where a function comes from, and what a variable holds, take far longer to find out.
         package = self._begins_with(walker, _unwrap(walker.callee(call)))
@@ -91,8 +111,9 @@ class Requests:
         first = _unwrap(arguments[0])
         alone = first.type == "object"  # axios({ url, method })
         address = self.option(walker.m, first, "url") if alone else first
+
         text = self.text(walker.m, address) if address is not None else ANY
-        if package and not text.startswith(_ADDRESS_STARTS):
+        if package and not text.startswith(ADDRESS_STARTS):
             return
         origin = walker.origin(call) or self._origin_of_field(walker, call)
         if origin is None:
@@ -102,7 +123,7 @@ class Requests:
         sent = client.sends(way if package else "") if client is not None else None
         if client is None or sent is None:
             unknown = package and client is None and not is_node_module(package)  # ``path.join("/x")`` sends nothing
-            if unknown and not alone and text.startswith(_ADDRESS_STARTS):
+            if unknown and not alone and text.startswith(ADDRESS_STARTS):
                 counts = self.unlisted.setdefault(walker.m.path, {})
                 counts[package] = counts.get(package, 0) + 1
             return
@@ -111,13 +132,22 @@ class Requests:
         method, made = sent
         place = 0 if alone else 2 if way.rsplit(".", 1)[-1] in client.bodied else 1
         options = arguments[place] if len(arguments) > place else None
+        base, clients = _NO_BASE, tuple[str, ...]()
         if client.base and not text.startswith(("http://", "https://", "//")):
             base, settable = self._base_of(walker, call, client, options, made)
             clients = tuple(f"{package}{kind}" for kind in settable) if client.defaults else ()
-            text = joined(base[0], text, base[1])
-            self._note(walker, call, method or self._method(walker.m, options), text, clients)
-            return
-        self._note(walker, call, method or self._method(walker.m, options), text)
+
+        verb = method or self._method(walker.m, options)
+        self._note(walker, call, verb, joined(base[0], text, base[1]), clients)
+
+        def read(reader: Reader) -> tuple[str, str]:
+            given = (
+                self.text(walker.m, address, beyond=reader.beyond) if address is not None else self._spread(walker.m, first, "url", reader)
+            )
+            return method or self._method_text(walker.m, options, reader), joined(base[0], given, base[1])
+
+        if ANY in text or verb == "ANY":  # a function around it may be given the rest
+            self.tr.sends.request(walker, call, read, clients, self._unsure)
 
     def _begins_with(self, walker: _Walker, fn: Node | None) -> str | None:
         """What the first name of a function (``api`` of ``api.items.get``) says by itself: the package it is imported from when
@@ -169,14 +199,17 @@ class Requests:
         """``new EventSource(address)`` sends a GET (https://html.spec.whatwg.org/multipage/server-sent-events.html)."""
         if arguments and walker.origin(node) == ("", "EventSource"):
             self._unsure = set()
-            self._note(walker, node, "GET", self.text(walker.m, arguments[0]))
+            text = self.text(walker.m, arguments[0])
+            self._note(walker, node, "GET", text)
+            if ANY in text:
+                self.tr.sends.request(walker, node, lambda r: ("GET", self.text(walker.m, arguments[0], beyond=r.beyond)), (), self._unsure)
 
     def _note(self, walker: _Walker, call: Node, method: str, text: str, settable: tuple[str, ...] = ()) -> None:
         line = walker.line_of(call)
         if not text.strip(ANY):
             lines = self.unread.setdefault(walker.m.path, [])
             lines += [line] if line not in lines else []
-        if not _may_be_address(text):
+        if not may_be_address(text):
             return
         place = (walker.m.path, line, walker.written_at(call)[1] + 1, walker.owner(line))
         self.found.append(Request(method, Address.read(text), *place, settable, tuple(sorted(self._unsure))))
@@ -206,7 +239,10 @@ class Requests:
             return None
         named = node.type in _NAMES
         if named and (scope := self.tr.scope_of(m, node)) is not None:
-            value = next((v for name, v in _constants(scope) if name == _text(node)), None)
+            key = (m.path, scope.start_byte, scope.end_byte)
+            if key not in self._constants:
+                self._constants[key] = dict(reversed([*_constants(scope)]))  # the first of a name
+            value = self._constants[key].get(_text(node))
             return (m, value) if value is not None else None
         root: Node | None = node
         while root is not None and root.type == "member_expression":
@@ -246,7 +282,26 @@ class Requests:
         inner = piece.named_children[0] if piece.type == "template_substitution" and piece.named_children else None
         return self.text(m, inner, steps + 1, beyond) if inner is not None else ANY
 
-    def _object(self, m: Module, value: Node | None) -> tuple[Module, Node] | None:
+    def _spread(self, m: Module, options: Node | None, name: str, reader: Reader) -> str:
+        """The text of a key that an object literal has from the one object that it spreads."""
+        spread = [p for p in options.named_children if p.type == "spread_element"] if options is not None else []
+        of = _unwrap(next(iter(spread[0].named_children), None)) if len(spread) == 1 else None
+        return reader.of_key(m, of, name) if of is not None else ANY
+
+    def _method_text(self, m: Module, options: Node | None, reader: Reader) -> str:
+        """As :meth:`_method`, where a part of it is a parameter; "" where none is given."""
+        if options is None:
+            return ""
+        held = self.object_of(m, options)
+        if held is None:
+            return reader.of_key(m, _unwrap(options), "method")
+        given = self.option(*held, "method")
+        text = self._spread(*held, "method", reader) if _is_open(held[1], "method") else ""
+        return reader.with_later(
+            m, _unwrap(options), "method", self.text(held[0], given, beyond=reader.beyond) if given is not None else text
+        )
+
+    def object_of(self, m: Module, value: Node | None) -> tuple[Module, Node] | None:
         """(module, object literal) that a value is, written in its place or held by a constant."""
         value = _unwrap(value)
         held = (m, value) if value is not None and value.type == "object" else self.declared(m, value)
@@ -272,7 +327,7 @@ class Requests:
         if options is None:
             return "GET"
         before, self._unsure = self._unsure, set()
-        held = self._object(m, options)
+        held = self.object_of(m, options)
         given = self.option(*held, "method") if held is not None else None
         if held is None or (given is None and _is_open(held[1], "method")):
             method = "ANY"
@@ -301,7 +356,7 @@ class Requests:
         """The base address of a call, its own or the one its client was made with; and for which clients one that is set later
         would take its place: "" for the package itself, "()" for what it makes."""
         if options is not None:
-            held = self._object(walker.m, options)
+            held = self.object_of(walker.m, options)
             own = self._given_base(held, client) if held is not None else _UNREAD
             if own is not None:
                 return own, ()
@@ -338,7 +393,7 @@ class Requests:
                 return None
             options = next(iter(_arguments(value)), None)
             if options is not None:
-                held = self._object(m, options)
+                held = self.object_of(m, options)
                 given = self._given_base(held, client) if held is not None else _UNREAD
                 if given is not None:
                     return given
@@ -364,6 +419,15 @@ class Requests:
             value = value or next((v for ctor in c.functions.get("constructor", ()) for n, v in _given(ctor) if n == name), None)
         return (c.module, _unwrap(value)) if value is not None else None
 
+    @staticmethod
+    def given_by(c: ClassInfo, name: str) -> Node | None:
+        """What a class itself gives a field of its objects when it makes one: the last in its constructor, else where the field is declared."""
+        in_constructor = [value for made in c.functions.get("constructor", ()) for of, value in _given(made) if of == name]
+        how, value = c.fields.get(name, ("", None))
+        if how != "expr":
+            value = c.typed[name].child_by_field_name("value") if name in c.typed else None
+        return in_constructor[-1] if in_constructor else value
+
 
 def _constants(scope: Node) -> Iterator[tuple[str, Node]]:
     """(name, value) of each ``const`` that stands directly in a block."""
@@ -385,12 +449,6 @@ def _given(constructor: Node) -> Iterator[tuple[str, Node]]:
                 continue
             if _text(left.child_by_field_name("object")) == "this":
                 yield _text(left.child_by_field_name("property")), right
-
-
-def _may_be_address(text: str) -> bool:
-    """Whether a text can be an address: some of it is written in the code, and it is no sentence. An address has no spaces
-    (RFC 3986, section 2); one that starts as an address does is taken with them, as browsers take it."""
-    return bool(text.strip(ANY)) and (text.startswith(_ADDRESS_STARTS) or not any(c.isspace() for c in text))
 
 
 def _arguments(call: Node) -> list[Node]:

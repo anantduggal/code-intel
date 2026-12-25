@@ -391,6 +391,18 @@ FORMS = {
         "class Bag { total() {} }\nlet held: any\nexport function Till(k: any) { held = new Bag(); held = new Cart(); k(); return { go: held } }",
         "Till(1).go.total()",
     ),
+    "a class built on what a local holds": (
+        "export function Till(Base: any) { const inner = Base; return class extends inner { walk() {} } }",
+        "class Shop extends Till(Cart) {}\nnew Shop().total()",
+    ),
+    "a class behind a written result": (
+        "export function Till(Base: any): any { const inner = Base; return class extends inner { walk() {} } }",
+        "class Shop extends Till(Cart) { walk() {} }\nnew Shop().walk()\nnew Shop().total()",
+    ),
+    "a class that only the body uses": (
+        "export function Till(Base: any) { const inner = Base; class Shop extends inner {} ; const made = new Shop(); return made }",
+        "Till(Cart).total()",
+    ),
     "an assertion": (
         """export function Till(k: any) { if (!(k instanceof Cart)) { throw 1 } ; return k }""",
         """Till(1).total()""",

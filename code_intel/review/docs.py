@@ -29,8 +29,9 @@ from code_intel.advanced.why import _DOC_GLOBS
 from code_intel.review.checks import qual_of
 from code_intel.review.facts import Fact
 from code_intel.review.model import Report
+from code_intel.review.own_code import docstring
 from code_intel.review.snapshot import WORKTREE, NamedFiles, working_files
-from code_intel.review.sources import read_listed, read_text
+from code_intel.review.sources import as_lines, read_listed, read_text
 from code_intel.review.word_search import lines_with
 
 MAX_DOCS = 10  # doc facts kept; the block shows the first few (facts.DOC_ENTRIES)
@@ -82,7 +83,7 @@ def _repo_passages(repo: Path, rev: str, terms: list[str], rx: re.Pattern[str]) 
     files = working_files(repo) if hits and not rev else frozenset[str]()
     for path, found in hits.items():
         text = (read_text(repo, rev, path) or "") if rev else (read_listed(repo, path, files) or b"").decode(errors="replace")
-        lines = text.splitlines()  # none of a file a link leads out to, though git searched it
+        lines = as_lines(text)  # none of a file a link leads out to, though git searched it
         yield from _passages(path, lines, [n for n in found if n <= len(lines)], rx)
 
 
@@ -93,7 +94,7 @@ def _root_passages(root: Path, rx: re.Pattern[str]) -> Iterator[Ranked]:
         rel = f.relative_to(root)
         if not f.is_file() or f.suffix not in _SUFFIXES or any(p.startswith(".") for p in rel.parts) or f.stat().st_size > MAX_DOC_BYTES:
             continue
-        lines = (named.read(f) or b"").decode(errors="replace").splitlines()
+        lines = as_lines((named.read(f) or b"").decode(errors="replace"))
         hits = [n for n, line in enumerate(lines, 1) if rx.search(line)]
         yield from _passages(f"{root.name}/{rel.as_posix()}", lines, hits, rx)
 
@@ -148,13 +149,12 @@ def _docstrings(report: Report) -> Iterator[Ranked]:
 
 
 def _docstring(path: str, lines: list[str], node: ast.AST, what: str) -> Iterator[Ranked]:
-    body = getattr(node, "body", [])
-    first = body[0] if body else None
-    if not (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str)):
+    first = docstring(node)
+    if first is None:
         return
     lo, hi = first.lineno, min(first.end_lineno or first.lineno, first.lineno + DOCSTRING_LINES - 1)
     passage = tuple((n, lines[n - 1]) for n in range(lo, hi + 1) if n <= len(lines))
-    summary = first.value.value.strip().split("\n", 1)[0][:200]
+    summary = str(first.value).strip().split("\n", 1)[0][:200]
     yield (
         (-1, _DOCSTRING_RANK),
         Fact(f"doc:{path}:{lo}", "doc", what.strip("`"), path, lo, summary, f"the docstring of {what}, at the base", passage=passage),

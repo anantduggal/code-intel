@@ -159,7 +159,7 @@ def _statements(tree: Tree, source: bytes) -> list[_Statement]:
 def _hidden(tree: Tree) -> list[tuple[int, int, bytes]]:
     """Where that stands in the bodies which nobody outside looks into, in the order of the file, none inside another, and what a digest
     has in its place: all of a body, or of one that shows something the statements that do not lead there (:func:`_kept`)."""
-    functions, writes = _functions_and_writes(tree)
+    functions, writes, built = _functions_and_writes(tree)
     places, whole = [write.at for write in writes], [(value.start_byte, value.end_byte) for value in _made_at_once(tree.root_node)]
     values = [start for start, _ in whole]  # none of them in another
     writers: dict[str, set[int]] = {}  # name -> who gives it another value or member (:class:`_Write`)
@@ -185,6 +185,7 @@ def _hidden(tree: Tree) -> list[tuple[int, int, bytes]]:
         gives = [r.start_byte for r in returned_by(function)] if shows_its_body(function) else []
         # one in another function may give a value to a name of that one, which returns it
         gives += [write.at for write in inside if write.outside or (is_inside and write.names)]
+        gives += built[bisect.bisect(built, start) : bisect.bisect_left(built, end)]
         if not gives:
             bisect.insort(hidden, (start + 1, end - 1, b"\n" if body.start_point.row < body.end_point.row else b""))
             continue
@@ -255,8 +256,9 @@ class _Write(NamedTuple):
     )  # the function that does it to a name of its own, ``_ANY_CALL`` for one that another run can do, or None where the file does
 
 
-def _functions_and_writes(tree: Tree) -> tuple[list[Node], list[_Write]]:
-    """The functions of a file and what is written in it, each in its order."""
+def _functions_and_writes(tree: Tree) -> tuple[list[Node], list[_Write], list[int]]:
+    """The functions of a file, what is written in it, and where a class says what it is built on, each in its order. ``walks(Animal)`` can
+    give the class back that a body builds on it: that counts as what the body gives."""
     parts, own = QueryCursor(_query(tree.language)).captures(tree.root_node), _own_names(tree.root_node)
     functions, handed = sorted(parts.get("function", ()), key=lambda node: (node.start_byte, -node.end_byte)), parts.get("handed", ())
     written = [*parts.get("written", ()), *(node for node in handed if _is_written_to(node)), *filter(None, map(_list_filled_by, handed))]
@@ -271,7 +273,7 @@ def _functions_and_writes(tree: Tree) -> tuple[list[Node], list[_Write]]:
         outside = not own.isdisjoint(names) or _gives_a_field(node)
         by = None if not around else _ANY_CALL if outside or len(around) > 1 else around[-1].id
         writes.append(_Write(at, names, outside, by))
-    return functions, writes
+    return functions, writes, sorted(node.start_byte for node in parts.get("built", ()))
 
 
 def _list_filled_by(handed: Node) -> Node | None:
@@ -399,6 +401,6 @@ def _query(language: Language) -> Query:
         f"""{functions}
         (assignment_expression left: (_) @written) (augmented_assignment_expression left: (_) @written)
         (update_expression argument: (_) @written) (unary_expression operator: "delete" argument: (_) @written)
-        (for_in_statement !kind left: (_) @written)
+        (for_in_statement !kind left: (_) @written) (class_heritage) @built
         (call_expression function: (member_expression) arguments: (arguments . (_) @handed))""",
     )
