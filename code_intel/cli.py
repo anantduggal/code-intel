@@ -523,7 +523,7 @@ def _build_into(
     if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
         from code_intel.workspace_build import build_workspace
 
-        build_workspace(scan, repo_path, Path(db), plugins=plugins, disabled=disabled, frontend=frontend,
+        build_workspace(scan, repo_path, Path(db), disabled=disabled, frontend=frontend,
                         incremental=incremental, enrich=enrich, verbose=verbose,
                         digest=inputs_digest(scan, None, no_language))
         return False, None  # several repositories always build in full

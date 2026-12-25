@@ -26,6 +26,7 @@ from code_intel.freshness.current import workspace_commits, workspace_fingerprin
 from code_intel.freshness.unreadable import as_noted, keep_texts, read_hidden
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
+from pipeline.languages import load_plugins
 from pipeline.repo_files import noted, refused
 from pipeline.scan import left_out, printable
 from pipeline.ts_real_paths import build_languages_at_real_paths
@@ -33,7 +34,6 @@ from pipeline.workspace_graph import RepoGraph, WorkspaceGraph, stamp_derived
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
-    from pipeline.languages import LanguagePlugin
     from pipeline.scan import ScanContext
     from pipeline.symbol_table import SymbolTable
 
@@ -45,7 +45,6 @@ def build_workspace(
     config_dir: Path,
     db_path: Path,
     *,
-    plugins: list[LanguagePlugin],
     disabled: set[str],
     frontend: str,
     incremental: bool,
@@ -68,7 +67,7 @@ def build_workspace(
     workspace = Workspace.from_config(scan.config)
     _require_git(workspace)
     commits = workspace_commits(workspace)  # before the history is read: one that moves meanwhile is a change
-    merged, scans = _build_repositories(workspace, scan, plugins, disabled, log)
+    merged, scans = _build_repositories(workspace, scan, disabled, log)
     _report_excluded(scans)
     graph = _whole_graph_stages(merged.graph, workspace, log)
     _write_outputs(graph, merged.symtab, workspace, scans, config_dir, db_path, log, digest, commits)
@@ -98,12 +97,12 @@ def _require_git(workspace: Workspace) -> None:
 
 
 def _build_repositories(
-    workspace: Workspace, scan: ScanContext, plugins: list[LanguagePlugin], disabled: set[str], log: Log
+    workspace: Workspace, scan: ScanContext, disabled: set[str], log: Log
 ) -> tuple[WorkspaceGraph, dict[str, ScanContext]]:
     """Every repository built alone and merged under its mount; also each one's scan (its exclude counts)."""
     scans = workspace_scans(workspace, scan)
     workspace_states(workspace, scans, noted())  # taken now, before anything is parsed
-    builds = [_RepoBuild.start(repo, plugins, disabled, scans[repo.name], log) for repo in workspace.repos]
+    builds = [_RepoBuild.start(repo, disabled, scans[repo.name], log) for repo in workspace.repos]
     merged = WorkspaceGraph()
     for build in builds:
         merged.add(build.finish())
@@ -119,12 +118,12 @@ class _RepoBuild:
     symtab: SymbolTable
 
     @classmethod
-    def start(cls, repo: RepoMount, plugins: list[LanguagePlugin], disabled: set[str], scan: ScanContext, log: Log) -> _RepoBuild:
+    def start(cls, repo: RepoMount, disabled: set[str], scan: ScanContext, log: Log) -> _RepoBuild:
         """Languages and entry points, which finds the routes the repository serves."""
         from pipeline.entry_points import detect_entry_points
 
         log(f"Repository {repo.name} ({repo.root}) -> {repo.mount or '/'}")
-        plans = _plans(repo, plugins, disabled, scan, log)
+        plans = _plans(repo, disabled, scan, log)
         built = build_languages_at_real_paths(plans)
         return cls(repo, detect_entry_points(built.graph, repo.root), built.symtab)
 
@@ -142,11 +141,12 @@ class _RepoBuild:
         return RepoGraph(self.repo.name, self.repo.mount, graph, self.symtab)
 
 
-def _plans(repo: RepoMount, plugins: list[LanguagePlugin], disabled: set[str], scan: ScanContext, log: Log) -> list[RepoPlan]:
+def _plans(repo: RepoMount, disabled: set[str], scan: ScanContext, log: Log) -> list[RepoPlan]:
+    """With plug-ins of its own: one keeps what it learns of the repository that it reads."""
     from pipeline.build import repo_plans
 
     try:
-        plans = repo_plans(repo, plugins, disabled=disabled, scan=scan, log=log)
+        plans = repo_plans(repo, load_plugins(), disabled=disabled, scan=scan, log=log)
     except ValueError as exc:  # select_plugins: an unknown language in the entry's `languages`
         _fail(f"[[repos]] {repo.name}: {exc}")
     return plans
