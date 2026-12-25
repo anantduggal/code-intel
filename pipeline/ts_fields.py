@@ -174,7 +174,7 @@ def alias_of(member: SyntaxNode) -> str:
         around = node.parent
         if around is not None and around.type == "type_arguments":
             of, first = around.parent, next((c for c in around.named_children if c.type != "comment"), None)
-            if first != node or of is None or one_line(of.child_by_field_name("name")) not in SAME_MEMBERS:
+            if first != node or of is None or member_key(of.child_by_field_name("name")) not in SAME_MEMBERS:
                 return ""
             around = of
         elif node.type not in ("object_type", "intersection_type", "parenthesized_type", "generic_type"):
@@ -183,7 +183,7 @@ def alias_of(member: SyntaxNode) -> str:
     around = node.parent if node is not None else None
     if around is not None and around.type == "export_statement":
         around = around.parent
-    return one_line(node.child_by_field_name("name")) if node is not None and around is not None and around.type == "program" else ""
+    return member_key(node.child_by_field_name("name")) if node is not None and around is not None and around.type == "program" else ""
 
 
 def _property(member: SyntaxNode) -> Iterator[Declared]:
