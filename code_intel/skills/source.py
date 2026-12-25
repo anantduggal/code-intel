@@ -75,6 +75,7 @@ _IMPORTS_FROM = {
 # Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows; a
 # ``/*`` only when it is not closed again on the line (``/* a */ total()`` is code).
 _COMMENT_LINE = re.compile(r"^\s*(//|/\*(?!.*\*/)|<!--|(#|--|\*)(\s|$)|\*/)")
+_DIRECTIVE = re.compile(r"\s*#\s*(?:define|undef|include|if|ifdef|ifndef|elif|else|endif)\b")
 _DEFINING_KEYWORDS = frozenset({"def", "class", "func", "fn", "fun", "function", "interface", "type", "struct", "enum", "trait"})
 _GO_RECEIVER = re.compile(r"\bfunc\s*\(")
 _CALL_AFTER = re.compile(r"\s*(?:(?:!\s*)?\(|(<))")  # name( / name!( (a Rust macro) / name<T>(, whose end `use_shape` looks up
@@ -432,11 +433,19 @@ def receiver(m: Match) -> str:
 
 
 @functools.lru_cache(maxsize=64)  # one literal can hold thousands of matches
-def names_itself(literal: str, name: str) -> bool:
+def names_itself(literal: str, name: str, *, in_go: bool = False) -> bool:
     """A string literal that IS the name (``"total"``, ``"pkg.mod.total"``, ``"mod:total"``), as getattr, registries
-    and config keys spell it."""
+    and config keys spell it. ``in_go``: there an address asks for what is exported, as gRPC does with ``"/shop.Till/Pay"``. With a small
+    letter it is that of a package, ``"example.com/kit/sort"``; what Go tells of such a function, in a stack, has a dot before the name."""
     v = literal.strip()
-    return v == name or v.endswith(("." + name, ":" + name, "/" + name))
+    return v == name or v.endswith(("." + name, ":" + name)) or (v.endswith("/" + name) and not (in_go and not name[0].isupper()))
+
+
+def is_commented(m: Match) -> bool:
+    """Whether the match is in a comment of an assembler file, where ``//`` and ``/*`` begin one anywhere on a line, and ``#`` at its start, but
+    for a line of C's preprocessor: ``# define TRAP call on_trap``."""
+    line = _line(m.text)
+    return (line.is_comment and not _DIRECTIVE.match(m.text)) or line.in_comment(m.col, _QUOTES[""])
 
 
 def is_in_a_text(line: str, col: int) -> bool:

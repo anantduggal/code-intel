@@ -43,7 +43,12 @@ FILES = {
     "order.xml": '<form>\n  <button name="settle" type="object"/>\n  <hook>settle</hook>\n  <p>We settle each night.</p>\n</form>\n',
     **{f"steps/{n}.yml": "name: step\ndoes: often\n" for n in range(60)},
     "big.json": '{"refund_all": "each night", "refund": 1, "job": "refund", "z": "' + "x" * MAX_FILE_BYTES + '"}\n',
-    "flow.go.s": "TEXT ·fill(SB), $0-8\n",
+    "flow.go.s": "// fill the shelf\nTEXT ·fill(SB), $0-8 // and fill it\n",
+    "go.mod": "module shop\n\ngo 1.22\n",
+    "shelf.go": (
+        "package shop\n\ntype Shelf struct{}\n\nfunc (s Shelf) sort() bool { return true }\n\nfunc (s Shelf) Pay() {}\n\nfunc (s Shelf) open() {}\n\n"
+        'var Addresses = []string{\n\t"example.com/kit/sort",\n\t"/shop.Shelf/Pay",\n\t"shop.Shelf.open",\n}\n'
+    ),
 }
 
 
@@ -72,7 +77,7 @@ def _asked(project: Path, symbol: str, *options: str) -> str:
         ("lib.py:test:Function", [], 2),
         ("lib.py:title:Function", [["locales/en.json", 2], ["locales/en.json", 3]], 0),
         ("lib.py:push:Function", [], 0),
-        ("stock.go:fill:Function", [["flow.go.s", 1]], 1),
+        ("stock.go:fill:Function", [["flow.go.s", 2]], 2),
         ("lib.py:duty:Function", [["hooks.toml", 2]], 0),
         ("lib.py:tax:Function", [["job.sh", 1]], 0),
         ("lib.py:add_item:Function", [["events.yml", 1]], 0),
@@ -104,6 +109,19 @@ def test_a_line_is_named_where_it_may_use_the_symbol(project: Path, symbol: str,
     )
     assert listed.exit_code == 0 and all(f"{path}:{line} | " in listed.stdout for path, line in lines if not str(path).endswith(".txt"))
     assert len(listed.stdout.splitlines()) >= only_the_word
+
+
+@pytest.mark.parametrize(
+    ("symbol", "lines"),
+    [
+        ("shelf.go:Shelf.sort:Method", {}),  # the address of a package: what Go tells or finds of it has a dot before the name
+        ("shelf.go:Shelf.Pay:Method", {"Pay": [["shelf.go", 13]]}),  # as gRPC asks for a method
+        ("shelf.go:Shelf.open:Method", {"open": [["shelf.go", 14]]}),  # as a stack has it
+    ],
+)
+def test_a_text_of_go_that_ends_in_the_name(project: Path, symbol: str, lines: dict[str, list[list[str | int]]]) -> None:
+    data = json.loads(_asked(project, symbol, "--json"))
+    assert (data["lines_without_a_link"], data["whole"]) == (lines, not lines)
 
 
 def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) -> None:
@@ -164,6 +182,8 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("a.yml", "on_click: pay(3)", True),
         ("a.sh", "pay() {", False),
         ("a.cmake", "pay(X 3)", True),
+        ("a.S", "# define TRAP call pay", True),
+        ("a.S", "# we pay here", False),
         # who runs a function by its name from a script, a workflow, a crontab or the settings
         ("ci.yml", "      - run: nox -s pay", True),
         ("ci.yml", "          nox --session=pay --no-venv", True),

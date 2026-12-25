@@ -14,7 +14,7 @@ from pathlib import PurePosixPath
 from typing import NamedTuple
 
 from code_intel.constants import NodeKind
-from code_intel.skills.source import Match, is_in_a_text, names_itself, runs_as_text
+from code_intel.skills.source import Match, is_commented, is_in_a_text, names_itself, runs_as_text
 from pipeline.doc_paths import is_docs
 
 #: Files in which a name alone is enough, as in the symbol's own language: pages and templates, and programs in languages that can call others.
@@ -116,7 +116,9 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
             continue
         if not file.reached:
             may_be = False
-        elif file.ending in _BY_NAME_ALONE or file.ending in _ASSEMBLER:
+        elif file.ending in _ASSEMBLER:
+            may_be = not is_commented(m)
+        elif file.ending in _BY_NAME_ALONE:
             may_be = True
         elif key is not None and _begins_a_key(before):
             declares = _is_home(key[1], m.name, file.words)
