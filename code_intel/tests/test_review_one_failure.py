@@ -195,6 +195,7 @@ NO_ITEMS = SLIP | {"line": 6, "symbol": "_total", "what": "An empty cart ends in
     ("grades", "real", "joined"),
     [
         (("low", "high"), ("yes", "yes"), False),
+        (("low", "high"), ("unsure", "yes"), False),  # joined, the "yes" stays and nobody sees what an "unsure" one becomes
         (("high", "low"), ("yes", "yes"), True),
         (("low", "high"), ("unsure", "yes"), True),
         (("high", "low"), ("yes", "unsure"), True),
