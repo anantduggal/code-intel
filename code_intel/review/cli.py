@@ -99,7 +99,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--max-issues", type=click.IntRange(min=1), default=None, help="Most issues the model reports [default: every one it finds]")
 @click.option("--graph-tools", "graph_tools", is_flag=True, default=False,
               help="With --backend codex: give the model code-intel's graph of the change's head as read-only tools it "
-                   "calls while it reviews (review_context first, then context, callers, impact, coupling, why), "
+                   "calls while it reviews (review_context first, then context, callers, search, impact, coupling, why), "
                    "served from the review's own graph. The JSON report's stats record each draw's calls")
 @click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
               help="Ask the model with this prompt instead of the review's own: its {diff}, {evidence}, {base}, {head} "
