@@ -435,6 +435,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A FastAPI or Flask route on a router class of your own (`class AdminRouter(APIRouter)`) has its whole address now, with the prefix that the
+  class hands on; so has one on an app that a function is given. Where the beginning cannot be known, the route says so. Before, such a route
+  stood in the graph at an address that no client asks for, and the pages that call it had no link to it.
 - **A default export that a change takes away is told, with every file that imports it.** `export default function Card` became `export function Card`: each
   `import Card from './Card'` failed, and `review` and `diff-impact` said nothing, for the function was still there. Whatever name a file gives to the default
   that it imports, its lines are named now, and `export { default as Card } from './Card'` too.
