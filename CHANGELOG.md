@@ -1732,6 +1732,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of removed names and of calls that reach another definition share two reviews.** 93 cases that each made a
+  repository and reviewed it lie side by side, each with names of its own. Nothing changes in how code-intel behaves.
 - **Five test files build their sample project once, not once for each case.** What they check is the same. Nothing changes in how
   code-intel behaves.
 - **A pull request of the repository's owner is tested on Python 3.11, the oldest that code-intel runs on, in place of 3.13.** What is too new for 3.11 is seen there, and no later than when the release runs all three.
