@@ -40,7 +40,7 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
-from code_intel.review.written import ONLY_BEHIND, Does, does, language_of
+from code_intel.review.written import ONLY_BEHIND, Does, declared, does, language_of
 from pipeline.languages.of_file import as_text_says, as_written, is_python
 
 if TYPE_CHECKING:
@@ -744,6 +744,37 @@ def _file_binds(ctx: Context, path: str, name: str) -> bool:
     return any(rx.search(ln) for ln in ctx.head.lines(path))
 
 
+#: Words that say who may call a member and through what, and those that say nothing to who calls it.
+_REACHED_BY = frozenset({"private", "protected", "static"})
+_NOTHING_TO_A_CALLER = _REACHED_BY | {"public", "override", "function"}
+
+
+def _declared(snap: Snapshot, n: Node) -> tuple[frozenset[str], str] | None:
+    """:func:`code_intel.review.written.declared` of a node; the graph itself knows it of Python."""
+    if not is_python(n):
+        return declared(n.file_path, "\n".join(snap.lines(n.file_path)), n.start_line or 1, n.name)
+    gives = (n.metadata or {}).get("return_type") or ""
+    return frozenset([*(n.decorators or ()), *(["async"] if n.is_async else [])]), "".join(f"{n.parameters or ''}{gives}".split())
+
+
+def _gives_by_a_field(ctx: Context, class_id: str, gone: Node, of: str) -> bool:
+    """Whether a class of TypeScript or Python has a field with the name of the method *gone* that is called like it: it is another method of the
+    class *of*, ``create = this.define``, or a function of the file, that is declared as the method was, and whoever could reach the method
+    can reach the field. (A field whose type is a function's is a method of the graph.)"""
+    ix = ctx.hix
+    field = ix.nodes.get(f"{class_id.rsplit(':', 1)[0]}.{gone.name}:{NodeKind.FIELD}")
+    if field is None:
+        return False
+    before, this, given = str((field.metadata or {}).get("default", "")).rpartition("this.")
+    methods = {name: one for sid in reversed((of, *ix.ancestors(of))) for name, one in ix.methods_of(sid).items()}
+    functions = {n.name: n for n in ix.by_file.get(ix.file_of(class_id), ()) if n.kind == NodeKind.FUNCTION}
+    now = None if before else methods.get(given) if this or (is_python(field) and given in methods) else functions.get(given)
+    if now is None or (was := _declared(ctx.base, gone)) is None or (by := _declared(ctx.head, field)) is None or (does_it := _declared(ctx.head, now)) is None:
+        return False
+    narrower = (by[0] - was[0]) | (was[0] - by[0]) & {"static"}  # who had it only below the class can have it anywhere now
+    return was[1] == does_it[1] and (was[0] ^ does_it[0]) <= _NOTHING_TO_A_CALLER and not narrower & _REACHED_BY
+
+
 def _inherited_in_head(ctx: Context, bn: Node) -> bool:
     if bn.kind != NodeKind.METHOD:
         return False
@@ -751,7 +782,7 @@ def _inherited_in_head(ctx: Context, bn: Node) -> bool:
     if cid is None or cid not in ctx.hix.symbols:
         return False
     for anc in [cid, *ctx.hix.ancestors(cid)]:
-        if anc != cid and bn.name in ctx.hix.methods_of(anc):
+        if (anc != cid and bn.name in ctx.hix.methods_of(anc)) or _gives_by_a_field(ctx, anc, bn, cid):
             return True
         if any(_external_may_define(b, bn.name) for b in ctx.hix.external_bases(anc)):
             return True  # a base outside the graph (stdlib, a dependency) may define it
