@@ -6,7 +6,7 @@
 ## Context
 
 `code-intel build` and each question after it keep a graph under `.code-intel/graphs`. A review did not look there: it started from its own cache alone, and
-in it only from an ancestor. So the first review of a project built the base commit whole although its graph was there. In saleor that was 67 seconds.
+in it only from an ancestor. So the first review of a project built the base commit whole although its graph was there. In saleor that was a minute.
 
 [0087](0087-refresh-review-snapshots.md) had left the stored graph out for a reason: the store keeps one link for each caller and callee, and a review asks of
 single calls.
@@ -14,13 +14,14 @@ single calls.
 ## Decision
 
 - **A stored link says what each link that it stands for said** (`calls`), and one from a class to its bases which base it is (`nth_base`). Opened again, a
-  stored graph has the links that the build made. An incremental build derives the links to overriding methods from these single calls, too, so the three
-  notes that the store kept for that alone (`own`, `dispatched`, `dispatch_places`) are gone.
+  stored graph has the links that the build made. An incremental build opens it, too, so each stage sees the links that it sees in a full build, and the
+  three notes that the store kept for links to overriding methods (`own`, `dispatched`, `dispatch_places`) are gone.
 - **The order asks only what a symbol or a link says itself**: the pass that finds it, the file, the place in the text. A graph that is built, one that is
   updated and one that is read from the store all go through `in_order`, so a review names the same first users from each.
 - **What differs is known by file.** A build notes the state of every file that it read, whichever branch it was on and whatever was not committed. Those
   that the wanted commit has otherwise go to the update that a review has had for its changed side.
-- **The kept graph with the fewest such files is taken**, of builds and of reviews. It need not be an ancestor: an update goes in any direction.
+- **The kept graph with the fewest such files is taken**, of builds and of reviews, and of two that are as near the one used last. It need not be an
+  ancestor: an update goes in any direction.
 - Another graph format, other languages, filters or checkers, and a graph of several repositories are not taken.
 
 ## Alternatives
@@ -32,16 +33,16 @@ single calls.
 
 ## Evidence
 
-One run each on a laptop, the first review after `code-intel build` on the base commit: seconds until the graph of the base is there, beside a whole build of it.
+One run each on a laptop, at `685fb931`, the first review after `code-intel build` on the base commit: seconds until the graph of the base is there, beside a whole build of it.
 
 | Project | From the built graph | Whole build |
 | --- | --- | --- |
-| pytest | 0.8 | 10.3 |
-| kysely | 0.9 | 7.6 |
-| caddy | 1.2 | 7.1 |
-| cli | 2.5 | 19.3 |
-| typeorm | 3.7 | 21.8 |
-| saleor | 5.3 | 66.7 |
+| pytest | 0.7 | 9.6 |
+| kysely | 0.7 | 7.0 |
+| caddy | 1.1 | 8.9 |
+| cli | 2.4 | 15.5 |
+| typeorm | 2.9 | 20.3 |
+| saleor | 4.1 | 58.2 |
 
 The links of both sides were those of whole builds, one by one and in their order, and so was the report.
 `test_review_from_any_graph.py` holds it for Python, TypeScript, Go and Rust.
@@ -49,6 +50,6 @@ The links of both sides were those of whole builds, one by one and in their orde
 ## Consequences
 
 - The database gets larger by what the joined links say: 3 to 6 % in cobra, pytest, kysely and cli, 18 % in ky, which is small and calls the same few
-  functions many times. The seconds of a build did not change beyond their spread (medians of 5 builds, -4.1 to +0.8 %).
+  functions many times. The seconds of a build did not change beyond their spread (five projects, medians of 5 builds each, -0.4 to +1.8 %; single pairs of builds up to 17 % either way).
 - What a function uses is listed in the order of its text, no longer pass by pass.
 - A pass that adds links has to give them a place, or a review shows them by the line of the symbol that has them.

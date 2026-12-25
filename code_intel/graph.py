@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import pickle
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
@@ -8,7 +9,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 
-from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 
@@ -43,13 +44,6 @@ def is_derived(edge: Edge) -> bool:
     """Whether every update of Python drops the link and derives it again for the whole graph (``call_tracer._add_override_dispatch``,
     ``used_values.link_used_values``), which marks it. One of the same tier that another language made is made again with its calls."""
     return bool((edge.metadata or {}).get("derived"))
-
-
-def of_its_file(edge: Edge) -> list[Edge]:
-    """What a link says without the derived ones that it stands for; empty: it is nothing but derived."""
-    calls = each_call(edge)
-    own = [call for call in calls if not is_derived(call)]
-    return [edge] if len(own) == len(calls) else own
 
 
 #: A call that is less sure than this is only possible, and every answer says so.
@@ -112,12 +106,6 @@ def places_at(confidence: float | None, metadata: str | Mapping[str, Any] | None
     return joined_places(sure_places(confidence, places_of(json.loads(metadata) if isinstance(metadata, str) else metadata)))
 
 
-def dispatched_calls(edge: Edge) -> list[Mapping[str, Any]]:
-    """The calls of a link, new or stored, that can run an override: those with the class (``dispatch_from``) on whose values the method is
-    called."""
-    return [call.metadata for call in each_call(edge) if "dispatch_from" in (call.metadata or {})]
-
-
 def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[dict[tuple[str, str, EdgeType], Edge], int, int]:
     """The links that are stored, by source, target and type, and how many had an end that is no symbol or stood beside
     another one. Of several the one that :func:`outranks` stays, with the places of all of them as ``places``, and with what each of them said
@@ -130,15 +118,12 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
             dangling += 1
             continue
         key = (edge.source_id, edge.target_id, edge.type)
-        kept = best.setdefault(key, edge)
-        if kept is edge:
-            continue
-        duplicates += 1
-        several.setdefault(key, [kept]).append(edge)
-        if outranks(edge, kept):
-            best[key] = edge
-    for key, joined in several.items():
-        kept = best[key]
+        if (first := best.setdefault(key, edge)) is not edge:
+            duplicates += 1
+            several.setdefault(key, [first]).append(edge)
+    for key, links in several.items():
+        joined = sorted((call for link in links for call in each_call(link)), key=_by_place)
+        kept = functools.reduce(lambda kept, edge: edge if outranks(edge, kept) else kept, sorted(joined, key=_by_pass))
         each = joined_places((at for e in joined for at in sure_places(e.confidence, places_of(e.metadata))), below=kept.confidence)
         more = {"places": each} if each != places_of(kept.metadata) else {}  # it does not say all of them
         best[key] = replace(kept, metadata={**kept.metadata, **more, "calls": _each_call(kept, joined)})
@@ -154,12 +139,17 @@ def _by_place(edge: Edge) -> tuple[int, int, float]:
     return line or 0, column or 0, -(edge.confidence or 0.0)
 
 
+def _by_pass(edge: Edge) -> tuple[bool, bool]:
+    """In the order in which a build finds them: what the file says, what is used on a value, what a call may run besides."""
+    return is_derived(edge), edge.metadata.get("resolution_tier") != USED_ON_VALUE
+
+
 def _each_call(kept: Edge, joined: list[Edge]) -> list[list[Any]]:
     """Each of the calls that *kept* stands for, in the order of the text: its confidence, what it says other than *kept*, and what it does
     not say."""
     said = {key: value for key, value in kept.metadata.items() if key not in _OF_ALL}
     out: list[list[Any]] = []
-    for call in sorted((call for edge in joined for call in each_call(edge)), key=_by_place):
+    for call in joined:
         own = {key: value for key, value in call.metadata.items() if key not in said or said[key] != value}
         lacks = [key for key in said if key not in call.metadata]
         out.append([call.confidence, own, lacks] if lacks else [call.confidence, own])

@@ -409,20 +409,24 @@ class SnapshotBuilder:
         self.close()
 
     def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
-        source = None
-        if seed is not None and seed.sha != WORKTREE:
-            source = _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, ref if ref == WORKTREE else resolve_ref(self.repo, ref)))
         if ref == WORKTREE:
             files = sorted(set(tracked_worktree(self.repo)))
             hidden = hidden_files(self.repo)
             root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
+            source = self._start(seed, WORKTREE)  # asked last: what somebody saves meanwhile differs, too
             graph, asked = _derive(self.repo, WORKTREE, root, files, source, self.log)
             return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
-        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
+        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha))
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
+
+    def _start(self, seed: Snapshot | None, sha: str) -> _Seed | None:
+        """The graph of another side, for that of *sha* to start from; none of open files, which change."""
+        if seed is None or seed.sha == WORKTREE:
+            return None
+        return _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, sha))
 
     def _end_old_graphs(self, *sides: Side) -> None:
         self._used |= {side.kept_as for side in sides}
@@ -558,13 +562,19 @@ def differing(repo: Path, before: str, after: str) -> set[str]:
     return {*names.split("\0"), *new.split("\0")} - {""}
 
 
+def _last_used(graph: Path) -> float:
+    with contextlib.suppress(OSError):  # it can go at any time
+        return graph.stat().st_mtime
+    return 0.0
+
+
 def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str]) -> _Seed | None:
     """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
     of: an update goes in any direction."""
     from code_intel.review.built import kept_builds
 
     found: list[tuple[str, set[str], Callable[[], tuple[KnowledgeGraph, RepoReads] | None]]] = []
-    for path in sorted(cache.glob(f"*-{version}.pickle")):
+    for path in sorted(cache.glob(f"*-{version}.pickle"), key=_last_used, reverse=True):  # of two that are as near, the one used last
         tree = path.name.split("-", 1)[0]
         with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
             found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo)))
@@ -584,7 +594,7 @@ def _loaded(path: Path, repo: Path) -> tuple[KnowledgeGraph, RepoReads] | None:
 @noting_reads
 def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | None,
             log: Callable[[str], None]) -> _Built:
-    reason = "no graph of this version and these settings is kept"
+    reason = "no kept graph to start from"
     if seed is not None:
         if not seed.differ and not seed.asked.changed_folders(root):
             log(f"Review graph taken from {seed.name}")

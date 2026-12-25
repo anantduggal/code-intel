@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from click.testing import CliRunner
 
 from code_intel.commands import cli
 from code_intel.constants import EdgeType
 from code_intel.graph_diff import diff_graphs
+from code_intel.review import snapshot
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, review_cache
 
 FILES = {
@@ -103,6 +106,23 @@ def test_open_edits_are_reviewed_from_the_built_graph(shop) -> None:
     _build(shop)
     shop.write(EDITS[2][0], FILES[EDITS[2][0]] + EDITS[2][1])
     assert _whole_builds(_first_review(shop, "HEAD", WORKTREE)) == []
+
+
+@pytest.mark.parametrize("hidden", [False, True], ids=["all files are open", "one is hidden from git, so they are copied"])
+def test_what_somebody_saves_while_the_open_files_are_taken_is_in_the_graph(shop, monkeypatch: pytest.MonkeyPatch, hidden: bool) -> None:
+    if hidden:
+        shop.git("update-index", "--skip-worktree", "price.py")
+    name = "hidden_files" if hidden else "tracked_worktree"
+    asked = getattr(snapshot, name)
+
+    def and_one_more(repo: Path) -> object:
+        shop.write(EDITS[0][0], FILES[EDITS[0][0]] + EDITS[0][1])
+        return asked(repo)
+
+    with SnapshotBuilder(shop.path) as builder:
+        before = builder.at("HEAD")
+        monkeypatch.setattr(snapshot, name, and_one_more)
+        assert "cart.py:one:Function" in {node.id for node in builder.at(WORKTREE, seed=before).graph.iter_nodes()}
 
 
 def test_a_graph_of_other_settings_is_not_taken(shop) -> None:

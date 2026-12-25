@@ -77,6 +77,9 @@ def detect_entry_points(
     roots = [("", repo_path)] + ([("frontend/", frontend_root)] if frontend_root is not None else [])
     detect_framework_endpoints(graph, roots)
 
+    if changed_files is not None:  # what the last build found in these files is found again
+        graph.remove_edges([edge for edge in graph.get_edges(EdgeType.ROUTES_TO) if _is_found_in(graph, edge, changed_files)])
+
     # Step 1: Pre-filter candidate files by scanning existing node decorators
     candidates = _collect_candidates(graph, changed_files=changed_files)
 
@@ -116,6 +119,12 @@ def detect_entry_points(
 # ---------------------------------------------------------------------------
 # Stats
 # ---------------------------------------------------------------------------
+
+
+def _is_found_in(graph: KnowledgeGraph, route: Edge, files: set[str]) -> bool:
+    """Whether a decorator in one of *files* says this route; those of the framework plug-ins are no matter of this scan."""
+    made, handler = graph.get_node(route.source_id), graph.get_node(route.target_id)
+    return made is not None and made.kind != NodeKind.ENDPOINT and handler is not None and handler.file_path in files
 
 
 class _Stats:

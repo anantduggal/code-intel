@@ -46,7 +46,7 @@ from code_intel.constants import (
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, dispatched_calls, each_call, of_its_file, outranks
+from code_intel.graph import KnowledgeGraph, is_derived, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
@@ -324,10 +324,7 @@ def trace_calls(
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
-    stored = [(edge, own) for edge in graph.get_edges(edge_type=EdgeType.CALLS) if (own := of_its_file(edge)) != [edge]]
-    graph.remove_edges([edge for edge, _ in stored])
-    for call in (call for _, own in stored for call in own):
-        graph.add_edge(call)
+    graph.remove_edges([edge for edge in graph.get_edges(edge_type=EdgeType.CALLS) if is_derived(edge)])
     link_loads(graph, repo_path, changed_files, classes.fixture)
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
@@ -874,8 +871,8 @@ def _add_override_dispatch(
     So does a ``self.m()`` that nothing in C or its bases answers (``open_self_calls``): it runs a descendant's ``m``, or
     builds the class an attribute ``m`` holds.
 
-    For the whole graph, from which the old ones are gone: derived from the marked edges (:func:`~code_intel.graph.dispatched_calls`) and the
-    current class hierarchy, so an override added in a file the caller's file never references is picked up by an incremental build too. A
+    For the whole graph, from which the old ones are gone: derived from the marked edges (``dispatch_from``) and the current
+    class hierarchy, so an override added in a file the caller's file never references is picked up by an incremental build too. A
     resolved call of a dunder never dispatches.
     """
     children: dict[str, set[str]] = {}
@@ -900,7 +897,7 @@ def _add_override_dispatch(
         return descendants[class_id]
 
     added: list[Edge] = []
-    direct = [call for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for e in graph.get_edges(edge_type=kind) for call in each_call(e)]
+    direct = [e for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for e in graph.get_edges(edge_type=kind)]
     # with the place: two calls on one line are two, and a call that leads to an override by itself needs no second link to it
     seen_edges: set[tuple[str, str, int, tuple[int, ...]]] = {
         (e.source_id, e.target_id, e.metadata["call_line"], tuple(e.metadata.get("call_at") or ()))
@@ -930,8 +927,8 @@ def _add_override_dispatch(
         return (class_id, member) in class_method_index or any(member in (kept.get(key) or ()) for key in ("attr_types", "fields"))
 
     for edge in direct:
-        for call in dispatched_calls(edge):
-            reach(edge.source_id, edge.target_id, call["dispatch_from"], dict(call), edge.type)
+        if (origin := (edge.metadata or {}).get("dispatch_from")) is not None:
+            reach(edge.source_id, edge.target_id, origin, edge.metadata, edge.type)
     for file_node in graph.iter_nodes():
         for caller, target, origin, members, meta in (file_node.metadata or {}).get(_MADE_UNLESS, ()):
             if any(has_its_own(sub, member) for class_id, member in members for sub in below(class_id)):
@@ -950,13 +947,6 @@ def _add_override_dispatch(
     for edge in added:
         graph.add_edge(edge)
     return len(added)
-
-
-def is_derived_again(edge: Edge) -> bool:
-    """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`,
-    :func:`link_used_values`), and it stands for no
-    link of the file itself, so that the file it starts in need not be read for it."""
-    return not of_its_file(edge)
 
 
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:
