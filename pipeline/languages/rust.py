@@ -32,7 +32,7 @@ from collections.abc import Callable, Container, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, NamedTuple, TypeVar
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES, OTHERS_FIT
@@ -1164,6 +1164,15 @@ def _same(one: tuple, other: tuple) -> bool:
     return one[0] == other[0] and (one[1] == other[1] if one[0] == "external" else one[1] is other[1]) and one[2:] == other[2:]
 
 
+def _gates_of(target: tuple) -> tuple[str, ...]:
+    return target[1].gates if target[0] != "external" else ()
+
+
+class _UsesOf(NamedTuple):
+    named: dict[str, list[Use]]
+    globs: list[Use]
+
+
 class Resolver:
     """Rust path resolution over the workspace's module tree.
 
@@ -1187,6 +1196,9 @@ class Resolver:
         self.asked_by: _Asker = (None, ())  # whose question it is: what cannot stand in one build with it is no answer
         self.features = {c.package: c.features for c in st.crates}
         self._together: dict[tuple, bool] = {}
+        self._uses: dict[int, _UsesOf] = {}
+        self.cfgs = 0  # goes up with each answer that has a `cfg` on the way to it
+        self._behind_a_cfg: set[tuple] = set()  # the questions with such an answer
         self._always: dict[tuple, tuple | None] = {}  # the answers that met no name with several meanings
         self._of_asker: dict[_Asker, dict[tuple, _Answer]] = defaultdict(dict)  # the others, with no choice made
         self._answers = self._of_asker[self.asked_by]
@@ -1213,7 +1225,10 @@ class Resolver:
 
     def _built(self, declared: list[_Gated], crate: Crate) -> list[_Gated]:
         """Those that count now (`in_one_build`)."""
-        return [by for by in declared if self.fits(self.asked_by[1], (crate.package, by.gates))] if self.only_built else declared
+        return [by for by in declared if self._counts(by, crate)] if self.only_built else declared
+
+    def _counts(self, by: Item | Use, crate: Crate) -> bool:
+        return not self.only_built or self.fits(self.asked_by[1], (crate.package, by.gates))
 
     def one_of(self, declared: tuple[Item, ...]) -> Item:
         """Of the items of one name in one block of a function, each under a `cfg` of its own, the one that is taken now."""
@@ -1344,15 +1359,20 @@ class Resolver:
         """
         outer, self.met = self.met, {}
         visited: dict[tuple, tuple | None] = {}
-        stack: list[tuple[tuple | None, _Steps]] = [(None, path)]
+        stack: list[tuple[tuple | None, _Steps, int]] = [(None, path, self.cfgs)]
         answer = None
         while stack:
-            key, steps = stack[-1]
+            key, steps, cfgs = stack[-1]
             try:
                 module, name, requester, macro, ns = steps.send(answer)
             except StopIteration as done:
                 answer = done.value
                 stack.pop()
+                if answer is None:
+                    self.cfgs = cfgs
+                elif key is not None and (self.cfgs != cfgs or _gates_of(answer)):
+                    self.cfgs = cfgs + 1
+                    self._behind_a_cfg.add(key)
                 if key is not None:
                     if len(stack) == 1:
                         self._keep(key, answer)
@@ -1368,7 +1388,9 @@ class Resolver:
                 answer = visited[key]
             else:
                 visited[key] = answer = None
-                stack.append((key, self._in_module(module, name, requester, macro=macro, ns=ns)))
+                stack.append((key, self._in_module(module, name, requester, macro=macro, ns=ns), self.cfgs))
+                continue
+            self.cfgs += key in self._behind_a_cfg
         found_on_the_way, self.met = self.met, outer
         self._meet(found_on_the_way)
         return answer
@@ -1456,8 +1478,8 @@ class Resolver:
                 found += [(("item", item), item) for item in module.items[name] if item is not pick and item.kind in ("const", "static") and item.gates]
         if not macro and ns != "value":
             found += [(("module", child), child) for child in module.named(name)]
-        brought_in = self._built(module.uses, module.crate)
-        uses = [use for use in brought_in if not use.glob and use.name == name and use.visible_from(requester)]
+        brought_in = self._uses_of(module)
+        uses = [use for use in brought_in.named.get(name, ()) if self._counts(use, module.crate) and use.visible_from(requester)]
         several = len(found) + len(uses) > 1 and any(by.gates for by in (*(by for _target, by in found), *uses))
         for use in uses:
             if found and not several:
@@ -1469,8 +1491,8 @@ class Resolver:
             items = module.items.get(name + "!") or module.items.get(name + "#")  # `use crate::some_macro;`
             if items:
                 return ("item", items[0])
-        globs = self._globs_beside(found, [use for use in brought_in if use.glob and use.visible_from(requester)], module.crate)
-        for use in globs:
+        globs = (use for use in brought_in.globs if self._counts(use, module.crate) and use.visible_from(requester))
+        for use in self._globs_beside(found, globs, module.crate):
             t = yield from self._path(use.module, use.path, ns="type")
             if t is not None and t[0] == "module":
                 member = yield t[1], name, requester, macro, ns
@@ -1480,16 +1502,36 @@ class Resolver:
                 found.append((("variant", t[1], name), use))
         return self._of_globs((id(module), name), module.crate, found)
 
-    def _globs_beside(self, found: list[tuple[tuple, Item | Module | Use]], globs: list[Use], crate: Crate) -> list[Use]:
+    def _uses_of(self, module: Module) -> _UsesOf:
+        """The `use`s of a module, sorted once: it is asked for each name of each path that leads through it."""
+        if id(module) not in self._uses:
+            uses = self._uses[id(module)] = _UsesOf(defaultdict(list), [])
+            for use in module.uses:
+                (uses.globs if use.glob else uses.named[use.name]).append(use)
+        return self._uses[id(module)]
+
+    def _globs_beside(self, found: list[tuple[tuple, Item | Module | Use]], globs: Iterable[Use], crate: Crate) -> Iterator[Use]:
         """The globs that may bring a name in beside its declarations: a declaration wins over a glob (Rust Reference, glob imports), but
-        not in a build that has the glob alone."""
-        return [use for use in globs if not any(self.fits((crate.package, by.gates), (crate.package, use.gates)) for _target, by in found)]
+        not in a build that has the glob alone. The caller adds to ``found`` what a glob gives before it takes the next one. What no `cfg`
+        stands on, all the way to it, is there in every build, and a further glob gives the same or rustc refuses the name: none is asked
+        after it, a module can have hundreds."""
+        declared = [by.gates for _target, by in found]
+        if not all(declared):
+            return
+        for use in globs:
+            if not any(self.fits((crate.package, gates), (crate.package, use.gates)) for gates in declared):
+                before, cfgs = len(found), self.cfgs
+                yield use
+                if len(found) > before and self.cfgs == cfgs and not use.gates and not _gates_of(found[-1][0]):
+                    return
 
     def _of_globs(self, name: _Name, crate: Crate, found: list[tuple[tuple, Item | Module | Use]]) -> tuple | None:
         """What a name's declarations and the globs that bring it in say it is. Two that hold together give the same thing, or rustc refuses the
         name."""
-        if len(found) > 1 and any(by.gates for _target, by in found):
-            return self._choose(name, crate, found)
+        if any(by.gates for _target, by in found):
+            self.cfgs += 1
+            if len(found) > 1:
+                return self._choose(name, crate, found)
         return found[0][0] if found else None
 
     def by_uses(self, uses: list[Use], segs: tuple[str, ...], requester: Module, ns: str, macro: str = "") -> tuple | None:
@@ -1509,7 +1551,7 @@ class Resolver:
                 every.append((found, use))
                 if not several:
                     break
-        for use in self._globs_beside(every, [use for use in uses if use.glob], requester.crate):
+        for use in self._globs_beside(every, (use for use in uses if use.glob), requester.crate):
             within = yield from self._path(use.module, use.path, ns="type")
             if within is None or within[0] == "external":
                 continue
