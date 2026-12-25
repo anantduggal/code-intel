@@ -60,6 +60,7 @@ def answer(m):
     if HOW == "ends at its first question": os._exit(9)
     if HOW == "ends when told": wait_for("told"); os._exit(9)
     name = params["name"]
+    if name in ("never", "answer when told", "end when told"): here.with_name("open").touch()
     if name == "never": return
     given = params["arguments"]
     if name == "answer when told" or (name == "end when told" and given.get("who", WHO) == WHO): wait_for("told")
@@ -152,6 +153,10 @@ class Installation:
     @property
     def record(self) -> Path:
         return next(self.folder.glob("env/lib/*/site-packages/code_intel-0.1.0.dist-info/RECORD"))
+
+    def wait_for_the_question(self) -> None:
+        """Until a server has the one that stays open: who installs before that lets the new program get it."""
+        _until(self.beside("open").exists)
 
     def tell(self) -> None:
         """The servers that wait for it."""
@@ -266,7 +271,7 @@ def place(tmp_path_factory: pytest.TempPathFactory) -> Installation:
 @pytest.fixture
 def installation(place: Installation) -> Installation:
     place.install("A")
-    for name in ("told", "heard", "looks count"):  # by the test before
+    for name in ("told", "heard", "open", "looks count"):  # by the test before
         place.beside(name).unlink(missing_ok=True)
     return place
 
@@ -316,6 +321,7 @@ def test_the_same_program_installed_again_changes_nothing(installation: Installa
 def test_a_question_that_is_open_is_answered_by_who_has_it(installation: Installation, window: Window) -> None:
     before = window.answer(window.call())
     slow = window.call("answer when told")
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B" and slow not in window.answers
     installation.tell()
@@ -326,6 +332,7 @@ def test_a_question_that_is_open_is_answered_by_who_has_it(installation: Install
 def test_a_cancelled_question_holds_nothing_up(installation: Installation, window: Window) -> None:
     before = window.answer(window.call())
     never = window.call("never")
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B" and _is_there(before["pid"])
     window.send(method="notifications/cancelled", params={"requestId": never})
@@ -479,6 +486,7 @@ def test_a_program_that_is_installed_in_two_parts_gets_its_questions_when_it_is_
 @pytest.mark.parametrize("half", [False, True], ids=["before it answers", "in the middle of its answer"])
 def test_a_question_whose_server_dies_after_an_upgrade_goes_to_the_new_one(installation: Installation, window: Window, half: bool) -> None:
     asked = window.call("end when told", who="A", half=half)
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B" and asked not in window.answers
     installation.tell()
@@ -576,6 +584,7 @@ def test_an_answer_of_the_old_server_comes_also_after_the_pipe_was_closed(instal
     installation.install("A", "one by one")
     window = Window(installation.python)
     asked = window.call("answer when told")
+    installation.wait_for_the_question()
     installation.install("B")
     assert window.who() == "B"
     window.close_the_pipe()
@@ -594,6 +603,7 @@ def test_long_lines_both_ways_hold_nothing_up(installation: Installation) -> Non
 
 def test_what_is_no_proper_cancelling_cancels_nothing(installation: Installation, window: Window) -> None:
     slow = window.call("answer when told")
+    installation.wait_for_the_question()
     installation.install("B")
     held = window.call()
     for params in ([slow], {"requestId": str(slow)}, {"requestId": str(held)}, None):
