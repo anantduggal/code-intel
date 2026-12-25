@@ -151,8 +151,9 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("a.xml", "  pay</hook>", True),
         ("a.xml", "    pay", True),
         ("setup.cfg", "    pay", True),
-        ("a.sh", "  pay", False),
-        ("Makefile", "\tpay", False),
+        ("a.sh", "  pay", True),  # a row of a list or a text, as far as its line tells
+        ("a.sh", "  pay -x", False),
+        ("Makefile", "\tpay -x", False),
         ("a.xml", "<p>the pay is high</p>", True),
         ("a.xml", '<pay kind="3"/>', False),
         ("a.xml", '<cart pay="3">', False),
@@ -200,6 +201,19 @@ def test_many_lines_of_one_name_are_told_as_a_few_and_a_number(project: Path) ->
         ("a.sh", "python tasks.py run pay", True),
         ("setup.cfg", "    pay tax", True),
         ("ci.yml", "      - name: Set up, then pay", True),  # a sentence: only reading tells
+        # what has the look of a command, a comment, a head or an option, and is none
+        ("a.sh", 'invoke "${TASK:-pay}"', True),
+        ("a.sh", "JOB=${JOB-pay}", True),
+        ("a.sh", "bazel run //tools:cli -- pay", True),
+        ("a.sh", "  pay) python -m shop ;;", True),
+        ("a.yml", "    command: pay --port 80", True),
+        ("a.yml", "    when: total | pay > 3", True),
+        ("a.yml", "    when: total > pay", True),
+        ("a.yml", "      | pay }}", True),
+        ("a.yml", "  [first, pay]", True),
+        ("a.json", '  ["pay", 3]', True),
+        ("a.json", '{"show": "{total | pay}"}', True),
+        ("ci.yml", "      - run: nox -s pay-3.12", True),
         # what is something else by its form
         ("ci.yml", "    # we pay later", False),
         ("a.toml", 'version = "1"  # pay it later', False),
@@ -240,9 +254,16 @@ def test_what_a_name_is_decides_too(path: str, text: str, name: str, home: Home,
     ("path", "text", "uses"),
     [
         ("a.sh", "python -m shop \\\n  pay --now\n", True),
+        ("a.sh", 'JOBS="\n  first\n  pay\n"\n', True),
+        ("a.yml", "- uses: x/run@v1\n  with:\n    sessions: |\n      first\n      pay --now\n", True),
         ("a.sh", "JOBS=(\n  tax\n  pay\n)\n", True),
         ("a.sh", "xargs -L1 invoke <<EOF\ntax\npay now\nEOF\n", True),
-        ("a.sh", "JOBS=(tax)\ncat <<EOF\ntax\nEOF\npay --now\n", False),
+        ("a.sh", 'JOBS="\n  first\n  pay --now\n"\n', True),
+        ("a.sh", "JOBS=(\n  'first'\n  pay --now\n)\n", True),
+        ("a.sh", "xargs -L1 invoke <<EOF\npay --now\nEOF\n", True),
+        ("a.sh", 'JOBS=(tax)\necho "$JOBS"\npay --now\n', False),
+        ("hook", "#!/bin/sh\npay --now\n", False),
+        ("jobs", "first\npay --now\n", True),
         ("a.yml", "steps:\n  - run: >\n      uv run invoke\n      pay now\n", True),
         ("a.yml", "steps:\n  - run: uv run invoke\n      pay now\n", True),
         ("a.yml", "steps:\n  - run: |\n      if x; then\n        pay --now\n      fi\n", False),
@@ -261,8 +282,7 @@ def test_a_line_as_long_as_a_file_is_read_near_each_place(monkeypatch: pytest.Mo
     places = [Match("a.json", 1, at.start(), text, "pay") for at in re.finditer(r"\bpay\b", text)]
     monkeypatch.setattr(beside, "_COMMENT_BEFORE", _Short(beside._COMMENT_BEFORE))
     uses, others = by_form(places, {Home.of("shop/till.py", "pay", "Function")})
-    assert [len(uses), len(others)] == [400, 400]
-    assert uses[:2] == [places[0], places[3]] and others[:2] == [places[1], places[2]]
+    assert uses == [places[0]] and others == [places[1 + 4 * n] for n in range(200)]  # once it is named, only a key can say more
 
 
 class _Short:
