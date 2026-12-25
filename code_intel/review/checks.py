@@ -681,7 +681,7 @@ def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -
     source = import_source(ctx, src_path, home.name)
     if source is not None:
         return tgt.file_path == source or _file_binds(ctx, source, home.name)
-    if tgt.file_path in (home.file_path, src_path):
+    if tgt.file_path in (home.file_path, ctx.names.found_now_at(home.file_path), src_path):
         return True
     path = PurePosixPath(tgt.file_path)
     module = path.parent.name if path.stem == "__init__" else path.stem
@@ -695,7 +695,8 @@ _FROM_IMPORT = re.compile(r"^\s*from\s+(\.*[\w.]*)\s+import\s+(.*)$")
 
 def import_source(ctx: Context, path: str, name: str) -> str | None:
     """The head file that the file *path* imports *name* from (``from M import name``, relative or absolute, a
-    parenthesised list too), or None: no such import, or M is not a file of this repository."""
+    parenthesised list too), or None: no such import, or M is not a file of this repository. ``from shop import rate`` that means the
+    module ``shop/rate.py`` brings nothing of that name out of it."""
     lines = ctx.head.lines(path)
     for i, ln in enumerate(lines):
         m = _FROM_IMPORT.match(ln)
@@ -707,9 +708,12 @@ def import_source(ctx: Context, path: str, name: str) -> str | None:
             while ")" not in names and j + 1 < len(lines):
                 j += 1
                 names += " " + lines[j]
-        local = {part.split(" as ")[-1].strip(" ()\\") for part in names.split("#")[0].split(",")}
+        local = {ways[-1].strip(" ()\\"): ways[0].strip(" ()\\") for part in names.split("#")[0].split(",") if (ways := part.split(" as "))}
         if name in local:
-            return _module_file(ctx, path, m.group(1))
+            source = _module_file(ctx, path, m.group(1))
+            inside = f"{m.group(1)}{'' if m.group(1).endswith('.') else '.'}{local[name]}"
+            if source is None or _file_binds(ctx, source, local[name]) or _module_file(ctx, path, inside) is None:
+                return source
     return None
 
 
