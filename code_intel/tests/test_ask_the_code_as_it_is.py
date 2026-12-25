@@ -300,18 +300,25 @@ def test_the_first_answer_after_an_edit_in_go_has_it(repo: Repo, tmp_path: Path,
     assert not any(load_search(_db(repo)).diff(load_search(fresh)).values())
 
 
-def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also beside a slow language: only the Go files that import it are followed again."""
     monkeypatch.setenv("GOMODCACHE", str(tmp_path / "downloads"))
-    repo.write("row.go", 'package shop\n\nimport "example.com/table"\n\nfunc row(t *table.Table) { t.Add() }\n')
+    repo.write("row.go", 'package shop\n\nimport "example.com/table"\n\nfunc row() { table.Pick(Red{}).Paint() }\n')
+    repo.write("red.go", "package shop\n\ntype Red struct{}\n\nfunc (Red) Paint() {}\n")
     monkeypatch.setitem(GO, "go.mod", GO["go.mod"] + "\nrequire example.com/table v1.2.0\n")
     _with_go_and_rust(repo)
+    painted = ["callers", "red.go:Red.Paint:Method", "--json"]
+    assert not json.loads(CliRunner().invoke(cli, painted, catch_exceptions=False).stdout)["callers"]
     module = tmp_path / "downloads" / "example.com" / "table@v1.2.0"
     module.mkdir(parents=True)
-    (module / "table.go").write_text("package table\n\ntype Table struct{}\n\nfunc (t *Table) Add() {}\n")
-    _new_caller(repo)
-    assert f"{module} changed since the graph was built" in _stderr("shop/cart.py:total")
+    (module / "table.go").write_text("package table\n\nfunc Pick[T any](t T) T { return t }\n")
+    said = CliRunner().invoke(cli, painted, catch_exceptions=False)
+    assert "updating it" in said.stderr and [row["name"] for row in json.loads(said.stdout)["callers"]] == ["row"]
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(_db(repo), fresh)
     _no_build(monkeypatch)
-    assert _callers("shop/cart.py:total") == {"order", "gift"}
+    assert _callers("shop/cart.py:total") == {"order"} and _stderr("shop/cart.py:total") == ""
 
 
 @pytest.mark.parametrize("change", ["a commit alone", "a workflow", "a setting of Python", "a setup.py", "most files of Python"])

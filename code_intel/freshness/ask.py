@@ -189,8 +189,8 @@ def _note(
     given = repo if project_of(graph / DATABASE) is None else None
 
     def went_by(certain: bool) -> bool:
-        folder = manifest.looked_for.changed_folder()
-        if left.keys().isdisjoint(manifest.looked_for.folders) if folder is None else folder in left:
+        changed = {folder for _language, folder in manifest.looked_for.changed_folders(root)}
+        if changed == left.keys() & {folder for _language, folder in manifest.looked_for.folders}:
             return certain or goes_by(manifest, names or manifest.listed, root, *_given(options))
         return False
 
@@ -204,7 +204,7 @@ def _note(
         mounted = repositories(root, *_given(options))
         if (read := read_of(manifest, mounted)) is not None:
             edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted)
-            look.note(graph, read, manifest.looked_for.folders, given, went_by, left, edited, others, is_program, directory)
+            look.note(graph, read, manifest.looked_for.folders_on_disk(root), given, went_by, left, edited, others, is_program, directory)
 
 
 def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:

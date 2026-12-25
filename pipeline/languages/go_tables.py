@@ -18,7 +18,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
@@ -256,16 +256,20 @@ def to_follow(
     now: Compared,
     before: Tables,
     changed: Iterable[str],
+    outside: Set[str],
     files: Mapping[str, GoFile],
     source: Callable[[GoFile], str],
     brought: Callable[[Ask], bool],
 ) -> set[str]:
-    """The files whose calls are followed again; ``changed``: those whose text is another one."""
+    """The files whose calls are followed again; ``changed``: those whose text is another one; ``outside``: the packages of other modules
+    that are, or that import one: a file that imports such a package can mean another thing by any of its names."""
     as_it_was = {ask: brought(ask) == (ask in before.brought) for asks in before.asks.values() for ask in asks}
     follow = {path for path, said in now.tables.files.items() if before.files.get(path) != said}
     follow |= {path for path, asks in before.asks.items() if not all(as_it_was[ask] for ask in asks)}
+    follow |= {path for path, file in files.items() if outside and not outside.isdisjoint(homes_of(file))}
     follow = (follow | set(changed) | before.always) & files.keys()
     hit = set(_differing(now.tables.entries, before.entries))
+    hit |= {entry for entry, others in now.refers.items() if outside and any(path in outside for path, _name in others)}
     users: dict[Entry, list[Entry]] = defaultdict(list)
     for entry, others in now.refers.items() if hit else ():
         for other in others:
