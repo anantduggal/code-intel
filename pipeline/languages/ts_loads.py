@@ -311,6 +311,14 @@ def with_endings(glob: str) -> list[str]:
     return [f"{glob.rstrip('/')}.{{{endings}}}", f"{glob.rstrip('/')}/index.{{{endings}}}"]
 
 
+def sources_of(path: str) -> list[str]:
+    """The files that a path to load may mean, which leaves its ending out or names the compiled file; an ``index`` lies in the folder of that name."""
+    start, _, ending = path.rpartition(".")
+    if ending in _ENDINGS:
+        return [f"{start}.{written}" for written in _WRITTEN.get(ending, (ending,))]
+    return [f"{path}.{one}" for one in _ENDINGS]
+
+
 def _as_python(regex: SyntaxNode) -> str | None:
     """A regular expression of JavaScript as Python writes it; None where Python cannot read it."""
     pattern = _text(regex.child_by_field_name("pattern"))

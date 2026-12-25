@@ -19,16 +19,16 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Mapping, Set
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from pipeline.globs import Glob, fixed_start, literal
+from pipeline.globs import Paths
 from pipeline.languages.of_file import is_written_in
-from pipeline.languages.ts_loads import with_endings
+from pipeline.languages.ts_loads import sources_of, with_endings
 from pipeline.languages.ts_outside import all_passed_on
 from pipeline.test_paths import is_test_path
 from pipeline.ts_parser import NAMED_TOO
@@ -71,12 +71,13 @@ def handed_over(graph: KnowledgeGraph, handed: Iterable[Handed]) -> tuple[dict[s
         return _symbols([files[path]], files[path].exports.keys() - {_DEFAULT})
 
     specifiers = {str(item["source"]) for n in graph.iter_nodes() if n.kind == NodeKind.FILE for item in _imports(n)}
+    beginnings, paths = _beginnings(specifiers), Paths(files)
     used: dict[str, str] = {}
     perhaps: dict[str, str] = {}
     for one in handed:
-        if any(_is_alias(name, specifiers) for name in one.names):
+        if any(_is_alias(name, beginnings) for name in one.names):
             continue
-        meant, is_file, globs = _meant(one, files)
+        meant, is_file, globs = _meant(one, files, paths)
         lone = [path for path in meant if not files[path].users]
         if is_file or (lone and len(lone) == len(meant)):
             others = all_passed_on(meant, passed_on, named_exports) if is_file else set()
@@ -109,7 +110,7 @@ def _asked_for(package: str, globs: list[str], files: Mapping[str, _File]) -> se
 def _asks_by_name(globs: Iterable[str], files: Iterable[str]) -> bool:
     """Whether a glob asks for the files by more than their ending: ``**/*.entity.ts`` does not mean every other file beside them."""
     others = {posixpath.join(posixpath.dirname(file), f"\1{posixpath.splitext(file)[1]}") for file in files}
-    return not _matching(globs, others)
+    return not any(Paths(others).matching(globs))
 
 
 def _is_of(specifier: str, package: str) -> bool:
@@ -174,14 +175,20 @@ def _symbols(files: Iterable[_File], names: Collection[str] | None = None) -> se
     return {symbol for file in files for name, symbols in file.exports.items() if names is None or name in names for symbol in symbols}
 
 
-def _is_alias(name: str, specifiers: Collection[str]) -> bool:
+def _beginnings(specifiers: Set[str]) -> set[str]:
+    """``@shop/api/cart``, ``@shop/api`` and ``@shop``."""
+    return {*specifiers, *(said[: cut.start()] for said in specifiers for cut in re.finditer("/", said))}
+
+
+def _is_alias(name: str, beginnings: Set[str]) -> bool:
     """``@``, ``@/*`` or ``^@shop/(.*)$`` for ``import "@/cart"``."""
     start = _REGEX.split(name.replace("\\/", "/").lstrip("^"), maxsplit=1)[0].rstrip("/")
-    return bool(start) and any(s == start or s.startswith(f"{start}/") for s in specifiers)
+    return bool(start) and start in beginnings
 
 
-def _meant(one: Handed, files: Mapping[str, _File]) -> tuple[list[str], bool, list[str]]:
-    """The files that a text means from the first base where it means any, whether it is the path of one file, and the globs that it is."""
+def _meant(one: Handed, files: Collection[str], paths: Paths) -> tuple[list[str], bool, list[str]]:
+    """The files that a text means from the first base where it means any, whether it is the path of one file, and the globs that it is.
+    ``paths`` are the *files* in order: most texts mean none, and a project hands over hundreds."""
     text = one.text.removeprefix("file://")
     for base in one.bases:
         path = posixpath.normpath(posixpath.join(base, text))
@@ -190,13 +197,13 @@ def _meant(one: Handed, files: Mapping[str, _File]) -> tuple[list[str], bool, li
         if path in files:  # also one in a folder ``[id]``, which looks like a glob
             return [path], True, []
         if _GLOB.search(text):
-            if found := _matching(globs := _compiled(path), files):
+            if found := [*paths.matching(globs := _compiled(path))]:
                 return found, False, globs
             continue
         below = f"{path}/"
-        if found := [file for file in files if file.startswith(below)]:
+        if found := paths.beginning_with(below):
             return ([] if one.by.startswith(below) else found), False, []  # the project itself, or a folder of it
-        if ("/" in text or "." in text) and (found := _matching(with_endings(literal(path)), files)):
+        if ("/" in text or "." in text) and (found := [file for file in sources_of(path) if file in files]):
             return found, True, []
     return [], False, []
 
@@ -204,12 +211,3 @@ def _meant(one: Handed, files: Mapping[str, _File]) -> tuple[list[str], bool, li
 def _compiled(glob: str) -> list[str]:
     """``src/jobs/*.js`` stands for the sources of these files, too."""
     return with_endings(glob) if glob.endswith((".js", ".mjs", ".cjs")) else [glob]
-
-
-def _matching(globs: Iterable[str], files: Iterable[str]) -> list[str]:
-    return list(_each_matching(globs, files))
-
-
-def _each_matching(globs: Iterable[str], files: Iterable[str]) -> Iterator[str]:
-    tests = [(fixed_start(glob), Glob(glob)) for glob in globs]
-    return (file for file in files if any(file.startswith(start) and glob.matches(file) for start, glob in tests))
