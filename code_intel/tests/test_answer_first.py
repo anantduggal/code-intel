@@ -63,7 +63,7 @@ def test_impact_lists_production_code_first_and_tests_as_files(adapter):
     out = format_impact_answer(PRICE, adapter, max_depth=5)
     assert out.startswith("## Changing `price` [shop/pricing.py:5] affects 4 symbols in 4 files, and 1 test in 1 file")
     assert out.index("Cart.cart_total") < out.index("checkout") < out.index("place_order")
-    assert "`Cart.cart_total`:20 -- will break (direct caller)" in out
+    assert "`Cart.cart_total`:20 -- calls it directly" in out
     assert "Tests to run (1 file): tests/test_pricing.py" in out
     assert "test_price" not in out.split("Tests to run")[0]
 
@@ -84,7 +84,7 @@ def test_a_list_that_fits_is_whole_and_of_a_longer_one_the_rest_stands_by_file_a
     assert format_impact_answer(PRICE, adapter) == whole == format_impact_answer(PRICE, adapter, 3).replace("has up to 3 steps", "has to the end")
     monkeypatch.setattr(room, "ROOM", 3_000)
     short = format_impact_answer(PRICE, adapter)  # one user more than there is room for takes none away: the rest stands by file and line
-    named = short.count("will break (direct caller)")
+    named = short.count("calls it directly")
     assert named > 40 and f"\n{len(users) - named} more, by file and line: shop/a_many.py: " in short
     assert all(f"{n.file_path}: {n.start_line}" in short for n in [users[-1], *tests]) and f", {users[149].start_line}; shop/m150.py: 151; " in short
     assert format_impact_answer(PRICE, adapter, include=["all"]) == whole
@@ -104,7 +104,7 @@ def test_more_symbols_than_an_answer_names_the_way_of_are_counted_all_the_same(t
     adapter.bulk_load(graph)
     for served in (adapter, ServingGraph(adapter)):
         said = format_impact_answer(PRICE, served, 2)
-        assert "affects 621 symbols in 2 files" in said and "- `step_7`:8 -- will break (direct caller)" in said
+        assert "affects 621 symbols in 2 files" in said and "- `step_7`:8 -- calls it directly" in said
 
 
 TESTS = {
@@ -133,8 +133,8 @@ def test_only_a_test_is_counted_as_one(tmp_path, path, case, attributes, helpers
     for served in (adapter, ServingGraph(adapter)):
         whole = format_impact_answer(PRICE, served)
         assert "affects 0 symbols in 0 files, and 1 test in 1 file\n" in whole and "Tests to run (2 files)" in whole
-        assert f"{path}\n- `{case}`:7 -- will break (direct caller)\n" in whole + "\n"
-        assert f"{helpers}\n- `{helper}`:3 -- will break (direct caller, no test itself)" in whole
+        assert f"{path}\n- `{case}`:7 -- calls it directly\n" in whole + "\n"
+        assert f"{helpers}\n- `{helper}`:3 -- calls it directly, no test itself" in whole
         assert Path(path).name + "`" not in whole
 
 
@@ -240,8 +240,8 @@ def test_only_a_call_is_named_a_caller(tmp_path):
     adapter.init_db()
     adapter.bulk_load(graph)
     out = format_impact_answer(PRICE, adapter)
-    assert "- `pay`:2 -- will break (direct caller)" in out
-    assert "- `table`:3 -- will break (uses it directly)" in out
+    assert "- `pay`:2 -- calls it directly" in out
+    assert "- `table`:3 -- uses it directly" in out
 
 
 def test_no_callers_is_reported_as_unknown_risk(adapter):

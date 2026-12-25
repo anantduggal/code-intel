@@ -12,7 +12,7 @@ from tree_sitter import Language, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph, joined_places
+from code_intel.graph import KnowledgeGraph, joined_places, without_the_name
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import LANGUAGE
 from pipeline.py_declared_types import name_text, scope_statements
@@ -166,6 +166,7 @@ class FieldLinks:
                 "resolution_tier": TIER, "language": "python", "lines": lines, "call_line": lines[0], "places": joined_places(each, below=surest),
             }  # fmt: skip
             if kind == EdgeType.WRITES:
+                meta |= without_the_name((at[0], at[1] if len(at) == 2 else None) for at in places)
                 meta["values"] = [list(value) for value in sorted(values)]
             graph.add_edge(Edge(source, target, kind, surest, meta))
         return len(self._links)

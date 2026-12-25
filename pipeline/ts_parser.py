@@ -111,9 +111,6 @@ _FUNC_BOUNDARY_TYPES = frozenset({"arrow_function", "function_declaration", "fun
 # Hook name regex: use followed by uppercase letter (e.g. useAuth, useState)
 _HOOK_NAME_RE = re.compile(r"^use[A-Z]")
 
-# Wrapper functions that wrap inner component functions
-_WRAPPER_FUNCTIONS = frozenset({"memo", "forwardRef"})
-
 # ---------------------------------------------------------------------------
 # Phase 37: Helper functions for Component/Hook classification
 # ---------------------------------------------------------------------------
@@ -191,14 +188,14 @@ def _get_wrapper_name(callee_node: Any) -> str | None:
 
     if callee_node.type == "identifier":
         name = callee_node.text.decode("utf-8", errors="replace")
-        if name in _WRAPPER_FUNCTIONS:
+        if name in ts_shown.WRAPPERS:
             return name
 
     elif callee_node.type == "member_expression":
         prop_node = callee_node.child_by_field_name("property")
         if prop_node:
             name = prop_node.text.decode("utf-8", errors="replace")
-            if name in _WRAPPER_FUNCTIONS:
+            if name in ts_shown.WRAPPERS:
                 return name
 
     return None
@@ -266,7 +263,7 @@ def parse_ts_repo(
         source, tree = parsed.source, parsed.tree
 
         found = found_in(tree)
-        _update_file_metadata(node, tree, source, found)
+        _update_file_metadata(node, tree, source, found, component=parsed.code is not None)
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found)
         _of_a_program(file_path, symbol_nodes)
         own: dict[str, bool] = {}
@@ -337,14 +334,14 @@ def _of_a_program(file_path: str, symbols: Iterable[Node]) -> list[Node]:
     return found
 
 
-def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:
+def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found, *, component: bool) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
     if any(_default_of(child) is not None for child in tree.root_node.children):
         node.metadata = {**(node.metadata or {}), GIVES_DEFAULT: True}
-    node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source)}
+    node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source, component=component)}
     imports = _extract_imports(tree, source, found)
     if imports:
         node.metadata["imports"] = imports
@@ -498,7 +495,8 @@ def _add_nested_symbols(
     So is a second one of the same name in another block, ``outer.inner#2``. A function written in an object that a function returns
     (``make.save`` for ``return { save() {} }``) or a variable holds (``book.save``) is one of them, with ``member`` in
     its metadata; in a file's own variable it belongs to that variable. One that a call gets, ``app.get("/x", (c) => ...)``, is
-    named by that call, see ``_is_handed``; not in a test file, where the calls of each test are the file's."""
+    named by that call, see ``_is_handed``, and so is one in an object that a call gets, ``app.route({ url: "/x", handler: (c) => ... })``; not in
+    a test file, where the calls of each test are the file's."""
     at = {(n.start_line, n.name): n for n in nodes}
     constants = {n.name: n for n in nodes if n.kind == NodeKind.CONSTANT}
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
@@ -527,6 +525,8 @@ def _add_nested_symbols(
             names, holder = _object_place(node.parent)
             path = ".".join([*names, name])
             if holder is None:
+                if not is_test and _argument_with(node) is not None:
+                    given.append(node)
                 continue
             if holder.type != "variable_declarator":
                 owner = _holder_of(holder, at)
@@ -556,17 +556,25 @@ def _add_nested_symbols(
             at.setdefault((n.start_line, n.name), n)
     is_component = PurePosixPath(file_path).suffix in COMPONENT_EXTENSIONS
     for node in given:  # after all that have a name: each keeps its turn, ``on#1``, also where a call of that name gets a function
-        place, call = around.of(node), _call_around(node)
+        argument = _argument_with(node)
+        place, call = around.of(node), _call_around(argument)
         called = around.called(call)
-        if not _is_handed(node, call, called, place):
+        gets, beside = around.gets(call), around.beside(node)
+        if not _is_handed(node, argument, call, called, place, gets, beside):
             continue
+        function = unwrap_expression(node.child_by_field_name("value")) if node.type == "pair" else node
         holder = place.symbol
         holder_id = holder.id if holder is not None else file_id
-        meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id, "handed": node.start_point[1]}
-        meta["said"] = [[*said] for said in _said(node, call, called)]
+        meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id, "handed": function.start_point[1]}
+        together = node.parent.id if node.parent is not None and node.parent.type == "object" else node.id
+        if (first := around.said_on.get(together)) is not None:  # the texts are the same for all functions of an object
+            meta["said_with"] = first
+        else:
+            meta["said"] = [[*said] for said in _said(argument, call, called, around, beside)]
         if not is_component and (holder is None or holder.kind == NodeKind.CONSTANT):  # in a function only when that runs
             meta["dead_code_root"] = "alive_handed: a call that runs when the file is loaded gets it"
-        nodes.append(_handed_function(node, call, called, source, file_path, holder, taken, turns, meta))
+        nodes.append(_handed_function(node, function, gets, called, beside, source, file_path, holder, taken, turns, meta))
+        around.said_on.setdefault(together, nodes[-1].id)
         edges.append(Edge(source_id=holder_id, target_id=nodes[-1].id, type=EdgeType.DEFINES))
 
 
@@ -659,6 +667,30 @@ class _Place(NamedTuple):
     symbol: Node | None
 
 
+class _Beside(NamedTuple):
+    """The texts in an object, each with its key, ``url`` and ``"/x"``, and how they are written in a name. An empty one says nothing."""
+
+    texts: list[tuple[str, Any]]
+    written: str
+
+
+_NOTHING_BESIDE = _Beside([], "")
+
+
+class _Gets(NamedTuple):
+    """What a call gets: the first of it, also as it is written on one line, and the texts."""
+
+    first: Any
+    written: str
+    texts: list[Any]
+
+    def text_before(self, argument: Any) -> Any:
+        return next(iter(self.texts_before(argument)), None)
+
+    def texts_before(self, argument: Any) -> list[Any]:
+        return [text for text in self.texts if text.end_byte <= argument.start_byte]
+
+
 class _Surroundings:
     """What is around the functions of a file. Each place is looked at once: a chain of 1,000 routes, ``app.get("/a", f).get("/b", g)...``, is
     a tree of 2,000 levels, and going up through them for each route took 40 seconds."""
@@ -668,6 +700,9 @@ class _Surroundings:
         self._constants = constants
         self._in: dict[int, _Place] = {}  # node -> the place of what stands in it
         self._left_out: dict[int, list[str]] = {}  # a call that gets a function -> what it is called on, see ``called``
+        self._gets: dict[int, _Gets] = {}  # a call -> what it gets
+        self._beside: dict[int, _Beside] = {}  # an object -> its texts
+        self.said_on: dict[int, str] = {}  # an object -> the function in it that the texts are noted on
 
     def of(self, node: Any) -> _Place:
         way: list[Any] = []
@@ -691,6 +726,30 @@ class _Surroundings:
         constant = self._constants.get(said) if node.type == "variable_declarator" and place == (False, None, None) else None
         return _Place(place.inside or in_it, place.owner, constant or (None if in_it and place.owner is None else place.symbol))
 
+    def gets(self, call: Any) -> _Gets:
+        if call.id not in self._gets:
+            given = _given(call)
+            texts = [each for each in given if each.type in _TEXTS]
+            self._gets[call.id] = _Gets(given[0], " ".join(_node_text(given[0]).split()), texts) if given else _Gets(None, "", [])
+        return self._gets[call.id]
+
+    def beside(self, function: Any) -> _Beside:
+        """The texts that stand in the same object literal as a function."""
+        obj = function.parent
+        if obj.type != "object":
+            return _NOTHING_BESIDE
+        if obj.id not in self._beside:
+            texts = [
+                (member_key(part.child_by_field_name("key")), value)
+                for part in obj.named_children
+                if part.type == "pair"
+                and (value := unwrap_expression(part.child_by_field_name("value"))) is not None
+                and value.type in _TEXTS
+                and value.named_child_count
+            ]
+            self._beside[obj.id] = _Beside(texts, f"{{ {', '.join(f'{key}: {_node_text(text)}' for key, text in texts)} }}")
+        return self._beside[obj.id]
+
     def called(self, call: Any) -> list[str]:
         """What a call calls, in parts, with the texts that it says: ``app``, ``.route``, ``("/x")`` and ``.get`` for
         ``app.route("/x").get(f)``. A call before it that gets a function itself is left out: in ``app.get("/x", f).post("/y", g)`` each adds
@@ -705,7 +764,7 @@ class _Surroundings:
             if at.type == "call_expression":
                 given = _given(at)
                 at, before = at.child_by_field_name("function"), at
-                if any(c.type in _FUNCTION_VALUES for c in given):
+                if any(map(_has_a_function, given)):
                     left_out.append((before.id, len(parts)))
                     at = at.child_by_field_name("object") if at.type == "member_expression" else at
                 else:
@@ -728,6 +787,23 @@ def _given(call: Any) -> list[Any]:
     return [c for c in arguments.named_children if c.type != "comment"] if arguments is not None else []
 
 
+def _has_a_function(given: Any) -> bool:
+    """Whether what a call gets is a function, or an object with one."""
+    if given.type != "object":
+        return given.type in _FUNCTION_VALUES
+    values = (part.child_by_field_name("value") if part.type == "pair" else part for part in given.named_children)
+    return any(value is not None and (value.type in _FUNCTION_VALUES or value.type == "method_definition") for value in values)
+
+
+def _argument_with(function: Any) -> Any:
+    """The argument of a call that a function is, or that has it in an object, also in a list or in another object; None for any other place."""
+    at = function
+    while at.parent is not None and (at.parent.type in ("object", "pair", "array") or at.parent.type in _TRANSPARENT_EXPRESSIONS):
+        at = at.parent
+    around = at.parent
+    return at if around is not None and around.type == "arguments" and around.parent.type == "call_expression" else None
+
+
 def _call_around(function: Any) -> Any:
     """The call that a function is written in, through those that wrap it: ``app.get`` for ``app.get("/x", checked((c) => ...))``. A method
     wraps nothing, it runs what it gets on its object: ``log("rows", rows.map((row) => ...))``. Nor does a class that is made with it:
@@ -738,36 +814,37 @@ def _call_around(function: Any) -> Any:
     return call
 
 
-def _is_handed(function: Any, call: Any, called: list[str], place: _Place) -> bool:
+def _is_handed(
+    function: Any, argument: Any, call: Any, called: list[str], place: _Place, gets: _Gets, beside: _Beside
+) -> bool:
     """Whether a function that a call gets has a symbol of its own: only where a text of that call says what it is for, a path or an event,
-    ``app.get("/x", (c) => ...)``, or behind Express' ``router.route("/x")``. Any other is a part of what it stands in:
-    ``text.split(",").map((x) => ...)``, ``const load = cache((id) => ...)``."""
+    ``app.get("/x", (c) => ...)``, or behind Express' ``router.route("/x")``. In an object that is a text under another key of it, ``{ url: "/x",
+    handler: (c) => ... }``, or one before the object. Any other is a part of what it stands in: ``text.split(",").map((x) => ...)``,
+    ``const load = cache((id) => ...)``, ``sort({ by: (a) => a.size })``."""
     if place.owner is not None and not place.inside:
         return False  # ``const Row = lazy("row", () => <tr />)``: that is ``Row`` itself
-    return _text_before(function, call) is not None or _behind_a_route(call, called) is not None
+    if beside.texts:
+        return True
+    is_near = function == argument or function.parent == argument  # not what stands deeper in the object: ``store("cart", { actions: { add() {} } })``
+    return is_near and (gets.text_before(argument) is not None or _behind_a_route(call, called) is not None)
 
 
-def _said(function: Any, call: Any, called: list[str]) -> list[tuple[str, int, str]]:
+def _said(
+    argument: Any, call: Any, called: list[str], around: _Surroundings, beside: _Beside
+) -> list[tuple[str, int, str]]:
     """The texts in question as they are written, their lines and the method that gets them, and those of the calls that this one is written in:
-    ``app.on("GET", "/orders", cache.wrap("one", (c) => ...))``."""
-    route = _behind_a_route(call, called) if _text_before(function, call) is None else None
+    ``app.on("GET", "/orders", cache.wrap("one", (c) => ...))``, and those beside it in an object: ``{ id: "sum", run: () => ... }``."""
+    route = _behind_a_route(call, called) if around.gets(call).text_before(argument) is None else None
     said = [(_node_text(route), route.start_point[0] + 1, called[-1].lstrip("."))] if route is not None else []
-    at = function.parent
+    said += [(_node_text(text), text.start_point[0] + 1, called[-1].lstrip(".") if called else "") for _, text in beside.texts]
+    at = argument.parent
     while at is not None and at.type in ("call_expression", "arguments", "array", "parenthesized_expression"):
         gets = at.child_by_field_name("function") if at.type == "call_expression" else None
         if gets is not None:
             method = _node_text(gets.child_by_field_name("property") or gets)
-            said += [(_node_text(text), text.start_point[0] + 1, method) for text in _texts_before(function, at)]
+            said += [(_node_text(text), text.start_point[0] + 1, method) for text in around.gets(at).texts_before(argument)]
         at = at.parent
     return said
-
-
-def _texts_before(function: Any, call: Any) -> list[Any]:
-    return [given for given in _given(call) if given.type in _TEXTS and given.end_byte <= function.start_byte]
-
-
-def _text_before(function: Any, call: Any) -> Any:
-    return next(iter(_texts_before(function, call)), None)
 
 
 def _behind_a_route(call: Any, called: list[str]) -> Any:
@@ -781,9 +858,11 @@ def _behind_a_route(call: Any, called: list[str]) -> Any:
 
 
 def _handed_function(
+    node: Any,
     function: Any,
-    call: Any,
+    gets: _Gets,
     called: list[str],
+    beside: _Beside,
     source: bytes,
     file_path: str,
     holder: Node | None,
@@ -793,18 +872,21 @@ def _handed_function(
 ) -> Node:
     """The symbol of a function that a call gets. Its name is the call as it is written with its first argument, ``app.get("/x")``; its id
     has the turn among such calls in place of the texts, which may hold anything: not the line, or each line above would rename it. Of the
-    calls in between only the first is said: ``program.command("build").action()``."""
+    calls in between only the first is said: ``program.command("build").action()``. One in an object has its key behind that,
+    ``app.route({ url: "/x" }).handler``."""
     first_call = next((n for n, part in enumerate(called) if part[0] == "("), len(called))
     parts = [*called[: first_call + 1], *called[max(first_call + 1, len(called) - 1) :]]
     callee = "".join(part for part in parts if part[0] != "(").lstrip(".") or "call"
     said = "".join(parts).lstrip(".") or callee
-    first = _given(call)[0]
-    given = " ".join(_node_text(first).split()) if first.end_byte <= function.start_byte else ""
+    given = gets.written if gets.first.end_byte <= function.start_byte else ""
+    if beside.texts and not (given and gets.first.type in _TEXTS):
+        given = beside.written
     title = f"{said if len(said) <= _LONGEST_TEXT else callee}({given if len(given) <= _LONGEST_TEXT else given[:_LONGEST_TEXT] + '…'})"
-    path = re.sub(r"[^\w$.]", "_", callee)
+    key = "" if node == function and node.type != "method_definition" else f".{_member_name(node)}"
+    path = re.sub(r"[^\w$.]", "_", f"{callee}{key}")
     qual = by_turn(f"{holder.id.rsplit(':', 2)[1]}.{path}" if holder is not None else path, taken, turns, 1)
     taken.add(qual)
-    return _nested_function(function, function, title, qual, source, file_path, meta)
+    return _nested_function(function, function, f"{title}{key}", qual, source, file_path, meta)
 
 
 def _member_name(node: Any) -> str | None:

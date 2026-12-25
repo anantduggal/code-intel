@@ -1,0 +1,1 @@
+The EXTENDS link of a Python class with several bases says in `nth_base` which of them it leads to: a name is looked up in that order.

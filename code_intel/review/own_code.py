@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
+from code_intel.review.wording import PlainStrings
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_components import markup_lines
 from pipeline.ts_file_walker import _TS_EXTENSIONS
@@ -69,7 +70,7 @@ def python_code(source: bytes, symbols: set[str]) -> dict[str, list[Definition]]
     return dict(found.out)
 
 
-class _Definitions(ast.NodeTransformer):
+class _Definitions(PlainStrings):
     def __init__(self, symbols: set[str]) -> None:
         self.symbols = symbols
         self.out: defaultdict[str, list[Definition]] = defaultdict(list)

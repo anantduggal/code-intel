@@ -195,7 +195,7 @@ class AttributeMacros:
         """The package that a macro comes from. Not known: a name that no import gives, and that no known package in reach has."""
         res = self.st.resolver
         assert res is not None
-        for found in (res.resolve(module, path, macro=True), res.resolve(module, path, ns="value")):
+        for found in (res.resolve(module, path, macro="#"), res.resolve(module, path, ns="value")):
             if found is None:
                 continue
             named: list[str] = [part for part in found[1] if part] if found[0] == "external" else []

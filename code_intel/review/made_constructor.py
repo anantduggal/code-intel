@@ -30,6 +30,7 @@ _HINTS: dict[str | None, object] = {
     "dataclasses.InitVar": InitVar[int],
     "typing.ClassVar": ClassVar[int],
 }
+TAKES_NOTHING = "(self)"
 _UNHASHABLE = (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)
 
 
@@ -77,6 +78,68 @@ def changed_constructors(adapter: Queryable, repo: Path, diff: Diff, classes: li
             if isinstance(was, type) and now is not None and (isinstance(now, Exception) or _signatures(was) != _signatures(now)):
                 out.setdefault(cid, {})[each] = (was, now)
     return Constructors(head, out)
+
+
+def given_to_post_init(adapter: Queryable, repo: Path, diff: Diff, cid: str) -> set[int | None]:
+    """How many values ``__post_init__`` gets from the ``__init__`` that ``dataclass`` makes for *cid*, and for each class below: the ``InitVar``
+    fields, in their order (https://docs.python.org/3/library/dataclasses.html#init-only-variables). None where the text does not settle it."""
+    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    side = _Side(head, old=False)
+    fields = [getattr(side.copy_of(each), "__dataclass_fields__", None) for each in (cid, *head._below(cid))]
+    return {None if of is None else sum(isinstance(field.type, InitVar) for field in of.values()) for of in fields}
+
+
+def made_for(adapter: Queryable, repo: Path, diff: Diff, cid: str) -> tuple[str | None, str | None]:
+    """What a constructor takes that no class of the repository writes for *cid*, before the diff and now, as the text of its parameters: the one
+    that ``dataclass`` or ``NamedTuple`` makes of the fields, or that of a standard class above it; TAKES_NOTHING where there is none at all. None where
+    one is written, or where the text does not settle it."""
+    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    was, now = (_taken_by(_Side(head, old=old).copy_of(cid)) for old in (True, False))
+    return was, now
+
+
+def brings_nothing(adapter: Queryable, repo: Path, diff: Diff, cid: str, base: str) -> bool:
+    """Whether a base that *cid* had under this name says only what sort of class it is: ``abc.ABC``, ``typing.Generic[T]``, ``typing.Protocol``."""
+    head = _Head(_Stored(adapter, repo, diff), diff, set())
+    said = _Side(head, old=True)._statement(cid) if cid.endswith(":Class") else None
+    if said is None:
+        return False
+    module, node = said
+    for written in node.bases:
+        name = module.origin(written.value if isinstance(written, ast.Subscript) else written, module.place[id(node)]) or ""
+        where, _, last = name.rpartition(".")
+        if where in ("abc", "typing") and ast.unparse(written).partition("[")[0].rpartition(".")[2] == base:
+            found = getattr(_ASKED[where], last, None)
+            return isinstance(found, type) and all(each.startswith("_") for each in dir(found))
+    return base == "object"
+
+
+def _taken_by(made: type | Exception | None) -> str | None:
+    if not isinstance(made, type) or made.__init__ is _own or made.__new__ is _own:
+        return None
+    if (way := next((each for each in _signatures(made) if each is not None), None)) is not None:
+        said, is_named = [], False
+        for p in way.parameters.values():
+            if p.kind is p.KEYWORD_ONLY and not is_named:
+                said.append("*")
+                is_named = True
+            said.append(p.name if p.default is p.empty else f"{p.name}=...")
+        return f"({', '.join(said)})"
+    if made.__init__ is object.__init__ and made.__new__ is object.__new__:
+        return TAKES_NOTHING
+    if issubclass(
+        made, BaseException
+    ):  # building one does nothing else, so Python is asked which names it takes: ``ImportError(path=...)``
+        return f"({', '.join(['self', '*args', *(f'{name}=...' for name in dir(made) if name[0] != '_' and _takes(made, name))])})"
+    return None
+
+
+def _takes(made: type, name: str) -> bool:
+    try:
+        made(**{name: None})
+    except TypeError:
+        return False
+    return True
 
 
 def _signatures(made: type) -> list[inspect.Signature | None]:

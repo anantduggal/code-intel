@@ -154,8 +154,13 @@ def test_each_call_comes_back_as_it_was() -> None:
     def call(line: int, confidence: float, **more: object) -> Edge:
         return Edge("a.py:f:Function", "b.py:g:Function", EdgeType.CALLS, confidence, {"call_line": line, **more})
 
-    calls = [call(9, 0.5, via_alias="h"), call(3, 1.0, call_at=[4, 4]), call(5, 1.0, through_type="G", dispatch_from="G")]
+    calls = [
+        call(9, 0.5, via_alias="h", lacks="Old"),
+        call(3, 1.0, call_at=[4, 4]),
+        call(5, 1.0, through_type="G", dispatch_from="G", lacks="Bare"),
+    ]
     [link] = one_for_each_pair(calls, ids)[0].values()
+    assert link.metadata["lacks"] == "Bare, Old"  # said of the link, and of each call that has it
     in_text = [calls[1], calls[2], calls[0]]
     assert each_call(link) == in_text
     # an update joins what it stored with what it finds again

@@ -67,10 +67,16 @@ _BESIDE = (
 _TOLD = 3
 #: In the folder of a private graph: the path of its project, or of the graph that it was read from.
 _PROJECT_FILE = "PROJECT"
+#: How a build for a question ends that found another graph than the question had looked at: maybe one with other options.
+OVERTAKEN = 75
 
 
 class UpdateFailed(RuntimeError):
     """The graph that a question needs cannot be built, for the reason that this holds."""
+
+
+def is_gone(graph: Path) -> UpdateFailed:
+    return UpdateFailed(f"the graph {graph} is not there any more, or says nothing of how it was built. Build it again as it was built.")
 
 
 def from_the_code_as_it_is(command: Callable[P, R]) -> Callable[P, R]:
@@ -100,6 +106,7 @@ def up_to_date(
     apart: bool = False,
     tell: Tell = _on_stderr,
     saw: Saw = lambda seen: None,
+    first: bool = True,
 ) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
@@ -110,9 +117,12 @@ def up_to_date(
     the user's own, as nobody asked for one in the project. So does a graph that nothing may be written beside.
     ``apart``: an update runs in a process of its own, for a server, which holds the graph open and lives on. ``tell`` gets a line
     for who asks when a changed file is not in the graph (:func:`~code_intel.freshness.current.waited_for`). ``saw`` gets what the look at
-    the disk found where nothing moved, so that the question need not look again.
+    the disk found where nothing moved, so that the question need not look again. ``first``: whether a project may get its first graph.
+    That one knows of no option of a graph that was there, so it would have what this left out.
     """
     db = Path(db).absolute()
+    if not first and not resolve_graph(db).is_file():
+        raise is_gone(db)
     if state_dir_of(db) != state_of(db):
         return _in_this_version(db)
     if _nothing_moved(db, repo, tell, saw):
@@ -124,7 +134,8 @@ def up_to_date(
     from code_intel.freshness.current import git_answers, matching_revision
     from pipeline.git_head import worktree_status
 
-    root, options = _origin(db, repo)
+    before = RevisionStore(state_of(db)).input_dir()  # looked at before its options are: these are of no later one
+    root, options = _origin(db, repo, first)
     there = resolve_graph(db).exists()
     status = worktree_status(root) if root is not None else None
     if root is None or (there and not git_answers(status, root, *_given(options))):
@@ -142,16 +153,15 @@ def up_to_date(
             return resolve_graph(home)
         if home == db and not ((there or store.current() is not None) and _may_write(store.state_dir)):  # a torn one was asked for here too
             home = _private(db, root)
-        elif not store.wait():  # a build that ran may have been just the one that is needed
-            _update(home, root, options, current, apart=apart)
+        elif not store.wait() and _update(home, root, options, before if home == db else current, apart=apart):
             made = store.input_dir()
             if left := _still_left(left, current, made) | _cannot_be_read(made, root, options):
                 tell(_as_of_the_last_build(left))
             if made is not None:
                 _note(look, store, made, root, options, repo, left)
             return resolve_graph(home)
-        else:
-            status = worktree_status(root)
+        else:  # another build ran, maybe just the one that is needed, or one with other options: all is looked at again
+            return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=first)
 
 
 def _nothing_moved(db: Path, repo: str | Path | None, tell: Tell, saw: Saw) -> bool:
@@ -257,14 +267,16 @@ def leaving_a_note(db: Path, root: Path, options: BuildOptions) -> Iterator[None
             _note(look, store, made, root, options, root, _cannot_be_read(made, root, options))
 
 
-def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:
-    """The project on this machine that the graph is of, or would be of, and what it is built with. ``repo`` as above."""
+def _origin(db: Path, repo: str | Path | None, first: bool = True) -> tuple[Path | None, BuildOptions]:
+    """The project on this machine that the graph is of, or would be of, and what it is built with. ``repo`` and ``first`` as above."""
     from code_intel.freshness.options import BuildOptions, project_of
     from pipeline.fingerprint import BuildManifest
 
     for graph in RevisionStore(state_of(db)).reuse_order() or [graph_dir(db)]:  # a kept one says it for one that is torn
         if BuildManifest.load(graph) is not None:
             return project_of(graph / DATABASE, repo), BuildOptions.of(graph)
+    if not first:
+        raise is_gone(db)
     return project_of(db, repo), BuildOptions()
 
 
@@ -458,10 +470,10 @@ def bring_in(db: Path, repo: Path, tell: Callable[[str], object]) -> None:
             raise UpdateFailed(said.getvalue().strip() or str(exc)) from exc
 
 
-def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *, apart: bool) -> None:
+def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *, apart: bool) -> bool:
     """``code-intel build --incremental``, as a user would run it, and why. What it prints is not the answer: a build of the
     whole graph shows its steps on stderr, an update after a change of the code only what went wrong. ``last``: the folder of
-    the graph that is there."""
+    the graph that is there. False, and nothing is built, where another build has published one since."""
     from code_intel.freshness.current import has_same_inputs
 
     whole = last is None or not has_same_inputs(last, root, *_given(options))
@@ -473,20 +485,26 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *,
         why = "The code changed since the graph was built: updating it..."
     click.echo(why, err=True)
     arguments = ["--repo", str(root), "--db", str(home), "--incremental", "--wait", "--for-a-question", *options.arguments()]
+    arguments += ["--in-place-of", last.name if last is not None else ""]
     if apart:
         command = [sys.executable, "-P", "-c", "from code_intel.cli import cli; cli()", "build", *arguments]
         there = {**os.environ, **NO_NET}
         done = subprocess.run(command, stdin=subprocess.DEVNULL, env=there, capture_output=True, text=True, errors="replace", check=False)
+        if done.returncode == OVERTAKEN:
+            return False
         if done.returncode:
             raise UpdateFailed(f"The graph could not be brought up to date:\n{(done.stderr or done.stdout).strip()}")
-        return
+        return True
     from code_intel.cli import build  # the build's libraries: a question that finds its graph up to date does without
 
     said = sys.stderr if whole else io.StringIO()
     try:
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), with_variables(NO_NET):
             build.main([*arguments, "--verbose"] if whole else arguments, standalone_mode=False)
-    except BaseException:
+    except BaseException as ended:
+        if isinstance(ended, SystemExit) and ended.code == OVERTAKEN:
+            return False
         if isinstance(said, io.StringIO):
             click.echo(said.getvalue(), err=True, nl=False)
         raise
+    return True

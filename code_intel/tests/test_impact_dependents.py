@@ -9,7 +9,7 @@ from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
-    _TIER_WILL_BREAK,
+    _TIER_USES_IT,
     _batch_bfs,
     _batch_callees,
     format_impact,
@@ -74,7 +74,7 @@ def test_class_impact_follows_members_subclasses_type_uses_and_imports(tmp_path)
     assert affected[PRICE_OF]["via"] == "USES_TYPE"
     assert affected[API_FILE]["via"] == "IMPORTS"
     assert affected[WRAP]["depth"] == 2
-    assert GIFT in {s["id"] for s in tiers[_TIER_WILL_BREAK]}
+    assert GIFT in {s["id"] for s in tiers[_TIER_USES_IT]}
     assert TOTAL not in affected  # a member is part of the seed, not a dependent
 
 
@@ -132,7 +132,7 @@ def test_every_kind_of_use_and_the_methods_of_every_kind_of_type_count(tmp_path)
     adapter.init_db()
     adapter.bulk_load(g)
     for changed, user in ((parse, load), (write, run), (level, show), (badge, page), (use_row, page)):
-        assert [s["id"] for s in _batch_bfs(adapter, changed, max_depth=1)[_TIER_WILL_BREAK]] == [user]
+        assert [s["id"] for s in _batch_bfs(adapter, changed, max_depth=1)[_TIER_USES_IT]] == [user]
 
 
 def test_who_only_calls_an_interface_s_method_breaks_with_the_method_not_with_the_interface(tmp_path) -> None:
@@ -156,6 +156,6 @@ def test_who_only_calls_an_interface_s_method_breaks_with_the_method_not_with_th
         return {s["name"]: s["depth"] for s in _batch_bfs(adapter, changed, max_depth=3)[tier]}
 
     for changed in (sink, sink_file):
-        assert rows(changed, _TIER_WILL_BREAK) == {"take": 1, "both": 1}
+        assert rows(changed, _TIER_USES_IT) == {"take": 1, "both": 1}
         assert rows(changed, _TIER_LIKELY_AFFECTED) == {"run": 1, "far": 2}
-    assert rows(write, _TIER_WILL_BREAK) == {"run": 1, "both": 1}
+    assert rows(write, _TIER_USES_IT) == {"run": 1, "both": 1}

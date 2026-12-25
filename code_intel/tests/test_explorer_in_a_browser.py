@@ -305,7 +305,7 @@ def test_a_changed_constant_leads_to_what_the_tool_says_of_it(chrome: Browser, t
         assert "No changed function, method or class in the graph." in page.text("[data-testid=marked]")
         page.click("Show all by name")
         page.until("document.querySelector('[data-testid=names]')")
-        assert "Note: code outside every function and class changed in shop.py" in page.text("[data-testid=names]")
+        assert "Note: shop.py:MOST changed: read at shop.py:5." in page.text("[data-testid=names]")
 
 
 def test_a_page_that_cannot_be_drawn_says_so_and_the_next_one_is_drawn(chrome: Browser, tmp_path: Path) -> None:
