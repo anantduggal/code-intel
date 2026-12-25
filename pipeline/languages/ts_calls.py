@@ -678,9 +678,8 @@ class TsCallTracer:
         if key not in self._shapes:
             self._shapes[key] = ClassInfo(module=m, name="", node_id=None, shape=True, stands=stands, depth=depth)
             self._read_shape(shape := self._shapes[key], body)
-            if shape.typed:  # ``type Store = Omit<{ get(): number }, "drop">``: its methods are symbols of the Store
-                own = m.methods.get(alias_of(next(iter(shape.typed.values()))), {})
-                shape.methods = {name: method for name, method in own.items() if name in shape.typed}
+            if shape.typed and (owner := m.classes.get(alias_of(next(iter(shape.typed.values()))))) is not None:
+                shape.methods = owner.methods  # ``type Store = Omit<{ get(): number }, "drop">``: symbols of the Store, which may come later
         return self._shapes[key]
 
     @staticmethod
@@ -4872,7 +4871,8 @@ class _Walker:
             if len(ways) < len(_options(ty)) or not all(any(self.tr._ways(c, name) for c in ways) for name in _keys_of(literal)):  # a part is not known
                 ty = self.tr.ty_from_annotation(m, ann)
                 if asked and (others := self.tr.parts_without(m, ann)) is not None:  # ``T & { gone: 1 }``: a T that nobody can read may declare all of it
-                    sure = {name for name in _keys_of(literal) for one in others if one and one[0] == "class" and self.tr._ways(one[1], name)}
+                    has = lambda one, name: all(o[0] == "class" and self.tr._ways(o[1], name) for o in _options(one))  # noqa: E731
+                    sure = {name for name in _keys_of(literal) if any(one is not None and has(one, name) for one in others)}
                     found.append((OWN, frozenset(sure), "all but these"))
                 ty = _agreed([ty, MORE]) if ty is not None and asked else ty
             own = {name for one in told.values() if one is not None for option in _options(one) if option[0] == "obj" for name in option[2]}

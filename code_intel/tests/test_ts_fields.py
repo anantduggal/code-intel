@@ -698,6 +698,7 @@ export function make(): Omit<Box & { made: true }, "id"> { return null! }
         ("Partial<T>", {"Base.id": 1.0, "Arrow.elbowed": 0.6}),
         ("T & { more?: 1 }", {"Base.id": 0.6, "Arrow.elbowed": 0.6}),
         ("Omit<T, 'id'> & Partial<Pick<Base, 'id'>>", {"Base.id": 1.0, "Arrow.elbowed": 0.6}),  # that part does not hang on T
+        ("Omit<T, 'id'> & Partial<Pick<Line | Arrow, 'id'>>", {"Base.id": 1.0, "Arrow.elbowed": 0.6}),
         ("Update<T>", {"Base.id": 1.0, "Arrow.elbowed": 0.6}),
         ("Partial<Arrow>", {"Base.id": 1.0, "Arrow.elbowed": 1.0}),
         ("{ id: string; elbowed: boolean } & Pick<T, 'more'>", {}),  # those of the function itself, which are no symbols
