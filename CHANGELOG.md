@@ -1471,6 +1471,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The first question after `code-intel build` no longer compares the project with the graph.** It compared every file with what the build had just read. In a
+  Go project of 1,600 files a new server's first `impact` came after 1.3 s and now after 0.5. The build itself notes what it was made of, also
+  `build --incremental` in a hook of git, after a commit, a merge or a pull. A build takes 0.05 to 0.2 s longer for it. An edit is in the very next answer,
+  as before.
 - For contributors: tests hold what `code-intel review` says of a Go name that several packages have: two packages of one name, an import
   that leads to another package now, and a function that is gone while others of its name stay. Nothing changes in how code-intel behaves.
 - **The tests of our own measuring programs for Go, Rust and TypeScript stand in files of their own**, apart from the tests of what
