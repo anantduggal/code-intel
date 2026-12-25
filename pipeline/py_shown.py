@@ -40,7 +40,7 @@ _FIXTURE = "@"
 _MARKS = frozenset({EVERYBODY, _BESIDE, _FIXTURE})
 _WORD = re.compile(rb"(\.\s*)?([^\W\d]\w*)")
 _STAR = re.compile(rb"\bimport[ \t]*\*")
-_QUOTE = re.compile(rb"[\"']")
+_QUOTE_OR_NAME = re.compile(rb"[\"']|:=")
 _NAMED = re.compile(rb"\bname\s*=\s*[\"'](\w+)[\"']")
 _PARTS = re.compile(rb"[ \t]*;[ \t]*")
 _LAYOUT = re.compile(rb"[ \t;]*\n(?:[ \t;]*\n)*")  # the end of a line, and blank ones after it
@@ -322,8 +322,8 @@ def _behind(source: bytes, part: Node) -> int:
 
 
 def _tells_something(value: Node) -> bool:
-    """A number or a sum that others learn from: types, or a path, ``ROOT / "bin/ship"``."""
-    return _is_a_union(value) or (value.type == "binary_operator" and _QUOTE.search(value.text or b"") is not None)
+    """A number or a sum that others learn from: types, a path, ``ROOT / "bin/ship"``, or one with a name for a part, ``(cart := Cart()).n + 1``."""
+    return _is_a_union(value) or (value.type == "binary_operator" and _QUOTE_OR_NAME.search(value.text or b"") is not None)
 
 
 def _is_a_union(value: Node) -> bool:
