@@ -683,11 +683,12 @@ def test_the_users_git_settings_change_no_answer(tmp_path, monkeypatch, key, val
     ("core", "note"),
     [
         (GONE + "\n\ndef broken(:\n", "could not read it"),
-        (LIB + "\n\nRATE = 2\n", "code outside every function and class changed in lib/core.py"),
+        (LIB + "\n\nprint(2)\n", "code outside every function and class changed in lib/core.py"),
+        (LIB + "\n\nRATE = 2\n", ""),
         (LIB + "\n\n# RATE = 2\n", ""),
         ("import os\n\n\n" + LIB, ""),
     ],
-    ids=["a syntax error", "a constant", "a comment", "an import"],
+    ids=["a syntax error", "a line that runs on import", "a new constant that nobody reads", "a comment", "an import"],
 )
 def test_what_the_symbols_do_not_show_is_said(tmp_path, capsys, core, note):
     report = _impact(tmp_path, {}, {"lib/core.py": core})

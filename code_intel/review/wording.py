@@ -38,13 +38,24 @@ def says(node: Any, without: Collection[int] = ()) -> tuple[str, ...]:
     return tuple(out)
 
 
+class PlainStrings(ast.NodeTransformer):
+    """Python's syntax with ``u"a"`` and ``f"a"`` as the ``"a"`` that they are."""
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST | None:
+        return ast.copy_location(ast.Constant(node.value), node)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> ast.AST | None:
+        parts = [part.value for part in node.values if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+        return ast.copy_location(ast.Constant("".join(parts)), node) if len(parts) == len(node.values) else self.generic_visit(node)
+
+
 def python_says(statement: Any) -> tuple[str, ...]:
     """By the words where this Python cannot read it: ``python_tree`` writes the syntax of a newer one anew, without what its strings say."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse(statement.text)
-        return (ast.dump(tree),)
+        return (ast.dump(PlainStrings().visit(tree)),)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return says(statement)
 
