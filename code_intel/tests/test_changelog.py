@@ -75,6 +75,24 @@ def test_a_pr_adds_one_entry_and_leaves_the_base_alone(tmp_path: Path) -> None:
     assert run(repo.path, "--base", base).returncode == 1
 
 
+def test_a_pr_may_write_in_the_short_version_and_nowhere_else_in_the_log(tmp_path: Path) -> None:
+    repo = GitRepo(tmp_path / "repo")
+    repo.write("CHANGELOG.md", BASE)
+    base = repo.commit("base")
+    short = BASE.replace("## Unreleased", "## The short version\n\n### 2 May\n\n- One command more.\n\n## Unreleased")
+    repo.write("CHANGELOG.md", short)
+    repo.commit("no entry")
+    assert run(repo.path, "--base", base).returncode == 1
+    repo.write("changes/a.md", "Added\n- First.")
+    repo.commit("with its entry")
+    checked = run(repo.path, "--base", base)
+    assert checked.returncode == 0, checked.stderr
+    assert run(repo.path).stdout == short.replace("- Old.", "- First.\n- Old.")
+    repo.write("CHANGELOG.md", short.replace("- Previous.", "- Another."))
+    repo.commit("an entry of somebody else")
+    assert run(repo.path, "--base", base).returncode == 1
+
+
 def test_stacked_pr_owns_one_entry_above_the_nearest_open_parent(tmp_path: Path) -> None:
     repo = GitRepo(tmp_path / "repo")
     repo.write("CHANGELOG.md", BASE)

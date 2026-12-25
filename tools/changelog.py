@@ -14,8 +14,22 @@ LOG = Path("CHANGELOG.md")
 CHANGES = Path("changes")
 
 
+def unreleased(lines: list[str]) -> int:
+    """Where the full list begins. What stands above it, the short version, is written by hand."""
+    start = next((i for i, line in enumerate(lines) if line.rstrip() == "## Unreleased"), None)
+    if start is None:
+        raise ValueError("CHANGELOG.md has no Unreleased section")
+    return start
+
+
+def full_list(commit: str) -> list[str]:
+    log = subprocess.run(["git", "show", "--end-of-options", f"{commit}:{LOG}"], capture_output=True, check=True).stdout
+    lines = log.decode().splitlines(keepends=True)
+    return lines[unreleased(lines) :]
+
+
 def check_pr(base: str, head: str = "HEAD") -> None:
-    """Require this PR to add one entry without modifying the notes it inherited."""
+    """Require this PR to add one entry without modifying the notes it inherited. It may also write in the short version."""
     result = subprocess.run(
         ["git", "diff", "--no-renames", "--name-status", "-z", "--end-of-options", base, head, "--", str(LOG), str(CHANGES)],
         capture_output=True,
@@ -23,9 +37,12 @@ def check_pr(base: str, head: str = "HEAD") -> None:
         check=True,
     )
     match result.stdout.split("\0"):
-        case ["A", name, ""] if Path(name).parent == CHANGES and Path(name).suffix == ".md":
-            return
-    raise ValueError("Add one changes/<name>.md and leave CHANGELOG.md and existing entries unchanged.")
+        case [*log, "A", name, ""] if Path(name).parent == CHANGES and Path(name).suffix == ".md":
+            if not log or (log == ["M", str(LOG)] and full_list(base) == full_list(head)):
+                return
+    raise ValueError(
+        "Add one changes/<name>.md and leave existing entries unchanged. In CHANGELOG.md only what stands above '## Unreleased' is written by hand."
+    )
 
 
 def check_merge(open_heads: set[str]) -> None:
@@ -46,9 +63,7 @@ def render() -> tuple[str, list[Path]]:
     if LOG.is_symlink() or CHANGES.is_symlink():
         raise ValueError("The changelog and changes directory must not be symbolic links.")
     lines = LOG.read_bytes().decode().splitlines(keepends=True)
-    start = next((i for i, line in enumerate(lines) if line.rstrip() == "## Unreleased"), None)
-    if start is None:
-        raise ValueError("CHANGELOG.md has no Unreleased section")
+    start = unreleased(lines)
     sections = {}
     for i in range(start + 1, len(lines)):
         if lines[i].startswith("## "):
