@@ -312,8 +312,9 @@ def test_a_module_level_use_is_named_by_file_and_line(tmp_path):
 GOES = {
     "python": ("shop.py", "def price(n):\n    return n\n\n\ndef total(n):\n    return n\n"),
     "typescript": ("shop.ts", "export function price(n: number) {\n  return n;\n}\n\nexport function total(n: number) {\n  return n;\n}\n"),
+    "go": ("shop.go", "package shop\n\nfunc price(n int) int { return n }\n\nfunc total(n int) int { return n }\n"),
 }
-PY, TS = "from shop import price\n\n", 'import { price } from "./shop";\n\n'
+PY, TS, GO_MOD = "from shop import price\n\n", 'import { price } from "./shop";\n\n', "module example.com/shop\n\ngo 1.21\n"
 #: What uses ``price`` and ``total`` when both go, and who is told with which lines
 OUTSIDE_OF_FUNCTIONS: dict[str, tuple[dict[str, str], dict[str, list[int]]]] = {
     "python: a call": ({"use.py": PY + "price(1)\n"}, {"use.py": [3]}),
@@ -338,6 +339,8 @@ OUTSIDE_OF_FUNCTIONS: dict[str, tuple[dict[str, str], dict[str, list[int]]]] = {
     "typescript: an import alone": ({"use.ts": TS}, {"use.ts": [1]}),
     "typescript: an import beside a function": ({"use.ts": TS + "export function f() {\n  return price(1);\n}\n"}, {"f": [4]}),
     "typescript: an export of another file's": ({"use.ts": 'export { price } from "./shop";\n'}, {"use.ts": [1]}),
+    "go: a variable": ({"go.mod": GO_MOD, "use.go": "package shop\n\nvar three = price(3)\n"}, {"three": [3]}),
+    "go: one without a name": ({"go.mod": GO_MOD, "use.go": "package shop\n\nvar _ = price(3)\n"}, {"use.go": [3]}),
 }
 
 
