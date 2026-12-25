@@ -230,6 +230,7 @@ TS_WHY = {
     "pipeline/languages/rust_calls.py:_function_impls": "traits that extend a type, no endings",
     "code_intel/skills/grammar.py:stands_at": OF_A_LANGUAGE,
     "code_intel/skills/sites.py:_classify": IS_ASKED,
+    "code_intel/skills/sites.py:_in_typescript": IS_ASKED,
     "code_intel/skills/source.py:_IMPORTS_FROM": OF_A_LANGUAGE,
     "code_intel/skills/source.py:home": IS_ASKED,
     "code_intel/skills/source.py:_SLASH_COMMENTS": OF_A_LANGUAGE,

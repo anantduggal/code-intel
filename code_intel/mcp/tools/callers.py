@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Self
 
-from code_intel.constants import ASIDE_EDGES, MAY_RUN, RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, CAN_BE_RUN, MAY_RUN, RUNS, EdgeType
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import ByShape
 from code_intel.graph import CONFIDENT, places_at
@@ -33,8 +33,6 @@ _ROOM_NO_CODE = 1_500  # for the lines that are no code
 _IDS = 60  # symbols of one name in a list to choose from
 INSIDE = "Inside itself: "  # before the lines where a symbol uses or names itself: no user, and they change with it
 MOST_OPEN = 150  # lines of code of one name: an answer about a symbol has 400 characters for them, by file and line
-#: What can be run from where it was handed to; a type is only named there.
-_CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
 #: What a user does with the symbol, by the type of its link.
 _DOES = {
     "RENDERS": "renders it",
@@ -173,7 +171,7 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
         outside |= text.outside - {path for path, _ in text.code}
         names |= {(name, path): [name, *others] for path, others in text.aliases.items()}
         for i in same:
-            for row in users[i][1] if nodes[i][2] in _CAN_BE_RUN else ():
+            for row in users[i][1] if nodes[i][2] in CAN_BE_RUN else ():
                 if row["via"] == EdgeType.REFERENCES and i in row["targets"]:
                     as_a_value.setdefault(row["id"], {})[i] = row["targets"][i]
         if left := sorted(text.code.keys() - by_links - text.its_imports):
@@ -192,7 +190,7 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
             text_there = lines[path][line - 1] if line <= len(lines.get(path, ())) else ""
             if hands_it_on(text_there, names.get((name, path), [name]), path):
                 handed_on.setdefault(name, set()).add((path, line))
-    for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in _CAN_BE_RUN}, source, store):
+    for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in CAN_BE_RUN}, source, store):
         handed_on.setdefault(nodes[i][1], set()).add(place)
     by_name = {name: sorted(places) for name, places in handed_on.items()}
     outside -= {path for places in (*found.values(), *beside.values()) for path, _ in places}  # it is to be read, for another name
@@ -210,7 +208,7 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
     rows = store.query(
         f"SELECT a.id, r.metadata, r.confidence FROM {LINKS} WHERE a.id {among('ids')} AND r.type IN ('CALLS', 'REFERENCES') "
         f"AND b.kind {among('can_be_run')}",
-        {"ids": list(nodes), "can_be_run": [kind.value for kind in _CAN_BE_RUN]},
+        {"ids": list(nodes), "can_be_run": [kind.value for kind in CAN_BE_RUN]},
     )
     for i, metadata, confidence in rows:
         path, start = nodes[i][3], nodes[i][4]

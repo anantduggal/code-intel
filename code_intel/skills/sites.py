@@ -20,6 +20,7 @@ import functools
 import json
 import operator
 import os
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -34,7 +35,7 @@ from code_intel.freshness.seen import Seen
 from code_intel.graph import Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
-from code_intel.models import is_aside, is_variable
+from code_intel.models import can_be_run, is_aside, is_property, is_variable
 from code_intel.skills.grammar import THROUGH_ITS_OWNER, Stands
 from code_intel.skills.reach import Reach
 from code_intel.skills.source import (
@@ -56,11 +57,12 @@ from code_intel.skills.source import (
 )
 from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
-from pipeline.languages import all_extensions
+from pipeline.languages import all_extensions, code_that_can_use
 from pipeline.languages.go_of_a_library import NOTED_IN, NOTES
 from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_parser import DECLARED
 
 if TYPE_CHECKING:
     from code_intel.skills.titles import Titles
@@ -324,7 +326,7 @@ def find_sites_of_each(
                 enough[node_id] if enough is not None else None,
             )
         )
-    _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
+    _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], root, mounts)
     files = _Files(adapter, root, mounts)
     holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names}, seen)
     names = {name for q in each for name in q.sites.names}
@@ -361,6 +363,8 @@ def _is_settled(by_name: Mapping[str, Collection[Match]], each: Iterable[_Questi
     def is_(m: Match, q: _Question) -> bool:
         if any(one.asks_its_file and one.target.file_path == m.path for one in q.reach):
             return False
+        if q.edges.can_open(m.path, m.line):
+            return False
         here = m.path, m.line, m.col
         said = {means(to, q.edges.target) for to in q.edges.at_word.get(here, ())}
         if (True in said and here not in q.edges.imports) or said == {False}:
@@ -370,6 +374,7 @@ def _is_settled(by_name: Mapping[str, Collection[Match]], each: Iterable[_Questi
     return all(is_(m, q) for q in each for name in q.sites.names for m in by_name.get(name, ()))
 
 
+_WORD = re.compile(r"[\w$]+")
 _Found = dict[str, dict[str, list[Match]]]  # by file and name
 
 
@@ -427,6 +432,7 @@ class _Question:
     matches: dict[str, list[Match]] = field(default_factory=dict)  # by file
     found: dict[str, tuple[list[Hit], dict[int, str]]] = field(default_factory=dict)  # by file, what `_File.classify` says of them
     other_names: dict[str, set[str]] = field(default_factory=dict)  # by file, what an import calls it there
+    handed_on: bool = False  # an open line may do that
 
     @functools.cached_property
     def linked(self) -> set[str]:
@@ -439,13 +445,14 @@ class _Question:
         if here:
             self.matches[file.path] = sorted([*self.matches.get(file.path, ()), *here], key=operator.attrgetter("line", "col"))
             self.reach = [one.read_in(file.view) if one.target.file_path == file.path else one for one in self.reach]
-            self.found[file.path] = file.classify(self.matches[file.path], self.edges, self.reach)
+            hits, _ = self.found[file.path] = file.classify(self.matches[file.path], self.edges, self.reach)
+            self.handed_on = self.handed_on or (bool(self.edges.reads_a_field) and self._is_handed_on(file, hits))
             if (
                 self.enough is not None
                 and not self.is_full
                 and all(not one.asks_its_file or one.target.file_path in self.found for one in self.reach)
             ):
-                self.is_full = self.enough(self._where_it_can_be_named(self.found[file.path][0]))
+                self.is_full = self.enough(self._where_it_can_be_named(hits))
         return bool(here)
 
     def has_enough(self, path: str, by_name: Mapping[str, list[Match]]) -> bool:
@@ -454,6 +461,21 @@ class _Question:
             self.sites.unjudged[path] = len({m.line for name in self.sites.names for m in by_name.get(name, ())})
             return True
         return False
+
+    def _is_handed_on(self, file: _File, hits: list[Hit]) -> bool:
+        """Whether an open word of the file may take a method that is asked for: ``Box(x.price)``, ``getattr(x, "price")``, for nobody knows the type
+        of ``x``. Of a function a link says who hands it on, and in TypeScript of a method, too: there a type is a shape, and each ``x.execute``
+        could be of each class that has one."""
+        if not any(_can_use(f"code{file.ending}:", method) for method in self.edges.methods):
+            return False
+        lines = {hit.line for hit in hits if hit.cls in ("reference", "name-string")}
+        return any(
+            m.line in lines
+            and (m.path, m.line, m.col) not in self.edges.at_word
+            and ((theirs := file.theirs.get((m.line, m.col))) is None or theirs.can_be(self.edges.asked))
+            and file.view.takes_the_member(m)
+            for m in self.matches[file.path]
+        )
 
     def note_other_names(self, file: _File) -> None:
         """What the imports of the file rename it to."""
@@ -468,6 +490,8 @@ class _Question:
     def answer(self, indexed: Collection[str]) -> Sites:
         """``indexed``: the files that the graph has."""
         sites, covered = self.sites, set[str]()
+        if self.handed_on:
+            self._open_what_a_field_settled()
         for _, (found, around) in sorted(self.found.items()):
             hits = self._where_it_can_be_named(found)
             sites.hits += hits
@@ -494,6 +518,22 @@ class _Question:
                 hit = dataclasses.replace(hit, cls="elsewhere", note="")
             said.setdefault((hit.line, hit.cls), hit)
         return [*said.values()]
+
+    def _open_what_a_field_settled(self) -> None:
+        """Once an open word may hand a method on (``x.price`` without a call), a field of the name can hold it: then who reads one settles
+        no line. Who sets one uses nothing of the name, and what else the line has stands beside that: one hit speaks for all its words that are
+        another symbol, ``keep(req.Header, till.Header)``."""
+        for path, (hits, _) in self.found.items():
+            there = {(hit.line, hit.cls) for hit in hits}
+            for i, hit in reversed([*enumerate(hits)]):
+                if hit.cls != "calls-other" or not self.edges.can_open(path, hit.line):
+                    continue
+                of_the_field = is_aside(hit.resolved_to)
+                if any(_can_use(hit.resolved_to if of_the_field else f"{path}:", method) for method in self.edges.methods):
+                    cls = "unresolved-call" if f"{hit.name}(" in hit.code else "reference"
+                    opened = [dataclasses.replace(hit, cls=cls, resolved_to="", how="")] if (hit.line, cls) not in there else []
+                    is_alone = of_the_field and (path, hit.line) not in self.edges.sets_a_field
+                    hits[i : i + 1] = opened if is_alone else [hit, *opened]
 
 
 def _coverage_notes(indexed: Collection[str], missing: list[str]) -> list[str]:
@@ -523,6 +563,10 @@ class _Edges:
     target: str
     of_method: bool  # the target is a method
     asked: frozenset[str] = frozenset()  # the target, and the symbols of its name that are asked for with it
+    methods: Collection[str] = ()  # those of them of which an open line can say that it hands one on (`_Question._is_handed_on`)
+    members: Collection[str] = ()  # those without code of their own, which hold the target as a field does
+    reads_a_field: set[tuple[str, int]] = field(default_factory=set)  # (file, line) where one is read
+    sets_a_field: set[tuple[str, int]] = field(default_factory=set)  # and where one is set
     #: (file, call line) -> the symbols it reaches, each with its columns
     at_line: dict[tuple[str, int], dict[str, set[int | None]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     at_word: dict[tuple[str, int, int], set[str]] = field(default_factory=lambda: defaultdict(set))  # the same by the column of the name
@@ -537,7 +581,7 @@ class _Edges:
     receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
 
     @staticmethod
-    def load(adapter: GraphStore, each: Sequence[tuple[_Edges, Collection[str]]], mounts: Mounts) -> None:
+    def load(adapter: GraphStore, each: Sequence[tuple[_Edges, Collection[str]]], root: Path, mounts: Mounts) -> None:
         """One query for all: every dependent edge into a symbol that has one of the names, which the target has, too, keyed by the
         caller's file under the searched root."""
         by_name: dict[str, list[_Edges]] = defaultdict(list)
@@ -552,30 +596,69 @@ class _Edges:
             "AND coalesce(json_extract(r.metadata, '$.resolution_tier'), '') <> :guess ORDER BY a.id, r.type",
             {"names": list(by_name), "types": [*DEPENDENT_EDGES, *ASIDE_EDGES], "guess": USED_ON_VALUE},
         )
+        asked = {one for edges, _ in each for one in edges.asked}
+        typescript, properties = _in_typescript(adapter, asked), set[str]()
+        has_fields, members = any(row[4] in ASIDE_EDGES for row in rows), _without_a_body(adapter, {row[5] for row in rows})
+        handed_on = set[str]()
+        if has_fields or members:
+            handed_on = _handed_on_by_a_link(rows, asked, root, mounts) | _kept_by_a_decorator(adapter, asked)
+            properties = _properties(adapter, asked)
+        given = handed_on
+        if members:
+            given = handed_on | _given_with_all_around(adapter, typescript - members - handed_on)
+        for edges, _ in each:
+            edges.methods = [i for i in edges.asked if i.endswith(f":{NodeKind.METHOD}") and i not in typescript and i not in properties]
         for caller, graph_file, meta, confidence, edge_type, callee, name, is_test in rows:
             user = GraphOnly(caller, mounts.to_text(graph_file or ""), None, edge_type, bool(is_test))
             said = json.loads(meta or "{}")
-            places = places_at(confidence, said)
+            places, unnamed = places_at(confidence, said), said.get("unnamed", ())
+            named = [at for at in places if at[0] not in unnamed or (len(at) > 1 and at[1] is not None)]
             for edges in by_name[name]:
-                edges._add(user, callee, places, said.get("unnamed", ()))
+                functions = [one for one in edges.asked if can_be_run(one)] if callee not in edges.asked else []
+                if is_aside(callee) and functions:
+                    can_hold_one = any(one in handed_on and one not in properties and _can_use(callee, one) for one in functions)
+                    edges._add_field(user, callee, named, edge_type == EdgeType.WRITES, can_hold_one)
+                elif callee in members and any(one in given and one not in members and _can_use(callee, one) for one in functions):
+                    edges.members = members
+                    edges._add_field(user, callee, named, sets_it=False, can_hold_one=True)
+                else:
+                    edges._add(user, callee, places, named)
 
-    def _add(self, user: GraphOnly, callee: str, places: Sequence[Place], unnamed: Collection[int] = ()) -> None:
-        """A link of ``user``, whose line is not known yet, to ``callee``. ``unnamed``: the lines where the link stands without the name, for a
-        value gets into a field by its position. No word there is a use of it."""
+    def _add_field(self, user: GraphOnly, callee: str, places: Sequence[Place], sets_it: bool, can_hold_one: bool) -> None:
+        """A link of ``user`` to a field that has the name of a function, a method or a class that is asked for. Once one of them is handed on
+        anywhere (``self.price = price``), that field can hold it, and a call through the field is a call of it: then the link
+        settles nothing. What is only called gets into no field: there the link says what its own word is, by the column; and so does one that
+        sets the field, always. In both cases the field is one more thing that a call in this function can mean."""
+        self.leads[user.path].add(callee)
+        for line, *more in _of_this_one(callee, places) if user.path else ():
+            self.by_caller[user.caller][callee].add(line)
+            (self.sets_a_field if sets_it else self.reads_a_field).add((user.path, line))
+            if not can_hold_one or sets_it:
+                self._stands_at(user.path, line, callee, more[0] if more else None)
+
+    def can_open(self, path: str, line: int) -> bool:
+        """Whether a field is read there that can turn out to hold a method, once an open word hands one on."""
+        return bool(self.methods) and (path, line) in self.reads_a_field
+
+    def _stands_at(self, path: str, line: int, callee: str, column: int | None) -> None:
+        self.at_line[(path, line)][callee].add(column)
+        if column is not None:
+            self.at_word[(path, line, column)].add(callee)
+
+    def _add(self, user: GraphOnly, callee: str, places: Sequence[Place], named: Sequence[Place]) -> None:
+        """A link of ``user``, whose line is not known yet, to ``callee``. ``named``: the places where it stands with the name, for a value
+        gets into a field by its position, too. No word there is a use of it."""
         caller, path = user.caller, user.path
         self.leads[path].add(callee)
-        if callee != self.target and is_variable(callee):  # what may be this one may be the target, too
-            places = [at for at in places if not any(doubtful_lines([at]).values())]
+        if callee != self.target:
+            places, named = _of_this_one(callee, places), _of_this_one(callee, named)
         first = next(iter(doubtful_lines(places)), None)
-        places = [at for at in places if at[0] not in unnamed or (len(at) > 1 and at[1] is not None)]
-        lines = doubtful_lines(places)
-        for line, *more in places if path else ():
+        lines = doubtful_lines(named)
+        for line, *more in named if path else ():
             column = more[0] if more else None
-            self.at_line[(path, line)][callee].add(column)
-            if column is not None:
-                self.at_word[(path, line, column)].add(callee)
-                if user.via == EdgeType.IMPORTS:
-                    self.imports.add((path, line, column))
+            self._stands_at(path, line, callee, column)
+            if column is not None and user.via == EdgeType.IMPORTS:
+                self.imports.add((path, line, column))
         for line in lines if path else ():
             self.by_caller[caller][callee].add(line)
         if callee == self.target:
@@ -602,7 +685,7 @@ class _Edges:
             c: [line for line in sorted(lines) if receiver(m) in self._receivers(m.path, line, c, by_line)] for c, lines in callees.items()
         }
         same = {c: lines[0] for c, lines in alike.items() if lines}
-        if len(same) == 1:
+        if len(same) == 1 and (is_aside(self.target) or not any(is_aside(one) or one in self.members for one in same)):
             ((callee, line),) = same.items()
             return _Resolution(frozenset({callee}), f"same receiver as the def's edge at line {line}", line=line)
         if callees:
@@ -633,6 +716,10 @@ class _OfALibrary(NamedTuple):
     symbol: str  # in the form of a node's id
     may_run: frozenset[str]  # the project's methods that a call of an interface's method can run
 
+    def can_be(self, asked: Collection[str]) -> bool:
+        """Whether it can still be one of these symbols of the project."""
+        return not self.may_run.isdisjoint(asked)
+
 
 def _words_of_a_library(adapter: GraphStore, paths: Iterable[str], names: Collection[str]) -> dict[str, dict[tuple[int, int], _OfALibrary]]:
     """By file, line and column, the words among these names that the build has noted as a library's
@@ -647,6 +734,112 @@ def _words_of_a_library(adapter: GraphStore, paths: Iterable[str], names: Collec
             it = _OfALibrary(f"<library>:{whose}:{NodeKind.EXTERNAL_MODULE}", frozenset(*may_run))
             words.update(((line, column), it) for line, column in places)
     return out
+
+
+def _of_this_one(callee: str, places: Sequence[Place]) -> Sequence[Place]:
+    """The places that say what is meant there: where a word may be this variable, it may be the target, too."""
+    return [at for at in places if not any(doubtful_lines([at]).values())] if is_variable(callee) else places
+
+
+def _handed_on_by_a_link(rows: Iterable[Sequence[Any]], asked: Collection[str], root: Path, mounts: Mounts) -> set[str]:
+    """Those of the symbols that one of these links takes as a value: ``Till(price)``. Each does whose word does not surely only look at it, as
+    ``given is price`` does."""
+    view = functools.cache(lambda path: view_of(root, path, {}))
+    lines = functools.cache(lambda path: view(path).source.decode(errors="replace").split("\n"))
+
+    def only_looks(path: str, line: int, column: int | None) -> bool:
+        text = lines(path)[line - 1] if line <= len(lines(path)) else ""
+        word = _WORD.match(text, column) if column is not None else None  # an import can give it another name
+        return column is not None and word is not None and view(path).only_looks_at_it(Match(path, line, column, text, word[0]))
+
+    found = set[str]()
+    for _, path, metadata, confidence, via, symbol, *_ in rows:
+        if via == EdgeType.REFERENCES and symbol in asked and symbol not in found and '"via_interface"' not in (metadata or ""):
+            places = places_at(confidence, metadata)
+            if not places or not all(only_looks(mounts.to_text(path or ""), at[0], at[1] if len(at) > 1 else None) for at in places):
+                found.add(symbol)
+    return found
+
+
+def _kept_by_a_decorator(adapter: GraphStore, ids: Collection[str]) -> set[str]:
+    """Those of the symbols that a decorator of the project gets, which can keep them where it likes: ``@register``. The link says which one
+    that is; it goes from the symbol to the decorator, and stands above the ``def``."""
+    rows = adapter.query(
+        f"SELECT a.id, a.start_line, r.metadata, r.confidence FROM {LINKS} WHERE a.id {among('ids')} AND r.type {among('types')} "
+        "AND a.start_line IS NOT NULL",
+        {"ids": sorted(ids), "types": [EdgeType.CALLS, EdgeType.REFERENCES]},
+    )
+    return {i for i, start, metadata, confidence in rows if any(line < start for line, *_ in places_at(confidence, metadata))}
+
+
+def _without_a_body(adapter: GraphStore, ids: Collection[str]) -> set[str]:
+    """Those of the symbols that are a function by their declaration alone, ``price: (n: number) => number``, in an interface, a type or a class
+    of TypeScript: any function of its form can stand there, for a type is a shape (handbook, Type Compatibility)."""
+    methods = sorted(i for i in ids if i.endswith(f":{NodeKind.METHOD}"))
+    declared = f"SELECT id FROM CodeNode WHERE id {among('ids')} AND json_extract(metadata, '$.dead_code_root') = :declared"
+    return {row[0] for row in adapter.query(declared, {"ids": methods, "declared": DECLARED})} if methods else set()
+
+
+def _given_with_all_around(adapter: GraphStore, ids: Collection[str]) -> set[str]:
+    """Those functions of TypeScript that nobody has to name to hand them on: one that stands in an object, ``{ price(n) {} }``, and an export of
+    a module that is used as a whole, ``{ ...prices }``, also through files that only pass it on."""
+    if not ids:
+        return set()
+    of_an_object = adapter.query(
+        f"SELECT id FROM CodeNode WHERE id {among('ids')} AND json_extract(metadata, '$.member') = 1", {"ids": sorted(ids)}
+    )
+    found = {row[0] for row in of_an_object}
+    for path in {i.split(":", 1)[0] for i in ids}:
+        seen: set[str] = set()
+        todo = {f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}"}
+        while todo:
+            seen |= todo
+            rows = adapter.query(
+                f"SELECT a.id, a.metadata FROM {LINKS} WHERE b.id {among('ids')} AND r.type = :imports AND a.kind = :file",
+                {"ids": sorted(todo), "imports": EdgeType.IMPORTS, "file": NodeKind.FILE},
+            )
+            todo = set()
+            for importer, metadata in rows:
+                said = json.loads(metadata or "{}")
+                imports = said.get("imports", ())
+                if any(one.get("whole") for one in imports):
+                    found |= {i for i in ids if i in said.get("dead_code_refs", ())} - _named_by(imports, ids)
+                if importer not in seen and any(one.get("reexport") for one in imports):
+                    todo.add(importer)
+    return found
+
+
+def _named_by(imports: Collection[Mapping[str, Any]], ids: Collection[str]) -> set[str]:
+    names = {spec["name"] for one in imports for spec in one.get("specifiers", ())}
+    return {i for i in ids if i.rsplit(":", 2)[1] in names}
+
+
+def _properties(adapter: GraphStore, ids: Collection[str]) -> set[str]:
+    """Whoever reads a property runs it, as a field is read, so nobody gets the function itself."""
+    rows = adapter.query(f"SELECT id, decorators FROM CodeNode WHERE id {among('ids')} AND decorators IS NOT NULL", {"ids": sorted(ids)})
+    return {i for i, written in rows if is_property(json.loads(written or "[]"))}
+
+
+def _in_typescript(adapter: GraphStore, ids: Collection[str]) -> set[str]:
+    """Those of the symbols that are written in TypeScript or JavaScript. Of a program without an ending its File node says the language."""
+    paths = {i: i.split(":", 1)[0] for i in ids}
+    ending = {path: suffix(path) for path in paths.values()}
+    programs = sorted(path for path, own in ending.items() if not own)
+    beside = f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND file_path {among('programs')}"
+    for path, more in adapter.query(beside, {"programs": programs}) if programs else ():
+        ending[path] = suffix(with_ending(path, json.loads(more or "{}").get(LANGUAGE)))
+    return {i for i, path in paths.items() if ending[path] in _TS_EXTENSIONS}
+
+
+def _can_use(user: str, used: str) -> bool:
+    """Whether the file of the one symbol is of a language whose code can use the other. True where a file has no ending to tell it by."""
+    here, there = (suffix(symbol.split(":", 1)[0]) for symbol in (user, used))
+    return not here or not there or here in _endings_that_can_use(there)
+
+
+@functools.cache
+def _endings_that_can_use(ending: str) -> frozenset[str]:
+    return code_that_can_use(f"code{ending}")
 
 
 class _Use(NamedTuple):
@@ -798,7 +991,7 @@ def _code_use(
         aside = {reached for reached in res.reached if is_aside(reached)}
         res = res._replace(reached=frozenset(aside), exact=True) if aside and edges.target not in res.reached else res
     to_target = edges.target in res.reached
-    if theirs is not None and not (res.exact and res.reached) and not edges.asked & theirs.may_run:
+    if theirs is not None and not (res.exact and res.reached) and not theirs.can_be(edges.asked):
         return _Use("calls-other" if edges.target else "linked", theirs.symbol, AT_LINE)
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
