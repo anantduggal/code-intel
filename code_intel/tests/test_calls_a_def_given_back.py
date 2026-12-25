@@ -177,3 +177,25 @@ def test_a_def_that_gives_one_of_many_is_worked_out_once_for_all_of_them(tmp_pat
     )
     assert _calls(graph) == {("outer", 1.0)} | {(f"outer.i{n}", 0.6) for n in range(12)}
     assert asked.count("app.py:outer:Function") == 1
+
+
+STEP = "class Step:\n    def then(self): return self\n\n\n"
+SET_FROM_ITS_OWN_CALL = {
+    "once": "def run(x):\n    x = x().then\n    x()\n",
+    "in a loop": "def run(x):\n    while x:\n        x = x().then\n",
+    "a method in between": "def run(node):\n    up = node.parent\n    node = up()\n    return node\n",
+    "a method in between, try and else": "def run(node):\n    try:\n        up = node.parent\n    except AttributeError:\n        up = None\n"
+    "    else:\n        node = up()\n    return node\n",
+    "a method in between, in a loop": "def run(node):\n    while node:\n        up = node.parent\n        node = up()\n    return node\n",
+    "a method in between, in a class": "class Tree:\n    def run(self, node):\n        up = node.parent\n        node = up()\n        return node\n",
+    "two names in turns": "def run(a, b):\n    for _ in range(3):\n        a = b().left\n        b = a().right\n    a()\n",
+    "a field": "class Run:\n    def run(self):\n        self.f = self.f().then\n        self.f()\n",
+    "a known class to begin with": f"{STEP}def run(more):\n    x = Step().then\n    while more:\n        x = x().then\n    x()\n",
+    "twice": f"{STEP}def run():\n    x = Step().then\n    x = x().then\n    x = x().then\n    x()\n",
+}
+
+
+@pytest.mark.parametrize("code", SET_FROM_ITS_OWN_CALL.values(), ids=SET_FROM_ITS_OWN_CALL)
+def test_a_name_that_is_set_from_its_own_call_ends(tmp_path, code):
+    called = {name for name, _ in _calls(build_python_graph(tmp_path, {"run.py": code}), "run")}
+    assert called == ({"Step", "Step.then"} if STEP in code else set())

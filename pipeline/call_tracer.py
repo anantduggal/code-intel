@@ -4658,7 +4658,7 @@ class _ClassResolver:
         a value declared ``type[T]``, else ``__call__`` of the object's class. Of a lambda, ``_NO_NODE`` and the class of what it gives."""
         if hint[0] == "classref" or depth > 4:
             return None  # ``_Cart = Cart``: a name for the class, resolved as such
-        if (bound := self._bound_method(hint, file_path, ctx_class, scope)) is not None:
+        if (bound := self._bound_method(hint, file_path, ctx_class, scope, depth)) is not None:
             return bound
         if (given := self._def_itself(hint, file_path, ctx_class, scope, depth)) is not None:
             return given
@@ -4802,18 +4802,18 @@ class _ClassResolver:
         return self.ways.take(found, unsure=len(found) > 1) if any(found) else None
 
     def _bound_method(
-        self, hint: tuple[str, str], file_path: str, ctx_class: str | None, scope: dict[str, tuple[str, str]] | None,
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None, scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> _Called | None:
         """The method that ``a.b`` is, no property."""
         how, text = _as_chain(hint, scope)
         if how != "attr_of":
             return None
         step, base = _chain_parts(how, text)
-        owner = self._chain_owner(base, file_path, ctx_class, scope, 0)
+        owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
         method = self.lookup(owner, step) if owner is not None else None
         if method is None or _is_property(self.graph.get_node(method)):
             return None
-        return method, owner, self.exact(base, file_path, ctx_class, scope)
+        return method, owner, self.exact(base, file_path, ctx_class, scope, depth)
 
     def called_attribute(self, class_id: str, name: str, on: _Exact, own: bool) -> _Called | None:
         """``called_value`` of the attribute ``name`` of a ``class_id`` object, of which ``on`` says ``exact``, or the class ``name``
