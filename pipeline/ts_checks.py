@@ -67,6 +67,21 @@ class _Region(NamedTuple):
     passed: tuple[int, int] = (0, 0)
 
 
+def is_set_at(place: Node, words: list[Node], marks: Marks) -> bool:
+    """Whether a condition says that a variable has a value where a place stands: ``url && fetch(url)``, and behind ``if (url === undefined) return``.
+    *words*: where the variable is named."""
+    for word in words:
+        asked, says, around = word, {True: True, False: False}, word.parent
+        if around is not None and around.type == "binary_expression" and (operator := _operator(around)) in ("!=", "!==", "==", "==="):
+            others = {_text(side) for side in (around.child_by_field_name("left"), around.child_by_field_name("right")) if side != word}
+            if others != {"undefined"} and (others != {"null"} or len(operator) == 3):  # ``undefined !== null`` holds, too
+                continue
+            asked, says = around, says if operator[0] == "!" else {True: False, False: True}
+        if any(region.holds and region.start <= place.start_byte < region.end for region in _regions(asked, says, marks, 0)):
+            return True
+    return False
+
+
 def _condition_end(node: Node) -> int:
     """Where the statement ends that a check is written in: a constant that keeps it is asked behind it."""
     while node.parent is not None and node.type != "variable_declarator" and node.parent.type not in _BLOCKS:

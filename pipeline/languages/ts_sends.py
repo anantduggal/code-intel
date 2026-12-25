@@ -23,10 +23,11 @@ from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from code_intel.constants import SENDS, EdgeType, NodeKind
 from pipeline.frameworks.route_match import ANY
+from pipeline.languages.ts_requests import Unset
 from pipeline.own_clients import Extending, Given, Said, SendNotes, SentCall, SentRequest, extending, reached, replaced_by
 from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_scopes import FUNCTIONS, parameters, pattern_names
-from pipeline.ts_texts import is_number, is_text, member, text_of
+from pipeline.ts_texts import is_number, is_text, may_have, member, text_of
 
 if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from code_intel.graph import KnowledgeGraph
     from code_intel.models import Node
     from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
-    from pipeline.languages.ts_requests import Reader, Written
+    from pipeline.languages.ts_requests import OneWay, Reader, Written
 
 _PART = re.compile("\2(\\d+)\2")  # stands in a text for one of its parts that is no written text
 _NAMES = ("identifier", "shorthand_property_identifier")
@@ -373,7 +374,7 @@ class _Reader:
     def _declared(self, m: Module, node: SyntaxNode) -> tuple[Module, SyntaxNode] | None:
         return self.tr.requests.declared(m, node) if self._ways(m, node) is None else None
 
-    def _ways(self, m: Module, node: SyntaxNode) -> list[tuple[Module, SyntaxNode] | None] | None:
+    def _ways(self, m: Module, node: SyntaxNode) -> list[OneWay] | None:
         """The values of a name or a member that may have several. Of a variable of the function :meth:`_hole` knows more: ``url = BASE + url``."""
         is_own = self.function is not None and node.type in _NAMES and self.tr.scope_of(m, node) is not None
         return self.tr.requests.ways(self.read, m, node) if not is_own else None
@@ -384,8 +385,15 @@ class _Reader:
             text and int(max(_PART.findall(text), key=int, default="-1")) >= len(self._parts)
         ):  # it has such a sign itself
             return ANY
-        pieces = _PART.split(text)
-        parts = [piece if n % 2 == 0 else self._parts[int(piece)] for n, piece in enumerate(pieces) if n % 2 or piece]
+        parts: list[Said] = []
+        for n, piece in enumerate(_PART.split(text)):
+            one = self._parts[int(piece)] if n % 2 else piece
+            if one in (["nothing"], ["null"]) and not _PART.fullmatch(text):  # ``/${id}``: what it is when it is asked for nobody knows
+                one = ANY
+            if isinstance(one, str) and parts and isinstance(parts[-1], str):
+                parts[-1] += one
+            elif one != "":
+                parts.append(one)
         return "" if not parts else parts[0] if len(parts) == 1 else ["joined", *parts]
 
     def given(self, call: SyntaxNode, m: Module | None = None, steps: int = 0) -> Given:
@@ -409,7 +417,8 @@ class _Reader:
                     before = texts.pop(key, None)  # the last one counts, but of two objects that are spread each can have a key
                     texts[key] = text if before is None or key != "*" else ANY
             for key in self._set_later(m, argument):
-                texts[key] = self.with_later(m, argument, key, texts.get(key, ""), steps)
+                has_none = key not in texts and not may_have(held[1], key)
+                texts[key] = self.with_later(m, argument, key, self._part("nothing") if has_none else texts.get(key, ""), steps)
             found += [[f"{i}.{key}", self.said(text)] for key, text in texts.items()]
         return found
 
@@ -485,6 +494,8 @@ class _Reader:
             return ANY
         read = partial(self.text, m, steps=steps + 1)
         t = node.type
+        if self.tr.requests.is_nothing(m, node):
+            return self._part("null" if t == "null" else "nothing")
         if t in (*_NAMES, "member_expression") and (ways := self._ways(m, node)) is not None:
             return self._one_of(ways, steps + 1)
         if t in _NAMES:
@@ -503,8 +514,10 @@ class _Reader:
             return self._url(m, node, steps)
         return self._result(m, node, steps) if t == "call_expression" else ANY
 
-    def _one_of(self, ways: list[tuple[Module, SyntaxNode] | None], steps: int) -> str:
-        texts = [self.text(*way, steps=steps) if way is not None else ANY for way in ways]
+    def _one_of(self, ways: list[OneWay], steps: int) -> str:
+        texts = [
+            self._part("nothing") if isinstance(way, Unset) else self.text(*way, steps=steps) if way is not None else ANY for way in ways
+        ]
         return texts[0] if len(texts) == 1 else self._part("either", *map(self.said, texts))
 
     def _part(self, kind: str, *more: Said) -> str:
@@ -534,6 +547,8 @@ class _Reader:
             values = [self._set_to(m, before, each, steps) for each in later[:_MOST_RETURNS]]
         finally:
             del self._before[at]
+        if first is None and not key and self.tr.requests.may_be_unset(m, name):
+            first = _Value(self._part("nothing"))
         return self._either([first, *values] if first is not None else values)
 
     def _first(self, m: Module, name: SyntaxNode, steps: int, key: str) -> _Value | None:
@@ -606,12 +621,11 @@ class _Reader:
 
     def _or_else(self, m: Module, node: SyntaxNode, steps: int) -> str:
         """``method ?? "GET"`` and ``options.method || "GET"``."""
-        if not any(c.type in ("??", "||") for c in node.children):
+        kind = {"??": "else", "||": "or"}.get(_text(node.child_by_field_name("operator")))
+        if kind is None:
             return ANY
         left, right = (self.text(m, node.child_by_field_name(side), steps=steps + 1) for side in ("left", "right"))
-        alone = _PART.fullmatch(left)
-        part = self._parts[int(alone[1])] if alone is not None else []
-        return self._part("hole", part[1], self.said(right), self.said(right)) if part and part[0] == "hole" and len(part) == 2 else left
+        return self._part(kind, self.said(left), self.said(right)) if _PART.search(left) is not None or not left else left
 
     # -- what a function makes of a text ---------------------------------------------------------------------------------
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from functools import partial
 from itertools import islice, product
 from typing import NamedTuple, NotRequired, TypeAlias, TypedDict
 
@@ -21,7 +22,8 @@ from pipeline.frameworks.route_match import ANY
 #: A text: what is written, with ANY for what is computed, or a list that begins with what it is: ``joined`` with the parts, ``hole`` with
 #: the place of a parameter, and its defaults: where an object is given without that key, and where nothing is given, an empty list for none;
 #: ``result`` with a function and what it gets, ``either`` with several, ``resolved`` with a path and its base, ``field`` with the class whose
-#: code reads ``this.base`` and that name, ``changed`` with one that something unknown was done to, ``.replace()``.
+#: code reads ``this.base`` and that name, ``changed`` with one that something unknown was done to, ``.replace()``. ``nothing`` and ``null`` are
+#: ``undefined`` and ``null``, and ``else`` and ``or`` are ``a ?? b`` and ``a || b``.
 Said: TypeAlias = "str | list[Said]"
 #: What a call gives, in the order of the code: the place, ``0`` or ``1.method``, and the text. ``1.*`` is what the object there spreads. The place
 #: ``this`` has the class of the object that a method is called on: ``made`` for one of that very class, ``typed`` for one that can be of a class
@@ -62,6 +64,9 @@ class SendNotes(TypedDict):
 _OPEN = "\2"  # a parameter of the function around, whose callers say what it is
 _CHANGED = "\3"  # something unknown was done to what follows
 _APART = "\4"  # what follows is said of the objects of one class, and others give another text
+_NOTHING, _NULL = "\5", "\6"  # ``undefined``, ``null``
+_NOT_GIVEN = "\7"  # a parameter that a call leaves out, and that has no default
+_NO_TEXT = frozenset({_NOTHING, _NULL, _NOT_GIVEN})
 _MOST_CALLS = 6  # from one to the next, between the page and the one that sends
 _MOST_READ = 2_000  # parts of texts for one call
 _MOST_WAYS = 16  # texts that one can be
@@ -236,7 +241,9 @@ class _Project:
         self._left = _MOST_READ
         methods, addresses = self._read(sent["method"], env), self._read(sent["address"], env)
         # ``jwk({ keys })`` for ``jwk({ jwks_uri })``: a call that gives no address sends no request
-        every = [_way(method, address) for method, address in islice(product(methods, filter(None, addresses)), _MOST_WAYS * 2)]
+        asked = [address for address in addresses if address and address not in _NO_TEXT]
+        verbs = dict.fromkeys("" if method in _NO_TEXT else method for method in methods)
+        every = [_way(method, address) for method, address in islice(product(verbs, asked), _MOST_WAYS * 2)]
         ways, different = _fullest(every), {(way.method, _path_of(way.address)) for way in every}
         leads = {way: self._leads(way) for way in ways}
         is_open = any(way.any_method or (way.is_open and not leads[way].surely) for way in ways)
@@ -281,24 +288,31 @@ class _Project:
             return [ANY]
         kind, parts = said[0], said[1:]
         if kind == "joined":
-            return _some(_together(one) for one in product(*(self._read(part, env) for part in parts)))
+            return _some(_together(one) for one in product(*(_as_a_part(self._read(part, env)) for part in parts)))
         if kind == "either":
             return _some(text for part in parts for text in self._read(part, env))
         if kind == "changed":
-            return [_CHANGED + text for text in self._read(parts[0], env)]
+            return [_CHANGED + text for text in _as_a_part(self._read(parts[0], env))]
+        if kind in _ABSENT:
+            return [_ABSENT[kind]]
+        if kind in _GOES_ON:
+            lefts, right = self._read(parts[0], env), partial(self._read, parts[1], env)
+            return _each(text for left in lefts for text in (right() if left in _GOES_ON[kind] else [left]))
         if kind == "field":
             return _some(self._of_field(str(parts[0]), str(parts[1]), env))
         if kind == "resolved":
-            texts = [self._read(part, env) for part in parts]
+            texts = [_as_a_part(self._read(part, env)) for part in parts]
             return _some(_resolved(*one) for one in product(*texts))
         if kind == "hole" and isinstance(parts[0], str):
-            if (found := self._put(parts[0], env)) is not None:
-                return found
-            argument = parts[0].partition(".")[0]
-            is_given = env is not None and any(str(at) == argument or str(at).startswith(f"{argument}.") for at, _ in env.given)
+            argument, _, key = parts[0].partition(".")
             of_key, of_all = [*parts[1:3], [], []][:2]
+            if (found := self._put(parts[0], env)) is not None:
+                default = of_key if key else of_all or of_key  # a parameter's default counts for ``undefined``, too
+                is_left = {_NOTHING, _NOT_GIVEN} if default != [] else frozenset[str]()
+                return _each(text for one in found for text in (self._read(default, env) if one in is_left else [one]))
+            is_given = env is not None and any(str(at) == argument or str(at).startswith(f"{argument}.") for at, _ in env.given)
             default = of_key if is_given else of_all or of_key
-            return self._read(default, env) if default != [] else [""]
+            return self._read(default, env) if default != [] else [_NOT_GIVEN]
         inside = env.inside if env is not None else frozenset[str]()
         if kind == "result" and isinstance(parts[0], str) and parts[0] not in inside:
             inner = _Env([part for part in parts[1:] if isinstance(part, list)], env, inside | {parts[0]})
@@ -320,7 +334,7 @@ class _Project:
                 continue
             given = next((said for each in line if (said := self._fields.get(each, {}).get(name, [])) != []), ANY)
             found |= dict.fromkeys(self._read(given, _Env([["this", ["made", one]]], None, inside | {key})))
-        yield from (_APART + text for text in found) if len(found) > 1 else found
+        yield from (text if text in _NO_TEXT else _APART + text for text in found) if len(found) > 1 else found
 
     def _this(self, env: _Env | None) -> tuple[str, str]:
         """How the class of the object is known that a method is called on, and which it is; "" for one that is not."""
@@ -364,9 +378,28 @@ class _Project:
         return None
 
 
+_ABSENT = {"nothing": _NOTHING, "null": _NULL}
+_GOES_ON = {
+    "else": _NO_TEXT,
+    "or": _NO_TEXT | {""},
+}  # https://tc39.es/ecma262/#sec-binary-logical-operators: for which of the left the right counts
+
+
+def _as_a_part(texts: list[str]) -> list[str]:
+    """What stands of these in a longer text. ``undefined`` in it is no address that anybody means: the others count, and where there are none it is not
+    known. A parameter that is left out adds nothing."""
+    there = ["" if text == _NOT_GIVEN else text for text in texts if text not in (_NOTHING, _NULL)]
+    return there or [ANY]
+
+
+def _each(texts: Iterator[str]) -> list[str]:
+    """The first ones, each once."""
+    return list(islice(dict.fromkeys(texts), _MOST_WAYS))
+
+
 def _some(texts: Iterator[str]) -> list[str]:
-    """The first ones, each once. Of ``${base}/${path}`` where nothing is known of either nothing is known."""
-    return list(islice(dict.fromkeys(ANY if ANY in text and not text.strip(f"{ANY}{_CHANGED}/") else text for text in texts), _MOST_WAYS))
+    """The same for what is put together: of ``${base}/${path}`` where nothing is known of either nothing is known."""
+    return _each(ANY if ANY in text and not text.strip(f"{ANY}{_CHANGED}/") else text for text in texts)
 
 
 def _fullest(ways: list[Way]) -> list[Way]:

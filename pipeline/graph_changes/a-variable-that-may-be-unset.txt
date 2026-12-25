@@ -1,0 +1,2 @@
+What a File node notes of the functions that send (sends) says "nothing" and "null" where a value can be that, and "else" and "or" for ?? and ||. So a
+call has a request for the default that counts then, too.

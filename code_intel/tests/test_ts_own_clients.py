@@ -205,6 +205,19 @@ def test_a_number_in_an_address(tmp_path: Path, own: str, path: str) -> None:
     assert _paths_asked(tmp_path, own, "import { api } from './api'\nexport const page = () => api.next('/orders')") == {path}
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        "export const page = (id) => get(`/${encodeURIComponent(id)}`)",
+        "let id = undefined\nexport const page = () => get(`/${id}`)",  # a page of Svelte gets it from the one around it
+    ],
+)
+@pytest.mark.parametrize("own", ["(path) => fetch(`/api/orders${path}`)", "(path, base = '/api') => fetch(`${base}/orders${path}`)"])
+def test_a_path_of_which_only_the_first_sign_is_known(tmp_path: Path, own: str, page: str) -> None:
+    _, db = _shop(tmp_path, {"web/api.ts": f"export const get = {own}\n", "web/page.ts": f"import {{ get }} from './api'\n{page}\n"})
+    assert _asked(db) == {("page", ONE, 0.85)}
+
+
 @pytest.mark.parametrize("beside", ["", "web/a-other.ts", "web/z-other.ts"])
 def test_a_file_that_has_nothing_to_do_with_a_page_leaves_its_requests(tmp_path: Path, beside: str) -> None:
     """The request in the middle says ``/api/v1`` itself, and no route answers: the page asks for it all the same, whichever file is read first."""

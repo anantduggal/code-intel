@@ -144,3 +144,88 @@ def test_an_edit_of_the_file_that_writes(tmp_path: Path, ask: str) -> None:
         build(repo.path, tmp_path / f"{n}.db", incremental=False)
         assert not stored_db_diff(db, tmp_path / f"{n}.db"), n
         assert _asked(load(db)) == reached, n
+
+
+ITEMS = (
+    "import express from 'express'\nconst app = express()\n"
+    + "".join(f"app.get('/{v}/items', (q, r) => r.json([]))\n" for v in ("api", "v2", "v3"))
+    + "app.listen(1)\n"
+)
+HANDS = """export const send = (p, { base = '/api' } = {}) => fetch(base + p)
+export const second = (p, base = '/api') => fetch(base + p)
+export const get = (url = '/api/items') => fetch(url)
+export const nullish = (p, o) => fetch((o?.base ?? '/api') + p)
+export const either = (p, o) => fetch((o?.base || '/api') + p)
+export const through = (p, base) => send(p, { base })
+export const bare = (url) => fetch(url)
+"""
+SET = "let base\n  if (beta) base = '/v2'\n  "
+AT = "let url\n  if (beta) url = '/v2/items'\n  "
+
+
+@pytest.mark.parametrize(
+    ("code", "sure", "asked"),
+    [
+        # not set: the default of a parameter counts, over a function between, too
+        (SET + "return send('/items', { base })", 0.6, "api v2"),
+        (SET + "return second('/items', base)", 0.6, "api v2"),
+        (SET + "return through('/items', base)", 0.6, "api v2"),
+        (AT + "return get(url)", 0.6, "api v2"),
+        # written out: undefined takes the default, null does not
+        ("let base = undefined\n  if (beta) base = '/v2'\n  return send('/items', { base })", 0.6, "api v2"),
+        ("let base = '/v2'\n  if (beta) base = undefined\n  return send('/items', { base })", 0.6, "api v2"),
+        ("return send('/items', { base: beta ? '/v2' : undefined })", 0.6, "api v2"),
+        ("return second('/items', beta ? '/v2' : null)", 0.95, "v2"),
+        ("return second('/items', undefined)", 0.95, "api"),
+        ("return second('/items', beta ? '/v2' : void 0)", 0.6, "api v2"),
+        # ?? and ||, in the function and in the page
+        (SET + "return nullish('/items', { base })", 0.6, "api v2"),
+        (SET + "return either('/items', { base })", 0.6, "api v2"),
+        ("let base = null\n  if (beta) base = '/v2'\n  return nullish('/items', { base })", 0.6, "api v2"),
+        ("return either('/items', { base: '' })", 0.95, "api"),
+        (AT + "return fetch(url ?? '/api/items')", 0.6, "api v2"),
+        (AT + "return fetch(url || '/api/items')", 0.6, "api v2"),
+        ("return fetch(null ?? '/api/items')", 0.95, "api"),
+        (AT + "return bare(url ?? '/api/items')", 0.6, "api v2"),
+        # a key that is set later, and a loop that may not run
+        ("const o = {}\n  if (beta) o.base = '/v2'\n  return send('/items', o)", 0.6, "api v2"),
+        ("let base\n  for (const b of beta) base = '/v2'\n  return send('/items', { base })", 0.6, "api v2"),
+        ("let base\n  switch (beta) { case 1: base = '/v2'; break; case 3: base = '/v3' }\n  return send('/items', { base })", 0.6, "api v2 v3"),
+        # set whenever it is read, or asked for only then
+        ("let base = '/api'\n  if (beta) base = '/v2'\n  return send('/items', { base })", 0.6, "api v2"),
+        (SET + "else base = '/v3'\n  return send('/items', { base })", 0.6, "v2 v3"),
+        ("let base\n  base = '/v2'\n  return send('/items', { base })", 0.95, "v2"),
+        ("let base\n  if (!beta) return\n  base = '/v2'\n  return send('/items', { base })", 0.95, "v2"),
+        (AT + "return url && fetch(url)", 0.95, "v2"),
+        (SET + "return base && send('/items', { base })", 0.95, "v2"),
+        (SET + "if (!base) return\n  return send('/items', { base })", 0.95, "v2"),
+        (SET + "if (base === undefined) return\n  return send('/items', { base })", 0.95, "v2"),
+        (SET + "if (base != null) return send('/items', { base })", 0.95, "v2"),
+        (SET + "if (base !== null) return send('/items', { base })", 0.6, "api v2"),
+    ],
+)  # fmt: skip
+def test_a_variable_that_nothing_may_have_set(tmp_path: Path, code: str, sure: float, asked: str) -> None:
+    """Each was run in node with and without *beta*, and asks for these."""
+    page = f"import {{ bare, either, get, nullish, second, send, through }} from './send'\nexport function load(beta) {{\n  {code}\n}}\n"
+    graph = build_graph(tmp_path, {**PACKAGE, "server.ts": ITEMS, "web/send.ts": HANDS, "web/page.ts": page})
+    links = [e for e in graph.iter_edges() if e.type == EdgeType.CALLS_ENDPOINT and "web/page.ts" in e.source_id]
+    assert {e.target_id: e.confidence for e in links} == {f"endpoint:GET:/{version}/items": sure for version in asked.split()}
+
+
+@pytest.mark.parametrize(
+    ("page", "asked"),
+    [
+        ("export let base = undefined\nexport const load = () => second('/items', base)", 0.6),
+        ("export let base = null\nexport const load = () => fetch((base ?? '/api') + '/items')", 0.6),  # each route that ends so
+        ("const base = undefined\nexport const load = () => second('/items', base)", 0.95),
+    ],
+)
+def test_what_a_component_is_given_by_the_page_around_it(tmp_path: Path, page: str, asked: float) -> None:
+    """``export let base = null`` of Svelte is only what it is without one, so the default of the function is not sure."""
+    web = {
+        "web/send.ts": HANDS,
+        "web/Items.svelte": f"<script>\nimport {{ second }} from './send'\n{page}\n</script>\n<button on:click={{load}}>go</button>\n",
+    }
+    graph = build_graph(tmp_path, {**PACKAGE, "server.ts": ITEMS, **web})
+    sure = [e.confidence or 0 for e in graph.iter_edges() if e.type == EdgeType.CALLS_ENDPOINT and "Items.svelte" in e.source_id]
+    assert max(sure, default=0.0) == asked

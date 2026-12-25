@@ -12,7 +12,8 @@ import functools
 import weakref
 from collections import defaultdict
 from collections.abc import Callable, Collection, Container, Iterator, Mapping
-from typing import TYPE_CHECKING, Protocol, overload
+from enum import Enum
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, overload
 
 from code_intel.constants import INSIDE, OBJECTS_READ, SENDS, SET_BASES, UNLISTED_CLIENTS, UNREAD_REQUESTS, EdgeType, NodeKind
 from pipeline.api_client_mapper import ADDRESS_STARTS, Address, Request, joined, may_be_address
@@ -20,6 +21,7 @@ from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
 from pipeline.languages.ts_changed import Changes
 from pipeline.test_paths import is_test_path
+from pipeline.ts_checks import is_set_at
 from pipeline.ts_modules import is_node_module
 from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_texts import NAMES, constants, is_number, may_have, member, text_of
@@ -38,6 +40,17 @@ _MOST_TRIED = 200  # of the ways to put one together
 _FRONTEND = "frontend/"
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
 Beyond = Callable[["Module", "Node", int], str]
+
+
+class Unset(Enum):
+    """``let url`` before anything gives it a value."""
+
+    UNSET = "unset"
+
+
+UNSET: Literal[Unset.UNSET] = Unset.UNSET
+#: One value that a name or a key may have where it is read: (module, expression), UNSET, or None for one that cannot be read.
+OneWay: TypeAlias = "tuple[Module, Node] | Unset | None"
 Written = dict[str, list[str]]  # ``api.ts:API`` that an address is read from -> the files that write into it
 
 
@@ -302,20 +315,11 @@ class Requests:
         read: Written = {}
         todo: list[dict[int, int]] = [{}]  # which of its values each name or member of the expression has
         for chosen in todo:
-            open_one: list[tuple[int, int]] = []
-
-            def declared(at: Module, name: Node, chosen: dict[int, int] = chosen, open_one: list[tuple[int, int]] = open_one):
-                ways = self.ways(read, at, name)
-                if ways is None:
-                    return self.declared(at, name)
-                if name.id not in chosen and len(ways) > 1:
-                    open_one.append((name.id, len(ways)))
-                return ways[chosen.get(name.id, 0)]
-
-            text = text_of(m, node, declared)
-            if open_one:
-                todo += [{**chosen, open_one[0][0]: nth} for nth in range(open_one[0][1])]
-            else:
+            way = _OneWay(self, read, chosen)
+            text = text_of(m, node, way.declared, way.beyond)
+            if way.open:
+                todo += [{**chosen, way.open[0][0]: nth} for nth in range(way.open[0][1])]
+            elif not way.asks_for_nothing:
                 found[text] = None
             if len(found) == _MOST_WAYS or len(todo) > _MOST_TRIED:
                 break
@@ -323,9 +327,9 @@ class Requests:
             self.objects.setdefault(m.path, {}).update(read)
         return [*found] or [ANY]
 
-    def ways(self, read: Written, m: Module, node: Node) -> list[tuple[Module, Node] | None] | None:
-        """(module, expression) of each value that a variable or a key may have where it is read, None for one that cannot be read; and None in place of
-        the list for what has one value, or none that is known. The object of the key comes into *read*."""
+    def ways(self, read: Written, m: Module, node: Node) -> list[OneWay] | None:
+        """Each value that a variable or a key may have where it is read; and None in place of the list for what has one value, or none that is known.
+        The object of the key comes into *read*."""
         if node.type == "member_expression":
             held = self.declared(m, _unwrap(node.child_by_field_name("object")))
             is_object = held is not None and held[1].type == "object"
@@ -345,9 +349,33 @@ class Requests:
             for held in sorted(values, key=lambda held: held.node.start_byte if held.node is not None else -1)
             if held.how != "nothing"
         ]
-        return self._any_number(ways) if any(ways) else None
+        if not any(ways):
+            return None
+        return [*self._any_number(ways), *([UNSET] if at is m and self.may_be_unset(m, node) else [])]
 
-    def ways_of_key(self, read: Written, held: tuple[Module, Node], key: str) -> list[tuple[Module, Node] | None] | None:
+    def is_nothing(self, m: Module, value: Node) -> bool:
+        """Whether an expression is ``undefined``, ``void 0`` or ``null``. Not what ``export let base = null`` begins with: a component of Svelte gets
+        it from the page around it (https://svelte.dev/docs/svelte/legacy-export-let)."""
+        if value.type not in ("null", "undefined", "identifier", "unary_expression"):
+            return False
+        if not (
+            _text(value.child_by_field_name("operator")) == "void" if value.type == "unary_expression" else self.tr.is_nothing(m, value)
+        ):
+            return False
+        declared = value.parent.parent if value.parent is not None and value.parent.type == "variable_declarator" else None
+        is_given = declared is not None and declared.parent is not None and declared.parent.type == "export_statement"
+        return not is_given or any(c.type == "const" for c in (declared.children if declared is not None else ()))
+
+    def may_be_unset(self, m: Module, name: Node) -> bool:
+        """Whether nothing may have given a variable a value where it is read, ``let url; if (beta) url = "/v2"``, and no condition there says that
+        one did."""
+        scope = self.tr.scope_of(m, name)
+        around, text = scope if scope is not None else m.tree.root_node, _text(name)
+        if all(held.how != "nothing" for held in self.tr.variable(m, text, around).at(name) or ()):
+            return False
+        return not is_set_at(name, self.tr.marks(m).places(text, around), self.tr.marks(m))
+
+    def ways_of_key(self, read: Written, held: tuple[Module, Node], key: str) -> list[OneWay] | None:
         """The same for a key of an object literal."""
         if (of := self.names.name_of(*held)) is not None:
             read[of] = [_plain(path) for path in self.changes.writers(*held)]
@@ -355,7 +383,7 @@ class Requests:
         ways = [*([(held[0], own)] if own is not None else []), *((at, value) if value is not None else None for at, value in given)]
         return self._any_number(ways) if given else None
 
-    def _any_number(self, ways: list[tuple[Module, Node] | None]) -> list[tuple[Module, Node] | None]:
+    def _any_number(self, ways: list[tuple[Module, Node] | None]) -> list[OneWay]:
         """Of several values a number is counted on, ``i++``: which one it is nobody can say."""
         return [None if way is not None and len(ways) > 1 and is_number(*way, self.declared) else way for way in ways]
 
@@ -515,6 +543,45 @@ class Requests:
         if how != "expr":
             value = c.typed[name].child_by_field_name("value") if name in c.typed else None
         return in_constructor[-1] if in_constructor else value
+
+
+class _OneWay:
+    """One reading of an expression: which of its values each name or member in it has."""
+
+    def __init__(self, requests: Requests, read: Written, chosen: Mapping[int, int]) -> None:
+        self._requests, self._read, self._chosen = requests, read, chosen
+        self.open: list[tuple[int, int]] = []  # a name of which none is chosen yet, and how many it has
+        self.asks_for_nothing = False  # a part of it is ``undefined``: that is no address
+
+    def _value(self, m: Module, name: Node) -> OneWay:
+        ways = self._requests.ways(self._read, m, name)
+        if ways is None:
+            return self._requests.declared(m, name)
+        if name.id not in self._chosen and len(ways) > 1:
+            self.open.append((name.id, len(ways)))
+        return ways[self._chosen.get(name.id, 0)]
+
+    def declared(self, m: Module, name: Node) -> tuple[Module, Node] | None:
+        value = self._value(m, name)
+        self.asks_for_nothing |= value is UNSET
+        return value if not isinstance(value, Unset) else None
+
+    def beyond(self, m: Module, node: Node, steps: int) -> str:
+        """``url ?? "/api/orders"`` and ``url || "/api/orders"`` where the variable has no value, or none that counts."""
+        operator = _text(node.child_by_field_name("operator")) if node.type == "binary_expression" else ""
+        left = _unwrap(node.child_by_field_name("left")) if operator in ("??", "||") else None
+        if left is None:
+            return ANY
+        value = self._value(m, left) if left.type in (*NAMES, "member_expression") else (m, left)
+        is_nothing = isinstance(value, Unset) or (value is not None and self._requests.is_nothing(value[0], _unwrap(value[1])))
+        text = (
+            text_of(value[0], value[1], self.declared, self.beyond, steps + 1)
+            if value is not None and not isinstance(value, Unset)
+            else ANY
+        )
+        if is_nothing or (operator == "||" and text == ""):
+            return text_of(m, node.child_by_field_name("right"), self.declared, self.beyond, steps + 1)
+        return text
 
 
 class _NamesOfTheTracer:
