@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls a function unused whose only use stands in a file that Python cannot read.** A build takes the names that stand in
+  such a file for uses. An update did not: a use that came or went there after the last whole build was missed, as in a new file that is half written or in
+  code for an older Python (`asyncio.async(...)`). A file that could be read before and has a syntax error now still answers as it was.
 - **Python: a parameter or a result written as a type variable has the type that it is bound to.** With `T = TypeVar("T", bound=Cart)`, `cart.total()` of `def pay(cart: T)` and `load().total()` of
   `def load(kind: str) -> T` had no link, so `callers` and `impact` of `Cart.total` left them out. Where an argument or the class says
   what `T` is (`def find(kind: type[T]) -> T`, `class Bag(dict[str, T])`), nothing is claimed of the bound.
