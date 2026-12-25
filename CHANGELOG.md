@@ -1367,6 +1367,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An edit in a Python project with routes or many tests is answered sooner.** After every edit code-intel read each Python file again to find
+  its routes and the tests that request them. What a file says of that is kept with it now, and only the changed file is read again.
+  - Your next build builds the graph once in full.
 - **An answer about a Python field, or a variable of a module, knows where in the line the name stands.** In `return total(self.total)` nothing told the field from the
   function of that name: the link had the line alone. Each place has the column of the name now, also in `Order(total=4)`; a value that gets in by its position,
   `Order(4)`, has its line. Existing graphs are rebuilt once.
