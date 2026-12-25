@@ -40,23 +40,44 @@ class RouteTable(Generic[R]):
         self.routes = list(routes)
         self._by_length: dict[int, list[R]] = defaultdict(list)
         self._open: list[R] = []  # fit longer requests too
-        self._by_end: dict[str | None, list[R]] = defaultdict(list)  # last segment; None: a parameter
+        self._by_segment: dict[tuple[int, int], dict[str | None, set[int]]] = {}  # see `_fitting`
         for route in self.routes:
             (self._open if route.open_prefix else self._by_length[len(route.parts)]).append(route)
-            if route.parts:
-                self._by_end[None if "{" in route.parts[-1] else route.parts[-1]].append(route)
 
     def best(self, method: str, asked: Sequence[str]) -> list[R]:
         """The routes that fit a request best (none when none fits)."""
-        near = [*self._by_length.get(len(asked), ()), *(r for r in self._open if len(r.parts) <= len(asked))]
+        near = [
+            *self._having(asked, self._by_length.get(len(asked), []), len(asked)),
+            *(r for r in self._open if len(r.parts) <= len(asked)),
+        ]
         return _best(near, method, asked)
 
     def best_ends(self, method: str, asked: Sequence[str]) -> list[R]:
         """The routes whose last segments fit best what is known of a request whose beginning is not."""
         if not asked:
             return []
-        near = self.routes if ANY in asked[-1] else [*self._by_end.get(asked[-1], ()), *self._by_end.get(None, ())]
-        return _best([r for r in near if len(r.parts) >= len(asked)], method, asked)
+        return _best([r for r in self._having(asked, self.routes, -1) if len(r.parts) >= len(asked)], method, asked)
+
+    def _having(self, asked: Sequence[str], routes: list[R], length: int) -> list[R]:
+        """Those of the ``routes``, all or those of one *length*, that have each written segment of a request in its place, or a parameter
+        there: a large project has thousands of routes, and of requests."""
+        found: set[int] | None = None
+        for back, part in enumerate(reversed(asked)):
+            if ANY in part:
+                continue
+            fitting = self._fitting(length, back, routes)
+            fits = fitting.get(part, set()) | fitting.get(None, set())
+            found = fits if found is None else found & fits
+        return routes if found is None else [routes[n] for n in sorted(found)]
+
+    def _fitting(self, length: int, back: int, routes: list[R]) -> dict[str | None, set[int]]:
+        """By the segment that is *back* from the last one, None for a parameter: the places of the routes."""
+        if (held := self._by_segment.get((length, back))) is None:
+            held = self._by_segment[length, back] = defaultdict(set)
+            for n, route in enumerate(routes):
+                if len(route.parts) > back:
+                    held[None if "{" in route.parts[-1 - back] else route.parts[-1 - back]].add(n)
+        return held
 
 
 def _best(routes: Iterable[R], method: str, asked: Sequence[str]) -> list[R]:

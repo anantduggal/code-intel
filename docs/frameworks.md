@@ -161,7 +161,16 @@ A package that is given an address but is not in that list is named by `api_surf
 number of calls and a file to look at. An address is a text that begins with `/` or `http`, written in the call or in a
 constant of a file, not in a variable inside the function. Routers (`push("/login")`) are named there too.
 
-**Not found yet:** a request sent through a function of the project that is given the address (`get("/users")`, where
-`get` calls `fetch`), as in generated clients; an address that a `let`, `new URL(…)` or `new Request(…)` holds; the
+**Through functions of the project:** `get("/orders")`, where `get` hands its parameter on until a `fetch(url)` sends it, is a request of this
+call, and the function around the call `CALLS` the handler. What a function does decides, not its name (`pipeline/languages/ts_sends.py`): a
+parameter, or a key of one (`request({ url, method })`), goes into the address or the method, through functions that hand it on or make a text
+of it (`urlOf(path)`), a method of a class with `this.base`, or a hook that gives the function back. Where the function in the middle says the
+route itself (``load = (id) => fetch(`/orders/${id}`)``), the request is its own and not the caller's. The rules above say how sure the link is. It
+is possible only, and for one route alone, when a function does something else to the text (`path.replace(…)`) or can send to several addresses.
+Such an `APICall` names the function that was called in `through`. Its parts are noted in the files and put together in every update, so
+an edit of `get` changes the requests of all its callers.
+
+**Not found yet:** an address that a `let`, `new URL(…)` or `new Request(…)` holds; a function of the project that a package calls with the
+address (`useSWR("/orders", get)`); the
 rewrites of a dev proxy; clients without an address in the code (tRPC, GraphQL). An endpoint
 whose parameter takes several segments (`{path:path}`, `[...slug]`) is found with one segment only.
