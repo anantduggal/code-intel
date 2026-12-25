@@ -3,7 +3,9 @@ the MCP tool ``diff_impact`` and the explorer's changes overlay."""
 
 from __future__ import annotations
 
-from collections.abc import Collection
+import json
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,18 +13,24 @@ from typing import Any
 from code_intel.advanced.graphview import as_view
 from code_intel.advanced.trace import OVERRIDE_CONFIDENCE
 from code_intel.cli_graph.queries import hub_scores, merge_tiers
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import SurePlace, each_call, places_of, sure_places
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _TIER_USES_IT,
     _TIER_WILL_BREAK,
+    Link,
     _affected_symbol,
     _batch_query_callers,
     _classify_tier,
+    _stored_into,
     add_uses,
     batch_bfs_each,
+    link_of,
     linked_to,
     name_places,
 )
+from code_intel.models import Edge
 from code_intel.pr.bases import Bases, lost_by_bases
 from code_intel.pr.diff import DiffError, touched_in_graph
 from code_intel.pr.fields import changed_fields, members_apart
@@ -96,13 +104,15 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
 
 
 def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
-    """Everything that depends on the changed code or still uses what was removed."""
-    per_seed = batch_bfs_each(adapter, [s["id"] for s in change.code], depth, change.alone)
+    """Everything that depends on the changed code or still uses what was removed. A file whose row is ``apart`` has no use of its own of any
+    of it, see :class:`_UsesOfFiles`."""
+    files = _UsesOfFiles(adapter, change.judge)
+    per_seed = batch_bfs_each(adapter, [s["id"] for s in change.code], depth, change.alone, files.without_use)
     if change.judge is not None:
-        per_seed = change.judge.judged(per_seed)
-    merged = merge_tiers(per_seed)
+        per_seed = change.judge.judged(per_seed, files.own)
+    merged = merge_tiers(_by_their_use(per_seed))
     unnamed = [seed for seed, t in change.judge.touched.items() if runs_unnamed(t.node)] if change.judge is not None else []
-    overriding = _through_base(adapter, [s for s in change.code if s["id"] not in unnamed])
+    overriding = _through_base(adapter, [s for s in change.code if s["id"] not in unnamed], files)
     lacking = _without_it(adapter, change.judge, per_seed) if change.judge is not None else []
     may_run = {method: OVERRIDE_CONFIDENCE for row, _ in overriding for method in row["uses"]}
     built = _through_constructors(adapter, change.constructors, per_seed) if change.constructors is not None else []
@@ -143,8 +153,59 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
         if entry["uses"]:
             entry["sym"] = {**entry["sym"], "uses": entry["uses"]}
     asked = {s["id"] for s in change.code}
-    name_places(adapter, {"direct": [entry["sym"] for entry in merged.values()]}, {m: c for m, c in may_run.items() if m not in asked})
+    found = {"direct": [entry["sym"] for entry in merged.values()]}
+    name_places(adapter, found, {m: c for m, c in may_run.items() if m not in asked}, files.own)
     return Dependents(per_seed, merged)
+
+
+class _UsesOfFiles:
+    """What the code of a file that stands outside of every function uses. An import is no use of it, nor is a name that the file only hands to who
+    imports it (``export default price``), nor what one of its own symbols says as well (``export const three = price(3)``): that one has a row."""
+
+    def __init__(self, adapter: Any, judge: Judge | None) -> None:
+        self._adapter, self._judge = adapter, judge
+        #: The links of which not every place says what the file does, each with those that do
+        self.own: dict[Link, list[SurePlace]] = {}
+
+    def without_use(self, rows: Iterable[Mapping[str, Any]]) -> dict[Link, bool]:
+        """Those links of files that are no use, and whether the file has a row of them, ``apart``: not where it declares what they go to."""
+        links = {link_of(row) for row in rows}
+        none: dict[Link, bool] = {}
+        at: dict[Link, list[SurePlace]] = {}
+        for user, target, via, sure, metadata in _stored_into(self._adapter, {target for _, target, _ in links}):
+            each = each_call(Edge(user, target, EdgeType(via), sure, json.loads(metadata)))
+            uses = [one for one in each if "import_style" not in one.metadata]  # an import is a link of the type IMPORTS or USES_TYPE
+            at[user, target, via] = [place for one in uses for place in sure_places(one.confidence, places_of(one.metadata))]
+            if len(uses) < len(each):
+                self.own[user, target, via] = at[user, target, via]
+        theirs: dict[tuple[str, str], set[tuple[int, int | None]]] = defaultdict(set)
+        for (user, target, _), places in at.items():
+            if not user.endswith(f":{NodeKind.FILE}"):
+                theirs[user.partition(":")[0], target].update((line, column) for line, column, _ in places)
+        for link in links & at.keys():
+            path, target = link[0].partition(":")[0], link[1]
+            here = [place for place in at[link] if self._judge is None or not self._judge.uses_nothing(path, *place[:2])]
+            left = [place for place in here if place[:2] not in theirs[path, target]]
+            if not left:
+                none[link] = not target.startswith(f"{path}:")
+            elif not target.endswith(f":{NodeKind.CLASS}"):  # who builds one is told with all its calls, see ``batch_bfs_each``
+                here = left
+            if len(here) < len(at[link]):
+                self.own[link] = here
+        return none
+
+
+def _by_their_use(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Without what a file only imports, where it uses something else of the change, and that import does not break."""
+    rows = [row for tiers in per_seed.values() for found in tiers.values() for row in found]
+    using = {row["id"] for row in rows if row["kind"] == NodeKind.FILE and "apart" not in row}
+    return {
+        seed: {
+            tier: [row for row in found if tier == _TIER_WILL_BREAK or "apart" not in row or row["id"] not in using]
+            for tier, found in tiers.items()
+        }
+        for seed, tiers in per_seed.items()
+    }
 
 
 def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: Collection[str], tier: str, why: str) -> None:
@@ -156,7 +217,7 @@ def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: C
         have["why"].setdefault(tier, {}).update(dict.fromkeys(sorted(roots), why))
     add_uses(have["uses"], row.get("uses", {}))
     best = max(row["path_confidence"], have["sym"]["path_confidence"])
-    if have["sym"]["depth"] > 1 or row["via"] == "REMOVED":
+    if have["sym"]["depth"] > 1 or "apart" in have["sym"] or row["via"] == "REMOVED":
         have["sym"] = row
     have["sym"] = {**have["sym"], "path_confidence": best}
     have["tier"] = min(have["tier"], tier, key=_TIER_ORDER.index)
@@ -201,7 +262,7 @@ def _through_constructors(adapter: Any, made: Constructors, seeds: Collection[st
     return out
 
 
-def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
+def _through_base(adapter: Any, seeds: list[dict[str, Any]], files: _UsesOfFiles) -> list[tuple[dict[str, Any], str]]:
     """The code that calls a method a changed one overrides, with the changed one's id: the call may run the override.
     The build adds such an edge only where the receiver's type is declared. Only direct callers: further on, a guess
     would stand on a guess."""
@@ -222,8 +283,11 @@ def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[
         method: [m for base in _above(owner, bases) for m in of_name.get((base, methods[method]), ())] for method, owner in owners
     }
     callers: dict[str, list[dict[str, Any]]] = {}
-    for caller in _batch_query_callers(adapter, sorted({m for found in overridden.values() for m in found})):
-        callers.setdefault(caller["target_id"], []).append(caller)
+    found = _batch_query_callers(adapter, sorted({m for found in overridden.values() for m in found}))
+    told = files.without_use(caller for caller in found if caller["kind"] == NodeKind.FILE)
+    for caller in found:
+        if link_of(caller) not in told:
+            callers.setdefault(caller["target_id"], []).append(caller)
     return [
         (
             {

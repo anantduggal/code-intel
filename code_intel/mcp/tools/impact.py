@@ -17,7 +17,7 @@ import json
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
@@ -32,6 +32,8 @@ from code_intel.mcp.serving import ServingGraph
 from pipeline.test_paths import is_python_test as _is_test_path
 
 logger = logging.getLogger(__name__)
+
+Link = tuple[str, str, str]  # who, what the stored link goes to, and its type
 
 # Tier names in display order.
 _TIER_WILL_BREAK = "WILL BREAK"
@@ -385,6 +387,11 @@ def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
     return (row["through"], row["confidence"]) if "through" in row else (row["target_id"], 1.0)
 
 
+def link_of(row: Mapping[str, Any]) -> Link:
+    """The stored link of a row: who, what it goes to, and its type."""
+    return row["id"], linked_to(row)[0], row["via"]
+
+
 def add_uses(uses: dict[str, float], more: Mapping[str, float]) -> None:
     """Add to what a symbol ``uses``: what its links go to, each with how sure a place there is at most (``linked_to``)."""
     for target, most in more.items():
@@ -440,13 +447,21 @@ def places_of_users(adapter: GraphStore | ServingGraph, rows: Iterable[Mapping[s
     return {key: joined_places(places) for key, places in found.items()}
 
 
-def name_places(adapter: GraphStore | ServingGraph, tiers: dict[str, list[dict[str, Any]]], may_run: Mapping[str, float] | None = None) -> None:
+def name_places(
+    adapter: GraphStore | ServingGraph,
+    tiers: dict[str, list[dict[str, Any]]],
+    may_run: Mapping[str, float] | None = None,
+    own: Mapping[Link, list[SurePlace]] | None = None,
+) -> None:
     """Each direct use learns where it stands in the text: ``called_at``, beside the places it has already. ``may_run``: how
-    surely a call of these reaches what was asked for (the method that a changed one overrides); a call of any other does."""
+    surely a call of these reaches what was asked for (the method that a changed one overrides); a call of any other does. ``own``:
+    those places of a link that are said of a row which is not ``apart``, where not all of them are."""
     direct = {sym["id"]: sym for found in tiers.values() for sym in found if sym.get("uses")}
     at = {source: sure_places(1.0, sym.get("called_at", [])) for source, sym in direct.items()}
-    for (source, target, _), places in places_between(adapter, {t for sym in direct.values() for t in sym["uses"]}).items():
+    for (source, target, via), places in places_between(adapter, {t for sym in direct.values() for t in sym["uses"]}).items():
         if source in direct and target in direct[source]["uses"]:
+            if own and not direct[source].get("apart"):
+                places = own.get((source, target, via), places)
             reaches = (may_run or {}).get(target, 1.0)
             at[source] += [(line, column, sure * reaches) for line, column, sure in no_surer(places, direct[source]["uses"][target])]
     for source, found in at.items():
@@ -841,16 +856,22 @@ def _batch_bfs(
 
 
 def batch_bfs_each(
-    adapter: GraphStore | ServingGraph, symbol_ids: Collection[str], max_depth: int | None = None, alone: Collection[str] = ()
+    adapter: GraphStore | ServingGraph,
+    symbol_ids: Collection[str],
+    max_depth: int | None = None,
+    alone: Collection[str] = (),
+    no_use: Callable[[list[Dependent]], Mapping[Link, bool]] | None = None,
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
     """The dependents by tier of each of the symbols (``_batch_bfs``). What depends on a symbol is read once for all of
     them: one query a level, however many symbols there are. ``alone``: the symbols whose members did not change with them, and
-    of which no direct use surely breaks: a class of which one field changed, which who uses the class may never read."""
+    of which no direct use surely breaks: a class of which one field changed, which who uses the class may never read.
+    ``no_use``: which of these links of files are no use by the code of the file, see ``_traverse``."""
     hubs = getattr(adapter, "impact_hubs", None)
     ready = {s: hubs[s] for s in symbol_ids if s in hubs and s not in alone} if max_depth is None and isinstance(hubs, dict) else {}
     members = _members_of(adapter, [s for s in symbol_ids if s not in ready and s not in alone])
     seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
     known = Dependents()
+    of_files: list[Dependent] = []
     level = {s for found in seeds.values() for s in found}
     for depth in _steps(max_depth):
         known.read(sorted(level), fits_of(adapter), partial(_links_into, adapter))
@@ -858,13 +879,15 @@ def batch_bfs_each(
         if depth == 1 and (built := {c["id"] for c in users if c["constructs"]}):
             known.read(sorted(built), fits_of(adapter), partial(_links_into, adapter))
             users += known.into(built, once=True)
+        of_files += (c for c in users if c["kind"] == "File")
         level = {c["id"] for c in users if c["kind"] != "File" and c["id"] not in known}
         if not level:
             break
+    last = no_use(of_files) if no_use is not None and of_files else {}
 
     def walk(own: set[str]) -> dict[str, list[dict[str, Any]]]:
         unsure = {s for s in own if s in alone or _interface_of(s) in own}
-        return _traverse(own, max_depth, partial(known.into, once=True), unsure)
+        return _traverse(own, max_depth, partial(known.into, once=True), unsure, last=last)
 
     return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
 
@@ -879,23 +902,32 @@ def _steps(max_depth: int | None) -> Iterable[int]:
     return itertools.count(1) if max_depth is None else range(1, max_depth + 1)
 
 
-def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[str] = (), steps: Steps | None = None):
+def _traverse(
+    seeds, max_depth: int | None, callers_for, declared: Collection[str] = (), steps: Steps | None = None, last: Mapping[Link, bool] | None = None
+):
     """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
     last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
     ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
     never names the interface, and breaks only when that method changes: a use that is one step further away. Who calls a class that runs
     a seed as its constructor uses the seed directly: that class is no step of its own.
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
-    needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest."""
+    needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest.
+    ``last``: links of files that say nothing of what the code of the file does. Where no other link leads to the file, it has a row of those that
+    are True, which is ``apart``."""
     uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
     found: dict[str, dict[str, Any]] = {}
     confidence: dict[str, float] = dict.fromkeys(seeds, 1.0)
+    waiting: dict[int, list[Dependent]] = {}  # depth -> the links in ``last``
 
-    def step(callers: Iterable[Dependent], depth: int) -> set[str]:
+    def step(callers: Iterable[Dependent], depth: int, last: Mapping[Link, bool] = last or {}) -> set[str]:
         """Takes these links in, and gives who is to be asked next."""
         surest: dict[str, tuple[float, Dependent]] = {}  # caller -> its surest path of this step, and the last edge of it
         for caller in sorted(callers, key=_edge_order):
+            if (apart := last.get(link_of(caller))) is not None:
+                if apart:
+                    waiting.setdefault(depth, []).append(caller)
+                continue
             sure = confidence[caller["target_id"]] * caller["confidence"]
             if steps is not None:
                 steps.setdefault(caller["id"], {}).setdefault(caller["target_id"], caller)
@@ -925,9 +957,15 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
         callers = [c for ids in asked if ids for c in callers_for(ids)]
         level = step(callers, depth)
         if depth == 1 and (built := sorted({c["id"] for c in callers if c["constructs"]}.difference(seeds))):
-            level |= step((c for c in callers_for(built) if c["via"] == EdgeType.CALLS), depth)
+            level |= step((c for c in callers_for(built) if c["via"] == EdgeType.CALLS), depth, {})  # the only links to who builds one
         if not level:
             break
+    if waiting:
+        used = {*found}
+        for depth, links in waiting.items():
+            step((link for link in links if link["id"] not in used), depth, {})
+        for file in found.keys() - used:
+            found[file]["apart"] = True
     return _label(found.values(), uses, linked)
 
 

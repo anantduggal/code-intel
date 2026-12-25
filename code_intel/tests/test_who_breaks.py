@@ -512,21 +512,21 @@ def test_who_has_a_function_without_a_name_written_in_it_fits_whatever_that_one_
 
 
 def test_who_has_a_value_that_is_made_with_it_sees_nothing_of_its_parameters(tmp_path: Path) -> None:
-    """``log("x")`` is no call of ``createLogger``. That one stands at the top of the file, and only it can break."""
+    """``log("x")`` is no call of ``createLogger``. That one stands at the top of the file, which uses it, and only it can break."""
     lib = "export function createLogger(name: string) {\n  return (text: string) => console.log(name, text);\n}\n"
     use = (
         'import { createLogger } from "./log";\n\nconst log = createLogger("a");\n\nexport function tells() {\n  log("x");\n}\n\n'
         'export const shout = log;\n\nexport const said = log("y");\n'
     )
     broken = ("will_break", "`createLogger`: it takes 2 arguments now, and this gives 1")
-    for name, call, told in (("put right", '("a", 1)', {}), ("forgotten", '("a")', {"use.ts": broken})):
+    for name, call, told in (("put right", '("a", 1)', ("uses_it", "")), ("forgotten", '("a")', broken)):
         root = tmp_path / name / "repo"
         write_repo(root, {"log.ts": lib, "use.ts": use})
         git(root, "commit", "-q", "-m", "base")
         now = {"log.ts": lib.replace("(name: string)", "(name: string, level: number)"), "use.ts": use.replace('("a")', call)}
         report = build_report(_built(tmp_path / name, now), str(root), SPEC)
-        assert _users(report) == {**dict.fromkeys(("tells", "shout", "said"), ("uses_it", "")), **told}, name
-        assert len(_red(report)) == len(told), name
+        assert _users(report) == {**dict.fromkeys(("tells", "shout", "said"), ("uses_it", "")), "use.ts": told}, name
+        assert len(_red(report)) == (told == broken), name
 
 
 @pytest.mark.parametrize("value_first", [True, False], ids=["value first", "name first"])
@@ -590,17 +590,240 @@ def test_a_call_outside_every_function_breaks_as_any_other(tmp_path: Path, langu
     assert _users(report) == {path: ("will_break", REASONS[language])}
     assert _red(report) == ["1 callers outside the diff that will break"] and path in render_markdown(report)
     _, report = _changed(tmp_path / "body", files, changed, body)
-    assert _users(report) == {} and _red(report) == [] and report["counts"]["importing_files"] == 1
+    assert _users(report) == {path: ("uses_it", "")} and _red(report) == [] and report["importers"] == []
 
 
-def test_a_file_that_only_names_it_outside_every_function_is_no_alarm(tmp_path: Path) -> None:
-    """Nobody can tell what gets the function there, and a file that hands on its functions is in every project."""
+def test_a_line_outside_every_function_gets_the_word_that_it_gets_inside_one(tmp_path: Path) -> None:
+    """Nobody can tell what gets the function there. For the line inside a function the check stops; a file that hands on its functions where it is set
+    up is in every project, and the check passes that one."""
     files = {
         "shop.ts": "export function list(req: any, res: any) {\n  res.send(1);\n}\n",
-        "app.ts": 'import { list } from "./shop";\n\ndeclare const app: any;\n\napp.get("/orders", list);\n',
+        "app.ts": 'import { list } from "./shop";\n\ndeclare const app: any;\n\napp.get("/orders", list);\n\n'
+        'export function setUp() {\n  app.get("/orders", list);\n}\n',
     }
     _, report = _changed(tmp_path, files, "shop.ts", ("(req: any, res: any)", "(req: any, res: any, next: any)"))
-    assert _users(report) == {} and _red(report) == [] and report["counts"]["importing_files"] == 1
+    said = ("may_not_fit", "`list`: its parameters changed, and this names it without calling it")
+    assert _users(report) == {"app.ts": said, "setUp": said} and report["importers"] == []
+    assert _red(report) == ["1 callers outside the diff that nobody can tell to fit (1 more may not fit)"]
+
+
+#: By language: the files, the file that changes, what is written in it, who may not fit then and in which lines, who uses it through ``total``, and
+#: the files that have nothing but the import
+OUTSIDE_FUNCTIONS: dict[str, tuple[dict[str, str], str, tuple[str, str], dict[str, list[int]], set[str], set[str]]] = {
+    "python": (
+        {
+            "shop.py": "class Cart:\n    def __init__(self, n):\n        pass\n\n\ndef price(n):\n    return 2\n\n\ndef total(n):\n    return price(n)\n",
+            "call.py": "from shop import price\n\nprice(1)\n",
+            "script.py": 'from shop import price\n\nif __name__ == "__main__":\n    price(1)\n',
+            "cart.py": "from shop import Cart\n\ncart = Cart(1)\n",
+            "far.py": "from shop import total\n\ntotal(1)\n",
+            "both.py": "from shop import price, total\n\ntotal(1)\n",
+            "big.py": "from shop import Cart\n\n\nclass Big(Cart):\n    pass\n",
+            "one.py": "from big import Big\nfrom shop import Cart\n\nbig = Big(1)\n",
+            "only.py": "from shop import price\n",
+        },
+        "shop.py",
+        ("n):\n        pass\n\n\ndef price(n)", "count):\n        pass\n\n\ndef price(amount)"),
+        {"total": [11], "call.py": [3], "script.py": [4], "cart.py": [3], "one.py": [4]},
+        {"far.py", "both.py"},
+        {"only.py", "big.py"},
+    ),
+    "typescript": (
+        {
+            "shop.ts": "export function price(n: number) {\n  return n;\n}\n\nexport function total(n: any) {\n  return price(n);\n}\n",
+            "call.ts": 'import { price } from "./shop";\n\nprice(1);\n',
+            "shop.test.ts": 'import { price } from "./shop";\n\ndescribe("price", () => {\n  it("is one", () => {\n    price(1);\n  });\n});\n',
+            "three.ts": 'import { price } from "./shop";\n\nexport const three = price(3);\n',
+            "hand.ts": 'import { price } from "./shop";\n\ndeclare function register(f: unknown): void;\nregister(price);\n',
+            "far.ts": 'import { total } from "./shop";\n\ntotal(1);\n',
+            "only.ts": 'import { price } from "./shop";\n',
+            "again.ts": 'import { price } from "./shop";\n\nexport default price;\n',
+            "object.ts": 'import { price } from "./shop";\n\nexport default { price, methods: { price } };\n',
+            "type.ts": 'import type { price } from "./shop";\n\nexport let how: typeof price;\n',
+            "types.ts": 'export type { price } from "./shop";\n',
+            "all.js": 'const { price } = require("./shop");\n\nmodule.exports = { price, cost: price };\nexports.price = price;\n',
+        },
+        "shop.ts",
+        ("(n: number)", "(n: string)"),
+        {"total": [6], "call.ts": [3], "shop.test.ts": [5], "three": [3], "hand.ts": [4], "object.ts": [3]},
+        {"far.ts"},
+        {"three.ts", "only.ts", "again.ts", "type.ts", "types.ts", "all.js"},
+    ),
+}
+
+
+@pytest.mark.parametrize("language", OUTSIDE_FUNCTIONS)
+def test_what_a_file_does_outside_every_function_counts_and_an_import_or_an_export_alone_does_not(tmp_path: Path, language: str) -> None:
+    files, changed, edit, direct, further, apart = OUTSIDE_FUNCTIONS[language]
+    _, report = _changed(tmp_path, files, changed, edit)
+    rows = {row["name"]: row for row in report["tiers"]["may_not_fit"]}
+    assert {name: [place[0] for place in row["called_at"]] for name, row in rows.items()} == direct
+    assert {row["name"] for row in report["tiers"]["likely_affected"]} == further
+    assert {row["name"] for row in report["outside_callers"] if row["tier"] == "may_not_fit"} == {*direct}
+    assert {row["name"] for row in report["importers"]} == apart and "may_not_fit" not in {row["tier"] for row in report["importers"]}
+
+
+def test_a_constant_and_its_file_are_one_user_also_where_the_call_breaks(tmp_path: Path) -> None:
+    files, changed, _, parameters, _ = LANGUAGES["typescript"]
+    files = {changed: files[changed], "three.ts": 'import { price } from "./price";\n\nexport const three = price(3);\n'}
+    _, report = _changed(tmp_path, files, changed, parameters)
+    assert _users(report) == {"three": ("will_break", REASONS["typescript"])}
+
+
+OVERRIDDEN = (
+    "export class Base {\n  total(n: number) {\n    return 1;\n  }\n}\n\nexport class Gift extends Base {\n  total(n: number) {\n    return 2;\n  }\n}\n\n"
+    "export function pick(): Base {\n  return new Gift();\n}\n"
+)
+
+
+def test_a_constant_and_its_file_are_one_user_also_where_the_method_of_a_base_is_called(tmp_path: Path) -> None:
+    use = 'import { Base, pick } from "./shop";\n\nconst base: Base = pick();\nexport const v = base.total(1);\n'
+    _, report = _changed(tmp_path, {"shop.ts": OVERRIDDEN, "use.ts": use}, "shop.ts", ("return 2", "return 3"))
+    assert [row["name"] for rows in report["tiers"].values() for row in rows] == ["v"]
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "edit", "users"),
+    [
+        (
+            "shop.py",
+            "def retry(n, m=0):\n    return lambda f: f\n\n\n@retry(3)\ndef f():\n    pass\n\n\ndef g(x=retry(1)):\n    return x\n\n\n"
+            "@retry(3, 1)\ndef fits():\n    pass\n",
+            ("m=0", "m"),
+            {**dict.fromkeys(("f", "g"), ("will_break", "`retry`: missing required argument 'm'")), "fits": ("uses_it", "")},
+        ),
+        (
+            "shop.ts",
+            "class Base {\n  constructor(n: number) {}\n}\n\nexport class Cart extends Base {}\n\nexport const cart = new Cart(1);\n",
+            (" extends Base {}", " {}"),
+            {"cart": ("will_break", "`Cart`: it has no constructor any more")},
+        ),
+        (
+            "shop.ts",
+            'export class Env {\n  static mode() {\n    return "dev";\n  }\n}\n\nexport const isDev = Env.mode() === "dev";\n',
+            ("static mode", "static get mode"),
+            {"isDev": ("will_break", "`mode`: it is a property now, and this calls what it gives")},
+        ),
+        (
+            "shop.py",
+            "class App:\n    def route(self, path):\n        return lambda f: f\n\n\nclass Site(App):\n    pass\n\n\napp = Site()\n\n\n"
+            '@app.route("/")\ndef home():\n    pass\n',
+            ("(App):\n    pass", "(App):\n    def route(self, path, name):\n        return lambda f: f"),
+            {"home": ("will_break", "`route`: missing required argument 'name'")},
+        ),
+        (
+            "shop.py",
+            "def retry(n):\n    return lambda f: f\n\n\ndef outer():\n    @retry(3)\n    def inner():\n        pass\n\n    return inner\n",
+            ("retry(n)", "retry(n, m)"),
+            {
+                "outer": ("will_break", "`retry`: missing required argument 'm'"),
+                "inner": ("may_not_fit", "`retry`: its parameters changed"),
+            },
+        ),
+    ],
+    ids=[
+        "a decorator and a default",
+        "a class without its constructor",
+        "a method that is a property now",
+        "a method that is new",
+        "not in a function",
+    ],
+)
+def test_who_has_the_call_that_runs_when_the_file_is_loaded_breaks(
+    tmp_path: Path, path: str, text: str, edit: tuple[str, str], users: dict[str, tuple[str, str]]
+) -> None:
+    """The call stands outside of every function, and its answer is what the symbol is made with: one user, and it has the reason."""
+    _, report = _changed(tmp_path, {path: text}, path, edit)
+    assert _users(report) == users and {row["name"] for row in report["outside_callers"]} == {*users}
+
+
+@pytest.mark.parametrize(
+    ("text", "edit"),
+    [
+        ("export enum Color {\n  Red,\n}\n", ("Red", "Blue")),
+        (
+            "export function price(n: number): number;\nexport function price(n: string): string;\nexport function price(n: any): any {\n  return n;\n}\n",
+            ("return n", "return n + 1"),
+        ),
+    ],
+    ids=["an enum", "overloads"],
+)
+def test_a_file_does_not_use_what_it_declares(tmp_path: Path, text: str, edit: tuple[str, str]) -> None:
+    _, report = _changed(tmp_path, {"shop.ts": text}, "shop.ts", edit)
+    assert report["outside_callers"] == report["importers"] == [row for rows in report["tiers"].values() for row in rows] == []
+
+
+def test_a_file_is_judged_by_what_it_does_and_not_by_its_import_or_its_export(tmp_path: Path) -> None:
+    """``price`` has one parameter more, ``cost`` and ``Gift.total`` have another body. ``near.ts`` and ``cart.ts`` only import ``price``; in
+    ``also.ts`` the call fits, and what gets the function from there is told where it stands."""
+    shop = (
+        "export function price(n: number) {\n  return n;\n}\n\nexport function cost(n: number) {\n  return 1;\n}\n\n"
+        "export class Cart {\n  total() {\n    return 3;\n  }\n}\n\nexport class Gift extends Cart {\n  total() {\n    return 5;\n  }\n}\n\n"
+        "export function pick(): Cart {\n  return new Gift();\n}\n"
+    )
+    files = {
+        "shop.ts": shop,
+        "near.ts": 'import { cost, price } from "./shop";\n\ncost(1);\n',
+        "cart.ts": 'import { Cart, pick, price } from "./shop";\n\nconst cart: Cart = pick();\ncart.total();\n',
+        "also.ts": 'import { price } from "./shop";\n\nprice(1);\nexport default price;\n',
+    }
+    edited = shop.replace("n: number", "n: number, more?: string", 1).replace("return 1", "return 2").replace("return 5", "return 6")
+    _, report = _changed(tmp_path, files, "shop.ts", (shop, edited))
+    assert {row["name"]: tier for tier, rows in report["tiers"].items() for row in rows if row["kind"] == "File"} == {
+        "near.ts": "uses_it",
+        "also.ts": "uses_it",
+        "cart.ts": "likely_affected",
+    }
+    assert report["importers"] == []
+
+
+@pytest.mark.parametrize(
+    ("now", "more", "right", "told"),
+    [
+        ("(n: string)", "", "", ("may_not_fit", "`constructor`: the type of `n` changed")),
+        (
+            "(n: number, m: number)",
+            "new Big(2);\n",
+            "new Big(2, 3);\n",
+            ("will_break", "`constructor`: it takes 2 arguments now, and this gives 1"),
+        ),
+    ],
+    ids=["another type", "one of two calls is put right"],
+)
+def test_a_file_that_builds_a_class_is_told_though_its_constant_is_only_likely_affected(
+    tmp_path: Path, now: str, more: str, right: str, told: tuple[str, str]
+) -> None:
+    cart, use = (
+        "export class Cart {\n  constructor(n: number) {}\n}\n",
+        'import { Big } from "./big";\n\nexport const big = new Big(1);\n',
+    )
+    root = tmp_path / "repo"
+    write_repo(
+        root, {"cart.ts": cart, "big.ts": 'import { Cart } from "./cart";\n\nexport class Big extends Cart {}\n', "use.ts": use + more}
+    )
+    git(root, "init", "-q")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "base")
+    after = {"cart.ts": cart.replace("(n: number)", now), "use.ts": use + right}
+    assert _users(build_report(_built(tmp_path, after), str(root), SPEC))["use.ts"] == told
+
+
+def test_a_call_that_the_diff_put_right_is_no_caller_outside_it(tmp_path: Path) -> None:
+    """A file is outside the diff as long as one of its calls is, wherever else the diff touched it."""
+    shop, call = "def price(n):\n    return n\n", "from shop import price\n\nprice(1)\nprice(2)\n"
+    edits = {"right": call.replace("(1)", "(1, 'eur')").replace("(2)", "(2, 'eur')"), "half": call.replace("(1)", "(1, 'eur')")}
+    outside = {}
+    for name, edited in edits.items():
+        root = tmp_path / name / "repo"
+        write_repo(root, {"shop.py": shop, "call.py": call})
+        git(root, "init", "-q")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "base")
+        report = build_report(
+            _built(tmp_path / name, {"shop.py": shop.replace("(n)", "(n, currency)"), "call.py": edited}), str(root), SPEC
+        )
+        outside[name] = [(row["name"], row["tier"]) for row in report["outside_callers"]]
+    assert outside == {"right": [], "half": [("call.py", "will_break")]}
 
 
 def test_a_line_that_the_grammar_cannot_read_hides_no_call_beside_it(tmp_path: Path) -> None:
@@ -647,7 +870,8 @@ def test_a_call_that_was_wrong_before_is_no_news(tmp_path: Path) -> None:
     files, path, _, parameters, _ = LANGUAGES["typescript"]
     wrong = 'import { price } from "./price";\n\n// @ts-expect-error it takes a number\nprice();\n\nexport function bad() {\n  return price();\n}\n'
     _, report = _changed(tmp_path, {path: files[path], "types.test.ts": wrong}, path, parameters)
-    assert _users(report) == {"bad": ("may_not_fit", "`price`: its parameters changed, and this call, as it reads, did not fit before")}
+    said = "`price`: its parameters changed, and this call, as it reads, did not fit before"
+    assert _users(report) == dict.fromkeys(("bad", "types.test.ts"), ("may_not_fit", said))
 
 
 @pytest.mark.parametrize(
@@ -2419,3 +2643,24 @@ def test_without_a_change_nobody_is_said_to_break(tmp_path: Path) -> None:
     assert data["tiers"]["will_break"] == [] and {r["name"] for r in data["tiers"]["uses_it"]} >= {"pay", "spreads", "hands_on"}
     said = format_impact_answer("price.py:price:Function", adapter, 1)
     assert "`pay`:4 -- calls it directly" in said and "`hands_on`:16 -- uses it directly" in said and "will break" not in said
+
+
+@pytest.mark.parametrize(
+    ("names", "told"),
+    [
+        ("export default createLogger;", "uses_it"),
+        ("export const table = [createLogger];", "uses_it"),
+        ("register(createLogger);", "may_not_fit"),
+    ],
+    ids=["an export", "a constant", "the file itself"],
+)
+def test_a_value_that_a_file_calls_outside_every_function_is_no_call_of_its_maker(tmp_path: Path, names: str, told: str) -> None:
+    """``log("x")`` gives ``createLogger`` nothing, whatever else of the file names it."""
+    files = {
+        "log.ts": "export function createLogger(name: string) {\n  return (text: string) => console.log(name, text);\n}\n",
+        "made.ts": 'import { createLogger } from "./log";\n\nexport const { log } = { log: createLogger("a") };\n',
+        "use.ts": 'import { createLogger } from "./log";\nimport { log } from "./made";\n\ndeclare function register(f: unknown): void;\n'
+        f'log("x");\n{names}\n',
+    }
+    _, report = _changed(tmp_path, files, "log.ts", ("(name: string)", "(name: string, level: number)"))
+    assert _users(report)["use.ts"][0] == told

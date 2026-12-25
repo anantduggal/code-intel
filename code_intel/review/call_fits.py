@@ -167,6 +167,30 @@ def calls_at(tree: Any | None, rows: list[bytes], name: str, line: int, column: 
     return [_call(leaf) for leaf in found if leaf.is_named] or [None]
 
 
+def is_no_use(tree: Any | None, rows: list[bytes], line: int, column: int | None) -> bool:
+    """Whether the file does no more with the name there than declare it, ``export enum Price {``, or hand it to who imports the file:
+    ``export default price``, ``export = price``, ``module.exports = { price }``, ``exports.price = price``. In an object of an object it may be
+    more: ``export default { methods: { price } }``."""
+    leaf = next(iter(named_at(tree, rows, "", line, column)), None) if tree is not None and column is not None else None
+    if leaf is None:
+        return False
+    inner, around = leaf, leaf.parent
+    if around is not None and around.type.endswith(("_declaration", "_signature")) and around.child_by_field_name("name") == leaf:
+        return True
+    if around is not None and around.type == "pair" and around.child_by_field_name("value") == inner:
+        inner, around = around, around.parent
+    if around is not None and around.type == "object":
+        inner, around = around, around.parent
+    if around is None:
+        return False
+    if around.type == "export_statement":
+        return True
+    if around.type != "assignment_expression" or around.child_by_field_name("right") != inner:
+        return False
+    written = _text(around.child_by_field_name("left"))
+    return written == "module.exports" or written.rpartition(".")[0] in ("module.exports", "exports")
+
+
 def named_at(tree: Any, rows: list[bytes], name: str, line: int, column: int | None) -> list[Any]:
     """Where a name begins there, or without a column each place of the *name* on that line."""
     if column is None:
