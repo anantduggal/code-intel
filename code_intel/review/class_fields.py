@@ -154,6 +154,7 @@ def _nested(node: Any) -> Iterator[Any]:
 class ChangedField:
     name: str
     change: str  # ``added``, ``removed``, ``changed`` or ``moved``
+    has_moved: bool = False  # beside a change
 
 
 def changed_fields(before: list[Field], after: list[Field], lost: set[str], gained: set[str]) -> list[ChangedField]:
@@ -168,7 +169,7 @@ def changed_fields(before: list[Field], after: list[Field], lost: set[str], gain
         elif name not in was:
             out.append(ChangedField(name, "added"))
         elif was[name] != now[name]:
-            out.append(ChangedField(name, "changed"))
+            out.append(ChangedField(name, "changed", order_before != order_after))
         elif order_before != order_after:
             out.append(ChangedField(name, "moved"))
     return out

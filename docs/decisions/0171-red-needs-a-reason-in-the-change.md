@@ -48,6 +48,8 @@ failed 73 of the 127 commits in which every changed function that was compared h
   gives it by its name; the report names them.
 - An annotation that comes where Python had none says nothing new of a call (PEP 484: without one it is `Any`), and so do the arguments of a
   generic that had none. That holds without a decorator, or under one from the standard library: another one can read the annotation when it runs.
+- A Go type in other words (`any` for `interface{}`, `os.FileMode` for `fs.FileMode`) is no changed type, and another name for a parameter is no change there: no call
+  can say it. Names that stand in another place among the same types are told, since nothing else shows that a call gives one for the other.
 - The types of what a call gives are asked in Go alone. A changed type is "may not fit" elsewhere, and so is a call of a name with several
   signatures in TypeScript, unless none of them takes so many arguments. A TypeScript type that only has another name (`type Id = string`; for
   a parameter also an interface with the same members) is no changed type.

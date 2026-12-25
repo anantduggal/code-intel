@@ -1,9 +1,8 @@
 """Config-key facts: a changed line that reads a configuration key gets every other place the key lives.
 
-Planted on a small synthetic package: a renamed env var still set in an example file and the docs, a dropped reader
-of a key a config file still sets, two readers that disagree on a default, and a new read of a key a settings class
-and a YAML file define. Controls that must stay silent: a line edited around an unchanged read, a read of an ordinary
-object (not configuration), a key that is a common word across the repository, and a diff with no configuration.
+Planted on a small synthetic package: keys that lost their last reader while an example, a config file or the docs still name them, and a new read of
+a key a settings class and a YAML file define. Controls that must stay silent: a key whose word is still in some code, a line edited around an
+unchanged read, a read of an ordinary object (not configuration), a key that is a common word across the repository, and a diff with no configuration.
 """
 
 from __future__ import annotations
@@ -77,27 +76,10 @@ def _sites(finding) -> set[str]:
 # ── the facts ─────────────────────────────────────────────────────────────────
 
 
-def test_a_renamed_env_var_lists_where_the_old_name_is_still_set_and_documented(shop):
-    (f,) = _edit(shop, "shop/client.py", '"SHOP_API_TIMEOUT", "30"', '"SHOP_TIMEOUT", "30"')
-    assert f.rule == "config-key" and f.severity == "warning"
-    assert f.facts["renamed_from"] == "SHOP_API_TIMEOUT" and f.facts["key"] == "SHOP_TIMEOUT"
-    assert _sites(f) == {".env.example", "docs/config.md"}
-    assert (f.path, f.side) == ("shop/client.py", "RIGHT")
-
-
 def test_dropping_the_last_reader_of_a_key_a_config_file_still_sets_is_flagged(shop):
     (f,) = _edit(shop, "shop/client.py", 'os.getenv("SHOP_DEBUG") == "1"', "False")
     assert f.facts["key"] == "SHOP_DEBUG" and f.facts["dropped"] and f.side == "LEFT"
     assert _sites(f) == {".env.example", "docs/config.md"}
-
-
-def test_two_readers_that_disagree_on_a_default_are_flagged_with_both_defaults(shop):
-    findings = _edit(
-        shop, "shop/client.py", "def owner(user):", 'def attempts():\n    return int(os.getenv("SHOP_RETRIES", "5"))\n\n\ndef owner(user):'
-    )
-    (f,) = findings
-    assert f.severity == "warning" and f.facts["defaults"] == ['"5"', '"3"']
-    assert "shop/worker.py" in _sites(f)
 
 
 def test_a_new_read_lists_the_settings_class_and_the_config_file_that_define_it(shop):
@@ -183,7 +165,7 @@ def test_a_new_read_of_a_key_named_nowhere_else_says_nothing(shop):
     )
 
 
-def test_a_key_renamed_on_two_lines_is_one_finding(shop):
+def test_a_key_that_goes_from_two_lines_is_one_finding(shop):
     text = CLIENT.replace(
         "def debug():", 'def timeout_ms():\n    return float(os.environ.get("SHOP_API_TIMEOUT", "30")) * 1000\n\n\ndef debug():'
     )
@@ -197,7 +179,7 @@ def test_a_key_renamed_on_two_lines_is_one_finding(shop):
             'environ.get("SHOP_TIMEOUT", "30")) * 1000', 'environ.get("SHOP_TIMEOUT", "30")) * 1000'
         ),
     )
-    assert [f.facts.get("renamed_from") for f in findings] == ["SHOP_API_TIMEOUT"]
+    assert [f.facts["key"] for f in findings if f.facts.get("dropped")] == ["SHOP_API_TIMEOUT"]
 
 
 # ── correctness: the same findings in every run, and an export is not a read ─────────────────────
@@ -246,3 +228,82 @@ def test_the_findings_do_not_depend_on_the_hash_seed(shop):
 def test_an_export_into_the_environment_is_a_set_not_a_read(shop):
     """``os.environ["SHOP_DEBUG"] = "1"`` hands a value to a child process: the changed line reads nothing."""
     assert _edit(shop, "shop/client.py", "def owner(user):", 'def spawn():\n    os.environ["SHOP_DEBUG"] = "1"\n\n\ndef owner(user):') == []
+
+
+# ── "no code reads it any more" ───────────────────────────────────────────────
+
+NAMES = "DEBUG URL PORT HOST MODE WORKERS TLS_FILE ONLY_TESTED CART_SIZE".split()
+#: By file before and after: what each line stands for is said beside it
+STILL_READ = {
+    "a.py": ("def a(cfg):\n    return cfg.keepalive\n", "def a(cfg):\n    return 2\n"),  # one of two readers, by an attribute
+    "b.py": ("def b(cfg):\n    return cfg.keepalive or None\n",) * 2,
+    "c.py": (
+        "def c(config, tool):\n    return config['packages']\n",
+        "def c(config, tool):\n    return tool['packages']\n",
+    ),  # from another object
+    "d.py": (  # two functions change places
+        "def log(conf):\n    return conf.get('env_log_dir')\n\n\ndef tmp(conf):\n    return conf.get('env_tmp_dir')\n",
+        "def tmp(conf):\n    return conf.get('env_tmp_dir')\n\n\ndef log(conf):\n    return conf.get('env_log_dir')\n",
+    ),
+    "e.py": ("def e(conf):\n    return 1\n", "def e(conf):\n    return conf.get('change_dir', str)\n"),  # a type, and no default
+    "f.py": ("def f(conf):\n    return conf.get('change_dir', 'tests')\n",) * 2,
+    "g.py": (
+        "def g(config):\n    return config['task.title']\n",
+        "def g(config):\n    return config['model.title']\n",
+    ),  # the old name is carried over
+    "h.py": ("MOVED = {}\n", "MOVED = {'task.title': 'model.title'}\n"),
+    "i.py": ("import os\n\nWEB = os.environ['SHOP_URL'], os.environ['SHOP_PORT'], os.environ['SHOP_HOST']\n", "WEB = ()\n"),
+    "m.py": (  # the names of its variables are put together
+        "import os\n\nSIZE = os.environ['SHOP_CART_SIZE']\n\n\ndef cart(name):\n    return os.environ[f'SHOP_CART_{name}']\n",
+        "import os\n\n\ndef cart(name):\n    return os.environ[f'SHOP_CART_{name}']\n",
+    ),
+    "n.py": ("import os\n\nWAIT = os.environ['TIMEOUT']\n", "WAIT = 3\n"),  # the docs have the word alone, and no variable
+    "o.py": (  # a library puts them together, and takes any letters
+        "import os\n\nWAIT = os.environ['MAIL_API_WAIT']\n",
+        "class Mail(BaseSettings):\n    model_config = SettingsConfigDict(env_prefix='mail_')\n    api_wait: int = 3\n",
+    ),
+    "p.py": ("import os\n\nRATE = os.environ['BANK_RATE']\n", "if __name__ == '__main__':\n    main(auto_envvar_prefix=\"BANK\")\n"),
+    "docs/wait.md": ("There is a timeout of 3 seconds.\n",) * 2,
+    "web/env.ts": ("export const url = process.env.SHOP_URL;\n",) * 2,
+    "entrypoint.sh": ('exec serve --port "$SHOP_PORT"\n',) * 2,
+    "compose.yaml": (
+        "services:\n  shop:\n    command: serve --host ${SHOP_HOST}\n    environment:\n      - SHOP_WORKERS=4\n      - SHOP_PORT=80\n",
+    )
+    * 2,
+    "tests/test_i.py": ("import os\n\n\ndef test_i():\n    assert os.environ['SHOP_MODE'] == '1'\n", "def test_i():\n    assert True\n"),
+    "conf.yaml": ("keepalive: 2\npackages: []\nenv_log_dir: log\nenv_tmp_dir: tmp\nchange_dir: x\ntask.title: y\n",) * 2,
+}
+LOST = {
+    "j.py": (
+        "import os\n\nLIMIT = os.environ['SHOP_WORKERS']\n",
+        "def pool(make):\n    return make(shop_workers=2)\n",
+    ),  # an argument is no variable
+    "k.py": (
+        "def k(settings):\n    return settings.SHOP_TLS_FILE\n",
+        "def k(settings):\n    return settings.SHOP_GROUP\n",
+    ),  # another takes its place
+    "settings.py": ("class Settings:\n    SHOP_TLS_FILE: str = ''\n    SHOP_GROUP: str = ''\n",) * 2,
+    "l.py": ("import os\n\nONLY = os.getenv('SHOP_ONLY_TESTED')\n", "ONLY = None\n"),  # a test keeps nothing alive
+    "q.py": (
+        "import os\n\nCERTIFICATE = os.environ['OIDC_FILE']\nWAYS = ['OIDC']\n",
+        "WAYS = ['OIDC']\n",
+    ),  # the word is another thing here
+    "tests/test_l.py": ("def test_l(monkeypatch):\n    monkeypatch.setenv('SHOP_ONLY_TESTED', '1')\n",) * 2,
+}
+
+
+def test_a_key_is_lost_where_its_word_is_in_no_code_any_more(git_repo) -> None:
+    repo = git_repo("lost")
+    repo.write(".env.example", "".join(f"SHOP_{name}=1\n" for name in NAMES) + "MAIL_API_WAIT=1\nBANK_RATE=1\nOIDC_FILE=1\n")
+    for side in (0, 1):
+        for path, texts in {**STILL_READ, **LOST}.items():
+            repo.write(path, texts[side])
+        repo.commit(f"side {side}")
+    findings = review(repo.path, "HEAD~1..HEAD", checks=(check_config_keys,)).findings
+    told = {f.facts["key"]: (f.title.partition("`")[0], _sites(f)) for f in findings if f.severity != "info"}
+    assert told == {
+        "SHOP_WORKERS": ("No code reads ", {".env.example", "compose.yaml"}),
+        "SHOP_TLS_FILE": ("No code reads ", {".env.example"}),
+        "SHOP_ONLY_TESTED": ("No code reads ", {".env.example"}),
+        "OIDC_FILE": ("No code reads ", {".env.example"}),
+    }

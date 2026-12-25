@@ -164,7 +164,7 @@ class Compared:
         if len(named) != 1 or named[0][0] != NAMED or not plain or plain[0][0] != SIGN:
             return None
         at, _, name = named[0][1].rpartition(".")
-        package = self.after.package(at) if at in self.after.folders else self.after.imported(at)
+        package = self.after.at(at)
         if package is None or not (made := self._made(named)) or not self._same(plain, made):
             return None
         if named is new:
@@ -186,20 +186,25 @@ class Compared:
         """A type of before, as what its names mean now: one that moved and left an alias is the same to others."""
         out: list[tuple[str, str]] = []
         for word in words:
-            folder, _, name = word[1].rpartition(".")
-            package = self.after.package(folder) if word[0] == NAMED and folder in self.after.folders else None
+            at, _, name = word[1].rpartition(".")
+            package = self.after.at(at) if word[0] == NAMED else None
             if package is not None and name in package.names:
                 out += self.after.written(package, [Link(STANDS_FOR, "", name, (), Place("", 0, 0))])
             else:
                 out.append(word)
         return tuple(out)
 
+    def same(self, old: Written, new: Written) -> bool:
+        """Whether a type of before is one with a type of now, by what its names mean now: also to who uses it in its own package, and sees what a
+        type without export is made of."""
+        return self._today(old) == new
+
     def _same(self, old: Written, new: Written) -> bool:
-        """Whether two types are one to others. A type without export has another name now where the old one is gone: nobody could write it."""
+        """Whether two types are one to others, or can be. A type without export has another name now where the old one is gone: nobody could write it."""
 
         def alike(a: tuple[str, str], b: tuple[str, str]) -> bool:
             (folder, _, name), (at, _, called) = a[1].rpartition("."), b[1].rpartition(".")
-            return a == b or (
+            return self.after.can_be_one((a,), (b,)) or (
                 a[0] == b[0] == NAMED
                 and folder == at
                 and folder in self.after.folders
@@ -342,7 +347,7 @@ class Compared:
         if len(words) != 1 or words[0][0] != NAMED:
             return words
         at, _, name = words[0][1].rpartition(".")
-        package = self.after.package(at) if at in self.after.folders else self.after.imported(at)
+        package = self.after.at(at)
         said = list(package.means.get(name, {}).values()) if package is not None else []
         made = _made_of(self.after, package, said[0]) if package is not None and len(said) == 1 and said[0].kind == "type" else None
         return self.after.written(*made) if made is not None else ()
@@ -367,7 +372,8 @@ class Compared:
         exact = bound[1:] if bound[0] == (SIGN, "~") else bound
         if exact[0][0] == NAMED or not made or exact[0] == (SIGN, "interface"):
             return None
-        return self._same(made if exact is not bound else given, exact)
+        given = made if exact is not bound else given
+        return None if given != exact and self.after.can_be_one(given, exact) else self._same(given, exact)
 
     def _is_one(self, old: Written, new: Written) -> bool:
         """Whether every value of the old type is one of the new, an interface: a call hands over the same."""
@@ -387,7 +393,7 @@ class Compared:
     def _members(self, word: str) -> tuple[Package, dict[str, Member], bool] | None:
         """The members of a type as it is now, and whether it is an interface."""
         at, _, name = word.rpartition(".")
-        package = self.after.package(at) if at in self.after.folders else self.after.imported(at)
+        package = self.after.at(at)
         if package is None or name not in package.names:
             return None
         members = self.after.members(package, name)

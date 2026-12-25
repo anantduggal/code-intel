@@ -35,6 +35,7 @@ from code_intel.models import Edge, Node, is_unnamed
 from code_intel.pr.bases import Bases, Built
 from code_intel.review.call_fits import READ, Declared, Given, calls_at, declared, fits, is_no_use, named_at
 from code_intel.review.checks import Context, Index
+from code_intel.review.go_types_same import GoTypes
 from code_intel.review.go_uses import new_signature, refuses, signature
 from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, RENAMED, SIGNATURES, WITHIN
 from code_intel.review.linemap import Diff
@@ -123,8 +124,10 @@ class Judge:
         diff: Diff,
         bases: Bases | None = None,
         sides: Sides | None = None,
+        go_types: GoTypes | None = None,
     ) -> None:
         self.adapter = adapter
+        self._go_types = go_types if go_types is not None else GoTypes(repo, diff)
         self.bases = bases if bases is not None else Bases(adapter, repo, diff, ())
         self.touched = touched
         self.repo = repo
@@ -356,7 +359,7 @@ class Judge:
         rest = [what for what in one.differs.what if what != RENAMED]
         if row["id"] in self.touched or not rest:
             return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if rest else USES_IT
-        if self._ending(path) in _STRICT:
+        if self._ending(path) in _STRICT and not one.differs.is_of_names:
             return Verdict(_TIER_WILL_BREAK, "its parameters changed, and this one has the old ones")
         return Verdict(_TIER_MAY_NOT_FIT, _in_words(one.differs.what))
 
@@ -472,28 +475,30 @@ class Judge:
         takes_other = one.differs.parameters
         gives_other = ending == ".go" and "return type" in what  # how many results a place takes stands beside the call
         if row["via"] == EdgeType.RENDERS:
-            return Verdict(_TIER_MAY_NOT_FIT, _in_words(what) + ": look at this call", what != (RENAMED,))
+            return Verdict(_TIER_MAY_NOT_FIT, _in_words(what) + ": look at this call", not one.differs.is_of_names)
         if not (takes_other or gives_other) or row["via"] not in (*_CALLED, EdgeType.REFERENCES):
             return Verdict(_TIER_MAY_NOT_FIT, _in_words(what))
         if (by_request := self._without_its_name(one, row)) is not None:
             # a framework gives the function its parameters; the request does in Java, and where one says so: ``@Query("n") n: number``
             says = any("@" in (n.parameters or "") for n in (one.before, one.node) if n is not None)
             asks = by_request and (ending in java.SPEC.extensions or says)
-            left = what if asks else tuple(part for part in what if part not in ("parameters", RENAMED))
-            return Verdict(_TIER_MAY_NOT_FIT, _in_words(left), asks and takes_other and what != (RENAMED,)) if left else USES_IT
+            left = what if asks else tuple(part for part in what if part not in ("parameters", RENAMED, one.differs.moved))
+            return Verdict(_TIER_MAY_NOT_FIT, _in_words(left), asks and takes_other and not one.differs.is_of_names) if left else USES_IT
         if "through" in row:
             return Verdict(
-                _TIER_MAY_NOT_FIT, _in_words(what) + ", and this calls it through an interface", takes_other and what != (RENAMED,)
+                _TIER_MAY_NOT_FIT, _in_words(what) + ", and this calls it through an interface", takes_other and not one.differs.is_of_names
             )
         if one.before is None or ending not in READ | go.SPEC.extensions:
-            return Verdict(_TIER_MAY_NOT_FIT, _in_words(what) + ": look at this call", row["via"] in _CALLED and what != (RENAMED,))
+            return Verdict(
+                _TIER_MAY_NOT_FIT, _in_words(what) + ": look at this call", row["via"] in _CALLED and not one.differs.is_of_names
+            )
         names = names if takes_other else []
         if ending == ".go":
             found = [*(self._of_go(one, row["file_path"], place) for place in calls), *(_NAMED for _ in names)]
         else:
             found = [said for place in (*calls, *names) for said in self._of_count(one, row["file_path"], place)]
         worst = _worst(found or [Verdict(_TIER_MAY_NOT_FIT, _in_words(what))])
-        if what != (RENAMED,):
+        if not one.differs.is_of_names:
             worst = _unless_known(worst)
         rest = [part for part in what if part not in ("parameters", RENAMED, SIGNATURES)]
         return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if worst.tier == _TIER_USES_IT and rest else worst
@@ -562,7 +567,7 @@ class Judge:
         """What the review's own judge of Go says, who reads the types, too."""
         change = signature(self._go, one.node) if one.before is None else new_signature(self._go, one.before, one.node)
         if place[1] is None or change is None:
-            said = "it is new here" if one.before is None else "its parameters have other names now, or stand in another order"
+            said = "it is new here" if one.before is None or one.differs is None else _in_words(one.differs.what)
             return Verdict(_TIER_MAY_NOT_FIT, said)
         is_refused = refuses(self._go, change, one.node, path, [place[0], place[1]])
         if is_refused is None:
@@ -587,7 +592,9 @@ class Judge:
         hidden = hidden_files(self.repo) if head == WORKTREE else frozenset()
         root = self.repo if head == WORKTREE else _NOWHERE
         now = Snapshot(head, head, root, graph, _own_files(self.repo, head), repo=self.repo, hidden=hidden)
-        return Context(before, now, self.diff, Index.of(before), Index.of(now), {}, {}, set(), set(), set(), {}, {}, 0)
+        both = Context(before, now, self.diff, Index.of(before), Index.of(now), {}, {}, set(), set(), set(), {}, {}, 0)
+        both.go_sides = self._go_types.sides
+        return both
 
     def _of_python(self, one: TouchedSymbol, row: Mapping[str, Any]) -> Verdict:
         assert one.differs is not None

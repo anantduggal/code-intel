@@ -442,6 +442,25 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A Go declaration that says the same in other words is no change for who calls the function.** `func Add(x interface{})` that becomes
+  `func Add(x any)`, `[]byte` for `[]uint8`, `os.FileMode` for `fs.FileMode`, another name for a parameter, results that lose their
+  names: `diff-impact` and `pr` listed every caller under "may not fit" for that. The types are read now, each as its own side of the diff
+  declares the names in it, in a parameter, a result, a bound, a field and an alias. Parameters that change places among the same types are
+  told in words, because the compiler takes the old call: "`from` and `to` have changed places, both are `string`: the compiler does not see it".
+- **A review says "No code reads `KEY` any more" only where the word is gone from all code.** It knew a few ways to read a setting, `settings.key`
+  or `os.environ["KEY"]`, and took every other one for none: a project with twelve readers of `cfg.keepalive` that lost one was told that no code
+  reads it. The word is looked up in every file of code now, in any language, and in `${KEY}` of a compose file; tests count on neither side.
+  Two warnings that were wrong nearly always are gone: "is renamed to", where two keys had only changed places, and "defaults to … but to …
+  elsewhere". Where a changed key is read, set and documented is still listed.
+- **Go: a type of another module is no longer taken for one of the standard library.** `log.Logger` of `github.com/go-kit/log` was read as Go's own
+  `log.Logger`, a struct, wherever the source of that module is not on the machine, and a review said "no longer match its signature" of calls that
+  hand over `nil`. A package of another module is known by its import path now, and a folder `log` of the project is not mixed up with Go's `log`
+  either: a caller that hands over the wrong one of the two is told. Where a module is not on the machine, another path proves no other type, since
+  the one can be an alias of the other: a change from `github.com/go-kit/kit/log` to `github.com/go-kit/log` breaks no promise of a release.
+- **`code-intel build` of several repositories no longer ends with an `AttributeError` when one with Go code comes before another.** With two entries
+  in `[[repos]]`, the first with an interface in Go, the build stopped in the second one, `'NoneType' object has no attribute 'metadata'`, and there
+  was no graph; a folder with a README was enough for the second. It was so since 24 December 2026 (#722). The reader of Go still knew the
+  interfaces of the first repository. Each repository has readers of its own now.
 - **A Python package that moves into `src/` breaks nobody, and `review`, `diff-impact` and `pr` say so.** With `shop/` moved to `src/shop/`, or `shop.py` to
   `src/shop/__init__.py`, `from shop.tax import rate` finds it as before. `review` called that an error at each import, `diff-impact` "will break" for each
   name that a file passed on. What really goes on the way, and what moves under another name, is told as before.
