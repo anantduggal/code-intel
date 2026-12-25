@@ -565,13 +565,30 @@ def _one_of(n: int) -> str:
 
 def test_each_way_to_set_a_name_is_followed_once(tmp_path, monkeypatch):
     """Not once again for each class that the others give."""
-    asked: list[str] = []
-    from_hint = _ClassResolver.from_hint
-    monkeypatch.setattr(_ClassResolver, "from_hint", lambda self, hint, *a, **k: asked.append(hint[0]) or from_hint(self, hint, *a, **k))
+    followed: list[int] = []
+    looping = _ClassResolver._looping
+    monkeypatch.setattr(_ClassResolver, "_looping", lambda self, work: followed.append(1) or looping(self, work))
     counts = []
     for n in (20, 40):
-        asked.clear()
+        followed.clear()
         graph = build_python_graph(tmp_path / str(n), {"app.py": _one_of(n)})
         assert len([e for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id.split(":")[1].endswith(".go")]) == n
-        counts.append(len(asked))
+        counts.append(len(followed))
     assert counts[1] < 2.5 * counts[0], counts
+
+
+@pytest.mark.parametrize("use", ["y = make()\n    y.go()", "make().go()"])
+def test_a_name_with_two_imports_is_one_of_them_in_all_that_is_said_of_it(tmp_path, use):
+    """The one gives a Cart and none below it, the other is written to give a Box, or one below that."""
+    pair = "class {0}:\n    def go(self): ...\n\n\nclass {1}({0}):\n    def go(self): ...\n\n\n"
+    files = {
+        "a.py": pair.format("Cart", "Big") + "def make():\n    return Cart()\n",
+        "b.py": pair.format("Box", "Small") + "def make() -> Box: ...\n",
+        "app.py": f"try:\n    from a import make\nexcept ImportError:\n    from b import make\n\n\ndef use():\n    {use}\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert {e.target_id.split(":")[1] for e in graph.get_edges(edge_type=EdgeType.CALLS) if ".go:" in e.target_id} == {
+        "Cart.go",
+        "Box.go",
+        "Small.go",
+    }

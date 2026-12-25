@@ -4864,12 +4864,6 @@ class _ClassResolver:
         ``self``, for what a method of ``ctx_class`` returns."""
         if depth > 4:
             return None
-        return self._step(self._exactly_there, None, hint, file_path, ctx_class, scope, depth, own)
-
-    def _exactly_there(
-        self, how: str, text: str, file_path: str, ctx_class: str | None, scope: dict[str, tuple[str, str]] | None, depth: int, own: _Exact,
-    ) -> _Exact:
-        hint = how, text
         how, text = _as_chain(hint, scope)
         again = functools.partial(self.exact, file_path=file_path, ctx_class=ctx_class, scope=scope, depth=depth + 1, own=own)
         if how in ("classref", "local_class"):
@@ -5052,15 +5046,15 @@ class _ClassResolver:
 
     def _step(
         self, work: Callable[..., _T], pending: _T, hint: tuple[str, str], file_path: str, ctx_class: str | None,
-        scope: dict[str, tuple[str, str]] | None, depth: int, *more: Any,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> _T:
         """One step of a chain, or a value given to a name with a written type, worked out once in a scope: the step after it asks for its class and for its text, and each of these asks
         for both of the step before. Kept, all that it may be is one question of the step after it (``_Ways``); else the choices of all
         steps multiply."""
         own = self.imports.own
         self._scopes[id(scope)] = scope  # as long as its steps are kept, no other scope has its id
-        key = (work.__name__, *hint, file_path, ctx_class, id(scope), min(depth, 5), own.file_path, own.scope, *more)  # from 5 on nothing follows a name
-        return self._worked_out(self._steps, key, pending, work, *hint, file_path, ctx_class, scope, depth, *more)
+        key = (work.__name__, *hint, file_path, ctx_class, id(scope), min(depth, 5), own.file_path, own.scope)  # from 5 on nothing follows a name
+        return self._worked_out(self._steps, key, pending, work, *hint, file_path, ctx_class, scope, depth)
 
     def forget_steps(self) -> None:
         """What is kept of the scopes of one file helps no other."""
