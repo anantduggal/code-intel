@@ -213,6 +213,13 @@ is `suspected` with `dead_detail: unplaced_call`, not dead, and the reason names
 as many arguments. Where the type is known and has no such method, only a trait's method is meant: `vec.len()` says nothing about the `len` of a
 struct of the project. The rules are in `pipeline/languages/rust_unplaced.py`.
 
+What such a call by a dot is made on is in `metadata.made_on` of the file, as far as it is known: name, type, lines. When a method goes from `Cart`,
+`review` leaves out the calls of its name that were made before and are made now on the same type, where `Cart` is not that type, is not behind its
+`Deref` and, for a method of a trait, is not among its arguments. It names the call where the type is not known: a type parameter (`T: ToString`), a type of
+another crate, what a macro makes, what has another type under another `cfg`. And it names `rc.clone()` on an `Rc<Cart>` when `Cart` loses its `Clone`, though
+that compiles: which conditions a type of the standard library puts on its arguments is not read. `diff-impact` has no graph of the time before and names all
+of them as unclear.
+
 ## What to expect
 
 Measured against rust-analyzer's SCIP index, built with full cargo metadata. Run

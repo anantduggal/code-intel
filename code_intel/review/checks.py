@@ -154,6 +154,7 @@ class Index:
     _hub_min: int | None = None
     _calls_ast: dict[str, _FileCalls] = field(default_factory=dict)
     _fan_in: dict[str, int] = field(default_factory=dict)
+    _made_on: dict[str, dict[str, dict[int, set[str]]]] = field(default_factory=dict)
     _view: MemoryView | None = None
     _selector: Selector | None = None
     _selected: dict[str, list[SelectedTest]] = field(default_factory=dict)
@@ -189,6 +190,23 @@ class Index:
                 if e.type == EdgeType.ROUTES_TO:
                     ix.routes[e.target_id].append(ix.nodes[e.source_id])
         return ix
+
+    def made_on(self, name: str) -> dict[str, dict[int, set[str]]]:
+        """Of the calls of a name in Rust that lead to no definition, by file and line, the types that they are made on (`rust_unplaced.MadeOn`)."""
+        if name not in self._made_on:
+            self._made_on[name] = {}
+            for n in self.nodes.values():
+                if n.kind == NodeKind.FILE and (types := ((n.metadata or {}).get("made_on") or {}).get(name)):
+                    there = self._made_on[name][n.file_path] = defaultdict(set)
+                    for each, lines in types.items():
+                        for line in lines:
+                            there[line].add(each)
+        return self._made_on[name]
+
+    @cached_property
+    def defined_in(self) -> dict[str, str]:
+        """A definition -> the type, or the file, that has it."""
+        return {e.target_id: e.source_id for e in self.snap.graph.get_edges(EdgeType.DEFINES)}
 
     @cached_property
     def names(self) -> Names:
@@ -780,9 +798,26 @@ def _gives_by_a_field(ctx: Context, class_id: str, gone: Node, of: str) -> bool:
     return was[1] == does_it[1] and (was[0] ^ does_it[0]) <= _NOTHING_TO_A_CALLER and not narrower & _REACHED_BY
 
 
+def _is_derived_now(ctx: Context, bn: Node) -> bool:
+    """`impl Default for Hint` of Rust became `#[derive(Default)]`, which gives the same methods. Not for a type with parameters: what a derive writes
+    for `Pair<T>` asks the trait of `T` too (Rust Reference, derive), so a call on a `Pair<Cart>` can have lost it."""
+    of = bn.metadata or {}
+    owner = ctx.bix.defined_in.get(bn.id, "")
+    now = ctx.hix.nodes.get(ctx.moved.get(owner) or ctx.renamed.get(owner) or owner)
+    if not bn.file_path.endswith(".rs") or "trait" not in of or "<" in of["trait"] or now is None:
+        return False
+    parameters = re.search(rf"\b{re.escape(now.name)}\s*<([^({{;]*)", now.source or "")
+    if parameters is not None and any(not re.match(r"\s*(?:'|const\b|>|$)", one) for one in parameters[1].split(",")):
+        return False
+    derived = [name for each in now.decorators or () if (m := re.match(r"derive\s*\((.*)\)", each, re.DOTALL)) for name in m[1].split(",")]
+    return of["trait"].rpartition(".")[2] in {name.rpartition("::")[2].strip() for name in derived}
+
+
 def _inherited_in_head(ctx: Context, bn: Node) -> bool:
     if bn.kind != NodeKind.METHOD:
         return False
+    if _is_derived_now(ctx, bn):
+        return True
     cid = class_id_of(bn)
     if cid is None or cid not in ctx.hix.symbols:
         return False
@@ -1219,7 +1254,7 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if path in ctx.diff.by_old():  # in a file that nobody touched each line means what it meant
             left = set(_uses_now(ctx, bn, hpath, "", "\n".join(ctx.base.lines(path))))
             there = [i for i in there if i in left]
-        known = {ctx.diff.map_line(path, line)[1] for line in _of_another_definition(ctx, bn, path)}
+        known = {ctx.diff.map_line(path, line)[1] for line in _of_another_definition(ctx, bn, path)} | _made_on_another(ctx, bn, path, hpath)
         for i in there:
             if (hpath, i) in seen or i in known:
                 continue
@@ -1249,6 +1284,35 @@ def _of_another_definition(ctx: Context, bn: Node, path: str) -> set[int]:
     at = {place[0] for e in links for place in places_of(e.metadata)}
     at |= {_base_ref_line(ctx, e, bn.name) for e in links if e.type == EdgeType.IMPORTS and not places_of(e.metadata)}  # the import line
     return {line for line in at if line is not None and len(_word(bn.name).findall(ctx.base.line(path, line))) == 1}
+
+
+def _made_on_another(ctx: Context, bn: Node, path: str, now: str) -> set[int]:
+    """The lines of a file of Rust, *path* in the base and *now* in the head, that call the name of *bn*, a method that is gone, on a type which
+    the one that lost it has no part in, and which was called so before: on that line, or for a new line on any. They never were calls of *bn*."""
+    parent = ctx.bix.nodes.get(ctx.bix.defined_in.get(bn.id, ""))
+    of = bn.metadata or {}
+    if not now.endswith(".rs") or parent is None or parent.kind not in (NodeKind.CLASS, NodeKind.ENUM) or of.get("associated"):
+        return set()  # of a trait, or of a type that nobody knows: which calls can mean it, their types do not say
+    if parent.name != str(of.get("owner")).split("<", 1)[0].rpartition(".")[2]:
+        return set()  # an alias, which can be another type under another `cfg`
+    calls, had = ctx.hix.made_on(bn.name).get(now, {}), ctx.bix.made_on(bn.name)
+    before = {ctx.diff.map_line(path, line)[1]: types for line, types in had.get(path, {}).items()}
+    return {
+        line
+        for line, types in calls.items()
+        if not any(_has_a_part_in(parent.name, each, by_a_trait="trait" in of) for each in types)
+        and len(_word(bn.name).findall(text := ctx.head.line(now, line))) == len(re.findall(rf"\.\s*{re.escape(bn.name)}\b", text))  # and no `Cart::len`
+        and (types == before.get(line) or (ctx.in_diff(now, line) and any(types in there.values() for there in had.values())))
+    }
+
+
+def _has_a_part_in(owner: str, written: str, *, by_a_trait: bool) -> bool:
+    """Whether a call on `Rc<shop::Cart>/shop::Cart` can lead to a method of ``owner``: where it is that type or derefs to it, and for a method of a
+    trait also where it is among the arguments, for a `Vec<Cart>` has a `clone` if a `Cart` has one. ``?`` can be each type."""
+    if not by_a_trait:
+        while (outer := re.sub(r"<[^<>]*>", "", written)) != written:
+            written = outer
+    return bool({owner, "?"} & set(re.findall(r"\w+|\?", written)))
 
 
 def _left_inside(ctx: Context, bn: Node, around: str, seen: set[tuple[str, int]]) -> list[Evidence]:

@@ -169,6 +169,11 @@ class Use:
         return self.module.lets_see(self.scope if self.scope is not None else self.module.path, requester)
 
 
+def said_twice(given: Iterable[tuple[Module, str | None] | None]) -> bool:
+    """Whether what several `cfg`s give is not one type by its text and the module that this is read in."""
+    return len({(id(one[0]), one[1]) if one is not None else None for one in given}) > 1
+
+
 Borrows = tuple[bool, ...]
 
 
@@ -192,6 +197,7 @@ class Item:
     fields: dict[str, str] = field(default_factory=dict)  # structs: field (or tuple index) -> type text
     supertraits: list[str] = field(default_factory=list)  # traits: bound texts after `trait T:`
     deref: tuple[Module, str] | None = None  # types with `impl Deref`: (impl module, Target type text)
+    either: set[str] = field(default_factory=set)  # types: the fields, the `type X = ..` of impls, and "*" for the `Deref`, that are two types
     alias_of: str | None = None  # type aliases: the aliased type text
     self_text: str | None = None  # impl members: the impl's self type text (``Foo<U>``)
     variants: dict[str, dict[str, str]] = field(default_factory=dict)  # enums: variant -> field (or index) -> type
@@ -423,6 +429,7 @@ class _RepoState:
     macro_attributes: dict[str, list[MacroAttribute]] = field(default_factory=lambda: defaultdict(list))  # by file
     macro_defs: list[tuple[str, int]] = field(default_factory=list)  # (macro node id, start byte): bodies walked in L3
     item_macros: dict[tuple[str, int], tuple[str, Module, bool]] = field(default_factory=dict)  # macro call in no function -> file, module, is a test
+    in_item_macros: set[str] = field(default_factory=set)  # their words, `deref_to!(Id, Cart)`, and those of a macro with `Deref` in it: an impl
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -797,7 +804,8 @@ class RustPlugin(BaseLanguagePlugin):
                 item.ext_key = name
         for block, self_path, self_name, trait_path, name, target in st.assoc_links:
             for owner in type_items(block, self_path, self_name.split("<", 1)[0].rsplit(".", 1)[-1]):
-                owner.assoc.setdefault(name, (block.module, target))
+                if said_twice((owner.assoc.setdefault(name, (block.module, target)), (block.module, target))):
+                    owner.either.add(name)  # under another `cfg`, or by another trait
                 # Rust Reference, await expressions. Future has a blanket IntoFuture impl with the same Output.
                 if name == "Output" and trait_path:
                     res.ask_for(*block.asker)
@@ -810,6 +818,8 @@ class RustPlugin(BaseLanguagePlugin):
             for owner in type_items(block, self_path, self_name):
                 if owner.deref is None:
                     owner.deref = (block.module, target)
+                elif said_twice((owner.deref, (block.module, target))):
+                    owner.either.add("*")
         for block, self_path, trait_path, borrowed in st.impls:
             res.ask_for(*block.asker)
             t = res.resolve(block.module, trait_path) if trait_path else None
@@ -1926,6 +1936,8 @@ class _Emitter:
             node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
                              parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
             self.st.macro_defs.append((node.id, child.start_byte))
+            if "Deref" in (written := self.t(child)):
+                self.st.in_item_macros.update(re.findall(r"\w+", written))
             if in_fn:
                 self._declare(parent_id, item, child)
                 item.behind = child.end_byte
@@ -2011,6 +2023,7 @@ class _Emitter:
             return None
         test = is_test or _any(_CFG_TEST.fullmatch, self._cfgs(self._leading(decl)[0], self._around(decl)))
         self.st.item_macros[self.rf.path, inv.start_byte] = (self.fnode.id, module, test)
+        self.st.in_item_macros.update(re.findall(r"\w+", self.t(inv)))
         return inv
 
     def _generated_signature(self, inv, module: Module | None):
@@ -2269,6 +2282,8 @@ class _Emitter:
                 key = self.t(name)
             else:
                 continue
+            if fields.get(key, self.t(ty)) != self.t(ty):
+                item.either.add(inside + key)
             fields[key] = self.t(ty)
             node_id = field_id(item.node_id, inside + key)
             if self.graph.get_node(node_id) is None:  # another build's twin of the field keeps the first one's place
