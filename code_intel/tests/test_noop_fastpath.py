@@ -17,6 +17,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.freshness import current, refresh
 from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.made_here import MadeHere, digests_of
 from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
 from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo
@@ -157,6 +158,7 @@ def test_a_graph_whose_manifest_has_no_format_rebuilds_in_full(built) -> None:
     data = json.loads(manifest.read_text())
     del data["graph_format"]
     manifest.write_text(json.dumps(data))
+    MadeHere(repo.path).note_build(graph_dir(db).name, digests_of(graph_dir(db)))  # else it is refused before its format is looked at
     repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
     repo.commit("add discount")
     assert "The stored graph has no recorded format -- falling back to full build" in _assert_rebuilds(repo, db)
