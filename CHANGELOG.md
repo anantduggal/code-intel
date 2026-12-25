@@ -1728,6 +1728,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of functions that move to another file share one review.** 38 cases are projects of one repository now, each
+  with names of its own. Nothing changes in how code-intel behaves.
 - The tests of async contracts and of swallowed exceptions judge their many small cases in one review, each in a package of
   its own: 24 tests in place of 70, with the same faults caught.
 - Releases use the GitHub Tests workflow on the combined commit. The separate macOS suite runs nightly and on demand.
