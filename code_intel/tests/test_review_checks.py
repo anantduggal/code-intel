@@ -3117,6 +3117,48 @@ def test_a_variable_that_is_named_like_a_removed_method_is_no_use_of_it(git_repo
     assert told == [[], [(f"{folder}/states.{language}", last)]]
 
 
+CARD = "function Card(n: number) {\n  return n\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("now", "stays"),
+    [
+        ("const Card = observer((n: number) => n)\n\nexport default Card\n", True),
+        (CARD.replace("Card", "Tile") + "\nexport default Tile\n", True),
+        ("export default (n: number) => n\n", True),
+        ("export { default } from './other'\n", True),
+        ("export const all = []\n", False),
+        ("const Card = { a: 1 }\n\nexport default Card\n", False),
+        ("export const all = []\n\nexport default Card\n", False),
+    ],
+    ids=["wrapped", "renamed", "without a name", "from another file", "gone", "an object", "its line alone"],
+)
+def test_who_imports_the_default_of_a_file_has_what_is_the_default_there_now(git_repo, now, stays):
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    repo.write("src/card.ts", f"{CARD}\nexport default Card\n")
+    repo.write("src/other.ts", "export default function (n: number) {\n  return n\n}\n")
+    repo.write("src/use.ts", "import Card from './card'\nexport const one = Card(1)\n")
+    repo.commit("start")
+    repo.write("src/card.ts", now)
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert {e.line for f in findings for e in f.evidence} == (set() if stays else {1, 2})
+
+
+def test_the_default_of_a_file_says_nothing_of_another_function_that_it_lost(git_repo):
+    """``helper`` was never the default, and ``Page(helper(1))`` breaks."""
+    repo = git_repo("shop")
+    repo.write("tsconfig.json", "{}\n")
+    page = "export default function Page(n: number) {\n  return n\n}\n"
+    repo.write("src/page.ts", f"{page}export function helper(n: number) {{\n  return n\n}}\n")
+    use = "import Page from './page'\nexport async function run() {\n  const { helper } = await import('./page')\n  return Page(helper(1))\n}\n"
+    repo.write("src/use.ts", use)
+    repo.commit("start")
+    repo.write("src/page.ts", page)
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert 4 in {e.line for f in findings for e in f.evidence}
+
+
 SCAN = (
     "class Scanner:\n    def ignored(self, root):\n        return set()\n\n    def untracked(self, root):\n        return []\n\n\nscanner = Scanner()\n"
 )

@@ -356,8 +356,10 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     home = head.moved.get(gone.file_path, gone.file_path)
     if suffix(with_ending(home, (gone.metadata or {}).get(LANGUAGE))) in head.ts.extensions:
         had_it = head.had_by_an_export.get(gone.name, frozenset()) if gone.id in head.gone else frozenset[str]()
+        as_default = head.ts.was_the_default(gone, head.side.before(gone.file_path) or "")
         return sorted(
-            (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it)), key=lambda u: (u.path, u.line)
+            (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it, as_default=as_default)),
+            key=lambda u: (u.path, u.line),
         )
     if not is_python(gone):
         return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(as_lines(head.text(p)), gone.name, python=False)]
