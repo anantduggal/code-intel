@@ -3,6 +3,7 @@ that nobody has to run one."""
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualifi
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.users import users_of
+from code_intel.models import is_unnamed
 from code_intel.skills.grammar import under_a_decorator
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
@@ -130,7 +132,7 @@ class Open(NamedTuple):
         str, list[Place]
     ]  # the lines with a link that hand one that can be run on as a value: who runs it there need not name it
     too_many: list[str]  # the names that were not looked at
-    unknown: bool  # that cannot be all: a file that names one is not in the graph, or one has no name that a search can find (a route)
+    unknown: bool  # that cannot be all: a file that names one is not in the graph, or one has a name that no search can find (a route)
 
 
 def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphStore, most: int) -> Open:
@@ -138,10 +140,12 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     are read once for all."""
     ids = list(ids)
     of_name: dict[str, list[str]] = {}
-    nodes = {i: node for i in ids if (node := adapter.find_node(i)) and is_a_name(str(node[1]))}
+    all_nodes = {i: adapter.find_node(i) for i in ids}
+    nodes = {i: node for i, node in all_nodes.items() if node and is_a_name(str(node[1]))}
     for i, node in nodes.items():
         of_name.setdefault(node[1], []).append(i)
-    found, beside, too_many, unknown = dict[str, list[Place]](), dict[str, list[Place]](), list[str](), len(nodes) < len(ids)
+    found, beside, too_many = dict[str, list[Place]](), dict[str, list[Place]](), list[str]()
+    unknown = any(not node or (i not in nodes and not _is_asked_by_nobody(i, str(node[1]))) for i, node in all_nodes.items())
     texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, most)
     as_a_value, names = (
         dict[str, dict[str, Any]](),
@@ -175,6 +179,12 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in _CAN_BE_RUN}, source, store):
         handed_on.setdefault(nodes[i][1], set()).add(place)
     return Open(found, beside, {name: sorted(places) for name, places in handed_on.items()}, too_many, unknown)
+
+
+def _is_asked_by_nobody(node_id: str, name: str) -> bool:
+    """Whether no other line can mean it: ``socket.on("close", () => ...)`` hands on a function without a name, once. A route is asked for by
+    its path, ``app.get("/orders", (req) => ...)``."""
+    return is_unnamed(node_id, name) and re.search(r"""\(["'`]/""", name) is None
 
 
 def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
@@ -214,7 +224,7 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
     moved = _take_moved(running, others, text, code, source) if source is not None and text.name else []
     start = target[4] if len(target) > 4 and isinstance(target[4], int) else None
     inside = "" if not members else ", all that is in it included" if node_id.endswith(":File") else ", its methods included"
-    is_field, ref = _is_field(node_id), format_symbol_ref(qualified_name_of(node_id), node_id.split(":")[0], start)
+    is_field, ref = _is_field(node_id), format_symbol_ref(qualified_name_of(node_id, str(target[1])), node_id.split(":")[0], start)
     if is_field:
         lines = [f"## Field {ref}: {_how_many(running, 'WRITES', 'set')}, {_how_many(running, 'READS', 'read')}\n"]
     else:

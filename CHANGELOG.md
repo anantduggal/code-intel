@@ -92,6 +92,12 @@
   build again.
 
 ### Added
+- **Rust: a call of a project's own trait on another crate's value has a possible link.** With `use crate::RequestPartsExt;` the call
+  `request.into_parts().0.extract()` had none, for nobody here can say what type `into_parts()` gives. Where one trait in scope has the
+  method and no type of the project has one of that name, the call may be it.
+- **A TypeScript function that is written in the call that gets it is a symbol:** `app.get("/x", (c) => load(c))`, `socket.on("done", () => …)`.
+  `callers` and `impact` name the route or the event, where they named the function around it or the file. Only where the call says a text, a
+  path or an event; in a test file the calls stay the file's. Existing graphs are rebuilt once.
 - `docs/benchmarks.md` shows Go, Rust and TypeScript projects beside the Python ones: how many of a project's calls have a link to the
   definition that the language's own compiler names, and how many links it contradicts or cannot judge (`eval/doc_numbers.py --calls`).
   Every number is measured anew, by judges that now ask at the place of the call and read calls inside Rust macros, and 1.000 stands only
@@ -339,6 +345,22 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A route whose function is written in place has a handler:** `app.get("/items", (req, res) => …)`, the usual way in Express, Hono and
+  Fastify. `callers`, `impact` and `trace` of it show the frontend that calls it.
+- A Rust name that an answer prints with a mark behind it, `cart::size#2` (one more of that name in a file) or `cart::err!` (a
+  macro), can be asked for again, in the terminal and over MCP.
+- **Python: a call on what a `with` statement gives is linked.** After `with client.stream("GET", url) as response:`, where `stream` is a
+  `@contextmanager`, `response.read()` had no link. The name is now what entering the value gives: what `__enter__` or `__aenter__` returns, what a
+  `@contextmanager` yields, or the `T` of a declared `ContextManager[T]`. **Fewer wrong links:** where `__enter__` returns an object of another class,
+  the calls went to the class of the manager.
+- **A TypeScript or JavaScript file that begins with a blank line no longer ends the build.** With one letter that is not ASCII behind it,
+  `const é = 1`, a call in such a file stopped the build of the whole project with "list index out of range", or was shown at a wrong column.
+  Without such a letter, the text of a method in an interface, and of a field that holds a function, was cut too late by as many letters, and an
+  `import()` of a path that is put together did not count as one that takes every export.
+  Existing graphs are rebuilt once.
+- **`diff-impact` and `code-intel review` take an import of a library for a use of your own file with the same name.** Your own `StrEnum` in `app/utils/enum.py`
+  goes, and `from enum import StrEnum` elsewhere was called broken; so was `from redis import Redis` in `app/cache.py`, beside an `app/redis.py`. Both ask now
+  where Python looks: its own library, the folders that the settings install, and the folder of the program that is started.
 - **A Rust symbol is found by its path, by the server's tools as by the terminal.** `callers` with `Price::rate`, as rustc and the docs write it, said
   "No symbol named" to an agent. `Price::rated` of `impl Rated for Price`, a method that only the trait writes, `Bag::<u8>::open`, `Price::new()` and
   `crate::cart::total` were found by neither.

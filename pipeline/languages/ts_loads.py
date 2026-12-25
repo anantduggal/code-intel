@@ -115,8 +115,7 @@ class Loads:
         path = unwrap_expression(path)
         if path.type in ("string", "template_string") and not any(c.type == "template_substitution" for c in path.named_children):
             return
-        root = walker.m.tree.root_node
-        takes = WHOLE if loads_a_whole(call, is_require, root, root.text or b"") else DEFAULT
+        takes = WHOLE if loads_a_whole(call, is_require, walker.m.tree.root_node, walker.m.source) else DEFAULT
         named = [] if is_require else [_text(taken) for taken in taken_from(call, is_require)]
         if takes == DEFAULT and named and DEFAULT not in named:
             return  # ``const { setup } = await import(path)``: the names that a file reads speak for these

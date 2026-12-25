@@ -315,6 +315,32 @@ def test_impact_is_whole_only_where_every_line_of_code_is_explained(
     assert json.loads(_printed(repo.path, "impact", asked[0], "--json"))["whole"]
 
 
+def test_a_route_and_an_event_are_named_as_they_are_written(tmp_path: Path) -> None:
+    """Their functions have no name, and their ids only a turn, ``app.get#1``."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", '{"name": "shop", "dependencies": {"express": "4"}}\n')
+    repo.write("store.ts", "export function load(id: string) {\n  return id\n}\nexport function close() {\n  return 1\n}\n")
+    repo.write(
+        "routes.ts",
+        "import { close, load } from './store'\n\nexport function routes(app: any) {\n  app.get('/orders/:id', (req: any) => load(req.id))\n"
+        "  app.on('end', () => close())\n  app.route('/box').get(() => load('box'))\n}\n"
+        "\ndeclare const app: any\napp.put('/parcels', (req: any) => load(req.id))\n",
+    )
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    routes = ("app.get('/orders/:id')", "app.route('/box').get()")
+    for tool in ("callers", "impact"):
+        for said in (_told(repo.path, "load", tool), _printed(repo.path, tool, "load")):
+            assert all(name in said for name in routes) and "#1" not in said
+        assert "app.on('end')" in _told(repo.path, "close", tool)
+    assert "## app.put('/parcels')" in _printed(repo.path, "explain", "parcels")  # the others stand in ``routes`` and are shown with it
+    for name in routes:  # taken as a question, too
+        assert "`routes`:3" in _told(repo.path, name, "impact") and "routes.ts:3" in _printed(repo.path, "impact", name)
+    # no line can mean the function of an event; that of a route is asked for by its path, and nobody has looked for that
+    for name, is_whole in (("close", True), ("load", False)):
+        assert ("Whole" in _told(repo.path, name, "impact")) is ("Whole" in _printed(repo.path, "impact", name)) is is_whole
+
+
 def test_who_only_may_use_it_is_in_a_whole_answer_and_counted(tmp_path: Path) -> None:
     """Nobody can say what ``thing`` is, and the only class with a price is this one: it is in the list, so nobody is missing."""
     repo = Repo(tmp_path / "repo")

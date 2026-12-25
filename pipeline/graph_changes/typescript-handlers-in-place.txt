@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, outside of tests, a function that is written in the call that gets it, as the handler of a route, is a symbol
+with calls of its own, and what hands it on references it.

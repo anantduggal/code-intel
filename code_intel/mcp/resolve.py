@@ -23,6 +23,8 @@ _SHOWN_GROUP = re.compile(r"^`*(?P<name>.+?)`* \((?P<kind>Community|Process)(?:,
 
 #: ``()`` or ``(id)`` behind a path that is typed as a call.
 _CALLED = re.compile(r"\([^()]*\)$")
+#: What a qualified name can have behind the name of the symbol: ``new#2``, one more of that name in the file, and ``err!``, a macro.
+_MARKED = re.compile(r"(?:#\d+|!)$")
 #: Where a path in Rust begins that begins at no name (reference, Path qualifiers).
 _FROM_HERE = frozenset({"", "crate", "self", "super"})
 #: A part of a path: a name, or ``<Price as Rated>``, a type seen as a trait.
@@ -177,11 +179,12 @@ def by_path(q: str, adapter: Any) -> list[str]:
     """The definitions that a path means: ``cart::Price::rate``, as the code writes it or with dots; its first names may be left out. As Rust
     looks a method up (reference, Paths): the type's own, else those of the traits that it implements, else what these traits write
     themselves. The type arguments in a path and the brackets of a call say nothing of which one is meant."""
-    q = q if "::" in q else q.replace(".", "::")
+    q = q.replace(".", "::")
     if "::" not in q:
         return []
-    called = _named(q.rpartition("::")[2], adapter, None)
-    if written := [i for i in called if f"::{_qualified(i, adapter)}".endswith(f"::{q}")]:
+    last = q.rpartition("::")[2]
+    called = {i for name in {last, _MARKED.sub("", last)} for i in _named(name, adapter, None)}
+    if written := [i for i in sorted(called) if f"::{_qualified(i, adapter)}".endswith(f"::{q}")]:
         return written
     parts = _parts(_CALLED.sub("", q))
     whole = parts[0] == "crate"  # then all of it is there but the name of the crate

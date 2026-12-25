@@ -191,6 +191,7 @@ class ClassInfo:
 class Module:
     path: str
     tree: Any
+    source: bytes  # what the tree is of; the text of its root begins at the first word only, and every place counts from here
     typed: bool = True  # TypeScript, not JavaScript
     code: Code | None = None  # of a component file, whose tree is of the code in it
     imports: dict[str, tuple[str, str]] = field(default_factory=dict)  # local -> (specifier, name | default | *)
@@ -206,6 +207,7 @@ class Module:
     returns: dict[str, Any] = field(default_factory=dict)  # top-level function name -> return annotation
     nested: dict[tuple[int | None, str], str] = field(default_factory=dict)  # (line, name) inside a function -> node id
     members: dict[tuple[int | None, str], str | None] = field(default_factory=dict)  # the same for a returned object's functions
+    handed: dict[tuple[int | None, int], str] = field(default_factory=dict)  # (line, column) of a function that a call gets -> node id
     component: str = ""  # the symbol of a component file
     methods: dict[str, dict[str, str]] = field(default_factory=dict)  # qualified class name -> its methods' node ids
     functions: dict[str, list[Any]] = field(default_factory=dict)  # top-level function -> its definitions and overloads
@@ -289,7 +291,7 @@ class TsCallTracer:
             except OSError:
                 return None
             parsed = parse_file(path, source)
-        m = Module(path=path, tree=parsed.tree, typed=parsed.typed, code=parsed.code)
+        m = Module(path=path, tree=parsed.tree, source=parsed.source, typed=parsed.typed, code=parsed.code)
         self._index(m)
         self.modules[path] = m
         return m
@@ -309,6 +311,8 @@ class TsCallTracer:
             elif (n.metadata or {}).get("member"):
                 at = (n.start_line, n.name)
                 m.members[at] = None if at in m.members else n.id  # two on one line: which is which is not known
+            elif (n.metadata or {}).get("handed") is not None:
+                m.handed[n.start_line, n.metadata["handed"]] = n.id
             elif (n.metadata or {}).get("nested_in"):
                 m.nested[n.start_line, n.name] = n.id
             elif (n.metadata or {}).get("whole_file"):
@@ -1401,7 +1405,6 @@ class TsCallTracer:
             m = self.module(path) if files is None or path in files else None
             if m is None:
                 continue
-            source = b""
             for info in m.classes.values():
                 owner_id = m.decls.get(info.name) if info.shape else info.node_id
                 owner = self.graph.get_node(owner_id) if owner_id and info.typed else None
@@ -1410,8 +1413,7 @@ class TsCallTracer:
                 for name, member in info.typed.items():
                     if name in info.methods or self.typed_signatures(info, name) is None:
                         continue
-                    source = source or m.tree.root_node.text  # each time a copy of it
-                    node = declared_method(member, source, owner)
+                    node = declared_method(member, m.source, owner)
                     self.graph.add_node(node)
                     self.graph.remove_nodes({f"{node.id.rsplit(':', 1)[0]}:{NodeKind.FIELD}"})  # one symbol for it: it is no value
                     self.graph.add_edge(Edge(source_id=owner.id, target_id=node.id, type=EdgeType.DEFINES))
@@ -1979,11 +1981,11 @@ class _Walker:
         self.edges: list[Edge] = []
         self.names: list[str | None] = []  # constants whose name the current call uses for the function they hold
         self.possible: list[tuple[_Place, str, str]] = []  # (where, caller, target) where only the compiler can choose
-        source = (m.tree.root_node.text or b"") if m.code is None else m.code.file
+        source = m.source if m.code is None else m.code.file
         self.lines = None if source.isascii() else source.split(b"\n")
         spans = []
         for n in tracer.nodes_by_file.get(m.path, ()):
-            if n.kind in _SPAN_KINDS and n.start_line:
+            if n.kind in _SPAN_KINDS and n.start_line and (n.metadata or {}).get("handed") is None:  # that one is found by its place
                 spans.append((n.start_line, n.end_line or n.start_line, n.id))
         self.spans = spans
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
@@ -2593,7 +2595,9 @@ class _Walker:
                 self.walk(c, depth + 1)
 
     def symbol_of(self, function: Any) -> str | None:
-        """The graph node of a named function: a declaration, a method, or the variable or field that holds it."""
+        """The graph node of a function: a declaration, a method, the variable or field that holds it, or the call that gets it."""
+        if function.parent is not None and function.parent.type == "arguments":
+            return self.m.handed.get((function.start_point.row + 1, function.start_point.column))
         named = function
         while named is not None and named.type in _UNNAMED:
             named = named.parent
@@ -2607,6 +2611,9 @@ class _Walker:
     def function(self, node: Any, depth: int) -> None:
         holder = self.symbol_of(node)
         if holder is not None:
+            in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
+            if in_a_symbol and node.parent.type == "arguments":  # ``app.get("/x", (c) => ...)`` in a function: that hands it on
+                self.hand_on(node, holder)
             self.holders.append(holder)
         try:
             self._function(node, depth)

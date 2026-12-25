@@ -118,7 +118,7 @@ def _via(row: dict[str, Any]) -> str:
         path, _, _ = on["id"].partition(":")
         line = f":{on['start_line']}" if on.get("start_line") is not None else ""
         at = format_places([place[:2] for place in places])
-        ways.append(f"`{qualified_name_of(on['id'])}` [{path}{line}]{f' at {at}' if at else ''}")
+        ways.append(f"`{qualified_name_of(on['id'], on.get('name', ''))}` [{path}{line}]{f' at {at}' if at else ''}")
     left = len(row.get("next", ())) - len(ways)
     return f" via {', '.join(ways)}{f' and {left} more' if left > 0 else ''}" if ways else ""
 

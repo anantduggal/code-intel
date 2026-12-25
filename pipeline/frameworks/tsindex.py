@@ -13,6 +13,7 @@ from pipeline.frameworks import tsast
 from pipeline.frameworks.context import FrameworkCtx
 
 LANG = "typescript"
+_IN_PLACE = ("arrow_function", "function_expression", "generator_function")
 
 
 class TsIndex:
@@ -123,9 +124,13 @@ class TsIndex:
         return self.ctx.symbol(file_path, local)
 
     def handler(self, file_path: str, expr: Any) -> Node | None:
-        """The graph symbol a handler expression names; ``None`` for an inline function or anything unresolved."""
+        """The graph symbol a handler expression names, or the function written in its place; ``None`` for anything unresolved."""
+        expr = tsast.unwrap(expr)
         if expr is None:
             return None
+        if expr.type in _IN_PLACE:
+            row, column = expr.start_point
+            return self.ctx.by_place.get((file_path, row + 1, column))
         if expr.type == "identifier":
             name = tsast.txt(expr)
             node = self.symbol(file_path, name)
@@ -162,6 +167,18 @@ class TsIndex:
         if call is not None and len(call.args) == 1:
             return self.handler(file_path, call.args[0])
         return None
+
+    @staticmethod
+    def is_sure(expr: Any) -> bool:
+        """Whether the function that ``handler`` finds is the handler. One that is written in its place and handed to another function
+        may be: ``asyncHandler(async (req, res) => …)``, or give it options: ``createHandler(() => ({ db }))``."""
+        call = tsast.as_call(tsast.unwrap(expr))
+        while call is not None and len(call.args) == 1:
+            given = tsast.unwrap(call.args[0])
+            if given is not None and given.type in _IN_PLACE:
+                return False
+            call = tsast.as_call(given)
+        return True
 
 
 def ts_index(ctx: FrameworkCtx) -> TsIndex:

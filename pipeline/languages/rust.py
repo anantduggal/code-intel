@@ -172,6 +172,7 @@ class Item:
     impl_trait: Item | None = None
     blanket_members: dict[str, Item] | None = None  # methods from the same impl of a trait for a type parameter
     await_output: tuple[Module, str] | None = None
+    for_outside: bool = False  # traits: one of its impls is for a type of another crate or for a type parameter
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     scope: tuple[str, ...] | None = None  # not `pub`: the module that sees it, with all below, relative to the crate root
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
@@ -667,11 +668,13 @@ class RustPlugin(BaseLanguagePlugin):
             if owner is not None and owner.deref is None:
                 owner.deref = (module, target)
         for module, self_path, trait_path in st.impls:
-            if not self_path or not trait_path:
+            t = res.resolve(module, trait_path) if trait_path else None
+            if t is None or t[0] != "item" or t[1].kind != "trait":
                 continue
-            owner = type_item(module, self_path, self_path[-1])
-            t = res.resolve(module, trait_path)
-            if owner is not None and t is not None and t[0] == "item" and t[1].kind == "trait" and t[1] not in owner.traits:
+            owner = type_item(module, self_path, self_path[-1]) if self_path else None
+            if owner is None:
+                t[1].for_outside = True
+            elif t[1] not in owner.traits:
                 owner.traits.append(t[1])
         self._heritage(graph, st, res, type_item)
 
