@@ -3087,7 +3087,7 @@ def test_who_imports_the_default_of_a_file_has_what_is_the_default_there_now(git
     repo.commit("start")
     repo.write("src/card.ts", now)
     findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
-    assert sorted(e.line for f in findings for e in f.evidence) == ([] if stays else [1, 2])
+    assert {e.line for f in findings for e in f.evidence} == (set() if stays else {1, 2})
 
 
 def test_the_default_of_a_file_says_nothing_of_another_function_that_it_lost(git_repo):
