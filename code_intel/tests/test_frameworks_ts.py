@@ -9,7 +9,6 @@ from __future__ import annotations
 import subprocess
 import textwrap
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -22,7 +21,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
 from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.context import FrameworkCtx
-from pipeline.frameworks.ts_express import ExpressPlugin
+from pipeline.frameworks.ts_express import ExpressPlugin, _FileScan
 from pipeline.frameworks.tsindex import TsIndex
 
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
@@ -369,13 +368,13 @@ def test_nest_enum_paths_prefix_exclusions_and_unreadable_paths(tmp_path: Path) 
 
 def test_a_build_looks_for_express_routes_in_a_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     looked: list[str] = []
-    scan = ExpressPlugin._scan
+    read = ExpressPlugin._read
 
-    def noted(self: ExpressPlugin, ctx: FrameworkCtx, fp: str, *args: Any, **more: Any) -> object:
+    def noted(self: ExpressPlugin, ctx: FrameworkCtx, scans: dict[str, _FileScan], fp: str) -> None:
         looked.append(fp)
-        return scan(self, ctx, fp, *args, **more)
+        read(self, ctx, scans, fp)
 
-    monkeypatch.setattr(ExpressPlugin, "_scan", noted)
+    monkeypatch.setattr(ExpressPlugin, "_read", noted)
     app = """
         import express from "express";
         function guard(req, res, next) { next(); }
