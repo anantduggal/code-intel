@@ -53,14 +53,28 @@ def _emit_json(data: Any) -> None:
 
 
 def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> str:
+    """The one symbol that a command is about."""
+    res = _resolved_or_exit(adapter, symbol, pick, as_json)
+    if res.message:
+        click.echo(res.message.rstrip(), err=True)
+    return res.node_id
+
+
+def _with_its_field(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> tuple[str, list[str]]:
+    """The symbol, and the fields that the name means as well: `Price.rate` beside the method of that name."""
+    res = _resolved_or_exit(adapter, symbol, pick, as_json)
+    if res.message and not res.beside:
+        click.echo(res.message.rstrip(), err=True)
+    return res.node_id, res.beside
+
+
+def _resolved_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> Any:
     from code_intel.cli_graph.render import Out, render_candidates
     from code_intel.cli_graph.resolve import resolve
 
     res = resolve(adapter, symbol, pick=pick)
     if res.node_id:
-        if res.message:
-            click.echo(res.message.rstrip(), err=True)
-        return res.node_id
+        return res
     if as_json:
         _emit_json({"error": res.message, "candidates": res.candidates})
     elif res.candidates:
@@ -93,12 +107,14 @@ def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str
     from code_intel.cli_graph.render import Out, render_impact
 
     adapter = open_graph(db)
-    node_id = _resolve_or_exit(adapter, symbol, pick, as_json)
-    data = impact_data(adapter, node_id, depth=depth, source=_files_of(db, repo))
+    node_id, beside = _with_its_field(adapter, symbol, pick, as_json)
+    source = _files_of(db, repo)
+    data, *fields = [impact_data(adapter, each, depth=depth, source=source) for each in (node_id, *beside)]
     if as_json:
-        _emit_json(data)
+        _emit_json(data | ({"fields": fields} if fields else {}))
         return
-    render_impact(Out(), data, limit)
+    for each in (data, *fields):
+        render_impact(Out(), each, limit)
 
 
 @click.command()
@@ -114,16 +130,19 @@ def callers(symbol: str, limit: int, pick: int | None, db: str, repo: str, as_js
     from code_intel.mcp.tools.callers import beside_the_users
 
     adapter = open_graph(db)
-    node_id = _resolve_or_exit(adapter, symbol, pick, as_json)
-    data = callers_data(adapter, node_id)
-    shown = {(row["file_path"], line) for row in (*data["callers"], *data["references"]) for line, *_ in row["called_at"]}
+    node_id, beside = _with_its_field(adapter, symbol, pick, as_json)
+    data, fields = callers_data(adapter, node_id), [callers_data(adapter, field) for field in beside]
+    users = [row for each in (data, *fields) for row in (*each["callers"], *each["references"])]
+    shown = {(row["file_path"], line) for row in users for line, *_ in row["called_at"]}
     data["lines_without_a_link"], told = beside_the_users(node_id, shown, adapter, _files_of(db, repo))
     if as_json:
-        _emit_json(data)
+        _emit_json(data | ({"fields": fields} if fields else {}))
         return
     out = Out()
     render_callers(out, data, limit)
     out.line("\n".join(told).strip("\n"))
+    for field in fields:
+        render_callers(out, field, limit)
 
 
 @click.command()

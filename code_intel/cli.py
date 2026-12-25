@@ -280,10 +280,25 @@ def build(
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+        # Before the graph reads them, and only by a person's own command: not in CI, not by a question, nor by a command that builds at its end.
+        if not for_a_question and os.environ.get("CI", "").lower() in ("", "0", "false") and click.get_current_context().parent is not None:
+            _renew_what_setup_wrote(repo_path, exclude, exclude_file, config)
         mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
                                         frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
+
+
+def _renew_what_setup_wrote(repo_path: Path, exclude: tuple[str, ...], exclude_file: Path | None, config: Path | None) -> None:
+    from code_intel.agent.setup import renew  # here: a question needs none of it
+    from code_intel.repo_config import ConfigError
+
+    try:
+        build_scan_context(repo_path, exclude, exclude_file, config)
+    except ConfigError:
+        return  # nothing is built, as the build says itself
+    for change in renew(repo_path):
+        click.echo(f"{change.line(repo_path)}  (from an earlier `code-intel setup`)")
 
 
 def _require_git_repo(repo_path: Path) -> WorktreeStatus | None:
@@ -420,6 +435,7 @@ def _build_into(
     except ConfigError as exc:
         _fail(str(exc))
     noted().scanner = scan.scanner
+    noted().root = repo_path if len(scan.config.repos) <= 1 else None
     if for_a_question or incremental:
         cannot_be_read = read_as_before(Path(db).parent, scan.scanner, mounts(scan, repo_path))
         for why in cannot_be_read.values() if not for_a_question else ():

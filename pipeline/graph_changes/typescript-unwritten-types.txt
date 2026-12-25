@@ -1,0 +1,5 @@
+In TypeScript and JavaScript, a function without a written return type gives the type of what its code returns, and this is what a method is
+called on; a list has the items written in it and put into it, and may have more in it where other JavaScript has it, too; the callback of a
+list, a map or a promise has the types of what it is handed, and gives what it returns; a function has the parameter types declared for the
+place it stands in; the written type of a pattern counts at the top of a file; a call in the default value of a loop's pattern is linked; a
+parameter declared as typeof a function can hold that one, or another like it.

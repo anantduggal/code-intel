@@ -69,8 +69,16 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _hook(
-    repo: Path, index: Path, content: str, pattern: str = "fail", tool: str = "Grep", raw: str | None = None, log: Path | None = None
+    repo: Path,
+    index: Path,
+    content: str,
+    pattern: str = "fail",
+    tool: str = "Grep",
+    raw: str | None = None,
+    log: Path | None = None,
+    wait_s: float = 300,
 ) -> str:
+    """What the hook says, as a program of its own. It waits for an update until that is done, however slow the machine is."""
     payload = (
         raw
         if raw is not None
@@ -87,12 +95,12 @@ def _hook(
     if log:
         env["CODE_INTEL_HOOK_LOG"] = str(log)
     p = subprocess.run(
-        [sys.executable, "-I", "-S", str(HOOK), "--index", str(index)],
+        [sys.executable, "-I", "-S", str(HOOK), "--index", str(index), "--wait", str(wait_s)],
         input=payload,
         capture_output=True,
         text=True,
         env=env,
-        timeout=30,
+        timeout=330,
         check=False,
     )
     assert p.returncode == 0, p.stderr
@@ -260,26 +268,28 @@ def test_hook_asks_for_no_update_when_nothing_changed(built: tuple[Repo, Path], 
 
 def test_no_grep_waits_for_a_language_whose_update_takes_long(built: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:
     repo, idx = built
-    cart = "package cart\n\nfunc total() int { return 1 }\n\nfunc order() int { return total() + tax() }\n"
-    repo.write("cart/cart.go", cart)
-    repo.write("cart/more.go", "package cart\n\nfunc more() int { return total() }\n\nfunc tax() int { return 2 }\n")
-    repo.write("cart/both.go", "package cart\n\nfunc both() int { return total() + tax() }\n")
-    repo.commit("go")
+    cart = "use crate::more::tax;\n\npub fn total() -> u32 { 1 }\n\npub fn order() -> u32 { total() + tax() }\n"
+    repo.write("Cargo.toml", '[package]\nname = "cart"\nversion = "0.1.0"\nedition = "2021"\n')
+    repo.write("src/lib.rs", "mod both;\nmod cart;\nmod more;\n")
+    repo.write("src/cart.rs", cart)
+    repo.write("src/more.rs", "use crate::cart::total;\n\npub fn more() -> u32 { total() }\n\npub fn tax() -> u32 { 2 }\n")
+    repo.write("src/both.rs", "use crate::{cart::total, more::tax};\n\npub fn both() -> u32 { total() + tax() }\n")
+    repo.commit("rust")
     db = repo.path / ".code-intel" / "graph.db"
     build(repo.path, db, incremental=False)
     build_index(db, repo.path)
-    hits = "cart/cart.go:5:func order\ncart/more.go:3:func more\n"
+    hits = "src/cart.rs:5:pub fn order\nsrc/more.rs:3:pub fn more\n"
     said = _hook(repo.path, idx, hits, pattern="total")
-    assert "5: def order" in said and "3: def more" in said and "cart/cart.go:total (Function, line 3)" in said
-    repo.write("cart/cart.go", "// Every line has moved.\n" + cart)
-    repo.write("cart/new.go", "package cart\n")
+    assert "5: def order" in said and "3: def more" in said and "src/cart.rs:total (Function, line 3)" in said
+    repo.write("src/cart.rs", "// Every line has moved.\n" + cart)
+    repo.write("src/new.rs", "// nothing yet\n")
     with monkeypatch.context() as nothing:
         nothing.setattr(gh, "_begin", lambda *_args: pytest.fail("nobody waits for this"))
         assert not gh.Index(str(idx), str(repo.path)).behind()
     said = _hook(repo.path, idx, hits, pattern="total")
-    assert "3: def more" in said and "5: " not in said and "cart/cart.go:" not in said  # what stands in its lines now is not known
+    assert "3: def more" in said and "5: " not in said and "src/cart.rs:" not in said  # what stands in its lines now is not known
     said = _hook(repo.path, idx, hits, pattern="tax")
-    assert "cart/more.go:tax (Function, line 5)" in said and "both (cart/both.go:3)" in said and "cart/cart.go:" not in said
+    assert "src/more.rs:tax (Function, line 5)" in said and "both (src/both.rs:3)" in said and "src/cart.rs:" not in said
     _edited(repo)
     assert "Choice.change (pkg/types.py:9)" in _hook(repo.path, idx, "")
     assert not gh.Index(str(idx), str(repo.path)).behind()
@@ -403,13 +413,11 @@ def test_a_grep_in_a_folder_beside_the_project(built: tuple[Repo, Path], tmp_pat
     assert "Choice.convert" in gh.annotate(grep, str(idx))[0]
 
 
-def test_hook_gives_up_in_time_and_the_next_grep_has_it(built: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hook_gives_up_in_time_and_the_next_grep_has_it(built: tuple[Repo, Path]) -> None:
     repo, idx = built
     _edited(repo)
-    monkeypatch.setattr(gh, "WAIT_S", 0)
-    assert not gh.bring_up_to_date(gh.Index(str(idx), str(repo.path)), str(idx))
-    monkeypatch.setattr(gh, "WAIT_S", 60)
-    assert gh.bring_up_to_date(gh.Index(str(idx), str(repo.path)), str(idx))
+    assert _hook(repo.path, idx, "", wait_s=0) == ""
+    assert "Choice.change (pkg/types.py:9)" in _hook(repo.path, idx, "")
 
 
 def test_hook_is_silent_when_it_has_nothing_to_say_or_fails(tmp_path):
@@ -473,5 +481,5 @@ def test_setup_grep_hook_refusals(tmp_path):
 
 
 def test_rules_block_mentions_the_hook_only_when_it_is_on():
-    assert st.HOOK_RULE not in st.rules_block(["callers"], "g.db")
-    assert st.HOOK_RULE in st.rules_block(["callers"], "g.db", grep_hook=True)
+    assert st.HOOK_RULE not in st.rules_block()
+    assert st.HOOK_RULE in st.rules_block(grep_hook=True)

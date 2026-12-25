@@ -10,6 +10,7 @@ import click
 
 from code_intel.repo_top import how_to_build
 
+WRITTEN = "code_intel.setup.written"  # in the command's context: the files that it has named, also by the options of other modules
 DEFAULT_DB_PATH = ".code-intel/graph.db"  # the same default as `code-intel build`
 
 
@@ -26,7 +27,7 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"  # the same default as `code-intel buil
 @click.option("--python", "python_exe", default=None, help="Interpreter that runs the server (default: this one)")
 @click.option("--dry-run", is_flag=True, default=False, help="Show what would change; write nothing")
 @click.option("--remove", is_flag=True, default=False, help="Take the server entries and the rules blocks out again")
-@click.option("--show-rules", is_flag=True, default=False, help="Also print the rules block")
+@click.option("--show-rules", is_flag=True, default=False, help="Also print the block that points to the server")
 @click.option(
     "--grep-hook",
     is_flag=True,
@@ -52,7 +53,7 @@ def setup(
     no_mcp: bool,
     tools: str | None,
 ) -> None:
-    """Connect this repository's graph to coding agents: register the MCP server and write the trigger rules.
+    """Connect this repository's graph to coding agents: register the MCP server and point their rules to it.
 
     Claude Code: .mcp.json + a managed block in CLAUDE.md. Codex: .codex/config.toml (trusted projects) + AGENTS.md.
     Cursor: .cursor/mcp.json + .cursor/rules/code-intel.mdc. Idempotent; only the managed parts are ever rewritten.
@@ -77,6 +78,9 @@ def setup(
     except ValueError as e:
         raise click.UsageError(str(e)) from e
     root = repo.resolve()
+    refused = any(ch.action == "refused" for ch in changes)
+    context = click.get_current_context()
+    written = context.meta[WRITTEN] = {change.path for change in changes if change.action != "unchanged"}
     if root != Path.cwd():
         click.echo(f"In {root}:")
     for ch in changes:
@@ -86,11 +90,34 @@ def setup(
     if not remove and not there:
         click.echo(f"note: no graph at {db_path} yet; build it with: {how_to_build(db_path, root)}")
     if there and not dry_run:  # when all is written, by the options that other modules add, too
-        click.get_current_context().call_on_close(functools.partial(_take_in, db_path, root))
+        context.call_on_close(functools.partial(_take_in, db_path, root))
+    if not remove and not no_mcp:  # before that, as the last one said is the first one done
+        context.call_on_close(functools.partial(_renew, root, dry_run, written))
     if show_rules and block:
         click.echo("\n" + block, nl=False)
-    if any(ch.action == "refused" for ch in changes):
+    if refused:
         sys.exit(1)
+
+
+@click.command("rules")
+@click.option(
+    "--tools", default=None, help="Tools the server serves, as `code-intel setup --tools` has them (default: CODE_INTEL_TOOLS, else core)"
+)
+def rules_command(tools: str | None) -> None:
+    """Which code-intel tool answers which question, for an agent. The server's instructions say the same."""
+    from code_intel.agent.rules import rules
+    from code_intel.mcp.surface import ENV_VAR, enabled_tools
+
+    click.echo(rules(enabled_tools({ENV_VAR: tools} if tools else None)), nl=False)
+
+
+def _renew(root: Path, dry_run: bool, written: set[Path]) -> None:
+    """What an earlier setup wrote for other agents, or with ``--skills``."""
+    from code_intel.agent.setup import renew
+
+    for change in renew(root, dry_run):
+        if change.path not in written or change.action == "left":
+            click.echo(("[dry-run] " if dry_run else "") + change.line(root))
 
 
 def _take_in(db: Path, root: Path) -> None:

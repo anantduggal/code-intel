@@ -491,7 +491,7 @@ def test_what_to_type_for_a_graph_is_as_short_as_it_is_true(shop, other) -> None
         assert _refused(folder, *words).endswith(said), words
     assert _type(shop, "setup", "--agents", "claude").endswith("build it with: code-intel build\n")
     assert _type(shop, "setup", "--agents", "claude", "--repo", str(other)).endswith(f"build it with: code-intel build --repo {other}\n")
-    assert "never rebuild it" in (shop / "CLAUDE.md").read_text()  # each question brings the graph up to date
+    assert "never rebuild it" in _type(shop, "rules")  # each question brings the graph up to date
     said = _type(shop, "setup", "--agents", "claude", "--db", ".code-intel/team.db").strip()
     assert said.endswith(f"build it with: code-intel build --db {shop}/.code-intel/team.db")
     _type(shop, *said.rpartition("code-intel ")[2].split())

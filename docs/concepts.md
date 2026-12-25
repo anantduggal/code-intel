@@ -13,6 +13,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `File`, `Folder` | the repository tree (tracked files only) |
 | `Function`, `Method`, `Class`, `Constant` | definitions, in every language a plug-in covers |
 | `Field` | what a class keeps under a name: declared in its body, or first set by `self.x = ...` in a method. In TypeScript and JavaScript also a member of an interface, of an object type, of an enum or of a validator's object (`z.object({...})`), with its written `type` and `default`. Python: whose field `order.total` is, the types in the code say, or a type checker where one is asked (`CODE_INTEL_CHECKER`, [configuration](configuration.md)) |
+| `Variable` | a name that a statement at the top of a Python file sets and that is not written in capitals: `router = APIRouter()`, also in an `if`, a `for`, a `with` or by `:=`. Like a field it is there for who reads and who sets it: found by its name, `router` or `shop/users.py:router`, and in no search, group or list of dead code |
 | `Interface`, `TypeAlias`, `Enum` | type definitions |
 | `Component`, `Hook` | React components and hooks (TS/TSX) |
 | `ExternalModule` | a package imported from outside the repository |
@@ -28,7 +29,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `CALLS` | caller → callee, with a resolution tier and the call line |
 | `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
 | `USES_TYPE` | symbol → type used in its annotations |
-| `READS`, `WRITES` | who takes the value of a field, and who sets a field, a constant of Python or a package variable of Go, with every line and the value as written. `callers`, `impact` and `context` of a field and the [explorer](explorer.md) show them; search and dead code leave them and `Field` out |
+| `READS`, `WRITES` | who takes the value of a field or of a `Variable`, and who sets one, a constant of Python or a package variable of Go, with every line and the value as written. `callers`, `impact` and `context` of a field and the [explorer](explorer.md) show them; search and dead code leave them and `Field` out |
 | `ROUTES_TO` | endpoint → handler |
 | `MEMBER_OF`, `STEP_IN_PROCESS` | symbol → community; symbol → process |
 | `COUPLED_WITH` | files that change together in git history |

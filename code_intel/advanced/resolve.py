@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import NodeKind
-from code_intel.db import LINKS, GraphStore, among
+from code_intel.db import LINKS, GraphStore, among, in_any_letters
 from code_intel.graph import places_of
 from code_intel.models import is_nested_def, is_unnamed
 
@@ -208,7 +208,7 @@ def resolve(adapter: GraphStore, query: str) -> Resolution:
     rows = _match(adapter, "name = :name", {"name": q})
     if rows:
         return _ranked(query, rows, "name")
-    rows = _match(adapter, "lower(name) = :name", {"name": q.lower()})
+    rows = _match(adapter, in_any_letters("name", q), {"name": q.lower()})
     if rows:
         return _ranked(query, rows, "name (case-insensitive)")
 

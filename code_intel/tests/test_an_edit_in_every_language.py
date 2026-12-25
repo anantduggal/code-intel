@@ -42,6 +42,11 @@ SHOP = {
     "py/__init__.py": "",
     "py/jobs.py": 'from temporalio import activity\n\n\n@activity.defn(name="send")\ndef send():\n    return 1\n',
     "py/web.py": 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/health")\ndef health():\n    return True\n',
+    "py/box.py": "LIMIT = 3\n\n\nclass Base:\n    size = 0\n\n\nclass Box(Base):\n    size = 1\n\n\ndef job():\n    global LIMIT\n    LIMIT = 4\n",
+    "py/till.py": (
+        "from py import box, web\n\nTABLE = [box.job]\n\n\nclass Till(box.Box):\n    size = 2\n\n\n"
+        "def pay(b: box.Box):\n    box.LIMIT = 5\n    b.size = 3\n    box.job()\n    return b.size, map(box.job, [1]), web.app\n"
+    ),
 }
 EDITS = {  # language -> edits one after another: (file, what goes, what comes), or (file, its whole text or None for no file)
     "go": [

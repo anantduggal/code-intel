@@ -15,10 +15,10 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, partial
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from code_intel.constants import BUILTIN_BLOCKLIST, USED_ON_VALUE, EdgeType, NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, RUNS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -45,6 +45,7 @@ from pipeline.languages.of_file import as_written, is_python, with_ending
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
+    from code_intel.review.describe import Ancestry
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
     from code_intel.review.removed_uses import Verdict, _Head
@@ -53,6 +54,11 @@ if TYPE_CHECKING:
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
+#: The other edges by which code uses code: it renders a component, uses a hook, hands a function on, asks an address, routes to a handler.
+#: They stand apart from :data:`REF_EDGES`, which the checks walk; :meth:`Index.used_by` gives both.
+OTHER_USES = (EdgeType.RENDERS, EdgeType.USES_HOOK, EdgeType.REFERENCES, EdgeType.CALLS_ENDPOINT, EdgeType.ROUTES_TO)
+#: What a change reaches: along these a break can travel.
+REACHES = (*REF_EDGES, EdgeType.RENDERS, EdgeType.USES_HOOK)
 # A hub is a function whose change reaches more call sites than most in ITS OWN repository (hub_threshold): its
 # fan-in is in the repository's top decile of the functions that have a caller, and more than one. The bar is read
 # from the repository under review, so it moves with it: a small library's hubs have a few callers, a large service's
@@ -117,6 +123,8 @@ class Index:
     symbols: dict[str, Node] = field(default_factory=dict)
     incoming: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     outgoing: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    other_in: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))  # of OTHER_USES, by their target
+    other_out: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     #: called method -> its calls on a value that nothing types: shown as possible, and no finding or count stands on one
     may_call: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
@@ -158,12 +166,24 @@ class Index:
             elif e.type in REF_EDGES:
                 ix.incoming[e.target_id].append(e)
                 ix.outgoing[e.source_id].append(e)
-            elif e.type == EdgeType.ROUTES_TO and e.source_id in ix.nodes:
-                ix.routes[e.target_id].append(ix.nodes[e.source_id])
+            elif e.type in OTHER_USES and e.source_id in ix.nodes:
+                ix.other_in[e.target_id].append(e)
+                ix.other_out[e.source_id].append(e)
+                if e.type == EdgeType.ROUTES_TO:
+                    ix.routes[e.target_id].append(ix.nodes[e.source_id])
         return ix
 
+    def used_by(self, sid: str) -> list[Edge]:
+        """Every edge to *sid*, a component that is rendered and a function that is handed on, too."""
+        return [*self.incoming.get(sid, ()), *self.other_in.get(sid, ())]
+
+    def uses(self, sid: str) -> list[Edge]:
+        """Every edge from *sid*, as :meth:`used_by`."""
+        return [*self.outgoing.get(sid, ()), *self.other_out.get(sid, ())]
+
     def callers(self, sid: str) -> list[Edge]:
-        return [e for e in self.incoming.get(sid, []) if e.type == EdgeType.CALLS and e.source_id != sid]
+        """The edges of what runs *sid*: a call, a component that renders it, a hook's user. Who only hands it on is none."""
+        return [e for e in self.used_by(sid) if e.type in RUNS and e.source_id != sid]
 
     def fan_in(self, sid: str) -> int:
         if sid not in self._fan_in:
@@ -261,9 +281,11 @@ class Index:
         return [h.node_id for h in self.selected_tests(sid)[:limit]]
 
     def hub_threshold(self) -> int:
-        """The fan-in a hub of this repository has: the top decile of its own fan-in, and at least ``HUB_FLOOR``."""
+        """The fan-in a hub of this repository has: the top decile of its own fan-in, and at least ``HUB_FLOOR``. Components and hooks are
+        measured against the bar and do not set it: a few of them stand on every page, and functions would lose the mark for it."""
         if self._hub_min is None:
-            fans = sorted(fan for sid in self.symbols if (fan := self.fan_in(sid)) > 0)
+            aside = (NodeKind.COMPONENT, NodeKind.HOOK)
+            fans = sorted(fan for sid, n in self.symbols.items() if n.kind not in aside and (fan := self.fan_in(sid)) > 0)
             self._hub_min = max(HUB_FLOOR, fans[int(len(fans) * 0.9)]) if fans else HUB_FLOOR
         return self._hub_min
 
@@ -406,6 +428,13 @@ class Context:
     go_sides: tuple[Surface, Surface] | None = None  # see go_breaks.sides
     go_uses: GoUses | None = None  # see go_uses.kept
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
+    _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
+
+    def ancestry(self, repo: str | Path) -> Ancestry:
+        """The history behind the base in *repo*: one for all checks of this review, so that git is asked each thing once."""
+        from code_intel.review.describe import Ancestry  # here: that module reads this one
+
+        return self._ancestry.setdefault(Path(repo), Ancestry(repo, self.base.sha))
 
     @cached_property
     def names(self) -> _Head:
@@ -799,7 +828,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     """What the head still names although it is gone. A name is looked up where it is used, in Python, TypeScript and JavaScript: one
     that an import, a re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know
     their line and not which use on it is theirs (:func:`_led_elsewhere`)."""
-    from code_intel.review.removed_uses import Verdict, uses_left  # here: that module reads this one
+    from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
 
     findings: list[Finding] = []
     looked_up = (".py", *ctx.names.ts.extensions)
@@ -917,7 +946,34 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
+    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.symbol for e in f.evidence}
+    # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
+    for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids) if is_python(n := ctx.bix.symbols[sid])]):
+        if at := sorted({(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}):
+            findings.append(_passed_on_no_more(ctx, gone, [_broken_use(ctx, gone, path, line) for path, line in at]))
     return findings
+
+
+def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Finding:
+    outside = sum(not ctx.changed_file(s.path) for s in sites)
+    return Finding(
+        rule="removed-still-referenced",
+        severity="error",
+        confidence=0.95,
+        title=f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
+        message=(
+            f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it"
+            + (f", {outside} of them in files this change does not touch" if outside else "")
+            + ". They will fail at import or call time."
+        ),
+        path=gone.file_path,
+        line=gone.start_line,
+        side="LEFT",
+        symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
+        evidence=sites[:20],
+        facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
+        suggestion=f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
+    )
 
 
 def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:

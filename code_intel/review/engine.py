@@ -46,7 +46,7 @@ from code_intel.review.snapshot import (
     resolve_ref,
     working_files,
 )
-from code_intel.review.sources import read_listed
+from code_intel.review.sources import read_blob, read_listed
 from pipeline.scan import LINKED, leads_out, some
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
@@ -204,8 +204,7 @@ def _blob(repo: Path, sha: str, path: str, files: Collection[str]) -> bytes | No
     """*path*'s bytes at *sha* (for the working tree, on disk and only one of *files*); None when it has none there."""
     if sha == WORKTREE:
         return read_listed(repo, path, files)
-    out = git(repo, "show", f"{sha}:{path}", check=False, binary=True)
-    return out if isinstance(out, bytes) and out else None
+    return read_blob(repo, sha, path) or None
 
 
 def review_snapshots(

@@ -613,6 +613,29 @@ def test_a_function_with_a_name_keeps_its_id_beside_a_call_of_that_name(tmp_path
     assert found == {"a.ts:tell#1:Function": 2, "a.ts:tell#2:Function": 1}
 
 
+@pytest.mark.parametrize("name", ["use.ts", "use.js"])
+@pytest.mark.parametrize(
+    "written",
+    [
+        "Array.from(new Set(map(rows, (r) => load(r))))",
+        "wait(new Loader(retry(() => load(rows))))",
+        "new A(new B(wrap((x) => load(x))))",
+        "on('mail', new Loader(wrap((x) => load(x))))",
+        "log('rows', new Set(map(rows, (r) => load(r))))",
+    ],
+)
+def test_a_class_that_is_made_wraps_no_function_for_the_call_around_it(tmp_path: Path, written: str, name: str) -> None:
+    """No text of the call that gets the function says what it is for, so what it does belongs to the function around. The build ended here."""
+    files = {
+        name: f'import {{ load }} from "./store"\nexport function use(rows) {{ return {written} }}\n',
+        "store.js": "export function load(x) { return x }\n",
+    }
+    graph = build_graph(tmp_path, files)
+    assert [n.name for n in graph.iter_nodes() if n.file_path.endswith(name) and n.kind == NodeKind.FUNCTION] == ["use"]
+    calls = [(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.iter_edges() if e.type == EdgeType.CALLS]
+    assert calls == [("use", "load")]
+
+
 def test_a_long_chain_of_routes_is_looked_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """1,000 routes on one ``app`` are a tree of 2,000 levels: 40 seconds when each went up through all of them."""
     looked: list[int] = []

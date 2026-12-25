@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import GraphStore, UnreadableDatabase
-from code_intel.freshness.current import compare, waited_for, without_what_is_left
+from code_intel.freshness.current import compare, is_waited, of_no_language, waited_for, without_what_is_left
 from code_intel.freshness.delta import RowChanges, stale_records
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
@@ -33,7 +33,7 @@ from code_intel.profiling import no_op, stage
 from code_intel.skills.words import Directory, renew
 from pipeline import checker, ts_shown
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
-from pipeline.build import language_phases, legacy_plans
+from pipeline.build import RepoPlan, language_phases, legacy_plans
 from pipeline.call_tracer import is_derived_again, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
@@ -133,11 +133,13 @@ class _Work(SourceState):
 @dataclass(frozen=True)
 class DoneWhole:
     """The languages whose phases an update runs again as a build does, by id, and all their files, before and now; of these,
-    the ``changed`` ones."""
+    the ``changed`` ones. ``told``: those of them that get nothing of the last build, for another file changed that their phases asked
+    for (``Cargo.toml``), and nothing says that they ask it again (``asks_settings_again``)."""
 
     languages: frozenset[str] = frozenset()
     files: frozenset[str] = frozenset()
-    changed: frozenset[str] = frozenset()
+    changed: ChangedFileSet = field(default_factory=ChangedFileSet)
+    told: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -186,7 +188,8 @@ class _Changes:
     @cached_property
     def edited(self) -> set[str]:
         """The files whose text is another one: for the search index, which holds the text of each symbol."""
-        return self.be_paths | self.fe_paths | self.whole.changed
+        whole = self.whole.changed
+        return self.be_paths | self.fe_paths | {*whole.added, *whole.modified, *whole.removed}
 
     @property
     def count(self) -> int:
@@ -225,7 +228,7 @@ def refresh(
     output_dir = db_path.parent
     stage("read_cache")
     scan = scan or ScanContext()
-    noted().scanner = scan.scanner
+    noted().scanner, noted().root = scan.scanner, repo_path
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
@@ -328,8 +331,9 @@ def _update_sources(
         moved = _moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
         typescript = _ts_importers(work.graph, changes, moved, ts_root if ts_real_paths else None)
         changes = replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *(moved - changes.fe_paths)})))
+    before = _stored_part(work.graph, changes.whole) if changes.whole.files and changes.whole.told != changes.whole.languages else None
     cascade = _invalidate(work, changes, typescript, repo_path, log)
-    _reparse(work, changes, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
+    _reparse(work, changes, before, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
     if ts_real_paths and (changes.ts_settings or not changes.fe.is_empty):  # the settings also say what a package gives its users
         _redo_own_typescript(work, changes, cascade.reparse, typescript.quiet, repo_path, log)
@@ -406,13 +410,14 @@ def _find_changes(
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
     waits, left = waited_for(manifest) if for_a_question else None, dict[str, str]()
-    if waits is None and (folder := manifest.looked_for.changed_folder()):
+    folders = manifest.looked_for.changed_folders(repo_path)
+    if waits is None and (folder := of_no_language(folders)) is not None:
         return Fallback(f"{folder} came, went or changed, and types are read there")
     if now is None:
         now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     noted().at_start = now
     if waits is not None:
-        now = without_what_is_left(manifest, now, waits, left)
+        now = without_what_is_left(manifest, now, waits, left, folders)
     now = as_read_here(now)
     left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
@@ -423,7 +428,8 @@ def _find_changes(
         return Fallback(f"{decides} changed what a Python project installs or tests, which decides links in files that did not")
     programs = {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language}
     be, fe = by_language(changed, programs)
-    whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs)
+    looked_in = {language for language, _folder in folders if is_waited(language, waits)}
+    whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs, looked_in)
     be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
     changes = _Changes(
@@ -486,10 +492,11 @@ def done_whole(
     changed: ChangedFileSet,
     beside: ChangedFileSet,
     programs: Mapping[str, str],
+    looked_in: AbstractSet[str],
 ) -> DoneWhole:
     """The languages that a change makes an update do whole: a source file of theirs changed, or one that their phases asked for
-    (it may be in ``beside``). With each goes the language whose code it shares, for its names lead there. ``files``: those of
-    the stored graph; ``programs``: as :func:`by_language`."""
+    (it may be in ``beside``), or a folder that they ``looked_in``. With each goes the language whose code it shares, for its names lead
+    there. ``files``: those of the stored graph; ``programs``: as :func:`by_language`."""
 
     def is_of(plugin: LanguagePlugin, path: str) -> bool:
         return plugin.owns(path) or programs.get(path) == plugin.id
@@ -500,15 +507,21 @@ def done_whole(
         if p.id not in UPDATED_BY_FILE
     ]
     paths = {*changed.added, *changed.modified, *changed.removed}
-    hit = {
+    told = {
         p.id
         for p in plugins
-        if any(is_of(p, path) for path in paths)
-        or any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))
+        if p.id in looked_in or any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))
     }
+    hit = told | {p.id for p in plugins if any(is_of(p, path) for path in paths)}
     again = [p for p in plugins if p.id in hit or not hit.isdisjoint(p.shares_code_with)]
-    of_these, changed_ones = (frozenset(path for path in some if any(is_of(p, path) for p in again)) for some in (files | paths, paths))
-    return DoneWhole(frozenset(p.id for p in again), of_these, changed_ones)
+    unasked = told - {p.id for p in plugins if p.asks_settings_again}
+    over = frozenset(p.id for p in again if p.id in unasked or not unasked.isdisjoint(p.shares_code_with))
+
+    def theirs(some: Iterable[str]) -> list[str]:
+        return [path for path in some if any(is_of(p, path) for p in again)]
+
+    ones = ChangedFileSet(added=theirs(changed.added), modified=theirs(changed.modified), removed=theirs(changed.removed))
+    return DoneWhole(frozenset(p.id for p in again), frozenset(theirs(files | paths)), ones, over)
 
 
 def by_language(changed: ChangedFileSet, programs: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet]:
@@ -805,6 +818,7 @@ def _field_cascade(changes: _Changes, old_fields: set[str], candidates: set[str]
 def _reparse(
     work: SourceState,
     changes: _Changes,
+    before: KnowledgeGraph | None,
     cascade: set[str],
     repo_path: Path,
     frontend_root: Path | None,
@@ -818,7 +832,7 @@ def _reparse(
     # Also without a changed source file: the sizes of the other files change too.
     walk = _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths, ts_walk if ts_real_paths else None)
     if changes.whole.files:
-        _redo_whole(work, changes.whole, walk, repo_path, scan, log, disabled)
+        _redo_whole(work, changes.whole, before, walk, repo_path, scan, log, disabled)
     if not changes.be.is_empty:
         stage("parse")
         python = (changes.be_paths | _python_among(cascade, work.graph)) - changes.be_gone
@@ -854,15 +868,32 @@ def _resync_structure(
     return root_walk
 
 
+def _stored_part(graph: KnowledgeGraph, whole: DoneWhole) -> KnowledgeGraph:
+    """What the graph holds of the languages that are done whole, before it is taken out."""
+    nodes = {node.id: node for node in graph.iter_nodes() if node.file_path in whole.files}
+    links = [edge for edge in graph.iter_edges() if edge.source_id in nodes]
+    return KnowledgeGraph(nodes, links, kept={language: graph.kept[language] for language in whole.languages if language in graph.kept})
+
+
 def _redo_whole(
-    work: SourceState, whole: DoneWhole, walk: KnowledgeGraph, repo_path: Path, scan: ScanContext, log: Log, disabled: AbstractSet[str]
+    work: SourceState,
+    whole: DoneWhole,
+    before: KnowledgeGraph | None,
+    walk: KnowledgeGraph,
+    repo_path: Path,
+    scan: ScanContext,
+    log: Log,
+    disabled: AbstractSet[str],
 ) -> None:
     """Languages with no phases for single files: a build's own phases, for these languages alone, and what they make put in the
     place of what the graph had. Every other language keeps its nodes and links."""
     [plan] = legacy_plans(
         repo_path, None, load_plugins(), disabled=set(disabled), scan=scan, log=log, root_languages=sorted(whole.languages)
     )
-    built = language_phases([plan], walk_root=lambda _plan: walk)
+    anew = replace(plan, plugins=[p for p in plan.plugins if p.id in whole.told])  # its walk is that of both
+    others = [p for p in plan.plugins if p.id not in whole.told]
+    carried = RepoPlan(replace(plan.ctx, changed=whole.changed, before=before), others, full_walk=False)
+    built = language_phases([anew, carried], walk_root=lambda _plan: walk)
     for node in built.graph.iter_nodes():
         if node.file_path in whole.files or work.graph.get_node(node.id) is None:  # the second: a package from outside
             work.graph.add_node(node)
@@ -870,6 +901,8 @@ def _redo_whole(
         source = built.graph.get_node(edge.source_id)
         if source is not None and source.file_path in whole.files:
             work.graph.add_edge(edge)
+    others = {language: data for language, data in work.graph.kept.items() if language not in whole.languages}
+    work.graph.kept = {**others, **built.graph.kept}
     work.symbols.merge(built.symtab)
 
 

@@ -22,6 +22,11 @@ PROMPT = "Code intelligence graph not found. Run `code-intel build` to enable."
 NAMES = {"apply_discount": 1, "orderservice": 1, "place": 1, "cart": 4}
 
 
+def place(path: Path) -> str:
+    """Where the file lies in the state folder: a revision's own ``graph.db`` is another one."""
+    return Path(path).as_posix().split("/.code-intel/")[-1]
+
+
 class Calls(list):
     """What the stand-ins were asked, in order."""
 
@@ -54,18 +59,18 @@ def engines(monkeypatch: pytest.MonkeyPatch, calls: Calls) -> dict[str, Any]:
     class BM25:
         @staticmethod
         def load(path: Path) -> Index:
-            calls.append(("load", Path(path).name))
+            calls.append(("load", place(path)))
             return Index()
 
     class Adapter:
         def __init__(self, path: Path) -> None:
-            calls.append(("adapter", Path(path).name))
+            calls.append(("adapter", place(path)))
 
         def init_db(self, read_only: bool = False) -> None:
             calls.append(("init_db", read_only))
 
     def staleness(project_dir: str, db_path: Path) -> tuple[bool, int]:
-        calls.append(("staleness", Path(db_path).name))
+        calls.append(("staleness", place(db_path)))
         if isinstance(knobs["stale"], Exception):
             raise knobs["stale"]
         return knobs["stale"]
@@ -125,57 +130,58 @@ def test_without_an_index_the_setup_prompt_shows_once(project: Path, engines, ca
     assert calls == []
 
 
-def test_the_setup_prompt_makes_the_state_folder(tmp_path: Path, engines, calls: Calls) -> None:
-    assert hook(tmp_path, pattern="apply_discount") == PROMPT
-    assert (tmp_path / ".code-intel" / ".hook_prompted").is_file()
+@pytest.mark.parametrize("event", [{"tool_name": "Bash", "tool_input": {"command": "ls"}}, "not a dict"])
+def test_the_setup_prompt_makes_its_folder_and_does_not_depend_on_the_call(tmp_path: Path, engines, event: Any) -> None:
+    new = tmp_path / "new" / "project"
+    assert aug.augment_tool_call(event, str(new)) == PROMPT
+    assert (new / ".code-intel" / ".hook_prompted").is_file()
 
 
-def test_the_setup_prompt_does_not_depend_on_the_call(tmp_path: Path, engines) -> None:
-    assert hook(tmp_path, "Bash", command="ls") == PROMPT
-
-
-def test_the_setup_prompt_shows_even_for_a_malformed_event(tmp_path: Path, engines) -> None:
-    assert aug.augment_tool_call("not a dict", str(tmp_path)) == PROMPT  # type: ignore[arg-type]
-
-
-def test_the_setup_prompt_makes_a_missing_project_folder(tmp_path: Path, engines) -> None:
-    assert hook(tmp_path / "new" / "proj", pattern="apply_discount") == PROMPT
-    assert (tmp_path / "new" / "proj" / ".code-intel" / ".hook_prompted").is_file()
-
-
-def test_the_prompt_marker_lives_in_the_state_folder_not_the_revision(project: Path, engines, monkeypatch) -> None:
+def test_what_was_said_once_is_noted_in_the_state_folder_not_the_revision(project: Path, engines, monkeypatch) -> None:
+    """Else each build would have it said again."""
     rev = publish(project, monkeypatch, files=False)
     assert hook(project, pattern="apply_discount") == PROMPT
-    assert (project / ".code-intel" / ".hook_prompted").is_file()
-    assert not rev.exists()
+    publish(project, monkeypatch)
+    engines["hits"], engines["stale"] = ids(1), (True, 3)
+    assert (hook(project, pattern="apply_discount") or "").startswith("Warning")
+    assert {".hook_prompted", ".staleness_warned"} <= {path.name for path in (project / ".code-intel").iterdir()}
+    assert not [path for path in rev.iterdir() if path.name.startswith(".")]
 
 
 # ---------------------------------------------------------------------------------------------------- the gate
 
 
 @pytest.mark.parametrize(
-    ("tool", "tool_input"),
-    [("Bash", {"command": "ls -la"}), ("Bash", {"command": "   "}), ("Read", {"file_path": "x.py"}), ("Grep", {})],
+    "event",
+    [
+        {"tool_name": "Bash", "tool_input": {"command": "ls"}},
+        {"tool_name": "Bash", "tool_input": {"command": "rm apply_discount"}},
+        {"tool_name": "Bash", "tool_input": {"command": "   "}},
+        {"tool_name": "Read", "tool_input": {"file_path": "apply_discount"}},
+        {"tool_name": "Grep", "tool_input": {}},
+        {"tool_input": {"pattern": "apply_discount"}},
+    ],
 )
-def test_a_call_with_no_query_gets_nothing_and_loads_nothing(project: Path, engines, calls: Calls, tool, tool_input) -> None:
-    assert hook(project, tool, **tool_input) is None
-    assert calls == []
-
-
-def test_an_event_without_a_tool_name_gets_nothing(project: Path, engines, calls: Calls) -> None:
-    assert aug.augment_tool_call({"tool_input": {"pattern": "apply_discount"}}, str(project)) is None
-    assert calls == []
-
-
-def test_an_empty_query_is_never_searched_even_without_names(project: Path, engines, calls: Calls) -> None:
-    (project / ".code-intel" / "names.json").unlink()
-    assert hook(project, "Bash", command="ls") is None
+def test_a_call_that_asks_for_nothing_loads_nothing(project: Path, engines, calls: Calls, event: dict[str, Any]) -> None:
+    assert aug.augment_tool_call(event, str(project)) is None
+    (project / ".code-intel" / "names.json").unlink()  # an older index: then the whole query is searched, but never an empty one
+    assert aug.augment_tool_call(event, str(project)) is None
     assert calls == []
 
 
 def test_a_query_naming_no_defined_symbol_gets_nothing_and_loads_nothing(project: Path, engines, calls: Calls) -> None:
     assert hook(project, pattern="TODO") is None
+    (project / ".code-intel" / "names.json").write_text(json.dumps({"names": {}}))  # an index of no names is not one without names
+    assert hook(project, pattern="apply_discount") is None
     assert calls == []
+
+
+def test_an_index_without_names_searches_the_whole_query_and_prefers_no_hit(project: Path, engines, calls: Calls) -> None:
+    (project / ".code-intel" / "names.json").unlink()
+    engines["hits"] = [("a.py:other_fn:Function", 3.0), ("b.py:place:Method", 2.0)]
+    hook(project, pattern="place other")
+    assert calls[1] == ("search", "place other", 10)
+    assert kept(calls) == ["a.py:other_fn:Function", "b.py:place:Method"]
 
 
 def test_only_the_symbol_words_are_searched(project: Path, engines, calls: Calls) -> None:
@@ -192,31 +198,13 @@ def test_shell_plain_words_are_not_names_but_search_words_are(project: Path, eng
     assert calls[1] == ("search", "checkout", 10)
 
 
-def test_an_index_without_names_searches_the_whole_query(project: Path, engines, calls: Calls) -> None:
-    (project / ".code-intel" / "names.json").unlink()
-    hook(project, pattern="TODO later")
-    assert calls[1] == ("search", "TODO later", 10)
-
-
 def test_a_glob_pattern_may_name_a_rare_plain_word(project: Path, engines, calls: Calls) -> None:
     (project / ".code-intel" / "names.json").write_text(json.dumps({"names": {"checkout": 1}}))
     hook(project, "Glob", pattern="**/checkout*.py")
     assert ("search", "checkout", 10) in calls
 
 
-def test_an_empty_names_file_gates_everything_out(project: Path, engines, calls: Calls) -> None:
-    (project / ".code-intel" / "names.json").write_text(json.dumps({"names": {}}))
-    assert hook(project, pattern="apply_discount") is None
-    assert calls == []
-
-
 # ---------------------------------------------------------------------------------------------------- the hits kept
-
-
-def test_hits_below_the_minimum_score_are_dropped(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [("a.py:low:Function", aug._MIN_SCORE - 0.01), ("a.py:ok:Function", aug._MIN_SCORE)]
-    hook(project, pattern="apply_discount")
-    assert ("enrich", ["a.py:ok:Function"]) in calls
 
 
 def test_no_hit_above_the_minimum_ends_before_staleness_and_the_graph(project: Path, engines, calls: Calls) -> None:
@@ -236,73 +224,56 @@ def test_the_graph_of_another_repository_is_as_none(project: Path, engines, call
     assert [c[0] for c in calls] == ["load", "search"]
 
 
-def test_definitions_of_the_named_symbols_come_first_then_the_cap(project: Path, engines, calls: Calls) -> None:
-    others = ids(6)
-    named = [("shop/orders.py:OrderService.place:Method", 1.5), ("shop/promo.py:apply_discount:Function", 1.2)]
-    engines["hits"] = others[:3] + named[:1] + others[3:] + named[1:]
-    hook(project, pattern="OrderService.place apply_discount")
-    kept = next(c[1] for c in calls if c[0] == "enrich")
-    assert kept == [named[0][0], named[1][0], *(i for i, _ in others[:3])]
-    assert len(kept) == aug._MAX_RESULTS
+OTHERS = [i for i, _ in ids(6)]
 
 
-def test_a_name_matches_case_blind_and_by_its_last_part_only(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [
-        ("a.py:Other.place_x:Method", 3.0),
-        ("a.py:x:y:z", 2.0),
-        ("b.py:OTHER.PLACE:Method", 1.0),
-        ("C:/shop/c.py:Cart.place:Method", 1.0),
-    ]  # a colon in the path: the name is the middle part
-    hook(project, pattern="OrderService.place")
-    assert next(c[1] for c in calls if c[0] == "enrich") == [
-        "b.py:OTHER.PLACE:Method",
-        "C:/shop/c.py:Cart.place:Method",
-        "a.py:Other.place_x:Method",
-        "a.py:x:y:z",
-    ]
-
-
-def test_a_nan_score_is_dropped(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [("a.py:nan:Function", float("nan")), ("a.py:ok:Function", 2.0)]
-    hook(project, pattern="apply_discount")
-    assert kept(calls) == ["a.py:ok:Function"]
-
-
-def test_a_low_scoring_named_hit_takes_no_place_in_the_cap(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [*ids(5), ("shop/promo.py:apply_discount:Function", 0.5)]
-    hook(project, pattern="apply_discount")
-    assert kept(calls) == [i for i, _ in ids(5)]
-
-
-def test_the_engine_order_is_kept_within_each_group(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [("a.py:low:Function", 1.5), ("a.py:high:Function", 3.0)]
-    hook(project, pattern="apply_discount")
-    assert kept(calls) == ["a.py:low:Function", "a.py:high:Function"]
-
-
-def test_ids_without_three_parts_are_never_named(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [("nocolon", 3.0), ("x.py:place", 2.5), ("b.py:place:Method", 1.0)]
-    assert hook(project, pattern="OrderService.place") == "CONTEXT"
-    assert kept(calls) == ["b.py:place:Method", "nocolon", "x.py:place"]
-
-
-def test_a_capitalized_query_word_is_preferred_case_blind(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [("a.py:other:Function", 3.0), ("b.py:Cart:Class", 2.0)]
-    hook(project, pattern="Cart")
-    assert kept(calls) == ["b.py:Cart:Class", "a.py:other:Function"]
-
-
-def test_a_name_that_only_ends_with_the_word_is_not_named(project: Path, engines, calls: Calls) -> None:
-    engines["hits"] = [("a.py:displace:Function", 3.0), ("b.py:place:Method", 2.0)]
-    hook(project, pattern="OrderService.place")
-    assert kept(calls) == ["b.py:place:Method", "a.py:displace:Function"]
-
-
-def test_without_names_no_hit_is_preferred(project: Path, engines, calls: Calls) -> None:
-    (project / ".code-intel" / "names.json").unlink()
-    engines["hits"] = [("a.py:other_fn:Function", 3.0), ("b.py:place:Method", 2.0)]
-    hook(project, pattern="place other")
-    assert kept(calls) == ["a.py:other_fn:Function", "b.py:place:Method"]
+@pytest.mark.parametrize(
+    ("query", "hits", "expect"),
+    [
+        pytest.param(
+            "OrderService.place apply_discount",
+            [*ids(6)[:3], ("shop/orders.py:OrderService.place:Method", 1.5), *ids(6)[3:], ("shop/promo.py:apply_discount:Function", 1.2)],
+            ["shop/orders.py:OrderService.place:Method", "shop/promo.py:apply_discount:Function", *OTHERS[:3]],
+            id="definitions of the named symbols first, then five at most",
+        ),
+        pytest.param(
+            "apply_discount",
+            [("a.py:low:Function", 0.99), ("a.py:nan:Function", float("nan")), ("a.py:least:Function", 1.0), ("a.py:high:Function", 3.0)],
+            ["a.py:least:Function", "a.py:high:Function"],
+            id="from the least score on, in the order of the engine",
+        ),
+        pytest.param(
+            "apply_discount", [*ids(5), ("shop/promo.py:apply_discount:Function", 0.5)], OTHERS[:5], id="a low hit takes no place"
+        ),
+        pytest.param(
+            "OrderService.place",
+            [
+                ("a.py:displace:Function", 3.0),
+                ("a.py:Other.place_x:Method", 3.0),
+                ("a.py:x:y:z", 2.0),
+                ("nocolon", 2.0),
+                ("x.py:place", 2.0),
+                ("b.py:OTHER.PLACE:Method", 1.0),
+                ("C:/shop/c.py:Cart.place:Method", 1.0),
+            ],
+            [
+                "b.py:OTHER.PLACE:Method",
+                "C:/shop/c.py:Cart.place:Method",
+                "a.py:displace:Function",
+                "a.py:Other.place_x:Method",
+                "a.py:x:y:z",
+            ],
+            id="named by the last part of the name between the colons, in any case",
+        ),
+        pytest.param(
+            "Cart", [("a.py:other:Function", 3.0), ("b.py:Cart:Class", 2.0)], ["b.py:Cart:Class", "a.py:other:Function"], id="a class"
+        ),
+    ],
+)
+def test_the_hits_kept(project: Path, engines, calls: Calls, query: str, hits: list[tuple[str, float]], expect: list[str]) -> None:
+    engines["hits"] = hits
+    assert hook(project, pattern=query) == "CONTEXT"
+    assert kept(calls) == expect
 
 
 # ---------------------------------------------------------------------------------------------------- staleness
@@ -329,39 +300,20 @@ def test_a_fresh_graph_has_no_banner(project: Path, engines) -> None:
     assert not (project / ".code-intel" / ".staleness_warned").exists()
 
 
-def test_the_banner_is_spent_even_when_there_is_no_context(project: Path, engines, calls: Calls) -> None:
-    engines["hits"], engines["stale"], engines["context"] = ids(1), (True, 2), ""
-    assert hook(project, pattern="apply_discount") is None
-    assert (project / ".code-intel" / ".staleness_warned").exists()
-
-
-def test_the_staleness_marker_lives_in_the_state_folder_not_the_revision(project: Path, engines, monkeypatch) -> None:
-    rev = publish(project, monkeypatch)
-    engines["hits"], engines["stale"] = ids(1), (True, 3)
-    assert (hook(project, pattern="apply_discount") or "").startswith("Warning")
-    assert (project / ".code-intel" / ".staleness_warned").exists()
-    assert not (rev / ".staleness_warned").exists()
-
-
 # ---------------------------------------------------------------------------------------------------- the graph
 
 
-def test_the_graph_is_read_only_after_staleness_with_the_kept_ids(project: Path, engines, calls: Calls) -> None:
+def test_the_graph_is_read_after_staleness_with_the_kept_ids_and_never_written(project: Path, engines, calls: Calls) -> None:
     engines["hits"] = ids(2)
     assert hook(project, pattern="apply_discount") == "CONTEXT"
-    assert [c for c in calls if c[0] != "search"] == [
-        ("load", "bm25_index.json"),
-        ("staleness", "graph.db"),
-        ("adapter", "graph.db"),
-        ("init_db", True),
-        ("enrich", [i for i, _ in ids(2)]),
-        ("format", [i for i, _ in ids(2)]),
-    ]
+    found = [i for i, _ in ids(2)]
+    assert calls[2:] == [("staleness", "graph.db"), ("adapter", "graph.db"), ("init_db", True), ("enrich", found), ("format", found)]
 
 
-def test_no_context_means_nothing_to_inject(project: Path, engines) -> None:
-    engines["hits"], engines["context"] = ids(1), ""
+def test_no_context_means_nothing_to_inject_and_the_warning_is_spent(project: Path, engines) -> None:
+    engines["hits"], engines["stale"], engines["context"] = ids(1), (True, 2), ""
     assert hook(project, pattern="apply_discount") is None
+    assert (project / ".code-intel" / ".staleness_warned").exists()
 
 
 def test_the_published_revision_is_read(project: Path, engines, calls: Calls, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,36 +328,36 @@ def test_the_published_revision_is_read(project: Path, engines, calls: Calls, mo
     engines["hits"] = ids(1)
     assert hook(project, pattern="apply_discount") is None  # gated by the revision's names, not the state folder's
     assert hook(project, pattern="only_here") == "CONTEXT"
+    read = [(call[0], call[1]) for call in calls if call[0] in ("load", "staleness", "adapter")]
+    assert read == [("load", "graphs/r1/bm25_index.json"), ("staleness", "graphs/r1/graph.db"), ("adapter", "graphs/r1/graph.db")]
 
 
 # ---------------------------------------------------------------------------------------------------- failures
 
 
-def test_any_failure_is_swallowed(project: Path, engines) -> None:
-    engines["hits"], engines["stale"] = ids(1), RuntimeError("git is gone")
-    assert hook(project, pattern="apply_discount") is None
+GOOD = {"tool_name": "Grep", "tool_input": {"pattern": "apply_discount"}}
 
 
-def test_a_malformed_event_is_swallowed(project: Path, engines) -> None:
-    assert aug.augment_tool_call("not a dict", str(project)) is None  # type: ignore[arg-type]
-    assert aug.augment_tool_call({"tool_name": "Grep", "tool_input": None}, str(project)) is None
+@pytest.mark.parametrize(
+    ("event", "stale"),
+    [
+        ("not a dict", (False, 0)),
+        ({"tool_name": "Grep", "tool_input": None}, (False, 0)),
+        (GOOD, OSError("git is gone")),
+        (GOOD, (True, None)),  # fails on the comparison
+    ],
+)
+def test_any_failure_is_swallowed(project: Path, engines, event: Any, stale: Any) -> None:
+    engines["hits"], engines["stale"] = ids(1), stale
+    assert aug.augment_tool_call(event, str(project)) is None
 
 
-class _UnreadableIndex:
-    @staticmethod
-    def load(path: Path) -> None:
+def test_an_index_that_cannot_be_read_is_swallowed(project: Path, engines, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable(path: Path) -> None:
         raise OSError("unreadable index")
 
-
-@pytest.mark.parametrize("where", ["index", "behind_unknown"])
-def test_other_failures_are_swallowed_too(project: Path, engines, monkeypatch, where: str) -> None:
-    engines["hits"] = ids(1)
-    if where == "index":
-        monkeypatch.setattr(search.bm25, "BM25Index", _UnreadableIndex)
-    else:
-        engines["stale"] = (True, None)  # fails on the comparison, after the marker is written
+    monkeypatch.setattr(search.bm25.BM25Index, "load", unreadable)
     assert hook(project, pattern="apply_discount") is None
-    assert (project / ".code-intel" / ".staleness_warned").exists() == (where == "behind_unknown")
 
 
 def test_a_failure_is_logged_once_at_debug_with_its_traceback(project: Path, engines, caplog) -> None:

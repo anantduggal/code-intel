@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
+from code_intel.freshness.current import of_no_language
 from code_intel.freshness.refresh import (
     DoneWhole,
     Fallback,
@@ -65,7 +66,8 @@ def _inputs(
     programs = {n.file_path: language for n in known if (language := (n.metadata or {}).get(LANGUAGE)) is not None}
     programs_now = {path: language for path in now if (language := ask(path)) is not None}
     changed = ChangedFileSet(added=sorted(now & paths - there), removed=sorted(paths - now), modified=sorted(now & paths & there))
-    if (folder := notes.changed_folder()) is not None:
+    folders = notes.changed_folders(root)
+    if (folder := of_no_language(folders)) is not None:
         return Fallback(f"{folder} came, went or changed, and types are read there")
     if (decides := decides_links(changed, notes.links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
@@ -92,7 +94,8 @@ def _inputs(
     plugins = _done_whole_by_turn()
     programs |= programs_now
     others = of(lambda path: any(plugin.owns(path) or programs.get(path) == plugin.id for plugin in plugins), now)
-    whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs)
+    looked_in = {language for language, _folder in folders}
+    whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs, looked_in)
     return python, typescript, asked(changed, notes.ts_imports) is not None, asked(changed, notes.whole_graph) is not None, whole
 
 
@@ -111,6 +114,7 @@ def _state(base: KnowledgeGraph) -> SourceState:
         _import_sources=base._import_sources.copy(),
         _type_sources=base._type_sources.copy(),
         _import_digests=base._import_digests.copy(),
+        kept=base.kept.copy(),
         _checked=base._checked.copy(),
         _unanswered=base._unanswered,
     )
@@ -140,6 +144,11 @@ def _place(edge: Edge, path: str) -> tuple[int, int, int, str]:
             phase = 6  # what a ``self.x()`` that resolves to nothing may run comes after the overrides of what was resolved
         if "wrapper" in edge.metadata:
             phase = _PHASE[EdgeType.DEFINES]  # ``memo(Row)``: the parser adds it with the component
+    elif edge.type in ASIDE_EDGES and not is_ts_path(path):
+        above = edge.source_id.endswith(f":{NodeKind.FIELD}")
+        return 0, 4, _OF_A_FIELD_ABOVE if above else _ASIDE_TURN.get(NodeKind(edge.target_id.rpartition(":")[2]), 0), path
+    elif edge.type == EdgeType.REFERENCES and not is_ts_path(path):
+        phase = 4  # handed on, among the calls of its file
     elif edge.type == EdgeType.IMPORTS:
         phase = 3 if edge.metadata.get("deferred") else 2
     elif edge.type == EdgeType.ROUTES_TO:
@@ -152,6 +161,10 @@ def _place(edge: Edge, path: str) -> tuple[int, int, int, str]:
 
 
 _LINKED_LATER = {EdgeType.ROUTES_TO, EdgeType.CALLS_ENDPOINT}  # by the passes over all languages
+#: Who reads and who sets a thing of Python, beside the calls of the files, which are 0: a field of a subclass sets the one above before them
+#: all, a use of a field stands with the calls of its file, that of a constant and then of a variable behind those of all files.
+_ASIDE_TURN = {NodeKind.CONSTANT: 1, NodeKind.VARIABLE: 2}
+_OF_A_FIELD_ABOVE = -1
 _CALL_PHASE = {"override_dispatch": 5, "constructor_init": 7, "test_client": 9, "unwrap": 10, "request": 13}
 _PHASE = {
     EdgeType.CONTAINS: 0,

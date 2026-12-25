@@ -1,0 +1,1 @@
+A Rust call on a value of unknown type is a possible call (0.6) of the one trait in scope that has the method and is implemented for a type of another crate or for a type parameter.

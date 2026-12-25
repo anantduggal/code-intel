@@ -21,10 +21,9 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from pipeline.frameworks import pyast, routes
+from pipeline.frameworks import pynotes, routes
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
-from pipeline.frameworks.pyindex import py_index
 
 
 def _strs(value: Any) -> tuple[str, ...]:
@@ -71,29 +70,16 @@ class ConfigPlugin(BaseFrameworkPlugin):
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         if not self.route_decorators:
             return
-        idx = py_index(ctx)
         for fp in ctx.files("python"):
-            root = idx.tree(fp)
-            if root is None:
-                continue
-            for d in pyast.iter_definitions(root):
-                if d.kind != "function":
-                    continue
-                for dec in d.decorators:
-                    name, call = pyast.decorator_call(dec)
-                    if name is None:
+            for local, line, name, args, by_keyword in ctx.note(fp, pynotes.decorated):
+                for rule in self.route_decorators:
+                    if not fnmatch.fnmatchcase("@" + name, "@" + str(rule["decorator"]).lstrip("@")):
                         continue
-                    for rule in self.route_decorators:
-                        if not fnmatch.fnmatchcase("@" + name, "@" + str(rule["decorator"]).lstrip("@")):
-                            continue
-                        path = None
-                        if call is not None:
-                            path = pyast.string_value(call.arg(int(rule.get("path_arg", 0)), rule.get("path_kw")))
-                        if path is None:
-                            continue
-                        method = str(rule.get("method", "ANY"))
-                        if call is not None and rule.get("method_kw") in call.kwargs:
-                            method = pyast.string_value(call.kwargs[rule["method_kw"]]) or method
-                        handler = ctx.symbol(fp, d.local)
-                        yield EndpointHit(method.upper(), routes.canonical(path), handler.id if handler else None,
-                                          fp, dec.start_point[0] + 1, self.id, {"raw_path": path, "decorator": name})
+                    at, keyword = int(rule.get("path_arg", 0)), rule.get("path_kw")
+                    path = by_keyword[keyword] if keyword in by_keyword else args[at] if at < len(args) else None
+                    if path is None:
+                        continue
+                    method = by_keyword.get(rule.get("method_kw")) or str(rule.get("method", "ANY"))
+                    handler = ctx.symbol(fp, local)
+                    yield EndpointHit(method.upper(), routes.canonical(path), handler.id if handler else None,
+                                      fp, line, self.id, {"raw_path": path, "decorator": name})

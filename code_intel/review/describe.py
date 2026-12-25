@@ -31,11 +31,12 @@ import json
 import logging
 import re
 import subprocess
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from code_intel.models import Node
 from code_intel.review.checks import Context, _external_may_define, is_test_path, qual_of, span
@@ -44,6 +45,7 @@ from code_intel.review.model import Evidence, Finding, Report
 from code_intel.review.own_code import drop_docstring
 from code_intel.review.py_names import Place
 from code_intel.review.snapshot import git
+from code_intel.review.sources import read_blob
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +55,7 @@ BEHAVIOUR_RULES = {"broken-call", "removed-still-referenced", "public-api-break"
 BREAKING_RULES = {"broken-call", "removed-still-referenced", "public-api-break", "override-drift"}
 
 MAX_UNCLAIMED = 8  # beyond this the description is not a summary of the change at all; one note says so
-MAX_WHY = 5  # blame lookups are one git call each; five reasons are enough to make the point
+MAX_WHY = 5  # five reasons are enough to make the point
 
 _NO_BEHAVIOUR = re.compile(
     r"\b(no|without|zero)\s+(functional|behaviou?ral|behaviou?r|user[- ](facing|visible)|semantic|logic)\s+changes?\b"
@@ -291,6 +293,87 @@ def _git_out(repo: str | Path, *args: str, stdin: str | None = None, timeout: fl
 # ── the why of touched lines ────────────────────────────────────────────────
 
 
+class Commit(NamedTuple):
+    subject: str
+    body: str
+    time: float
+    day: str  # YYYY-MM-DD
+
+
+class Ancestry:
+    """What git says of the history behind one commit, each thing asked once. A review has one, of its base, for all its checks
+    (:meth:`code_intel.review.checks.Context.ancestry`); they run side by side, so one asks and the others wait for it."""
+
+    def __init__(self, repo: str | Path, sha: str) -> None:
+        self.repo, self.sha = Path(repo), sha
+        self._asking = threading.RLock()
+        self._commits: dict[str, Commit | None] = {}
+        self._blamed: dict[tuple[str, ...], list[tuple[str, int]]] = {}
+        self._listed: frozenset[str] | None = None
+        self._cut: frozenset[str] | None = None
+
+    def commits(self, shas: Collection[str]) -> dict[str, Commit]:
+        """Those of these commits that git can show, by their full sha. One without a date is as old as can be."""
+        with self._asking:
+            if asked := sorted(set(shas) - self._commits.keys()):
+                said = iter(_git_out(self.repo, "show", "-s", "--ignore-missing", "--format=%H%x00%ct%x00%cs%x00%s%x00%b%x00", *asked).split("\0"))
+                for sha, seconds, day, subject, body in zip(said, said, said, said, said, strict=False):
+                    self._commits[sha.strip()] = Commit(subject.strip(), body, float(seconds or 0), day)
+                for sha in asked:
+                    self._commits.setdefault(sha, None)
+            return {sha: said for sha in shas if (said := self._commits[sha]) is not None}
+
+    def blame(self, path: str, blocks: list[tuple[int, int]], ignored: Collection[str]) -> list[tuple[str, int]]:
+        """(commit, line) for the lines of *blocks*, past the *ignored* commits. A block that begins behind the end of the file is left out:
+        git refuses the others with it."""
+        with self._asking:
+            last = _line_count(read_blob(self.repo, self.sha, path) or b"")
+            within = [arg for a, b in blocks if a <= last for arg in ("-L", f"{a},{b}")]
+            if not within:
+                return []
+            words = (*(arg for c in sorted(ignored)[:_MAX_IGNORED] for arg in ("--ignore-rev", c)), *within, self.sha, "--", path)
+            if words not in self._blamed:
+                out = _git_out(self.repo, "blame", "--porcelain", *words, timeout=15 * len(within))  # 30 s a block, which is two words
+                self._blamed[words] = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)", out, re.MULTILINE)]
+            return self._blamed[words]
+
+    @property
+    def listed(self) -> frozenset[str]:
+        """The formatting commits that the project itself lists."""
+        with self._asking:
+            if self._listed is None:
+                self._listed = frozenset(_ignore_revs_file(self.repo, self.sha))
+            return self._listed
+
+    @property
+    def cut(self) -> frozenset[str]:
+        with self._asking:
+            if self._cut is None:
+                self._cut = frozenset(_cut_commits(self.repo))
+            return self._cut
+
+
+def _cut_commits(repo: str | Path) -> set[str]:
+    """The commits a shallow clone's history starts at. Their parents are missing, so git blames them for every older
+    line too. A repository's own first commit is none of them, though git lists it in a clone as deep as the history: the
+    raw format shows the parents a commit was made with, there or not, and it has none."""
+    listed = Path(repo, _git_out(repo, "rev-parse", "--git-path", "shallow", timeout=10).strip())
+    if not listed.is_file() or not (cut := set(listed.read_text().split())):
+        return set()
+    raw = _git_out(repo, "log", "--no-walk", "--format=raw", *sorted(cut), timeout=10)
+    return cut - {c[:40] for c in re.split(r"^commit ", raw, flags=re.MULTILINE) if c and "\nparent " not in c}
+
+
+def _ignore_revs_file(repo: str | Path, sha: str) -> set[str]:
+    """The commits *sha*'s ``.git-blame-ignore-revs`` lists that this clone has (an unknown one makes blame fail)."""
+    text = _git_out(repo, "show", f"{sha}:.git-blame-ignore-revs", timeout=10)
+    listed = sorted({s for ln in text.splitlines() if re.fullmatch(r"[0-9a-f]{40}", s := ln.split("#", 1)[0].strip())})
+    if not listed:
+        return set()
+    have = _git_out(repo, "cat-file", "--batch-check", stdin="\n".join(listed) + "\n", timeout=10)
+    return {p[0] for ln in have.splitlines() if len(p := ln.split()) == 3 and p[1] == "commit"}  # "<sha> commit <size>"
+
+
 @dataclass
 class Reason:
     sha: str
@@ -300,6 +383,8 @@ class Reason:
     stated: list[str] = field(default_factory=list)  # sentences of the message that give a reason
     mechanical: bool = False  # a formatter / typo / lint commit: it moved the lines, it does not say why
     past: list[str] = field(default_factory=list)  # formatting commits blame looked past to reach this one
+    time: float = 0.0  # of the commit, in seconds
+    day: str = ""  # YYYY-MM-DD
 
     @property
     def blame_fact(self) -> str:
@@ -313,9 +398,9 @@ class Reason:
         return not self.mechanical and bool(self.refs or self.stated or _REASON.search(self.subject))
 
 
-def why_of_lines(repo: str | Path, sha: str, path: str, lines: list[int], look_past_formatting: bool = True,
+def why_of_lines(ancestry: Ancestry, path: str, lines: list[int], look_past_formatting: bool = True,
                  unknown: set[tuple[str, int]] | None = None) -> list[Reason]:
-    """Which commits added these lines of *path* at *sha*, with their subjects and the issues they cite.
+    """Which commits added these lines of *path* at the commit of *ancestry*, with their subjects and the issues they cite.
 
     ``git blame`` on the base side. With *look_past_formatting*, blame skips the shas in ``.git-blame-ignore-revs``
     and looks again past each commit that only reformats, so a line reaches the commit that wrote it. Each commit's
@@ -329,22 +414,24 @@ def why_of_lines(repo: str | Path, sha: str, path: str, lines: list[int], look_p
     # does not load it.
     from code_intel.advanced.why import is_mechanical, parse_refs, reasons
 
-    blame = _LineOwners(repo, sha, path, is_mechanical)
+    blame = _LineOwners(ancestry, path, is_mechanical)
     out = []
-    for c, lns in blame.of(lines, look_past_formatting).items():
-        subject, body = blame.message(c)
-        if not subject and not body:
+    owners = blame.of(lines, look_past_formatting)
+    said = ancestry.commits(owners)
+    for c, lns in owners.items():
+        if c not in said:
             continue  # git could not show the commit: there is no message to read a reason from
+        subject, body, seconds, day = said[c]
         text = subject + "\n" + body
         refs = set(_REF.findall(text)) | {m.group(1) for r in parse_refs(text) if (m := re.search(r"(\d+)$", r))}
         out.append(Reason(c, subject, sorted(refs), sorted(lns), stated=reasons(subject, body),
-                          mechanical=is_mechanical(subject), past=sorted(blame.past.get(c, ()))))
+                          mechanical=is_mechanical(subject), past=sorted(blame.past.get(c, ())), time=seconds, day=day))
     if unknown is not None:
         unknown |= {(path, line) for line in blame.unknown}
     return out
 
 
-_MAX_BLOCKS = 20  # git blame calls per question: one per contiguous block of lines
+_MAX_BLOCKS = 20  # contiguous blocks of lines per question
 _MAX_REBLAME = 3  # formatting passes to look past (black, then ruff, then a typo sweep is already a deep case)
 _MAX_IGNORED = 50  # --ignore-rev arguments per blame call
 
@@ -358,29 +445,20 @@ class _LineOwners:
     commit that only reformats, and :attr:`past` records the ones it looked past: plain ``git blame`` names them,
     and the finding must say why it names another commit."""
 
-    repo: str | Path
-    sha: str
+    ancestry: Ancestry
     path: str
     is_mechanical: Callable[[str], bool]
     past: dict[str, set[str]] = field(default_factory=dict)  # commit -> the formatting commits looked past
     unknown: set[int] = field(default_factory=set)  # lines older than a shallow clone's history
-    _messages: dict[str, tuple[str, str]] = field(default_factory=dict)
-
-    def message(self, commit: str) -> tuple[str, str]:
-        """(subject, body) of *commit*; ("", "") when git cannot show it."""
-        if commit not in self._messages:
-            subject, _, body = _git_out(self.repo, "show", "-s", "--format=%s%x00%b", commit).partition("\0")
-            self._messages[commit] = (subject.strip(), body)
-        return self._messages[commit]
 
     def of(self, lines: list[int], look_past_formatting: bool = True) -> dict[str, set[int]]:
         """{commit: the given lines it wrote}."""
         if not look_past_formatting:
             return self._blame(lines, set())
-        ignored = _ignore_revs_file(self.repo, self.sha)
+        ignored = set(self.ancestry.listed)  # what is added below is looked past for these lines alone
         owners = self._blame(lines, ignored)
         for _ in range(_MAX_REBLAME):
-            fmt = {c for c in owners if c not in ignored and self.is_mechanical(self.message(c)[0])}
+            fmt = {c for c, said in self.ancestry.commits(owners.keys() - ignored).items() if self.is_mechanical(said.subject)}
             ignored |= fmt
             if not fmt or not self._look_past(owners, fmt, ignored):
                 break
@@ -406,29 +484,19 @@ class _LineOwners:
         return True
 
     def _blame(self, lines: list[int], ignored: set[str]) -> dict[str, set[int]]:
-        """{commit: lines it wrote}, one ``git blame`` per contiguous block, skipping the *ignored* commits."""
-        skip = [arg for c in sorted(ignored)[:_MAX_IGNORED] for arg in ("--ignore-rev", c)]
+        """{commit: lines it wrote}, skipping the *ignored* commits."""
         owners: dict[str, set[int]] = {}
-        cut = _cut_commits(self.repo)
-        for a, b in _blocks(lines)[:_MAX_BLOCKS]:
-            out = _git_out(self.repo, "blame", "--porcelain", *skip, "-L", f"{a},{b}", self.sha, "--", self.path)
-            for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)", out, re.MULTILINE):
-                if m.group(1) in cut:
-                    self.unknown.add(int(m.group(2)))
-                else:
-                    owners.setdefault(m.group(1), set()).add(int(m.group(2)))
+        for commit, line in self.ancestry.blame(self.path, _blocks(lines)[:_MAX_BLOCKS], ignored):
+            if commit in self.ancestry.cut:
+                self.unknown.add(line)
+            else:
+                owners.setdefault(commit, set()).add(line)
         return owners
 
 
-def _cut_commits(repo: str | Path) -> set[str]:
-    """The commits a shallow clone's history starts at. Their parents are missing, so git blames them for every older
-    line too. A repository's own first commit is none of them, though git lists it in a clone as deep as the history: the
-    raw format shows the parents a commit was made with, there or not, and it has none."""
-    listed = Path(repo, _git_out(repo, "rev-parse", "--git-path", "shallow", timeout=10).strip())
-    if not listed.is_file() or not (cut := set(listed.read_text().split())):
-        return set()
-    raw = _git_out(repo, "log", "--no-walk", "--format=raw", *sorted(cut), timeout=10)
-    return cut - {c[:40] for c in re.split(r"^commit ", raw, flags=re.MULTILINE) if c and "\nparent " not in c}
+def _line_count(data: bytes) -> int:
+    """The lines of a file as git counts them: the last one may have no line end."""
+    return data.count(b"\n") + (data[-1:] not in (b"", b"\n"))
 
 
 def _blocks(lines: list[int]) -> list[tuple[int, int]]:
@@ -440,16 +508,6 @@ def _blocks(lines: list[int]) -> list[tuple[int, int]]:
         else:
             blocks.append((ln, ln))
     return blocks
-
-
-def _ignore_revs_file(repo: str | Path, sha: str) -> set[str]:
-    """The commits *sha*'s ``.git-blame-ignore-revs`` lists that this clone has (an unknown one makes blame fail)."""
-    text = _git_out(repo, "show", f"{sha}:.git-blame-ignore-revs", timeout=10)
-    listed = sorted({s for ln in text.splitlines() if re.fullmatch(r"[0-9a-f]{40}", s := ln.split("#", 1)[0].strip())})
-    if not listed:
-        return set()
-    have = _git_out(repo, "cat-file", "--batch-check", stdin="\n".join(listed) + "\n", timeout=10)
-    return {p[0] for ln in have.splitlines() if len(p := ln.split()) == 3 and p[1] == "commit"}  # "<sha> commit <size>"
 
 
 # ── checks ───────────────────────────────────────────────────────────────────
@@ -691,7 +749,7 @@ def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
     # a fix that undoes-recent-fix already reports is one comment, not two
     seen: set[str] = {f.facts["commit"] for f in report.findings if f.rule == "undoes-recent-fix"}
     for sid, node, lines in _removed_lines(report):
-        for r in why_of_lines(repo, report.base_sha, node.file_path, lines):
+        for r in why_of_lines(report.context.ancestry(repo), node.file_path, lines):
             if r.sha in seen or not r.gives_a_reason:
                 continue  # a reformat says nothing about why; a commit with no reason has none to defend
             seen.add(r.sha)

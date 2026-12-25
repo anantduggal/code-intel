@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
@@ -114,6 +114,18 @@ class OtherModules:
             self._files[package] = self._look_for(package)
         return self._files[package]
 
+    def said_of(self, package: str) -> Iterator[bytes]:
+        """What tells the files of a package from others under the same import path: a download never changes, and its folder has the module's
+        version in its name, however deep in it the package is; of a `vendor` folder it is the text."""
+        for file in self.files(package):
+            if self._downloads is not None and file.is_relative_to(self._downloads):
+                yield f"{file.relative_to(self._downloads).as_posix()} {file.stat().st_size}\n".encode()
+            else:
+                yield f"{file.name}\n".encode() + file.read_bytes()
+
+    def text(self, package: str) -> bytes:
+        return b"\n".join(file.read_bytes() for file in self.files(package))
+
     def _look_for(self, package: str) -> list[Path]:
         if not _is_path(package):
             return []
@@ -137,11 +149,18 @@ def _is_path(path: str) -> bool:
 
 def _go_files(folder: Path, module: Path) -> list[Path]:
     try:
-        found = sorted(f for f in folder.iterdir() if f.suffix == ".go" and not f.name.endswith("_test.go") and f.name[0] not in "._")
         inside = module.resolve()
-        return [f for f in found if f.is_file() and os.access(f, os.R_OK) and f.resolve().is_relative_to(inside)]
+        here = folder.resolve().is_relative_to(inside)
+        with os.scandir(folder) as entries:  # which says what each is without another question to the disk
+            named = [e for e in entries if e.name.endswith(".go") and not e.name.endswith("_test.go") and e.name[0] not in "._"]
+        found = (Path(e.path) for e in named if (here and e.is_file() if not e.is_symlink() else _is_file_inside(Path(e.path), inside)))
+        return sorted(f for f in found if os.access(f, os.R_OK))
     except OSError:
         return []
+
+
+def _is_file_inside(link: Path, inside: Path) -> bool:
+    return link.is_file() and link.resolve().is_relative_to(inside)
 
 
 def _escaped(path: str) -> str:

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from code_intel.agent.setup import rules_block
 from code_intel.review.price import load_prices
 
 pytestmark = pytest.mark.measuring
@@ -450,6 +451,11 @@ def test_sanity_gate_judges_each_arm_on_its_own_tasks():
     assert sanity_check.verdict({**mcp, "arm": "DS", "used_ci": True, "ci_errors": 0, "ci_error_answers": 1}) == ""
 
 
+def _rules_sha() -> str:
+    """Of the block that `code-intel setup` writes."""
+    return run.rules_info(run.marked_block(rules_block(), run.RULES_MARKS))["setup_rules_sha"]
+
+
 def test_arm_s_runs_code_intel_setup_in_the_work_dir(tmp_path):
     """Arm S end to end on a tiny repo: graph build, preflight, `code-intel setup`, the fake agent sees its .mcp.json."""
     repo = tmp_path / "shop"
@@ -515,7 +521,7 @@ def test_arm_s_runs_code_intel_setup_in_the_work_dir(tmp_path):
     s = rows["S"]
     assert not s.get("harness_error"), s.get("harness_error")
     assert s["used_ci"] and s["mcp_status"] == {"codeintel": "connected"} and s["f1"] == 1.0
-    assert 10 <= s["setup_rules_lines"] <= 120 and "created   CLAUDE.md" in s["setup_output"]
+    assert s["setup_rules_sha"] == _rules_sha() and "created   CLAUDE.md" in s["setup_output"]
     assert not rows["A"]["used_ci"]
 
 
@@ -1374,7 +1380,7 @@ def test_codex_arms_d_and_ds_end_to_end(tmp_path):
     assert r.returncode == 0, r.stderr[-2000:] + r.stdout[-2000:]
     rows = {x["arm"]: x for x in map(json.loads, (out / "results.jsonl").read_text().splitlines())}
     assert not rows["DS"].get("harness_error"), rows["DS"].get("harness_error")
-    assert rows["DS"]["used_ci"] and rows["DS"]["setup_rules_lines"] >= 10 and not rows["D"]["used_ci"]
+    assert rows["DS"]["used_ci"] and rows["DS"]["setup_rules_sha"] == _rules_sha() and not rows["D"]["used_ci"]
     assert all(x["agent"] == "codex" and x["agent_version"] == "codex-cli 0.0.0-fake" for x in rows.values())
     assert all(x["metric"] == "func@10" and x["f1"] == 1.0 and x["cost_usd"] is None for x in rows.values())
     runs = [json.loads(x) for x in argv_log.read_text().splitlines()]

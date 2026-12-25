@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from code_intel.models import Node, is_listed
+from code_intel.constants import ASIDE_KINDS
+from code_intel.models import Node
 from code_intel.profiling import count_work
 
 
@@ -23,21 +24,18 @@ class SymbolTable:
 
     @classmethod
     def of(cls, nodes: Iterable[Node]) -> SymbolTable:
-        """The table of a stored graph as the build had it: every symbol that has a qualified name, in the order of the files and their
-        lines, without those that are there for one question only: no stage registers them."""
+        """The table of a stored graph: every symbol that has a qualified name, in the order of the files and their lines."""
         table = cls()
-        for node in sorted(
-            (n for n in nodes if n.qualified_name is not None and is_listed(n)), key=lambda n: (n.file_path, n.start_line or 0, n.id)
-        ):
+        for node in sorted((n for n in nodes if n.qualified_name is not None), key=lambda n: (n.file_path, n.start_line or 0, n.id)):
             table.add(node)
         return table
 
     def add(self, node: Node) -> None:
-        """Register a node by its qualified_name.
+        """Register a node by its qualified_name, unless it is one of `ASIDE_KINDS`: no import leads to such a one.
 
         Also updates the _by_name reverse index for O(1) bare-name lookups.
         """
-        if node.qualified_name is None:
+        if node.qualified_name is None or node.kind in ASIDE_KINDS:
             return
         self._choose(node)
         self._by_file.setdefault(node.file_path, []).append(node.qualified_name)
