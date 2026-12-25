@@ -10,10 +10,10 @@ lists with an installed toolchain.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence, Set
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from functools import cache, reduce
-from itertools import chain, compress, groupby, takewhile
+from itertools import chain, compress, groupby, product, takewhile
 from math import prod
 from operator import or_
 from pathlib import PurePosixPath
@@ -339,12 +339,32 @@ def taken_away(before: tuple[str, ...], after: tuple[str, ...], promised: tuple[
     each_system = {system: builds.of_port(system) for system in PORTS}
     had, has, counts = (reduce(or_, map(builds.compiling, each), 0) & builds.plain for each in (before, after, promised))
     lost = had & counts & ~has & reduce(or_, each_system.values())
-    if not lost:
-        return None
+    return _taken(each_system, lost, has) if lost else None
+
+
+def _taken(each_system: Mapping[str, int], lost: int, has: int) -> Taken:
     told_apart = len(set(each_system.values())) > 1
     systems = tuple(system for system, own in each_system.items() if told_apart and own & lost)
     left = tuple(system for system, own in each_system.items() if told_apart and own & has and not own & lost)
     return Taken(systems, left, not any(each_system[system] & has for system in systems))
+
+
+@cache
+def replaced(before: tuple[str, ...], after: tuple[str, ...], file: str, release: int = 0) -> dict[tuple[int, int], Taken | None]:
+    """Which declaration of a name builds of a file had before a change, and which they have now, by the build_condition of each: each such
+    pair with the builds in which it is so, None for every build of the file that had one. All pairs where the conditions say too much."""
+    builds = _Builds((*before, *after, file), release)
+    if not builds.known:
+        return dict.fromkeys(product(range(len(before)), range(len(after))))
+    had, has, own = builds.each_alone(before), builds.each_alone(after), builds.compiling(file)
+    own = own & builds.plain or own  # one that only `-tags` compiles
+    each_system = {system: builds.of_port(system) & own for system in PORTS}
+    rest = own & reduce(or_, had, 0) & (reduce(or_, each_system.values()) or own)
+    out: dict[tuple[int, int], Taken | None] = {}
+    for (i, was), (j, now) in product(enumerate(had), enumerate(has)):
+        if both := was & now & rest:
+            out[i, j] = None if both == rest else _taken(each_system, both, rest & ~both)
+    return out
 
 
 def meant(caller: str, declared: tuple[str, ...], release: int = 0) -> tuple[int | None, tuple[int, ...]]:

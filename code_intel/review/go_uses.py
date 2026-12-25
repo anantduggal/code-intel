@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, TypeAlias
 
 from code_intel.review.go_breaks import sides, where_taken
 from pipeline.languages.engine import text
-from pipeline.languages.go_build import build_condition, head_of, taken_away
+from pipeline.languages.go_build import Taken, build_condition, head_of, replaced, taken_away
 from pipeline.languages.go_parse import Asking, imports_of, part, settled
 from pipeline.languages.go_surface import (
     BASIC,
@@ -37,8 +37,9 @@ from pipeline.languages.go_types import GO_BASIC_TYPES
 if TYPE_CHECKING:
     from tree_sitter import Node as Tree
 
-    from code_intel.models import Node
+    from code_intel.models import Edge, Node
     from code_intel.review.checks import Context
+    from code_intel.review.judges import SideFiles
     from pipeline.languages.go_surface import Package, Surface
 
 
@@ -48,45 +49,96 @@ class GoUses:
 
     calls: dict[str, _Calls] = field(default_factory=dict)  # path -> the calls in the file as it is now
     called: dict[str, str] = field(default_factory=dict)  # path before the change -> the name of its package
-    uses: dict[tuple[str, str], dict[int, list[Tree]]] = field(default_factory=dict)  # (definition, path) -> line -> see _names
+    uses: dict[tuple[str, str, bool], dict[int, list[Tree]]] = field(default_factory=dict)  # (definition, path, sure) -> line -> see _names
+    moved: dict[str, str] = field(default_factory=dict)  # path before the change -> path now, of the files that have another one
+    ways: dict[tuple[str, str, str], tuple[set[str], set[str]]] = field(default_factory=dict)  # (folder, that now, the user's) -> see _ways
 
 
-def kept(ctx: Context) -> GoUses:
+class _NoLinks:
+    """The graph of a change that nobody built: what is asked of it is about methods."""
+
+    def __init__(self) -> None:
+        self.outgoing: dict[str, list[Edge]] = {}
+        self.symbols: dict[str, Node] = {}
+
+    def file_of(self, sid: str) -> str:
+        return sid.split(":", 1)[0]
+
+
+@dataclass
+class TwoSides:
+    """What the questions here need of a change where no review of it runs."""
+
+    base: SideFiles
+    head: SideFiles
+    go_sides: tuple[Surface, Surface] | None = None
+    go_uses: GoUses | None = None
+    hix: _NoLinks = field(default_factory=_NoLinks)
+
+
+class GoJudge:
+    """:class:`~code_intel.review.judges.Judge` for Go."""
+
+    def __init__(self, base: SideFiles, head: SideFiles) -> None:
+        self._change = TwoSides(base, head)
+
+    def settles(self, gone: Node) -> bool:
+        """A name of a package. A method is known here by its name alone, and one of another type can have that; what a function declares inside is
+        used in it alone."""
+        return not {".", "#"} & set(_name(gone))
+
+    def lines(self, gone: Node, home: str, path: str) -> dict[int, str | None]:
+        """A name belongs to its folder: which file of that has it now does not matter."""
+        change, out = self._change, dict[int, str | None]()
+        kept(change).moved[gone.file_path] = home
+        for sure in (False, True):
+            for line in _uses(change, gone, path, sure=sure):
+                if (where := lost_to(change, gone, path, line, sure=sure, all_that_changed=False)) is not None:
+                    out[line] = where if sure else None
+        return dict(sorted(out.items()))
+
+
+def kept(ctx: Context | TwoSides) -> GoUses:
     if ctx.go_uses is None:
-        ctx.go_uses = GoUses()
+        files = () if isinstance(ctx, TwoSides) else ctx.diff.files
+        ctx.go_uses = GoUses(moved={fd.old_path: fd.new_path for fd in files if fd.old_path and fd.new_path and fd.old_path != fd.new_path})
     return ctx.go_uses
 
 
-def _calls_in(ctx: Context, path: str) -> _Calls:
+def _calls_in(ctx: Context | TwoSides, path: str) -> _Calls:
     calls = kept(ctx).calls
     if path not in calls:
         calls[path] = _Calls(ctx, path)
     return calls[path]
 
 
-def _uses(ctx: Context, gone: Node, path: str) -> dict[int, list[Tree]]:
-    """The names in a file that are bound to the definition, by their lines."""
-    uses, at = kept(ctx).uses, (gone.id, path)
+def _uses(ctx: Context | TwoSides, gone: Node, path: str, *, sure: bool = True) -> dict[int, list[Tree]]:
+    """The names in a file that are bound to the definition, by their lines; without ``sure`` those of which nobody can say it, for the file
+    may read another copy of the package."""
+    uses, at = kept(ctx).uses, (gone.id, path, sure)
     if at not in uses:
         uses[at] = {}
-        for name in _names(ctx, gone, path):
+        for name in _names(ctx, gone, path, sure):
             uses[at].setdefault(name.start_point[0] + 1, []).append(name)
     return uses[at]
 
 
-def type_stays(ctx: Context, method: Node) -> bool:
+def type_stays(ctx: Context | TwoSides, method: Node) -> bool:
     """Whether the package still has the name of the type of a Go method that is gone, whose definition may be gone as well."""
     of = _name(method).rpartition(".")[0]
     return bool(of) and any(meaning.kind == "type" for meaning in _package(ctx, method, method.file_path).means.get(of, {}).values())
 
 
-def lost_to(ctx: Context, gone: Node, path: str, line: int, user: str = "") -> str | None:
+def lost_to(
+    ctx: Context | TwoSides, gone: Node, path: str, line: int, user: str = "", *, sure: bool = True, all_that_changed: bool = True
+) -> str | None:
     """What a line lost with a Go definition that is gone from its place: None for nothing, "" for all of it, and in words where, if
-    other builds still have it. ``user``: the function around the line, where it is known."""
+    other builds still have it. ``user``: the function around the line, where it is known. ``sure``: see _uses. ``all_that_changed``: a function
+    that is new, too, and does not take what the line gives it. Otherwise that is left to who tells of the new function (`pr/verdict.py`)."""
     name, (base, head) = _name(gone), sides(ctx)
     before, after = base.seen_from(_folder(gone.file_path), _called(ctx, gone), gone.file_path), _package(ctx, gone, path)
     had, has = base.meanings(before, name), head.meanings(after, name)
-    uses = _without_other_types(ctx, gone, path, line, user)
+    uses = _without_other_types(ctx, gone, path, line, user) if sure else _uses(ctx, gone, path, sure=False).get(line, [])
     if not uses:  # the word is one of something else
         return None
     calls = _calls_in(ctx, path)
@@ -95,22 +147,28 @@ def lost_to(ctx: Context, gone: Node, path: str, line: int, user: str = "") -> s
         own = "." not in name and name in _built_in(head.oldest_go(after.at))
         return None if own and not any(calls.is_no_call_of_the_language(use, name) for use in uses) else ""
     # what it took and gave is read as its names mean now: who writes `Order` has the type that the alias stands for
-    was = [
-        said
-        for home, meaning in had.values()
-        if (said := head.spelled(after if home is before else head.at(home.at) or home, meaning)) is not None
-    ]
-    now = [said for home, meaning in has.values() if (said := head.spelled(home, meaning)) is not None]
+    was = [head.spelled(after if home is before else head.at(home.at) or home, meaning) for home, meaning in had.values()]
+    now = [head.spelled(home, meaning) for home, meaning in has.values()]
+    known = [one for one in was if one is not None]
     # a method is known by its name alone here, so another type's may stand on the line as well: then all of them have to be refused
     every = all if "." in name else any
     # what cannot be worked out is not told: the compiler says it, and an error that is none costs whoever reads it
-    if was and any(one not in was and every(calls.refuses(use, one, was[0]) is True for use in uses) for one in now):
-        return ""
-    taken = taken_away(tuple(had) or ("",), tuple(has), (calls.condition,), head.oldest_go(after.at))
+    release, refused = head.oldest_go(after.at), list[Taken | None]()
+    for (i, j), where in replaced(tuple(had), tuple(has), calls.condition, release).items() if known else ():
+        one, old = now[j], was[i] or known[0]
+        if one is None or one == old or (one in known and was[i] is None):
+            continue
+        if not all_that_changed and one.kind == old.kind == "function" and one not in known:
+            continue
+        if every(calls.refuses(use, one, old) is True for use in uses):
+            refused.append(where)
+    if refused:
+        return "" if len(refused) > 1 or refused[0] is None else where_taken(refused[0])
+    taken = taken_away(tuple(had) or ("",), tuple(has), (calls.condition,), release)
     return where_taken(taken) if taken is not None else None
 
 
-def _without_other_types(ctx: Context, method: Node, path: str, line: int, user: str) -> list[Tree]:
+def _without_other_types(ctx: Context | TwoSides, method: Node, path: str, line: int, user: str) -> list[Tree]:
     """The uses of a method on a line of a function but for those on a value of another type, which the graph of the change knows for
     certain: each by its place, as a line can call both."""
     uses = _uses(ctx, method, path).get(line, [])
@@ -150,7 +208,7 @@ class NewSignature:
     written: tuple[str, str]  # as the files say it, before and after
 
 
-def signature(ctx: Context, node: Node) -> NewSignature | None:
+def signature(ctx: Context | TwoSides, node: Node) -> NewSignature | None:
     """What those have to give who call a definition that was not there before."""
     head = sides(ctx)[1]
     has = head.meanings(head.seen_from(_folder(node.file_path), _called(ctx, node), node.file_path), _name(node)).get(
@@ -160,7 +218,7 @@ def signature(ctx: Context, node: Node) -> NewSignature | None:
     return NewSignature(now, None, ("", _written(head, node))) if now is not None and now.kind == "function" else None
 
 
-def new_signature(ctx: Context, before: Node, after: Node) -> NewSignature | None:
+def new_signature(ctx: Context | TwoSides, before: Node, after: Node) -> NewSignature | None:
     """What changed for those who call a definition; None for nothing, as where a parameter has another name."""
     (base, head), name = sides(ctx), _name(after)
     old, own = base.seen_from(_folder(before.file_path), _called(ctx, before), before.file_path), _package(ctx, before, after.file_path)
@@ -180,12 +238,12 @@ def _can_be_one(side: Surface, was: Spelled, now: Spelled) -> bool:
     return all(len(some) == len(others) and all(map(side.can_be_one, some, others)) for some, others in pairs)
 
 
-def refused(ctx: Context, change: NewSignature, function: Node, path: str, at: list[int]) -> bool:
+def refused(ctx: Context | TwoSides, change: NewSignature, function: Node, path: str, at: list[int]) -> bool:
     """Whether Go surely refuses the call whose name begins at a place (``call_at`` of its link), as it stands after the change."""
     return refuses(ctx, change, function, path, at) is True
 
 
-def refuses(ctx: Context, change: NewSignature, function: Node, path: str, at: list[int]) -> bool | None:
+def refuses(ctx: Context | TwoSides, change: NewSignature, function: Node, path: str, at: list[int]) -> bool | None:
     """The same, with None where the text does not say."""
     calls, (line, before) = _calls_in(ctx, path), at
     uses = [use for use in _uses(ctx, function, path).get(line, ()) if calls.characters_before(use) == before]
@@ -215,15 +273,41 @@ def _condition(lines: list[str], path: str) -> str:
     return build_condition(path, first, cgo)
 
 
-def _names(ctx: Context, gone: Node, path: str) -> Iterator[Tree]:
+def _ways(ctx: Context | TwoSides, gone: Node, path: str) -> tuple[set[str], set[str]]:
+    """The import paths by which a file reaches the package of the definition, before the change and after it: those that lead to these files, and
+    those that may lead to another copy, as another module of the project reads the version that is published."""
+    (base, head), was, now = sides(ctx), _folder(gone.file_path), _now(ctx, gone)
+    user, at = head.module_around(_folder(path)), (was, now, _folder(path))
+    if at in kept(ctx).ways:
+        return kept(ctx).ways[at]
+    surely, maybe = set[str](), set[str]()
+    for side, folder in ((base, was), (head, was), (head, now)):
+        if (module := side.module_around(folder)) is None:
+            continue
+        for name in (name for name, where in side.modules.items() if where == module):
+            here = user is not None and head.reads_here(user, name, module)
+            (surely if here else maybe).add("/".join(filter(None, (name, folder[len(module) :].strip("/")))))
+    kept(ctx).ways[at] = surely, maybe - surely
+    return kept(ctx).ways[at]
+
+
+def _names(ctx: Context | TwoSides, gone: Node, path: str, sure: bool) -> Iterator[Tree]:
     """The names in a file that are bound to the definition: in its package the plain name, where no block declares it; elsewhere that
-    behind the name of the package, or the plain one after a dot import; of a method each one behind a dot."""
+    behind the name of the package, or the plain one after a dot import; of a method each one behind a dot. See _uses for ``sure``."""
     (base, head), (of, _, name) = sides(ctx), _name(gone).rpartition(".")
-    file, folder, called = head.syntax(path), _folder(gone.file_path), _called(ctx, gone)
+    file, folder, called = head.syntax(path), _now(ctx, gone), _called_now(ctx, gone)
     inside = _folder(path) == folder and head_of(file.source.decode(errors="replace"))[1] == called
-    module = base.module_around(folder)
-    paths = {"/".join(filter(None, (at, folder[len(where) :].strip("/")))) for at, where in base.modules.items() if where == module}
-    imported = {alias or called for alias, at in imports_of(file.root, file.source) if at in paths} if not of and not inside else set()
+    if not sure and (of or inside):
+        return
+    imported = set[str]()
+    if not of and not inside:
+        surely, maybe = _ways(ctx, gone, path)
+        no_module = base.module_around(_folder(gone.file_path)) is None and head.module_around(folder) is None
+        for alias, at in imports_of(file.root, file.source):
+            # without a go.mod the path begins with the place of the project below `$GOPATH/src`, which nothing here says
+            may = at in maybe or (no_module and "." in at.partition("/")[0] and f"/{at}".endswith(f"/{folder}" if folder else ""))
+            if at in surely if sure else may and at not in surely:
+                imported |= {alias} if alias else {called, _called(ctx, gone)}
     todo = [file.root]
     while todo:
         node = todo.pop()
@@ -352,7 +436,7 @@ class _Call:
 class _Calls:
     """The calls in a file, as far as its syntax says what they give and take."""
 
-    def __init__(self, ctx: Context, path: str) -> None:
+    def __init__(self, ctx: Context | TwoSides, path: str) -> None:
         head = sides(ctx)[1]
         self.ctx, self.path, self.head = ctx, path, head
         self.file: Syntax = head.syntax(path)
@@ -1056,12 +1140,26 @@ def _can_be_nil(kind: Written) -> bool:
     return how == SIGN and (word in ("*", "(", "map", "chan", "<-") or (word == "[" and kind[1] == (SIGN, "]")))
 
 
-def _package(ctx: Context, gone: Node, path: str) -> Package:
+def _package(ctx: Context | TwoSides, gone: Node, path: str) -> Package:
     """The package that the definition stood in, as a file sees it after the change."""
-    return sides(ctx)[1].seen_from(_folder(gone.file_path), _called(ctx, gone), path)
+    return sides(ctx)[1].seen_from(_now(ctx, gone), _called_now(ctx, gone), path)
 
 
-def _called(ctx: Context, gone: Node) -> str:
+def _now(ctx: Context | TwoSides, gone: Node) -> str:
+    """The folder that the package of the definition has now: another one if all its files moved."""
+    was = _folder(gone.file_path)
+    return was if was in sides(ctx)[1].folders else _folder(kept(ctx).moved.get(gone.file_path, gone.file_path))
+
+
+def _called_now(ctx: Context | TwoSides, gone: Node) -> str:
+    """The name of that package now."""
+    (base, head), called = sides(ctx), _called(ctx, gone)
+    if base.package(_folder(gone.file_path)).name != called:  # a program, or tests from outside
+        return called
+    return head.package(_now(ctx, gone)).name or called
+
+
+def _called(ctx: Context | TwoSides, gone: Node) -> str:
     """The name of the package that the definition stood in: `main` for a program. Of a file that was not there before, what it says now."""
     called, path = kept(ctx).called, gone.file_path
     if path not in called:

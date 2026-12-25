@@ -176,7 +176,7 @@ def _rebound(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
     """The first three files that still name a removed symbol, with the lines, then how many more."""
     shown = "; ".join(
-        links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None, format_places([[line] for line in ref["lines"]]))
+        links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None, format_places([[line] for line in ref["lines"]])) + ref.get("where", "")
         for ref in refs[:3]
     )
     return shown + (f" +{len(refs) - 3}" if len(refs) > 3 else "")

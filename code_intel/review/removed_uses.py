@@ -3,8 +3,8 @@
 The new graph has no node for a removed definition, so nothing leads to its users. ``git grep`` finds the files that
 name it. In Python each use is then settled by what it is a use of: a name by the import or module it comes from, an
 attribute by the class of the object it is read from, looked up along that class's bases as they are now. In TypeScript
-and JavaScript a name is settled by the relative import it comes from. Whatever the code does not settle is unclear:
-said, never guessed.
+and JavaScript a name is settled by the relative import it comes from. Go has a judge of its own (``judges.py``).
+Whatever the code does not settle is unclear: said, never guessed.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ from code_intel.models import Node
 from code_intel.review.bound_again import lines_bound_again
 from code_intel.review.checks import Index, class_id_of, code_uses, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
+from code_intel.review.go_uses import GoJudge
+from code_intel.review.judges import Judge, SideFiles
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import FUNCTIONS, Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
@@ -59,6 +61,10 @@ _ADDS_NO_PLAIN_NAME = frozenset(
 )
 #: Methods that Python passes the class to without a decorator (data model, "Basic customization" and "__init_subclass__").
 _IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
+
+
+#: The languages in which a judge of their own says what a definition took with it, by the ending of its file.
+_JUDGES: dict[str, Callable[[SideFiles, SideFiles], Judge]] = {".go": GoJudge}
 
 
 _FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
@@ -94,6 +100,7 @@ class Use:
     owners: tuple[int, ...] | None = (
         None  # the first lines of the definitions around it, outermost first; None where nobody said (Python does)
     )
+    where: str = ""  # in words, the builds in which it is so: " on windows"; "" for all
 
 
 class Queryable(Protocol):
@@ -134,6 +141,10 @@ class _Side(Protocol):
     def importers(self, old: str, now: str) -> set[str]:
         """The files that import a file of TypeScript or JavaScript in whatever way, as the build resolved it. *old* and *now*: its path on
         each side; *now* need not be there any more."""
+        ...
+
+    def judge(self, ending: str) -> Judge | None:
+        """The one of a language that has its own, made of both sides."""
         ...
 
 
@@ -198,6 +209,10 @@ class _Stored:
         out = {path for by_path in hits.values() for path, lines in by_path.items() if any(map(_BRINGS.search, lines.values()))}
         return out | {path for path in files if index and PurePosixPath(path).is_relative_to(file.parent)}
 
+    def judge(self, ending: str) -> Judge | None:
+        made = _JUDGES.get(ending)
+        return made(SideFiles(self.repo, self.diff.base), SideFiles(self.repo, self.diff.head)) if made is not None else None
+
 
 @dataclass
 class _InMemory:
@@ -241,6 +256,9 @@ class _InMemory:
     def importers(self, old: str, now: str) -> set[str]:
         links = self.base.incoming.get(f"{old}:{PurePosixPath(old).name}:{NodeKind.FILE}", ())
         return {self.base.file_of(e.source_id) for e in links if e.type == EdgeType.IMPORTS}
+
+    def judge(self, ending: str) -> Judge | None:
+        """A review asks the judge of a language itself, with its graph (:func:`~code_intel.review.go_uses.lost_to`)."""
 
 
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
@@ -408,6 +426,9 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
             (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it, given_as=given_as, with_names=names)),
             key=lambda u: (u.path, u.line),
         )
+    if (judge := head.judge(gone)) is not None:
+        said = ((p, ln, where) for p in sorted(hits) for ln, where in judge.lines(gone, home, p).items())
+        return [Use(p, ln, Verdict.UNCLEAR if where is None else Verdict.BROKEN, where=where or "") for p, ln, where in said]
     if not is_python(gone):
         return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(as_lines(head.text(p)), gone.name, python=False)]
     now = _where_it_was(head, gone)
@@ -590,6 +611,7 @@ class _Head:
     _takers: dict[str, tuple[frozenset[str], frozenset[str]]] = field(default_factory=dict)  # by the old path of a file, see takers
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
     _open: set[tuple[str, str] | tuple[str, str, int]] = field(default_factory=set)  # the names being worked out: a circle of them ends
+    _judges: dict[str, Judge | None] = field(default_factory=dict)  # by ending, see judge
 
     @cached_property
     def files(self) -> set[str]:
@@ -633,6 +655,14 @@ class _Head:
 
     def text(self, path: str) -> str:
         return self.side.text(path)
+
+    def judge(self, gone: Node) -> Judge | None:
+        """Who settles the uses of a definition, where its language has a judge that can."""
+        ending = suffix(as_written(gone))
+        if ending not in self._judges:
+            self._judges[ending] = self.side.judge(ending)
+        judge = self._judges[ending]
+        return judge if judge is not None and judge.settles(gone) else None
 
     def lines_with(self, names: set[str]) -> dict[str, dict[str, dict[int, str]]]:
         """Those of the side; each name is searched for once."""
