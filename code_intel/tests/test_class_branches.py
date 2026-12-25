@@ -85,3 +85,28 @@ def test_a_field_in_a_branch_is_a_field(tmp_path):
     graph = build_python_graph(tmp_path, {"row.py": code}, dead_code=False)
     row = graph.get_node("row.py:Row:Class")
     assert row is not None and (row.metadata or {})["fields"] == {"a": "int", "b": "str"}
+
+
+#: Rare, and Python allows it: a lambda without parentheses beside a block, as what is asked, gone through or looked at there.
+LAMBDAS = {
+    "if": "if lambda: 1:\n    {0}",
+    "if behind another statement": "count()\nif lambda: 1:\n    {0}",
+    "elif": "if 0:\n    pass\nelif lambda: 1:\n    {0}",
+    "while": "while lambda: 1:\n    {0}",
+    "for": "for n in lambda: 1:\n    {0}",
+    "except": "try:\n    pass\nexcept lambda: 1:\n    {0}",
+    "match": "match lambda: 1:\n    case _:\n        {0}",
+}
+
+
+@pytest.mark.parametrize("branch", LAMBDAS.values(), ids=LAMBDAS)
+def test_a_lambda_beside_a_block_of_a_module_does_not_end_the_build(tmp_path, branch):
+    code = f"def count(): ...\n\n\n{branch.replace('{0}', 'def pay(): count()')}\n"
+    compile(code, "shop.py", "exec")
+    assert _calls(build_python_graph(tmp_path, {"shop.py": code}, dead_code=False), "pay:Function") == {"count"}
+
+
+@pytest.mark.parametrize("branch", [*LAMBDAS.values(), "with lambda: 1:\n    {0}"], ids=[*LAMBDAS, "with"])
+def test_a_lambda_beside_a_block_of_a_class(tmp_path, branch):
+    """These never ended it."""
+    assert _calls(_shop(tmp_path, branch, "def pay(self): count()"), "Shop.pay:Method") == {"count"}
