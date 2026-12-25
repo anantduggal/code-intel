@@ -11,11 +11,13 @@ from code_intel.cli_graph.queries import TIER_KEYS
 from code_intel.constants import ASIDE_KINDS
 from code_intel.mcp.formatting import (
     MAY_BE_LOADED,
+    EveryLine,
     by_title,
     field_label,
     field_places,
     files_not_imported_heading,
     format_places,
+    lines_left,
     users_of_values,
     with_values,
 )
@@ -131,21 +133,25 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
             note += " It is public API: outside callers are likely."
         out.line(note, style="dim")
     out.line()
-    for (key, rows), most in zip(d["tiers"].items(), tier_limits(limit, c["uses_it"]), strict=True):
+    most_of = tier_limits(limit, c["uses_it"])
+    direct = [r for rows, most in zip(d["tiers"].values(), most_of, strict=True) for r in rows[:most] if r["depth"] == 1]
+    its = EveryLine.of(sorted(direct, key=lambda r: r["is_test"]))  # the lines of tests have what is left
+    of_shape = EveryLine.of(d["needs_only_its_shape"][:limit])
+    for (key, rows), most in zip(d["tiers"].items(), most_of, strict=True):
         if not rows:
             continue
         shown = rows[:most]
         out.table(
             f"{TIER_LABEL[key]} ({len(rows)})", ["symbol", "kind", "where", "at", "depth", "via", "conf"],
-            [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
+            [[label(r), r["kind"], loc(r), its.at.get(r["id"]) or format_places(r.get("called_at", [])), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
             styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown),
         )
     if d["needs_only_its_shape"]:
         shown = d["needs_only_its_shape"][:limit]
         out.table(f"Needs only its shape, runs nothing ({len(d['needs_only_its_shape'])})", ["symbol", "kind", "where", "at", "via"],
-                  [[label(r), r["kind"], loc(r), format_places(r["called_at"]), _via(r)] for r in shown],
+                  [[label(r), r["kind"], loc(r), of_shape.at[r["id"]], _via(r)] for r in shown],
                   more=len(d["needs_only_its_shape"]) - len(shown))
-    if told := Unexplained(*(d[part] for part in Unexplained._fields)).told():
+    if told := lines_left(its.left + of_shape.left, s["id"]) + Unexplained(*(d[part] for part in Unexplained._fields)).told():
         out.line("\n".join(told).lstrip("\n"))
         out.line()
     if d["callees"]:
