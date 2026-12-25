@@ -6,23 +6,20 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from code_intel.freshness.delta import StorageDelta
+from typing import Any
 
 from code_intel.graph import KnowledgeGraph
 from search.bm25 import build_bm25_index
 from search.neighbours import NEIGHBOURS_FILE, write_neighbours
 from search.segments import write_segments
 from search.symbols import SYMBOLS_FILE, SymbolIndex
-from search.text_repr import generate_body_representations
+from search.text_repr import MANIFEST_FILE, generate_body_representations
+from search.text_repr import load_source_roots as load_source_roots  # for all who read an index
 from search.tokenizer import TOKENIZER_VERSION
 
 logger = logging.getLogger(__name__)
 
 BODY_INDEX_FILE = "bm25_body.json"
-MANIFEST_FILE = "search_manifest.json"
 #: Lower-cased definition name -> number of definitions; small and fast to load (the hook's gate reads only this).
 NAMES_FILE = "names.json"
 TEXTS_FILE = "text_representations.json"
@@ -45,16 +42,16 @@ def write_search_indexes(
     text_reprs: dict[str, str],
     build_bm25: Callable[[dict[str, str]], Any] = build_bm25_index,
     source_roots: dict[str, Path] | None = None,
-    delta: StorageDelta | None = None,
+    stale: frozenset[str] | None = None,
     embedder: Any = None,
 ) -> None:
-    """Write the lexical search artifacts for ``graph``.
+    """Write the lexical search artifacts for ``graph``. ``stale``: in an update, the symbols whose records may differ from
+    those that lie there (:func:`code_intel.freshness.delta.stale_records`); all others are kept.
 
     - ``bm25_index.json``: BM25 over the per-node metadata representations (``text_reprs``).
     - ``text_representations.json``: those representations (result snippets).
     - ``symbols.json``: identity, location and filter fields for every node, plus exact-name lookup.
     - ``bm25_body.json`` (when ``source_roots`` is given): BM25 over body records -- graph header + metadata + source.
-      Dirty IDs include neighboring callers and callees whose headers changed.
     - ``search_manifest.json``: where the source lives (for the literal retriever at query time).
     - ``names.json``: definition name -> count, the agent hook's cheap "is this a symbol?" gate.
     - ``neighbours.npz``: one-hop CALLS neighbours per symbol, for expanding the names a query mentions.
@@ -76,11 +73,7 @@ def write_search_indexes(
         if build_bm25 is not build_bm25_index:
             build_bm25(render(None) if render else text_reprs).save(output_dir / filename)
             return
-        incremental = delta is not None and not delta.full
-        count = write_segments(
-            output_dir / filename, text_reprs, incremental=incremental,
-            dirty=delta.search_dirty if incremental else None, render=render,
-        )
+        count = write_segments(output_dir / filename, text_reprs, incremental=stale is not None, dirty=stale, render=render)
         logger.info("%s: indexed %d of %d documents", filename, count, len(text_reprs))
 
     write_index("bm25_index.json")
@@ -100,9 +93,7 @@ def write_search_indexes(
             return records
 
         write_index(BODY_INDEX_FILE, render_body)
-        incremental = delta is not None and not delta.full
-        _embed_locally(graph, output_dir, embedder, rendered, render_body,
-                       dirty=delta.search_dirty if incremental else None)
+        _embed_locally(graph, output_dir, embedder, rendered, render_body, dirty=stale)
     manifest = {
         "format": _MANIFEST_FORMAT,
         "tokenizer": TOKENIZER_VERSION,
@@ -163,22 +154,3 @@ def _embed_locally(
     stats = build_local_embedding_index(rendered, ids, output_dir, embedder, unchanged=unchanged, render=render)
     logger.info("Local embeddings (%s): %d records, %d rendered, %d embedded, %d reused, %.1f s",
                 embedder.spec.name, stats.records, stats.rendered, stats.embedded, stats.reused, stats.seconds)
-
-
-def load_source_roots(index_dir: str | Path, repo_root: str | Path | None = None) -> dict[str, Path]:
-    """Source roots recorded at build time, keeping only those that still exist; ``repo_root`` fills a missing ``""``.
-
-    The literal retriever reads source from these roots, so an index whose repo has moved still works when the
-    server is told where the repo is now.
-    """
-    roots: dict[str, Path] = {}
-    path = Path(index_dir) / MANIFEST_FILE
-    if path.exists():
-        try:
-            recorded = json.loads(path.read_text()).get("source_roots", {})
-            roots = {prefix: Path(root) for prefix, root in recorded.items() if Path(root).is_dir()}
-        except (OSError, ValueError):
-            logger.warning("Unreadable search manifest at %s", path, exc_info=True)
-    if "" not in roots and repo_root is not None and Path(repo_root).is_dir():
-        roots[""] = Path(repo_root)
-    return roots

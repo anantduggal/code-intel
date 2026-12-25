@@ -1579,15 +1579,6 @@ def _commit_to_keep(old_manifest: dict[str, Any], head: str, pages: dict[str, st
     return prev if listed_pages == {*pages, index_page} and _same_on_disk(out_dir, pages) else None
 
 
-def load_graph(db: Path) -> KnowledgeGraph:
-    """The in-memory graph saved next to *db* by ``code-intel build`` (``graph.pickle``)."""
-    from code_intel.freshness.revisions import graph_dir
-
-    pickle_path = graph_dir(db) / "graph.pickle"
-    graph, _ = KnowledgeGraph.deserialize(pickle_path)
-    return graph
-
-
 def iter_page_texts(out_dir: Path) -> Iterable[tuple[str, str]]:
     manifest = json.loads((Path(out_dir) / MANIFEST_NAME).read_text())
     for p in manifest["pages"]:

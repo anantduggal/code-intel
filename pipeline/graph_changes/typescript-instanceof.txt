@@ -1,0 +1,1 @@
+In TypeScript and JavaScript, a value has the class that `instanceof` has found it to be, in the code that runs only then.

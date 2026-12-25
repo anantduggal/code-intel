@@ -18,7 +18,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.commands import _ROWS, cli
-from code_intel.mcp import server
+from code_intel.mcp import stdio_server as server
 from code_intel.repo_top import CodeName, _from_here, as_meant
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -75,6 +75,10 @@ def test_every_command_has_a_row() -> None:
         assert {it.name for it in found if it is not cli and it not in below} <= set(cli.commands), module
 
 
+#: What reads the files of the project for a question, too: the parser that says what stands in a line.
+READS = frozenset({"tree_sitter"})
+
+
 def _loaded(*args: str) -> frozenset[str]:
     """The heavy modules that a new process has loaded when it has run this command."""
     code = f"import sys\nfrom code_intel.commands import cli\ncli({list(args)!r}, standalone_mode=False)\nprint('LOADED', *sys.modules)"
@@ -90,14 +94,14 @@ def test_a_small_question_loads_no_library_of_another_command(tmp_path: Path) ->
     assert "code_intel.cli" in _loaded("build", "--repo", str(tmp_path), "--db", db), "this would not see a library that is loaded"
     assert _loaded("--help") == set()
     repo = ["--repo", str(tmp_path)]
-    for question in (
-        ["callers", "price", *repo],
-        ["where", "price", *repo],
-        ["impact", "price", *repo],
-        ["trace", "total", "price"],
-        ["status", *repo],
+    for question, needs in (
+        (["callers", "price", *repo], READS),
+        (["where", "price", *repo], set()),
+        (["impact", "price", *repo], READS),
+        (["trace", "total", "price"], set()),
+        (["status", *repo], set()),
     ):
-        assert _loaded(*question, "--db", db) == set(), question
+        assert _loaded(*question, "--db", db) <= needs, question
 
 
 def test_the_file_of_build_is_a_program_as_before() -> None:
@@ -106,6 +110,15 @@ def test_the_file_of_build_is_a_program_as_before() -> None:
         [sys.executable, "-m", "code_intel.cli", "check", "--help"], cwd=ROOT, capture_output=True, text=True, check=False
     )
     assert done.returncode == 0 and "Check graph invariants" in done.stdout, done.stderr
+
+
+def test_a_build_loads_nothing_of_servers_and_of_the_net(git_repo, tmp_path: Path) -> None:
+    """Each update after an edit starts a process, and waits for what that loads."""
+    repo = git_repo()
+    repo.write("shop.py", "def total():\n    return 1\n")
+    repo.commit("shop")
+    loaded = _loaded("build", "--repo", str(repo.path), "--db", str(tmp_path / "graph.db"))
+    assert not loaded & {"fastapi", "httpx", "mcp", "uvicorn"} and "tree_sitter" in loaded
 
 
 SHOP = {
@@ -147,7 +160,8 @@ def test_a_graph_that_lies_in_the_folder_itself_is_the_one_that_is_meant(shop) -
     (shop / "shop" / "other.py").write_text("from shop.cart import total\n\n\ndef late(items):\n    return total(items)\n")
     subprocess.run(["git", "add", "-A"], cwd=shop, check=True)
     _type(shop, "build", "--db", str(below / ".code-intel" / "graph.db"), "--exclude", "shop/other.py")
-    assert "late" not in _type(below, "callers", "total") and "late" in _type(shop, "callers", "total")
+    known = [{row["name"] for row in json.loads(_type(folder, "callers", "total", "--json"))["callers"]} for folder in (below, shop)]
+    assert "late" not in known[0] and "late" in known[1]
 
 
 @pytest.fixture
@@ -515,3 +529,20 @@ def test_a_build_of_a_folder_is_one_of_the_repository_and_says_so(shop, tmp_path
     assert code == 0 and said in errors, errors
     assert "routes.py" in _type(shop, "callers", "total")
     assert "is not a git repository" in _refused(tmp_path, "build")
+
+
+def test_dead_code_is_asked_for_a_folder_as_one_types_it_and_a_mistyped_one_is_told(shop) -> None:
+    _type(shop, "build")
+    below = shop / "shop" / "api"
+    for here, path in (
+        (shop, "."),
+        (shop, "./shop"),
+        (shop, "shop/"),
+        (shop, "shop/cart.py"),
+        (below, "."),
+        (below, ".."),
+        (below, "../cart.py"),
+    ):
+        assert "confirmed" in _type(here, "dead", path), (here, path)
+    code, said, errors = _said(shop, "dead", "shop/crat.py")
+    assert code == 1 and "did you mean shop/cart.py?" in errors and "confirmed" not in said

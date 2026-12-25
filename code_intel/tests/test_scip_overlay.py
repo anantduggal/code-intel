@@ -15,12 +15,13 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
 from code_intel.scip.decode import DEFINITION, Document, Occurrence, ScipIndex
 from code_intel.scip.overlay import OverlayStats, apply_scip_overlay
+from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.build import POST_CALLS
 from pipeline.invariants import CALL_RESOLUTION_TIERS
 
@@ -230,9 +231,51 @@ def shop(git_repo) -> _Overlaid:
 
 
 def test_a_call_the_plugin_could_not_type_is_added(shop: _Overlaid) -> None:
-    assert (CHECKOUT, CART_TOTAL) not in shop.before  # `def checkout(cart)`: nothing says what `cart` is
+    """`def checkout(cart)`: nothing says what `cart` is, so each class with a `total` was possible. The index knows it."""
+    assert shop.before[(CHECKOUT, CART_TOTAL)].metadata["resolution_tier"] == USED_ON_VALUE
     added = shop.after[(CHECKOUT, CART_TOTAL)]
     assert added.metadata["resolution_tier"] == "scip" and added.confidence == 1.0 and added.metadata["call_line"] == 10
+    assert "why" not in added.metadata and (CHECKOUT, INVOICE_TOTAL) not in shop.after
+
+
+@pytest.mark.parametrize(
+    ("line", "known", "symbol", "sure", "possible"),
+    [
+        ("cart.total() + bill.total()", "cart.", "Cart.total", {("cart.", CART_TOTAL)}, {("bill.", CART_TOTAL), ("bill.", INVOICE_TOTAL)}),
+        ("cart.total() + bill.total()", "bill.", "Cart.total", {("bill.", CART_TOTAL)}, {("cart.", CART_TOTAL), ("cart.", INVOICE_TOTAL)}),
+        ("cart.total() + bill.total(), cart.size", "bill.", "Invoice.total", {("bill.", INVOICE_TOTAL)}, {("cart.", CART_TOTAL)}),
+        (
+            "'\U0001f600é', cart.total(), bill.total()",
+            "cart.",
+            "Cart.total",
+            {("cart.", CART_TOTAL)},
+            {("bill.", CART_TOTAL), ("bill.", INVOICE_TOTAL)},
+        ),
+        ("total(cart.total())", "return ", "far total", set(), {("cart.", CART_TOTAL), ("cart.", INVOICE_TOTAL)}),
+    ],
+    ids=["the first", "the second", "another class", "after an emoji", "a function of the name"],
+)
+def test_the_index_knows_one_call_on_a_line_and_another_keeps_its_possible_links(
+    git_repo, line: str, known: str, symbol: str, sure: set[tuple[str, str]], possible: set[tuple[str, str]]
+) -> None:
+    repo, text = git_repo("shop"), f"    return {line}"
+    g = build_python_graph(
+        repo.path, {"shop/cart.py": SOURCES["shop/cart.py"], "pay.py": f"def pay(cart, bill):\n{text}\n"}, dead_code=False
+    )
+    at = {before: text.index(before + "total") + len(before) for before in ("cart.", "bill.", "return ") if before + "total" in text}
+    start = len(text[: at[known]].encode())
+    use = Occurrence(1, start, 1, start + 5, SYM.get(symbol, "scip-python python far 0 far/total()."), 0)
+    index = _index()
+    index.documents[1:] = [Document("pay.py", "python", [use], position_encoding=1)]
+    apply_scip_overlay(g, index, repo.path)
+    found = {
+        (e.target_id, e.metadata["call_at"][1], e.metadata["resolution_tier"], e.confidence)
+        for e in g.get_edges(edge_type=EdgeType.CALLS)
+        if e.source_id.startswith("pay.py")
+    }
+    assert found == {(target, at[value], "scip", 1.0) for value, target in sure} | {
+        (target, at[value], USED_ON_VALUE, 0.6) for value, target in possible
+    }
 
 
 def test_a_receiver_guess_the_index_contradicts_is_replaced(shop: _Overlaid) -> None:
@@ -698,13 +741,13 @@ def test_an_incremental_build_keeps_the_precise_edges_of_unchanged_files(git_rep
     repo.write("shop/pricing.py", "def price():\n    return 3\n")
     repo.commit("pricing")
     assert CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--incremental"]).exit_code == 0
-    assert tiers() == precise and precise[(CHECKOUT, CART_TOTAL)] == "scip"
+    assert tiers() == precise and precise[(CHECKOUT, CART_TOTAL)] == "scip" and (CHECKOUT, INVOICE_TOTAL) not in precise
 
     repo.write(CO, SOURCES[CO] + "\n\ndef refund():\n    return receipt()\n")
     repo.commit("refund")
     assert CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--incremental"]).exit_code == 0
     after = tiers()
-    assert (CHECKOUT, CART_TOTAL) not in after  # only the index knew `cart`'s type
+    assert after[(CHECKOUT, CART_TOTAL)] == after[(CHECKOUT, INVOICE_TOTAL)] == USED_ON_VALUE  # only the index knew `cart`'s type
     assert after[(RECEIPT, CART_TOTAL)] == "receiver_method"
 
 

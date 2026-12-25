@@ -12,6 +12,7 @@ from code_intel.cli import cli
 from code_intel.db import LINKS, GraphStore
 from code_intel.tests.differential import Repo
 from code_intel.tests.go_fixture import RecordingGraph, link_module
+from pipeline.languages.engine import Grammar
 
 # A table that hands back what the project put in, in each of the ways the language has for it.
 TABLE = """
@@ -88,6 +89,19 @@ def test_the_fields_of_a_result_that_is_written_out_are_known(tmp_path: Path, do
     put(downloads, {"example.com/table@v1.2.0/table.go": rows})
     use = "func use(t *table.Table[*Row]) { for _, r := range table.Rows(t) { r.Value.add() } }"
     assert shop(tmp_path, f'package shop\nimport "example.com/table"\n{use}\n').calls("use.go:use") == ["row.go:Row.add"]
+
+
+def test_a_file_is_parsed_once_where_another_one_names_a_type_as_go_does(
+    tmp_path: Path, downloads: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    beside = {"any.go": "package table\ntype any interface{}\n", "c.go": "package table\nfunc C() {}\n"}
+    put(downloads, {f"example.com/table@v1.2.0/{name}": text for name, text in {"table.go": TABLE, **beside}.items()})
+    parsed: list[bytes] = []
+    parse = Grammar.parse
+    monkeypatch.setattr(Grammar, "parse", lambda grammar, source: parsed.append(source) or parse(grammar, source))
+    graph = shop(tmp_path, f'package shop\nimport "example.com/table"\n{USES["result"]}\n')
+    assert graph.calls("use.go:use") == ["row.go:Row.add"]
+    assert len([source for source in parsed if b"func C()" in source]) == 1
 
 
 def test_nothing_of_the_module_enters_the_graph(tmp_path: Path, downloads: Path) -> None:

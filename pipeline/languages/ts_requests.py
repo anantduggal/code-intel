@@ -71,7 +71,7 @@ class Requests:
     def file(self, path: str) -> None:
         """A file that the walk begins with."""
         file = path.removeprefix("frontend/")
-        if app := self.tr.resolver.app_of(file):
+        if app := self.tr.resolver.package_around(file):
             self.inside[path] = file.removeprefix(f"{app}/")
 
     def call(self, walker: _Walker, call: Node, arguments: list[Node]) -> None:

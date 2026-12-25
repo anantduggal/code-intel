@@ -63,7 +63,7 @@ def test_signed_commits_are_reviewed_like_others(signed):
 
 
 def test_the_mcp_server_reads_signed_commits_like_others(signed, monkeypatch, tmp_path):
-    from code_intel.mcp import server
+    from code_intel.mcp import stdio_server as server
 
     def run(transport: str) -> None:
         shown = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=signed.path, capture_output=True, text=True, check=True)

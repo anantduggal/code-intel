@@ -24,6 +24,7 @@ from code_intel.models import NodeKind
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import Snapshot, git, tracked_at
+from pipeline.doc_paths import is_docs
 
 RULE = "repo-rule-unmet"
 # Where repositories keep rules for contributors and agents (case-insensitive globs on repository paths)
@@ -52,7 +53,6 @@ _REQUIREMENTS = {
     "versionchanged": re.compile(r"\bversion(changed|added)\b"),
 }
 _CHANGELOG = re.compile(r"^(changes|changelog|history|news)(\.\w+)?$|(^|/)(changelog\.d|changes|newsfragments)/", re.IGNORECASE)
-_DOCS = (".md", ".rst", ".txt", ".adoc")
 _ITEM_START = re.compile(r"^\s*([-*+]|\d+[.)]|#+|<!--|-->)\s")
 
 
@@ -128,7 +128,7 @@ def _changed_code(ctx: Context) -> list[tuple[str, int | None]]:
     out = []
     for sid in sorted(ctx.modified_ids | ctx.added_ids):
         n = ctx.hix.symbols[sid]
-        if not is_test_path(n.file_path) and not n.file_path.endswith(_DOCS):
+        if not is_test_path(n.file_path) and not is_docs(n.file_path):
             out.append((n.file_path, ctx.anchor_head(n)))
     return out
 

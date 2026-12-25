@@ -360,7 +360,10 @@ def test_an_update_gives_its_reason_for_a_name_that_is_no_utf8(tmp_path: Path, m
     there = FileState(1, 1, 1, 1, "text")
     monkeypatch.setattr(scan, "file_state", lambda path, stored=None: there if path.name == "setup.py" else real(path, stored))
     said = _build(repo, db, "--incremental", "--verbose")
-    assert r"caf\udce9/setup.py changed, which decides links" in said and "Incremental build failed" not in said
+    assert (
+        r"caf\udce9/setup.py changed what a Python project installs or tests, which decides links" in said
+        and "Incremental build failed" not in said
+    )
 
 
 def test_a_build_names_what_it_left_out_also_when_the_name_is_no_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

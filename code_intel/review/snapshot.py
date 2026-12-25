@@ -42,7 +42,7 @@ from code_intel.review.sources import read_file as read_file
 from pipeline import checker
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
-from pipeline.repo_files import LookedFor, noted, noting_reads
+from pipeline.repo_files import RepoReads, noted, noting_reads
 from pipeline.scan import hidden_among, leads_out
 
 if TYPE_CHECKING:
@@ -351,8 +351,8 @@ def _end_old_graphs(cache: Path, used: Set[str]) -> None:
         logger.info("review cache not cleared (%s)", exc)
 
 
-#: A graph, and what its build asked for besides source files (:class:`pipeline.repo_files.RepoReads`, ``links``).
-_Built = tuple[KnowledgeGraph, LookedFor]
+#: A graph, and what its build asked for besides source files (:class:`pipeline.repo_files.RepoReads`).
+_Built = tuple[KnowledgeGraph, RepoReads]
 
 
 class _Kept(NamedTuple):
@@ -360,7 +360,7 @@ class _Kept(NamedTuple):
     a line of it can only be read from the folder. ``languages``: see :func:`parsed_languages`."""
 
     graph: KnowledgeGraph
-    asked: dict[str, list[str]]
+    asked: dict[str, dict[str, list[str]]]
     files: list[str] | None
     languages: list[str]
 
@@ -369,7 +369,7 @@ class _Kept(NamedTuple):
 class _Seed:
     sha: str
     graph: KnowledgeGraph
-    asked: LookedFor
+    asked: RepoReads
 
 
 class Side(NamedTuple):
@@ -378,7 +378,7 @@ class Side(NamedTuple):
     graph: KnowledgeGraph
     files: list[str]
     seconds: float
-    asked: dict[str, list[str]]
+    asked: dict[str, dict[str, list[str]]]
     languages: list[str] | None = None
     kept_as: str = ""  # the name of its file in the cache
 
@@ -424,7 +424,7 @@ class SnapshotBuilder:
 
     def _snapshot(self, ref: str, sha: str, side: Side) -> Snapshot:
         languages = frozenset(side.languages) if side.languages is not None else None
-        return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=LookedFor.from_json(side.asked),
+        return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=RepoReads.from_json(side.asked),
                         languages=languages)
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
@@ -527,8 +527,10 @@ def _load(path: Path, repo: Path) -> _Kept | None:
     try:
         with path.open("rb") as f:
             kept = _Kept(*GraphReader(f).load())
-        LookedFor.from_json(kept.asked), frozenset(kept.files or ()), frozenset(kept.languages)  # one of another form ends here
-        if isinstance(kept.graph, KnowledgeGraph):
+        # one of another form ends here; notes that do not come back as they are would say that nothing was asked for
+        as_we_write_them = RepoReads.from_json(kept.asked).to_json() == kept.asked
+        frozenset(kept.files or ()), frozenset(kept.languages)
+        if isinstance(kept.graph, KnowledgeGraph) and as_we_write_them:
             if _has_a_limit(repo, path.parent):
                 with contextlib.suppress(OSError):  # a folder that can only be read
                     os.utime(path)  # by which the graphs used last are known
@@ -562,7 +564,7 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
     if cached:
         for commit, tree in _ancestors(repo, sha):
             if tree in cached and (kept := _load(cached.pop(tree), repo)) is not None:
-                return _Seed(commit, kept.graph, LookedFor.from_json(kept.asked))
+                return _Seed(commit, kept.graph, RepoReads.from_json(kept.asked))
     return None
 
 
@@ -578,12 +580,12 @@ def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | No
         result = update(repo, seed.sha, sha, seed.graph, seed.asked, root, files, log)
         if isinstance(result, KnowledgeGraph):
             log(f"Review graph refreshed from {seed.sha[:12]} to {sha[:12]}")
-            return result, noted().links.merge(seed.asked)
+            return result, noted().notes().merge(seed.asked)
         reason = result.reason
     message = f"Full review build for {sha[:12]} ({reason})"
     logger.info(message)
     log(message)
-    return build_graph(root, files, log), noted().links
+    return build_graph(root, files, log), noted().notes()
 
 
 def _keep(kept: _Kept, path: Path) -> None:

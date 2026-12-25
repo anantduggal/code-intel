@@ -283,6 +283,16 @@ def _comes_with_python(name: str) -> bool:
     return os.path.realpath(os.path.dirname(at)) in {os.path.realpath(folder) for folder in folders}
 
 
+@functools.cache
+def types_of_module(module: str) -> dict[type, frozenset[str]]:
+    """The classes that a module of Python's library has, by name in it, each with the names of all its attributes; none for another module."""
+    if not _importable(module.split(".")):
+        return {}
+    there = _import_attribute(module, [])
+    found = [vars(there)[name] for name in sorted(vars(there))] if isinstance(there, ModuleType) else []
+    return {each: frozenset(name for above in each.__mro__ for name in vars(above)) for each in found if isinstance(each, type)}
+
+
 def _class_attributes(cls: type) -> frozenset[str]:
     """The names *cls* and its bases define, dunders left out."""
     names = {name for klass in cls.__mro__ for name in vars(klass)}

@@ -8,7 +8,7 @@ flowchart LR
     resolve --> sem["entry points, heritage,<br/>types, API calls"]
     sem --> global["communities, processes,<br/>dead code, coupling"]
   end
-  global --> store[("graph.db (SQLite)<br/>+ graph.pickle")]
+  global --> store[("graph.db (SQLite)")]
   global --> idx[("BM25, symbol and<br/>literal indexes")]
   store --> mcp["MCP server<br/>(stdio / HTTP)"]
   idx --> mcp
@@ -48,8 +48,8 @@ maps, the most-called symbols and dead code, generated from the current source.
    files; call resolution binds each call to a definition at a recorded tier, or leaves it out.
 3. **Whole-graph stages.** Entry points, heritage, types, communities (Leiden), processes, dead code (several
    passes from alive roots) and git co-change coupling.
-4. **Persist.** Write the graph to SQLite, pickle the in-memory graph for incremental builds and `code-intel docs`, write the
-   search indexes and the manifest.
+4. **Persist.** Write the graph to SQLite, the search indexes and the manifest. An update reads the graph from there and changes
+   the rows that differ.
 
 ## Incremental builds
 

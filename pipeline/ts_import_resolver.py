@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, INSIDE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
@@ -72,7 +72,15 @@ class _Specifier(TypedDict):
     default: NotRequired[bool]  # ``import Home from './x'``: the name is this file's own
 
 
-class _Import(TypedDict):
+class _Lead(TypedDict, total=False):
+    """What the graph keeps of an import's lookup: an update looks it up again where a file or a project setting changed."""
+
+    leads_to: list[str]  # the file, the way it was found and, for a guess, that file's package (``ts_calls.is_guess`` asks for it)
+    outside: bool  # it means a package from outside, or a module of Node
+    named: bool  # and a package.json around the file names it
+
+
+class _Import(_Lead):
     source: str
     whole: NotRequired[bool]  # used other than by the names of its exports
     at: NotRequired[list[int]]  # where the module is written
@@ -114,6 +122,33 @@ class _Exports:
         return set().union(*(self._of.get(path, ()) for path in reached))
 
 
+def _look_up(item: _Import, importing: str, modules: ModuleResolver) -> _Lead:
+    lead: _Lead = {}
+    found = modules.resolve(item["source"], importing, item.get("loaded_by"))
+    if found is not None:
+        lead["leads_to"] = [found.path, found.how, *([modules.package_around(found.path)] if found.guess else [])]
+    if not item["source"].startswith(".") and modules.is_package(item["source"], importing):
+        lead["outside"] = True
+    if not item["source"].startswith(".") and modules.is_dependency(item["source"], importing):
+        lead["named"] = True
+    return lead
+
+
+def _reads_otherwise(node: Node, modules: ModuleResolver) -> bool:
+    """Whether an import of the file leads elsewhere than the graph says, another text of it means something else, or the file belongs to
+    another package."""
+    notes, path = node.metadata or {}, node.file_path.removeprefix("frontend/")
+    package = modules.package_around(path)
+    if notes.get(INSIDE) != (path.removeprefix(f"{package}/") if package else None):
+        return True
+    if any(modules.of_settings(question, text, path) != answer for question, text, answer in notes.get(ASKED_OF_SETTINGS, ())):
+        return True
+    return any(_look_up(item, path, modules) != {key: item[key] for key in _LEAD if key in item} for item in notes.get("imports", []))
+
+
+_LEAD = _Lead.__annotations__.keys()
+
+
 def _link_imports(
     graph: KnowledgeGraph,
     node: Node,
@@ -126,17 +161,23 @@ def _link_imports(
     seen: dict[str, Edge] = {}
     used: set[str] = set()
     source = f"{node.file_path}:{Path(node.file_path).name}:File"
-    for item in imports:
-        specifier = item["source"]
-        resolved = modules.resolve(specifier, node.file_path.removeprefix("frontend/"), item.get("loaded_by"))
-        if resolved is None:
+    looked_up: list[_Import] = []
+    for before in imports:
+        parsed = before.copy()
+        parsed.pop("leads_to", None)  # of the last time, where the file was not parsed since
+        parsed.pop("outside", None)
+        parsed.pop("named", None)
+        looked_up.append({**parsed, **_look_up(parsed, node.file_path.removeprefix("frontend/"), modules)})
+    for item in looked_up:
+        if "leads_to" not in item:
             continue
-        target = f"frontend/{resolved.path}"
-        confidence = GUESSED if resolved.guess else 0.95
+        path, how, *guess = item["leads_to"]
+        target = f"frontend/{path}"
+        confidence = GUESSED if guess else 0.95
         marks = {mark: True for mark in ("reexport", "deferred") if item.get(mark)}
-        if resolved.guess:
+        if guess:
             marks["guess"] = True
-        metadata = {"resolution_method": resolved.how, "source_specifier": specifier, **marks}
+        metadata = {"resolution_method": how, "source_specifier": item["source"], **marks}
         destination = f"{target}:{Path(target).name}:File"
         edge = Edge(source, destination, EdgeType.IMPORTS, confidence, metadata | ({"call_at": item["at"]} if "at" in item else {}))
         if target not in seen:
@@ -161,7 +202,7 @@ def _link_imports(
             graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata, **place}))
             if not is_type:
                 used.add(symbol)
-    kept = {key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}
+    kept = {**{key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}, "imports": looked_up}
     node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
 
 
@@ -173,20 +214,13 @@ def _takes_the_default(item: _Import) -> bool:
     return whole or any(spec.get("default") or spec["name"] == "default" or spec["name"].startswith("* as ") for spec in specifiers)
 
 
-def imports_that_move(graph: KnowledgeGraph, before: list[Node], now: list[Node], frontend_root: Path) -> set[str]:
-    """The files of *graph* with an import that leads elsewhere among the files *now* than among those *before*. A file that
-    comes or goes can do that to any import: it is its target, wins over its target, or makes the answer ambiguous. No
-    source is opened: the graph keeps what a file imports."""
-    was, new = (ModuleResolver(frontend_root, [n.file_path.removeprefix("frontend/") for n in files]) for files in (before, now))
-    moved: set[str] = set()
-    for node in frontend_files(graph, None):
-        importing = node.file_path.removeprefix("frontend/")
-        for item in (node.metadata or {}).get("imports", []):
-            asked = item["source"], importing, item.get("loaded_by")
-            if was.resolve(*asked) != new.resolve(*asked):
-                moved.add(node.file_path)
-                break
-    return moved
+def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root: Path) -> set[str]:
+    """The files of the stored *graph* that have an import which leads elsewhere among the files of *now*, by the project
+    settings of today, or that belong to another package. A file that comes or goes can do that to any import: it is its
+    target, wins over its target, or makes the answer ambiguous; so can a ``package.json`` or a ``tsconfig.json``. No source
+    is opened: the graph keeps what a file imports, and where that led."""
+    modules = module_resolver(now, frontend_root)
+    return {node.file_path for node in frontend_files(graph, None) if _reads_otherwise(node, modules)}
 
 
 # Node kinds to probe when looking up a symbol in a file

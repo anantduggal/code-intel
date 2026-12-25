@@ -23,7 +23,11 @@ and there Kuzu's faults reached whoever asked: a search for an empty text missed
   database it is: open, write a graph, apply an update, ask a query. Queries stand where they are used, in SQL.
 - The explorer page sends no query. It asks for a drawing or for a name, and the server asks the store
   (`code_intel/explorer/project.py`).
-- An update changes the rows that the delta names, in one transaction. A symbol that changes keeps its number, and with it
+- The database is the only copy of the graph. Whoever needs all of it in memory reads it from there (`GraphStore.read`,
+  `load_graph`): an update, `check`, `docs`, a pull request's report. Before, a build also wrote `graph.pickle` and an update read
+  and wrote that file whole, however small the edit.
+- An update compares the graph with the rows it read and changes those that differ, in one transaction (`GraphStore.update`).
+  It says which, and from that `stale_records` in `code_intel/freshness/delta.py` tells whose search records to make again. A symbol that changes keeps its number, and with it
   the links that did not change.
   With Kuzu this was given up ([0009](0009-arrow-and-private-graph-writes.md)): its file grew with each update, and it could
   crash. SQLite writes new rows where deleted ones were. `test_updates_change_rows_and_the_database_does_not_grow` compares

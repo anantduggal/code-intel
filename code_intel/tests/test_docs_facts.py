@@ -7,7 +7,8 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.freshness.revisions import resolve_graph
-from code_intel.synthesis.module_docs import generate_docs, load_graph
+from code_intel.graph_diff import load_graph
+from code_intel.synthesis.module_docs import generate_docs
 from code_intel.tests import test_module_docs
 from code_intel.tests.test_module_docs import _commit_change, _facts_module, _git
 

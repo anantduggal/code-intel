@@ -416,7 +416,7 @@ def test_a_function_with_a_fault_in_it_is_not_cut_short(inside: Path, path: str)
     assert f"{whole}\n" in out if "## Code" in out else "its parser cannot read line " in out, out
 
 
-@pytest.mark.filterwarnings("error")
+@pytest.mark.filterwarnings("error:.*invalid escape")  # of this text alone: what an earlier test left open warns when it is collected
 def test_the_line_of_the_fault_is_the_one_that_is_named(tmp_path: Path) -> None:
     text = "def f(a):\n    if a:\n        x = 1\n    else:\n        x = '\\d'\n    return x\n"  # Python warns of such a text
     build_graph(tmp_path, {"a.py": text})

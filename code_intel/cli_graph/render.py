@@ -101,6 +101,8 @@ def _via(row: Mapping[str, Any]) -> str:
 
 
 def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
+    from code_intel.mcp.tools.unexplained import Unexplained, whole  # here: no other table needs the search
+
     s = d["symbol"]
     c = d["counts"]
     total = sum(c.values())
@@ -108,6 +110,8 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     summary = "  ".join(f"{n} {TIER_LABEL[k].lower()}" for k, n in c.items() if n)
     within = "" if d["depth"] is None else f" within {d['depth']} hop{'' if d['depth'] == 1 else 's'}"
     out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
+    if d["whole"]:
+        out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows])}.")
     if total == 0 and not s.get("is_test"):
         note = "No dependents in the graph. Dynamic dispatch, string lookups and callers outside this repo are not tracked."
         if "public_api" in (s.get("alive_reason") or "") or "exported" in (s.get("alive_reason") or ""):
@@ -128,6 +132,9 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
         out.table(f"Needs only its shape, runs nothing ({len(d['needs_only_its_shape'])})", ["symbol", "kind", "where", "at", "via"],
                   [[label(r), r["kind"], loc(r), format_places(r["called_at"]), _via(r)] for r in shown],
                   more=len(d["needs_only_its_shape"]) - len(shown))
+    if told := Unexplained(*(d[part] for part in Unexplained._fields)).told():
+        out.line("\n".join(told).lstrip("\n"))
+        out.line()
     if d["callees"]:
         shown = d["callees"][:limit]
         out.table(f"Calls into ({len(d['callees'])})", ["symbol", "kind", "where", "conf"],
@@ -155,7 +162,8 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     if not d["callers"]:
         none = "Nobody in the graph sets or reads it" if is_field else "No callers in the graph"
         out.line(f"{none} (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
-    _dependents(out, s, f"{d['count']} {'set or read it' if is_field else 'callers'}", ("user" if is_field else "caller", "calls"), d["callers"], limit)
+    title = f"{d['count']} {'set or read it' if is_field else 'callers'}" + (f", {d['may_call']} of them only may call it" if d["may_call"] else "")
+    _dependents(out, s, title, ("user" if is_field else "caller", "calls"), d["callers"], limit)
     referring = len({r["id"] for r in d["references"]})
     _dependents(out, s, f"{referring} refer to it in other ways", ("symbol", "refers to"), d["references"], limit)
 
@@ -172,6 +180,9 @@ def _dependents(out: Out, s: dict[str, Any], title: str, ends: tuple[str, str], 
          for r in shown],
         styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),
     )
+    for r in shown:
+        if r.get("why"):
+            out.line(f"{label(r)} may call {r['target']}: {r['why']}", style="dim")
 
 
 def render_where(out: Out, d: dict[str, Any]) -> None:

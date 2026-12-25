@@ -35,6 +35,7 @@ from click.testing import CliRunner
 from code_intel.constants import EdgeType
 from code_intel.freshness.revisions import CURRENT_FILE, GRAPHS_DIR, RevisionStore, resolve_graph, state_of
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from pipeline.invariants import Layer1Diff, Violation, check_invariants, diff_layer1, strict_violations
 
 INITIAL_FILES: dict[str, str] = {
@@ -386,7 +387,7 @@ def stored_db_rows(db: Path) -> tuple[Counter, Counter]:
     """Every row the database at ``db`` holds: nodes and edges with all their columns, as comparable tuples.
 
     The pickles say what a build meant to store; this reads what the database holds. An incremental build patches a
-    copy of the previous revision's database (GraphStore.apply_delta), so only the database itself can show that the
+    copy of the previous revision's database (GraphStore.update), so only the database itself can show that the
     patch landed exactly. Edges are a multiset: a duplicate row is a difference.
     """
     from code_intel.db import SYMBOL_COLUMNS, GraphStore
@@ -414,7 +415,7 @@ def stored_db_diff(a: Path, b: Path, examples: int = 3) -> str:
 
 
 def load(db: Path) -> KnowledgeGraph:
-    graph, _ = KnowledgeGraph.deserialize(resolve_graph(db).parent / "graph.pickle")
+    graph = load_graph(resolve_graph(db).parent)
     return graph
 
 
@@ -469,7 +470,7 @@ def run_replay(
                 incremental_search=load_search(inc_db),
                 full_search=load_search(full_db),
                 db_diff=stored_db_diff(inc_db, full_db),
-                db_patched="Database: patched" in out,
+                db_patched="Rows changed: " in out,
                 db_sizes=(resolve_graph(inc_db).stat().st_size, resolve_graph(full_db).stat().st_size),
             )
         )

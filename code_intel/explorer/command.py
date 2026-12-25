@@ -1,4 +1,5 @@
-"""`code-intel explore`: serve the graph on localhost and open the explorer (/explorer/) in a browser.
+"""`code-intel explore`: serve the graph on localhost and open the explorer (/explorer/) in a browser. `code-intel serve`: the same
+server for agents, the MCP tools over HTTP.
 
 ``--changes``, ``--dead`` and ``--path`` open the page with that overlay drawn, through the same URL a person can share
 (see ``overlay_fragment``).
@@ -6,7 +7,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import logging
+import os
 import socket
 import sys
 import threading
@@ -113,3 +117,86 @@ def explore(
     if not no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=actual_port, log_level="warning")
+
+
+_LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+@click.command()
+@click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
+@click.option(
+    "--db", envvar="CODE_INTEL_DB", default=".code-intel/graph.db", show_default=True, help="Path to the graph database (env CODE_INTEL_DB)"
+)
+@click.option(
+    "--repo",
+    envvar="CODE_INTEL_REPO",
+    default=None,
+    help="Repository the graph was built from (env CODE_INTEL_REPO; default: recorded at build time)",
+)
+@click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
+@click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
+@click.option("--cors-origin", "cors_origins", multiple=True, help="Browser origin allowed by CORS (repeatable; default none)")
+@click.option(
+    "--review-context",
+    envvar="CODE_INTEL_REVIEW_CONTEXT",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="A change's `code-intel review-context --all --format json`: every reply puts the places it flagged first, "
+    "and the review_context tool answers from it (env CODE_INTEL_REVIEW_CONTEXT)",
+)
+@click.option("--verbose", is_flag=True, default=False, help="Show full request/response logging")
+def serve(
+    port: int,
+    host: str,
+    db: str,
+    repo: str | None,
+    token: str | None,
+    allowed_hosts: tuple[str, ...],
+    cors_origins: tuple[str, ...],
+    review_context: str | None,
+    verbose: bool,
+) -> None:
+    """Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise."""
+    from code_intel.cli import _validate_db
+    from code_intel.explorer.app import create_serve_app  # fastapi and mcp take up to a second
+    from code_intel.for_others import for_others
+    from code_intel.freshness.ask import up_to_date
+    from pipeline.fingerprint import resolve_repo_root
+
+    db_path = _validate_db(str(up_to_date(db, repo)))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
+    if review_context:  # read by every revision the server loads (code_intel.mcp.flagged)
+        os.environ["CODE_INTEL_REVIEW_CONTEXT"] = str(Path(review_context).resolve())
+
+    shown = "localhost" if host in _LOOPBACK_BINDS else host
+    click.echo(
+        f"Starting code-intel MCP server on {host}:{port}...\n"
+        f"  DB:           {db_path}\n"
+        f"  MCP endpoint: http://{shown}:{port}/mcp\n"
+        f"  Health:       http://{shown}:{port}/health\n"
+        "Press Ctrl+C to stop. Graphs published by `code-intel build` are picked up without a restart."
+    )
+    if host not in _LOOPBACK_BINDS:
+        click.echo(
+            f"WARNING: listening on {host}, not only this machine."
+            + ("" if token else " No --token is set: anyone who can reach this port can read the code graph.")
+            + " Clients must send a Host header named by --host or --allowed-host.",
+            err=True,
+        )
+
+    # a name that is let in beside this machine's own is that of a tunnel: others ask there, though the address is a local one
+    outside = host not in _LOOPBACK_BINDS or bool(set(allowed_hosts) - _LOOPBACK_BINDS)
+    root = resolve_repo_root(Path(db), repo)
+    with for_others(root, db_path, "other machines are answered", search=True) if outside else contextlib.nullcontext() as handed:
+        app = create_serve_app(
+            handed.db if handed and handed.hidden else Path(db),
+            verbose=verbose,
+            host=host,
+            allowed_hosts=allowed_hosts,
+            cors_origins=cors_origins,
+            token=token,
+            repo_path=handed.repo if handed and handed.hidden else repo,
+            now=handed.now if handed else up_to_date,
+        )  # follows the published revision (hot reload)
+        uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")

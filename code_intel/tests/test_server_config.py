@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -85,7 +86,7 @@ def test_detect_changes_runs_in_the_recorded_repo(outside_db, monkeypatch: pytes
 
 
 def test_stdio_server_reads_code_intel_db(monkeypatch: pytest.MonkeyPatch, outside_db) -> None:
-    import code_intel.mcp.server as server
+    import code_intel.mcp.stdio_server as server
 
     repo, db = outside_db
     seen = {}
@@ -106,15 +107,22 @@ def test_stdio_server_reads_code_intel_db(monkeypatch: pytest.MonkeyPatch, outsi
     assert res.exit_code == 1 and "missing.db" in res.output
 
 
+def test_the_help_of_the_stdio_server_names_the_command_that_was_typed() -> None:
+    command = [sys.executable, "-P", "-m", "code_intel.mcp.server", "--help"]
+    said = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, check=True).stdout
+    assert said.startswith("Usage: python -P -m code_intel.mcp.server ")
+
+
 def test_serve_reads_code_intel_db_and_repo(monkeypatch: pytest.MonkeyPatch, outside_db) -> None:
-    import code_intel.cli as cli_mod
     import code_intel.explorer.app as app_mod
+    import code_intel.explorer.command as command
+    from code_intel.commands import cli
 
     repo, db = outside_db
     seen = {}
     # serve imports create_serve_app lazily (fastapi + mcp cost ~0.35-1 s at import), so patch it where it lives
     monkeypatch.setattr(app_mod, "create_serve_app", lambda db_path, **kw: seen.update(db=db_path, repo=kw.get("repo_path")))
-    monkeypatch.setattr(cli_mod.uvicorn, "run", lambda *a, **k: None)
+    monkeypatch.setattr(command.uvicorn, "run", lambda *a, **k: None)
     res = CliRunner().invoke(cli, ["serve"], env={"CODE_INTEL_DB": str(db), "CODE_INTEL_REPO": str(repo)})
     assert res.exit_code == 0, res.output
     assert Path(seen["db"]) == db and seen["repo"] == str(repo)

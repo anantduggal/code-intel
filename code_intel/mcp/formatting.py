@@ -134,3 +134,8 @@ def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:
     elif not other:
         said += "; no code names it"
     return f"{entry['class']}.{entry['name']} {entry['change']}: {said}"
+
+
+def counted(count: int, word: str) -> str:
+    """``1 line``, ``2 lines``."""
+    return f"{count} {word}" + ("" if count == 1 else "s")

@@ -7,6 +7,7 @@ decorator's code is read for that. A library's gives back what it was given: its
 from __future__ import annotations
 
 import ast
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -57,6 +58,7 @@ _Definition: TypeAlias = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 _NOTHING: _Values = frozenset()
 _LIBRARY: _Values = frozenset({_Other.LIBRARY})
 _UNKNOWN: _Values = frozenset({_Other.UNKNOWN})
+_Giver: TypeAlias = _Definition | ast.Assign | ast.AnnAssign
 _PARTIAL = "functools.partial"
 
 
@@ -76,6 +78,7 @@ class Names(Protocol):
 class Decorators:
     names: Names
     _open: set[object] = field(default_factory=set)  # what is being read: a circle adds nothing
+    _givers: dict[int, dict[str, list[_Giver]]] = field(default_factory=dict)  # by the scope's id
     _steps: int = 0
 
     def stands(self, module: Module, node: ast.ClassDef, at: Place) -> Stands | None:
@@ -147,19 +150,29 @@ class Decorators:
             if any(p.arg == name for p in params(scope)):
                 out |= known.get(key, _UNKNOWN)
                 seen += 1
-            for node in own_nodes(scope):
-                if isinstance(node, DEFS) and node.name == name:
-                    seen += 1
+            for node in self._givers_of(scope).get(name, []):
+                seen += 1
+                if isinstance(node, DEFS):
                     out |= self._defined(home, node, known)
-                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                    sets = sum(isinstance(t, ast.Name) and t.id == name for t in targets)
-                    seen += sets
-                    if sets and node.value is not None:
-                        out |= self._value(module, node.value, inside, known)
+                elif node.value is not None:
+                    out |= self._value(module, node.value, inside, known)
             return frozenset(out) if seen == len(module.bound_in(scope).get(name, [])) else frozenset(out) | _UNKNOWN
         finally:
             self._open.discard(key)
+
+    def _givers_of(self, scope: ast.AST) -> dict[str, list[_Giver]]:
+        """The definitions and assignments of a scope by the names that they give, read once: each mention of a name asks for them."""
+        if id(scope) not in self._givers:
+            found: defaultdict[str, list[_Giver]] = defaultdict(list)
+            for node in own_nodes(scope):
+                if isinstance(node, DEFS):
+                    found[node.name].append(node)
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        if isinstance(target, ast.Name):
+                            found[target.id].append(node)
+            self._givers[id(scope)] = found
+        return self._givers[id(scope)]
 
     def _defined(self, home: Home, node: _Definition, known: _Known) -> _Values:
         module, at = home.module, home.inside
