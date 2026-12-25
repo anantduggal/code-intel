@@ -70,12 +70,13 @@ def test_the_package_has_the_name_whichever_is_read_last():
 
 
 def test_the_table_of_a_graph_is_the_one_that_reading_its_files_makes() -> None:
-    """In a file the last definition of a name has it, wherever the graph holds it; symbols without a qualified name stay out."""
+    """In a file the last definition of a name has it, wherever the graph holds it; symbols without a qualified name and fields stay out."""
     first, last = symbol("cart.py", "cart:total"), symbol("cart.py", "cart:total")
     first.id, first.start_line, last.id, last.start_line = "b", 3, "a", 9
     package = symbol("cart/__init__.py", "cart:price")
     nameless = Node("cart.py:cart.py:File", "cart.py", NodeKind.FILE, "cart.py")
-    table = SymbolTable.of([package, last, nameless, first, symbol("cart.py", "cart:price")])
+    held = Node("c", "total", NodeKind.FIELD, "cart.py", start_line=12, qualified_name="cart:total")  # a build registers no field
+    table = SymbolTable.of([package, last, nameless, held, first, symbol("cart.py", "cart:price")])
     assert table.get("cart:total") is last and table.get("cart:price") is package and len(table) == 2
     assert table.get_by_name("total") == [first, last]
 
