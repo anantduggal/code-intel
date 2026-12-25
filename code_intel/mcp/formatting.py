@@ -6,9 +6,11 @@ count headers used across all three tools (query, context, impact).
 
 from __future__ import annotations
 
+import shlex
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple, Self
 
 from code_intel.graph import CONFIDENT, Place
 from code_intel.models import is_unnamed
@@ -37,6 +39,41 @@ def format_places(places: Sequence[Place], most: int = 10) -> str:
     lines = Counter((line, len(more) > 1 and more[1] < CONFIDENT) for line, *more in places)
     shown = [f"{line}{f' ({n} times)' if n > 1 else ''}{' (uncertain)' if unsure else ''}" for (line, unsure), n in lines.items()]
     return ", ".join(shown[:most]) + (f", ... ({len(places)} places)" if len(shown) > most else "")
+
+
+#: The characters for the lines of direct users beyond the first ten of each.
+ROOM_OF_LINES = 3_000
+
+
+class EveryLine(NamedTuple):
+    """The lines of the direct users of a symbol, for who changes it edits each."""
+
+    at: dict[str, str]  # by id of the user, as :func:`format_places` writes them
+    left: Counter[str]  # by file, how many had no room
+
+    @classmethod
+    def of(cls, users: Iterable[Mapping[str, Any]], room: int = ROOM_OF_LINES) -> Self:
+        """All of them, the first users first, as far as there is ``room`` beyond ten lines each."""
+        at, left = dict[str, str](), Counter[str]()
+        for user in users:
+            places = user.get("called_at", ())
+            first, every = format_places(places), format_places(places, len(places))
+            if len(every) - len(first) > room:
+                most = max(bisect_right(range(len(places)), len(first) + room, lo=10, key=lambda n: len(format_places(places, n))) - 1, 10)
+                every, lines = format_places(places, most), len({place[0] for place in places})
+                left[user["file_path"]] += max(lines - most, 0)
+            room -= max(len(every) - len(first), 0)
+            at[user["id"]] = every
+        return cls(at, +left)
+
+
+def lines_left(left: Counter[str], node_id: str) -> list[str]:
+    """What an answer says of the lines that had no room, with the command that has them."""
+    if not left:
+        return []
+    use = "uses" if left.total() == 1 else "use"
+    command = f"code-intel impact {shlex.quote(node_id)} --json"
+    return [f"\n{counted(left.total(), 'more line')} in {counted(len(left), 'file')} {use} it directly, `{command}` has them all."]
 
 
 def doubtful_lines(places: Sequence[Place]) -> dict[int, bool]:
