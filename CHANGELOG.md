@@ -105,6 +105,10 @@
   build again.
 
 ### Added
+- **`code-intel review` tells a released Go name that stays and is something else now.** A function takes or gives other types, a field has another
+  type, an interface asks for one more method: whoever uses your module no longer compiles, and the review said nothing. It says so once, with
+  the text of the release beside the new one, as a warning where a call as it stands breaks (also `Load(nil)` or `Count(1)` for a function that
+  gets type parameters), and as a note where only code that takes the function for a value does.
 - **Python: a call on what a property gives has a link, also without a written type.** `shop.cart.total()` leads to `Cart.total` when the
   property `cart` returns a `Cart()`, a field that holds one, or what another property gives. Existing graphs are rebuilt once.
 - **Rust: what stands in a macro call is read as the items that it is.** `cfg_fs! { pub mod fs; }`, `cfg_if! { if #[cfg(unix)] { .. } else { .. } }`,
