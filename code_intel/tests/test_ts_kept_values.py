@@ -152,7 +152,7 @@ STORE = "import { writable, readable } from 'svelte/store'\nimport { Shop } from
 @pytest.mark.parametrize(
     ("script", "called"),
     [
-        ("const x = writable<Shop | Cart>(new Shop())", set()),
+        ("const x = writable<Shop | Cart>(new Shop())", {("Shop.save", False), ("Cart.save", False)}),
         ("const x = writable<any>(new Shop())", set()),
         ("const x = readable(new Shop())", {("Shop.save", True)}),
         ("const x = writable(new Shop())", {("Shop.save", True)}),  # TypeScript lets only a Shop take its place

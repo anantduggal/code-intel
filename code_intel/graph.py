@@ -213,6 +213,8 @@ class KnowledgeGraph:
     _python_fits: tuple[str, dict[str, bool]] | None = None
     # The languages whose type checker was asked and gave no answer: the links of their code are those of our own rules alone.
     _unanswered: frozenset[str] = frozenset()
+    # Language id -> what its phases want to find again at the next update: text, numbers, lists and mappings by text, theirs to choose.
+    kept: dict[str, Any] = field(default_factory=dict)
     # The links by kind, for ``get_edges``: of which list, how many of it are sorted in, and they. It is no field: those are all stored.
     _by_kind = None
 
@@ -228,6 +230,7 @@ class KnowledgeGraph:
             "_checked": self._checked,
             "_python_fits": self._python_fits,
             "_unanswered": sorted(self._unanswered),
+            "kept": self.kept,
         }
 
     @classmethod
@@ -243,6 +246,7 @@ class KnowledgeGraph:
             _checked={path: (declares, leads) for path, (declares, leads) in kept["_checked"].items()},
             _python_fits=(kept["_python_fits"][0], kept["_python_fits"][1]) if kept["_python_fits"] is not None else None,
             _unanswered=frozenset(kept["_unanswered"]),
+            kept=kept.get("kept", {}),  # none in a graph of the version before, which can still be compared
         )
 
     def add_node(self, node: Node) -> None:

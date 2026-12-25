@@ -142,7 +142,16 @@ def _uses(tmp_path: Path, code: str) -> dict[str, set[str]]:
             "export function f() { const amount = 2; take({ amount, unit: 'x' }) }",
             {"writes": {"Price.amount = amount", "Price.unit = 'x'"}},
         ),
-        ("export function f(t: Till) { t.price = { amount: 3 } }", {"writes": {"Till.price = { amount: 3 }"}}),
+        ("export function f(t: Till) { t.price = { amount: 3 } }", {"writes": {"Till.price = { amount: 3 }", "Price.amount = 3"}}),
+        ("export function f(x: Till | Price) { return x.amount }", {"reads": {"Price.amount?"}}),
+        (
+            "export function f(all: Map<string, Till>) { let t = all.get('a'); if (!t) { t = { count: 1 } as const }; return t.count }",
+            {"reads": {"Till.count"}},
+        ),
+        ("export function f(s: Seat, l: Lamp) { return s.no && s.free && l.on }", {"reads": {"Seat.no", "Seat.free", "Lamp.on"}}),
+        ("export function f(x: { a: 1 } & (Price | Cost)) { return x.amount }", {"reads": {"Price.amount?", "Cost.amount?"}}),
+        ("export function f(x: Omit<Till, 'price'> & Price) { return x.count + x.amount }", {"reads": {"Till.count", "Price.amount"}}),
+        ("export function f(x: Pick<Till, 'count'> & Cost) { return x.count + x.amount }", {"reads": {"Till.count", "Cost.amount"}}),
         ("export function f() { return new Till(7, 'x') }", {"writes": {"Till.left = 7"}}),
         # nothing is guessed from the name
         ("export function f(x: any) { x.count = x.rate }", {}),

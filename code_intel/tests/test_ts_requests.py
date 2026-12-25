@@ -18,6 +18,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.api_surface import _unlisted_clients
+from code_intel.synthesis.module_docs import generate_docs
 from code_intel.tests.differential import Repo, load
 from pipeline.languages.http_clients import PACKAGES
 from pipeline.languages.ts_calls import TsCallTracer
@@ -781,6 +782,98 @@ def test_of_several_apps_with_the_same_route_the_own_one_answers(tmp_path: Path)
     graph = _build(repo, tmp_path / "graph.db")
     found = {(e.source_id.split("/")[1], e.target_id.split("/")[1], e.confidence) for e in graph.get_edges(EdgeType.CALLS)}
     assert found == {("shop", "shop", 0.95), ("shop-admin", "shop-admin", 0.95), ("docs", "shop", 0.6), ("docs", "shop-admin", 0.6)}
+
+
+EXPRESS = """import express from "express"
+const app = express()
+const router = express.Router()
+const checked = (next) => (req, res) => next(req, res)
+app.get("/api/arrow", (req, res) => res.json([]))
+app.post("/api/function", function (req, res) { res.json({}) })
+app.get("/api/two", (req, res, next) => next(), (req, res) => res.json({}))
+app.get("/api/wrapped", checked((req, res) => res.json({})))
+router.route("/chained").get((req, res) => res.json({}))
+app.use("/api", router)
+function named(web) {
+  web.get("/api/in_a_function", (req, res) => res.json({}))
+}
+named(app)
+function wraps(web) {
+  web.get("/api/wrapped_in_a_function", checked((req, res) => res.json({})))
+}
+wraps(app)
+const held = (web) => {
+  web.get("/api/in_an_arrow", (req, res) => res.json({}))
+}
+held(app)
+class Api {
+  start() {
+    const own = express()
+    own.get("/api/in_a_method", (req, res) => res.json({}))
+  }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "line", "column"),
+    [
+        ("arrow", "GET", 5, 22),
+        ("function", "POST", 6, 26),
+        ("two", "GET", 7, 48),
+        ("wrapped", "GET", 8, 32),
+        ("chained", "GET", 9, 29),
+        ("in_a_function", "GET", 12, 32),
+        ("wrapped_in_a_function", "GET", 16, 48),
+        ("in_an_arrow", "GET", 20, 30),
+        ("in_a_method", "GET", 26, 32),
+    ],
+)
+def test_a_route_leads_to_the_function_written_in_its_place(tmp_path: Path, path: str, method: str, line: int, column: int) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", json.dumps({"name": "shop", "dependencies": {"express": "4"}}))
+    repo.write("server.js", EXPRESS)
+    repo.write("web/send.ts", f'export const send = () => fetch("/api/{path}", {{ method: "{method}" }})\n')
+    repo.commit("base")
+    graph = _build(repo, tmp_path / "graph.db")
+    found = [graph.get_node(e.target_id) for e in graph.get_edges(EdgeType.CALLS) if e.source_id == "web/send.ts:send:Function"]
+    assert [(n.file_path, n.start_line, (n.metadata or {}).get("handed")) for n in found if n is not None] == [("server.js", line, column)]
+
+
+@pytest.mark.parametrize(
+    ("handler", "sure"),
+    [
+        ("(req, res) => res.json({})", 0.95),
+        ("() => new Response()", 0.95),
+        ("asyncHandler(async (req, res) => res.json({}))", 0.6),
+        ("asyncHandler(async () => load())", 0.6),
+        ("createHandler(() => ({ db }))", 0.6),  # the options: nothing that is written there tells it from the one before
+    ],
+)
+def test_a_function_that_is_handed_to_another_one_may_be_the_handler(tmp_path: Path, handler: str, sure: float) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", json.dumps({"name": "shop", "dependencies": {"express": "4"}}))
+    repo.write("server.js", f'import express from "express"\nconst app = express()\napp.get("/api/x", {handler})\n')
+    repo.write("web/send.ts", 'export const send = () => fetch("/api/x")\n')
+    repo.commit("base")
+    graph = _build(repo, tmp_path / "graph.db")
+    assert [(e.target_id, e.confidence) for e in graph.get_edges(EdgeType.CALLS_ENDPOINT)] == [("endpoint:GET:/api/x", 0.95)]
+    assert [e.confidence for e in graph.get_edges(EdgeType.CALLS) if e.source_id == "web/send.ts:send:Function"] == [sure]
+    generate_docs(graph, repo.path, tmp_path / "docs")
+    pages = "".join(page.read_text() for page in sorted((tmp_path / "docs").rglob("*.md")))
+    assert "GET /api/x" in pages and ("possibly `" in pages) is (sure < 0.95)
+
+
+def test_an_update_wraps_the_handler_and_takes_it_out_again(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("package.json", json.dumps({"name": "shop", "dependencies": {"express": "4"}}))
+    server = 'import express from "express"\nconst app = express()\napp.get("/api/x", {})\n'
+    alone = "(req, res) => res.json([])"
+    for step, (handler, sure) in enumerate([(alone, 1.0), (f"asyncHandler({alone})", 0.6), (alone, 1.0)]):
+        repo.write("server.js", server.replace("{}", handler))
+        repo.commit(f"step {step}")
+        graph = _build(repo, tmp_path / "graph.db", *(["--incremental"] if step else []))
+        assert [e.confidence for e in graph.get_edges(EdgeType.ROUTES_TO)] == [sure]
 
 
 def test_an_app_inside_another_one_is_another_app(tmp_path: Path) -> None:

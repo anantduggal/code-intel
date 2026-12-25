@@ -352,6 +352,7 @@ class Requests:
         """(module, expression) that ``this.client`` was given where the class declares it, or in its constructor."""
         if c is None or node is None or node.type != "member_expression" or _text(node.child_by_field_name("object")) != "this":
             return None
+        c = c.of_this(node.child_by_field_name("object"))
         name = _text(node.child_by_field_name("property"))
         how, value = c.fields.get(name, ("", None))
         if how != "expr":  # its type is declared, and what it is given stands beside that

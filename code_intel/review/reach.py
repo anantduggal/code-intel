@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import Budget, estimate_tokens
-from code_intel.review.checks import REF_EDGES, Context, Index, qual_of, span
+from code_intel.review.checks import REACHES, Context, Index, qual_of, span
 
 if TYPE_CHECKING:
     from code_intel.review.context_sections import Section
@@ -30,8 +30,8 @@ if TYPE_CHECKING:
 CALLER_HOPS, CALLEE_HOPS = 1, 2
 SYMBOL_TOKENS = 1_000  # about 100 lines of code
 _LINE_CHARS = 240  # a minified line would otherwise spend a symbol's share on one line
-# direction -> (the Index's edge map to follow, the edge's far end); callees before callers at the same hop
-_WALK = {"callee": ("outgoing", "target_id"), "caller": ("incoming", "source_id")}
+# direction -> (the Index's edges to follow, the edge's far end); callees before callers at the same hop
+_WALK = {"callee": (Index.uses, "target_id"), "caller": (Index.used_by, "source_id")}
 
 
 @dataclass(frozen=True)
@@ -71,8 +71,8 @@ def walk(ix: Index, start: set[str], caller_hops: int = CALLER_HOPS, callee_hops
 
 
 def _neighbours(ix: Index, sid: str, direction: str) -> list[str]:
-    edge_map, end = _WALK[direction]
-    ends = {getattr(e, end) for e in getattr(ix, edge_map).get(sid, []) if e.type in REF_EDGES}
+    links, end = _WALK[direction]
+    ends = {getattr(e, end) for e in links(ix, sid) if e.type in REACHES}
     return sorted(n for n in ends if n in ix.symbols and not ix.is_test(ix.symbols[n]))
 
 
