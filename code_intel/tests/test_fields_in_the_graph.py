@@ -10,11 +10,12 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.cli_graph.resolve import resolve
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.freshness.refresh import cascade_files
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.resolve import _named
+from code_intel.mcp.resolve import _named, resolve_symbol
 from code_intel.mcp.serving import serving_graph
 from code_intel.mcp.tools.context import _query_outgoing_edges
 from code_intel.models import Edge, Node
@@ -164,3 +165,50 @@ def test_who_sets_a_field_is_one_step_in_the_stored_graph(built: tuple[Path, Pat
         db.close()
     assert {kind: [row[0] for row in rows] for kind, rows in found.items()} == {EdgeType.READS: [CHECK], EdgeType.WRITES: [PAY]}
     assert check_invariants(_graph(built[1])) == []
+
+
+@pytest.mark.parametrize(
+    ("files", "asked", "meant"),
+    [
+        (  # a class in a test has the name of the one in the program
+            {
+                "src/errors.ts": "export class AppError extends Error {\n  code = 1;\n}\n",
+                "test/errors.test.ts": 'describe("errors", () => {\n  class AppError extends Error {\n    code = 2;\n  }\n  new AppError();\n});\n',
+            },
+            "AppError.code",
+            "src/errors.ts:AppError.code:Field",
+        ),
+        (  # the first `T` has the field from its base, and the second one has its own
+            {
+                "src/a.ts": "export class Base {\n  id = 1;\n}\nexport function first(flag: boolean) {\n"
+                "  if (flag) {\n    class T extends Base {}\n    return new T().id;\n  }\n"
+                "  class T {\n    id = 2;\n  }\n  return new T().id;\n}\n",
+            },
+            "T.id",
+            "src/a.ts:Base.id:Field",
+        ),
+        (  # two functions declare a type each
+            {
+                "go.mod": "module shop\n\ngo 1.22\n",
+                "a.go": "package shop\n\nfunc One() int {\n\ttype args struct{ x int }\n\treturn args{1}.x\n}\n\n"
+                "func Two() int {\n\ttype args struct{ x, y int }\n\treturn args{1, 2}.x\n}\n",
+            },
+            "args.x",
+            "a.go:args.x:Field",
+        ),
+    ],
+    ids=["TypeScript", "TypeScript, from a base", "Go"],
+)
+def test_a_number_is_left_out_of_a_name_in_rust_alone(tmp_path: Path, files: dict[str, str], asked: str, meant: str) -> None:
+    """There it stands for a system. Elsewhere the numbered type is another one, in a function or a test, and who asked for the one of the
+    program had to choose between them, or was told of the other."""
+    repo = committed_repo(tmp_path / "repo", files)
+    db = tmp_path / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    store = GraphStore(db)
+    store.init_db(read_only=True)
+    numbered = [row[0] for row in store.query("SELECT id FROM CodeNode WHERE kind = 'Field' AND id LIKE '%#%.%'")]
+    assert numbered, "nothing here has a number: the case is gone"
+    assert resolve(store, asked).node_id == resolve_symbol(asked, store, None).node_id == meant
+    for each in numbered:  # with its number it is found as before
+        assert resolve(store, each).node_id == resolve_symbol(each.split(":")[1], store, None).node_id == each

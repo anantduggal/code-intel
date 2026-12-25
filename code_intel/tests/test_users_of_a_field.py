@@ -239,13 +239,15 @@ def test_beside_a_function_of_the_name_a_variable_settles_only_its_own_words(tmp
     repo.write("shop.py", "def price(n):\n    return n\n\n\ndef fee(n):\n    return n\n")
     repo.write("till.py", 'import shop\n\nprice = getattr(shop, "price")\nfee = 3\n')
     repo.write("desk.py", "from till import fee\n\n\ndef use():\n    return fee\n")
+    repo.write("late.py", "try:\n    from shop import *\nexcept ImportError:\n    fee = None\n\n\ndef late():\n    return fee\n")
     repo.commit("shop")
     build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
     left = {
         name: _tool(repo.path, name).partition("no link says what is meant there")[2].partition("Not it")[0] for name in ("price", "fee")
     }
     assert 'till.py:3 | price = getattr(shop, "price")' in left["price"]
-    assert left["fee"] == ""
+    assert "late.py:8 in late | return fee" in left["fee"]  # it may be the one or the other
+    assert "desk.py" not in left["fee"]
 
 
 @pytest.mark.parametrize("name", ["Bill.cost", "Late.cost"])

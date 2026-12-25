@@ -17,6 +17,20 @@ _BY_CUSTOM = re.compile(
 # pattern *_test.go" (go help test). Rust: the folder ``tests`` beside ``src`` (The Cargo Book, "Package Layout"); of what is in ``src`` only the
 # code says it, ``#[cfg(test)]``, and the plug-in marks it.
 BY_LANGUAGE = {".go": re.compile(r"_test\.go$"), ".rs": re.compile(r"^(?:(?!src/)[^/]+/)*tests/")}
+#: Python's own: the names and the folder that pytest finds tests by ("Conventions for Python test discovery" in its documentation), and a folder
+#: ``test``, as CPython has it.
+_PYTHON = re.compile(r"(^|/)tests?/|(^|/)test_[^/]*$|_test\.py$")
+_CONFTEST = re.compile(r"(^|/)conftest\.py$")
+
+
+def is_python_test(file_path: str) -> bool:
+    """Whether a Python file is a test's. ``conftest.py`` is one wherever it lies: pytest loads it for the tests beside it and below."""
+    return bool(_PYTHON.search(file_path) or _CONFTEST.search(file_path))
+
+
+def is_only_a_conftest(file_path: str) -> bool:
+    """Whether a file is a test's by the name ``conftest.py`` alone, in no folder of tests: what it defines is in use when something uses it."""
+    return bool(_CONFTEST.search(file_path)) and not _PYTHON.search(file_path)
 
 
 def is_test_path(file_path: str) -> bool:

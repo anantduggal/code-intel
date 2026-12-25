@@ -82,8 +82,7 @@ TOUCHES_FILES = {
     "pipeline/languages/cfamily.py:read",
     "pipeline/languages/of_file.py:_program_of",  # the first line of a file without an ending, asked in every walk and every update
     "pipeline/languages/of_file.py:ask",
-    "pipeline/launchers.py:_read",
-    "pipeline/package_names.py:read_small",
+    "pipeline/repo_files.py:read_small",  # how big it is, once the helper has said that it is there
     "pipeline/scan.py:build_scan_context",
     "pipeline/tsconfig.py:config_at",  # whether "extends" names a folder
 }

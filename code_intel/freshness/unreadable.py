@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import hashlib
 import os
 import subprocess
@@ -14,14 +15,27 @@ from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 
 from code_intel.git_settings import NO_NET, without_filters
-from pipeline.file_state import FileState, as_known, as_read, file_state, is_source, is_unparsed, unparsed
+from pipeline.file_state import (
+    FOLDER,
+    MISSING,
+    MIXED,
+    UNREAD,
+    FileState,
+    as_known,
+    as_read,
+    file_state,
+    is_source,
+    is_unparsed,
+    unparsed,
+    was_read,
+)
 from pipeline.fingerprint import BuildManifest, _is_python_source, changed_sources
 from pipeline.languages import all_extensions, load_plugins
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.of_file import language_of, language_of_text, suffix
-from pipeline.repo_files import noted
+from pipeline.repo_files import RepoReads, noted
 from pipeline.scan import Scanner
-from pipeline.source import read_instead, read_source
+from pipeline.source import leave, read_instead, read_source
 
 TEXTS = "texts"  # in the folder of a graph: files as they were read, by digest, where git may not hold them so
 
@@ -137,6 +151,30 @@ def read_as_before(graph: Path, scanner: Scanner, mounted: Mapping[str, Path]) -
     return left
 
 
+def read_as_stored(graph: Path, manifest: BuildManifest, left: Iterable[str], mounted: Mapping[str, Path]) -> None:
+    """Have every stage of this update find the *left* files as the build of ``graph`` did. The text of one is looked for when a stage reads
+    it; where that is lost, the update cannot be right, and a build of the whole graph takes its place."""
+    stored = manifest.read_files or {}
+
+    def text_of(path: str, state: FileState) -> bytes:
+        if (text := last_text(graph, place(path, mounted), manifest, state)) is None:
+            raise TextIsLost(f"What the last build read of {path} is not kept, and the file is another one now")
+        return text
+
+    for path in left:
+        if path in manifest.looked_for.folders:
+            continue
+        state = stored.get(path)
+        if state is None or as_read(state) in (MISSING, FOLDER, UNREAD):
+            leave(place(path, mounted), None, listed=False)
+        else:
+            leave(place(path, mounted), functools.cache(functools.partial(text_of, path, state)), listed=is_source(state))
+
+
+class TextIsLost(RuntimeError):
+    pass
+
+
 def not_readable_now(manifest: BuildManifest, graph: Path, files: Iterable[str], mounted: Mapping[str, Path]) -> dict[str, str]:
     """Those of the ``files`` that cannot be read as they are on the disk, with what an answer from the ``graph`` says of each."""
     left, now, stored = dict[str, str](), dict[str, FileState](), manifest.read_files or {}
@@ -157,8 +195,9 @@ def last_text(graph: Path, file: Path, manifest: BuildManifest, state: FileState
     try:
         text = (graph / TEXTS / digest).read_bytes()
     except OSError:
-        commits = [commit for commit in (manifest.be_commit_sha, *manifest.commits.values()) if commit]
-        texts = (_of_git(file, commit) for commit in dict.fromkeys(commits))
+        commits = [commit for commit in (manifest.be_commit_sha, manifest.texts_of, *manifest.commits.values()) if commit]
+        held = (_of_git(file, commit) for commit in dict.fromkeys(commits))
+        texts = (text for each in held for text in (each, each.replace(b"\n", b"\r\n")))  # git can hold it with other line ends (autocrlf)
         return next((text for text in texts if hashlib.sha256(text).hexdigest() == digest), None)
     return text if hashlib.sha256(text).hexdigest() == digest else None
 
@@ -209,22 +248,52 @@ def _hidden(root: Path, scanner: Scanner) -> Set[str]:
         return frozenset()
 
 
-def keep_texts(graph: Path, states: Mapping[str, FileState], mounted: Mapping[str, Path], anew: Set[str] | None = None) -> None:
+def keep_texts(graph: Path, manifest: BuildManifest, folders: Mapping[str, tuple[Path, Scanner]], anew: Set[str] | None = None) -> None:
     """Keep the text of each file that git may not hold as this build read it: the next build may need it. ``anew``: the files that
-    an update read; a build of the whole graph asks git. A file that was read as before may be in no commit that anybody looks at later."""
-    texts, current, endings = graph / TEXTS, {state.sha256 for state in states.values()}, tuple(all_extensions())
-    for path in {*(_edited(mounted) if anew is None else anew), *noted().as_before}:
-        state = states.get(path)
-        if state is None or not (state.language or path.endswith(endings)) or not is_source(state) or is_unparsed(state):
+    an update read; a build of the whole graph asks git. A file that was read as before may be in no commit that anybody looks at later.
+    ``folders``: each repository by the beginning that its files have in the graph, with what listed them. Code stands in the graph anyway;
+    settings can hold a key: of these only what a question can have to leave, so none where it waits for every change, and nothing that the
+    user hides from git."""
+    from code_intel.freshness.current import waited_for  # here: that module takes from this one
+
+    states, looked_for = manifest.read_files or {}, manifest.looked_for
+    waits_for_all = waited_for(manifest) is None
+    texts, endings, mounted = graph / TEXTS, tuple(all_extensions()), {mount: root for mount, (root, _) in folders.items()}
+    hidden = {mount + name for mount, (root, scanner) in folders.items() for name in _hidden(root, scanner)}
+
+    def is_code(path: str) -> bool:
+        return bool(states[path].language) or path.endswith(endings)
+
+    for path in {*(_edited(mounted) if anew is None else anew), *noted().as_before} & states.keys():
+        state = states[path]
+        if is_unparsed(state) or as_read(state) in (UNREAD, MIXED, MISSING, FOLDER) or was_read(state, ignored=True):
             continue
+        file = place(path, mounted)
+        if not is_code(path) and (
+            waits_for_all or path in hidden or file.is_symlink() or not (looked_for.reads_for_all(path) and may_be_left(path, looked_for))
+        ):
+            continue
+        digest = as_read(state).sha256
         with contextlib.suppress(OSError):
-            text = read_source(place(path, mounted))
-            if hashlib.sha256(text).hexdigest() == state.sha256:
+            if hashlib.sha256(text := read_source(file)).hexdigest() == digest:
                 texts.mkdir(exist_ok=True)
-                (texts / state.sha256).write_bytes(text)
-    for file in texts.iterdir() if texts.is_dir() else ():
-        if file.name not in current:
-            file.unlink()
+                with open(texts / digest, "wb", opener=functools.partial(os.open, mode=0o600)) as copy:
+                    copy.write(text)
+    current = {as_read(state).sha256 for path, state in states.items() if is_code(path) or not (waits_for_all or path in hidden)}
+    for kept in texts.iterdir() if texts.is_dir() else ():
+        if kept.name not in current:
+            kept.unlink()
+
+
+def may_be_left(path: str, looked_for: RepoReads) -> bool:
+    """Whether a question can leave an edit of this file, which is no source, to the next build, by :func:`~code_intel.freshness.current.waits_for`:
+    it decides where imports lead, or a language asked for it whose update takes long."""
+    return looked_for.links.reads(path) or looked_for.python.reads(path) or asked_by_a_slow_one(path, looked_for)
+
+
+def asked_by_a_slow_one(path: str, looked_for: RepoReads) -> bool:
+    slow = {plugin.id for plugin in load_plugins() if not plugin.quick_update}
+    return any(notes.asks_whether_exists(path) for language, notes in looked_for.languages.items() if language in slow)
 
 
 def _edited(mounted: Mapping[str, Path], paths: Iterable[str] = ()) -> set[str]:

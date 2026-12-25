@@ -29,7 +29,7 @@ from typing import IO, BinaryIO
 
 from code_intel.advanced.gitutil import git_env
 from code_intel.review.snapshot import hidden_files
-from code_intel.review.sources import WORKTREE, stored
+from code_intel.review.sources import WORKTREE, as_lines, stored
 
 if os.name == "posix":
     import pwd
@@ -626,7 +626,7 @@ class _Worker:
         return self.sources[sha].text(path)
 
     def snippet(self, sha: str, path: str, line: int) -> str:
-        lines = self.text(sha, path).splitlines()
+        lines = as_lines(self.text(sha, path))
         return "\n".join(lines[max(0, line - 13) : line + 12])[:2000]
 
     def run(self, sha: str, path: str, source: str, command: tuple[str, ...]) -> tuple[int, str]:

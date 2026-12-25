@@ -11,12 +11,15 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.review.go_changed import Change, Compared
 from code_intel.review.go_release import GoReleases, embeds, in_words, unread
 from code_intel.review.model import Finding
 from pipeline.languages.go_build import Taken, taken_away
 from pipeline.languages.go_surface import Member, Members, Package, Place, Surface
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from code_intel.review.checks import Context, Index
     from code_intel.review.sources import Snapshot
 
@@ -43,6 +46,19 @@ class _Lost:
     member: Member
     doubt: str = ""  # why the type may still have it; "" for none
     where: str = ""  # in words, where not every build loses it
+
+
+@dataclass(frozen=True)
+class _Another:
+    """A name that stays and is something else now."""
+
+    place: Place  # in the head
+    folder: str
+    name: str
+    change: Change
+    was: str = ""  # as the release has it written
+    now: str = ""
+    where: str = ""  # in words, where not every build has the change
 
 
 def where_taken(taken: Taken) -> str:
@@ -124,6 +140,67 @@ class _Removed:
             for folder, name, lost in losing:
                 self._members(folder, name, {m: one for m, one in lost.items() if (one.member.of == (folder, name)) == own})
         return self.breaks
+
+    def changed(self) -> list[_Another]:
+        """The names that stay and are something else now, for whoever has the release that promised them."""
+        out: list[_Another] = []
+        compared = Compared(self.base, self.head)
+        for folder in sorted({_folder(path) for path in _changed(self.ctx)}):
+            before, after = self.base.package(folder), self.head.package(folder)
+            for name in (each for each in before.names if each in after.names):
+                if name[:1].isupper():
+                    out += self._another(compared, folder, name, (folder, name))
+                has = self.head.members(after, name).found
+                for member, found in self.base.members(before, name).found.items():
+                    if member[:1].isupper() and member in has and found.of == (folder, name):
+                        out += self._another(compared, folder, f"{name}.{member}", (folder, name), member)
+                out += self._asks_for_more(compared, folder, name)
+        return out
+
+    def _another(self, compared: Compared, folder: str, name: str, of: tuple[str, str], member: str = "") -> Iterator[_Another]:
+        for change, builds in compared.changes(folder, name):
+            at, seen = next(((at, f"{own}.{member}" if member else own) for at, own in self._as_others_have_it(of, member)), ("", ""))
+            if not seen:
+                continue
+            released = self.releases.released(self._home(at, seen).path, seen)
+            if not any(Compared(released, self.head).changes(at, seen)):
+                continue  # as it was released: an earlier change had made it something else
+            having, without = compared.only(folder, name, builds)
+            taken = taken_away(having, without, release=self.head.oldest_go(folder)) if without else None
+            was, now = (_place(side, at, seen) for side in (released, self.head))
+            yield _Another(now, at, seen, change, released.written_at(was), self.head.written_at(now), where_taken(taken) if taken else "")
+
+    def _asks_for_more(self, compared: Compared, folder: str, name: str) -> Iterator[_Another]:
+        more, elsewhere = compared.asks_for_more(folder, name)
+        if not more or not any(own == name for _at, own in self._as_others_have_it((folder, name), "")):
+            return
+        if elsewhere:
+            self.unsettled[embeds(f"`{name}`", elsewhere)].add((folder, name))
+            return
+        since = Compared(self.releases.released(self._home(folder, name).path, name), self.head).asks_for_more(folder, name)[0]
+        if more := [each for each in more if each in since]:
+            shown = ", ".join(f"`{each}`" for each in more[:5]) + (", …" if len(more) > 5 else "")
+            change = Change(f"asks for {len(more)} more method{'s' if len(more) > 1 else ''}: {shown}", True)
+            place = self.head.members(self.head.package(folder), name).found[more[0]].place
+            own = place if place.path in self.ctx.head.files else self.head.package(folder).names[name]
+            yield _Another(own, folder, name, change)
+
+    def _as_others_have_it(self, of: tuple[str, str], member: str) -> Iterator[tuple[str, str]]:
+        """The types, the one that declares a member first, by which others have it: by its name, or as one that they can name embeds it."""
+        todo, seen = [of], {of}
+        while todo:
+            folder, name = todo.pop(0)
+            package = self.base.package(folder)
+            if name[:1].isupper() or name in self.base.given(package):
+                if self._is_promised(self._home(folder, name).path, f"{name}.{member}" if member else name):
+                    yield folder, name
+            if member:
+                more = [each for each in sorted(self._users_elsewhere(folder, name)) if each not in seen]
+                seen.update(more)
+                todo += [(at, own) for at, own in more if self.base.members(self.base.package(at), own).found.get(member) is not None]
+
+    def _home(self, folder: str, name: str) -> Place:
+        return self.base.package(folder).names[name.partition(".")[0]]
 
     def _packages_that_left(self) -> set[str]:
         """The folders that have a go.mod of their own now, or one between them and that of their module: who asks for that module has
@@ -292,9 +369,47 @@ def removed_from_go(ctx: Context) -> list[Finding]:
         return []
     releases = GoReleases(ctx.base.repo, ctx.base.sha, ctx.head.sha, lambda path: ctx.head.source(path).decode(errors="replace"))
     removed = _Removed(ctx, releases)
-    out = [_finding(ctx, each, releases) for each in removed.find()]
+    out = [_finding(ctx, each, releases) for each in removed.find()] + [_is_another(ctx, each, releases) for each in removed.changed()]
     ctx.unsettled_in_go = {why: len(names) for why, names in removed.unsettled.items()}
     return out
+
+
+def _place(side: Surface, folder: str, name: str) -> Place:
+    of, _, member = name.rpartition(".")
+    package = side.package(folder)
+    return side.members(package, of).found[member].place if of else package.names[name]
+
+
+def _is_another(ctx: Context, one: _Another, releases: GoReleases) -> Finding:
+    node = next((n for n in ctx.hix.by_file.get(one.place.path, ()) if n.id.rsplit(":", 2)[1] == one.name), None)
+    sid = node.id if node is not None else f"{one.place.path}:{one.name}:{NodeKind.METHOD if '.' in one.name else NodeKind.CONSTANT}"
+    release = releases.having[one.folder, one.name]
+    if one.was:
+        breaks = "Code outside this repository that uses it stops compiling." if one.change.breaks_use else one.change.still
+        message = f"{release} has `{one.was}`, and now it is `{one.now}`. {breaks}"
+    else:
+        message = f"{release} has it without. A type outside this repository that fits the interface does not fit it any more."
+    return Finding(
+        rule="public-api-break",
+        severity="warning" if one.change.breaks_use else "info",
+        confidence=0.8,
+        title=f"public `{one.name}` {one.change.says}{one.where}",
+        message=message,
+        path=one.place.path,
+        line=one.place.line,
+        side="RIGHT",
+        symbol=sid,
+        facts={
+            "callers": ctx.hix.fan_in(sid),
+            "public_reason": "a release of its module has it",
+            "members": 0,
+            "names": [one.name],
+            "was": one.was,
+            "now": one.now,
+        },
+        suggestion="Add a new name beside the old one, or note the break in the changelog.",
+        tags=["breaking"] if one.change.breaks_use else [],
+    )
 
 
 def _finding(ctx: Context, gone: _Break, releases: GoReleases) -> Finding:

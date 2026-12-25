@@ -33,7 +33,7 @@ from code_intel.freshness.seen import Seen
 from code_intel.graph import Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
-from code_intel.models import is_aside
+from code_intel.models import is_aside, is_variable
 from code_intel.skills.grammar import THROUGH_ITS_OWNER, Stands
 from code_intel.skills.reach import Reach
 from code_intel.skills.source import (
@@ -519,6 +519,8 @@ class _Edges:
         """A link of ``user``, whose line is not known yet, to ``callee``."""
         caller, path = user.caller, user.path
         self.leads[path].add(callee)
+        if callee != self.target and is_variable(callee):  # what may be this one may be the target, too
+            places = [at for at in places if not any(doubtful_lines([at]).values())]
         lines = doubtful_lines(places)
         for line, *more in places if path else ():
             column = more[0] if more else None
