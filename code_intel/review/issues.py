@@ -408,9 +408,16 @@ def check_issues(report: Report) -> list[Issue]:
 
 
 def _graph_issue(f: Finding) -> Issue:
-    proof = PROVEN_RULES.get(f.rule)
+    new_test = bool(f.facts.get("new_test"))  # it never ran at the base, so its failure is no proof of a regression
+    proof = None if new_test else PROVEN_RULES.get(f.rule)
     cites = [Cite("check", e.note, e.path, e.line, fact=e.fact or f.rule) for e in f.evidence[:4]]
-    why = f"proved by code-intel: {proof}" if proof else f"code-intel rule {f.rule}; its precision is not measured yet"
+    why = (
+        f"proved by code-intel: {proof}"
+        if proof
+        else "the change adds it, so it has no run at the base to compare with"
+        if new_test
+        else f"code-intel rule {f.rule}; its precision is not measured yet"
+    )
     issue = Issue(
         "blocker" if proof else "major", f.path, f.line, f.title, cites, f.suggestion, qual_of(f.symbol) if f.symbol else "", "graph", why
     )

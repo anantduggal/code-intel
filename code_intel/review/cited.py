@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.review.linemap import parse_unified
 from code_intel.review.snapshot import WORKTREE, working_files
-from code_intel.review.sources import read_blob, read_listed
+from code_intel.review.sources import as_lines, read_blob, read_listed
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -117,9 +117,7 @@ def _code(lines_of: Callable[[str, str], list[str]], side: str, path: str, line:
 
 
 def _split(data: bytes) -> list[str]:
-    """The lines of a file as git numbers them: only a line feed ends one, not a form feed, as ``splitlines`` has it."""
-    text = data.decode(errors="replace").replace("\r\n", "\n")
-    return text.removesuffix("\n").split("\n") if text else []
+    return as_lines(data.decode(errors="replace"))
 
 
 def sides(report: Report, repo: Path) -> Callable[[str, str], list[str]]:

@@ -93,6 +93,8 @@ LOADED_BY_TESTS = "loaded_by_tests"
 #: ``[function, which parameter]``. An update joins the two (pipeline/languages/ts_dispatch.py).
 BASES_GIVEN = "bases_given"
 BASE_ASKED = "base_asked"
+#: The requests that the file sends with a parameter in them, and its calls of functions that do (pipeline/languages/ts_sends.py).
+SENDS = "sends"
 
 
 class EdgeType(_Stored):

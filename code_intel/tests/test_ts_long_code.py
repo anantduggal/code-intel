@@ -58,6 +58,7 @@ LONG = {
         "",
     ),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
+    "addresses in a function": ("export function send(url) {", "  let u{i} = url\n  u{i} += '/a{i}'\n  fetch(u{i})", "}"),
     "callbacks": (
         "import { useCallback } from 'react'",
         "export function C{i}() {{ const save = useCallback(() => {i}, []); return save }}",

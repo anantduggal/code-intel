@@ -105,6 +105,13 @@
   build again.
 
 ### Added
+- **A request that is sent through a function of the project leads to its route.** `get("/orders")`, where `get` hands the address on until some
+  `fetch(url)` sends it, is a request of that call now: `callers` and `impact` of the handler lead to the page, also through a hook, a class with
+  a base address, and functions that put the address together. Before, only a call of `fetch` or of a known client was one. Your next build
+  builds the graph once in full.
+- **Python: a function that a function gives back is followed.** A test that calls `make().total()`, with a pytest fixture that ends in `return _make`, had no link
+  to `_make` nor to `Cart.total`, so "which tests cover it" left it out. The same in plain code: `outer()()`, `f = outer(); f()`, a lambda or a class that is
+  given back, one that is kept in an attribute, and one of two.
 - **`code-intel review` tells a released Go name that stays and is something else now.** A function takes or gives other types, a field has another
   type, an interface asks for one more method: whoever uses your module no longer compiles, and the review said nothing. It says so once, with
   the text of the release beside the new one, as a warning where a call as it stands breaks (also `Load(nil)` or `Count(1)` for a function that
@@ -381,6 +388,29 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Text in a change can no longer leave its line in the question of `code-intel review`.** A carriage return inside of a changed line was read as the end
+  of the line, so what came after it stood at the left edge of the diff, where a model takes it for something else than changed text; and three backticks in a
+  Markdown file ended the block that the diff stands in. A lone carriage return is shown as `␍` now, and the block has a longer fence where the change has one.
+  Lines are counted as git counts them, also in a file with a form feed or another rare line separator: the review named the wrong line there.
+- **`AppError.code` means the field in your program again, not also the one of a class that a test declares.** In TypeScript, JavaScript and Go
+  `callers` and `impact` asked which of the two you meant, and `context` gave no answer.
+- **Rust: a function that only a macro call outside of any function uses is no longer told "confirmed dead".** A helper of
+  `fuzz_target!(|data: &[u8]| { parse(data); });`, `criterion_group!(benches, sort)` or `proptest! { .. }` stood under dead code, though it runs.
+  Such a call is read as one in a function is, and `callers` names the calls in it. What only the macro calls of a test module use is told as
+  reachable through tests only. A local in a macro's arguments is no longer taken for the function of its name:
+  `run!(let parse = |n| n; parse(1))` had a certain call to `fn parse`. And a call of a trait's function that an impl has for each type has its link:
+  `Bytes::from_request(req, state)` with `impl<S> FromRequest<S> for Bytes` had none where the type of the first argument is known.
+- `code-intel pr --post`, and so the GitHub Action, edited the first comment on a pull request that holds its hidden
+  marker, whoever wrote it. Somebody who had pasted the marker into a comment got the report written into that comment. It
+  now edits only a comment that its own account wrote, and writes a new one when there is none.
+- `code-intel review --graph-tools` took `WishCart.total` for `Cart.total`, because the one name ends with the other. When
+  only `WishCart` had such a method, the model got its code and callers as the answer.
+- `code-intel review --run-tests` called a failing test that the change itself adds a proven regression that "passes at the
+  base". It never ran there. It is no longer called proven (`major` in place of `blocker`), and the reason says why.
+- **Python: a comment behind a decorator is no part of it.** `@property  # type: ignore` was no property: `callers` named nobody who reads it.
+  The same held for `@cached_property`, `@classmethod` and every other decorator that is told by its name. Existing graphs are rebuilt once.
+- A function that returns the words "do not edit", or a decorator named `@generated`, made a review treat the whole file as
+  generated. The words count only in a comment or in the module's docstring now.
 - **An edit that you hide from git while a server for other machines makes its answer is not told any more.** Where one change was hidden
   already, the server writes a second folder without it, and that takes a second or more: a file that you hid in that time was told once.
 - For contributors: the tests that compare Python itself with the graph on random projects build those projects once.

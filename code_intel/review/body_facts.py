@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from typing import TypeVar, cast
 
 from code_intel.review.own_code import drop_docstring
+from code_intel.review.sources import as_lines
 
 KINDS = (
     "guard_removed",
@@ -346,7 +347,7 @@ class _Pair:
         self.b, self.b_back = _canonical(base)
         self.h, self.h_back = _canonical(head)
         self.b_orig, self.h_orig = base, head
-        self.head_lines = head_src.splitlines()
+        self.head_lines = as_lines(head_src)
         self.names = names  # the head file's names (_file_names)
         b_up, h_up = _parents(self.b), _parents(self.h)
         self.places: tuple[_Place, _Place] = (lambda n: _place(n, b_up), lambda n: _place(n, h_up))
@@ -798,7 +799,7 @@ def _constant_facts(path: str, base: ast.Module, head: ast.Module, head_src: str
 
 
 def _constant_change(name: str, b_node: ast.Assign, h_node: ast.Assign, head_src: str) -> Iterator[_Raw]:
-    renamed = _key_renames(b_node.value, h_node.value, _outside(head_src.splitlines(), h_node))
+    renamed = _key_renames(b_node.value, h_node.value, _outside(as_lines(head_src), h_node))
     for old, new in renamed:
         what = f"`{name}` key `{old}` -> `{new}`, while `{old}` is still read in this file"
         yield "name_renamed_one_side", h_node.lineno, what, b_node.lineno

@@ -160,11 +160,11 @@ def _code(ix: Index, node_id: str, n: int = CODE_LINES) -> list[str]:
 def resolve(ix: Index, symbol: str, side: str = "head") -> tuple[str | None, str]:
     """``(node id, "")`` for a node id, a qualified name (``Cart.total``) or a bare name that names one symbol; else
     ``(None, why)``, with the candidates when there are several. *side* names the graph in the reply (head or base)."""
-    from code_intel.review.checks import qual_of
+    from code_intel.review.checks import is_named
 
     if symbol in ix.symbols:
         return symbol, ""
-    found = sorted(n.id for n in ix.by_name.get(symbol.rsplit(".", 1)[-1], []) if qual_of(n.id).endswith(symbol))
+    found = sorted(n.id for n in ix.by_name.get(symbol.rsplit(".", 1)[-1], []) if is_named(n.id, symbol))
     if len(found) == 1:
         return found[0], ""
     if not found:

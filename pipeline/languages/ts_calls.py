@@ -44,6 +44,7 @@ from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
+from pipeline.languages.ts_sends import Sends
 from pipeline.overrides import OUTSIDE_BASES
 from pipeline.source import read_source
 from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
@@ -357,6 +358,7 @@ class TsCallTracer:
         self.requests = Requests(self)
         self.loads = Loads(self)
         self.given = Given(self)
+        self.sends = Sends(self)
         self._asked: dict[str, dict[tuple[str, str], bool | list[str]]] = {}  # file -> what ASKED_OF_SETTINGS says of it
 
     # -- modules ---------------------------------------------------------------------------------------------------
@@ -1304,11 +1306,8 @@ class TsCallTracer:
         """Whether a type name means a class or type declared in a block around it, not one of the module."""
         name, node = _text(ref).partition(".")[0], ref.parent
         while node is not None:
-            if node.type in ("statement_block", "switch_body"):
-                clauses = [node] if node.type == "statement_block" else node.named_children
-                declared = (c for clause in clauses for c in clause.named_children if c.type in _TYPE_DECLARATIONS)
-                if any(_text(c.child_by_field_name("name")) == name for c in declared):
-                    return True
+            if node.type in ("statement_block", "switch_body") and name in _types_declared_in(node):
+                return True
             node = node.parent
         return False
 
@@ -2019,6 +2018,7 @@ class TsCallTracer:
             for node in self.nodes_by_file[path]:
                 if node.kind == NodeKind.FILE:
                     put_notes(node, {key: notes[key].get(path) for key in ASKED_ANEW})
+        self.sends.finish(files)  # its notes stand behind these, as in a build from nothing
         return added
 
     @overload
@@ -2033,11 +2033,18 @@ class TsCallTracer:
         self._asked.setdefault(path, {})[question, text] = answer
         return answer
 
+    def walker(self, m: Module) -> _Walker:
+        return _Walker(self, m)
+
     def _walk(self, m: Module) -> _Walker:
+        sends = self.sends
+        if m.path in self.walked:  # an update can come here twice, each time for something else: what the file sends is noted once
+            self.sends = Sends(self)
         self.walked.add(m.path)
         self.given.walked.add(m.path)
         walker = _Walker(self, m)
         walker.run()
+        self.sends = sends
         return walker
 
     def walk_again(self, path: str) -> None:
@@ -2606,6 +2613,14 @@ def _fixed_text(node: Node) -> str | None:
     if node.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in node.children):
         return None
     return _text(node).strip("'\"`")
+
+
+@lru_cache(maxsize=_MAX_KEPT)
+def _types_declared_in(block: Any) -> frozenset[str]:
+    """The names of the classes and types that stand directly in a block, or in a clause of a ``switch``."""
+    clauses = [block] if block.type == "statement_block" else block.named_children
+    declared = (c for clause in clauses for c in clause.named_children if c.type in _TYPE_DECLARATIONS)
+    return frozenset(_text(c.child_by_field_name("name")) for c in declared)
 
 
 def _bound_names(node: Any) -> dict[str, int | None]:
@@ -4554,6 +4569,14 @@ class _Walker:
         ty = self.infer(fn)  # ``open()()``, ``(quick ? a : b)()``
         return (run, "receiver_method") if (run := _run_by_a_call(ty)) is not None else (None, "")
 
+    def target_of(self, fn: Any) -> str | None:
+        """The symbol of the project that a callee means, wherever it stands."""
+        before = self.names, self.typed_names
+        try:
+            return self.standing_at(fn, lambda: self._resolved(fn))[0]
+        finally:
+            self.names, self.typed_names = before
+
     def origin(self, call: Node) -> tuple[str, str] | None:
         """Where what a call or ``new`` calls comes from when it is none of the repository: ("axios", "create().get") for a
         package, by the specifier of its import and the way to the function, or ("", "fetch") for a global that nothing
@@ -4624,6 +4647,7 @@ class _Walker:
             self.edge(node, fn, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
             self.tr.given.inside(self, node, target)
             self.give_bases(node, target)
+            self.tr.sends.inside(self, node, target)
             if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
                 self.tr.requests.call(self, node, _arguments(node))
             return
@@ -4718,7 +4742,7 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     finally:
         PARSED.clear()  # trees are only shared within one build
         TsCallTracer.is_shadowed.cache_clear()  # they hold the trees, too
-        for kept in (_parameters, _type_parameter, _type_parameters_in, names_from_react):
+        for kept in (_parameters, _type_parameter, _type_parameters_in, _types_declared_in, names_from_react):
             kept.cache_clear()
         from pipeline import ts_import_resolver as tsr
 

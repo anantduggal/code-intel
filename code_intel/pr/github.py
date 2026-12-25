@@ -43,6 +43,11 @@ class GitHubError(RuntimeError):
         self.status = status
 
 
+class NotTold(GitHubError):
+    """GitHub did not say who wrote a comment. It is left as it is, and no other one is written: that would be one more
+    with every push."""
+
+
 @dataclass
 class PullRequestEvent:
     number: int
@@ -103,7 +108,8 @@ class GitHub:
         return resp.json() if resp.content else None
 
     def find_comment(self, number: int, marker: str) -> dict[str, Any] | None:
-        """The first comment on the pull request whose body carries ``marker`` (paginated; listed once per client)."""
+        """The first comment of this token's own account on the pull request whose body carries ``marker`` (paginated;
+        listed once per client). Anybody can write the marker into a comment, and a token that may write can edit it."""
         if (number, marker) not in self._found:
             self._found[number, marker] = self._find_comment(number, marker)
         return self._found[number, marker]
@@ -114,11 +120,23 @@ class GitHub:
             batch = self._request("GET", f"/repos/{self.repo}/issues/{number}/comments",
                                   params={"per_page": 100, "page": page})
             for c in batch or []:
-                if marker in (c.get("body") or ""):
+                if marker in (c.get("body") or "") and self._wrote(c.get("node_id")):
                     return c
             if not batch or len(batch) < 100:
                 return None
             page += 1
+
+    def _wrote(self, comment: str | None) -> bool:
+        """Whether this token's account wrote the comment with that node id. Only GraphQL says so: the token of an Action
+        may not ask for its own name."""
+        try:
+            data = self.graphql("query($id: ID!) { node(id: $id) { ... on Comment { viewerDidAuthor } } }", {"id": comment})
+        except GitHubError as exc:
+            raise NotTold(exc.status, f"it does not say who wrote the earlier comment ({exc})") from exc
+        wrote = (data.get("node") or {}).get("viewerDidAuthor")
+        if not isinstance(wrote, bool):
+            raise NotTold(200, "it does not say who wrote the earlier comment")
+        return wrote
 
     def upsert_comment(self, number: int, body: str, marker: str) -> tuple[str, dict[str, Any]]:
         """Edit the marked comment in place, or create it. Returns (``updated`` | ``created``, comment)."""

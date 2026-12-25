@@ -36,7 +36,7 @@ from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.scratch import STALE_AFTER_S, ScratchDir, stop_waits
-from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, one_line_end, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline import checker
@@ -81,15 +81,14 @@ def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin:
     review. No hook of the repository runs: a diff of the open folder can start one. *ok*: the exit codes that are no failure."""
     plain = ["-c", "core.hooksPath=/dev/null", *PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
     try:
-        res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
-                             errors=None if binary else "replace", input=stdin.encode() if binary and stdin is not None else stdin, timeout=timeout,
+        res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False,
+                             input=stdin.encode() if stdin is not None else None, timeout=timeout,
                              env=os.environ | dict(env) if env else None)
     except subprocess.TimeoutExpired:
         raise GitTooSlow(args[0], timeout) from None
     if check and res.returncode not in ok:
-        err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
-        raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
-    return res.stdout
+        raise RuntimeError(f"git {' '.join(args[:3])} failed: {res.stderr.decode(errors='replace').strip()[:300]}")
+    return res.stdout if binary else one_line_end(res.stdout.decode(errors="replace"))
 
 
 def diff_of_open_files(repo: Path, *args: str) -> str:

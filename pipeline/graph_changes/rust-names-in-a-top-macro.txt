@@ -1,0 +1,1 @@
+Rust: a macro call outside of any function uses the functions and types it names, with its file as the user; a local in a macro's words hides a function; a call of a trait's function leads to an impl that is for each type.

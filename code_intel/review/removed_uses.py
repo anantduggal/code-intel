@@ -41,7 +41,7 @@ from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
-from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
+from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles, either
 from code_intel.review.word_search import lines_naming
 from pipeline.import_resolver import ModuleFiles
@@ -360,7 +360,7 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
             (Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home, had_it)), key=lambda u: (u.path, u.line)
         )
     if not is_python(gone):
-        return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(head.text(p).splitlines(), gone.name, python=False)]
+        return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(as_lines(head.text(p)), gone.name, python=False)]
     now = _where_it_was(head, gone)
     out: set[Use] = set()
     read: list[tuple[Module, list[Ref]]] = []
@@ -397,7 +397,7 @@ def _may_name_a_member(lines: Iterable[str], name: str) -> bool:
 
 def _by_text(head: _Head, path: str, gone: Node, lines: dict[int, str]) -> set[Use]:
     """The uses in a Python file that this Python cannot parse."""
-    used = code_uses(head.text(path).splitlines(), gone.name, python=True) or lines
+    used = code_uses(as_lines(head.text(path)), gone.name, python=True) or lines
     attribute = re.compile(rf"\.{re.escape(gone.name)}\b") if "." in qual_of(gone.id) else re.compile("")
     return {Use(path, ln, Verdict.UNCLEAR) for ln in used if attribute.search(lines.get(ln, ""))}
 
@@ -604,13 +604,13 @@ class _Head:
         if not is_python_text(path, source):
             plugin = next((p for p in load_plugins() if p.owns(path)), None)
             tree = plugin.tree(path, source.encode()) if isinstance(plugin, BaseLanguagePlugin) else None
-            there = lines_with_name(tree.root_node, name) if tree is not None else code_uses(source.splitlines(), name, python=False)
+            there = lines_with_name(tree.root_node, name) if tree is not None else code_uses(as_lines(source), name, python=False)
             return dict.fromkeys(there, True)
         module = self.module(path)
         if module is not None and (gone.metadata or {}).get("nested_in"):
             return self._names_inside(module, gone)
         if module is None:
-            lines = {i: text for i, text in enumerate(source.splitlines(), 1) if name in text}
+            lines = {i: text for i, text in enumerate(as_lines(source), 1) if name in text}
             return dict.fromkeys((use.line for use in _by_text(self, path, gone, lines)), True)
         out: dict[int, bool | None] = dict.fromkeys(module.in_quotes(name), True)
         refs, now = list(module.references(name)), _where_it_was(self, gone)
