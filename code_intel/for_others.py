@@ -160,16 +160,21 @@ def _still_told(manifest: BuildManifest | None, mounts: Mapping[str, Path]) -> f
 
 
 def _newest_of(named: Path) -> Now:
-    """:func:`up_to_date` for a server. Once the graph of that name has said how it was built, no first one takes its place: who deletes it
-    gets no answer until it is built again, for the options that left files out went with it."""
-    has_said = BuildManifest.load(graph_dir(named)) is not None
+    """:func:`up_to_date` for a server. Where the graph of that name was built with options, no first one takes its place: who deletes it gets
+    no answer until it is built again, for the options went with it. Without any, or with those of the project's own file, a new one is the
+    same."""
+
+    def has_options(db: str | Path) -> bool:
+        return replace(BuildOptions.of(graph_dir(db)), repo="") != BuildOptions()  # which project it is of leaves nothing out
+
+    had_options = has_options(named)
 
     def newest(
         db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = click.echo, saw: Saw = lambda seen: None
     ) -> Path:
-        nonlocal has_said
-        has_said = has_said or BuildManifest.load(graph_dir(db)) is not None
-        return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=not has_said)
+        nonlocal had_options
+        had_options = had_options or has_options(db)
+        return up_to_date(db, repo, apart=apart, tell=tell, saw=saw, first=not had_options)
 
     return newest
 

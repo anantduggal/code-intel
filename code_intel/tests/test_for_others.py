@@ -464,6 +464,12 @@ def test_a_server_for_others_makes_nothing_of_a_graph_that_is_gone(shop, monkeyp
     assert "Begins." in before and "is not there any more" in after
 
 
+def test_a_server_for_others_builds_a_graph_anew_that_left_nothing_out(shop, monkeypatch):
+    _run("build")
+    before, after = _answers(monkeypatch, lambda: None, lambda: shutil.rmtree(shop.path / ".code-intel"))
+    assert "Begins." in before and after == before
+
+
 def test_an_edit_that_is_hidden_while_a_question_is_worked_out_is_not_told(shop, monkeypatch):
     _run("build")
     update = for_others.up_to_date
