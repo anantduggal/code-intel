@@ -94,6 +94,7 @@ WHY = {
     "code_intel/review/refresh.py:_inputs": IS_ASKED,
     "code_intel/review/removed_uses.py:_name_verdict": MODULE,
     "code_intel/review/removed_uses.py:_folder_of": MODULE,
+    "code_intel/review/removed_uses.py:_finds_both": MODULE,
     "code_intel/review/removed_uses.py:_who_can_take": BY_NAME,
     "code_intel/review/removed_uses.py:passed_on": BY_NAME,
     "code_intel/review/removed_uses.py:_submodule": BY_NAME,

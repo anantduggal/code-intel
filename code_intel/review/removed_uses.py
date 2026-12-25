@@ -559,6 +559,18 @@ def _is_around(file: str, module: str, path: str) -> bool:
     return PurePosixPath(path).is_relative_to(_folder_of(file, module) / module.partition(".")[0])
 
 
+def _as_module(path: str) -> tuple[str, ...]:
+    """``src/shop/__init__.py`` as ``src``, ``shop``."""
+    file = PurePosixPath(path)
+    return file.parent.parts if file.name == "__init__.py" and len(file.parts) > 1 else file.with_suffix("").parts
+
+
+def _finds_both(old: str, new: str) -> bool:
+    """Whether one import can find a module in both places, each time from another folder: ``shop/rate.py`` and ``src/shop/rate.py``."""
+    longer, shorter = sorted((_as_module(old), _as_module(new)), key=len, reverse=True)
+    return PurePosixPath(old).suffix == PurePosixPath(new).suffix == ".py" and longer[-len(shorter) :] == shorter
+
+
 def _other_form(path: str) -> str:
     """The other file that the same module can be in: ``core/__init__.py`` for ``core.py``."""
     file = PurePosixPath(path)
@@ -717,7 +729,19 @@ class _Head:
         f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
         if f is None or f.old_path == path:
             return f and f.old_path
-        return other if (other := _other_form(path)) in self._deleted else f.old_path
+        return other if (other := _other_form(path)) in self._deleted else f.old_path or self._came_from.get(path)
+
+    @cached_property
+    def _came_from(self) -> dict[str, str]:
+        """Each new module of Python that git pairs with no old one, and the file that is gone and that the same import found: too much of it
+        changed on its way into ``src/``."""
+        new = [f.new_path for f in self.diff.files if f.new_path and f.old_path is None]
+        gone = [f.old_path for f in self.diff.files if f.old_path and f.new_path is None and f.old_path in self._deleted]
+        by_last: defaultdict[str, list[str]] = defaultdict(list)
+        for path in gone:
+            by_last[_as_module(path)[-1]].append(path)
+        pairs = {path: [old for old in by_last.get(_as_module(path)[-1], ()) if _finds_both(old, path)] for path in new}
+        return {path: old[0] for path, old in pairs.items() if len(old) == 1}
 
     def _path_now(self, path: str) -> str:
         """Where the module that was at *path* is now, if it is there."""
@@ -828,11 +852,18 @@ class _Head:
     # -- modules
 
     @cached_property
+    def _modules_now(self) -> ModuleFiles:
+        return self._modules_of(self.files) if self._deleted else self._modules_by_name
+
+    @cached_property
     def _modules_by_name(self) -> ModuleFiles:
         """Which file an import means, by the rules and the settings that a build goes by. A file that is gone is there as long as nothing
         took its place."""
+        return self._modules_of(self.files | {p for p in self._deleted if _other_form(p) not in self.files})
+
+    def _modules_of(self, files: set[str]) -> ModuleFiles:
         there, imports = KnowledgeGraph(), self.side.imports()
-        for path in sorted(self.files | {p for p in self._deleted if _other_form(p) not in self.files}):
+        for path in sorted(files):
             name = PurePosixPath(path).name
             there.add_node(
                 Node(f"{path}:{name}:{NodeKind.FILE}", name, NodeKind.FILE, path, metadata={"py_imports": imports.get(path, [])})
@@ -841,14 +872,24 @@ class _Head:
 
     def files_of(self, path: str, written: str) -> list[str]:
         """The files an import in *path* can mean (``..pkg.mod``, ``pkg.mod``), and "" for a library's where it can be that one: a single
-        file is certain."""
+        file is certain. Python passes over what is not there, so one that is gone is meant only where no other surely is."""
+        now = self._files_by(self._modules_now, path, written)
+        return now if len(now) == 1 or not self._deleted else self._files_by(self._modules_by_name, path, written)
+
+    def found_now_at(self, path: str, importer: str) -> str:
+        """Where the module that was at *path* is, if the *importer* finds it there by the same import: in ``src/shop`` what was in ``shop``."""
+        new = self.moved.get(path) or next((new for new, old in self._came_from.items() if old == path), path)
+        module = ".".join(min(_as_module(path), _as_module(new), key=len))
+        return new if _finds_both(path, new) and self.files_of(importer, module) == [new] else path
+
+    def _files_by(self, modules: ModuleFiles, path: str, written: str) -> list[str]:
         module = written.lstrip(".")
         if not written or (written.startswith(".") and not path):
             return []
         dots = len(written) - len(module)
-        may_be, certain = self._modules_by_name.options(path, dots, module)
-        found = [file for name in may_be if (file := self._modules_by_name.files.get(name)) is not None]
-        there = None if dots else self._modules_by_name.beside(path, module)
+        may_be, certain = modules.options(path, dots, module)
+        found = [file for name in may_be if (file := modules.files.get(name)) is not None]
+        there = None if dots else modules.beside(path, module)
         if there is not None and found in ([], [there]):
             return self._file_beside(there, module)
         if not certain and len(own := [file for file in found if _is_around(file, module, path)]) == 1:

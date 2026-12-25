@@ -136,6 +136,98 @@ def test_a_module_that_is_in_another_file_now(tmp_path, before, now, told):
     assert _told(tmp_path, base, {before: None, **now}) == (told, told)
 
 
+SRC = '[project]\nname = "shop"\n\n[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+TAKES_IT = "from shop.tax import rate\nfrom shop import api\n\n\ndef show():\n    return rate('eu'), api.dumps\n"
+_NOW = {"src/shop/__init__.py": "", "src/shop/tax.py": TAX, "src/shop/api.py": GIVES}
+_ANEW = {path.replace("shop", "store"): text.replace("shop", "store") for path, text in _NOW.items()}
+_COPY = {path.replace("src", "examples"): text for path, text in _NOW.items()}
+_ALL = {("docs/conf.py", 1), ("docs/conf.py", 6)}
+_LOST = _ALL | {("src/shop/api.py", 3), ("src/shop/api.py", 7)}  # which takes it, too
+_STAYS = {("docs/conf.py", 6)}  # as of any file that moves: its functions are told by the review alone
+_MORE = "\n\n" + "".join(f"PRICE_{n} = {n}\n" for n in range(20))
+MOVES = {
+    "into src": ({}, _NOW, set(), set()),
+    "into src, and no settings say so": ({}, {**_NOW, "pyproject.toml": ""}, set(), set()),
+    "into src, and a function goes on the way": ({}, {**_NOW, "src/shop/tax.py": "LIMIT = 5\n"}, _LOST, _LOST),
+    "into src, and git still sees that it is the file without the function": (
+        {"shop/tax.py": TAX + _MORE},
+        {**_NOW, "src/shop/tax.py": TAX.replace("def rate(region):\n    return 0.2\n\n\n", "") + _MORE},
+        _LOST,
+        _LOST,
+    ),
+    "to another name": ({}, _ANEW, _STAYS, _ALL),
+    "into src, and one of the old name stays": ({}, {**_NOW, "shop/__init__.py": ""}, _STAYS, _ALL),
+    "nowhere, and an example has a copy": (_COPY, {}, _ALL, _ALL),
+    "nowhere, and another service has one of its name": (
+        {path.replace("examples", "web"): text for path, text in _COPY.items()} | {"web/run.py": "from shop.tax import rate\n"},
+        {},
+        _ALL,
+        _ALL,
+    ),
+}
+
+
+@pytest.mark.parametrize(("before", "now", "impact", "reviewed"), MOVES.values(), ids=MOVES)
+def test_a_package_that_moves_is_gone_only_where_no_import_finds_it(tmp_path, before, now, impact, reviewed):
+    """``from shop.tax import rate`` finds it in ``src/shop`` as it did in ``shop``: its functions and what it passes on."""
+    base = {"shop/api.py": GIVES, "docs/conf.py": TAKES_IT, "pyproject.toml": SRC.replace("src", "."), **before}
+    gone = dict.fromkeys(("shop/__init__.py", "shop/tax.py", "shop/api.py"))
+    assert _told(tmp_path, base, {"pyproject.toml": SRC, **gone, **now}) == (impact, reviewed)
+
+
+def test_a_module_that_becomes_a_package_in_src_is_still_found(tmp_path):
+    base = {
+        "cart.py": GIVES,
+        "pyproject.toml": SRC.replace("src", "."),
+        "docs/conf.py": "from cart import dumps, total\n\ntotal(dumps(1))\n",
+    }
+    assert _told(tmp_path, base, {"pyproject.toml": SRC, "cart.py": None, "src/cart/__init__.py": GIVES}) == (set(), set())
+
+
+_HELPER = {"utils.py": TAX, "run.py": "from utils import rate\n\nrate('eu')\n"}
+_SERVICE = {"shop/tax.py": TAX, "shop/__init__.py": "", "run.py": "from shop.tax import rate\n\nrate('eu')\n"}
+ELSEWHERE = {
+    "into lib": (_HELPER, {"utils.py": None, "lib/utils.py": TAX}),
+    "into a package": ({**_HELPER, "app/__init__.py": ""}, {"utils.py": None, "app/utils.py": TAX}),
+    "it goes, and another of its name comes": (
+        _HELPER,
+        {"utils.py": None, "lib/utils.py": "import os\n\n\ndef home():\n    return os.getcwd()\n"},
+    ),
+    "a package into a folder of services": (
+        _SERVICE,
+        {"shop/tax.py": None, "shop/__init__.py": None, "services/shop/tax.py": TAX, "services/shop/__init__.py": ""},
+    ),
+}
+
+
+@pytest.mark.parametrize(("before", "after"), ELSEWHERE.values(), ids=ELSEWHERE)
+@pytest.mark.parametrize(
+    "settings", [{}, {"pyproject.toml": '[project]\nname = "shop"\n'}], ids=["no settings", "settings that name no folder"]
+)
+def test_what_moves_to_where_python_does_not_look_is_gone(tmp_path, before, after, settings):
+    """Only the folder of ``run.py`` is searched, and none in it."""
+    _, reviewed = _told(tmp_path, {**before, **settings}, after)
+    assert reviewed == {("run.py", 1), ("run.py", 3)}
+
+
+def test_a_module_with_the_name_of_its_function_moves_into_src(tmp_path):
+    """``from shop import rate`` is the module, and ``rate.rate`` the function in it, as it was; and a word in a list is no use."""
+    files = {
+        "shop/__init__.py": "VERSION = 1\n",
+        "shop/rate.py": "def rate(region):\n    return 0.2\n",
+        "shop/inner.py": "from . import rate\n\n\ndef total():\n    return rate.rate('eu')\n",
+        "shop/given.py": "from .rate import *\n",
+    }
+    users = {
+        "docs/late.py": "def show():\n    from shop import rate\n\n    return rate.rate('eu')\n",
+        "docs/star.py": "given = None\n\n\ndef show():\n    global given\n    from shop import given\n\n    return given.rate('eu')\n",
+        "docs/words.py": "NAMES = ['rate']\n\n\ndef first():\n    from shop import rate\n    from shop.rate import rate\n\n    return rate\n",
+    }
+    now = {f"src/{path}": text for path, text in {"shop/tax.py": TAX, **files}.items()}
+    base = {**files, **users, "pyproject.toml": SRC.replace("src", ".")}
+    assert _told(tmp_path, base, {"pyproject.toml": SRC, "shop/tax.py": None, **dict.fromkeys(files), **now}) == (set(), set())
+
+
 ASKS = "'json' in sys.modules, sys.modules.get(name) is None, hasattr(sys.modules.get(name), 'rate'), isinstance(sys.modules[name], str)"
 
 
