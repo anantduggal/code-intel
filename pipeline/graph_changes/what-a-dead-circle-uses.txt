@@ -1,0 +1,1 @@
+What only functions use that call each other in a circle, and that nobody else calls, is dead as they are.

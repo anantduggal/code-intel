@@ -7,8 +7,8 @@ provenance reasoning.
 
 Detection passes:
   1. Pluggable alive classifiers (framework, protocol, dunder, test, etc.)
-  2. Multi-pass fixed-point: zero-caller symbols, then transitive death
-  3. SCC detection for mutual-recursion cycles with no external callers
+  2. What nothing in use leads to, by one search from what is in use
+  3. Which of that is in a circle: functions that only call each other
   4. Suspected detection: test-only reachability or single low-confidence caller
   5. Deprecated detection: @deprecated, DeprecationWarning, AGENTS.md keywords
   6. Hierarchical rollup: dead files (all symbols dead), dead dirs (all files dead)
@@ -472,49 +472,20 @@ def _verify_router_mounts(
 
 
 # ---------------------------------------------------------------------------
-# Fixed-point algorithm (DEAD-001)
+# What is in use, and circles (DEAD-001)
 # ---------------------------------------------------------------------------
 
 
-def _run_fixed_point(
-    symbol_ids: set[str],
-    alive_reasons: dict[str, str],
-    callers_of: dict[str, set[str]],
-) -> set[str]:
-    """Multi-pass fixed-point to find all transitively dead symbols."""
-    dead_candidates: set[str] = set()
-
-    # Pass 1: zero callers + no alive classification
-    for nid in symbol_ids:
-        if nid in alive_reasons:
-            continue
-        if not callers_of.get(nid):
-            dead_candidates.add(nid)
-
-    logger.info("Pass 1: %d dead candidates (zero callers)", len(dead_candidates))
-
-    # Pass 2+: transitive death propagation
-    pass_num = 1
-    while True:
-        new_dead: set[str] = set()
-        for nid in symbol_ids - dead_candidates:
-            if nid in alive_reasons:
-                continue
-            callers = callers_of.get(nid, set())
-            if callers and callers.issubset(dead_candidates):
-                new_dead.add(nid)
-        if not new_dead:
-            break
-        dead_candidates.update(new_dead)
-        pass_num += 1
-        logger.info("Pass %d: %d new dead candidates", pass_num, len(new_dead))
-
-    return dead_candidates
-
-
-# ---------------------------------------------------------------------------
-# SCC detection (DEAD-001)
-# ---------------------------------------------------------------------------
+def _reached(starts: Iterable[str], step: Mapping[str, Iterable[str]]) -> set[str]:
+    """The starts, and all that the steps lead to from them."""
+    seen = set(starts)
+    todo = list(seen)
+    while todo:
+        for further in step.get(todo.pop(), ()):
+            if further not in seen:
+                seen.add(further)
+                todo.append(further)
+    return seen
 
 
 def strongly_connected_components(edges: Iterable[tuple[str, str]]) -> list[list[str]]:
@@ -573,49 +544,10 @@ def strongly_connected_components(edges: Iterable[tuple[str, str]]) -> list[list
     return out
 
 
-def _detect_dead_sccs(
-    symbol_ids: set[str],
-    dead_candidates: set[str],
-    alive_reasons: dict[str, str],
-    callers_of: dict[str, set[str]],
-) -> set[str]:
-    """Detect mutual-recursion cycles with no external callers via SCC."""
-    # Build subgraph of symbols that are NOT dead and NOT alive
-    remaining = symbol_ids - dead_candidates - set(alive_reasons.keys())
-    if not remaining:
-        return set()
-
-    # Collect CALLS edges among remaining symbols
-    edge_tuples: list[tuple[str, str]] = []
-    for nid in remaining:
-        for caller in callers_of.get(nid, set()):
-            if caller in remaining:
-                edge_tuples.append((caller, nid))
-
-    if not edge_tuples:
-        return set()
-
-    newly_dead: set[str] = set()
-    for scc in strongly_connected_components(edge_tuples):
-        if len(scc) < 2:
-            continue
-        scc_ids = set(scc)
-        # Check if any caller from outside the SCC (and not already dead) reaches in
-        has_external_caller = False
-        for sid in scc_ids:
-            for caller in callers_of.get(sid, set()):
-                if caller not in scc_ids and caller not in dead_candidates:
-                    has_external_caller = True
-                    break
-            if has_external_caller:
-                break
-        if not has_external_caller:
-            newly_dead.update(scc_ids)
-
-    if newly_dead:
-        logger.info("SCC pass: %d symbols in dead cycles", len(newly_dead))
-
-    return newly_dead
+def _in_cycles(dead: set[str], callers_of: dict[str, set[str]]) -> set[str]:
+    """Those of the dead that use each other in a circle."""
+    links = [(caller, nid) for nid in dead for caller in callers_of.get(nid, ()) if caller in dead]
+    return {nid for circle in strongly_connected_components(links) if len(circle) > 1 for nid in circle}
 
 
 # ---------------------------------------------------------------------------
@@ -760,20 +692,11 @@ def _name_read_demotions(
             bases[edge.source_id].add(edge.target_id)
             subs[edge.target_id].add(edge.source_id)
 
-    def closure(start: str, step: dict[str, set[str]]) -> set[str]:
-        seen, todo = {start}, [start]
-        while todo:
-            for nxt in step.get(todo.pop(), ()):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    todo.append(nxt)
-        return seen
-
     family_cache: dict[str, set[str]] = {}
 
     def family(cls: str) -> set[str]:
         if cls not in family_cache:
-            family_cache[cls] = closure(cls, bases) | closure(cls, subs)
+            family_cache[cls] = _reached([cls], bases) | _reached([cls], subs)
         return family_cache[cls]
 
     def reader_class(reader: str | None) -> str | None:
@@ -1910,7 +1833,7 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
         if e.metadata.get("replaces_code") and e.target_id not in wanted:
             continue
         cls = class_of.get(e.source_id)
-        users = _with_subclasses(cls, subclasses) if cls is not None else {e.target_id}
+        users = _reached([cls], subclasses) if cls is not None else {e.target_id}
         sure = 1.0 if (e.metadata or {}).get("by_shape") else e.confidence  # Go: it does fit, and nobody says so in the code
         uses.extend((user, e.source_id, sure) for user in sorted(users))
     for e in dispatch:
@@ -1918,7 +1841,7 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
         caller = graph.get_node(e.source_id)
         if e.target_id.endswith(f":{NodeKind.CLASS}") and caller is not None and _is_test_site(caller):
             continue  # a test's attribute holds it (``box_class = Box``): no reason to skip the name-read rule
-        users = _with_subclasses(cls, subclasses) if cls is not None else {e.source_id}
+        users = _reached([cls], subclasses) if cls is not None else {e.source_id}
         uses.extend((user, e.target_id, e.confidence) for user in sorted(users))
     return uses
 
@@ -1952,16 +1875,6 @@ def _subclass_index(graph: KnowledgeGraph) -> dict[str, set[str]]:
     for e in graph.get_edges(edge_type=EdgeType.EXTENDS):
         subclasses[e.target_id].add(e.source_id)
     return subclasses
-
-
-def _with_subclasses(cls: str, subclasses: dict[str, set[str]]) -> set[str]:
-    seen, todo = {cls}, [cls]
-    while todo:
-        for sub in subclasses.get(todo.pop(), ()):
-            if sub not in seen:
-                seen.add(sub)
-                todo.append(sub)
-    return seen
 
 
 @repo_files.whole_graph_stage
@@ -2179,13 +2092,19 @@ def detect_dead_code(
     # 3c. Router mount verification (FWD-09)
     unmounted_endpoints = _verify_router_mounts(graph, symbol_ids)
 
-    # 4. Multi-pass fixed-point and 5. SCC detection (DEAD-001), 5b. name-read rule
+    # 4. What nothing in use leads to (DEAD-001), 5. which of that is in a circle, 5b. name-read rule
     in_text = _paths_in_text(graph)
+    used_by: dict[str, set[str]] = defaultdict(set)
+    for nid in symbol_ids:
+        for user in callers_of.get(nid, ()):
+            used_by[user].add(nid)
+    beside = used_by.keys() - symbol_ids  # a file, or what nobody judges: it runs, and so does what it uses
 
     def dead_without(kept: dict[str, str]) -> _Dead:
-        dead_candidates = _run_fixed_point(symbol_ids, kept, callers_of)
-        scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, kept, callers_of)
-        dead_candidates.update(scc_dead)
+        # From what is in use on, not "are all its callers dead?": two that call each other answer that with no, for each other and for all
+        # that only they use.
+        dead_candidates = symbol_ids - _reached(kept.keys() | beside, used_by)
+        scc_dead = _in_cycles(dead_candidates, callers_of)
         by_modules = _named_by_modules(graph, repo_path, symbol_by_id, dead_candidates)
         read = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of, in_text, by_modules)
         return _Dead(dead_candidates - read[0].keys(), scc_dead, *read)

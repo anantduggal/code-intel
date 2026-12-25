@@ -56,3 +56,12 @@ def test_a_recursive_function_a_live_caller_calls_stays_alive(tmp_path: Path) ->
 
 def test_what_only_a_dead_recursive_function_calls_is_dead_too(tmp_path: Path) -> None:
     assert _status(_with_self_calls(tmp_path), HELPER) == "dead"
+
+
+def test_what_only_a_dead_circle_calls_is_dead_too(tmp_path: Path) -> None:
+    """``ping`` and ``pong`` call each other, and nobody else calls them. ``leaf`` had a live caller all the same, and so had the next circle."""
+    calls = {"ping": "pong", "pong": "ping() + leaf", "leaf": "tick", "tick": "tock", "tock": "tick"}
+    source = "\n\n".join(f"def {name}():\n    return {called}()\n" for name, called in calls.items())
+    for number, (last, expected) in enumerate((("", "dead"), ("\n\nping()\n", "alive"))):
+        graph = build_python_graph(tmp_path / str(number), {"app/rec.py": source + last})
+        assert {name: _status(graph, f"app/rec.py:{name}:Function") for name in calls} == dict.fromkeys(calls, expected)
