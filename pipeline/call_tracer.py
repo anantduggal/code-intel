@@ -5185,7 +5185,12 @@ class _ClassResolver:
         if (made := self._declared_call(declared, file_path)) is not None:
             return made
         cls_id, fn, owner = self._callee(hint[0], hint[1], file_path, ctx_class, scope, depth)
-        return cls_id if cls_id is not None else self._returns(fn, owner)
+        by_value = hint[0] == "constructor" and self._held_by_name(hint[1], file_path, scope) is not None
+        return cls_id if cls_id is not None else self._gives_at_once(fn, owner) if by_value else self._returns(fn, owner)
+
+    def _gives_at_once(self, fn: Node | None, owner: str | None) -> str | None:
+        """What the call of a value gives before anybody awaits it: a coroutine has nothing of what the ``async def`` returns."""
+        return None if fn is not None and fn.is_async else self._returns(fn, owner)
 
     def _declared_call(self, declared: tuple[str, str] | None, file_path: str) -> str | None:
         """What calling a name with this scope hint makes: the class C defined in an enclosing def (``local_class``:
@@ -5671,7 +5676,7 @@ class _ClassResolver:
         step, base = _chain_parts(how, text)
         if how == "called":
             made, fn, of = self._callee_of(base, file_path, ctx_class, scope, depth)
-            return made or self._returns(fn, of)
+            return made or self._gives_at_once(fn, of)
         if how == "await_of":
             if base[0] == "returns_of" and _chain_parts(*base)[0] == "__aenter__":  # as ``async with`` does, which awaits it, too
                 return self._chain_class(*base, file_path, ctx_class, scope, depth)

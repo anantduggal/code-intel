@@ -110,6 +110,14 @@ PLAIN = {
         "class Till(Cart): ...\n\n\nif not Bill:\n    Till = Bill\nDesk = Till\n\n\ndef test_it(): Desk().total()\n",
         {("Desk", 1.0), ("Till", 1.0), CART},
     ),
+    "an async def, awaited": (
+        "def outer():\n    async def inner(): return Cart()\n    return inner\n\n\nasync def test_it():\n    f = outer()\n    (await f()).total()\n    (await outer()()).total()\n",
+        {("outer.inner", 0.8), CART},
+    ),
+    "an async def that nobody awaits gives no object": (
+        "def outer():\n    async def inner(): return Cart()\n    return inner\n\n\ndef test_it():\n    f = outer()\n    f().total()\n    outer()().total()\n",
+        {("outer.inner", 0.8)},
+    ),
     "an object is no def": ("def outer(): return Cart()\n\n\ndef test_it(): outer()().total()\n", set()),
 }
 
