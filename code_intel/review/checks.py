@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import difflib
 import re
+import textwrap
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -23,7 +24,7 @@ from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
 from code_intel.review.go_breaks import removed_from_go
-from code_intel.review.go_uses import lost_to, new_signature, of_another_type, refused, type_stays
+from code_intel.review.go_uses import lost_to, new_signature, refused, type_stays
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
@@ -634,14 +635,15 @@ def _resolves_in_head(
     return False
 
 
-def _led_elsewhere(ctx: Context, e: Edge, src_id: str, was: int, now: int, name: str) -> bool:
+def _led_elsewhere(ctx: Context, e: Edge, src_id: str, now: int, name: str) -> bool:
     """Whether the uses of *name* on a line that nobody touched lead to new definitions of that name, as many as they lost: it moved, and
     the old place still gives it. The links know the line and not the use, so one that found nothing is not covered by another beside it."""
     def led(ix: Index, sid: str, line: int) -> set[str]:
         links = (x for x in ix.outgoing.get(sid, []) if x.type == e.type and (x.metadata or {}).get("call_line") == line)
         return {x.target_id for x in links if (tgt := ix.nodes.get(x.target_id)) is not None and tgt.name == name}
 
-    before, after = led(ctx.bix, e.source_id, was), led(ctx.hix, src_id, now)
+    was = _base_ref_line(ctx, e, name)
+    before, after = led(ctx.bix, e.source_id, was) if was is not None else set(), led(ctx.hix, src_id, now)
     return bool(before) and len(after - before) >= len(before - after)
 
 
@@ -750,6 +752,87 @@ def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
     return None
 
 
+def _now(ctx: Context, n: Node) -> str | None:
+    """The head node that a base node is: itself, what it was renamed or moved to, or what has its name in what the class or
+    the function around it became. None: it is gone."""
+    if n.id in ctx.hix.nodes:
+        return n.id
+    if n.kind == NodeKind.FILE:
+        new_path = ctx.diff.map_line(n.file_path, 1)[0]
+        found = f"{new_path}:{PurePosixPath(new_path).name}:{NodeKind.FILE}" if new_path else None
+    else:
+        found = ctx.moved.get(n.id) or ctx.renamed.get(n.id)
+        around = _defined_in(ctx.bix, n) if found is None else None
+        if around is not None and (became := _now(ctx, ctx.bix.nodes[around])) is not None:
+            found = f"{became.rsplit(':', 1)[0]}.{qual_of(n.id).rsplit('.', 1)[1]}:{n.kind}"
+    return found if found in ctx.hix.nodes else None
+
+
+def _still_written(ctx: Context, e: Edge, bn: Node, now: str, names_it: _Names) -> tuple[str, int, float] | None:
+    """Where the code of a base reference has the name of *bn* today, and how sure it is that this is the same reference: on
+    the line that it was, on what that line was edited to, or in the body of *now*, the head node of its source, where
+    that went elsewhere. None: the name is no longer there, or is another thing's."""
+    old_path, line = ctx.bix.file_of(e.source_id), _base_ref_line(ctx, e, bn.name)
+    if line is None:
+        return None
+    path = ctx.hix.file_of(now)
+    hpath, hline = ctx.diff.map_line(old_path, line)
+    if hpath == path and hline is not None and e.source_id != bn.id:  # a link of the graph, on a line that nobody touched
+        # what is defined inside a function has its name only there, and no other: ``package.kinds`` is another thing
+        written = re.compile(rf"(?<![\w$.]){re.escape(bn.name)}(?![\w$])") if _function_around(ctx.bix, bn) else _word(bn.name)
+        there = written.search(ctx.head.line(path, hline)) and not ctx.names.is_anothers(path, hline, bn)
+        return (path, hline, 0.95) if there else None
+    uses = [ln for ln in _uses_now(ctx, bn, path, now, ctx.base.line(old_path, line)) if names_it.at(path, ln)]
+    if hpath == path:
+        fd = ctx.diff.by_old().get(old_path)
+        h = fd.hunk_for_old(line) if fd else None
+        hit = next((ln for ln in uses if ln in (h.added if h else ()) or ln == hline), None)
+        if hit is not None or hline is not None:
+            return (path, hit, 0.8 if hline is None else 0.95) if hit is not None else None
+    node = ctx.hix.nodes[now]
+    first, last = span(node) if node.kind != NodeKind.FILE else (1, 0)
+    uses = [ln for ln in uses if first <= ln <= last]
+    was = ctx.base.line(old_path, line).strip()
+    same = next((ln for ln in uses if ctx.head.line(path, ln).strip() == was), None)
+    if same is not None:
+        return path, same, 0.95
+    return (path, uses[0], 0.8) if uses else None
+
+
+def _uses_now(ctx: Context, bn: Node, path: str, user: str, before: str) -> list[int]:
+    """The lines of a file of the head that can use the removed symbol *bn*: its name is there as code and can be that one, or the code does not
+    say, and it is read as in *before*, the line of the reference in the base, or the whole file: alone, or from the same object."""
+    in_go = path.endswith(".go")
+    if in_go or (bn.kind == NodeKind.METHOD and ctx.names.knows_lines(path)):
+        there = [ln for ln, text in enumerate(ctx.head.lines(path), 1) if _word(bn.name).search(text)]
+        # a method can be called by a text or taken out of its object, so there :class:`_Names` alone says what is no use of it
+        return [ln for ln in there if not in_go or lost_to(ctx, bn, path, ln, user) is not None]
+    as_read = re.compile(rf"(?:[\w$.\])?!]*\.|(?<![\w$.])){re.escape(bn.name)}(?![\w$])")
+    was = set(as_read.findall(before))
+    return sorted(
+        ln
+        for ln, can_be in ctx.names.named(path, bn).items()
+        if can_be or (can_be is None and was.intersection(as_read.findall(ctx.head.line(path, ln))))
+    )
+
+
+def _uses_within(snap: Snapshot, n: Node, name: str) -> list[int]:
+    """The lines of a symbol that use *name* as code, see :func:`code_uses`."""
+    first, last = span(n)
+    body = textwrap.dedent("\n".join(snap.lines(n.file_path)[first - 1 : last])).split("\n")
+    return [first + i - 1 for i in code_uses(body, name, python=is_python(n))]
+
+
+def _calls_of_itself(ctx: Context, bn: Node) -> list[Edge]:
+    """The calls by which a renamed function called itself: the graph has no link from a symbol to itself. Not of a method,
+    whose name says nothing without what it is called on."""
+    if bn.id not in ctx.renamed or bn.kind == NodeKind.METHOD:
+        return []
+    alone = re.compile(rf"(?<![\w.$]){re.escape(bn.name)}\s*\(")
+    lines = (ln for ln in _uses_within(ctx.base, bn, bn.name) if alone.search(ctx.base.line(bn.file_path, ln)))
+    return [Edge(bn.id, bn.id, EdgeType.CALLS, metadata={"call_line": ln}) for ln in lines]
+
+
 def _overridden_base(ctx: Context, bn: Node) -> Node | None:
     """The in-graph ancestor method that a removed method *bn* used to override (it now takes the calls)."""
     if bn.kind != NodeKind.METHOD:
@@ -854,47 +937,30 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
         seen_sites = {(s.path, s.line or 0) for s in sites}
-        # what is defined inside a function has its name only there, and no other: ``package.kinds`` is another thing
-        written = re.compile(rf"(?<![\w$.]){re.escape(bn.name)}(?![\w$])") if _is_in_a_function(ctx.bix, bn) else _word(bn.name)
-        for e in ctx.bix.incoming.get(sid, []):
-            if e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + "."):
-                continue  # a symbol's own members
+        for e in [*ctx.bix.incoming.get(sid, []), *_calls_of_itself(ctx, bn)]:
+            if sid in ctx.moved and (e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + ".")):
+                continue  # itself and its members: its name went along
             if (e.metadata or {}).get("by_shape"):
                 continue  # its type fits by the methods it has, without a word about the interface: it needs none
             src_b = ctx.bix.nodes.get(e.source_id)
-            if src_b is None or e.source_id in ctx.removed_ids:
-                continue
-            src_h_id = e.source_id if e.source_id in ctx.hix.nodes else ctx.moved.get(e.source_id) or ctx.renamed.get(e.source_id)
-            if src_h_id is None:
+            hline_owner = _now(ctx, src_b) if src_b is not None else None
+            if hline_owner is None:
                 continue  # the referencing code is gone too
-            bline = _base_ref_line(ctx, e, bn.name)
-            if bline is None:
+            written = _still_written(ctx, e, bn, hline_owner, names_it)
+            if written is None:
                 continue
-            hpath, hline = ctx.diff.map_line(src_b.file_path, bline)
-            if hpath is None:
-                continue
-            if hline is None:
-                # the referencing line was edited: still broken only if its new text keeps the old name
-                fd = ctx.diff.by_old().get(src_b.file_path)
-                h = fd.hunk_for_old(bline) if fd else None
-                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if written.search(t) and names_it.at(hpath, ln)), None)
-                if hit is None:
-                    continue
-                hline, conf = hit, 0.8
-            else:
-                conf = 0.95
+            hpath, hline, conf = written
             text = ctx.head.line(hpath, hline)
-            if not written.search(text) or (hpath, hline) in found or not names_it.at(hpath, hline):
+            if (hpath, hline) in found or not names_it.at(hpath, hline):
                 continue
-            hline_owner = src_h_id
             if in_go:
-                where = None if hline is None or of_another_type(ctx, bn, hline_owner, hline) else lost_to(ctx, bn, hpath, hline)
+                where = lost_to(ctx, bn, hpath, hline, hline_owner)
                 if where is None:
                     continue
                 lost_where.add(where)
             elif _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
                 continue
-            if conf == 0.95 and not (hpath.endswith(".go") or ctx.head.is_python(hpath)) and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
+            if conf == 0.95 and not (hpath.endswith(".go") or ctx.head.is_python(hpath)) and _led_elsewhere(ctx, e, hline_owner, hline, bn.name):
                 continue  # Python and Go have been asked by their own rules: a use can lead to what moved and no longer compile
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
@@ -1022,10 +1088,10 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
     """References the graph did not resolve: the name used as code (a call, an attribute, an import) in files that
     imported its module in the base graph, when no head symbol of that name could satisfy it."""
     name = bn.name
+    if (around := _function_around(ctx.bix, bn)) is not None:
+        return _left_inside(ctx, bn, around, seen)
     if len(name) < 4 or name in _COMMON_NAMES or name in BUILTIN_BLOCKLIST or ctx.hix.by_name.get(name):
         return []
-    if _is_in_a_function(ctx.bix, bn):
-        return []  # nobody else can name it, and a use of it in that function has a link in the base
     importers: set[str] = {bn.file_path}
     file_id = f"{bn.file_path}:{PurePosixPath(bn.file_path).name}:{NodeKind.FILE}"
     for e in ctx.bix.incoming.get(file_id, []) + ctx.bix.incoming.get(bn.id, []):
@@ -1037,7 +1103,11 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if not hpath:
             continue
         lines = ctx.head.lines(hpath)
-        for i in code_uses(lines, name, python=ctx.head.is_python(hpath)):
+        there = code_uses(lines, name, python=ctx.head.is_python(hpath))
+        if path in ctx.diff.by_old():  # in a file that nobody touched each line means what it meant
+            left = set(_uses_now(ctx, bn, hpath, "", "\n".join(ctx.base.lines(path))))
+            there = [i for i in there if i in left]
+        for i in there:
             if (hpath, i) in seen:
                 continue
             out.append(Evidence(hpath, i, f"still uses `{name}`", lines[i - 1].strip()[:160], "RIGHT",
@@ -1049,11 +1119,31 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
     return out
 
 
-def _is_in_a_function(ix: Index, n: Node) -> bool:
-    """Whether *n* is defined inside a function or a method: then its name stands for it only there."""
-    path, qual = n.file_path, qual_of(n.id)
-    around = qual.rpartition(".")[0]
-    return any(f"{path}:{around}:{kind}" in ix.nodes for kind in (NodeKind.FUNCTION, NodeKind.METHOD))
+def _left_inside(ctx: Context, bn: Node, around: str, seen: set[tuple[str, int]]) -> list[Evidence]:
+    """The same for what was defined inside a function: its bare name in that function, where nothing else gives it now."""
+    now = _now(ctx, ctx.bix.nodes[around])
+    path = ctx.hix.file_of(now) if now is not None else ""
+    if now is None or not ctx.names.knows_lines(path):
+        return []
+    first, last = span(ctx.hix.nodes[now])
+    left = [ln for ln, can_be in sorted(ctx.names.named(path, bn).items()) if can_be and first <= ln <= last and (path, ln) not in seen]
+    fact = "text: its name, in the function that it was defined in (the graph had no link for it)"
+    return [Evidence(path, ln, f"still uses `{bn.name}`", ctx.head.line(path, ln).strip()[:160], "RIGHT", fact, ctx.in_diff(path, ln)) for ln in left]
+
+
+def _function_around(ix: Index, n: Node) -> str | None:
+    """The function or method that *n* is defined in: its name stands for it only there."""
+    return _defined_in(ix, n, (NodeKind.FUNCTION, NodeKind.METHOD))
+
+
+def _defined_in(ix: Index, n: Node, kinds: Iterable[NodeKind] = (NodeKind.CLASS, NodeKind.FUNCTION, NodeKind.METHOD)) -> str | None:
+    """The symbol around *n*, where it is one of these *kinds*."""
+    around = qual_of(n.id).rpartition(".")[0]
+    return next((i for kind in kinds if (i := f"{n.file_path}:{around}:{kind}") in ix.nodes), None)
+
+
+#: The beginning of a line that defines something, up to its name; a Go method has its receiver before that.
+_DEFINED = re.compile(r"^(?:(?:function|def|class)\s+|func\s+(?:\([^)]*\)\s*)?)[\w$]+")
 
 
 def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
@@ -1089,9 +1179,9 @@ def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
     rx = re.compile(rf"(?:\.{re.escape(name)}\b|(?<![\w.$]){re.escape(name)}\s*\(|\bimport\b.*(?<![\w.$]){re.escape(name)}\b)")
     for i, text in enumerate(lines, 1):
         s = text.lstrip()
-        if s.startswith(("//", "#", "*", "/*", "function ", "def ", "class ", "func ")):  # comments, definitions
+        if s.startswith(("//", "#", "*", "/*")):  # comments
             continue
-        if rx.search(text):
+        if rx.search(_DEFINED.sub("", s)):  # what a line defines is no use, what stands behind it can be one
             hits.append(i)
     return hits
 

@@ -393,6 +393,30 @@ class Module:
             if ref is not None:
                 yield replace(ref, optional=True) if (id(at.function), name) in self._asked else ref
 
+    def in_quotes(self, name: str) -> set[int]:
+        """The lines on which a type in quotes or ``__all__`` has this *name*."""
+        word, out = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)"), set[int]()
+        for node, at in self._nodes:
+            todo: list[ast.AST | None] = [
+                getattr(node, "annotation", None),
+                getattr(node, "returns", None),
+                *(a.annotation for a in params(node)),
+            ]
+            if isinstance(node, ast.Call) and node.args and self.origin(node.func, at) == "typing.cast":
+                todo.append(node.args[0])
+            elif isinstance(node, (ast.Assign, ast.AugAssign)) and "__all__" in map(
+                ast.unparse, getattr(node, "targets", [getattr(node, "target", node)])
+            ):
+                todo.append(node.value)
+            while todo:
+                part = todo.pop()
+                if part is None or (isinstance(part, ast.Subscript) and ast.unparse(part.value).endswith("Literal")):
+                    continue
+                if isinstance(part, ast.Constant) and isinstance(part.value, str) and word.search(part.value):
+                    out.add(part.lineno)
+                todo += ast.iter_child_nodes(part)
+        return out
+
     def given_by_an_import(self, name: str) -> list[int]:
         """The lines on which an import gives something else this *name* (``import price as name``): no use of it."""
         imports = [node for node, _ in self._nodes if isinstance(node, (ast.Import, ast.ImportFrom))]
