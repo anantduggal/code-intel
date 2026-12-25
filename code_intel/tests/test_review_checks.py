@@ -2100,6 +2100,28 @@ def test_in_python_a_method_can_stay_as_another_name_of_a_method(git_repo, above
     assert [e.line for f in findings for e in f.evidence] == ([] if stays else [5])
 
 
+@pytest.mark.parametrize(
+    ("before", "value", "stays"),
+    [
+        ("@staticmethod\n    def ready(server)", "staticmethod(when_ready)", True),
+        ("@classmethod\n    def ready(server)", "classmethod(when_ready)", True),
+        ("@staticmethod\n    def ready(server)", "staticmethod(others)", False),
+        ("def ready(server)", "staticmethod(when_ready)", False),
+    ],
+    ids=["static", "of the class", "another function, called otherwise", "a method of an object before"],
+)
+def test_in_python_a_name_that_staticmethod_gives_is_there(git_repo, before, value, stays):
+    """gunicorn's settings: ``@staticmethod def default(server)`` became ``default = staticmethod(on_starting)``, fifteen times."""
+    repo = git_repo("hooks")
+    hooks = f"def others(a, b):\n    return a, b\n\n\nclass Hooks:\n    {before}:\n        return server\n"
+    repo.write("hooks.py", hooks)
+    repo.write("use.py", "from hooks import Hooks\n\n\ndef one():\n    return Hooks.ready(1)\n")
+    repo.commit("start")
+    repo.write("hooks.py", hooks.replace(before, "def when_ready(server)") + f"    ready = {value}\n")
+    findings = [f for f in review(repo.path).findings if f.rule in ("removed-still-referenced", "public-api-break")]
+    assert [e.line for f in findings for e in f.evidence] == ([] if stays else [5]) and bool(findings) != stays
+
+
 def test_removed_override_of_an_external_base_is_not_flagged(git_repo):
     repo = git_repo("wrap")
     repo.write("wrap.py", "import textwrap\n\n\nclass Wrapper(textwrap.TextWrapper):\n"
