@@ -97,10 +97,8 @@ FORMS = {
             "struct S { nn: i32 }",
             "fn f() { let S { nn } = s; }",
             "fn f() { <S>::nn(s); }",
-            "fn f() { x.nn(); }",
             "fn f() { T::nn(); }",
             "fn f() { T:: /* a */ nn(); }",
-            "fn f() { x.nn; }",
             'fn f() { println!("{}", x.nn()); }',
             'fn f() { println!("{}", T::nn()); }',
         ],
@@ -230,6 +228,14 @@ TEXTS = [
 @pytest.mark.parametrize("line", TEXTS)
 def test_a_text_can_name_it(line):
     assert does("a.ts", line, "nn") == {1: {"other"}}
+
+
+def test_in_rust_the_dot_says_whether_it_is_a_field_or_a_method():
+    fields = ["x.nn;", "x.nn = 2;", "match x.nn { _ => 1 };", "(x.nn)(1);", "f(x.nn);", "x.nn?;"]
+    called = ["x.nn();", "x.nn::<u8>();", "x\n.nn();", "f(x.nn());", "x.nn()?.b;"]
+    for what, lines in (("field", fields), ("called", called)):
+        assert [set().union(*does("a.rs", f"fn f() {{ {line} }}", "nn").values()) for line in lines] == [{what}] * len(lines)
+    assert does("a.rs", "fn f() { let nn = x; nn.a(); }", "nn") == {1: {"bound", "read"}}  # what stands before the dot
 
 
 def test_a_bare_name_can_be_the_member_where_the_file_takes_it_out_of_an_object():
