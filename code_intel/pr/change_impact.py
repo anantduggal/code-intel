@@ -29,9 +29,10 @@ from code_intel.pr.fields import changed_fields, members_apart
 from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.pr.verdict import USES_IT, Judge, Verdict
 from code_intel.review.made_constructor import Constructors, changed_constructors
-from code_intel.review.removed_uses import is_dunder, unnoticed
+from code_intel.review.removed_uses import runs_unnamed, unnoticed
 from code_intel.review.sources import WORKTREE
 from code_intel.review.touched import not_followed, range_diff, touched_symbols
+from pipeline.languages import runs_through_its_class
 from pipeline.languages.of_file import is_python, suffix
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 
@@ -100,7 +101,8 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     if change.judge is not None:
         per_seed = change.judge.judged(per_seed)
     merged = merge_tiers(per_seed)
-    overriding = _through_base(adapter, change.code)
+    unnamed = [seed for seed, t in change.judge.touched.items() if runs_unnamed(t.node)] if change.judge is not None else []
+    overriding = _through_base(adapter, [s for s in change.code if s["id"] not in unnamed])
     lacking = _without_it(adapter, change.judge, per_seed) if change.judge is not None else []
     may_run = {method: OVERRIDE_CONFIDENCE for row, _ in overriding for method in row["uses"]}
     built = _through_constructors(adapter, change.constructors, per_seed) if change.constructors is not None else []
@@ -204,7 +206,7 @@ def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[
     The build adds such an edge only where the receiver's type is declared. Only direct callers: further on, a guess
     would stand on a guess."""
     view = as_view(adapter)
-    methods = {s["id"]: s["name"] for s in seeds if s["kind"] == "Method" and not is_dunder(s["name"])}
+    methods = {s["id"]: s["name"] for s in seeds if s["kind"] == "Method" and not runs_through_its_class(s["file_path"], s["name"])}
     owners = view.defines_into(methods, ["Class"])
     bases: dict[str, set[str]] = {}
     level = {owner for _, owner in owners}

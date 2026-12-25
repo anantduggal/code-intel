@@ -850,6 +850,105 @@ def test_a_base_of_typescript_that_goes_does_not_pass_the_check(tmp_path: Path, 
     assert _users(report)["use"] == why and _red(report)
 
 
+CART = "export class Log {{\n  constructor(n?: number) {{}}\n}}\n\nexport class Cart{base} {{\n{field}  constructor(n: number = 1) {{{body}}}\n\n  total() {{\n    return 1;\n  }}\n}}\n"
+BUILDS_A_CART = """import { Cart } from "./lib";
+
+export function gives() {
+  return new Cart(1);
+}
+
+export function gives_nothing() {
+  return new Cart();
+}
+
+export function names(cart: Cart): Cart {
+  return cart;
+}
+
+export function calls(cart: Cart) {
+  return cart.total();
+}
+
+export class Big extends Cart {
+  constructor() {
+    super(1);
+  }
+}
+
+export class Small extends Cart {}
+
+export function gives_to_one_below() {
+  return new Small(1);
+}
+
+const Another = Cart;
+
+export function gives_by_another_name() {
+  return new Another(1);
+}
+
+export function gives_by_its_type(kind: typeof Cart) {
+  return new kind(1);
+}
+
+export async function gives_to_one_that_is_loaded_here() {
+  const { Cart } = await import('./lib');
+  return new Cart(1);
+}
+
+export function gives_to_one_in_brackets() {
+  return new (Cart)(1);
+}
+
+export function builds_one_that_may_be_anything() {
+  return new (Cart as any)(1);
+}
+
+export function builds_what_it_gets(kind: new (n: number) => Cart) {
+  return new kind(1);
+}
+
+export function builds_from_an_object(deps: { cart: new (n: number) => Cart }) {
+  return new deps.cart(1);
+}
+
+export class Shop {
+  kind: new (n: number) => Cart = Cart;
+
+  builds_from_a_field() {
+    return new this.kind(1);
+  }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("base", "field", "instead"),
+    [("", "", ""), ("", "  private n = 1;\n", ""), ("", "  n: number;\n", "  n: number = 1;\n"), (" extends Log", "", "")],
+    ids=["none is left", "a field goes with it", "a field gets its value", "the one of the base takes the same"],
+)
+def test_a_constructor_of_typescript_that_goes_is_told_to_who_gives_it_something_and_to_nobody_else(
+    tmp_path: Path, base: str, field: str, instead: str
+) -> None:
+    body = " super(n); " if base else ""
+    files = {"lib.ts": CART.format(base=base, body=body, field=field), "use.ts": BUILDS_A_CART}
+    _, report = _changed(tmp_path, files, "lib.ts", (f"{field}  constructor(n: number = 1) {{{body}}}\n\n", instead))
+    gone = ("will_break", "`Cart`: it has no constructor any more")
+    told = ["gives", "gives_to_one_below", "constructor", "gives_by_another_name", "gives_by_its_type"]
+    told += ["gives_to_one_that_is_loaded_here", "gives_to_one_in_brackets"]
+    users = _users(report)
+    likely = {name for name, (tier, _) in users.items() if tier == "likely_affected"}  # who uses a class with another field, as before
+    assert bool(likely) is bool(field)
+    assert {name: said for name, said in users.items() if name not in likely} == ({} if base else dict.fromkeys(told, gone))
+    assert bool(_red(report)) is (not base) and report["removed"] == []
+
+
+def test_a_class_is_not_told_of_the_constructor_of_a_class_below(tmp_path: Path) -> None:
+    lib = "export class Log {\n  constructor() {}\n}\n\nexport class Cart extends Log {\n  constructor(n = 1) {\n    super();\n  }\n}\n"
+    _, report = _changed(tmp_path, {"lib.ts": lib}, "lib.ts", ("n = 1", "n: number"))
+    assert not any(report["tiers"].values())
+
+
 @pytest.mark.parametrize("wraps", ["import outside\n\n\n@outside.task\n", "from functools import cache\n\n\n@cache\n"])
 def test_a_name_that_a_decorated_function_has_no_more_does_not_pass_the_check(tmp_path: Path, wraps: str) -> None:
     lib = f"{wraps}def price(n, rate): ...\n"

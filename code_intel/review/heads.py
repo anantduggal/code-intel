@@ -67,7 +67,8 @@ class Head:
 class Differs:
     """``what``: in words, what is another now; nothing where only the body is. ``parameters``: these are among it. ``closed_to``: it was open
     to others and is not any more, only to its FILE, its CLASS or its MODULE; ``is_only_closed``: and these find it as it was. ``is_new``: there was
-    nothing of it before, and with ``is_asked`` whoever is taken for its interface has to have it now."""
+    nothing of it before, and with ``is_asked`` whoever is taken for its interface has to have it now. ``has_no_constructor``: a class of TypeScript
+    or JavaScript lost the one it had, which who builds one can see, and nobody else."""
 
     what: tuple[str, ...] = ()
     parameters: bool = False
@@ -78,6 +79,7 @@ class Differs:
     bases_gone: tuple[str, ...] = ()
     bases_new: tuple[str, ...] = ()
     bases_were: tuple[str, ...] = ()  # all of them, in their order, where one went, came or has another place
+    has_no_constructor: bool = False
 
 
 NEW = Differs((IS_NEW,), is_new=True)

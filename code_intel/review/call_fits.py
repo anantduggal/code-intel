@@ -161,17 +161,21 @@ def calls_at(tree: Any | None, rows: list[bytes], name: str, line: int, column: 
     ``{ onSave }`` takes it out of an object: nothing at all where the function around it does no more than call it, which has places of its own."""
     if tree is None:
         return [None]
-    if column is None:
-        found = [leaf for leaf in _on_line(tree.root_node, line - 1) if _text(leaf) == name]
-    else:
-        at = (line - 1, len(rows[line - 1].decode("utf-8", "replace")[:column].encode()))
-        leaf = tree.root_node.descendant_for_point_range(at, at)
-        while leaf is not None and leaf.children and leaf.children[0].start_point == leaf.start_point:
-            leaf = leaf.children[0]
-        found = [leaf] if leaf is not None and leaf.start_point == at else []
+    found = named_at(tree, rows, name, line, column)
     if found and all(leaf.type == "shorthand_property_identifier_pattern" for leaf in found):
         return [None] if any(_is_handed_on(leaf) for leaf in found) else []
     return [_call(leaf) for leaf in found if leaf.is_named] or [None]
+
+
+def named_at(tree: Any, rows: list[bytes], name: str, line: int, column: int | None) -> list[Any]:
+    """Where a name begins there, or without a column each place of the *name* on that line."""
+    if column is None:
+        return [leaf for leaf in _on_line(tree.root_node, line - 1) if _text(leaf) == name]
+    at = (line - 1, len(rows[line - 1].decode("utf-8", "replace")[:column].encode()))
+    leaf = tree.root_node.descendant_for_point_range(at, at)
+    while leaf is not None and leaf.children and leaf.children[0].start_point == leaf.start_point:
+        leaf = leaf.children[0]
+    return [leaf] if leaf is not None and leaf.start_point == at else []
 
 
 def _fitted(old: Declared, call: Given, voids: Collection[str]) -> bool:

@@ -14,7 +14,7 @@ from code_intel.pr.bases import NOTHING_LOST, Lost
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.checks import qual_of
 from code_intel.review.linemap import Diff
-from code_intel.review.removed_uses import Use, Verdict, is_dunder, passed_on_uses, removed_uses
+from code_intel.review.removed_uses import Use, Verdict, passed_on_uses, removed_uses, runs_unnamed
 
 #: Confidence of a row: the name is gone from there, or another definition of it answers now.
 _PROVEN, _REBOUND = 1.0, 0.5
@@ -60,7 +60,7 @@ def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node], los
             entry["referenced_by"]
             or entry["unclear"]
             or entry["rebound"]
-            or (n.name in gone and not is_dunder(n.name) and n.id not in lost.base_of)
+            or (n.name in gone and not runs_unnamed(n) and n.id not in lost.base_of)
         ):
             listed.append(entry)
     listed.sort(key=lambda g: (-len(g["referenced_by"]), -len(g["unclear"]), g["file_path"], g["old_line"] or 0))
