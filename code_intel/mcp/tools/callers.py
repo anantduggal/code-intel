@@ -23,7 +23,7 @@ from code_intel.skills.grammar import under_a_decorator
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
 from pipeline.doc_paths import is_docs
-from pipeline.languages.of_file import suffix
+from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from search.symbols import GROUP_KINDS
 
@@ -198,8 +198,11 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
     # In TypeScript a decorator has no link at all.
     begins = {(node[3], str(node[1]), node[4]): i for i, node in nodes.items()}
     named = dict[str, list[tuple[str, Place]]]()
-    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in _TS_EXTENSIONS}).items():
-        for name, line, decorator, at in under_a_decorator("\n".join(lines).encode(), suffix(path)):
+    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in ("", *_TS_EXTENSIONS)}).items():
+        text = "\n".join(lines)
+        if (ending := suffix(as_text_says(path, text))) not in _TS_EXTENSIONS:
+            continue
+        for name, line, decorator, at in under_a_decorator(text.encode(), ending):
             if (path, name, line) in begins:
                 named.setdefault(decorator, []).append((begins[path, name, line], (path, at)))
     if named:

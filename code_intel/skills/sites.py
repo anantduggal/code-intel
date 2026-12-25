@@ -54,7 +54,7 @@ from code_intel.skills.source import (
 from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
-from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
+from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
@@ -607,6 +607,7 @@ class _File:
     view: SourceView
     graph_spans: list[Span]  # the graph's defs in this file
     fields: Mapping[int, Collection[str]]  # the names of the fields that begin on a line, of those that are looked for
+    ending: str = ""  # also of a program without one, by its first line
 
     @classmethod
     def open(cls, root: Path, path: str, spans: list[Span], indexed: bool, fields: Mapping[int, Collection[str]]) -> _File:
@@ -614,7 +615,8 @@ class _File:
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
-        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans, fields)
+        view, ending = view_of(root, path, def_starts), suffix(as_file_says(root, path))
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view, spans, fields, ending)
 
     def classify(self, matches: list[Match], edges: _Edges, reach: Sequence[Reach]) -> tuple[list[Hit], dict[int, str]]:
         """One hit per (line, class), and by line the graph def around it (or ``file:<path>`` at module level): a code use there can stand for
@@ -655,7 +657,7 @@ class _File:
             use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
         if use.cls in _SHADOWABLE or (use.cls == "import" and edges.of_method):  # what the grammar can call text, or no method
             stands = self.view.stands(m)
-            if stands is Stands.IMPORT and edges.of_method and suffix(self.path) in THROUGH_ITS_OWNER:
+            if stands is Stands.IMPORT and edges.of_method and self.ending in THROUGH_ITS_OWNER:
                 stands = Stands.ALONE  # what an import brings in is no method there
             if stands not in (Stands.CODE, Stands.ALONE) or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)

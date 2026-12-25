@@ -25,6 +25,7 @@ from code_intel.skills.sites import Mounts, _is_code
 from code_intel.skills.source import MAX_FILE_BYTES, Match, is_a_comment_line, pieces
 from pipeline.doc_paths import is_docs
 from pipeline.frameworks.route_match import path_parts
+from pipeline.languages.of_file import as_file_says, suffix
 
 _NEAR = 300  # characters of a line on both sides of a word: a line can be as long as a file
 _BEGINS = re.compile(
@@ -167,7 +168,7 @@ def _lines_with(texts: AbstractSet[_Text], source: Source, store: GraphStore, mo
     for root, mounts in Mounts.by_root(source.roots) if texts else ():
         fitting: dict[_Text, list[Match]] = defaultdict(list)
         for path, there in groupby(pieces(root, sorted(by_word)), key=attrgetter("path")):
-            is_code, is_page = _is_code(path), Path(path).suffix in _PAGES
+            is_code, is_page = _is_code(as_file_says(root, path)), suffix(path) in _PAGES
             for m in () if is_docs(path) else there:
                 if texts_there := [text for text in by_word[m.name] if text.may_fit(m)]:
                     around = _around(m, is_code=is_code, is_page=is_page, by_members=by_members)
@@ -210,7 +211,8 @@ def _around(m: Match, *, is_code: bool, is_page: bool, by_members: bool) -> list
 
 def _that_can_ask(root: Path, path: str, matches: Collection[Match], *, by_members: bool) -> Iterable[Match]:
     """In code by its grammar; in a page, in settings or a script each, but on a line that is a comment."""
-    if not _is_code(path):
+    written = as_file_says(root, path)
+    if not _is_code(written):
         yield from (m for m in matches if not is_a_comment_line(m.text) or "-->" in m.text[: m.col])
         return
     try:
@@ -220,7 +222,7 @@ def _that_can_ask(root: Path, path: str, matches: Collection[Match], *, by_membe
     begins = [0, *(at.end() for at in re.finditer(b"\n", source))]
     for m in matches:
         at = begins[m.line - 1] + len(m.text[: m.col].encode()) if source and m.line <= len(begins) else 0
-        if not source or can_be_given(source, Path(path).suffix, at, at + len(m.name.encode()), by_members=by_members):
+        if not source or can_be_given(source, suffix(written), at, at + len(m.name.encode()), by_members=by_members):
             yield m
 
 

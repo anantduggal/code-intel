@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from code_intel.constants import NodeKind
@@ -75,7 +76,8 @@ class LanguagePlugin(Protocol):
     id: str
     display_name: str
     extensions: frozenset[str]
-    programs: frozenset[str]  # that run a file of this language without an ending, as its first line names them, without a version
+    # What runs a file of this language without an ending, as its first line names it, without a version; and the ending that says the same.
+    programs: Mapping[str, str]
     maturity: Maturity
     shares_code_with: frozenset[str]  # the ids of the languages that its code can use without a binding, and that can use it
     # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was measured, and
@@ -126,7 +128,7 @@ class BaseLanguagePlugin:
     id = ""
     display_name = ""
     extensions: frozenset[str] = frozenset()
-    programs: frozenset[str] = frozenset()
+    programs: Mapping[str, str] = MappingProxyType({})
     maturity: Maturity = "L0"
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False

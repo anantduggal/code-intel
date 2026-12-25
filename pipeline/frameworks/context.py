@@ -19,7 +19,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline import repo_files
 from pipeline.frameworks.pynotes import PyFile
-from pipeline.languages.of_file import LANGUAGE
+from pipeline.languages.of_file import LANGUAGE, as_text_says
 from pipeline.source import read_source
 from pipeline.ts_components import code_of
 
@@ -144,7 +144,7 @@ class FrameworkCtx:
         if key not in self._trees:
             src = self.source(graph_path)
             # "<T>x" is a type assertion in .ts and a JSX element in .tsx: each file gets the grammar it is written in
-            plain = language == "typescript" and graph_path.endswith(_TS_PLAIN)
+            plain = language == "typescript" and as_text_says(graph_path, src or b"").endswith(_TS_PLAIN)
             if language == "typescript" and src is not None and (component := code_of(graph_path, src)) is not None:
                 src, plain = component.source, component.language == "ts"
             parser = _parser("typescript-plain" if plain else language)

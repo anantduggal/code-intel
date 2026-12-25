@@ -21,7 +21,7 @@ import re
 import shlex
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import cached_property
 from itertools import chain
 from pathlib import Path
@@ -32,6 +32,7 @@ import yaml
 from pipeline import repo_files
 from pipeline.globs import fixed_start
 from pipeline.handed_over import Handed, _compiled, _each_matching
+from pipeline.languages.of_file import suffix
 from pipeline.test_paths import is_test_path
 from pipeline.ts_modules import ModuleResolver
 from pipeline.tsconfig import strip_jsonc
@@ -66,8 +67,8 @@ _OF_NPM = frozenset(
 
 def config_paths(roots: Sequence[tuple[str, Path]], files: Iterable[str]) -> list[Handed]:
     """What the configurations under *roots* hand over: (what the graph puts before the paths of a repository, its folder). *files* are
-    the source files as the graph names them."""
-    known = [file for file in files if file.endswith((".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"))]
+    the modules of JavaScript and TypeScript as the graph names them."""
+    known = list(files)
     handed: list[Handed] = []
     for mount, root in sorted(roots, reverse=True):  # "" is the start of every path: it takes what the others leave
         own = [file.removeprefix(mount) for file in known if file.startswith(mount)]
@@ -88,6 +89,7 @@ class _Sources:
 
     def __init__(self, files: list[str]) -> None:
         self._files = sorted(files)
+        self._programs = [f"/{file}" for file in files if not suffix(file)]  # bin/www, whose first line names node
         self._globs: dict[str, bool] = {}  # each package of a project may have the same ones
         self._folders = {""}
         self._stems: set[str] = set()  # src/cart.entity for src/cart.entity.ts
@@ -115,6 +117,11 @@ class _Sources:
     def holders(self, name: str) -> set[str]:
         """The folders with a file or folder of this name, which may have an ending."""
         return self._holders.get(name, set()) | self._holders.get(posixpath.splitext(name)[0], set())
+
+    def is_module(self, word: str) -> bool:
+        """Whether a word of a command is a module by its ending, or a program without one, from whatever folder."""
+        path = "/" + re.sub(r"^(?:\.\.?/)+", "", posixpath.normpath(word))
+        return _SOURCE.search(word) is not None or any(program.endswith(path) for program in self._programs)
 
     def is_folder(self, path: str) -> bool:
         return path in self._folders
@@ -207,7 +214,7 @@ def _of_file(path: str, text: str, output: _Output, sources: _Sources, mount: st
     places = _Places({place for place in named if place != "." and sources.is_folder(place)}, sources, output)
     asked = set[str]()
     for command in commands:
-        for word, went in _words(command):
+        for word, went in _words(command, sources.is_module):
             if not ("/" in word or "." in word) or posixpath.normpath(word) == ".":  # a command on the whole folder names nothing in it
                 continue
             yield from handed(word, [*command[:1], word], (), dict.fromkeys((folder, "")))
@@ -262,7 +269,7 @@ def _read(name: str, text: str) -> Any:
         return None
 
 
-def _words(command: Iterable[str], went: tuple[str, ...] = ()) -> Iterator[tuple[str, tuple[str, ...]]]:
+def _words(command: Iterable[str], is_module: Callable[[str], bool], went: tuple[str, ...] = ()) -> Iterator[tuple[str, tuple[str, ...]]]:
     """(word, the folders that a ``cd`` before it goes to) of a command, which stands as one text or as a list of its words. What a command
     is given as one word may be a command itself: ``sh -c "npm run migrate && node -r ./src/tracing.ts"``."""
     runs = of_option = says = goes = False  # runs: the next source file is the one that is run, unless an option before it takes it
@@ -272,7 +279,7 @@ def _words(command: Iterable[str], went: tuple[str, ...] = ()) -> Iterator[tuple
             runs = says = goes = False
         elif _SPACE.search(word):
             if not says:
-                yield from _words(_split(word), went)
+                yield from _words(_split(word), is_module, went)
         elif goes:
             went, goes = (*went, word, *([posixpath.join(went[-1], word)] if went else [])), False
         elif is_first and word == "cd":
@@ -281,7 +288,7 @@ def _words(command: Iterable[str], went: tuple[str, ...] = ()) -> Iterator[tuple
             says = True
         elif word in _RUNS:
             runs = True
-        elif runs and not of_option and _SOURCE.search(word) and not word.startswith("-"):
+        elif runs and not of_option and not word.startswith("-") and is_module(word):
             runs = False
         elif not says:
             for each in word.rpartition("=")[2].split(","):  # `--require=a,b`, `NODE_OPTIONS=--import=./a.mjs`

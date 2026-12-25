@@ -19,6 +19,7 @@ from typing import NamedTuple, Protocol
 from tree_sitter import Parser
 
 from pipeline.frameworks.tsast import as_call, string_value, walk
+from pipeline.languages.of_file import as_text_says
 from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
 
 #: Program, and the word that it needs behind it -> where its documentation says that test files can be given as arguments.
@@ -194,7 +195,7 @@ def _quoted(word: str) -> str:
 
 def _imported(path: str, text: str) -> set[str]:
     """The modules that a file imports by name."""
-    language = TS_LANGUAGE if PurePosixPath(path).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
+    language = TS_LANGUAGE if PurePosixPath(as_text_says(path, text)).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
     out = set[str | None]()
     for node in walk(Parser(language).parse(text.encode()).root_node, {"import_statement", "call_expression"}, language):
         if node.type == "import_statement":
