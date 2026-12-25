@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from pipeline.languages.go import Given, GoFile, GoPackage, GoPlugin
 
 #: To be raised when the tables, or how they are spelled here, mean something else: then an update follows all files once.
-VERSION = 4
+VERSION = 5
 _ENTRIES = (
     "funcs",
     "tagged_funcs",
@@ -250,6 +250,10 @@ def _meaning(plugin: GoPlugin, file: GoFile) -> tuple[object, ...]:
         file.release,
         [p in plugin._packages for p in paths],
     )
+
+
+def has_a_word_of(source: bytes, names: Set[str]) -> bool:
+    return not names.isdisjoint(_WORD.findall(source.decode("utf-8", errors="replace")))
 
 
 def to_follow(

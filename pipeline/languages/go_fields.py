@@ -220,6 +220,8 @@ class Uses:
             value = _inner(part(element, "value") if key is not None else element)
             if isinstance(shape, StructOf):
                 name = text(key, self.w.src) if key is not None else shape.fields[i][0] if i < len(shape.fields) else ""
+                if key is not None:
+                    self.w.of_a_library.key(t, _inner(key))
                 if (member := self._field(t, name)) is not None:  # of an embedded type, too, since Go 1.27
                     self._say(user, member, EdgeType.WRITES, value, _inner(key) if key is not None else None, value=value)
                 inner = self.p.member_type(t, name, self.w.gf) if isinstance(t, TypeRef) else dict(shape.fields).get(name)

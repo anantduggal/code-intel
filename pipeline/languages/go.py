@@ -64,6 +64,7 @@ from pipeline.languages.go_fields import MEMBER_TIER, Members, Uses, fields_of, 
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_kept import Item, as_text, digest_of, key_of, of_text
 from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
+from pipeline.languages.go_of_a_library import NOTES, Notes, OfALibrary, with_what_can_run
 from pipeline.languages.go_outside import Outline, Outside
 from pipeline.languages.go_parse import (
     Asking,
@@ -78,7 +79,7 @@ from pipeline.languages.go_parse import (
 )
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
-from pipeline.languages.go_tables import VERSION, Ask, Compared, Tables, compared, spelled, to_follow
+from pipeline.languages.go_tables import VERSION, Ask, Compared, Tables, compared, has_a_word_of, spelled, to_follow
 from pipeline.languages.go_types import (
     ERROR,
     ERROR_METHODS,
@@ -426,6 +427,19 @@ def _links_by_file(before: KnowledgeGraph, files: Container[str]) -> dict[str, l
     return links
 
 
+def _names_in(graph: KnowledgeGraph, files: Container[str] | None) -> frozenset[str]:
+    """The names of all symbols in Go files (None: in any, which end in `.go`)."""
+    kinds = (NodeKind.FILE, NodeKind.FOLDER, NodeKind.EXTERNAL_MODULE)
+    return frozenset(
+        node.name for node in graph.iter_nodes()
+        if node.kind not in kinds and (node.file_path in files if files is not None else node.file_path.endswith(".go"))
+    )
+
+
+def _file_id(path: str) -> str:
+    return f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}"
+
+
 def _keep_alive(graph, files: Container[str]) -> None:
     """Dead code: what a symbol keeps alive while it is alive itself (`dead_code_refs`): each type it names, each function it hands on, and
     those of its calls that are certain in one build only. A certain call is a use by itself, and a field, a constant or a variable
@@ -523,6 +537,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._brought: dict[Ask, list[str]] = {}  # the methods of the module that may run for one of these
         self._outside: dict[str, list[str]] = {}  # the same by the node of the method, for what was asked
         self._always: set[str] = set()  # see Tables.always
+        self.own_names: frozenset[str] = frozenset()  # of the symbols of the project
         self.followed: list[str] = []  # the files whose calls were followed, not taken over from the last build
         # types declared in functions: (path, byte of the name) -> node id, and what the name means
         self.local_types: dict[tuple[str, int], tuple[str, GoType | None]] = {}
@@ -546,6 +561,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._made_of: dict[tuple[str, str, str | None, int], GoType | None] = {}  # see underlying
         self._from_outside: dict[str, GoPackage | None] = {}  # see package
         self._declared: dict[str, list[tuple[TypeRef, str]]] = {}  # the same, test files included
+        self._embedded_by: dict[TypeRef, list[tuple[TypeRef, bool]]] = {}  # see _embedders
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -1112,7 +1128,7 @@ class GoPlugin(BaseLanguagePlugin):
                         declared[name].append((receiver, method))
                     if concrete and not path.endswith("_test.go"):
                         self._dispatch_by_name[name].append((receiver, method))
-        embedders = self._embedders()
+        embedders = self._embedded_by = self._embedders()
         for methods in (declared, self._dispatch_by_name):
             for name, found in methods.items():
                 found += [
@@ -1329,11 +1345,16 @@ class GoPlugin(BaseLanguagePlugin):
         kept = self._kept(ctx)
         follow = self._to_follow(ctx, kept) if kept is not None else self._files.keys()
         links = _links_by_file(ctx.before, self._files) if kept is not None else {}
+        self.own_names, noted = _names_in(graph, self._files), dict[str, Notes]()  # by file
+        if kept is not None and (turned := self.own_names ^ _names_in(ctx.before, None)):
+            follow |= {path for path, gf in self._files.items() if path not in follow and has_a_word_of(read_source(gf.abs_path), turned)}
         for path, gf in self._files.items():
             if kept is not None and path not in follow:
                 for link in links.get(path, ()):
                     graph.add_edge(Edge(link.source_id, link.target_id, link.type, link.confidence, dict(link.metadata)))
                 self._asks[path] = dict.fromkeys(kept.asks.get(path, ()))
+                before = ctx.before.get_node(_file_id(path))
+                noted[path] = ((before.metadata or {}) if before is not None else {}).get(NOTES, {})
                 continue
             try:
                 source = read_source(gf.abs_path)
@@ -1341,7 +1362,12 @@ class GoPlugin(BaseLanguagePlugin):
                 continue
             self.followed.append(path)
             tree = parse_go(self._grammar, source)
-            _CallWalker(self, gf, source, graph, stats).run(tree.root_node)
+            walker = _CallWalker(self, gf, source, graph, stats)
+            walker.run(tree.root_node)
+            noted[path] = walker.of_a_library.notes()
+        for path, notes in zip(noted, with_what_can_run(noted.values(), self.may_run), strict=True):
+            if notes and (node := graph.get_node(_file_id(path))) is not None:
+                node.metadata = {**(node.metadata or {}), NOTES: notes}
         _keep_alive(graph, self._files)
         self._link_outside(graph)
         self._link_in_place(graph)
@@ -1781,6 +1807,22 @@ class GoPlugin(BaseLanguagePlugin):
             out.update(dict.fromkeys(having.get(name, ()) if having is not None else ()))
         return list(out)
 
+    def may_run(self, interface: TypeRef, name: str) -> list[str]:
+        """The methods of the project that a call of an interface's method can run, also of an interface from outside: those of each type that
+        has all of its methods in some build, those of tests as well. Too many to link (see ``dispatch_targets``)."""
+        asks: dict[str, Signature | None] = {name: None, **self.method_set(interface)}  # not known: with any signature
+        having = [receiver for receiver, _node in self._declared.get(name, ())]
+        for inner, outer in self._embedded_by.items():  # a struct that embeds an interface of the project has its methods
+            if inner.pkg in self._packages and self.is_interface(inner) and name in self.method_set(inner):
+                having += (receiver for receiver, _in_tests in outer)
+        out: dict[str, None] = {}
+        for receiver in dict.fromkeys(having):
+            methods = self._in_one_build(receiver, asks, self._there(interface))
+            if methods is not None:
+                nodes = (hit.node for _candidate, hit in self._candidates(receiver, name)[0])
+                out.update(dict.fromkeys([*methods.get(name, ()), *(node for node in nodes if node in self._of_interfaces)]))
+        return list(out)
+
     def _there(self, t: TypeRef | InterfaceOf, which: int = -1) -> Way:
         """The builds that have a type, or that declaration of it; nothing where every build has it, or none can."""
         way = ((which, tuple(gf.condition for gf, _shape, _alias in self._shapes(t))),)
@@ -2092,7 +2134,7 @@ class _CallWalker:
         self.used: dict[tuple[str, str], tuple[list[Edge], set[tuple[int, int]]]] = {}  # (user, type) -> the links made, and the places
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
         self._of_package: dict[tuple[int, int], tuple[object, tuple[str, str]]] = {}  # the same for `pkg.Name`, see _qualified
-        self.handover, self.uses = Handover(self), Uses(self)
+        self.handover, self.uses, self.of_a_library = Handover(self), Uses(self), OfALibrary(self)
 
     def run(self, root) -> None:
         for child in root.children:
@@ -2190,6 +2232,7 @@ class _CallWalker:
 
     def _use_type(self, n, user: str, context: str = "body") -> None:
         """USES_TYPE to the type of the module a name means here, if it means one."""
+        self.of_a_library.visit(n)
         if n.type in ("qualified_type", "selector_expression"):
             alias = n.child_by_field_name("package" if n.type == "qualified_type" else "operand")
             name = n.child_by_field_name("name" if n.type == "qualified_type" else "field")

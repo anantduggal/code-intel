@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeType
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.freshness.seen import Seen
@@ -54,6 +54,7 @@ from code_intel.skills.source import (
 from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
+from pipeline.languages.go_of_a_library import NOTES
 from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 
@@ -304,7 +305,9 @@ def find_sites_of_each(
         notes = [] if names else ["the target has no plain name to search for; graph edges only"]
         each.append(
             _Question(
-                Sites(target, names, notes=notes, mounts=mounts), _Edges(target.id, target.kind == "Method"), [*map(Reach, (target, *more))]
+                Sites(target, names, notes=notes, mounts=mounts),
+                _Edges(target.id, target.kind == "Method", frozenset(one.id for one in (target, *more) if one.id)),
+                [*map(Reach, (target, *more))],
             )
         )
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
@@ -480,6 +483,7 @@ class _Edges:
 
     target: str
     of_method: bool  # the target is a method
+    asked: frozenset[str] = frozenset()  # the target, and the symbols of its name that are asked for with it
     #: (file, call line) -> the symbols it reaches, each with its columns
     at_line: dict[tuple[str, int], dict[str, set[int | None]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     at_word: dict[tuple[str, int, int], set[str]] = field(default_factory=lambda: defaultdict(set))  # the same by the column of the name
@@ -491,6 +495,9 @@ class _Edges:
     leads: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # file -> the symbols of the name that its links lead to
     # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
     columns: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
+    # (file, line, column) -> what a word means that belongs to a library, as the build has noted it
+    of_a_library: dict[tuple[str, int, int], _OfALibrary] = field(default_factory=dict)
+    handed_on: bool = False  # somebody uses one of them as a value: a library's field or variable can hold it then
     receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
 
     @staticmethod
@@ -514,6 +521,10 @@ class _Edges:
             places = places_at(confidence, meta)
             for edges in by_name[name]:
                 edges._add(user, callee, places)
+        for name, asked in by_name.items():
+            words = _words_of_a_library(adapter, name, mounts)
+            for edges in asked:
+                edges.of_a_library |= words
 
     def _add(self, user: GraphOnly, callee: str, places: Sequence[Place]) -> None:
         """A link of ``user``, whose line is not known yet, to ``callee``."""
@@ -531,6 +542,7 @@ class _Edges:
                     self.used.add((path, line, column))
         for line in lines if path else ():
             self.by_caller[caller][callee].add(line)
+        self.handed_on |= callee in self.asked and user.via == EdgeType.REFERENCES
         if callee == self.target:
             if caller != callee:
                 self.into_target.setdefault(caller, dataclasses.replace(user, line=next(iter(lines), None)))
@@ -571,6 +583,14 @@ class _Edges:
             self.receivers[path, line, symbol] = {receiver(m) for m in [m for m in words if m.col in columns] or words}
         return self.receivers[path, line, symbol]
 
+    def belongs_to_a_library(self, m: Match) -> _OfALibrary | None:
+        """What this word of a library is, where it can be nothing that is asked for: not where an interface's method can run it, nor where a
+        field or a variable can hold it."""
+        found = self.of_a_library.get((m.path, m.line, m.col))
+        if found is None or self.asked & found.may_run or (found.how == "holder" and self.handed_on):
+            return None
+        return found
+
     def uncovered(self, covered: set[str]) -> list[GraphOnly]:
         """Edges into the target from a def (or, for a module-level edge, a file) that holds no code use of the names."""
         return [
@@ -578,6 +598,28 @@ class _Edges:
             for caller, g in sorted(self.into_target.items())
             if caller not in covered and not (caller.endswith(":File") and f"file:{g.path}" in covered)
         ]
+
+
+class _OfALibrary(NamedTuple):
+    """A word of the code that a library's package or type gives its meaning."""
+
+    symbol: str  # in the form of a node's id
+    how: str  # "fixed", "holder" or "interface"
+    may_run: frozenset[str]  # the project's methods that a call of an interface's method can run
+
+
+def _words_of_a_library(adapter: GraphStore, name: str, mounts: Mounts) -> dict[tuple[str, int, int], _OfALibrary]:
+    """The words of this name that the build has noted as a library's (pipeline/languages/go_of_a_library.py)."""
+    if not name.isidentifier():
+        return {}
+    noted = f"json_extract(metadata, '$.{NOTES}.\"' || :name || '\"')"
+    rows = adapter.query(f"SELECT file_path, {noted} FROM CodeNode WHERE kind = 'File' AND {noted} IS NOT NULL", {"name": name})
+    out = {}
+    for path, found in rows:
+        for whose, how, places, *may_run in json.loads(found):
+            it = _OfALibrary(f"<library>:{whose}:{NodeKind.EXTERNAL_MODULE}", how, frozenset(*may_run))
+            out |= {(mounts.to_text(path), line, column): it for line, column in places}
+    return out
 
 
 class _Use(NamedTuple):
@@ -690,6 +732,8 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
         aside = {reached for reached in res.reached if is_aside(reached)}
         res = res._replace(reached=frozenset(aside), exact=True) if aside and edges.target not in res.reached else res
     to_target = edges.target in res.reached
+    if not (res.exact and res.reached) and (theirs := edges.belongs_to_a_library(m)) is not None:
+        return _Use("calls-other" if edges.target else "linked", theirs.symbol, AT_LINE)
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
     cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
