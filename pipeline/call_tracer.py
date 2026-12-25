@@ -1819,6 +1819,8 @@ def _hint_read_at(hint: tuple[str, str], names: Collection[str], line: int) -> t
         return _with_inner(hint, lambda part: _hint_read_at(part, names, line)) or hint
     if how == "given":
         return how, _joined(_hint_read_at(part, names, line) for part in _options(hint))[1]
+    if how == "handed":
+        return _handed(hint, lambda part: _hint_read_at(part, names, line))
     if how == "decorated":
         return how, _LAYER.join(again(layer) for layer in text.split(_LAYER))
     if how == "applied":
@@ -2133,20 +2135,28 @@ def _with_names_there(hint: tuple[str, str], names: dict[str, str]) -> tuple[str
     return _changed_at_heads(hint, there)
 
 
-def _changed_at_heads(hint: tuple[str, str], change: Callable[[tuple[str, str]], tuple[str, str]]) -> tuple[str, str]:
-    """A hint with each one that it starts from changed: that of ``x`` in ``x.a.b()``, those of all the values of ``x or y``."""
+def _changed_at_heads(
+    hint: tuple[str, str], change: Callable[[tuple[str, str]], tuple[str, str]], of_function: Collection[str] = (),
+) -> tuple[str, str]:
+    """A hint with each one that it starts from changed: that of ``x`` in ``x.a.b()``, those of all the values of ``x or y``. A ``handed``
+    one whose function is a method of one of ``of_function``, the names of the function itself, is a call as any other: a parameter
+    ``asyncio`` is no module."""
     how, text = hint
     if how == "call_item":
         index, *call = text.split("|", 2)
         return how, "|".join([index, *change((call[0], call[1]))])
     if how in ("one_of", "given"):
-        return how, _joined(_changed_at_heads(part, change) for part in _options(hint))[1]
+        return how, _joined(_changed_at_heads(part, change, of_function) for part in _options(hint))[1]
     if how == "holding":
-        return _with_inner(hint, lambda part: _changed_at_heads(part, change)) or hint
+        return _with_inner(hint, lambda part: _changed_at_heads(part, change, of_function)) or hint
+    if how == "handed" and _named_first(plain := _options(hint)[0]) in of_function:
+        return _changed_at_heads(plain, change, of_function)
+    if how == "handed":
+        return _handed(hint, lambda part: _changed_at_heads(part, change, of_function))
     if how not in ("elem", "falsy", "item") and (how == "name" or how not in _CHAIN_HOWS):
         return change(hint)
     step, bar, packed = ("", "", text) if how in _STEPLESS or how in ("elem", "falsy") else text.partition("|")
-    return how, f"{step}{bar}{_pack(_changed_at_heads(_unpack(packed), change))}"
+    return how, f"{step}{bar}{_pack(_changed_at_heads(_unpack(packed), change, of_function))}"
 
 
 def _itself(name: str) -> tuple[tuple[str, str], tuple[str, str]]:
@@ -2910,6 +2920,12 @@ def _holds_statements(node_type: str) -> bool:
         node_type != "expression_statement" and node_type.endswith(("_statement", "_clause", "_definition")))
 
 
+def _place_of_each(items: Sequence[SyntaxNode]) -> list[int | None]:
+    """The place of each target in what is unpacked: None behind a star, which takes any number (``*_, x = t``)."""
+    stars = [n for n, item in enumerate(items) if item.type == "list_splat_pattern"]
+    return [n if not stars or n < stars[0] else None for n in range(len(items))]
+
+
 def _unpacked_bindings(target: Any, value: Any | None) -> list[tuple[Any, tuple[str, str] | None]]:
     """Each name ``a, b = value`` binds, with its hint: item i of the ``tuple[...]`` a call returns (``call_item``)
     or a name, ``self.<attr>`` or chain is declared (``item``). A name nested deeper in the target is unknown."""
@@ -2923,8 +2939,8 @@ def _unpacked_bindings(target: Any, value: Any | None) -> list[tuple[Any, tuple[
             return out
     called = _declared_call_hint(value) if value is not None else None
     source = None if called is not None or value is None else _iterable_hint(value)
-    for i, item in enumerate(target.named_children):
-        if item.type != "identifier":
+    for i, item in zip(_place_of_each(target.named_children), target.named_children, strict=True):
+        if item.type != "identifier" or i is None:
             out.extend(_unknown_names(item))
         elif called is not None:
             out.append((item, ("call_item", f"{i}|{called[0]}|{called[1]}")))
@@ -2942,8 +2958,8 @@ def _loop_bindings(loop: Any) -> list[tuple[Any, tuple[str, str] | None]]:
         return [(left, _element_hint(right))]
     items = left.named_children if left is not None and left.type in ("pattern_list", "tuple_pattern") else []
     out: list[tuple[Any, tuple[str, str] | None]] = []
-    for item, hint in zip(items, _unpacked_hints(right, len(items))):
-        out.extend([(item, hint)] if item.type == "identifier" else _unknown_names(item))
+    for place, item, hint in zip(_place_of_each(items), items, _unpacked_hints(right, len(items))):
+        out.extend([(item, hint if place is not None else None)] if item.type == "identifier" else _unknown_names(item))
     return out if items else _unknown_names(left)
 
 
@@ -3132,6 +3148,59 @@ def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | N
     return _attribute_step_hint(node, depth)
 
 
+#: Functions that give a task or future of the awaitable that is their first argument, and the one that awaits all its arguments and
+#: gives the list of their results in order (the documentation of ``asyncio``, "Coroutines and Tasks").
+_HAND_ON = frozenset({"asyncio.create_task", "asyncio.ensure_future", "asyncio.shield", "asyncio.wait_for"})
+_GATHER = "asyncio.gather"
+_MAY_HAND_ON = frozenset(name.rpartition(".")[2] for name in (*_HAND_ON, _GATHER))
+
+
+def _handed_hint(call: SyntaxNode, plain: tuple[str, str], depth: int) -> tuple[str, str] | None:
+    """``handed``: a call that may be one of ``_HAND_ON`` or ``_GATHER``, which the imports of the file say later: the hint of any other
+    call (``plain``), then the hints of its arguments, ``each`` of the element for ``*[f(x) for x in xs]``. None for every other call."""
+    around = call.parent
+    while around is not None and around.type == "parenthesized_expression":
+        around = around.parent
+    is_awaited = around is not None and around.type == "await"
+    arguments = call.child_by_field_name("arguments")
+    if arguments is None or not (is_awaited or plain[1].rpartition(".")[2] in _MAY_HAND_ON):
+        return None
+    given: list[tuple[str, str] | None] = []
+    for argument in arguments.named_children:
+        if argument.type == "list_splat":
+            spread = _unparenthesized(argument.named_children[0]) if argument.named_children else None
+            made = spread.child_by_field_name("body") if spread is not None and spread.type in ("list_comprehension", "generator_expression") else None
+            hint = _with_loop_names(spread, _receiver_expr_hint(made, depth + 1)) if spread is not None and made is not None else None
+            given.append(("each", _pack(hint or _UNTYPED)))
+        elif argument.type not in ("keyword_argument", "dictionary_splat", "comment"):
+            given.append(_receiver_expr_hint(argument, depth + 1))
+    if not any(given):
+        return None
+    return "handed", _joined([plain, *(hint or _UNTYPED for hint in given)])[1]
+
+
+def _with_loop_names(comprehension: SyntaxNode, hint: tuple[str, str] | None) -> tuple[str, str] | None:
+    """What a comprehension makes with the names that its ``for`` clauses bind typed: ``c.one()`` in ``[c.one() for c in clients]`` starts
+    from an element of ``clients``. None where it is made by such a name itself, or nobody can type the name."""
+    for clause in reversed([c for c in comprehension.named_children if c.type == "for_in_clause"]):
+        for node, element in _loop_bindings(clause):
+            name = name_text(node)
+            if hint is not None and _named_first(hint) == name:
+                chain = _rebinding(name, hint) if element is not None else None
+                hint = _bind_chain_names(chain, lambda _, element=element: element) if chain is not None else None
+    return hint
+
+
+def _handed(hint: tuple[str, str], change: Callable[[tuple[str, str]], tuple[str, str] | None]) -> tuple[str, str]:
+    """A ``handed`` hint with each hint in it changed, an unknown one where that gives none."""
+    def changed(part: tuple[str, str]) -> tuple[str, str]:
+        if part == _UNTYPED:
+            return part
+        return ("each", _pack(changed(_unpack(part[1])))) if part[0] == "each" else change(part) or _UNTYPED
+
+    return "handed", _joined(map(changed, _options(hint)))[1]
+
+
 def _sent_hint(node: SyntaxNode) -> tuple[str, str] | None:
     """``yield a``: what is sent in, S of the ``Generator[Y, S, R]`` or ``AsyncGenerator[Y, S]`` that the def around it is declared
     to return (the documentation of ``typing``). None for ``yield from``."""
@@ -3176,7 +3245,7 @@ def _attribute_step_hint(node: Any, depth: int) -> tuple[str, str] | None:
     if node.type == "call" and (above := _above_hint(node)) is not None:
         return above
     if node.type == "call" and (call := _declared_call_hint(node)) is not None:  # ``T(...)``, ``a.f(...)``
-        return (call[0], call[1])
+        return _handed_hint(node, (call[0], call[1]), depth) or (call[0], call[1])
     step = node.child_by_field_name("function") if node.type == "call" else node
     if step is None or step.type != "attribute" or (attr := step.child_by_field_name("attribute")) is None:
         return None
@@ -3243,6 +3312,8 @@ def _bind_chain_names(hint: tuple[str, str], bind: Any) -> tuple[str, str] | Non
         return _one_of(None if part is not None and part[0] == "classref" else part for part in parts)
     if how == "falsy":
         return _as_falsy(_bind_chain_names(_unpack(text), bind), falsy=True)
+    if how == "handed":
+        return _handed(hint, lambda part: _bind_chain_names(part, bind))
     if how not in _CHAIN_HOWS:
         return hint
     step, base = _chain_parts(how, text)
@@ -3453,6 +3524,8 @@ def _bound_hint(hint: tuple[str, str] | None, bind: Callable[[str], tuple[str, s
     if how == "given":
         value, written = _options(hint)
         return _or_written(_bound_hint(value, bind), written)
+    if how == "handed":
+        return _handed(hint, lambda part: _bound_hint(part, bind))
     if how == "call_item":  # ``a, b = f()``: item i of what the call gives
         index, inner_how, inner_text = text.split("|", 2)
         call = _bound_hint((inner_how, inner_text), bind)
@@ -3775,7 +3848,10 @@ def _collect_receiver_hints(
     again = {name: declared[name] for name, hint, _ in noted if name in written and hint is not None}
     given: dict[str, dict[tuple[int, str], list[tuple[str, str] | None]]] = {}
     places: dict[str, tuple[str, Any]] = {}  # a name of ``again`` as another assignment reads it: ``y = x`` -> that x, and where
+    of_function = param_names.union(name for name, *_ in noted)
     for name, hint, node in noted:
+        if hint is not None and "handed" in _pack(hint):
+            hint = _changed_at_heads(hint, lambda h: h, of_function)
         if hint is not None and "sent" in _pack(hint):
             hint = _changed_at_heads(hint, lambda h: in_words(h[1], inside=False) if h[0] == "sent" else h)
         if again and hint is not None:
@@ -3845,6 +3921,8 @@ def _collect_receiver_hints(
         if how == "given":
             value, first = _options(hint)
             return _or_written(deref(value, depth + 1), first)
+        if how == "handed":
+            return bind_chain(hint, depth)
         if how == "decorated":
             layers = list(_until_unknown(deref(_unpack(x), depth + 1) for x in text.split(_LAYER)))
             return (how, _LAYER.join(map(_pack, layers))) if layers else None
@@ -4738,6 +4816,9 @@ class _ClassResolver:
             return self._all_exact(self._values((how, text), file_path, ctx_class, scope, depth), file_path, ctx_class, scope, depth + 1, own)
         if how == "await_of":
             return again(_unpack(text))
+        if how == "handed":
+            name, given = self._handed_on((how, text), file_path)
+            return again(given[0]) if name != _GATHER else None
         if how == "name":
             found = self._name_hint(text, scope)
             return again(found) if found is not None else None
@@ -4915,6 +4996,39 @@ class _ClassResolver:
         return self._the_one(
             lambda part=part: self.from_hint(part, file_path, ctx_class, scope, depth)
             for part in parts if part[0] not in _BUILT_IN)
+
+    def _handed_on(self, hint: tuple[str, str], file_path: str) -> tuple[str, list[tuple[str, str]]]:
+        """Of a ``handed`` hint the full name of the function, if it is one of ``asyncio``'s, and the hints of its arguments; else "" and
+        the call as any other."""
+        plain, *given = _options(hint)
+        name = self.outside_name(file_path, plain[1]) or ""
+        return (name, given) if name in _HAND_ON or name == _GATHER else ("", [plain])
+
+    def _handed_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """The call as any other: a task, a future and a list are no class of the project."""
+        name, given = self._handed_on(hint, file_path)
+        return self.from_hint(given[0], file_path, ctx_class, scope, depth) if not name else None
+
+    def _gathered(
+        self, hint: tuple[str, str], file_path: str, scope: dict[str, tuple[str, str]] | None, depth: int = 0,
+    ) -> list[tuple[str, str]] | None:
+        """The hints of the results that ``await asyncio.gather(...)`` gives in order, through names; None for any other value."""
+        how, text = hint
+        inner = self._name_hint(text, scope) if how == "name" else None
+        if inner is not None and depth < 4:
+            return self._gathered(inner, file_path, scope, depth + 1)
+        base = _unpack(text) if how == "await_of" else None
+        if base is not None and base[0] == "name":
+            base = self._name_hint(base[1], scope)
+        if base is None or base[0] != "handed":
+            return None
+        name, given = self._handed_on(base, file_path)
+        if name != _GATHER:
+            return None
+        return [("each", _pack(("await_of", part[1]))) if part[0] == "each" else ("await_of", _pack(part)) for part in given]
 
     def _given_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -5200,6 +5314,9 @@ class _ClassResolver:
         the one class every member's elements have (``Union[list[Text], Lines]`` with ``Lines`` iterating ``Text``)."""
         if (held := self._out_of(hint, file_path, ctx_class, scope, depth)) is not None:
             return self.from_hint(*held, depth=depth + 1)
+        if (results := self._gathered(_unpack(hint[1]), file_path, scope)) is not None:
+            each = [_unpack(result[1]) if result[0] == "each" else result for result in results]
+            return self._the_one(lambda one=one: self.from_hint(one, file_path, ctx_class, scope, depth) for one in each)
         ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
         members = _union_members(ann) if ann else ()
         return self._the_one(lambda m=m: self._text_class(*self._element_text(m, where)) for m in members)
@@ -5249,6 +5366,10 @@ class _ClassResolver:
         if (held := self._out_of(hint, file_path, ctx_class, scope, depth)) is not None:
             return self.from_hint(*held, depth=depth + 1)
         index, packed = hint[1].split("|", 1)
+        if (results := self._gathered(_unpack(packed), file_path, scope)) is not None:
+            known = results[: int(index) + 1]  # a list that is spread before it gives any number of them
+            is_there = len(known) > int(index) and all(result[0] != "each" for result in known)
+            return self.from_hint(known[-1], file_path, ctx_class, scope, depth) if is_there else None
         ann, where = self._declared_text(_unpack(packed), file_path, ctx_class, scope, depth)
         item = _tuple_item(ann, int(index)) if ann else None
         return self.class_ref(item, where) if item else None
@@ -5334,6 +5455,8 @@ class _ClassResolver:
             made, fn, of = self._callee("call_attr", name, file_path, ctx_class, scope, depth)
             if made is not None or fn is not None:
                 return made or self._returns(fn, of)
+        if owner is None and how == "returns_of" and step == "result":  # of a task or a future: what awaiting it gives
+            return self._chain_class("await_of", _pack(base), file_path, ctx_class, scope, depth)
         if owner is None:  # no project class: ``d.get(k)`` of a declared ``dict[K, V]`` still has a type
             return self._text_class(*self._container_call_text(how, step, base, file_path, ctx_class, scope, depth))
         if how == "attr_of":
@@ -5583,6 +5706,9 @@ class _ClassResolver:
         if how in ("constructor", "call_attr"):
             _, fn, _ = self._callee(how, text, file_path, ctx_class, scope, depth)
             return self._return_text(fn, file_path)
+        if how == "handed":
+            name, given = self._handed_on(hint, file_path)
+            return self._declared_text(given[0], file_path, ctx_class, scope, depth) if name != _GATHER else (None, file_path)
         if how == "given":
             return self._step(self._given_text, (None, file_path), (how, text), file_path, ctx_class, scope, depth)
         if how == "stepped":
@@ -5645,6 +5771,9 @@ class _ClassResolver:
             return self._called_def(found, file_path, ctx_class, scope, depth + 1) if found and depth < 4 else (None, None)
         if how == "given":
             return self._called_def(_options(hint)[0], file_path, ctx_class, scope, depth)
+        if how == "handed":
+            name, given = self._handed_on(hint, file_path)
+            return self._called_def(given[0], file_path, ctx_class, scope, depth) if name != _GATHER else (None, None)
         if how in ("constructor", "call_attr"):
             return self._callee(how, text, file_path, ctx_class, scope, depth)[1:]
         if how != "returns_of":
@@ -6324,6 +6453,7 @@ class _ClassResolver:
         "given": _given_rule,
         "stepped": _stepped_rule,
         "of_class": _of_class_rule,
+        "handed": _handed_rule,
         "elem": _elem_rule,
         "item": _item_rule,
         "applied": _applied_rule,
