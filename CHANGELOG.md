@@ -355,6 +355,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript or JavaScript project with a long list builds fast again.** For each object in a list the whole list before it was read, so
+  a file of seeds or translations with twice as many rows took four times as long. The place of an element is asked for only where a tuple's type
+  needs it.
+  An element behind a spread one, `const rows: Row[] = [...old, { run: (x) => x.go() }]`, has the type of the list now, and one behind a hole,
+  `[, second]`, its own place in a tuple. Existing graphs are rebuilt once.
 - **`code-intel sites --name price` prints the lines that call or decorate with a `price`.** It said "3 lines in <module>, sum_up" without file or number,
   and then "every hit is listed above". Each line stands under the symbol that it reaches now. Where a section is cut, the last line says how many
   hits are not listed and which `--limit` lists them.
