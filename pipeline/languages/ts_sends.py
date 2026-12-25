@@ -26,7 +26,7 @@ from pipeline.frameworks.route_match import ANY
 from pipeline.own_clients import Extending, Given, Said, SendNotes, SentCall, SentRequest, extending, reached, replaced_by
 from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_scopes import FUNCTIONS, parameters, pattern_names
-from pipeline.ts_texts import is_number, is_text, member
+from pipeline.ts_texts import is_number, is_text, member, text_of
 
 if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from code_intel.graph import KnowledgeGraph
     from code_intel.models import Node
     from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
-    from pipeline.languages.ts_requests import Reader
+    from pipeline.languages.ts_requests import Reader, Written
 
 _PART = re.compile("\2(\\d+)\2")  # stands in a text for one of its parts that is no written text
 _NAMES = ("identifier", "shorthand_property_identifier")
@@ -60,6 +60,7 @@ class Sends:
         self._functions: dict[str, tuple[_Walker, dict[str, SyntaxNode]]] = {}  # file -> its functions by their symbols
         self._asked: set[str] = set()  # the functions that send something
         self._blocks: dict[tuple[str, int, int], _Block] = {}
+        self._read: dict[tuple[str, str], Written] = {}  # (file, one of its notes) -> what that is read from
         self._extends: Extending | None = None
 
     # -- what the walk meets -------------------------------------------------------------------------------------------
@@ -86,6 +87,7 @@ class Sends:
                     unsure=sorted(unsure),
                 )
                 self._requests[walker.m.path].append(sent)
+                self._read[walker.m.path, _name_of(sent)] = reader.read
                 return
 
     # -- at the end ----------------------------------------------------------------------------------------------------
@@ -108,10 +110,18 @@ class Sends:
         for path, node in nodes.items():
             own, of_classes = texts.get(_plain(path), {}), fields.get(_plain(path), {})
             notes = SendNotes(file=_plain(path), requests=requests.get(path, []), calls=calls.get(path, []), texts=own, fields=of_classes)
+            names = [_name_of(one) for one in (*notes["requests"], *notes["calls"])]
+            names += [*own, *(f"{name}.{one}" for name, those in of_classes.items() for one in those)]
+            before = held[path].get("read", {}) if path in held and path not in self.tr.walked else {}
+            if read := {
+                name: dict(sorted(those.items())) for name in sorted(names) if (those := self._read.get((path, name)) or before.get(name))
+            }:
+                notes["read"] = read
             _note(node, notes if notes["requests"] or notes["calls"] or own or of_classes else None)
         self._calls.clear()
         self._functions.clear()
         self._blocks.clear()
+        self._read.clear()
         self._extends = None
 
     def block(self, m: Module, scope: SyntaxNode) -> _Block:
@@ -203,9 +213,8 @@ class Sends:
         reader = _Reader(self, self.tr.walker(c.module), None)
         value = self.tr.requests.given_by(c, field_name)
         others = [other for other in self.tr.set_on_this(c).get(field_name, []) if other != value]
-        texts = [
-            reader.said(self.tr.requests.text(c.module, one, beyond=reader.beyond)) if one is not None else ANY for one in (value, *others)
-        ]
+        texts = [reader.said(reader.text(c.module, one)) if one is not None else ANY for one in (value, *others)]
+        self._read[c.module.path, f"{_plain(name)}.{field_name}"] = reader.read
         if field_name in self._counted(c):
             return ANY
         if others:
@@ -239,20 +248,25 @@ class Sends:
             if walker is not None and function is not None:
                 values = self.tr.results(walker.m, function)[:_MOST_RETURNS]
                 reader = _Reader(self, walker, function)
-                return [reader.said(self.tr.requests.text(walker.m, value, beyond=reader.beyond)) for value in values] or [ANY]
+                texts = [reader.said(reader.text(walker.m, value)) for value in values]
+                self._read[mounted, name] = reader.read
+                return texts or [ANY]
         return [ANY]
 
     def _call(self, walker: _Walker, call: SyntaxNode, function: str) -> SentCall:
         """What a call gives to a function that sends it, with the holes of the nearest function around it that hands on a parameter."""
         line, column = walker.line_of(call), walker.written_at(call)[1] + 1
-        of, given = "", _Reader(self, walker, None).given(call)
+        of, alone = "", _Reader(self, walker, None)
+        given, read = alone.given(call), alone.read
         for symbol, around in _around(walker, call):
             reader = _Reader(self, walker, around)
             handed = reader.given(call)
             if reader.has_holes:
-                of, given = _plain(symbol), handed
+                of, given, read = _plain(symbol), handed, reader.read
                 break
-        return SentCall(function=function, of=of, line=line, column=column, owner=_plain(walker.owner(line)), given=given)
+        sent = SentCall(function=function, of=of, line=line, column=column, owner=_plain(walker.owner(line)), given=given)
+        self._read[walker.m.path, _name_of(sent)] = read
+        return sent
 
 
 @dataclass
@@ -323,6 +337,10 @@ def _set_by(node: SyntaxNode, *, with_var: bool) -> Iterator[tuple[str, bool, Sy
             yield f"{_text(to)}.{key}", False, value
 
 
+def _name_of(sent: SentRequest | SentCall) -> str:
+    return f"{sent['line']}:{sent['column']}:{sent.get('function', '')}"
+
+
 class _Place(NamedTuple):
     """Where a function gets something: ``1``, or ``1.method`` for a key of an object."""
 
@@ -344,8 +362,21 @@ class _Reader:
     def __init__(self, sends: Sends, walker: _Walker, function: SyntaxNode | None) -> None:
         self.tr, self.sends, self.walker, self.function = sends.tr, sends, walker, function
         self.has_holes = False
+        self.read: Written = {}
         self._parts: list[list[Said]] = []
         self._before: dict[tuple[int, str], str] = {}  # what a variable was before the value that is being read
+
+    def text(self, m: Module, node: SyntaxNode | None, steps: int = 0) -> str:
+        """The text an expression gives, with a sign for each part that is no written text (:meth:`beyond`)."""
+        return text_of(m, node, self._declared, self.beyond, steps)
+
+    def _declared(self, m: Module, node: SyntaxNode) -> tuple[Module, SyntaxNode] | None:
+        return self.tr.requests.declared(m, node) if self._ways(m, node) is None else None
+
+    def _ways(self, m: Module, node: SyntaxNode) -> list[tuple[Module, SyntaxNode] | None] | None:
+        """The values of a name or a member that may have several. Of a variable of the function :meth:`_hole` knows more: ``url = BASE + url``."""
+        is_own = self.function is not None and node.type in _NAMES and self.tr.scope_of(m, node) is not None
+        return self.tr.requests.ways(self.read, m, node) if not is_own else None
 
     def said(self, text: str) -> Said:
         """A text as it is noted."""
@@ -360,7 +391,7 @@ class _Reader:
     def given(self, call: SyntaxNode, m: Module | None = None, steps: int = 0) -> Given:
         """What a call gives, place by place."""
         m = m or self.walker.m
-        read = partial(self.tr.requests.text, m, steps=steps, beyond=self.beyond)
+        read = partial(self.text, m, steps=steps)
         arguments, found = call.child_by_field_name("arguments"), self._on(m, call)
         for i, argument in enumerate(a for a in (arguments.named_children if arguments is not None else ()) if a.type != "comment"):
             if argument.type == "spread_element":
@@ -373,7 +404,8 @@ class _Reader:
             for part in [p for p in held[1].named_children if p.type != "comment"][:_MOST_KEYS]:
                 key, value = _key_and_value(part)
                 if value is not None:
-                    text = self.tr.requests.text(held[0], value, steps=steps, beyond=self.beyond)
+                    ways = self.tr.requests.ways_of_key(self.read, held, key) if key != "*" else None
+                    text = self._one_of(ways, steps) if ways is not None else self.text(held[0], value, steps=steps)
                     before = texts.pop(key, None)  # the last one counts, but of two objects that are spread each can have a key
                     texts[key] = text if before is None or key != "*" else ANY
             for key in self._set_later(m, argument):
@@ -435,7 +467,7 @@ class _Reader:
         is_added, right = given
         if right is None:
             return _Value(ANY)
-        text, declared = self.tr.requests.text(m, right, steps=steps + 1, beyond=self.beyond), self.tr.requests.declared
+        text, declared = self.text(m, right, steps=steps + 1), self.tr.requests.declared
         counts = is_number(m, right, declared)
         if not is_added:
             return _Value(text, counts)
@@ -451,8 +483,10 @@ class _Reader:
         """What the reader of texts cannot read."""
         if len(self._parts) > _MOST_PARTS:
             return ANY
-        read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=self.beyond)
+        read = partial(self.text, m, steps=steps + 1)
         t = node.type
+        if t in (*_NAMES, "member_expression") and (ways := self._ways(m, node)) is not None:
+            return self._one_of(ways, steps + 1)
         if t in _NAMES:
             return self._hole(m, node, steps)
         if t == "member_expression":
@@ -468,6 +502,10 @@ class _Reader:
         if t == "new_expression":
             return self._url(m, node, steps)
         return self._result(m, node, steps) if t == "call_expression" else ANY
+
+    def _one_of(self, ways: list[tuple[Module, SyntaxNode] | None], steps: int) -> str:
+        texts = [self.text(*way, steps=steps) if way is not None else ANY for way in ways]
+        return texts[0] if len(texts) == 1 else self._part("either", *map(self.said, texts))
 
     def _part(self, kind: str, *more: Said) -> str:
         self._parts.append([kind, *more])
@@ -501,7 +539,7 @@ class _Reader:
     def _first(self, m: Module, name: SyntaxNode, steps: int, key: str) -> _Value | None:
         """What a parameter or a variable is at the beginning; None for one that gets no value there, ``let url``."""
         found = self._place(m, name)
-        read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=self.beyond)
+        read = partial(self.text, m, steps=steps + 1)
         if found is None:
             scope = self.tr.scope_of(m, name) if not key else None
             block = self.sends.block(m, scope) if scope is not None else _Block()
@@ -557,7 +595,7 @@ class _Reader:
             return self._field(m, node, name)
         if of.type in _NAMES and (hole := self._hole(m, of, steps, name)) != ANY:
             return hole
-        return self.tr.requests.text(m, of, steps=steps + 1, beyond=self.beyond) if name == "href" else ANY
+        return self.text(m, of, steps=steps + 1) if name == "href" else ANY
 
     def _field(self, m: Module, node: SyntaxNode, name: str) -> str:
         """``this.base``: what the class that the object is of gives it (:meth:`Sends._field_of`)."""
@@ -570,9 +608,7 @@ class _Reader:
         """``method ?? "GET"`` and ``options.method || "GET"``."""
         if not any(c.type in ("??", "||") for c in node.children):
             return ANY
-        left, right = (
-            self.tr.requests.text(m, node.child_by_field_name(side), steps=steps + 1, beyond=self.beyond) for side in ("left", "right")
-        )
+        left, right = (self.text(m, node.child_by_field_name(side), steps=steps + 1) for side in ("left", "right"))
         alone = _PART.fullmatch(left)
         part = self._parts[int(alone[1])] if alone is not None else []
         return self._part("hole", part[1], self.said(right), self.said(right)) if part and part[0] == "hole" and len(part) == 2 else left
@@ -593,7 +629,7 @@ class _Reader:
             return self._part("result", _plain(node.id), *self.given(call, m, steps + 1)) if node.kind in _SYMBOLS else ANY
         if fn.type != "member_expression":
             return ANY
-        text = self.tr.requests.text(m, fn.child_by_field_name("object"), steps=steps + 1, beyond=self.beyond)
+        text = self.text(m, fn.child_by_field_name("object"), steps=steps + 1)
         return text if _text(fn.child_by_field_name("property")) in _SAME_TEXT else self._changed(text)
 
     def _url(self, m: Module, node: SyntaxNode, steps: int) -> str:
@@ -603,7 +639,7 @@ class _Reader:
         given = [a for a in arguments.named_children if a.type != "comment"] if arguments is not None else []
         if made is None or _text(made) != "URL" or not self.tr.is_builtin(m, made) or not given:
             return ANY
-        read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=self.beyond)
+        read = partial(self.text, m, steps=steps + 1)
         return self._part("resolved", *(self.said(read(a)) for a in given[:2]))
 
 

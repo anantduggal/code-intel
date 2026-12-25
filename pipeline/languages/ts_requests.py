@@ -12,10 +12,9 @@ import functools
 import weakref
 from collections import defaultdict
 from collections.abc import Callable, Collection, Container, Iterator, Mapping
-from functools import partial
 from typing import TYPE_CHECKING, Protocol, overload
 
-from code_intel.constants import INSIDE, OBJECTS_READ, SET_BASES, UNLISTED_CLIENTS, UNREAD_REQUESTS, EdgeType, NodeKind
+from code_intel.constants import INSIDE, OBJECTS_READ, SENDS, SET_BASES, UNLISTED_CLIENTS, UNREAD_REQUESTS, EdgeType, NodeKind
 from pipeline.api_client_mapper import ADDRESS_STARTS, Address, Request, joined, may_be_address
 from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
@@ -39,12 +38,13 @@ _MOST_TRIED = 200  # of the ways to put one together
 _FRONTEND = "frontend/"
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
 Beyond = Callable[["Module", "Node", int], str]
+Written = dict[str, list[str]]  # ``api.ts:API`` that an address is read from -> the files that write into it
 
 
 class Reader(Protocol):
     """Reads what a function is given (pipeline/languages/ts_sends.py)."""
 
-    def beyond(self, m: Module, node: Node, steps: int) -> str: ...
+    def text(self, m: Module, node: Node | None) -> str: ...
 
     def of_key(self, m: Module, node: Node, name: str) -> str:
         """The text of a key of the object that a value is."""
@@ -88,9 +88,7 @@ class Requests:
         self._foreign: dict[tuple[str, str], bool] = {}  # (file, specifier) -> whether it means a package
         self._constants: dict[tuple[str, int, int], dict[str, Node]] = {}  # a block -> what each ``const`` in it is given
         self._counted: dict[tuple[str, str], bool] = {}  # (file, name at its top) -> whether something counts it on
-        self.objects: dict[
-            str, dict[str, list[str]]
-        ] = {}  # file -> ``api.ts:API`` that an address of it is read from -> who writes into it
+        self.objects: dict[str, Written] = {}  # file -> what the addresses of its own requests are read from
         self.names = _NamesOfTheTracer(self)
         self.changes = Changes(self.names)
         self._unsure: set[str] = set()  # of the call that is read now: "address", "method", where an object that says it may change
@@ -122,8 +120,8 @@ class Requests:
             texts = self.texts(walker.m, arguments[1])
             self._note(walker, call, opened, texts)
             if opened == "ANY" or any(ANY in text for text in texts):
-                method, address = (partial(self.text, walker.m, given) for given in arguments[:2])
-                self.tr.sends.request(walker, call, lambda r: (method(beyond=r.beyond), address(beyond=r.beyond)), (), self._unsure)
+                method, address = arguments[:2]
+                self.tr.sends.request(walker, call, lambda r: (r.text(walker.m, method), r.text(walker.m, address)), (), self._unsure)
             return
         # Most calls end at these two questions. Where a function comes from, and what a variable holds, take far longer to find out.
         package = self._begins_with(walker, _unwrap(walker.callee(call)))
@@ -162,9 +160,7 @@ class Requests:
         self._note(walker, call, verb, [text if text.startswith(_WHOLE) else joined(base[0], text, base[1]) for text in texts], clients)
 
         def read(reader: Reader) -> tuple[str, str]:
-            given = (
-                self.text(walker.m, address, beyond=reader.beyond) if address is not None else self._spread(walker.m, first, "url", reader)
-            )
+            given = reader.text(walker.m, address) if address is not None else self._spread(walker.m, first, "url", reader)
             return method or self._method_text(walker.m, options, reader), joined(base[0], given, base[1])
 
         if any(ANY in text for text in texts) or verb == "ANY":  # a function around it may be given the rest
@@ -223,7 +219,7 @@ class Requests:
             texts = self.texts(walker.m, arguments[0])
             self._note(walker, node, "GET", texts)
             if any(ANY in text for text in texts):
-                self.tr.sends.request(walker, node, lambda r: ("GET", self.text(walker.m, arguments[0], beyond=r.beyond)), (), self._unsure)
+                self.tr.sends.request(walker, node, lambda r: ("GET", r.text(walker.m, arguments[0])), (), self._unsure)
 
     def _note(self, walker: _Walker, call: Node, method: str, texts: list[str], settable: tuple[str, ...] = ()) -> None:
         """A request for each address that it may have."""
@@ -303,12 +299,13 @@ class Requests:
         """Each text that an expression may give when the request is sent: with ``API.orders = "/api/v2/orders"`` somewhere that one as well as the
         one that ``API`` is declared with, and with ``if (old) url = "/v1"`` what ``url`` was before it, too."""
         found: dict[str, None] = {}
+        read: Written = {}
         todo: list[dict[int, int]] = [{}]  # which of its values each name or member of the expression has
         for chosen in todo:
             open_one: list[tuple[int, int]] = []
 
             def declared(at: Module, name: Node, chosen: dict[int, int] = chosen, open_one: list[tuple[int, int]] = open_one):
-                ways = self._ways(m, at, name)
+                ways = self.ways(read, at, name)
                 if ways is None:
                     return self.declared(at, name)
                 if name.id not in chosen and len(ways) > 1:
@@ -322,21 +319,17 @@ class Requests:
                 found[text] = None
             if len(found) == _MOST_WAYS or len(todo) > _MOST_TRIED:
                 break
+        if read:
+            self.objects.setdefault(m.path, {}).update(read)
         return [*found] or [ANY]
 
-    def _ways(self, asking: Module, m: Module, node: Node) -> list[tuple[Module, Node] | None] | None:
+    def ways(self, read: Written, m: Module, node: Node) -> list[tuple[Module, Node] | None] | None:
         """(module, expression) of each value that a variable or a key may have where it is read, None for one that cannot be read; and None in place of
-        the list for what has one value, or none that is known. The file that is *asking* notes the object."""
+        the list for what has one value, or none that is known. The object of the key comes into *read*."""
         if node.type == "member_expression":
             held = self.declared(m, _unwrap(node.child_by_field_name("object")))
-            if held is None or held[1].type != "object":
-                return None
-            if (of := self.names.name_of(*held)) is not None:
-                self.objects.setdefault(asking.path, {})[of] = [_plain(path) for path in self.changes.writers(*held)]
-            name = _text(node.child_by_field_name("property"))
-            own, given = member(held[1], name), self.changes.given(*held, name)
-            ways = [*([(held[0], own)] if own is not None else []), *((at, value) if value is not None else None for at, value in given)]
-            return self._any_number(ways) if given else None
+            is_object = held is not None and held[1].type == "object"
+            return self.ways_of_key(read, held, _text(node.child_by_field_name("property"))) if held is not None and is_object else None
         at, name, scope = m, _text(node), self.tr.scope_of(m, node)
         if scope is None:
             bound = self.tr.bind_module_name(m, name)
@@ -353,6 +346,14 @@ class Requests:
             if held.how != "nothing"
         ]
         return self._any_number(ways) if any(ways) else None
+
+    def ways_of_key(self, read: Written, held: tuple[Module, Node], key: str) -> list[tuple[Module, Node] | None] | None:
+        """The same for a key of an object literal."""
+        if (of := self.names.name_of(*held)) is not None:
+            read[of] = [_plain(path) for path in self.changes.writers(*held)]
+        own, given = member(held[1], key), self.changes.given(*held, key)
+        ways = [*([(held[0], own)] if own is not None else []), *((at, value) if value is not None else None for at, value in given)]
+        return self._any_number(ways) if given else None
 
     def _any_number(self, ways: list[tuple[Module, Node] | None]) -> list[tuple[Module, Node] | None]:
         """Of several values a number is counted on, ``i++``: which one it is nobody can say."""
@@ -392,9 +393,7 @@ class Requests:
             return reader.of_key(m, _unwrap(options), "method")
         given = self.option(*held, "method")
         text = self._spread(*held, "method", reader) if may_have(held[1], "method") else ""
-        return reader.with_later(
-            m, _unwrap(options), "method", self.text(held[0], given, beyond=reader.beyond) if given is not None else text
-        )
+        return reader.with_later(m, _unwrap(options), "method", reader.text(held[0], given) if given is not None else text)
 
     def object_of(self, m: Module, value: Node | None) -> tuple[Module, Node] | None:
         """(module, object literal) that a value is, written in its place or held by a constant."""
@@ -642,10 +641,14 @@ class _NamesOfTheTracer:
         value = _unwrap(m.variables.get(constant, (None, None))[1]) if m is not None else None
         return (m, value) if m is not None and value is not None and value.type == "object" else None
 
-    def noted(self, path: str) -> dict[str, list[str]]:
-        """``Requests.objects`` of a file, from the build before."""
+    def noted(self, path: str) -> Written:
+        """What the addresses that a file says are read from, in the build before: those of its requests, and what it gives to functions that send."""
         node = next((node for node in self.tr.nodes_by_file[path] if node.kind == NodeKind.FILE), None)
-        return ((node.metadata or {}).get(OBJECTS_READ) if node is not None else None) or {}
+        notes = (node.metadata or {}) if node is not None else {}
+        found: Written = dict(notes.get(OBJECTS_READ) or {})
+        for read in notes.get(SENDS, {}).get("read", {}).values():
+            found |= read
+        return found
 
 
 def _plain(path: str) -> str:

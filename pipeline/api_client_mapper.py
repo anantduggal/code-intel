@@ -212,9 +212,11 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
     servers = _Servers(graph)
     paths = {route.id: route.parts for route in _endpoints(graph.iter_nodes())}
     own = own_requests(graph, servers.leads)
+    changed = set[str]()
     for request in own.found:
         if may_be_address(request.way.address):
-            graph.add_node(_own_node(request))
+            graph.add_node(node := _own_node(request))
+            changed |= {node.id} if request.changed or "address" in request.sent["unsure"] else set()
     calls = [n for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and "host" not in (n.metadata or {})]
     if not calls:
         return 0
@@ -233,7 +235,7 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
         # ``fetch(`/api/${path}`)`` in a function whose callers say the path: each of them is a request, and this is none by itself
         is_passed_on = THROUGH not in call and (node.file_path, node.start_line, int(node.id.rpartition(":")[2])) in own.passed_on
         found = servers.answer(node.file_path, call, address) if address.host is None and not is_passed_on else []
-        if THROUGH in call and "address" in call.get("unsure", ()) and len({paths[endpoint] for endpoint, *_ in found}) > 1:
+        if node.id in changed and len({paths[endpoint] for endpoint, *_ in found}) > 1:
             found = []  # a function of the project does something unknown to the address
         node.metadata = {**call, "matched": bool(found)} if address.host is None else call
         for endpoint, sure, handlers in found:

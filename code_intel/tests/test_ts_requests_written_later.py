@@ -66,10 +66,67 @@ def test_a_variable_that_is_given_another_value(tmp_path: Path, code: str, reach
     assert _asked(build_graph(tmp_path, {**PACKAGE, "ask.ts": ask})) == reached
 
 
-def test_an_edit_of_the_file_that_writes(tmp_path: Path) -> None:
+SEND = "export async function get(url) { return fetch(url) }\nexport const send = (options) => fetch(options.url)\n"
+THROUGH = FROM + "import { get, send } from './send'\n"
+ALL = "export const API = { orders: '/api/orders', base: '/api', options: { url: '/api/orders' } }\n"
+
+
+@pytest.mark.parametrize(
+    ("ask", "late", "reached"),
+    [
+        ("export const ask = () => get(API.orders)", "", ONE),
+        ("export const ask = () => get(API.orders)", "API.orders = '/api/v2/orders'", BOTH),
+        ("export const ask = () => send({ url: API.orders })", "API.orders = '/api/v2/orders'", BOTH),
+        ("export const ask = () => send(API.options)", "API.options.url = '/api/v2/orders'", BOTH),
+        ("export const ask = () => get(`${API.base}/orders`)", "API.base = '/api/v2'", BOTH),
+        ("export const ask = () => get(API.orders)", "API.orders = process.env.ORDERS", {OLD: 0.6}),
+        # a variable: what it holds where it is handed on
+        ("export function ask(n) {\n  let url = '/api/orders'\n  if (n) url = '/api/v2/orders'\n  return get(url)\n}", "", BOTH),
+        ("export function ask(n) {\n  let url = '/api/orders'\n  url = '/api/v2/orders'\n  return get(url)\n}", "", {NEW: 0.95}),
+        ("let url = '/api/orders'\nexport const next = () => { url = '/api/v2/orders' }\nexport const ask = () => get(url)", "", BOTH),
+        # a key that the same function writes
+        ("export function ask(n) {\n  const o = { v: 'orders' }\n  if (n) o.v = 'v2/orders'\n  return get(`/api/${o.v}`)\n}", "", BOTH),
+        # what the function itself adds, what one gives back, and what a class holds
+        ("const own = (path) => fetch(API.base + path)\nexport const ask = () => own('/orders')", "API.base = '/api/v2'", BOTH),
+        ("const urlOf = () => API.orders\nexport const ask = () => get(urlOf())", "API.orders = '/api/v2/orders'", BOTH),
+        (
+            "class Client {\n  base = API.base\n  get(path) { return fetch(this.base + path) }\n}\nexport const ask = () => new Client().get('/orders')",
+            "API.base = '/api/v2'",
+            BOTH,
+        ),
+    ],
+)
+def test_an_address_that_goes_through_a_function_of_the_project(tmp_path: Path, ask: str, late: str, reached: dict[str, float]) -> None:
+    files = {"api.ts": ALL, "send.ts": SEND, "ask.ts": f"{THROUGH}{ask}\n", "late.ts": f"{FROM}export function later() {{ {late} }}\n"}
+    assert _asked(build_graph(tmp_path, {**PACKAGE, **files})) == reached
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        "let v = args[0]\nif (args[1]) v = 'v' + v\nget(`/api/x/${v}/y`)",
+        "const o = { p: args[0] }\nif (args[1]) o.p = 'v' + o.p\nget(`/api/x/${o.p}/y`)",
+        "export function ask(p) {\n  if (args[1]) p = 'v' + p\n  return get(`/api/x/${p}/y`)\n}\nask(args[0])",
+    ],
+)
+def test_an_address_that_can_lead_to_several_routes_stays_beside_one_that_leads_to_one(tmp_path: Path, ask: str) -> None:
+    """``/api/x/${v}/y`` can ask each of them, ``/api/x/v${v}/y`` the last one alone."""
+    routes = "".join(f"app.get('/api/x/{one}/y', (q, r) => r.json(1))\n" for one in ("latest", "v1"))
+    server = f"import express from 'express'\nconst app = express()\n{routes}app.listen(1)\n"
+    files = {"server.ts": server, "send.ts": SEND, "ask.ts": f"import {{ get }} from './send'\nconst args = process.argv.slice(2)\n{ask}\n"}
+    assert _asked(build_graph(tmp_path, {"package.json": '{"name": "a", "dependencies": {"express": "4"}}', **files})) == {
+        "endpoint:GET:/api/x/latest/y": 0.6,
+        "endpoint:GET:/api/x/v1/y": 0.6,
+    }
+
+
+@pytest.mark.parametrize(
+    "ask", [ASK, "import { get } from './send'\nconst urlOf = () => API.orders\nexport const ask = () => get(urlOf())\n"]
+)
+def test_an_edit_of_the_file_that_writes(tmp_path: Path, ask: str) -> None:
     """It comes, writes another address, writes none, and goes; the file that asks stays as it is, and does not import it."""
     repo, db = Repo(tmp_path / "repo"), tmp_path / "graph.db"
-    for path, text in {**PACKAGE, "api.ts": API, "ask.ts": FROM + ASK, "main.ts": FROM + "console.log(API.v1)\n"}.items():
+    for path, text in {**PACKAGE, "api.ts": API, "send.ts": SEND, "ask.ts": FROM + ask, "main.ts": FROM + "console.log(API.v1)\n"}.items():
         repo.write(path, text)
     repo.commit("shop")
     build(repo.path, db, incremental=False)
