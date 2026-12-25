@@ -229,3 +229,26 @@ def test_a_callback_that_gives_a_type_parameter_is_read_with_what_the_call_says(
     use = f"export async function use(any: any) {{ {call}{'' if '.go()' in code else '.go()'} }}"
     links = [e for e in build_graph(tmp_path, {"a.ts": f"{classes}{code}\n{use}\n"}).iter_edges() if e.type == EdgeType.CALLS]
     assert {e.target_id.split(":")[1]: e.confidence for e in links if e.target_id.split(":")[1].endswith(".go")} == called
+
+
+@pytest.mark.parametrize(
+    ("made", "call", "called"),
+    [
+        ("function mk<T extends Sub | Two>(e: T): typeof e { return e }", "mk(new Sub())", {"Sub.go": 0.8}),
+        ("function mk<T extends Sub | Two>(e: T): typeof e & { x: 1 } { return e as any }", "mk(new Sub())", {"Sub.go": 0.8}),
+        ("function mk<T extends Sub | Two>(e: T): T & { x: 1 } { return e as any }", "mk(new Sub())", {"Sub.go": 0.8}),
+        ("const mk = <T extends Sub | Two>(e: T): typeof e & { get(): typeof e } => null as any", "mk(new Sub()).get()", {"Sub.go": 0.8}),
+        ("function mk<T extends Sub | Two>(e: T): typeof e { return e }", "mk(any)", {"Sub.go": 0.6, "Two.go": 0.6}),
+        ("const e = new Two()\nfunction mk(e: Sub): typeof e { return e }", "mk(any)", {"Sub.go": 0.8}),
+        ("const e = new Two()\nfunction mk(x: Sub): typeof e { return e }", "mk(any)", {"Two.go": 0.8}),
+        ("function mk(a: Sub, b: typeof a): typeof b { return b }", "mk(any, any)", {"Sub.go": 0.8}),
+        ("function mk(a: typeof b, b: typeof a): typeof a { return a }", "mk(any, any)", {}),  # each needs the other
+    ],
+)
+def test_a_result_that_is_written_as_the_type_of_a_parameter(tmp_path: Path, made: str, call: str, called: dict[str, float]) -> None:
+    classes = "class Sub { s = 1; go() {} }\nclass Two { t = 1; go() {} }\n"
+    code = f"{classes}{made}\nexport function use(any: any) {{ {call}.go() }}\n"
+    links = [
+        e for e in build_graph(tmp_path, {"a.ts": code}).iter_edges() if e.type == EdgeType.CALLS and e.source_id.endswith(":use:Function")
+    ]
+    assert {e.target_id.split(":")[1]: e.confidence for e in links if e.target_id.split(":")[1].endswith(".go")} == called

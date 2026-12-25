@@ -1426,7 +1426,7 @@ class TsCallTracer:
             if (is_out := self.leaves_out(c.module, part, name)) is True:
                 continue
             ways: list[list[ClassInfo]] | None = []
-            for ty in _options(self.ty_from_annotation(c.module, part)):  # several for the ends of a conditional type
+            for ty in _options(self.ty_inside(c, c.module, part)):  # several for the ends of a conditional type
                 more = self._ways(ty[1], name, seen, known) if ty[0] == "class" else [] if known else None
                 if more is None:
                     return None
@@ -2364,6 +2364,8 @@ class _Ends:
             return [next((c for c in node.named_children if c.type != "comment"), None)]
         if node.type == "union_type":
             return [c for c in node.named_children if c.type != "comment"]
+        if node.type == "type_query" and (written := _queried_parameter(node)) is not None:
+            return [written]
         if node.type in ("literal_type", "predefined_type") and _text(node) in _NO_VALUE:
             return []
         if node.type == "generic_type":
@@ -2965,15 +2967,32 @@ def _asks_for_no_more(function: Any, asked: Any) -> bool | None:
     return False if any(p.child_by_field_name("type") is not None for p in needed) else None
 
 
+def _queried_parameter(query: Any) -> Any:
+    """What is written on the parameter that ``typeof x`` names in the signature which has that parameter, ``(x: T): typeof x``: whoever calls it
+    says what T is. None for any other name."""
+    name, inner, node = next(iter(query.named_children), None), query, query.parent
+    if name is None or name.type != "identifier":
+        return None
+    while node is not None and node.child_by_field_name("body") != inner:
+        for parameter in _parameters(node) if node.type in _CALLED else ():
+            if parameter.type in ("required_parameter", "optional_parameter") and _text(parameter.child_by_field_name("pattern")) == _text(name):
+                return parameter.child_by_field_name("type")
+        inner, node = node, node.parent
+    return None
+
+
 @lru_cache(maxsize=_MAX_KEPT)
 def _type_parameters_in(ann: Any) -> dict[str, tuple[Any, bool]]:
     """The type parameters that a type names, each with whether it stands inside an object or function type there."""
     found: dict[str, tuple[Any, bool]] = {}
-    todo = [(ann, False)] if ann is not None else []
+    todo, queried = [(ann, False)] if ann is not None else [], set[int]()
     while todo:
         node, inside = todo.pop()
         if node.type == "type_identifier" and (parameter := _type_parameter(node)) is not None:
             found[_text(node)] = parameter, inside or found.get(_text(node), (None, False))[1]
+        if node.type == "type_query" and (written := _queried_parameter(node)) is not None and written.id not in queried:
+            queried.add(written.id)  # ``(a: typeof b, b: typeof a)``
+            todo.append((written, inside))
         todo += [(c, inside or node.type in ("object_type", "function_type")) for c in node.named_children]
     return found
 
