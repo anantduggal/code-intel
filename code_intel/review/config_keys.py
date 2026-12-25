@@ -3,14 +3,11 @@
 A key's readers and definitions are spread over code, settings classes, config files (YAML, TOML, INI, JSON), env
 examples, Dockerfiles and docs, and a call graph links none of them. When a changed line reads a key (``os.environ``,
 ``getenv``, ``settings.X``, ``config["x"]``, ``….get("x", default)``), this lists every other place in the head tree
-where the key appears, with the default or value each one gives, and says which of three things the change does:
+where the key appears, with the default or value each one gives. That is information, and no claim: a receiver is known by its name.
 
-- **renamed**: the change stops reading one key and reads another on the same line, while the old key is still set,
-  read or documented elsewhere;
-- **default drift**: the changed line's default differs from a default given for the same key elsewhere in code;
-- **dropped**: no code reads the key any more, but a config file, an env example or a doc still sets or names it.
-
-A plain new read is listed too, as information: what defines the key, and with which default. Keys are matched
+One thing is claimed: a key that a config file, an example or a doc still names, and that no code reads any more. The patterns below know a few
+ways to read one, so they prove nothing about all code. The word does: it stands in no code of the project, of any language, but where a settings
+class defines it. A test keeps no key alive, and is none that lost one. Keys are matched
 case-insensitively (``API_TIMEOUT`` in an env file is ``api_timeout`` on a settings class); a key that shows up in
 more than ``GENERIC_SHARE`` of the repository's files is too common a word to say anything and is left out.
 """
@@ -22,7 +19,9 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
+from code_intel.review.checks import is_test_path
 from code_intel.review.model import Evidence, Finding
+from code_intel.review.word_search import lines_matching
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -51,7 +50,7 @@ _NOT_KEYS = {"get", "setdefault", "pop", "items", "keys", "values", "update", "c
 
 # where a key is defined or set, by file type: (kind, pattern with {k} for the escaped key; a "value" group if any)
 _SETS = {
-    "yaml": r"^\s*-?\s*['\"]?{k}['\"]?\s*:\s*(?P<value>.*)$",
+    "yaml": r"^\s*-?\s*['\"]?{k}['\"]?\s*[:=]\s*(?P<value>.*)$",  # ``- KEY=1``: a list of variables, as docker compose has them
     "toml": r"^\s*['\"]?{k}['\"]?\s*[=:]\s*(?P<value>.*)$",
     "json": r"['\"]{k}['\"]\s*:\s*(?P<value>[^,}}\n]*)",
     "env": r"^\s*(?:export\s+)?{k}\s*=\s*(?P<value>.*)$",
@@ -247,36 +246,84 @@ class _Use:
 
 
 def check_config_keys(ctx: Context) -> list[Finding]:
-    """For each configuration key a changed line reads: where else the key is read, defined, set or documented, and
-    whether the change renamed it, dropped its last reader, or gave it a default that disagrees with another."""
+    """For each configuration key a changed line reads: where else the key is read, defined, set or documented; and each key that lost its last
+    reader, while something still names it."""
     added, removed = _uses(ctx.head, ctx.added_by_file), _uses(ctx.base, ctx.removed_by_file)
     sites = _common_words_out(find_sites(ctx.head, {u.use.key for u in added + removed}), len(ctx.head.files))
     added, removed = _configured(added, sites), _configured(removed, sites)
-    renames = _renames(removed, added)
-    out = [_renamed(ctx, old, new, sites[old.use.key]) for old, new in renames if sites.get(old.use.key)]
-    return out + _dropped_keys(ctx, removed, added, renames, sites) + _new_reads(ctx, removed, added, renames, sites)
+    return _dropped_keys(ctx, removed, sites) + _new_reads(ctx, removed, added, sites)
 
 
-def _dropped_keys(
-    ctx: Context, removed: list[_Use], added: list[_Use], renames: list[tuple[_Use, _Use]], sites: dict[str, list[Site]]
-) -> list[Finding]:
-    """A key the change stops reading that no code reads any more, while a config file, an example or a doc names it."""
-    skip = {u.use.key for u in added} | {old.use.key for old, _ in renames}
-    out: list[Finding] = []
+def _dropped_keys(ctx: Context, removed: list[_Use], sites: dict[str, list[Site]]) -> list[Finding]:
+    """A key that a line of code read and that no code has any more, while a config file, an example or a doc still names it."""
+    lost: dict[str, tuple[_Use, list[Site]]] = {}
     for old in removed:
-        still = sites.get(old.use.key, [])
-        if old.use.key in skip or not still or any(s.role == "read" for s in still):
-            continue
-        skip.add(old.use.key)  # one finding per key
-        out.append(_dropped(ctx, old, still))
-    return out
+        word = _word(old.use, sites)
+        named = [
+            s
+            for s in sites.get(old.use.key, [])
+            if s.role in ("set", "documented") and not is_test_path(s.path) and word.search(ctx.head.line(s.path, s.line))
+        ]
+        if named and old.use.key not in lost and not is_test_path(old.path):
+            lost[old.use.key] = old, named
+    left = _in_code(ctx.head, [old.use for old, _ in lost.values()], sites)
+    return [_dropped(ctx, old, named) for key, (old, named) in lost.items() if key not in left]
 
 
-def _new_reads(
-    ctx: Context, removed: list[_Use], added: list[_Use], renames: list[tuple[_Use, _Use]], sites: dict[str, list[Site]]
-) -> list[Finding]:
-    """A key a changed line reads anew, or with another default: where else it lives, and a default drift if any."""
-    skip = {new.use.key for _, new in renames}
+def _in_code(snap: Snapshot, uses: list[KeyUse], sites: dict[str, list[Site]]) -> set[str]:
+    """Which of these keys stand as a word in code, tests left out: in every file that is no configuration and no prose, whatever its language,
+    but where a settings class defines the key. In a configuration file ``$KEY`` reads one. So does code that puts the names of its variables
+    together from a word that they begin with, or hands it to a library that does (:func:`_begins`)."""
+    words = {}
+    for use in uses:
+        defined = {(s.path, s.line) for s in sites.get(use.key, []) if s.role == "defined"}
+        words[use.key] = _word(use, sites), _begins(use), defined
+    if not words or snap.repo is None:
+        return set(words)
+    found = set()
+    parts = {part for use in uses for part in _beginnings(use)}
+    asked = {*(use.key for use in uses), *(written for part in parts for written in (f"{part}_", f'"{part}"', f"'{part}'"))}
+    for path, line, text in lines_matching(
+        snap.repo, snap.sha, ["-w", "-i", "-F", *(part for word in sorted(asked) for part in ("-e", word))]
+    ):
+        is_code = snap.is_python(path) or file_type(path) is None
+        for key, (word, begins, defined) in words.items():
+            if key not in found and (path, line) not in defined and not is_test_path(path):
+                if (word.search(text) or begins.search(text)) if is_code else _is_read_there(text, key):
+                    found.add(key)
+    return found
+
+
+def _word(use: KeyUse, sites: dict[str, list[Site]]) -> re.Pattern[str]:
+    """The key as a word of its own. A variable of the environment has its letters as they are, unless a settings class has a field for it: that
+    one is written in small letters, too."""
+    any_case = re.IGNORECASE if use.kind != "env" or any(s.role == "defined" for s in sites.get(use.key, [])) else 0
+    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(use.key)}(?![A-Za-z0-9_])", any_case)
+
+
+def _begins(use: KeyUse) -> re.Pattern[str]:
+    """A word that the key begins with, in any letters: ``os.environ[f"SHOP_{name}"]``, ``env_prefix="shop_"``. Without its last sign it can be
+    any other word, and is one of these only where it is handed over as a prefix: ``auto_envvar_prefix="SHOP"``."""
+    parts = "|".join(map(re.escape, _beginnings(use)))
+    if not parts:
+        return re.compile(r"(?!)")
+    return re.compile(rf"(?<![A-Za-z0-9_])(?:{parts})_(?![A-Za-z0-9_])|prefix\w*['\"]?\s*[:=(]\s*(['\"])(?:{parts})\1", re.IGNORECASE)
+
+
+def _beginnings(use: KeyUse) -> list[str]:
+    """What a key can be put together from: ``SHOP`` and ``SHOP_API`` of ``SHOP_API_TIMEOUT``."""
+    return [use.key[: m.start()] for m in re.finditer("_", use.key.rstrip("_")) if m.start()]
+
+
+def _is_read_there(text: str, key: str) -> bool:
+    """Whether a line of a configuration file reads the key, ``run: serve --port ${PORT}``, and does not only hand it on: ``PORT: ${PORT:-80}``."""
+    sets_it = re.match(rf"\s*-?\s*['\"]?{re.escape(key)}['\"]?\s*[:=]", text) is not None
+    return not sets_it and re.search(rf"\$\{{?{re.escape(key)}(?![A-Za-z0-9_])", text) is not None
+
+
+def _new_reads(ctx: Context, removed: list[_Use], added: list[_Use], sites: dict[str, list[Site]]) -> list[Finding]:
+    """A key a changed line reads anew, or with another default: where else it lives."""
+    skip = set[str]()
     before = {(u.path, u.use.key): u.use.default for u in removed}
     out: list[Finding] = []
     for new in added:
@@ -318,41 +365,6 @@ def _common_words_out(sites: dict[str, list[Site]], files: int) -> dict[str, lis
     return {k: v for k, v in sites.items() if len({s.path for s in v}) <= limit}
 
 
-def _renames(removed: list[_Use], added: list[_Use]) -> list[tuple[_Use, _Use]]:
-    """Pairs (old read, new read) in one file whose lines are the same but for the key: the key was renamed. One pair
-    per old key: a key renamed on several lines is one finding."""
-    pairs: list[tuple[_Use, _Use]] = []
-    for old in removed:
-        if any(o.use.key == old.use.key for o, _ in pairs):
-            continue
-        for new in added:
-            if new.path == old.path and new.use.key != old.use.key and _same_but_key(old, new):
-                pairs.append((old, new))
-                break
-    return pairs
-
-
-def _same_but_key(old: _Use, new: _Use) -> bool:
-    swap = re.sub(re.escape(old.use.key), new.use.key, old.text, flags=re.IGNORECASE)
-    return " ".join(swap.split()) == " ".join(new.text.split())
-
-
-def _renamed(ctx: Context, old: _Use, new: _Use, still: list[Site]) -> Finding:
-    a, b = old.use.key, new.use.key
-    return _finding(
-        ctx,
-        new,
-        "warning",
-        0.7,
-        still,
-        title=f"`{a}` is renamed to `{b}` here, but {_where(still)} still use `{a}`",
-        message=f"This line now reads `{b}` instead of `{a}`. Anything that still sets or reads `{a}` "
-        f"({_where(still)}) is ignored or out of step after this change.",
-        suggestion=f"Rename `{a}` there too, or read both for a release.",
-        facts={"renamed_from": a},
-    )
-
-
 def _dropped(ctx: Context, old: _Use, still: list[Site]) -> Finding:
     key = old.use.key
     finding = _finding(
@@ -363,7 +375,7 @@ def _dropped(ctx: Context, old: _Use, still: list[Site]) -> Finding:
         still,
         side="LEFT",
         title=f"No code reads `{key}` any more, but {_where(still)} still set or name it",
-        message=f"The change removes the last read of `{key}`. A deployment that sets it, or a reader of the docs, "
+        message=f"The change removes the last line of code that has `{key}`. A deployment that sets it, or a reader of the docs, "
         f"expects it to do something.",
         suggestion=f"Remove `{key}` from those files too, or keep a reader.",
         facts={"dropped": True},
@@ -377,20 +389,6 @@ _NEW = "<new>"  # the key was not read on a removed line of the same file
 
 def _read(ctx: Context, new: _Use, elsewhere: list[Site], was: str | None) -> Finding | None:
     key, default = new.use.key, new.use.default
-    drift = _drift(default, elsewhere)
-    if drift:
-        return _finding(
-            ctx,
-            new,
-            "warning",
-            0.6,
-            elsewhere,
-            title=f"`{key}` defaults to `{default}` here but to `{drift[0]}` elsewhere",
-            message=f"Two readers of `{key}` disagree on its default: which one applies depends on which code runs "
-            f"first, and the docs or settings may describe the other.",
-            suggestion="Give the key one default, in one place, and read it from there.",
-            facts={"defaults": [default, *drift]},
-        )
     if not elsewhere or (was != _NEW and was == default):
         return None  # nothing else to show for the key, or the line changed and the key and its default did not
     return _finding(
@@ -404,14 +402,6 @@ def _read(ctx: Context, new: _Use, elsewhere: list[Site], was: str | None) -> Fi
         suggestion="",
         facts={"default_before": None if was == _NEW else was},
     )
-
-
-def _drift(default: str | None, elsewhere: list[Site]) -> list[str]:
-    """The defaults other code gives the key that differ from *default*."""
-    if not default:
-        return []
-    others = {s.value for s in elsewhere if s.role in ("read", "defined") and s.value}
-    return sorted(v for v in others if _norm(v) != _norm(default))
 
 
 def _finding(
@@ -470,10 +460,6 @@ def _where(sites: list[Site]) -> str:
     shown = [f"{s.path}:{s.line} ({s.role})" for s in sites[:3]]
     more = f" and {len(sites) - 3} more" if len(sites) > 3 else ""
     return ", ".join(shown) + more if shown else "nothing else"
-
-
-def _norm(value: str) -> str:
-    return value.strip().strip("'\"").lower()
 
 
 def _symbol_at(ctx: Context, path: str, line: int) -> str:
