@@ -410,6 +410,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A server for other machines goes on leaving out what its graph leaves out.** With a change that you hide from git, a server that was
+  started on a graph built with `--exclude` told the excluded files, too, once that graph had been updated three times beside it. Where
+  a graph that was built with options is deleted meanwhile, with such a change or without one, the server says so and gives no answer until
+  it is built again: it answered from a new graph, built without your options.
 - **`code-intel sites` no longer takes another object's attribute for the field.** In `Row(x.a)` a value gets into the field `a` by its
   position, and the `x.a` there was listed as a sure use of it: who renamed the field by that list edited a wrong line. So in TypeScript,
   for `new Row(x.a)` where the constructor makes the field, and in Go, for `Row{x.Host}` where the type of `x` is a library's. That the
