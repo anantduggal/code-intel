@@ -522,8 +522,8 @@ class Frame:
 
     __slots__ = ("caller", "end", "env", "item", "locals", "module", "named_at", "outer", "own", "parent", "parts", "scope", "uses")
 
-    def __init__(self, caller, item, module, scope, uses, locals_, end, parent) -> None:
-        self.caller, self.item, self.module, self.scope = caller, item, module, scope
+    def __init__(self, caller, item: Item | None, module, scope, uses, locals_, end, parent) -> None:
+        self.caller, self.item, self.module, self.scope = caller, item, module, scope  # no item: it stands in no function, `once!(SUM, a.total())`
         self.env: dict[str, Ty | None] = {}
         self.parts: dict[str, tuple[_Part, ...]] = {}  # a name that a pattern gives to a field -> that field: `*name = 1` sets it
         self.uses, self.locals, self.end, self.parent = uses, locals_, end, parent
@@ -736,7 +736,7 @@ class CallTracer:
             caller = spans.get((start, -neg_end)) if spans else None
             if caller is not None and (name == "body" or name == "macro"):
                 w.frame = self.push(caller, -neg_end, w.frame)
-                w.frame.named_at = _first_named(node, w.frame.item.name, src) if name == "macro" else None
+                w.frame.named_at = _first_named(node, w.frame.item.name, src) if name == "macro" and w.frame.item is not None else None
                 self._bind_parameters(node, src, w.frame)
             elif name == "body" and spans is None and w.frame is not None and node.start_byte:  # a function written in a macro's arguments
                 saved: dict = {}
@@ -2358,7 +2358,7 @@ class CallTracer:
                     elif target is not None and target[0] == "item" and target[1].kind == "trait" and not use.glob:
                         found.add(id(target[1]))
             self.in_scope_of[key] = found
-        own = _trait_of(frame.item) if frame.item is not None else None
+        own = _trait_of(frame.item)
         return self.in_scope_of[key] | {id(own)} if own is not None else self.in_scope_of[key]
 
     def _visible_trait(self, trait, frame: Frame) -> bool:
@@ -2396,7 +2396,8 @@ class CallTracer:
             return True
         target = self.res.resolve(method.module, method.trait_path, ns="type")  # `use std::fmt::Debug as D`: its own name
         name = target[1][-1] if target is not None and target[0] == "external" else method.trait_path[-1]
-        return name in _PRELUDE_TRAITS or name == frame.item.trait or any(use.glob or use.path[-1] == name for use in self._uses_in_force(frame))
+        in_its_own_impl = frame.item is not None and name == frame.item.trait
+        return name in _PRELUDE_TRAITS or in_its_own_impl or any(use.glob or use.path[-1] == name for use in self._uses_in_force(frame))
 
     def find_method(self, ty: Ty | None, name: str, depth: int = 0, frame: Frame | None = None, *, by_path: bool = False) -> _Found | None:
         """What ``recv.name()`` runs, or `Type::name` where it is ``by_path``. ``frame``: where the call stands, which says what traits are in
@@ -3378,8 +3379,10 @@ class _Offer(NamedTuple):
         return None if self.method.receiver is None else (*self.method.receiver, *self.of)
 
 
-def _trait_of(method: Item) -> Item | None:
-    """The project's trait that a method is from."""
+def _trait_of(method: Item | None) -> Item | None:
+    """The project's trait that a method is from. What stands in no function is from none."""
+    if method is None:
+        return None
     owner = method.owner_item
     return method.impl_trait or (owner if owner is not None and owner.kind == "trait" else None)
 
