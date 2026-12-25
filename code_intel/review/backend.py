@@ -321,6 +321,8 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         raise RuntimeError(f"claude CLI rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}") from None
     if data.get("is_error"):
         raise RuntimeError(f"claude CLI: {str(data.get('result'))[:300]}")
+    if (why := CUT_OFF.get(str(data.get("stop_reason")))) is not None:
+        raise UnreadAnswer(why)
     return Reply(str(data.get("result", "")), _claude_use(_table(data.get("usage")), model, data.get("total_cost_usd")))
 
 
