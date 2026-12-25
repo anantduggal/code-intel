@@ -246,9 +246,13 @@ def _public_reach(st: _RepoState, graph) -> set[int]:
 
 
 def _named(names: dict[tuple[str | None, str], str], item: Item) -> str | None:
-    """Where an attribute of the crate names this function: `Type::name` for a method, a bare `name` for either."""
-    owner = item.owner_item.name if item.owner_item is not None else None
-    return names.get((owner, item.name)) if owner is not None and (owner, item.name) in names else names.get((None, item.name))
+    """Where an attribute of the crate names this function: `Type::name` for a method, `name` for either, and for a function a path
+    through its module (`parse::port`) or from another one (`super::port`, `crate::port`)."""
+    if item.owner_item is not None:
+        return names.get((item.owner_item.name, item.name)) or names.get((None, item.name))
+    module = item.module.path[-1] if item.module.path else item.module.crate.name
+    before = (None, module, "self", "super", "crate")
+    return next((names[qualifier, item.name] for qualifier in before if (qualifier, item.name) in names), None)
 
 
 @dataclass

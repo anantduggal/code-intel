@@ -44,7 +44,7 @@ from pipeline.languages.rust_fields import (
     name_it_gives,
     names_a_value,
 )
-from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean
+from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
 from pipeline.source import read_source
 
 _QUERY = """
@@ -59,14 +59,10 @@ _QUERY = """
 (const_item) @body
 (static_item) @body
 (macro_definition) @mdef
-(arguments [(identifier) (scoped_identifier)] @ref)
-(array_expression [(identifier) (scoped_identifier)] @ref)
-(tuple_expression [(identifier) (scoped_identifier)] @ref)
-(field_initializer value: [(identifier) (scoped_identifier)] @ref)
-(let_declaration value: [(identifier) (scoped_identifier)] @ref)
-(assignment_expression right: [(identifier) (scoped_identifier)] @ref)
-(return_expression [(identifier) (scoped_identifier)] @ref)
-(reference_expression value: [(identifier) (scoped_identifier)] @ref)
+(_expression/identifier) @ref
+(_expression/scoped_identifier) @ref
+(_expression/generic_function function: [(identifier) (scoped_identifier)] @ref)
+(shorthand_field_initializer (identifier) @ref)
 (struct_expression name: (_) @made)
 (call_expression function: [(identifier) (scoped_identifier) (generic_function)] @made)
 (_expression/identifier) @made
@@ -87,6 +83,8 @@ _TAKES_A_PATTERN = frozenset({"matches", "assert_matches", "debug_assert_matches
 _TAKES_VALUES = frozenset({"assert", "assert_eq", "assert_ne", "dbg", "debug_assert", "debug_assert_eq", "debug_assert_ne", "eprint", "eprintln", "format",
                            "format_args", "panic", "print", "println", "todo", "unimplemented", "unreachable", "vec", "write", "writeln"})
 _FRAGMENT = re.compile(r"\$\w+\s*:\s*(\w+)")
+# "stringify!" "yields an expression of type &'static str which is the stringification of all the tokens" (std documentation): it uses none
+_TOKENS_ONLY = frozenset({"stringify"})
 _WORD = re.compile(rb"[A-Za-z_]\w*")
 _POINTS_ELSEWHERE = re.compile(r"[&*]|(?:\w+::)*(?:Box|Rc|Arc|Cow|RefMut|MutexGuard|RwLockWriteGuard)\s*<")  # what stands behind such a field is not in it
 _MEMBER = re.compile(rb"[\w)\]?]\s*\.\s*(\w+)")
@@ -490,6 +488,8 @@ class CallTracer:
                 self.macros_of_crate[item.module.crate.root][item.name].append(item)
         self.file_of = {id(item): nid.rsplit(":", 2)[0] for nid, item in st.items.items()}
         self.function_impls = self._function_impls()
+        # the names by which a function can be handed on: its own, and those that a `use` gives it
+        self.function_names = {item.name for item in st.items.values() if item.kind in ("fn", "method")} | {u.name for u in st.uses}
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
         self.twins = _twins(st)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
@@ -777,7 +777,9 @@ class CallTracer:
         name = _t(mac, src).rsplit("::", 1)[-1].strip() if mac is not None else ""
         if name in self.table_macros:  # rows like `byte_plus: ("+1b", ..)` are data: re-parsed they read as calls
             return
-        synthetic = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names, self.field_names)
+        if name in _TOKENS_ONLY:
+            return
+        synthetic = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names | self.function_names, self.field_names)
         if synthetic is None:
             return
         self.stats["macro_reparsed"] += 1
@@ -785,12 +787,36 @@ class CallTracer:
         if tree.root_node.has_error and (lists := self._maps_as_lists(src, tt)) is not None:
             synthetic, tree = lists, self.p._grammar.parse(lists)
         self.macro_calls[id(synthetic)] = self.macro_calls.get(id(src), (node.start_byte, None))[0], synthetic
-        outer = self.in_own_form, self.takes_values, self.in_macro
+        outer, own_form = (self.in_own_form, self.takes_values, self.in_macro), tree.root_node.has_error
         self.in_macro = True
-        self.in_own_form = self.in_own_form or tree.root_node.has_error
+        self.in_own_form = self.in_own_form or own_form
         self.takes_values = self._takes_values(mac, src, name, frame)
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
         self.in_own_form, self.takes_values, self.in_macro = outer
+        if own_form and not self.in_own_form:
+            self._paths_in_tokens(tt, src, line0, frame)
+
+    def _paths_in_tokens(self, tt, src: bytes, line0: int, frame: Frame) -> None:
+        """The functions that the tokens of a macro call name, where they are in a form of the macro's own (`route!(GET "/" => index)`): the
+        macro may put any path into an expression. A name behind a dot is a member, one before a colon, "=" or "!" a field, an
+        argument's name or a macro."""
+        stack = [tt]
+        while stack:
+            tokens = stack.pop().children
+            stack.extend(token for token in tokens if token.type == "token_tree")
+            for i, token in enumerate(tokens):
+                if token.type != "identifier" or _t(token, src) not in self.function_names or (i and tokens[i - 1].type == "."):
+                    continue
+                behind = [token.type for token in tokens[i + 1 : i + 3]]
+                goes_on = behind[:1] == ["::"] and behind != ["::", "<"]  # `go::<u8>` is the function with its type
+                if not goes_on and behind[:1] not in ([":"], ["="], ["!"]):
+                    self._use_path(_path_up_to(tokens, i, src), line0 + token.start_point[0], frame)
+
+    def _use_path(self, path: str, line0: int, frame: Frame) -> None:
+        source = b"fn __ci_m(){" + path.encode() + b"}"
+        node = self.p._grammar.parse(source).root_node.descendant_for_byte_range(12, len(source) - 1)
+        if node is not None and node.type in ("identifier", "scoped_identifier"):
+            self.on_ref(node, source, line0, frame, None)
 
     def _takes_values(self, mac, src: bytes, name: str, frame: Frame) -> bool:
         """Whether a macro reads its arguments as expressions: by the fragments of its own rules, else as one of std's."""
@@ -815,8 +841,8 @@ class CallTracer:
             if tree != tt and not (tree.children[0].type == "{" and _begins_an_expression(tree)):
                 continue
             signs = self._signs_of_a_map(tree, text, tt.start_byte)
-            for sign in signs:
-                text[sign.start_byte - tt.start_byte: sign.end_byte - tt.start_byte] = b",".ljust(sign.end_byte - sign.start_byte)
+            for sign, instead in signs:
+                text[sign.start_byte - tt.start_byte: sign.end_byte - tt.start_byte] = instead.ljust(sign.end_byte - sign.start_byte)
             if signs and tree != tt:
                 text[tree.start_byte - tt.start_byte], text[tree.end_byte - 1 - tt.start_byte] = b"[]"
             found = found or bool(signs)
@@ -825,7 +851,8 @@ class CallTracer:
     def _signs_of_a_map(self, tree, text: bytearray, base: int) -> list:
         """The `:` or `=>` of each pair, where a token tree holds nothing but pairs with commas between them; else none. A value ends
         at its first comma where it is a whole expression, else at the one where each `<` and `|` in it is closed again:
-        `parse::<Map<u8, u8>>(x)`, `|a, b| a + b`. So each token is read a few times, however long the map is."""
+        `parse::<Map<u8, u8>>(x)`, `|a, b| a + b`. So each token is read a few times, however long the map is. Beside each sign stands
+        what a list has there; a bare word in front of a `:` is a name and uses nothing (`{size: 1}`), so it is a number there."""
         tokens = [c for c in tree.children[1:-1] if not c.is_extra]
 
         def whole(first: int, end: int) -> bool:
@@ -850,7 +877,9 @@ class CallTracer:
             if sign is None or tokens[sign].type == "," or not whole(at, sign):
                 return []
             end = end_of(sign + 1)
-            signs.append(tokens[sign])
+            signs.append((tokens[sign], b","))
+            if tokens[sign].type == ":" and sign == at + 1 and tokens[at].type == "identifier":
+                signs.append((tokens[at], b"0"))
             at = end + 1
         return signs
 
@@ -890,7 +919,12 @@ class CallTracer:
             frame.env[name] = filled
 
     def on_ref(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
-        """A function named as a value (`.map(Error::regex)`, `.or_else(default_fn)`): used, not called here."""
+        """A function named where an expression stands (`.map(Error::regex)`, `Some(done::<u8>)`, `0 => stop`): used, not called here."""
+        last = node if node.type == "identifier" else node.child_by_field_name("name")
+        if self.in_own_form or last is None or _t(last, src) not in self.function_names:  # `_paths_in_tokens` reads the own forms
+            return
+        if node.parent.type == "assignment_expression" and node.parent.child_by_field_name("left") == node:
+            return  # nobody assigns to a function: a variable, or an argument's name in a macro (`info!(user = 1)`)
         if node.type == "identifier":
             name = _t(node, src)
             item = None if name in frame.env else self.value(name, frame)
@@ -2712,6 +2746,28 @@ def _innermost_first(tt) -> Iterator:
         if child.type == "token_tree":
             yield from _innermost_first(child)
     yield tt
+
+
+def _path_up_to(tokens: list, i: int, src: bytes) -> str:
+    """The path whose last name is the token ``i``, with the types it writes: `W::<A>::go`, `<u16 as Conv>::Out::go`. The arguments of
+    a type get the `::` that an expression wants in front of them (`W<A>::go`, in a macro's `$f:path`)."""
+    path = [_t(tokens[i], src)]
+    k = i - 1  # what stands before the first name of `path`
+    while k > 0 and tokens[k].type == "::":
+        k -= 1
+        if tokens[k].type in (">", ">>"):
+            opening = opening_of(tokens, k)
+            path.insert(0, " ".join(_t(token, src) for token in tokens[opening : k + 1]))
+            k = opening - 1
+            of_a_type = k >= 0 and tokens[k].type in ("::", "identifier") and not any(t.type == "as" for t in tokens[opening:i])
+            if not of_a_type:
+                break  # `<A as Go>::go` begins with it
+            k -= tokens[k].type == "::"
+        if k < 0 or tokens[k].type not in ("identifier", "self", "super", "crate"):
+            break
+        path.insert(0, _t(tokens[k], src))
+        k -= 1
+    return "::".join(path)
 
 
 def _begins_an_expression(tree) -> bool:
