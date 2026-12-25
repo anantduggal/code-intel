@@ -26,11 +26,12 @@ from __future__ import annotations
 import logging
 import re
 import tomllib
+from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Container, Generator, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES, OTHERS_FIT
@@ -74,6 +75,8 @@ _ITEM_TYPES = frozenset({
     "const_item", "static_item", "macro_definition", "mod_item", "impl_item", "foreign_mod_item", "use_declaration",
     "extern_crate_declaration",
 })
+# the word that each of them has (Rust Reference, items)
+_ITEM_WORD = re.compile(rb"\b(?:fn|struct|union|enum|trait|type|const|static|macro_rules|mod|impl|extern|use)\b")
 
 
 # -- crates and modules --------------------------------------------------------------------------------------------
@@ -107,9 +110,9 @@ class Module:
     macro_use: bool = False  # declared `#[macro_use] mod x`: its macros stay visible after the declaration
     public_children: set[str] = field(default_factory=set)  # visibility belongs to the binding, not the file
     child_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)  # of each `mod x` that is not `pub`: the module that sees it
-    within: Module | None = None  # of the items in a function's body: what stands around them (`inside_function`)
+    within: Module | None = None  # of the items in a block of a function: what stands around them (`inside_block`)
     own: dict[str, list[Item]] = field(default_factory=dict)  # those items
-    own_uses: list[Use] = field(default_factory=list)  # the `use`s that hold in the whole body
+    own_uses: list[Use] = field(default_factory=list)  # and the `use`s beside them
     gates: tuple[str, ...] = ()  # the `cfg`s of its declaration and of its file
     doubles: dict[str, list[Module]] = field(default_factory=dict)  # name -> the modules declared under it beside the one in `children`
 
@@ -125,8 +128,8 @@ class Module:
     def real(self) -> Module:
         return self if self.within is None else self.within.real
 
-    def inside_function(self) -> Module:
-        """The module in which a function's own items look up their names: the function's items and `use`s first, then this one. It has no
+    def inside_block(self) -> Module:
+        """The module in which the items of a block in a function look up their names: the block's items and `use`s first, then this one. It has no
         name, so `self`, `super` and `crate` mean here what they mean in this one (Rust Reference, scopes of names: item scopes)."""
         return replace(self, within=self, own=defaultdict(list), own_uses=[])
 
@@ -201,6 +204,8 @@ class Item:
     is_macro: bool = False  # functions of a crate of macros: `#[proc_macro]`, `#[proc_macro_attribute]`, `#[proc_macro_derive(..)]`
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
     block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
+    holds: tuple[int, int] | None = None  # what a function declares: the bytes of the block it stands in, where its name holds
+    behind: int = 0  # and a macro there: only behind its own end (Rust Reference, textual scope)
     inner_attributes: list[tuple[str, int]] = field(default_factory=list)  # types: (attribute, line) of each on a field or a variant
 
 
@@ -400,7 +405,7 @@ class _RepoState:
     bodies: dict[str, list[tuple[str, int, int]]] = field(default_factory=lambda: defaultdict(list))  # path -> callers
     derefs: list[tuple[_Block, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     unsure_methods: dict[str, str] = field(default_factory=dict)  # methods that a call without a link may mean: why (rust_unplaced.py)
-    locals_of: dict[str, dict[str, Item]] = field(default_factory=dict)
+    fn_items: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> what its body declares
     resolver: Resolver | None = None
     assoc_links: list[tuple[_Block, tuple[str, ...] | None, str, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     # workspace methods on types outside it (`impl SinkError for io::Error`): self type's last segment -> name -> items
@@ -1182,6 +1187,12 @@ class Resolver:
         self._of_asker: dict[_Asker, dict[tuple, _Answer]] = defaultdict(dict)  # the others, with no choice made
         self._answers = self._of_asker[self.asked_by]
 
+    def one_of(self, declared: tuple[Item, ...]) -> Item:
+        """Of the items of one name in one block of a function, each under a `cfg` of its own, the one that is taken now."""
+        if len(declared) == 1:
+            return declared[0]
+        return self._choose((id(declared[0]), declared[0].name), declared[0].module.crate, [(("item", item), item) for item in declared])[1]
+
     def ask_for(self, tests_of: Crate | None, package: str, gates: tuple[str, ...]) -> None:
         """What is asked from here on is asked by code under these `cfg`s, and by a test of the crate ``tests_of``."""
         self.asked_by = tests_of.root if tests_of is not None else None, (package, gates)
@@ -1502,7 +1513,6 @@ class _Emitter:
         self.ids = DefinitionIds(rf.path)
         self.macro_rules: dict[tuple[int, str], object] = {}
         self.file_cfg: list[str] = []
-        self.locals_of = st.locals_of  # fn node id -> items declared in its body
 
     # helpers
     def t(self, node) -> str:
@@ -1658,7 +1668,7 @@ class _Emitter:
             self._signature(child, self.st.items[node.id], {})
             self._body(node.id, child)
             if in_fn:
-                self.locals_of.setdefault(parent_id, {})[name] = self.st.items[node.id]
+                self._declare(parent_id, self.st.items[node.id], child)
                 module.own[name].append(self.st.items[node.id])
             if not prefix or not in_fn:
                 module.items[name].append(self.st.items[node.id])
@@ -1681,7 +1691,7 @@ class _Emitter:
             if not in_fn:
                 module.items[name].append(item)
             else:
-                self.locals_of.setdefault(parent_id, {})[name] = item
+                self._declare(parent_id, item, child)
                 module.own[name].append(item)
             if t == "trait_item":
                 body = child.child_by_field_name("body")
@@ -1710,13 +1720,17 @@ class _Emitter:
             node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
                              parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
             self.st.macro_defs.append((node.id, child.start_byte))
-            module.items[name + "!"].append(item)
+            if in_fn:
+                self._declare(parent_id, item, child)
+                item.behind = child.end_byte
+            else:
+                module.items[name + "!"].append(item)
             if _any(_MACRO_EXPORT.match, _macro_attrs(node.decorators or [])):  # lives at the crate root
                 module.crate.macro_exports[name] = item
                 root = module
                 while root.parent is not None:
                     root = root.parent
-                if root is not module:
+                if in_fn or root is not module:
                     root.items[name + "!"].append(item)
         elif t == "mod_item" and name_node is not None and not in_fn:
             self._module(child, module, self.t(name_node), prefix, parent_id, is_test)
@@ -1753,8 +1767,7 @@ class _Emitter:
                 if in_fn:
                     use.block = child.parent.start_byte, child.parent.end_byte
                     self.st.fn_uses[parent_id].append(use)
-                    if child.parent.parent is not None and child.parent.parent.type == "function_item":
-                        module.own_uses.append(use)
+                    module.own_uses.append(use)
                 else:
                     module.uses.append(use)
         elif not in_fn and (inv := self._item_macro(child, module, is_test)) is not None:
@@ -1881,23 +1894,41 @@ class _Emitter:
             if i == 0:  # rust-analyzer attributes the invocation (and calls in its rows) to the first generated fn
                 self._body(node.id, decl if decl.type == "macro_invocation" else tt.parent)
 
-    def _nested(self, fn_decl, module: Module, prefix: str, parent_id: str, is_test: bool) -> None:
-        """Items declared inside a function body (nested fns, local impls, structs)."""
-        body = fn_decl.child_by_field_name("body")
-        if body is None:
-            return
-        inside = module.inside_function()
-        stack = list(reversed(body.named_children))
+    def _inside(self, decl, words: re.Pattern[bytes], kinds: Container[str]) -> Iterator[Any]:
+        """The nodes of these kinds in a declaration, whatever holds them, the outermost first and in the order of the text. ``words``: what each of
+        them has; a part without one is not looked into. What stands in a macro's words is read with the macros."""
+        begins = [word.start() for word in words.finditer(self.src, decl.start_byte, decl.end_byte)]
+        stack = list(reversed(decl.named_children)) if begins else []
         while stack:
-            n = stack.pop()
-            if n.type in _ITEM_TYPES:
-                self.item(n, inside, prefix=prefix, parent_id=parent_id, is_test=is_test, in_fn=True)
+            node = stack.pop()
+            at = bisect_left(begins, node.start_byte)
+            if at == len(begins) or begins[at] >= node.end_byte or node.type == "macro_invocation":
                 continue
-            if n.type in ("closure_expression",) or n.type.endswith("_expression") or n.type in (
-                    "block", "expression_statement", "let_declaration", "if_expression", "match_arm", "match_block",
-                    "else_clause", "loop_expression", "while_expression", "for_expression", "unsafe_block",
-                    "async_block", "const_block"):
-                stack.extend(reversed(n.named_children))
+            if node.type in kinds:
+                yield node
+            else:
+                stack.extend(reversed(node.named_children))
+
+    def _nested(self, fn_decl, module: Module, prefix: str, parent_id: str, is_test: bool) -> None:
+        """Items declared inside a function (nested fns, local impls, structs, `use`s), in whatever holds the block: `spawn(|| { use a::go; .. })`."""
+        if fn_decl.child_by_field_name("body") is None:
+            return
+        items = list(self._inside(fn_decl, _ITEM_WORD, _ITEM_TYPES))
+        blocks: dict[tuple[int, int], Module] = {}
+        around: list[tuple[int, Module]] = [(fn_decl.end_byte, module)]  # where each block that holds this place ends, the innermost last
+        for start, end in sorted({(item.parent.start_byte, item.parent.end_byte) for item in items}, key=lambda block: (block[0], -block[1])):
+            while around[-1][0] <= start:
+                around.pop()
+            blocks[start, end] = around[-1][1].inside_block()
+            around.append((end, blocks[start, end]))
+        for item in items:
+            inside = blocks[item.parent.start_byte, item.parent.end_byte]
+            self.item(item, inside, prefix=prefix, parent_id=parent_id, is_test=is_test, in_fn=True)
+
+    def _declare(self, function: str, item: Item, decl) -> None:
+        """An item of a function has its name in the block that it stands in (Rust Reference, item scopes)."""
+        item.holds = decl.parent.start_byte, decl.parent.end_byte
+        self.st.fn_items[function].append(item)
 
     def _type_name(self, ty) -> str:
         """Display name of an impl's self type: the last path segment for paths (generics dropped), text otherwise."""

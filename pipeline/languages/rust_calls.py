@@ -23,6 +23,7 @@ A receiver whose type is unknown makes no edge: there is no name-only guessing.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
@@ -507,7 +508,7 @@ class Scope:
         self.generics = generics or {}
         self.self_ty = self_ty
         self.subst = subst or {}
-        self.locals = locals_ or {}
+        self.locals: dict[str, tuple[Item, ...]] = locals_ or {}  # the items of the function that hold here, by name: several under `cfg`s
         self.uses = () if uses is None else uses  # the `use`s in force: the frame's own list, which `Frame.enter` changes
 
 
@@ -520,22 +521,66 @@ class _Part(NamedTuple):
 class Frame:
     """One caller body being walked: its env of typed bindings and its scope."""
 
-    __slots__ = ("caller", "end", "env", "item", "locals", "module", "named_at", "outer", "own", "parent", "parts", "scope", "uses")
+    __slots__ = (
+        "borders",
+        "caller",
+        "declared",
+        "end",
+        "env",
+        "item",
+        "module",
+        "named_at",
+        "outer",
+        "outer_locals",
+        "own",
+        "parent",
+        "parts",
+        "passed",
+        "scope",
+        "uses",
+    )
 
-    def __init__(self, caller, item: Item | None, module, scope, uses, locals_, end, parent) -> None:
+    def __init__(self, caller, item: Item | None, module, scope, uses, end, parent) -> None:
         self.caller, self.item, self.module, self.scope = caller, item, module, scope  # no item: it stands in no function, `once!(SUM, a.total())`
         self.env: dict[str, Ty | None] = {}
         self.parts: dict[str, tuple[_Part, ...]] = {}  # a name that a pattern gives to a field -> that field: `*name = 1` sets it
-        self.uses, self.locals, self.end, self.parent = uses, locals_, end, parent
+        self.uses, self.end, self.parent = uses, end, parent
         self.own: list[Use] = []  # every `use` in the body
         self.named_at: int | None = None  # where a test macro's call, `rgtest!(name, |dir| { .. })`, gives this function its name
         self.outer: list[Use] = []  # those in force where the function stands in another one
+        self.declared: list[Item] = []  # every item in the body
+        self.outer_locals: dict[str, tuple[Item, ...]] = {}  # those that hold where the function stands
+        self.borders: list[int] = []  # each place where one of the body's begins or ends to hold: between two of them `scope.locals` stays as it is
+        self.passed = 0  # how many of them lie before this place
+
+    def hold(self, declared: list[Item]) -> None:
+        """Take what the body declares, beside what holds where it stands."""
+        self.declared, self.outer_locals = declared, self.scope.locals
+        self.borders = sorted({place for item in declared if item.holds is not None for place in (max(item.holds[0], item.behind) + 1, item.holds[1])})
 
     def enter(self, at: int) -> None:
-        """Take the `use`s whose block holds this place, the innermost first (Rust Reference, scopes of names)."""
+        """Take the `use`s and the items whose block holds this place, the innermost first (Rust Reference, scopes of names)."""
+        passed = bisect_right(self.borders, at)
+        if passed != self.passed:
+            self.passed = passed
+            held = [item for item in self.declared if item.holds is not None and max(item.holds[0], item.behind) < at < item.holds[1]]
+            self.scope.locals = dict(self.outer_locals)
+            for item in sorted(held, key=lambda item: (item.holds, item.behind)):
+                name = item.name + "!" if item.kind == "macro" else item.name
+                before = self.scope.locals.get(name, ())
+                beside = before and before[0].holds == item.holds and not (item.behind and not item.gates)
+                self.scope.locals[name] = (*before, item) if beside else (item,)
         if self.own:
             here = [use for use in self.own if use.block is not None and use.block[0] < at < use.block[1]]
             self.uses[:] = [*sorted(here, key=lambda use: -use.block[0] if use.block else 0), *self.outer]
+
+    def as_here(self) -> Frame:
+        """The frame as it is at this place, for what is asked after the walk went on."""
+        if not self.own and not self.declared:
+            return self
+        here, uses, scope = copy(self), [*self.uses], self.scope
+        here.uses, here.scope = uses, Scope(scope.module, scope.generics, scope.self_ty, scope.subst, scope.locals, uses)
+        return here
 
 
 class _BodyType(NamedTuple):
@@ -864,12 +909,11 @@ class CallTracer:
         item = self.st.items.get(caller)
         module = item.module
         self_ty = self._self_type(item)
-        locals_ = dict(parent.locals) if parent is not None else {}
-        locals_.update(self.st.locals_of.get(caller, {}))
         uses = list(parent.uses) if parent is not None else []
-        scope = Scope(module, item.generics, self_ty, None, locals_, uses)
-        frame = Frame(caller, item, module, scope, uses, locals_, end, parent)
+        scope = Scope(module, item.generics, self_ty, None, parent.scope.locals if parent is not None else None, uses)
+        frame = Frame(caller, item, module, scope, uses, end, parent)
         frame.own, frame.outer = self.st.fn_uses.get(caller, []), list(uses)
+        frame.hold(self.st.fn_items.get(caller, []))
         if self_ty is not None:
             taken, of = item.receiver, self_ty.borrowed
             frame.env["self"] = self_ty.as_borrowed((*taken, *of) if taken is not None and of is not None else None)
@@ -1181,13 +1225,13 @@ class CallTracer:
     def _of_the_file(file_id: str, module: Module, end: int = 0) -> Frame:
         """What stands in no function belongs to the file."""
         uses: list[Use] = []
-        return Frame(file_id, None, module, Scope(module, uses=uses), uses, {}, end, None)
+        return Frame(file_id, None, module, Scope(module, uses=uses), uses, end, None)
 
     def _macro_edge(self, macro: str, at: int, line: int, frame: Frame) -> None:
         target = self.resolve_macro(macro, frame)
         if target is not None and target.node_id:
-            place = (id(frame.module), frame.caller if frame.uses or frame.locals else "")
-            self.macro_users[target.node_id].setdefault(place, frame)
+            by_place = (frame.caller, frame.passed, *map(id, frame.uses)) if frame.uses or frame.scope.locals else ()
+            self.macro_users[target.node_id].setdefault((id(frame.module), *by_place), frame.as_here())
             in_a_body, self.ref_only = self.ref_only, self.ref_only and not target.is_macro  # a macro whose rule calls one is its user
             self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, at)
             self.ref_only = in_a_body
@@ -1780,13 +1824,23 @@ class CallTracer:
     # -- names and paths ---------------------------------------------------------------------------------------------
     def value(self, name: str, frame: Frame):
         """A bare name in value position: local items, the body's uses, then the module scope."""
-        item = frame.locals.get(name)
+        item = self._local(name, frame.scope, "value")
         if item is not None:
             return item
         t = self.via_uses(name, frame, "value")
         if t is None:
             t = self.res.in_module(frame.module, name, ns="value")
         return t[1] if t is not None and t[0] == "item" else None
+
+    def _local(self, name: str, scope: Scope, ns: str) -> Item | None:
+        """What a function declares itself under a name, where no `use` of a block further inside brings in another."""
+        declared = scope.locals.get(name, ())
+        declared = tuple(item for item in declared if (item.kind in _TYPE_KINDS) == (ns == "type")) or (declared if ns == "value" else ())
+        if not declared:
+            return None
+        start = declared[0].holds[0] if declared[0].holds is not None else 0
+        inner = [use for use in scope.uses if use.block is not None and use.block[0] > start]
+        return self.res.one_of(declared) if not inner or self._by_uses((name,), inner, scope.module, ns) is None else None
 
     def via_uses(self, name: str, frame: Frame, ns: str) -> tuple | None:
         return self._by_uses((name,), frame.uses, frame.module, ns)
@@ -1825,7 +1879,7 @@ class CallTracer:
         if qualified is not None:  # <T as Trait>::m(..)
             return self._qualified_value(qualified, segs, src, frame)
         first = segs[0]
-        if first == "Self" or first in frame.scope.generics or first in frame.locals:
+        if first == "Self" or first in frame.scope.generics or self._local(first, frame.scope, "type") is not None:
             return self._method_of_path(segs, frame)
         if first not in ("crate", "self", "super", "$crate", ""):
             cur = self._walk_use(first, segs, frame)
@@ -1909,7 +1963,9 @@ class CallTracer:
         return None
 
     def _macro_in_scope(self, text: str, frame: Frame):
-        """Textual scope: the module, then its parents (macro_rules defined before use)."""
+        """Textual scope: the function and those around it, the module, then its parents (macro_rules defined before use)."""
+        if own := frame.scope.locals.get(text + "!"):
+            return self.res.one_of(own)
         m = frame.module
         while m is not None:
             item = next((item for item in m.items.get(text + "!", ()) if item.kind == "macro"), None)
@@ -2026,8 +2082,8 @@ class CallTracer:
             return True, scope.subst[name]
         if name in scope.generics:
             return True, self.bound_of(scope.generics[name], scope, depth)
-        local = scope.locals.get(name)
-        if local is not None and local.kind in ("struct", "union", "enum", "trait", "alias"):
+        local = self._local(name, scope, "type") if scope.locals else None
+        if local is not None:
             return True, self.item_ty(local, args, scope, depth)
         return False, None
 
@@ -2337,10 +2393,10 @@ class CallTracer:
 
     def _traits_in_scope(self, frame: Frame) -> set[int]:
         """The traits of the workspace whose methods can be called where a frame stands."""
-        key = id(frame.module), frame.caller if frame.locals else "", *map(id, frame.uses)
+        key = id(frame.module), (frame.caller, frame.passed) if frame.scope.locals else "", *map(id, frame.uses)
         if key not in self.in_scope_of:
             here = [frame.module] if frame.module.within is None else [frame.module, frame.module.real]
-            found = {id(i) for i in frame.locals.values() if i.kind == "trait"}
+            found = {id(i) for held in frame.scope.locals.values() for i in held if i.kind == "trait"}
             modules, seen = [*here], set[int]()
             uses = [*frame.uses]
             while modules or uses:
@@ -2602,7 +2658,7 @@ class CallTracer:
         if read is None:
             return None
         outside, self.on_a_likely = self.on_a_likely, False
-        if frame.own:
+        if frame.own or frame.declared:
             with self._reading(node, src, frame):
                 ty = read(self, node, src, frame, cache, depth)
         else:
@@ -2614,12 +2670,12 @@ class CallTracer:
 
     @contextmanager
     def _reading(self, node, src: bytes, frame: Frame) -> Iterator[None]:
-        """Names in ``node`` are read with the `use`s in force there, wherever the walk stands: a value is often asked for from outside its
-        block. A macro call's tokens, parsed as a text of their own, have the call's place."""
-        uses = list(frame.uses)
+        """Names in ``node`` are read with the `use`s and the items that hold there, wherever the walk stands: a value is often asked for from
+        outside its block. A macro call's tokens, parsed as a text of their own, have the call's place."""
+        uses, held, passed = list(frame.uses), frame.scope.locals, frame.passed
         frame.enter(self.macro_calls.get(id(src), (node.start_byte, None))[0])
         yield
-        frame.uses[:] = uses
+        frame.uses[:], frame.scope.locals, frame.passed = uses, held, passed
 
     def _infer_identifier(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         name = _t(node, src)
@@ -2914,7 +2970,7 @@ class CallTracer:
 
     def _tuple_struct(self, name: str, callee, frame: Frame) -> Ty | None:
         """The struct a call of ``name`` constructs, when ``name`` is a tuple struct's."""
-        item = frame.locals.get(name) or (callee if callee is not None else None)
+        item = self._local(name, frame.scope, "value") or callee
         if item is None:
             t = self.res.in_module(frame.module, name, ns="value")
             item = t[1] if t is not None and t[0] == "item" else None
@@ -3224,7 +3280,7 @@ class CallTracer:
         if len(segs) == 1:
             target = self.value_target(name, frame)
             if target is None:
-                local = frame.locals.get(name)
+                local = self._local(name, frame.scope, "type")
                 target = ("item", local) if local is not None else None
             return target
         target = self.res.resolve(frame.module, tuple(segs), ns="value")
@@ -3240,7 +3296,7 @@ class CallTracer:
         return self.ty_text(text, Scope(owner.item.module, owner.item.generics, owner, self.subst_of(owner)))
 
     def value_target(self, name: str, frame: Frame):
-        item = frame.locals.get(name)
+        item = self._local(name, frame.scope, "value")
         if item is not None:
             return ("item", item)
         return self.via_uses(name, frame, "value") or self.res.in_module(frame.module, name, ns="value")
@@ -3734,12 +3790,15 @@ def _twins(st: _RepoState, graph: KnowledgeGraph, fits: Callable[[Gates, Gates],
     The methods that `mod unix;` and `mod windows;` each write for one type are twins, too: rustc takes no two of one name in one build where
     both are the type's own or both are of one trait (E0592, E0119), so with other `cfg`s they are one. Arguments are read by their text,
     `From<Step>`, and a trait of another crate by its last name: there only two that no build has together are one. Only methods with the
-    same head are compared, and of those with the same `cfg`s one: an error type can have thousands of `impl From<X>`."""
+    same head are compared, and of those with the same `cfg`s one: an error type can have thousands of `impl From<X>`.
+
+    Two items of a function are twins where one block declares both: two blocks can each have a `step` in one build."""
     groups: dict[tuple, list[Item]] = defaultdict(list)
     methods: dict[tuple, dict[Gates, list[Item]]] = defaultdict(lambda: defaultdict(list))
     for nid, item in st.items.items():
         if item.kind in _CALLABLE or item.kind in _TYPE_KINDS:
-            groups[(_TWIN_SUFFIX.sub("", nid), item.self_text)].append(item)
+            block = id(item.module) if item.module.within is not None else None  # also of a method, whose type stands in it
+            groups[(_TWIN_SUFFIX.sub("", nid), item.self_text, block)].append(item)
         if item.kind == "method" and item.owner_item is not None and item.owner_item.kind != "trait":
             meta = _metadata(item, graph)
             head = item.trait, _arguments_of(item.self_text), _arguments_of(meta.get("trait"))
