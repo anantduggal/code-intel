@@ -398,6 +398,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a build ends where a name is set from its own call.** `task = task().then`, also in a loop, by two names in turns or in a field, ended the build with
+  `RecursionError: maximum recursion depth exceeded`, and the repository got no graph. Such a name is followed as far as any other chain now, and then left.
 - **Hono: an app that is mounted in a chain has its path.** `app.route("/orders", orders).route("/bills", bills)` gave the routes of `bills` at `/`,
   as certain, and `app.basePath("/api")` and `app.use(guard).get(...)` gave none. What gives the app back stands for it now, in Express, too. An app
   that is mounted on something that cannot be read, `createApp().route("/bills", bills)`, is no longer shown at `/`: its routes are `/bills`, marked
