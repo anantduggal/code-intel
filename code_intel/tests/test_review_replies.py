@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 
+from code_intel.review import backend
 from code_intel.review.accepted import _rows
 from code_intel.review.after import _object
 from code_intel.review.backend import UnreadAnswer
@@ -80,3 +82,16 @@ def test_a_line_that_the_checking_model_quotes_costs_no_verdict(quoted):
     answer = f'{{"verdicts": [{{"id": 1, "real": "no", "proof": "{quoted}"}}, {{"id": 2, "real": "yes", "proof": "x"}}]}}'
     verdicts = _verdicts(answer)
     assert {n: v.real for n, v in verdicts.items()} == {1: "no", 2: "yes"} and verdicts[1].proof.encode()
+
+
+@pytest.mark.parametrize("stopped", ["end_turn", "max_tokens", None])
+def test_an_answer_of_the_claude_program_that_reached_its_limit_is_a_cut_one(monkeypatch, stopped):
+    """It can end behind a closed bracket, and then its text alone does not say so."""
+    said = {"result": f"{ROW}", "stop_reason": stopped, "usage": {}}
+    ran = subprocess.CompletedProcess([], 0, json.dumps(said), "")
+    monkeypatch.setattr(backend.subprocess, "run", lambda *_a, **_k: ran)
+    if stopped == "max_tokens":
+        with pytest.raises(UnreadAnswer, match="output token limit"):
+            backend.claude_complete("a question", "claude-opus-5-6")
+    else:
+        assert len(parse_issues(backend.claude_complete("a question", "claude-opus-5-6"))) == 1
