@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a parameter or a result written as a type variable has the type that it is bound to.** With `T = TypeVar("T", bound=Cart)`, `cart.total()` of `def pay(cart: T)` and `load().total()` of
+  `def load(kind: str) -> T` had no link, so `callers` and `impact` of `Cart.total` left them out. Where an argument or the class says
+  what `T` is (`def find(kind: type[T]) -> T`, `class Bag(dict[str, T])`), nothing is claimed of the bound.
 - **The title of a test is no line that may use the function.** In TypeScript and JavaScript `impact` and `callers` listed `describe("price", ...)`
   among the lines that may use `price`, so the answer was not whole. The first text of `describe`, `it`, `test` and what else a test runner names its
   tests by is now counted with the words in comments, `test.describe`, `it.skip`, `it.each(...)` and a `test` made with Playwright's `extend` as well. A
