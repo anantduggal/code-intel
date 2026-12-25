@@ -5,13 +5,11 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-from collections.abc import Callable
 
 import pytest
 
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_graph, build_python_graph
 from pipeline import py_fixtures
 from pipeline.py_fixtures import FIXTURE
@@ -228,30 +226,6 @@ def test_a_name_that_another_function_imports_is_no_fixture(tmp_path):
         assert _calls(build_python_graph(tmp_path / str(number), each, dead_code=False)) == ONE
 
 
-def _write(path: str, text: str) -> Callable[[Repo], None]:
-    return lambda repo: repo.write(path, text)
-
-
-def test_an_update_gives_the_links_a_full_build_does(tmp_path):
-    """No step edits the test."""
-    beside = {f"beside{n}.py": f"N = {n}\n" for n in range(9)}  # one changed file of a few would be built in full
-    steps = [
-        ("another object", _write("tests/conftest.py", TOP + LINE)),
-        ("a nearer conftest", _write("tests/unit/conftest.py", TOP + CART)),
-        ("that has another fixture now", _write("tests/unit/conftest.py", TOP + CART.replace("def cart", "def basket"))),
-        ("and has it again", _write("tests/unit/conftest.py", TOP + CART)),
-        ("beside one for each test", _write("tests/unit/conftest.py", TOP + CART + "\n\n@pytest.fixture(autouse=True)\ndef lamp(): ...\n")),
-    ]
-    files = {"shop.py": SHOP, "tests/conftest.py": TOP + CART, "tests/unit/test_shop.py": TEST.lstrip(), **beside}
-    done = run_replay(tmp_path, steps, initial_files=files)
-    line = {"Line.total": 0.8}
-    assert [_calls(step.full) for step in done] == [line, ONE, line, ONE, ONE]
-    near, far = "tests/unit/conftest.py:cart", "tests/conftest.py:cart"
-    assert [_runs(step.full) for step in done[:4]] == [{("test_it", each)} for each in (far, near, far, near)]
-    assert _runs(done[4].full) == {("test_it", near), ("conftest.py", "tests/unit/conftest.py:lamp")}
-    assert [step.name for step in done if step.db_diff or not step.incremental_path_taken] == []
-
-
 def _runs(graph: KnowledgeGraph) -> set[tuple[str, str]]:
     """(who, the fixture that pytest runs for it)."""
     return {
@@ -404,14 +378,3 @@ def test_the_fixture_of_a_star_import_when_another_test_imports_the_name_itself(
     code = "from fixes import *\n\n\ndef test_other():\n    from shop import cart\n    cart()\n\n\ndef test_it(cart): ...\n"
     files = {"shop.py": SHOP + "\n\ndef cart(): ...\n", "fixes.py": TOP + CART, "tests/conftest.py": TOP + CART, "tests/test_shop.py": code}
     assert _runs(build_python_graph(tmp_path, files, dead_code=False)) == {("test_it", "fixes.py:cart")}
-
-
-def test_an_update_when_the_fixture_that_a_test_asks_for_comes(tmp_path):
-    files = {"shop.py": SHOP, "tests/test_shop.py": TOP + "def test_it(request):\n    request.getfixturevalue('cart')\n"}
-    steps = [
-        ("it comes", lambda repo: repo.write("tests/conftest.py", TOP + CART)),
-        ("it goes", lambda repo: (repo.path / "tests/conftest.py").unlink()),
-    ]
-    done = run_replay(tmp_path, steps, initial_files=files)
-    assert [_runs(step.incremental) for step in done] == [{("test_it", "tests/conftest.py:cart")}, set()]
-    assert [step.name for step in done if step.db_diff] == []

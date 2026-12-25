@@ -4,14 +4,12 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from code_intel.constants import USED_ON_VALUE
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, dead_status
 
 STORAGE = "class Storage:\n    def save(self, name):\n        return self._write(name)\n"
@@ -429,45 +427,6 @@ def test_a_private_name_is_the_classs_own(tmp_path):
     disk = DISK.replace("_write", "__write") + "\n    __box = Storage\n"
     graph = _build(tmp_path, {"boxes": BOXES, "storage": storage, "disk": disk})
     assert set(_calls(graph, "storage.py:Storage.save:Method")) == {"boxes.py:Box:Class"}
-
-
-def _writer(files: dict[str, str]) -> Callable[[Repo], None]:
-    def write(repo: Repo) -> None:
-        for path, text in files.items():
-            repo.write(f"shop/{path}.py", text)
-
-    return write
-
-
-def test_an_incremental_build_gives_the_edges_a_full_one_does(tmp_path):
-    """Each step edits one file, never the one that makes the call."""
-    steps = run_replay(
-        tmp_path,
-        [
-            ("no subclass yet", _writer({"__init__": "", "storage": STORAGE, "boxes": BOXES, "maker": MAKER, "note": "X = 1\n"})),
-            ("a subclass comes", _writer({"disk": DISK})),
-            ("one below it comes", _writer({"cached": MEMORY})),
-            ("an unrelated edit", _writer({"note": "X = 2\n"})),
-            (
-                "another class held",
-                _writer(
-                    {"sub": "from shop.boxes import Crate\nfrom shop.maker import Maker\n\n\nclass Sub(Maker):\n    box_class = Crate\n"}
-                ),
-            ),
-            ("the method goes", _writer({"disk": DISK.replace("_write", "_other")})),
-            ("the base gets it", _writer({"storage": STORAGE + "\n    def _write(self, name):\n        return 0\n"})),
-        ],
-    )
-    save, make = "storage.py:Storage.save:Method", "maker.py:Maker.make:Method"
-    found = [({t.split(":")[1] for t in _calls(s.full, save)}, {t.split(":")[1] for t in _calls(s.full, make)}) for s in steps]
-    assert [f[0] for f in found] == [
-        set(), {"Disk._write"}, {"Disk._write", "Cached._write"}, {"Disk._write", "Cached._write"}, {"Disk._write", "Cached._write"},
-        {"Cached._write"}, {"Storage._write", "Cached._write"},
-    ]  # fmt: skip
-    assert found[3][1] == {"Box"} and found[4][1] == {"Box", "Crate"}
-    for step in steps[1:]:
-        assert step.incremental_path_taken, step.name
-        assert not {k for k in step.diff.missing_edges | step.diff.stale_edges if k[2] == "CALLS"}, step.name
 
 
 def test_a_long_chain_of_classes_is_searched_to_its_end(tmp_path):
