@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact` answers when a Rust call has a sign in front of an argument.** After a change of the parameters of `price`, a call `price(-1)`, `price(!a)`
+  or `price(*b)` ended the whole answer with an error. It is judged like any other call now.
 - **A page that sets an address only sometimes is no longer certain to ask for that one alone.** With `let base; if (beta) base = "/v2"; send("/orders", { base })`,
   where `send` has `base = "/api"` as its default, the link went to `/v2/orders` as certain, and nobody was found to ask for `/api/orders`. Every route
   that ends so is named as possible again. The same for a variable of another file, for one that is `null`, `undefined` or empty, and for a key that an
