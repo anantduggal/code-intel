@@ -109,26 +109,27 @@ class OwnRequests(NamedTuple):
     passed_on: set[tuple[str, int, int]]  # file, line and column of each request that goes where its callers say, ``fetch(url)``
 
 
-def replaced_by(graph: KnowledgeGraph) -> dict[str, list[str]]:
-    """Method -> those of its base classes and interfaces that it takes the place of; the ids without the folder that a frontend is put in."""
+def replaced_by(graph: KnowledgeGraph, *, built_in: str = "") -> dict[str, list[str]]:
+    """Method -> those of its base classes and interfaces that it takes the place of; the ids without the folder that the files are *built_in*."""
     found: dict[str, list[str]] = defaultdict(list)
     for e in graph.get_edges(EdgeType.IMPLEMENTS):
         if e.source_id.endswith(f":{NodeKind.METHOD}") and e.target_id.endswith(f":{NodeKind.METHOD}"):
-            found[e.source_id.removeprefix("frontend/")].append(e.target_id.removeprefix("frontend/"))
+            found[e.source_id.removeprefix(built_in)].append(e.target_id.removeprefix(built_in))
     return found
 
 
 class Extending(NamedTuple):
-    """The classes of a project, each with others; the ids without the folder that a frontend is put in."""
+    """The classes of a project, each with others."""
 
     above: Mapping[str, list[str]]  # those that it extends
     below: Mapping[str, list[str]]  # those that extend it
 
 
-def extending(graph: KnowledgeGraph) -> Extending:
+def extending(graph: KnowledgeGraph, *, built_in: str = "") -> Extending:
+    """The ids are without the folder that the files are *built_in*, as for :func:`replaced_by`."""
     above, below = defaultdict[str, list[str]](list), defaultdict[str, list[str]](list)
     for e in graph.get_edges(EdgeType.EXTENDS):
-        one, other = e.source_id.removeprefix("frontend/"), e.target_id.removeprefix("frontend/")
+        one, other = e.source_id.removeprefix(built_in), e.target_id.removeprefix(built_in)
         above[one].append(other)
         below[other].append(one)
     return Extending(above, below)
@@ -150,9 +151,9 @@ def _set_outside(graph: KnowledgeGraph, extends: Extending, fields: Iterable[tup
     asked = {f"{of.rpartition(':')[0]}.{name}:{NodeKind.FIELD}": (of, name) for of, name in fields}
     found = set[tuple[str, str]]()
     for e in graph.get_edges(EdgeType.WRITES) if asked else ():
-        field = asked.get(e.target_id.removeprefix("frontend/"))
+        field = asked.get(e.target_id)
         if field is not None and field not in found:
-            writer = e.source_id.removeprefix("frontend/").rpartition(":")[0]  # a method, or the class around it
+            writer = e.source_id.rpartition(":")[0]  # a method, or the class around it
             by = {f"{writer}:{NodeKind.CLASS}", f"{writer.rpartition('.')[0]}:{NodeKind.CLASS}"}
             if by.isdisjoint((field[0], *reached(field[0], extends.above), *reached(field[0], extends.below))):
                 found.add(field)
@@ -170,12 +171,7 @@ def own_requests(graph: KnowledgeGraph, leads: Callable[[Way], Leads]) -> OwnReq
         extends = extending(graph)
         for mount in sorted({path.removesuffix(held["file"]) for path, held in notes.items()}):  # the notes say no mount
             of_it = {path: held for path, held in notes.items() if path == mount + held["file"]}
-            fields = (
-                (mount.removeprefix("frontend/") + of, name)
-                for held in of_it.values()
-                for of, names in held["fields"].items()
-                for name in names
-            )
+            fields = ((mount + of, name) for held in of_it.values() for of, names in held["fields"].items() for name in names)
             outside = _set_outside(graph, extends, fields)
             project = _Project(of_it, mount, bases, extends, outside, leads)
             found.found.extend(project.requests())
@@ -199,7 +195,7 @@ class _Project:
         set_outside: Set[tuple[str, str]],
         leads: Callable[[Way], Leads],
     ) -> None:
-        self._notes, self._mount, self._bases, self._extends, self._leads = notes, mount.removeprefix("frontend/"), bases, extends, leads
+        self._notes, self._mount, self._bases, self._extends, self._leads = notes, mount, bases, extends, leads
         self.passed_on: set[tuple[str, int, int]] = set()
         self._replaced = {base for those in bases.values() for base in those}
         self._left = 0  # of `_MOST_READ`
