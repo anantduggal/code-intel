@@ -53,6 +53,7 @@ from pipeline.languages.rust import (
     _flatten_use,
     _RepoState,
     borrows,
+    said_twice,
 )
 from pipeline.languages.rust_blankets import Asked, Blankets, Bounds, all_of, any_of, by_std_itself
 from pipeline.languages.rust_cfg import Gates
@@ -71,7 +72,7 @@ from pipeline.languages.rust_fields import (
     whole_pattern,
 )
 from pipeline.languages.rust_tokens import A_NAME, unbound_names
-from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
+from pipeline.languages.rust_unplaced import MadeOn, UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
 from pipeline.source import Places
 
 if TYPE_CHECKING:
@@ -148,9 +149,10 @@ _PRELUDE_TRAITS = frozenset({"AsMut", "AsRef", "AsyncFn", "AsyncFnMut", "AsyncFn
 _WRAPPER_OWN = frozenset({"clone", "as_ref", "as_mut", "borrow", "borrow_mut", "deref", "deref_mut", "into", "leak",
                           "downcast", "into_raw", "as_ptr", "get_mut", "make_mut", "try_unwrap", "into_inner",
                           "upgrade", "downgrade", "unwrap_or_clone", "to_owned"})
-_OF_STD = frozenset({"[]", "Vec", "VecDeque", "LinkedList", "BinaryHeap", "HashSet", "BTreeSet", "HashMap", "BTreeMap", "String", "str", "Option", "Result",
-                     "Iter", "IntoIter", "IterMut", "Peekable", "Rev", "Mutex", "RwLock", "RefCell", "Cell", "bool", "char", "f32", "f64",
-                     *(f"{sign}{size}" for sign in "iu" for size in (8, 16, 32, 64, 128, "size"))})  # by their bare names
+# the primitive types with a name (Rust Reference, types), and `String`
+_TAKES_NO_TYPE = frozenset({"String", "str", "bool", "char", "f32", "f64", *(f"{sign}{size}" for sign in "iu" for size in (8, 16, 32, 64, 128, "size"))})
+_OF_STD = _TAKES_NO_TYPE | {"[]", "Vec", "VecDeque", "LinkedList", "BinaryHeap", "HashSet", "BTreeSet", "HashMap", "BTreeMap", "Option", "Result",
+                            "Iter", "IntoIter", "IterMut", "Peekable", "Rev", "Mutex", "RwLock", "RefCell", "Cell"}  # by their bare names
 _UNWRAP = frozenset({"unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_or_default", "unwrap_unchecked"})
 _SEQ = frozenset({"Vec", "VecDeque", "[]", "LinkedList", "BinaryHeap", "HashSet", "BTreeSet", "IndexSet", "SmallVec",
                   "Iter", "IntoIter", "IterMut", "Peekable", "Rev", "Box<[]>"})
@@ -216,14 +218,17 @@ class Ty:
     """A resolved type: kind "item" (a workspace type, ``item``), "ext" (a path outside the workspace or a
     primitive), "bound" (a generic parameter, ``impl Trait`` or ``dyn Trait``: workspace ``traits``), "tuple". ``likely``: read
     through a type whose fields are not known, so that a call on it is possible and not sure. ``borrowed``: the references in front
-    of it, as far as the code says so; None where it does not, as for what a pattern takes out of a value and for a type's arguments."""
+    of it, as far as the code says so; None where it does not, as for what a pattern takes out of a value and for a type's arguments.
+    ``either``: read from what has another type under another `cfg`; ``bare``: named by a path in an expression, `Vec::new()`, which does not say of
+    what it is. The links do not ask for these two, `rust_unplaced.MadeOn` does."""
 
-    __slots__ = ("args", "borrowed", "is_dyn", "item", "kind", "likely", "outside", "path", "traits")
+    __slots__ = ("args", "bare", "borrowed", "either", "is_dyn", "item", "kind", "likely", "outside", "path", "traits")
 
     def __init__(self, kind: str, item=None, path: tuple = (), args: tuple = (), traits: tuple = (), likely: bool = False) -> None:
         self.kind, self.item, self.path, self.traits, self.likely = kind, item, path, traits, likely
         self.args = tuple(a.as_borrowed(None) if isinstance(a, Ty) else a for a in args)
         self.borrowed: Borrows | None = None
+        self.bare = self.either = False
         self.is_dyn = False  # a "bound" that is a type by itself, `dyn Trait`
         self.outside: tuple[str, ...] = ()  # of a "bound": the last names of its traits of other crates
 
@@ -256,6 +261,14 @@ class Ty:
             return self
         out = copy(self)
         out.args, out.likely = tuple(a.as_likely() if isinstance(a, Ty) else a for a in self.args), True
+        return out
+
+    def as_either(self) -> Ty:
+        """The same type, and each of its arguments, as one that another build has not."""
+        if self.either:
+            return self
+        out = copy(self)
+        out.args, out.either = tuple(a.as_either() if isinstance(a, Ty) else a for a in self.args), True
         return out
 
     @property
@@ -666,11 +679,13 @@ class CallTracer:
         self.ref_only = False
         self.extensions: dict[str, list[tuple]] | None = None  # a method's name -> the traits of the project that declare it
         self.unplaced: dict[str, set[UnplacedCall]] = defaultdict(set)  # by the name called: the calls with no link (rust_unplaced.py)
+        self.made_on = MadeOn()  # and the type of what they are made on
         self.macro_calls: dict[int, tuple[int, bytes]] = {}  # a macro's text that is read again, by its id -> where the call stands
         self.columns, self.line_starts = Places(b""), [0]  # of the file that is read
         self.read_from: dict[int, tuple[bytes, _Reread]] = {}  # the same text -> the text it is from
         self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
         self.on_a_likely = False  # a type that is only likely has been read for the expression that is inferred
+        self.in_an_either = self.on_an_either = False  # the same for one that another build has not
         self.in_own_form = False  # in the tokens of a macro call that are no Rust expressions: a bare name there can be anything
         self.in_macro = False
         self.on_its_own = False  # in what a macro is given of which nobody knows that it reads it as expressions
@@ -1029,16 +1044,54 @@ class CallTracer:
         name = fn.child_by_field_name("name" if by_path else "field")
         if name is None:
             return
-        known = self._only_a_trait_s(fn, src, frame) if by_path else self._has_no_other_methods(self.infer(fn.child_by_field_name("value"), src, frame, cache))
+        on = None if by_path else self.infer(fn.child_by_field_name("value"), src, frame, cache)
+        known = self._only_a_trait_s(fn, src, frame) if by_path else self._has_no_other_methods(on)
         any_number = self.ref_only or self.in_own_form  # `$($x),*` in a macro's body, or tokens that are no Rust
         count = None if args is None or any_number else sum(not a.is_extra and a.type != "attribute_item" for a in args.named_children)
         call = UnplacedCall(frame.caller, self.path, line0 + name.start_point[0] + 1, count, by_path, known)
         self.unplaced[_t(name, src)].add(call)
+        self.made_on.add(call, _t(name, src), self._written_out(on))
 
     def _keep_names_in(self, unread, caller: str) -> None:
         """Keep the names of the calls in a macro's tokens that are not read as Rust: `.name(..)` and `::name(..)`, on anything."""
         for call in calls_in_tokens(unread, caller, self.path):
             self.unplaced[call[0]].add(call[1])
+            self.made_on.add(call[1], call[0], None)
+
+    def _written_out(self, ty: Ty | None, depth: int = 0) -> str | None:
+        """A type with all that a method can come from: `Rc<shop::Cart>/shop::Cart`, behind each `/` what it derefs to, and `?` for an argument that
+        nobody knows. None where the type itself or what it derefs to is not known, or is another one under another `cfg`."""
+        if ty is None or ty.likely or ty.either or depth > 6:
+            return None
+        behind, unsaid = None, False
+        if ty.kind == "tuple":
+            name = "()"
+        elif ty.kind == "item" and ty.definition.kind in ("struct", "union", "enum") and ty.definition.name not in self.st.in_item_macros:
+            item = ty.definition
+            name, unsaid = "::".join((item.module.real.qual, item.name)), bool(item.generics and not ty.args)
+            if item.deref is not None:
+                behind = self.deref_target(ty)
+            if (behind is None) != (item.deref is None and not self._derives_deref(item)):
+                return None
+        elif ty.kind == "ext" and self._is_of_std(ty):
+            # `_STD_RET` calls each iterator an `Iter`, whatever closure it holds, and leaves out an error that it does not know
+            name, unsaid = ty.last, ty.bare or ty.path == ("Iter",) or (ty.path == ("Result",) and len(ty.args) < 2)
+            if (ty.last in _DEREF or ty.last in _DEREF_TOO) and ty.last != "Weak":  # a weak pointer has to be upgraded
+                behind = ty.arg(0)
+                if behind is None:
+                    return None
+        else:
+            return None
+        args = [*(self._written_out(arg, depth + 1) for arg in ty.args), *(["?"] if unsaid else [])]
+        through = self._written_out(behind, depth + 1) if behind is not None else ""
+        if through is None:
+            return None
+        # what an argument derefs to gives the whole no method
+        return name + (f"<{','.join((arg or '?').split('/', 1)[0] for arg in args)}>" if args else "") + (f"/{through}" if through else "")
+
+    @staticmethod
+    def _is_of_std(ty: Ty) -> bool:
+        return ty.path[0] in ("std", "core", "alloc") if len(ty.path) > 1 else ty.last in _OF_STD or ty.last in _DEREF or ty.last in _DEREF_TOO
 
     def _has_no_other_methods(self, ty: Ty | None) -> bool:
         """Whether a value of this type has the methods written for it and those of traits, and derefs to nothing else."""
@@ -1048,8 +1101,7 @@ class CallTracer:
             return ty.definition.deref is None and not self._derives_deref(ty.definition)
         if ty.kind != "ext":
             return True  # a tuple, a closure, a function
-        of_std = ty.path[0] in ("std", "core", "alloc") if len(ty.path) > 1 else ty.last in _OF_STD
-        return of_std and ty.last not in _DEREF and ty.last not in _DEREF_TOO
+        return self._is_of_std(ty) and ty.last not in _DEREF and ty.last not in _DEREF_TOO
 
     def _derives_deref(self, item) -> bool:
         if not item.node_id:
@@ -2341,7 +2393,11 @@ class CallTracer:
         return ty.as_borrowed(None if inner is None else (*written, *inner))
 
     def ty_path(self, segs, scope: Scope) -> Ty | None:
-        return self.resolve_ast(("path", tuple(segs), [], {}), scope)
+        ty = self.resolve_ast(("path", tuple(segs), [], {}), scope)
+        if ty is not None and ty.kind == "ext" and not ty.args and ty.last not in _TAKES_NO_TYPE:
+            ty = copy(ty)
+            ty.bare = True
+        return ty
 
     def resolve_ast(self, ast, scope: Scope, depth: int = 0) -> Ty | None:
         """The type a parsed type (`parse_type`) names in ``scope``: a tuple, a bound, or a path."""
@@ -2399,7 +2455,8 @@ class CallTracer:
         """`Self::X` where the implementing type (``st``, the type of ``item``) defines `type X = ..;`: read in the
         impl's module and generics."""
         module, text = item.assoc[name]
-        return self.resolve_ast(parse_type(text), Scope(module, item.generics, st, self.subst_of(st)), depth + 1)
+        out = self.resolve_ast(parse_type(text), Scope(module, item.generics, st, self.subst_of(st)), depth + 1)
+        return _of_several(out, name in item.either)
 
     def _one_name(self, name: str, args, scope: Scope, depth: int) -> tuple[bool, Ty | None]:
         """Generics and local items take precedence over module bindings. Resolve imports and module
@@ -2439,9 +2496,12 @@ class CallTracer:
             if not item.alias_of:
                 return None
             subst = dict(zip(item.generics, resolved))
-            return self.resolve_ast(parse_type(item.alias_of), Scope(item.module, item.generics, scope.self_ty, subst),
-                                    depth + 1)
-        return Ty("item", item, args=resolved)
+            ty = self.resolve_ast(parse_type(item.alias_of), Scope(item.module, item.generics, scope.self_ty, subst), depth + 1)
+        else:
+            ty = Ty("item", item, args=resolved)
+        # `type Id = String` beside `type Id = Uuid` or `struct Id`, each under a `cfg`
+        others = [one for one in item.module.items.get(item.name, ()) if one is not item and one.kind in _TYPE_KINDS]
+        return _of_several(ty, any((one.kind, one.alias_of) != (item.kind, item.alias_of) for one in others))
 
     def bound_of(self, bounds: list[str], scope: Scope, depth: int) -> Ty:
         """The type a generic with these bounds stands for: the type one bound says alone, else a bound over its
@@ -2511,10 +2571,12 @@ class CallTracer:
 
     def field(self, ty: Ty | None, name: str) -> Ty | None:
         """The type of field ``name`` of a value of type ``ty``: a tuple's numbered element, or a workspace type's field."""
-        owner = next(iter(self.field_owners(ty, name)), None)
+        owners = self.field_owners(ty, name)
+        owner = next(iter(owners), None)
         if owner is None or owner.item is None:
             return owner.arg(int(name)) if owner is not None else None
-        return self.ty_text(owner.item.fields[name], Scope(owner.item.module, owner.item.generics, owner.as_borrowed(()), self.subst_of(owner)))
+        out = self.ty_text(owner.item.fields[name], Scope(owner.item.module, owner.item.generics, owner.as_borrowed(()), self.subst_of(owner)))
+        return _of_several(out, name in owner.item.either or said_twice((one.definition.module, one.definition.fields[name]) for one in owners))
 
     def field_owners(self, ty: Ty | None, name: str, depth: int = 0) -> list[Ty]:
         """The type that has field ``name`` in `x.name`, ``ty`` being the type of x: its own, else what its ``Deref`` or a smart pointer
@@ -2537,16 +2599,21 @@ class CallTracer:
         return list(found.values())
 
     def deref_target(self, ty: Ty) -> Ty | None:
-        module, text = ty.item.deref
-        return self.ty_text(text, Scope(module, ty.item.generics, ty, self.subst_of(ty)))
+        item = ty.definition
+        if item.deref is None:
+            return None
+        module, text = item.deref
+        out = self.ty_text(text, Scope(module, item.generics, ty, self.subst_of(ty)))
+        return _of_several(out, "*" in item.either or said_twice(one.deref for one in self._alike(item)))
 
     def elem(self, ty: Ty | None) -> Ty | None:
         """The element a ``for`` loop binds when iterating a value of this type."""
         if ty is None:
             return None
-        if ty.kind == "item" and "Item" in ty.item.assoc:  # impl Iterator / IntoIterator for a workspace type
-            module, text = ty.item.assoc["Item"]
-            return self.ty_text(text, Scope(module, ty.item.generics, ty, self.subst_of(ty)))
+        if ty.kind == "item" and "Item" in (item := ty.definition).assoc:  # impl Iterator / IntoIterator for a workspace type
+            module, text = item.assoc["Item"]
+            out = self.ty_text(text, Scope(module, item.generics, ty, self.subst_of(ty)))
+            return _of_several(out, "Item" in item.either)
         return self._ext_elem(ty) if ty.kind == "ext" else None
 
     def _ext_elem(self, ty: Ty) -> Ty | None:
@@ -2972,7 +3039,8 @@ class CallTracer:
         self_ty = recv if on_item or owner is None or owner.kind == "trait" else Ty("item", owner)
         self_ty = self_ty.as_borrowed(borrows(callee.self_text)) if self_ty is not None else None
         subst = self._receiver_subst(callee, recv)
-        return self.ty_text(callee.ret, Scope(callee.module, callee.generics, self_ty, subst))
+        ty = self.ty_text(callee.ret, Scope(callee.module, callee.generics, self_ty, subst))
+        return _of_several(ty, said_twice((one.module, one.ret) for one in self._alike(callee)))
 
     def _receiver_subst(self, callee, recv: Ty | None) -> dict:
         """The receiver's type arguments by parameter name, its own type's and then its impl's; none unless the
@@ -3019,6 +3087,7 @@ class CallTracer:
         if read is None:
             return None
         outside, self.on_a_likely = self.on_a_likely, False
+        outside_either, self.on_an_either = self.on_an_either, False
         if frame.own or frame.declared:
             with self._reading(node, src, frame):
                 ty = read(self, node, src, frame, cache, depth)
@@ -3027,6 +3096,9 @@ class CallTracer:
         if ty is not None and (self.on_a_likely or ty.likely):
             ty, self.on_a_likely = ty.as_likely(), True
         self.on_a_likely = self.on_a_likely or outside
+        if ty is not None and (self.on_an_either or ty.either):
+            ty, self.on_an_either = ty.as_either(), True
+        self.on_an_either = self.on_an_either or outside_either
         return ty
 
     @contextmanager
@@ -3049,7 +3121,7 @@ class CallTracer:
             return Ty("item", target[1]).as_borrowed(())
         item = target[1] if target[0] == "item" else None
         if item is not None and item.kind in ("const", "static"):
-            return self.ty_text(item.ret, Scope(item.module))
+            return self._type_of_a_constant(item)
         if item is not None and item.kind == "fn":
             return Ty("function", item)
         if item is not None and item.kind in ("struct", "union"):  # a unit struct value
@@ -3082,7 +3154,8 @@ class CallTracer:
             return ty.arg(0)
         if ty is not None and ty.kind == "item" and (item := ty.definition).await_output is not None:
             module, text = item.await_output
-            return self.ty_text(text, Scope(module, item.generics, ty, self.subst_of(ty)))
+            out = self.ty_text(text, Scope(module, item.generics, ty, self.subst_of(ty)))
+            return _of_several(out, "Output" in item.either)
         return ty
 
     def _infer_try(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
@@ -3098,6 +3171,8 @@ class CallTracer:
         if of is not None and of.type == "reference_expression" and node.children[0].type == "*":  # `*&mut v` is v
             return self.infer(of.child_by_field_name("value"), src, frame, cache, depth + 1)
         inner = self.infer(of, src, frame, cache, depth + 1)
+        if inner is not None and inner.kind == "item" and node.children[0].type != "*":
+            self.on_an_either = True  # `-x` and `!x` give the `Output` of an impl, which can be another type
         if inner is not None and inner.borrowed and node.children[0].type == "*":
             return inner.as_borrowed(inner.borrowed[1:])
         if inner is not None and inner.kind == "ext" and inner.last in _DEREF:
@@ -3151,9 +3226,14 @@ class CallTracer:
         if item is not None and item.kind == "fn":
             return Ty("function", item)
         if item is not None and item.kind in ("const", "static", "assoc_const"):
-            return self.ty_text(item.ret, Scope(item.module, {}, Ty("item", item.owner_item)
-                                                 if item.owner_item is not None else None))
+            return self._type_of_a_constant(item)
         return None
+
+    def _type_of_a_constant(self, item: Item) -> Ty | None:
+        owner = item.owner_item
+        out = self.ty_text(item.ret, Scope(item.module, {}, Ty("item", owner) if owner is not None else None))
+        beside = [one for one in owner.members.get(item.name, ()) if one.kind == item.kind] if owner is not None else self._alike(item)
+        return _of_several(out, said_twice((one.module, one.ret) for one in beside))
 
     def _infer_number(self, node, src: bytes, _frame: Frame, _cache, _depth: int) -> Ty | None:
         """`1u16` says its type; what a bare `1` is, its use decides."""
@@ -3504,7 +3584,8 @@ class CallTracer:
                     ty = Ty("closure", item=(value, src))
                 else:
                     ty = self.infer(value, src, frame, cache) if value is not None else None
-            self.bind(pat, ty, src, frame, saved=saved)
+            # `let to = File` under one `cfg`, `let to = Pipe` under the other
+            self.bind(pat, _of_several(ty, _has_a_cfg(let, src)), src, frame, saved=saved)
 
     def bind(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int = 0, saved: dict | None = None) -> None:
         """Bind a pattern's names in ``frame`` to the parts of ``ty`` they match, by the pattern's type (`_BIND`); any
@@ -3513,11 +3594,12 @@ class CallTracer:
             return
         read = self._BIND.get(pat.type)
         outside, self.in_a_likely = self.in_a_likely, self.in_a_likely or (ty is not None and ty.likely)
+        outside_either, self.in_an_either = self.in_an_either, self.in_an_either or (ty is not None and ty.either)
         if read is None and pat.type not in ("range_pattern", "scoped_identifier"):  # they compare, and give no name
             self._bind_untyped(pat, src, frame, saved)
         elif read is not None:
             read(self, pat, ty, src, frame, depth, saved)
-        self.in_a_likely = outside
+        self.in_a_likely, self.in_an_either = outside, outside_either
 
     def _bind_name(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         if _t(pat, src) in self.constant_names and not _always_binds(pat) and self._constant_at(_t(pat, src), frame):
@@ -3553,7 +3635,7 @@ class CallTracer:
         self.in_a_likely = self.in_a_likely and fields is None  # a pattern that names our own type fits no other: its fields are sure
         for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
             text, its = self._field_in_a_pattern(fields, owner, name, str(i))
-            self.bind(c, _taken_out(self.member_ty(text, its), ty), src, frame, depth + 1, saved)
+            self.bind(c, _taken_out(self.member_ty(text, its, str(i), name), ty), src, frame, depth + 1, saved)
             self._name_a_field(c, its, name, str(i), text, src, frame)
 
     def _bind_wrapped(self, kids, inner: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
@@ -3604,7 +3686,7 @@ class CallTracer:
             name = fp.child_by_field_name("name")
             sub = fp.child_by_field_name("pattern")
             text, its = self._field_in_a_pattern(fields, owner, named, _t(name, src)) if name is not None else (None, owner)
-            fty = _taken_out(self.member_ty(text, its), ty)
+            fty = _taken_out(self.member_ty(text, its, _t(name, src) if name is not None else "", named), ty)
             if sub is not None:
                 self.bind(sub, fty, src, frame, depth + 1, saved)
             elif name is not None:
@@ -3654,7 +3736,10 @@ class CallTracer:
         if saved is not None and name not in saved:
             saved[name] = frame.env.get(name, _MISSING), frame.parts.get(name)
         frame.parts.pop(name, None)
-        frame.env[name] = ty.as_likely() if self.in_a_likely and ty is not None else ty
+        if ty is not None:
+            ty = ty.as_likely() if self.in_a_likely else ty
+            ty = ty.as_either() if self.in_an_either else ty
+        frame.env[name] = ty
 
     def pattern_fields(self, head, ty: Ty | None, src: bytes, frame: Frame) -> tuple[dict | None, Ty | None]:
         """Field types (by name or index) of the struct or enum variant a pattern names, and its owner type."""
@@ -3685,10 +3770,14 @@ class CallTracer:
                 target = ("variant", prefix.item, name)
         return target
 
-    def member_ty(self, text: str | None, owner: Ty | None) -> Ty | None:
+    def member_ty(self, text: str | None, owner: Ty | None, key: str, variant: str) -> Ty | None:
+        """The type of the field ``key`` with this text, taken out of a struct or of a ``variant`` of an enum."""
         if not text or owner is None or owner.kind != "item":
             return None
-        return self.ty_text(text, Scope(owner.item.module, owner.item.generics, owner, self.subst_of(owner)))
+        item = owner.definition
+        out = self.ty_text(text, Scope(item.module, item.generics, owner, self.subst_of(owner)))
+        key = f"{variant}.{key}" if item.kind == "enum" else key
+        return _of_several(out, key in item.either or len(self._alike(item)) > 1)
 
     def value_target(self, name: str, frame: Frame):
         item = self._local(name, frame.scope, "value")
@@ -3774,6 +3863,20 @@ class CallTracer:
         if family is None:
             return self.std_ret(recv, name)
         return family(recv, name, lambda: self.closure_ret(closure, params, src, frame, cache, depth))
+
+
+def _of_several(ty: Ty | None, is_one: bool) -> Ty | None:
+    """The type, marked where another build has another one in its place."""
+    return ty.as_either() if ty is not None and is_one else ty
+
+
+def _has_a_cfg(statement, src: bytes) -> bool:
+    before = statement.prev_named_sibling
+    while before is not None and before.type in ("attribute_item", "line_comment", "block_comment"):
+        if re.match(rb"#\s*\[\s*cfg\s*\(", src[before.start_byte:before.end_byte]):
+            return True
+        before = before.prev_named_sibling
+    return False
 
 
 def _fields_of_known(ty: Ty | None, name: str) -> tuple[dict | None, Ty | None] | None:
@@ -4311,6 +4414,7 @@ def trace_calls(plugin, graph, st, ctx) -> dict[str, int]:
         if only and node is not None:
             node.metadata = {**(node.metadata or {}), "used_by_tests": [*(node.metadata or {}).get("used_by_tests", ()), target]}
     st.unsure_methods = methods_they_may_mean(graph, st.items, tracer.unplaced)
+    tracer.made_on.keep(graph)
     return dict(tracer.stats)
 
 

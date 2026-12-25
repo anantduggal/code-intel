@@ -287,7 +287,7 @@ def test_a_name_on_every_line_and_a_value_with_many_ways_are_worked_out_once(mon
         plain = getattr(of, method)
         monkeypatch.setattr(of, method, lambda *given: (asked.update([(method, key(*given))]), plain(*given))[1])
 
-    counted(go_uses, "_names", lambda _ctx, gone, path: (gone.id, path))
+    counted(go_uses, "_names", lambda _ctx, gone, path, sure: (gone.id, path, sure))
     counted(go_uses._Calls, "_declares", lambda _calls, name: name.start_byte)
     counted(go_uses._Calls, "_of_declaration", lambda _calls, name: name.start_byte)
     lines = "".join(f"\tprice({i})\n" for i in range(50))

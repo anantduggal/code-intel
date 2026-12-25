@@ -228,10 +228,15 @@ The first line writes the CLI, MCP and language references and the code map from
    - Search now finds symbols in a renamed module.
    ```
 
-   Preview with `python3 tools/changelog.py`. Leave `CHANGELOG.md` unchanged. The release script runs
-   `python3 tools/changelog.py --apply` in the combined checkout to insert the entries and remove their files.
+   Preview with `python3 tools/changelog.py`. Leave `CHANGELOG.md` from "Unreleased" on unchanged. The release script
+   runs `python3 tools/changelog.py --apply` in the combined checkout to insert the entries and remove their files.
    If your branch starts from an open pull request, keep its note and add your own. CI checks your branch
    against the nearest open pull request on its first-parent history and validates the combined changelog.
+
+   What stands above "Unreleased" is the short version, for people who do not read the full list. No program writes it: a
+   line comes in by hand, with the pull request, beside its entry. Write one only for what a user would tell somebody else:
+   something they can do now, or that is much faster, in one or two plain sentences and with the command. Most changes,
+   and nearly every fix, have none. It stands under the day on which the change comes to `main`, at most eight a day.
 3. Run `ruff check .`, `ruff format --check .` and `pytest -n 4 code_intel/tests/` before pushing.
    A test that starts the `claude` or the `codex` CLI names it: `@pytest.mark.program("codex")`. No other test finds one, and
    where the program is not installed the test is skipped.

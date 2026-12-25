@@ -1,5 +1,62 @@
 # Changelog
 
+## The short version
+
+What you can do now, or much faster, by the day it reached `main`. These are days of changes, not releases. The full
+list is under [Unreleased](#unreleased).
+
+### 25 December 2026
+
+- **`code-intel diff-impact` only says "will break" where something really breaks**, with the line and the reason. Code
+  that just uses what you changed is listed separately.
+- **Calls at the top of a script or test file are found too.** Before, `diff-impact` could say "0 affected" there.
+- **Change a limit, a timeout or a table, and `diff-impact` names the lines that read it**, in Python and Go, and in
+  TypeScript and JavaScript if it is exported.
+- **`diff-impact` and `prepush` give you the command that runs the right tests**, now for Go, Rust, JavaScript and
+  TypeScript too.
+- **`code-intel impact NAME` gives the lines of each function it lists, not just its first ten.** What does not fit is
+  counted.
+- **Your first review with the graph starts sooner**, with Claude or with `--no-model`: it reuses the graph that
+  `code-intel build` already made.
+- **Rust: `code-intel callers` finds who uses a constant or a procedural macro, and who passes a function along.**
+- **Express, Fastify, Hono and NestJS: routes are found even when their path is built from constants**, including a
+  Fastify plugin's prefix and a NestJS route's version.
+
+### 24 December 2026
+
+- **Review a GitHub pull request by its number:** `code-intel review --pr 123`. Your branch and files stay as they are.
+  It needs the `gh` program.
+- **Get a review sooner:** `code-intel review --quick`, with Codex. On 36 changes it usually took about 60 % of the time
+  and cost about one and a half times as much. Whether it finds as much is not proven.
+- **Ask how something works:** `code-intel explain task boards`, or ask your agent. You get the code, from where it
+  begins, and what your docs say about it.
+- **See who reads a field, who sets it, and to what:** `code-intel callers Order.total`, in Python, TypeScript,
+  JavaScript, Go and Rust.
+- **Vue and Svelte components are in the graph**, so a function that only a component uses now shows that use.
+- **`code-intel explore` is one drawing now:** what the project is made of, what depends on what, and in red what can
+  break.
+- **Answers come sooner after an edit.** In two Python projects we measured, the wait was about half as long. Changing a
+  version or a dependency in `package.json` or `pyproject.toml` no longer rebuilds everything.
+- **Your agent asks once who uses a function** and gets the lines with their code. In a very long list, the rest come as
+  file and line.
+
+### 23 December 2026
+
+- **Answers match your code as it is now**, committed or not, in Python, TypeScript and JavaScript, and since the 24th
+  in Go. After an edit in another language, you are told which file has changed.
+- **`code-intel review` covers everything a pull request from your branch would hold**, including what you have not
+  committed yet.
+- **Reviews say how severe their issues are, worst first.**
+- **A plain `code-intel review` uses Codex if you are logged in there**, and Claude otherwise.
+- **Requests made with `fetch`, axios or another known client are linked to their route, however your TypeScript project
+  is laid out.** `code-intel callers HANDLER` names the function that sends the request.
+- **`code-intel callers NAME` gives the line of each call**, not only the function it is in; since the 24th, for all of
+  them.
+- **Your agent can get the code of one function, or of several at once**, with the `context` tool. For a very long one
+  it gets the beginning, and where the rest is.
+- **Go: `code-intel callers` on a type names who uses it**, and a call through an interface in your project leads to
+  every method it may run.
+
 ## Unreleased
 
 ### Security
@@ -105,6 +162,13 @@
   build again.
 
 ### Added
+- **This page begins with a short version.** What you can do now with the changes of a day, in a few lines and with the command.
+  The full list stays below.
+- **Python: a function that a function gives back is followed.** `make()()`, `make = outer()` and then `make()`, a fixture that gives a function back, `self.make = outer()` and
+  then `self.make()`: the call leads to the function that runs, and what it returns has its type. However many functions stand in a row, each giving back what the
+  next one gives, the last one is found, and no length of such a row ends a build.
+  Where a type is written for such a function (`def make() -> Handler:`), who calls it is a caller of that type's `__call__`, too.
+  Of one of several classes, `kind = Proxy if test else Mock`, `kind().start()` leads to `start`.
 - **Rust: who uses a constant.** `callers` of a `const`, a `static` or an associated constant said "No callers" and listed lines of text, and `impact`
   said "0 dependents". Now they name the functions, types, signatures and other constants that use it, each with its place: in an array's length, a
   pattern, a const argument, a format string (`"{LEN}"`), a macro. Who sets a `static mut` is told as well, and a call on a static that the function
@@ -442,6 +506,21 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`review` no longer takes the import of a module for a use of a function of the same name.** `from app import rate` loads `app/rate.py`. When the
+  function `rate` in it went and a file used something else of the module, `rate.OLD`, the review warned that the file still uses `rate`.
+- **A TypeScript type that only has another name is no change for who calls the function.** `wrap(id: string)` that becomes `wrap(id: Id)` with
+  `type Id = string` told every caller "the type of `id` changed", and an alias in the result "its return type changed". The two are read as
+  types now, through aliases, what is given to their parameters and, for a parameter, interfaces, also from another file. What changed in the
+  type itself is listed there, not at each function that names it. The same for an object that gets a key which can be left out, with a comment
+  above it: the comment was taken for a key that has to be there.
+- **Go: `diff-impact` and `code-intel pr` say who breaks when a function or a type goes.** `diff-impact` told each line that has the word as "unclear", also one with a
+  name of its own. Now a line that uses it is among the places that break, in its package and in others, in tests, and under another name of the import; where only some
+  builds lose it, the line says which: `main.go:5 on windows`. A line that goes on working, as through an alias, is not told, and one that may read another copy of the
+  package, as another module of the repository that asks for a published version, is unclear. `--fail-on removed-referenced` counts these lines of Go as well.
+- **`review` no longer says that a call on another type misses a Rust method that is gone.** `impl ToString for Part` went, and `review` named every
+  `x.to_string()` in the files that take the module, of texts and numbers too. The graph says now of a call without a link what it is made on, and `review`
+  leaves out the calls whose type is known, was the same before, and has no part in it that lost the method. `diff-impact` names them as before, as unclear.
+  A method that a `#[derive(..)]` gives in place of an `impl`, as clippy asks for `Default`, is not gone either.
 - **A Go declaration that says the same in other words is no change for who calls the function.** `func Add(x interface{})` that becomes
   `func Add(x any)`, `[]byte` for `[]uint8`, `os.FileMode` for `fs.FileMode`, another name for a parameter, results that lose their
   names: `diff-impact` and `pr` listed every caller under "may not fit" for that. The types are read now, each as its own side of the diff
@@ -1886,6 +1965,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- For contributors: a pull request may write in the short version of `CHANGELOG.md`, the part above "Unreleased", beside
+  its own entry. The check refused every edit of that file. The full list below is still written by the release script
+  alone.
 - **Each case of the tests for an update has a repository of its own.** In the one that they shared, a case could do the work that
   another was there to ask for, and hide what is wrong with it. Nothing changes in how code-intel behaves.
 - **A test asks again that a test run which kept every trace says nothing of the trace limit.** That question got lost when the

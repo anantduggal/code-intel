@@ -308,6 +308,28 @@ def test_a_module_that_is_loaded_when_it_is_first_needed_ends_no_review(git_repo
     assert not [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.severity == "error"]
 
 
+MODULE_USED = {
+    "something else of it": ("from app import rate\n\n\ndef show():\n    return rate.OLD, rate.other()\n", set()),
+    "the function in it": ("from app import rate\n\n\ndef show():\n    return rate.rate()\n", {5}),
+    "the function itself": ("from app.rate import rate\n\n\ndef show():\n    return rate()\n", {1, 5}),
+}
+
+
+@pytest.mark.parametrize("edited", ["", "\n\nMORE = 1\n"], ids=["as it was", "edited"])
+@pytest.mark.parametrize(("use", "told"), MODULE_USED.values(), ids=MODULE_USED)
+def test_an_import_of_a_module_is_no_use_of_the_function_of_its_name(git_repo, use, told, edited):
+    repo = git_repo("rates")
+    rate = "OLD = 1\n\n\ndef other():\n    return 2\n"
+    for path, text in {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/rate.py": rate + "\n\ndef rate():\n    return 1\n", "app/desk.py": use}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("app/rate.py", rate)
+    repo.write("app/desk.py", use + edited)
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert {e.line for f in found for e in f.evidence if e.path == "app/desk.py"} == told
+
+
 def test_a_function_that_is_imported_when_it_is_first_needed_is_told_when_it_went(git_repo):
     """The name of the file has two givers, ``None`` and the import, and the import fails."""
     repo = git_repo("late")

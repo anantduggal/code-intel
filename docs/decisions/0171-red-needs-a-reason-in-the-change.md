@@ -51,7 +51,8 @@ failed 73 of the 127 commits in which every changed function that was compared h
 - A Go type in other words (`any` for `interface{}`, `os.FileMode` for `fs.FileMode`) is no changed type, and another name for a parameter is no change there: no call
   can say it. Names that stand in another place among the same types are told, since nothing else shows that a call gives one for the other.
 - The types of what a call gives are asked in Go alone. A changed type is "may not fit" elsewhere, and so is a call of a name with several
-  signatures in TypeScript, unless none of them takes so many arguments.
+  signatures in TypeScript, unless none of them takes so many arguments. A TypeScript type that only has another name (`type Id = string`; for
+  a parameter also an interface with the same members) is no changed type.
 - A call in a Rust macro is counted by its commas, and "may not fit" where one can be of something else (a closure).
 - An interface that asks for one method more: who says that it implements it is told where it lacks that, in TypeScript and Rust. In Go
   nobody says so, and the place that hands a value over as the interface breaks: the build of the graph knows both types there, and those of

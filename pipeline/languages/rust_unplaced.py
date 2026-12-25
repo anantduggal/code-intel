@@ -8,13 +8,19 @@ the place of such a call as the reason. What a call may mean, by the language's 
 - where the type is known and has no such method, only a method of a trait: a project's trait can be implemented for `Vec<T>`, but nobody can
   write a method of `Vec` itself, nor can the method of one struct be called on another. Not so on a type that derefs to what is not known,
   such as `LazyLock` or a type of another crate.
+
+What such a call by a dot is made on is kept on its file as far as it is known (`MadeOn`): when a method goes, `review` asks whose it was.
 """
 
 from __future__ import annotations
 
 import re
 from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple
+
+from code_intel.constants import NodeKind
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -42,6 +48,30 @@ class UnplacedCall(NamedTuple):
             return False
         own = sum(name != "self" for name, _type in method.params)  # `self: Arc<Self>` stands among them
         return self.arguments is None or self.arguments == own + (self.by_path and takes_self)
+
+
+@dataclass
+class MadeOn:
+    """What the calls without a link are made on: by file, name and line the types, written out (`CallTracer._written_out`); None where one is not known."""
+
+    by_place: dict[tuple[str, str, int], set[str] | None] = field(default_factory=dict)
+
+    def add(self, call: UnplacedCall, name: str, on: str | None) -> None:
+        """One line can have several calls, and one call another type under another `cfg`: all of them have to be known."""
+        place = call.path, name, call.line
+        before = self.by_place.get(place, set())
+        self.by_place[place] = None if before is None or on is None else before | {on}
+
+    def keep(self, graph: KnowledgeGraph) -> None:
+        """Write on each file ``made_on``: name -> type -> lines. A line that is not there has a call on nobody knows what, or none."""
+        found: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+        for (path, name, line), types in sorted(self.by_place.items(), key=lambda one: one[0]):
+            for each in sorted(types or ()):
+                found[path][name][each].append(line)
+        for path, names in found.items():
+            node = graph.get_node(f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}")
+            if node is not None:
+                node.metadata = {**(node.metadata or {}), "made_on": {name: dict(types) for name, types in names.items()}}
 
 
 def opening_of(tokens: list[SyntaxNode], closing: int) -> int:

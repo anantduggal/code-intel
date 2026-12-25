@@ -77,10 +77,11 @@ def _defined_nowhere(adapter: Any, names: list[str]) -> set[str]:
 
 
 def _by_file(uses: Any) -> list[dict[str, Any]]:
-    lines: dict[str, set[int]] = {}
+    """With ``where``, in words, for the lines that lose the name in some builds only: " on windows"."""
+    lines: dict[tuple[str, str], set[int]] = {}
     for u in uses:
-        lines.setdefault(u.path, set()).add(u.line)
-    return [{"file_path": path, "lines": sorted(at)} for path, at in sorted(lines.items())]
+        lines.setdefault((u.path, u.where), set()).add(u.line)
+    return [{"file_path": path, "lines": sorted(at), **({"where": where} if where else {})} for (path, where), at in sorted(lines.items())]
 
 
 def _users(adapter: Any, uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]]:
