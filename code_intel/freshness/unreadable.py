@@ -184,15 +184,20 @@ def read_hidden(
     states: Mapping[str, FileState],
     mounted: Mapping[str, tuple[Path, Scanner]],
     before: BuildManifest | None,
-    anew: Set[str] | None = None,
+    update: bool = False,
 ) -> list[str]:
     """The files that were hidden from git when their text in ``states`` was read. ``mounted``: each folder, with what listed its files.
-    ``anew``: those that an update read; of the others, and of one that this build has as it was, the build ``before`` says it."""
+    An *update* read those whose text is another one than in the build ``before``, a settings file as well as code. Of the others, and of one
+    that this build has as it was, that build says it."""
     now = {mount + name for mount, (root, scanner) in mounted.items() for name in _hidden(root, scanner)}
     of_then = set(states) if before is None or before.read_hidden is None else set(before.read_hidden)
+    stored = (before.read_files if before is not None else None) or {}
+
+    def is_as_stored(path: str) -> bool:
+        return path in stored and as_read(stored[path]).sha256 == as_read(states[path]).sha256
 
     def hidden(path: str) -> bool:
-        return path in (of_then if path in noted().as_before or (anew is not None and path not in anew) else now)
+        return path in (of_then if path in noted().as_before or (update and is_as_stored(path)) else now)
 
     return sorted(filter(hidden, states))
 

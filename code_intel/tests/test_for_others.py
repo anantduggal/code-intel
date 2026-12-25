@@ -23,6 +23,7 @@ from code_intel.db import GraphStore
 from code_intel.explorer import app as explorer
 from code_intel.explorer import command
 from code_intel.freshness.ask import UpdateFailed
+from code_intel.graph_diff import load_graph
 from code_intel.intent import pr_enricher
 from code_intel.intent.store import IntentStore
 from code_intel.mcp.tools import synthesize
@@ -364,8 +365,8 @@ def test_the_second_graph_leaves_out_what_the_stored_one_does(shop, monkeypatch)
 _NAMES = ("sql", {"query": "SELECT name, docstring FROM CodeNode"})
 
 
-def _answers(monkeypatch, *steps) -> list[str]:
-    """What a server for other machines says of all names and docstrings, after each of the *steps*."""
+def _answers(monkeypatch, *steps, ask=_NAMES) -> list[str]:
+    """What a server for other machines says of all names and docstrings (or to *ask*), after each of the *steps*."""
     said: list[str] = []
     servers = _servers(monkeypatch)
 
@@ -374,7 +375,7 @@ def _answers(monkeypatch, *steps) -> list[str]:
             for step in steps:
                 step()
                 try:
-                    said.append(str(asyncio.run(servers[0].call_tool(*_NAMES))))
+                    said.append(str(asyncio.run(servers[0].call_tool(*ask))))
                 except UpdateFailed as why:
                     said.append(str(why))
 
@@ -427,6 +428,26 @@ def test_what_was_read_while_it_was_hidden_is_not_told_later(shop, monkeypatch, 
             shop.write("shop/app.py", "from shop.login import start\n\n\ndef begin():\n    return start(2)\n")
         said = _answers(monkeypatch, lambda: None) if way == "a server from then on" else [_docs(shop, monkeypatch, build=False)]
     assert all("Begins." in each and "MINE" not in each for each in said)
+
+
+@pytest.mark.parametrize("flag", FLAGS)
+def test_a_hidden_edit_of_the_settings_that_an_update_took_in_is_not_told_later(shop, monkeypatch, flag):
+    """Git sees the file again, and a question waits for no build here: the project has Go, too."""
+    settings = '[project]\nname = "shop"\nversion = "1"\n\n[project.scripts]\nshop = "shop.app:begin"\n'
+    shop.write("pyproject.toml", settings)
+    shop.write("go.mod", "module shop\n\ngo 1.22\n")
+    shop.write("till.go", "package shop\n\nfunc Open() int { return 1 }\n")
+    shop.commit("settings, and a till in Go")
+    _run("build")
+    shop.git("update-index", flag, "pyproject.toml")
+    shop.write("pyproject.toml", settings + 'MINE = "shop.login:start"\n')
+    _run("build", "--incremental")
+    entry = next(n for n in load_graph(shop.path / ".code-intel").iter_nodes() if n.id == "shop/login.py:start:Function")
+    assert "MINE" in str(entry.metadata)
+    shop.git("update-index", flag.replace("--", "--no-"), "pyproject.toml")
+    shop.git("checkout", "pyproject.toml")
+    (said,) = _answers(monkeypatch, lambda: None, ask=("sql", {"query": "SELECT name, metadata FROM CodeNode"}))
+    assert "begin" in said and "MINE" not in said
 
 
 def test_a_hidden_edit_that_waits_for_the_next_build_is_not_told_either(shop, monkeypatch):
