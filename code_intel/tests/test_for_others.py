@@ -21,11 +21,14 @@ from mcp.server.fastmcp import FastMCP
 from code_intel import cli, for_others
 from code_intel.db import GraphStore
 from code_intel.explorer import app as explorer
+from code_intel.explorer import command
 from code_intel.freshness.ask import UpdateFailed
 from code_intel.intent import pr_enricher
 from code_intel.intent.store import IntentStore
 from code_intel.mcp.tools import synthesize
+from code_intel.synthesis import commands
 from code_intel.synthesis.module_docs import SUMMARY_NOTE
+from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.synthesizer import SynthesisResult
 from pipeline.file_state import MISSING
 from pipeline.fingerprint import BuildManifest
@@ -119,13 +122,13 @@ def _pr(repo, _monkeypatch) -> str:
 def _synthesize(_repo, monkeypatch) -> str:
     asked: list[str] = []
     monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up")
-    monkeypatch.setattr(cli, "has_extra", lambda _name: True)
+    monkeypatch.setattr(commands, "has_extra", lambda _name: True)
 
     def ask(ctx, _model) -> SynthesisResult:
-        asked.append(cli.format_context_for_llm(ctx))
+        asked.append(format_context_for_llm(ctx))
         return SynthesisResult("Totals", "# Totals\n\nWhat the model says.\n", "small", 1, 1, "stand-in", False)
 
-    monkeypatch.setattr(cli, "synthesize_feature", ask)
+    monkeypatch.setattr(commands, "synthesize_feature", ask)
     _run("build")
     _run("synthesize", "HEAD~1..HEAD")
     return asked[0]
@@ -179,7 +182,7 @@ def _tool(_repo, monkeypatch) -> str:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up")
 
     def ask(ctx, _model) -> SynthesisResult:
-        asked.append(cli.format_context_for_llm(ctx))
+        asked.append(format_context_for_llm(ctx))
         return SynthesisResult("Totals", "# Totals\n\nWhat the model says.\n", "small", 1, 1, "stand-in", False)
 
     monkeypatch.setattr(synthesize, "synthesize_feature", ask)
@@ -215,7 +218,7 @@ def _served(*args: str):
             for tool, given in (("impact", {"symbol": "begin", "direction": "callees"}), ("context", {"symbol": "start"})):
                 said.append(str(asyncio.run(servers[0].call_tool(tool, given))))
 
-        monkeypatch.setattr(cli.uvicorn, "run", asks)
+        monkeypatch.setattr(command.uvicorn, "run", asks)
         _run("build")
         _run("serve", *args)
         return "\n".join(said)
@@ -311,7 +314,7 @@ def test_a_server_for_others_starts_where_git_says_nothing(shop, monkeypatch, tm
     else:
         monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
     served: list[object] = []
-    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **_kw: served.append(app))
+    monkeypatch.setattr(command.uvicorn, "run", lambda app, **_kw: served.append(app))
     _run("serve", "--host", "0.0.0.0")
     assert served
 
@@ -320,7 +323,7 @@ def test_a_hidden_edit_in_a_repository_that_git_does_not_read_is_not_served(shop
     _hide(shop, FLAGS[0])
     _run("build")
     monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
-    monkeypatch.setattr(cli.uvicorn, "run", lambda *_a, **_kw: pytest.fail("it is served"))
+    monkeypatch.setattr(command.uvicorn, "run", lambda *_a, **_kw: pytest.fail("it is served"))
     done = CliRunner().invoke(cli.cli, ["serve", "--host", "0.0.0.0"])
     assert done.exit_code == 1 and "hide from git" in done.output and "safe.directory" in done.output
 
@@ -375,7 +378,7 @@ def _answers(monkeypatch, *steps) -> list[str]:
                 except UpdateFailed as why:
                     said.append(str(why))
 
-    monkeypatch.setattr(cli.uvicorn, "run", asks)
+    monkeypatch.setattr(command.uvicorn, "run", asks)
     _run("serve", "--host", "0.0.0.0")
     return said
 
