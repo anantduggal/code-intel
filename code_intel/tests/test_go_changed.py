@@ -472,6 +472,20 @@ def test_a_type_that_is_written_another_way(git_repo, what: str) -> None:
     assert [f.title for f in _reviewed(git_repo, *states)] == told
 
 
+@pytest.mark.parametrize(
+    ("was", "now", "told"),
+    [
+        ('"github.com/go-kit/kit/log" log.Logger', '"github.com/go-kit/log" log.Logger', False),  # the first is an alias of the second
+        ('"golang.org/x/net/context" context.Context', '"context" context.Context', False),  # and this one of Go's own
+        ('"log" *log.Logger', '"log/slog" *slog.Logger', True),
+    ],
+)
+def test_a_type_of_another_module(git_repo, was: str, now: str, told: bool) -> None:
+    """Two names are two types where both sources are here to say so."""
+    states = ({"shop.go": f"package shop\n\nimport {at}\n\nfunc New(l {takes}) {{}}\n"} for at, takes in (was.split(), now.split()))
+    assert [f.title for f in _reviewed(git_repo, *states)] == ["public `New` takes other arguments"] * told
+
+
 def test_one_more_type_parameter(git_repo) -> None:
     box = "package shop\n\ntype Box[T any] struct{ In T }\n\nfunc (b Box[T]) Get() T { return b.In }\n"
     after = "package shop\n\ntype Box[T, U any] struct{ In T }\n\nfunc (b Box[T, U]) Get() T { return b.In }\n"

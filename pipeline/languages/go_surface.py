@@ -175,7 +175,7 @@ class Syntax:
 class Package:
     """What the files of one folder declare, in all builds together."""
 
-    at: str
+    at: str  # a folder of the project, or what ``outside`` makes of an import path
     name: str = ""
     clause: Place | None = None  # where the name stands
     names: dict[str, Place] = field(default_factory=dict)
@@ -213,6 +213,12 @@ class _Step:
 
 
 _STEPS = count(1)
+
+
+def outside(path: str) -> str:
+    """How a package is called that is not the project's, by its import path, as Go's compiler writes it where two have one name:
+    `"log".Logger`. No folder is called so: a project may have a folder `log` of its own."""
+    return f'"{path}"'
 
 
 def read_package(at: str, files: Iterable[tuple[str, bytes]], called: str = "", *, tests: bool = False) -> Package:
@@ -723,12 +729,38 @@ class Surface:
                 return ((NAMED, f"{target.at}.{word.name}"),), 0
             passed.add(at)
             package, word = target, alias
-        written = {alias: path for alias, path in word.imports if alias}
-        return ((NAMED, f"{written.get(word.package, word.package)}.{word.name}"),), 0
+        return ((NAMED, f"{outside(self._path_of(word))}.{word.name}"),), 0
+
+    def _path_of(self, link: Link) -> str:
+        """The import path of a package whose source is not on this machine. What a plain import is called stands in that source: mostly it is
+        a part of the path, `github.com/go-kit/log`, `gopkg.in/yaml.v3`. Where no path has the name, that alone is known."""
+        plain = []
+        for alias, path in link.imports:
+            if alias == link.package:
+                return path
+            if not alias and self.imported(path) is None:
+                plain.append(path)
+        likely = [path for path in plain if link.package in path.split("/")[-2:]] or [path for path in plain if link.package in path]
+        return "|".join(sorted(likely)) or f"?{link.package}"
 
     def home(self, package: Package, at: str) -> Package | None:
-        """The package of a folder or an import path, as ``package`` sees it: itself with its tests."""
-        return package if at == package.at else self.package(at) if at in self._files else self.imported(at)
+        """The package that ``Package.at`` names, as ``package`` sees it: itself with its tests."""
+        return package if at == package.at else self.at(at)
+
+    def at(self, at: str) -> Package | None:
+        """The package that ``Package.at`` names; None where its source is not on this machine."""
+        path = at.strip('"')
+        return self.package(at) if at in self._files else self.imported(path) if at == outside(path) else None
+
+    def can_be_one(self, one: Written, other: Written) -> bool:
+        """Whether two types can be the same, as far as this machine knows. An alias stands in the source of its package, and where that is
+        nowhere here, another name proves no other type: `golang.org/x/net/context.Context` is Go's own one. No type of the project is one of these."""
+
+        def alike(a: tuple[str, str], b: tuple[str, str]) -> bool:
+            homes = [word.rpartition(".")[0] for _how, word in (a, b)]
+            return a == b or (a[0] == b[0] == NAMED and all(at[:1] == '"' for at in homes) and None in map(self.at, homes))
+
+        return len(one) == len(other) and all(map(alike, one, other))
 
     def imported(self, path: str) -> Package | None:
         """The package of an import path; None where its source is not on this machine."""
@@ -745,12 +777,12 @@ class Surface:
                 return self.package(below) if below in self._files else None
         if (std := std_declarations().get(path)) is not None:
             name = std_name(path)
-            return read_package(path, ((f"{name}.go", f"package {name}\n{source}\n".encode()) for source in std.values()))
+            return read_package(outside(path), ((f"{name}.go", f"package {name}\n{source}\n".encode()) for source in std.values()))
         for folder in (each.rpartition("/")[0] for each in self._mod_files):  # beside a go.work as well
             if (vendored := "/".join(filter(None, (folder, "vendor", path)))) in self._files:
-                return self.package(vendored)
+                return read_package(outside(path), ((each, self._read(each)) for each in self._files[vendored]))
         files = self._others.files(path)
-        return read_package(path, ((file.name, file.read_bytes()) for file in files)) if files else None
+        return read_package(outside(path), ((file.name, file.read_bytes()) for file in files)) if files else None
 
     def target(self, package: Package, link: Link) -> Package | None:
         """The package that declares what a link names; None where its source is not on this machine."""
