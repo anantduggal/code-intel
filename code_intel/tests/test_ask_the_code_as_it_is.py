@@ -344,6 +344,9 @@ def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, mo
     if change == "a setting of Python":
         repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "2"\n')
     repo.commit("change")
+    if change in ("a workflow", "a setting of Python"):  # what the stages over the whole graph read, and no more
+        assert _callers("shop/cart.py:total") == {"order"}
+        assert json.loads((_db(repo).parent / "freshness.jsonl").read_text().splitlines()[-1])["incremental"]
     _no_build(monkeypatch)
     assert _callers("shop/cart.py:total") == {"order"}
 

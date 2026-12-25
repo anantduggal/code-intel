@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import io
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ if TYPE_CHECKING:  # a question that needs no parser loads none
     from tree_sitter import Node
 
 _texts: dict[str, bytes] | None = None  # absolute path -> what the file held
+_left: dict[str, tuple[Callable[[], bytes] | None, bool]] = {}  # see :func:`leave`
 
 
 @contextlib.contextmanager
@@ -40,6 +42,40 @@ def read_instead(path: Path, text: bytes) -> None:
     """Whoever reads the file until :func:`each_file_once` ends gets this ``text``."""
     assert _texts is not None
     _texts[str(path.absolute())] = text
+
+
+@contextlib.contextmanager
+def leaving() -> Iterator[None]:
+    """What :func:`leave` says holds until this ends: for an update, and not for the build of the whole graph that may take its place."""
+    try:
+        yield
+    finally:
+        _left.clear()
+
+
+def leave(path: Path, text: Callable[[], bytes] | None, *, listed: bool) -> None:
+    """Whoever asks for the file while this is :func:`leaving` it finds it as an earlier build did, whatever is on the disk: an update that
+    does not take an edit in must not read half of it. *text*: asked for when somebody reads it; None where there was no such file.
+    *listed*: git listed it."""
+    _left[str(path.absolute())] = text, listed
+
+
+def is_left(path: Path) -> bool:
+    return bool(_left) and str(path.absolute()) in _left
+
+
+def was_there(path: Path) -> bool:
+    """Of a file that :func:`is_left`."""
+    return _left[str(path.absolute())][0] is not None
+
+
+def left_beside(root: Path, listed: Iterable[str]) -> list[str]:
+    """*listed*, git's files under *root*, as they were: without what came since, and with what went."""
+    if not _left:
+        return list(listed)
+    top = root.absolute()
+    here = {Path(path).relative_to(top).as_posix(): was_listed for path, (_, was_listed) in _left.items() if Path(path).is_relative_to(top)}
+    return sorted({name for name in listed if name not in here} | {name for name, was_listed in here.items() if was_listed})
 
 
 class Places:
@@ -67,6 +103,11 @@ def read_source(path: Path) -> bytes:
     if _texts is None:
         return path.read_bytes()
     where = str(path.absolute())
+    if where in _left:
+        text, _ = _left[where]
+        if text is None:
+            raise FileNotFoundError(errno.ENOENT, "not there when the graph was built", where)
+        return text()
     known = _texts.get(where)
     if known is None:
         known = _texts[where] = path.read_bytes()

@@ -21,7 +21,6 @@ from pipeline import repo_files
 from pipeline.frameworks.base import BaseFrameworkPlugin
 from pipeline.frameworks.context import FrameworkCtx, local_name
 from pipeline.frameworks.pyindex import py_index
-from pipeline.package_names import read_small
 
 _EVENT = "on_"
 _USUAL = ("mkdocs.yml", "mkdocs.yaml")  # what MkDocs looks for without ``-f``
@@ -62,7 +61,7 @@ def _hook_files(ctx: FrameworkCtx, endings: tuple[str, ...]) -> Iterator[tuple[s
 
 def _settings(root: Path, path: str, below: frozenset[str] = frozenset()) -> dict[str, Any]:
     """The settings of a file with those that it inherits; {} for a file that has no say about hooks."""
-    text = read_small(root, root / path)
+    text = repo_files.read_small(root, root / path)
     if not below and "hooks" not in text and "INHERIT" not in text:
         return {}
     try:

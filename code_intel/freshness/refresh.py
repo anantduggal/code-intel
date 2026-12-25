@@ -25,9 +25,9 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import GraphStore, UnreadableDatabase
-from code_intel.freshness.current import compare, is_waited, of_no_language, waited_for, without_what_is_left
+from code_intel.freshness.current import compare, is_waited, of_no_language, settings_that_move, waited_for, without_what_is_left
 from code_intel.freshness.delta import RowChanges, stale_records
-from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts, read_hidden
+from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts, read_as_stored, read_hidden
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.profiling import no_op, stage
@@ -80,7 +80,7 @@ from pipeline.py_imports import records
 from pipeline.references import collect_name_reads
 from pipeline.repo_files import LookedFor, RepoReads, noted, noting_reads
 from pipeline.scan import ScanContext
-from pipeline.source import read_source, read_source_text
+from pipeline.source import leaving, read_source, read_source_text
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import is_ts, walk_ts_repo
@@ -162,6 +162,8 @@ class _Changes:
     whole: DoneWhole = field(default_factory=DoneWhole)
     waits: frozenset[str] | None = None  # for a question that does not wait for all (``waited_for``)
     left: frozenset[str] = frozenset()  # the changed files that it leaves to the next build
+    moves: frozenset[str] = frozenset()  # of these, the settings of Python that need one (``settings_that_move``)
+    taken: frozenset[str] = frozenset()  # the files that came or changed and that it takes in, settings too
 
     @cached_property
     def be_gone(self) -> set[str]:
@@ -208,6 +210,7 @@ def in_backend_tree(path: str) -> bool:
 
 
 @noting_reads
+@leaving()
 def refresh(
     repo_path: Path,
     db_path: Path,
@@ -413,7 +416,7 @@ def _find_changes(
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
-    waits, left = waited_for(manifest) if for_a_question else None, dict[str, str]()
+    waits, left, moves = waited_for(manifest) if for_a_question else None, dict[str, str](), frozenset[str]()
     folders = manifest.looked_for.changed_folders(repo_path)
     if waits is None and (folder := of_no_language(folders)) is not None:
         return Fallback(f"{folder} came, went or changed, and types are read there")
@@ -421,7 +424,9 @@ def _find_changes(
         now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     noted().at_start = now
     if waits is not None:
-        now = without_what_is_left(manifest, now, waits, left, folders)
+        moves = settings_that_move(repo_path, manifest, now)
+        now = without_what_is_left(manifest, now, waits, left, folders, moves)
+        read_as_stored(work.store.path.parent, manifest, left, {"": repo_path})
     now = as_read_here(now)
     left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
@@ -447,6 +452,8 @@ def _find_changes(
         whole=whole,
         waits=waits,
         left=frozenset(left),
+        moves=moves,
+        taken=frozenset(chain(changed.added, changed.modified, beside.added, beside.modified)),
     )
     if waits is None:  # else a build of the whole graph is what nobody should wait for
         too_much = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history) or _too_broad(changes, work.graph)
@@ -1292,11 +1299,13 @@ def _write_search_and_manifest(
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
     if changes.waits is not None:
-        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
+        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {}, moves=changes.moves)
     manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
     manifest.as_before = sorted(noted().as_before)
-    manifest.read_hidden = read_hidden(manifest.read_files, {"": (repo_path, scan.scanner)}, work.manifest, update=True)
-    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.paths)
+    folders = {"": (repo_path, scan.scanner)}
+    manifest.read_hidden = read_hidden(manifest.read_files, folders, work.manifest, update=True)
+    keep_texts(output_dir, manifest, folders, changes.taken)
+    manifest.texts_of = work.manifest.texts_of or work.manifest.be_commit_sha
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])

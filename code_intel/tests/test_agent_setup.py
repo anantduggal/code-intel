@@ -187,8 +187,15 @@ def test_after_setup_no_answer_calls_the_graph_old(tmp_path, guide):
         assert told() == before, form
         now = diff_graphs(graph, load(db), all_columns=True)
         assert not (now.nodes_only_a or now.nodes_changed or now.edges_only_a or now.edges_changed)  # only what setup made is new
+    # what a folder is for stands in the graph, so the next answer takes it in, also beside Rust
     guides.write_text(GUIDE.replace("sells", "buys"))
-    assert "AGENTS.md changed since the graph was built" in told()
+    (repo.path / "src" / "AGENTS.md").write_text("# Prices\n\nDeprecated: ask the till.\n")
+    assert "AGENTS.md" not in told()
+    build(repo.path, tmp_path / "fresh" / "graph.db", incremental=False)
+    fresh = load(tmp_path / "fresh" / "graph.db")
+    assert diff_graphs(graph, fresh, all_columns=True).nodes_changed
+    now = diff_graphs(load(db), fresh, all_columns=True)
+    assert not (now.nodes_only_a or now.nodes_only_b or now.nodes_changed or now.edges_only_a or now.edges_only_b or now.edges_changed)
 
 
 def test_setup_leaves_the_graph_to_a_build_that_runs(tmp_path):

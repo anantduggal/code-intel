@@ -19,7 +19,6 @@ Matching errs toward keeping a module's API status:
 from __future__ import annotations
 
 import re
-import stat
 import subprocess
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
@@ -29,7 +28,6 @@ from pipeline import repo_files
 
 _SUFFIXES = (".sh", ".bash", ".zsh", ".yml", ".yaml")
 _NAMES = frozenset({"Makefile", "makefile", "GNUmakefile", "Dockerfile", "Procfile", "justfile", "Justfile"})
-_MAX_BYTES = 256 * 1024
 _MAX_FILES = 2000
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?w?")
 _LAUNCHERS = frozenset({"torchrun", "deepspeed"})
@@ -61,7 +59,7 @@ def _refs(repo_path: Path) -> Iterator[tuple[str, str]]:
     """(launcher directory relative to the repository, script path) for every script a launcher starts."""
     for rel in _launchers(repo_path):
         where = rel.rsplit("/", 1)[0] if "/" in rel else ""
-        for command in _commands(_read(repo_path, repo_path / rel)):
+        for command in _commands(repo_files.read_small(repo_path, repo_path / rel)):
             script = _script(_TOKEN.findall(command))
             if script:
                 yield where, script
@@ -128,15 +126,3 @@ def _launchers(repo_path: Path) -> list[str]:
         return []
     repo_files.look_for(*_NAMES, endings=_SUFFIXES)
     return [f for f in names if f.rsplit("/", 1)[-1] in _NAMES or f.endswith(_SUFFIXES)][:_MAX_FILES]
-
-
-def _read(root: Path, path: Path) -> str:
-    """The text of a regular file of at most _MAX_BYTES (not a link, a FIFO or a device), else ""."""
-    try:
-        st = path.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BYTES:
-            return ""
-        return repo_files.read_text(root, path, errors="replace")
-    except OSError:
-        repo_files.is_file(root, path)  # noted: git lists it, and it may be gone
-        return ""
