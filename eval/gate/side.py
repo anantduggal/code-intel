@@ -1,0 +1,273 @@
+"""What one version of code-intel does with one real project, for :mod:`judge` to hold beside what another version does::
+
+    python -P eval/gate/side.py PROJECT TREE OUT.json.gz [--than BASE.json.gz --after TREE]
+
+PROJECT is a name in ``projects.json``, TREE a checkout of code-intel with its ``.venv``. Written down are how each command ended, its seconds and
+memory, every link with its places, an update beside a whole build, and the answers of ``diff-impact``, ``pr``, ``impact`` and ``callers``. *--than*: the
+other side, whose seconds give each command its limit, and whose names are asked, too. *--after*: the version that people have now, whose graph this one
+updates, as it does on the first day of a release. The project is read and never run. No model is asked: no command of the list asks one, and no
+key or login is handed on."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+#: A command that takes ten times as long as on the other side does not end, for who waits for it; short ones have a minute
+LIMIT, LEAST, TIMES = 1500, 60, 10
+#: The update that only the new side makes
+OVER = "over the graph of the present version"
+#: An update that crashes is caught, and a whole build made in its place, which ends well
+HIDDEN = "Incremental build failed"
+#: What a command says of an error on the way, though it ends well
+COMPLAINT = re.compile(r"^.*(?:Traceback|Error\b|[Ff]ailed|could not).*$", re.MULTILINE)
+ENDINGS = {
+    "python": ["*.py"],
+    "typescript": ["*.ts", "*.tsx", "*.js", "*.jsx", "*.vue"],
+    "go": ["*.go"],
+    "rust": ["*.rs"],
+}
+
+
+def _word(name: str) -> str:
+    return re.sub(r"\W+", "-", name)
+
+
+class Side:
+    def __init__(self, project: dict[str, Any], tree: Path, than: dict[str, Any], after: Path | None, work: Path) -> None:
+        self.project, self.tree, self.after, self.work = project, tree, after, work
+        self.repo = work / "repo"
+        self.than = than.get("ran", {})
+        self.updated = than.get("updates", {})
+        whole = than.get("answers", {}).get("the whole project") or {}
+        self.asked = list(
+            dict.fromkeys(name.partition(" ")[2] for name in whole if name.startswith("impact ") and not name.endswith(", for a person"))
+        )
+        self.ran: dict[str, dict[str, Any]] = {}
+        self.one_at_a_time = threading.Lock()  # git, where it makes another checkout
+        (work / "home").mkdir()
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(work / "home"),
+            "TMPDIR": str(work),
+            "LANG": "en_US.UTF-8",
+            "CODE_INTEL_EMBED_MODEL": "off",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+
+    def git(self, *args: str, at: Path | None = None) -> str:
+        command = ["git", "-C", str(at or self.repo), "-c", "core.hooksPath=/dev/null", *args]
+        said = subprocess.run(command, capture_output=True, text=True, env=self.env)
+        if said.returncode:
+            raise RuntimeError(f"git {args[0]}: {said.stderr[-300:]}")
+        return said.stdout
+
+    def fetch(self) -> None:
+        """The pinned commit with a short history, and each commit that is named, with its parent; or several projects beside each other."""
+        self.repo.mkdir()
+        if repos := self.project.get("repos"):
+            said = []
+            for each in repos:
+                at = self.work / each["name"]
+                at.mkdir()
+                for args in (
+                    ["init", "-q"],
+                    ["fetch", "-q", "--no-tags", "--depth=1", each["url"], each["sha"]],
+                    ["checkout", "-q", each["sha"]],
+                ):
+                    self.git(*args, at=at)
+                said.append(f'[[repos]]\nname = "{each["name"]}"\npath = "../{each["name"]}"\n')
+            (self.repo / ".code-intel.toml").write_text("\n".join(said))
+            return
+        self.git("init", "-q")
+        self.git("fetch", "-q", "--no-tags", f"--depth={self.project.get('history', 60)}", self.project["url"], self.project["sha"])
+        for named in self.project.get("commits", ()):
+            self.git("fetch", "-q", "--no-tags", "--depth=2", self.project["url"], named["sha"])
+        self.git("checkout", "-q", "--detach", self.project["sha"])
+
+    def checkout(self, name: str, commit: str) -> Path:
+        at = self.work / f"at-{_word(name)}"
+        with self.one_at_a_time:
+            self.git("worktree", "add", "-q", "--detach", str(at), commit)
+        return at
+
+    def run(self, name: str, *args: str, tree: Path | None = None) -> str | None:
+        """What a command printed; None where it did not end as it should. How it ended is written down under *name* either way."""
+        tree = tree or self.tree
+        python = tree / ".venv/bin/python"
+        other = self.than.get(name, {})
+        limit = max(LEAST, TIMES * other["wall"]) if "wall" in other else LIMIT
+        out, err = self.work / f"{_word(name)}.out", self.work / f"{_word(name)}.err"
+        began = time.monotonic()
+        with out.open("wb") as o, err.open("wb") as e:
+            running = subprocess.Popen(
+                [str(python if python.exists() else sys.executable), "-P", *args],
+                cwd=self.work,
+                env=self.env | {"PYTHONPATH": str(tree)},
+                stdin=subprocess.DEVNULL,
+                stdout=o,
+                stderr=e,
+                start_new_session=True,
+            )
+            while True:
+                pid, status, used = os.wait4(running.pid, os.WNOHANG)
+                if pid:
+                    code = os.waitstatus_to_exitcode(status)
+                    break
+                if time.monotonic() - began > limit:
+                    os.killpg(running.pid, signal.SIGKILL)
+                    _, _, used = os.wait4(running.pid, 0)
+                    code = None
+                    break
+                time.sleep(0.02)
+        running.returncode = 0  # waited for above
+        text, printed = err.read_text(errors="replace"), out.read_text(errors="replace")
+        end = "no end" if code is None else "ok" if code == 0 and HIDDEN not in text + printed else "crash"
+        said = {"end": end, "wall": round(time.monotonic() - began, 2), "cpu": round(used.ru_utime + used.ru_stime, 2)}
+        said["mib"] = round(used.ru_maxrss / (2**20 if sys.platform == "darwin" else 2**10))
+        if end != "ok":
+            said["why"] = text[-1500:]
+        elif found := COMPLAINT.findall(text):
+            said["complaints"] = sorted({re.sub(r"\d+|/\S+", "..", each)[:200] for each in found})
+        self.ran[name] = said
+        return printed if end == "ok" else None
+
+    def cli(self, name: str, repo: Path, *args: str, tree: Path | None = None) -> str | None:
+        return self.run(name, "-m", "code_intel.cli", *args, "--repo", str(repo), tree=tree)
+
+    def json(self, name: str, repo: Path, *args: str) -> Any | None:
+        said = self.cli(name, repo, *args)
+        return None if said is None else json.loads(said[said.index("{") :])
+
+    def graph(self, into: str) -> str:
+        return str(self.work / f"graph-{_word(into)}" / "graph.db")
+
+    def build(self, name: str, repo: Path, into: str, *more: str, tree: Path | None = None) -> str | None:
+        """How the build says it went, ``full`` or ``incremental``."""
+        said = self.cli(name, repo, "build", "--json", "--db", self.graph(into), *more, tree=tree)
+        return None if said is None else json.loads(said[said.index("{") :])["mode"]
+
+    def read(self, name: str, repo: Path, graph: str, *more: str) -> Any | None:
+        """What :mod:`ask` reads out of a graph, by the version that made it."""
+        out = self.work / f"{_word(name)}.json"
+        said = self.run(name, str(HERE / "ask.py"), self.graph(graph), str(repo), str(out), *more)
+        return json.loads(out.read_text()) if said is not None else None
+
+    def whole(self, out: dict[str, Any]) -> None:
+        """The graph of the pinned commit, and what is asked of it."""
+        if self.build("build", self.repo, "whole") is None:
+            return
+        out["graph"] = self.read("read", self.repo, "whole", "graph")
+        (self.work / "names").write_text(json.dumps(self.asked))
+        many = str(self.project.get("names", 6))
+        out["answers"]["the whole project"] = self.read("impact and callers", self.repo, "whole", "names", many, str(self.work / "names"))
+        out["answers"]["dead"] = self.json("dead", self.repo, "dead", "--json", "--limit", "100000", "--db", self.graph("whole"))
+        self.cli("dead, for a person", self.repo, "dead", "--db", self.graph("whole"))
+
+    def update(self, name: str, old: str, new: str, tree: Path | None = None) -> dict[str, Any]:
+        """An update from one commit to the other beside a whole build of the later one: what differs. The graph that is updated is of this version, and
+        with *tree* of that one."""
+        repo = self.checkout(name, old)
+        self.build(f"{name}: before", repo, name, tree=tree)
+        self.git("checkout", "-q", "-f", "--detach", new, at=repo)
+        mode = self.build(f"{name}: update", repo, name, "--incremental")
+        self.build(f"{name}: whole", repo, f"{name} whole")
+        updated = self.read(f"{name}: read", repo, name, "graph")
+        whole = self.read(f"{name}: read whole", repo, f"{name} whole", "graph")
+        if updated is None or whole is None:
+            return {"mode": mode}
+        a, b = whole["links"], updated["links"]
+        nodes, now = whole["nodes"], updated["nodes"]
+        return {
+            "mode": mode,
+            "gone": sorted(a.keys() - b.keys()),
+            "new": sorted(b.keys() - a.keys()),
+            "says something else": sorted(link for link in a.keys() & b.keys() if a[link] != b[link]),
+            "symbols": sorted(each for each in nodes.keys() | now.keys() if nodes.get(each) != now.get(each)),
+        }
+
+    def updates(self, out: dict[str, Any]) -> None:
+        """The update to the pinned commit over as many commits as this version updates and does not build anew, or over as many as the other side did."""
+        back = self.git("rev-list", "--first-parent", "-n21", self.project["sha"]).split()
+        spans = [int(name.split()[2]) for name in self.updated if name.startswith("the last ")] or [
+            n for n in (20, 10, 5, 2, 1) if n < len(back)
+        ]
+        for many in spans:
+            why = f"the last {many} commits"
+            said = self.update(why, back[many], self.project["sha"])
+            if said["mode"] in (None, "incremental") or many == spans[-1]:
+                break
+            for name in [name for name in list(self.ran) if name.startswith(why)]:
+                del self.ran[name]  # in place: the other steps write there, too
+        out["updates"][why] = said
+        if self.after is not None:  # its graph and this version: only the new side has it
+            out["updates"][OVER] = self.update(OVER, back[many], self.project["sha"], self.after)
+
+    def commit(self, out: dict[str, Any], nth: int, commit: str, why: str) -> None:
+        name = f"{commit[:12]}, {why}"
+        repo = self.checkout(name, commit)
+        if self.build(f"{name}: build", repo, name) is None:
+            return
+        spec, db = f"{commit}^..{commit}", ["--db", self.graph(name)]
+        asked = [("diff-impact", [spec, *db], ["--json"]), ("pr", ["--base", f"{commit}^", "--head", commit, *db], ["--json"])]
+        if nth == 0:  # it builds both sides of the commit itself, and asks no model
+            asked.append(("review", [spec, "--no-model", "--no-cache", "--no-description"], ["--format", "json"]))
+        for command, args, as_json in asked:
+            out["answers"][f"{name}: {command}"] = self.json(f"{name}: {command}", repo, command, *args, *as_json)
+            if nth == 0:  # other code writes the text
+                self.cli(f"{name}: {command}, for a person", repo, command, *args)
+
+    def commits(self) -> list[tuple[str, str]]:
+        """The commits that are asked about, each with its name: those that are named, and the last ordinary ones before the pinned one."""
+        out = [(named["sha"], named["why"]) for named in self.project.get("commits", ())]
+        ends = ENDINGS[self.project["language"]]
+        many = f"-n{self.project.get('last', 4)}"
+        last = self.git("log", "--no-merges", "--format=%H %P", many, self.project["sha"], "--", *ends).splitlines()
+        return out + [(line.split()[0], "one of the last") for line in last if len(line.split()) > 1]
+
+    def all(self) -> dict[str, Any]:
+        self.fetch()
+        out: dict[str, Any] = {"project": self.project["name"], "graph": None, "updates": {}, "answers": {}}
+        with ThreadPoolExecutor(int(os.environ.get("GATE_AT_ONCE", "3"))) as pool:
+            steps = [pool.submit(self.whole, out)]
+            if "repos" not in self.project:
+                steps.append(pool.submit(self.updates, out))
+                steps += [pool.submit(self.commit, out, nth, *each) for nth, each in enumerate(self.commits())]
+            for step in steps:
+                step.result()
+        return out | {"ran": dict(sorted(self.ran.items()))}
+
+
+def main() -> None:
+    asked = argparse.ArgumentParser()
+    asked.add_argument("project")
+    asked.add_argument("tree", type=Path)
+    asked.add_argument("out", type=Path)
+    asked.add_argument("--than", type=Path)
+    asked.add_argument("--after", type=Path)
+    args = asked.parse_args()
+    known = {each["name"]: each for each in json.loads((HERE / "projects.json").read_text())}
+    than = json.loads(gzip.decompress(args.than.read_bytes())) if args.than else {}
+    with tempfile.TemporaryDirectory(prefix="gate-", ignore_cleanup_errors=True) as work:
+        side = Side(known[args.project], args.tree.resolve(), than, args.after and args.after.resolve(), Path(work).resolve())
+        said = side.all()
+    args.out.write_bytes(gzip.compress(json.dumps(said).encode(), mtime=0))
+    for name, ran in said["ran"].items():
+        print(f"{ran['end']:7} {ran['cpu']:8.2f} s {ran['mib']:6} MiB  {name}")
+
+
+if __name__ == "__main__":
+    main()
