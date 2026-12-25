@@ -1,0 +1,1 @@
+A TypeScript File node notes which folders stood near it when one of its texts was looked up there (`asked_of_settings`, ``folders``), as one digest.

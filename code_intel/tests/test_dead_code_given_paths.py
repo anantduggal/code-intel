@@ -12,6 +12,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.snapshot import build_graph
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
+from pipeline.languages.ts_calls import TsCallTracer
 
 STEPS = "export async function up(db: any) {\n  await db.go()\n}\nexport async function down(db: any) {\n  await db.back()\n}\n"
 JOB = "export default async function send(job: any) {\n  return job\n}\n"
@@ -446,3 +447,76 @@ def test_a_call_whose_file_the_update_looks_into_for_its_value(tmp_path: Path, n
     }
     was, now = _in_use(tmp_path, files, {"src/make.ts": make % GIVES} | ({"src/use.ts": use % "go"} if reads else {}))
     assert "is given to umzug" not in was and "is given to umzug" in now
+
+
+STARTS = 'import {{ Umzug }} from "umzug"\n{more}\nexport function start(): void {{ new Umzug({{ migrations: {{ path: {path} }} }}) }}\n'
+#: Files that name a folder which is not there yet, and the migration that comes in it.
+FOLDERS: dict[str, tuple[dict[str, str], str]] = {
+    "a glob": ({"src/start.ts": STARTS.format(more="", path='"migrations/*.ts"')}, "migrations/one.ts"),
+    "a path with a slash": ({"src/start.ts": STARTS.format(more="", path='"db/migrations"')}, "db/migrations/one.ts"),
+    "a word": ({"src/start.ts": STARTS.format(more="", path='"migrations"')}, "migrations/one.ts"),
+    "a word through a function": (
+        {"src/make.ts": MIGRATOR % GIVES, "src/start.ts": START % ("migrator", "make", "migrator", "migrations")},
+        "migrations/one.ts",
+    ),
+    "a word of another file": (
+        {
+            "config/paths.ts": 'export const DIR = "migrations"\n',
+            "src/start.ts": STARTS.format(more='import { DIR } from "../config/paths"\n', path="DIR"),
+        },
+        "migrations/one.ts",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", FOLDERS)
+def test_a_folder_that_a_text_names_comes_later_and_goes(tmp_path: Path, name: str) -> None:
+    """Nobody imports a folder: who named it notes that it asked for the folders near it."""
+    files, migration = FOLDERS[name]
+    before, there, gone = _in_use(tmp_path, files, {migration: MIGRATION}, {migration: None})
+    assert "is given to umzug" in there and before == gone == ""
+
+
+def test_a_package_that_comes_nearer_has_folders_of_its_own(tmp_path: Path) -> None:
+    """The word means the folder in the package around the file. No folder comes, but the package does."""
+    files = {
+        "app/src/jobs/start.ts": STARTS.format(more="", path='"migrations"'),
+        "app/migrations/one.ts": MIGRATION,
+        "src/main.ts": 'import { start } from "../app/src/jobs/start"\n\nstart()\n',
+    }
+    package = '{"name": "app", "dependencies": {"umzug": "3.0.0"}}\n'
+    was, now, then = _in_use(tmp_path, files, {"app/package.json": package}, {"app/package.json": None})
+    assert "is given to umzug" in now and was == then == ""
+
+
+def test_another_version_in_a_package_json_is_an_update(tmp_path: Path) -> None:
+    """What the folders near a file are asks for the package around it, as an import does: an update asks that again."""
+    files = {"app/src/start.ts": STARTS.format(more="", path='"migrations"'), "app/package.json": '{"name": "app", "version": "1.0.0"}\n'}
+    _in_use(
+        tmp_path,
+        files,
+        {"app/package.json": '{"name": "app", "version": "1.0.1"}\n'},
+        {"package.json": '{"name": "shop", "version": "2"}\n'},
+    )
+
+
+def test_only_who_asked_for_a_folder_is_read_again_when_one_comes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    walked: list[str] = []
+    walk = TsCallTracer._walk
+    monkeypatch.setattr(TsCallTracer, "_walk", lambda self, m: walked.append(m.path.removeprefix("frontend/")) or walk(self, m))
+    files = {"src/start.ts": STARTS.format(more="", path='"migrations"')}
+    repo, updated = Repo(tmp_path / "repo"), tmp_path / "updated" / "graph.db"
+    for file, text in (
+        files
+        | {
+            "src/main.ts": 'import { start } from "./start"\n\nstart()\n',
+            **{f"src/pad{n}.ts": f"export const pad{n} = {n}\n" for n in range(9)},
+        }
+    ).items():
+        repo.write(file, text)
+    repo.commit("shop")
+    build(repo.path, updated, incremental=False)
+    walked.clear()
+    repo.write("migrations/one.ts", MIGRATION)
+    assert "Incremental build complete" in build(repo.path, updated, incremental=True)
+    assert sorted(walked) == ["migrations/one.ts", "src/start.ts"]
