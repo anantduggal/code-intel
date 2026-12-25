@@ -14,6 +14,7 @@ import pytest
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.differential import Repo, build, stored_db_diff
 from code_intel.tests.graph_fixture import build_graph, write_repo
+from code_intel.tests.test_rust_which_method import in_no_function
 from pipeline.file_walker import walk_repo
 from pipeline.languages import rust_calls
 from pipeline.languages.base import RepoCtx
@@ -182,15 +183,16 @@ def test_a_call_leads_to_the_method_that_runs(tmp_path: Path, name: str) -> None
     command = ["rustc", "--edition", "2021", "-A", "warnings", "-o", str(tmp_path / "main"), str(tmp_path / "main.rs")]
     subprocess.run(command, check=True, timeout=60)
     ran = set(subprocess.run([str(tmp_path / "main")], capture_output=True, text=True, check=True).stdout.splitlines())
-    graph = build_graph(tmp_path / "graph", {"Cargo.toml": MANIFEST, "src/main.rs": _program(source)})
     methods = set(re.findall(r'say\("(.*?)"\)', source))
-    links = {
-        named: e.confidence
-        for e in graph.get_edges(edge_type=EdgeType.CALLS)
-        if (named := e.target_id.split(":", 1)[1].rsplit(":", 1)[0]) in methods
-    }
-    assert set(links) == ran
-    assert all((confidence <= MAY_RUN) == possible for confidence in links.values()), links
+    for where, asked in {"in a function": source, "in none": in_no_function(source)}.items():
+        graph = build_graph(tmp_path / where, {"Cargo.toml": MANIFEST, "src/main.rs": _program(asked)})
+        links = {
+            named: e.confidence
+            for e in graph.get_edges(edge_type=EdgeType.CALLS)
+            if (named := e.target_id.split(":", 1)[1].rsplit(":", 1)[0]) in methods
+        }
+        assert set(links) == ran, where
+        assert all((confidence <= MAY_RUN) == possible for confidence in links.values()), (where, links)
 
 
 def test_what_a_type_of_another_crate_has_is_only_possible(tmp_path: Path) -> None:

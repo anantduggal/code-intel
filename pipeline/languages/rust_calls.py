@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from copy import copy
 from itertools import combinations, groupby, starmap, zip_longest
 from operator import itemgetter
-from typing import Any, ClassVar, Literal, NamedTuple, TypeGuard, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypeGuard, overload
 
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import KnowledgeGraph, in_order, joined_places
@@ -65,6 +65,9 @@ from pipeline.languages.rust_fields import (
 from pipeline.languages.rust_tokens import A_NAME, unbound_names
 from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
 from pipeline.source import Places
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 _QUERY = """
 (call_expression) @call
@@ -152,10 +155,13 @@ _SEQ_OPT = frozenset({"get", "first", "last", "get_mut", "first_mut", "last_mut"
 _SEQ_ITER = frozenset({"iter", "iter_mut", "into_iter", "drain", "rev", "skip", "take", "peekable", "filter", "chain",
                        "cycle", "step_by", "skip_while", "take_while", "inspect", "fuse", "by_ref"})
 _SAME = frozenset({"clone", "to_owned", "as_ref", "as_mut", "by_ref", "as_deref", "as_deref_mut"})
+# `impl AsRef<T> for Box<T>`, `Rc<T>`, `Arc<T>` and `Cow<T>`, `impl AsMut<T> for Box<T>` (std); `Pin::as_ref` gives a `Pin` again
+_GIVES_A_REFERENCE = {"as_ref": frozenset({"Box", "Rc", "Arc", "Cow"}), "as_mut": frozenset({"Box"})}
 _TOKEN = re.compile(r"'[A-Za-z_]\w*|[A-Za-z_]\w*|::|->|[<>,&()\[\];+=*!?]|\S")
 _CALLABLE = frozenset({"fn", "method", "macro"})
 _NO_CALL = (None, None, None)
 _MISSING = object()
+_NUMBER_TYPE = re.compile(r"(?:f(?:32|64)|[iu](?:8|16|32|64|128|size))$")
 _FN_TRAITS = frozenset({"Fn", "FnMut", "FnOnce"})
 # std traits an owned wrapper implements itself: ``boxed.fmt(f)`` is Box's Display impl, not the inner type's
 _COMMON = frozenset({"Display", "Debug", "Clone", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default", "AsRef",
@@ -571,6 +577,7 @@ class CallTracer:
         self.function_impls = self._function_impls()
         self.blankets = Blankets(st, self._trait_named, self.trait_member)
         self.in_scope_of: dict[tuple, set[int]] = {}  # a module, a function with items of its own, the `use`s in force -> the traits in scope
+        self.written: dict[tuple, Ty | None] = {}  # a method, a type as it or its impl writes it, and who asks (its crate, its `cfg`s) -> that type
         self.asked_of: dict[int, Asked] = {}  # a type of the workspace -> what is known of its traits
         self.traits_outside, self.impls_outside = self._traits_of_types_outside(), self._impls_of_traits_outside()
         # the names by which a function can be handed on: its own, and those that a `use` gives it
@@ -1622,10 +1629,13 @@ class CallTracer:
         if owner is None or owner.kind == "trait" or self.segments(fn, src)[1] is not None:
             return item, ()
         ty = self._path_receiver(fn, src, frame)
-        own, of_traits = self._methods_named(ty if ty is not None and ty.item is owner else Ty("item", owner), owner, item.name, frame)
+        own, of_traits = self._methods_named(ty if ty is not None and ty.item is owner else Ty("item", owner), owner, item.name, frame, by_path=True)
         found = self._apart([o.method for o in own or of_traits])
-        if not found or (item.trait is not None and any(m.trait == item.trait for m in found)):  # `From<u8>`, `From<u16>`: by_argument says which
+        if not found:
             return item, ()
+        of_its_trait = [m for m in found if m.trait == item.trait] if item.trait is not None else []
+        if of_its_trait:  # `From<u8>`, `From<u16>`: by_argument says which
+            return item if any(m is item for m in of_its_trait) else of_its_trait[0], ()
         return found[0], tuple(found[1:])
 
     def _called(self, node, item, frame: Frame, cache) -> tuple:
@@ -1706,7 +1716,17 @@ class CallTracer:
 
     def _taken_at(self, method: Item, i: int, given: int) -> Ty | None:
         text = self._text_at(method, i, given)
-        return self.ty_text(text, Scope(method.module, method.generics, self._self_type(method))) if text else None
+        if not text:
+            return None
+        return self._as_written(method, text, lambda: self._self_type(method))
+
+    def _as_written(self, method: Item, text: str, self_ty: Callable[[], Ty | None] | None = None) -> Ty | None:
+        """The type that a method or the head of its impl writes: n impls of one trait are asked again by each of n calls."""
+        crate, *under = self.asker
+        key = id(method), text, self_ty is None, id(crate), *under
+        if key not in self.written:
+            self.written[key] = self.ty_text(text, Scope(method.module, method.generics, self_ty() if self_ty is not None else None))
+        return self.written[key]
 
     def _is_the_trait_s(self, method: Item, i: int, given: int) -> bool:
         """Whether a method takes there what its impl gives the trait as an argument: the `X` of `impl From<X>`."""
@@ -1841,7 +1861,7 @@ class CallTracer:
         ty, trait, trait_name = self._qualified_parts(q, src, frame)
         if any(segs[:-1]) or ty is None:
             return None
-        member = _impl_member(ty, trait_name, segs[-1])
+        member = self._impl_member(ty, trait_name, segs[-1])
         if member is not None:
             return member
         trait_item = _trait_item(trait)
@@ -1849,6 +1869,13 @@ class CallTracer:
             return self.trait_member(trait_item, segs[-1])
         found = self.find_method(ty, segs[-1], frame=frame, by_path=True)
         return found[0] if found else None
+
+    def _impl_member(self, ty: Ty, trait_name: str | None, name: str) -> Item | None:
+        """`<T as Trait>::m`: T's own `m` from its `impl Trait for T`, not from one for `&T`, or None."""
+        if ty.kind != "item" or ty.item is None or ty.item.kind == "trait":
+            return None
+        named = [m for m in ty.item.members.get(name, ()) if m.trait == trait_name and m.kind in _CALLABLE and borrows(m.self_text) == (ty.borrowed or ())]
+        return next((m for m in named if self._impl_fits(m, ty)), None)
 
     def _qualified_parts(self, q, src: bytes, frame: Frame) -> tuple[Ty | None, Ty | None, str | None]:
         """`<T as Trait>`: T's type, Trait's, and Trait's last name; `<T>`: T's type only."""
@@ -2247,22 +2274,25 @@ class CallTracer:
     def _traits_of_types_outside(self) -> dict[str, dict[int, _Impls]]:
         """The last name of a type of another crate -> the ids of the workspace's traits that an impl gives it -> to which of its kind."""
         found: dict[str, dict[int, _Impls]] = defaultdict(lambda: defaultdict(lambda: _Impls(defaultdict(list), [])))
-        for block, _self_path, trait_path, _borrowed in self.st.impls if self.blankets.any else ():
+        for block, _self_path, trait_path, _borrowed in self.st.impls if self.blankets.any or self.st.ext_impls else ():
             if trait_path and (trait := self._trait_named(block.module, "::".join(trait_path))) is not None:
                 ty = self.ty_text(block.head, Scope(block.module))  # `str`, `u8` and `[T]` too, which are no path
                 if ty is not None and ty.kind == "ext":
-                    head = parse_type(block.head)
-                    written = head[2] if _is_path(head) else ()
-                    args = tuple(self.blankets.bounds(block.module, block.generics[name]) if (name := _param_name(arg)) in block.generics
-                                 else self.resolve_ast(arg, Scope(block.module, block.generics)) for arg in written)
+                    args = self._wanted_by(block.head, block.module, block.generics)
                     impls, first = found[ty.last][id(trait)], _type_name(args[0]) if args and isinstance(args[0], Ty) else None
                     (impls.others if first is None else impls.by_first[first]).append(args)
         return found
 
+    def _wanted_by(self, head: str | None, module: Module, generics: dict[str, list[str]]) -> _Wanted:
+        """What an impl for `Box<T>`, ``head``, asks of each argument of the type."""
+        written = parse_type(head) if head else None
+        return tuple(self.blankets.bounds(module, generics[name]) if (name := _param_name(arg)) in generics
+                     else self.resolve_ast(arg, Scope(module, generics)) for arg in (written[2] if _is_path(written) else ()))
+
     def _impls_of_traits_outside(self) -> dict[int, set[str]]:
         """A type of the workspace -> the last names of the traits of other crates that an impl gives it."""
         found: dict[int, set[str]] = defaultdict(set)
-        for block, self_path, trait_path, _borrowed in self.st.impls if self.blankets.any else ():
+        for block, self_path, trait_path, _borrowed in self.st.impls if self.blankets.any or self.st.ext_impls else ():
             ty = self.ty_text("::".join(self_path), Scope(block.module)) if self_path and trait_path else None
             if ty is not None and ty.kind == "item" and trait_path:
                 found[id(ty.item)].add(trait_path[-1])
@@ -2405,7 +2435,7 @@ class CallTracer:
         if ty is None or depth > 4:
             return None
         if ty.kind == "item" and ty.item is not None:
-            return self._item_method(ty, ty.item, name, depth, frame)
+            return self._item_method(ty, ty.item, name, depth, frame, by_path=by_path)
         if ty.kind == "bound":
             found = self._trait_method(ty.traits, name)
             return _Found(found, by_trait=True) if found is not None else self._blanket_method(ty, name, frame)
@@ -2416,7 +2446,7 @@ class CallTracer:
     def _ext_method(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
         """A std type's method the plug-in follows: a smart pointer's pointee's, or a workspace trait's impl for it."""
         if ty.last in _DEREF and ty.args and name not in _WRAPPER_OWN:
-            return self._on_the_pointer(ty, name, frame) or self._pointee_method(ty, name, depth, frame)
+            return self._on_the_pointer(ty, name, frame) or self._for_the_pointer(ty, name, depth, frame)
         return self._ext_impl_method(ty, name, frame)
 
     def _on_the_pointer(self, ty: Ty, name: str, frame: Frame | None) -> _Found | None:
@@ -2431,6 +2461,23 @@ class CallTracer:
                 return _Found(found[0], beside=tuple(found[1:]))
         return None
 
+    def _for_the_pointer(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
+        """What an `impl Mark for Box<Boxed>` gives, which Rust comes to before it looks behind the pointer; else the method behind it. Each
+        of them, where nobody here can say whether the impl is for what this pointer holds. One that takes `self: Pin<&mut Self>` is meant where
+        the pointer holds such a pointer: `impl Reads for Box<T>` on a `Pin<&mut Box<T>>`, `impl Reads for Pin<P>` on no `Pin<&mut File>`."""
+        impls, inner = getattr(self.st, "ext_impls", {}), ty.arg(0)
+        methods = [(m, ty) for m in impls.get(ty.last, {}).get(name, ()) if m.receiver is not None]
+        if inner is not None and inner.kind == "ext":
+            methods += [(m, inner) for m in impls.get(inner.last, {}).get(name, ()) if m.receiver is None and self._takes_as_self(m, inner, ty)]
+        given = [(m, self._is_for(self._wanted_by(m.self_text, m.module, m.generics), of)) for m, of in methods
+                 if m.trait is not None and (frame is None or self._in_scope(m, frame))]
+        for_it = [self._that_runs([], [_Offer(m, borrows(m.self_text)) for m, said in given if said is not False], ty.borrowed)] if any(
+            said is not False for _m, said in given) else []
+        if any(said for _m, said in given):
+            return for_it[0]
+        behind = self._pointee_method(ty, name, depth, frame)
+        return _either(*for_it, behind) if for_it and behind is not None else for_it[0]._replace(likely=True) if for_it else behind
+
     def _takes_as_self(self, method: Item, of: Ty, value: Ty) -> bool:
         written = next((text for name, text in method.params if name == "self"), None)
         ty = self.ty_text(written, Scope(method.module, method.generics, of)) if written else None
@@ -2444,12 +2491,14 @@ class CallTracer:
         own = [o for o in offers if o.method.trait is None]  # of a type that a macro writes: it is not in the graph
         return self._that_runs(own, [o for o in offers if o.method.trait is not None], ty.borrowed) if offers else None
 
-    def _item_method(self, ty: Ty, it, name: str, depth: int, frame: Frame | None) -> _Found | None:
+    def _item_method(self, ty: Ty, it, name: str, depth: int, frame: Frame | None, *, by_path: bool = False) -> _Found | None:
         """A workspace type's method: a trait's own; else the one that Rust finds on the type; else its `Deref` target's."""
         if it.kind == "trait":
             found = self.trait_member(it, name)
             return _Found(found, by_trait=True) if found is not None else None
-        own, of_traits = self._methods_named(ty, it, name, frame)
+        own, of_traits = self._methods_named(ty, it, name, frame, by_path=by_path)
+        if own and of_traits and not any(self._is_surely_for(o.method, ty) for o in own):  # `G(x)` with an `impl G<u8>`: what x is, nobody here can say
+            return _either(self._that_runs(own, of_traits, ty.borrowed), self._that_runs([], of_traits, ty.borrowed))
         if own or of_traits:
             return self._that_runs(own, of_traits, ty.borrowed)
         by_a_bound = self._blanket_method(ty, name, frame)
@@ -2461,23 +2510,28 @@ class CallTracer:
             behind = found._replace(likely=True) if found is not None else None
         return behind or by_a_bound
 
-    def _methods_named(self, ty: Ty, it, name: str, frame: Frame | None) -> tuple[list[_Offer], list[_Offer]]:
+    def _methods_named(self, ty: Ty, it, name: str, frame: Frame | None, *, by_path: bool = False) -> tuple[list[_Offer], list[_Offer]]:
         """The methods of this name that a type has: its own, from the impls whose arguments fit, and those of its traits, in an impl or as
-        the trait writes them. Where there are several, those of traits in scope alone."""
+        the trait writes them. Where there are several, those of traits in scope alone. ``by_path``: `Boxed::mark` is none that is for `&Boxed`."""
         written = [m for m in it.members.get(name, ()) if m.kind in _CALLABLE]
         own = [m for m in written if m.trait is None]
         offers = [_Offer(m, borrows(m.self_text)) for m in written if m.trait is not None]
-        in_an_impl = {id(m.impl_trait) for m in written if m.impl_trait is not None}
+        in_an_impl = {(id(m.impl_trait), borrows(m.self_text)) for m in written if m.impl_trait is not None}
         for trait in it.traits:
             member = self.trait_member(trait, name)
-            if member is not None and id(member.owner_item) not in in_an_impl:
-                in_an_impl.add(id(member.owner_item))
-                offers += [_Offer(member, borrowed) for borrowed in sorted(it.trait_impls.get(id(trait), {()}))]
+            if member is None:
+                continue
+            for borrowed in sorted(it.trait_impls.get(id(trait), {()})):
+                if (impl := (id(member.owner_item), borrowed)) not in in_an_impl:  # `impl One for &A {}` beside an `impl One for &mut A` that writes it
+                    in_an_impl.add(impl)
+                    offers.append(_Offer(member, borrowed))
         if len(own) + len(offers) > 1:
             own = [m for m in own if not m.owner_by_name] or own
-            own = [m for m in own if self._impl_fits(m, ty)] or own
+            if by_path:
+                offers = [o for o in offers if o.of == (ty.borrowed or ())] or offers
+            fitting = [m for m in own if self._impl_fits(m, ty)], [o for o in offers if self._impl_fits(o.method, ty)]
+            own, offers = fitting if any(fitting) else (own, offers)  # none: something was read wrongly
             own = self._apart([m for m in own if self._impl_names(m, ty)] or own)
-            offers = [o for o in offers if self._impl_fits(o.method, ty)] or offers
             if frame is not None:
                 in_scope = [o for o in offers if self._in_scope(o.method, frame)]
                 offers = in_scope if in_scope or own else offers  # none: it came into scope in a way that is not followed
@@ -2507,13 +2561,19 @@ class CallTracer:
 
     def _impl_fits(self, method: Item, ty: Ty) -> bool:
         """Whether the impl that holds a method can be for this type: `impl Cache<u8>` is not for a `Cache<u16>`."""
-        head = self.ty_text(method.self_text, Scope(method.module, method.generics))
+        head = self._as_written(method, method.self_text) if method.self_text else None
         return head is None or all(map(_can_be_one, head.args, ty.args))
+
+    def _is_surely_for(self, method: Item, ty: Ty) -> bool:
+        """Whether the impl that holds a method is for this type, whatever is not known of its arguments: `impl<T: Clone> Cache<T>` is, a bound
+        says nothing against it, and `impl Cache<u8>` is not."""
+        head = self._as_written(method, method.self_text) if method.self_text else None
+        return head is None or all(_is_a_parameter(wanted) or _is_named(wanted, ty.arg(i)) for i, wanted in enumerate(head.args))
 
     def _impl_names(self, method: Item, ty: Ty) -> bool:
         """Whether the impl that holds a method is written for this very type. Then no other of the type's own methods of that name is
         meant: rustc takes no two that could be (E0592)."""
-        head = self.ty_text(method.self_text, Scope(method.module, method.generics))
+        head = self._as_written(method, method.self_text) if method.self_text else None
         return head is not None and all(starmap(_is_named, zip_longest(head.args, ty.args)))
 
     def _trait_method(self, traits, name: str):
@@ -2581,6 +2641,8 @@ class CallTracer:
             return self._through_pointer(recv.args[0], name, depth)
         if name in ("as_ref", "as_mut") and last in ("NonNull", *_GUARDS):
             return recv.arg(0) if last == "NonNull" else self._through_pointer(recv.arg(0), name, depth)
+        if last in _GIVES_A_REFERENCE.get(name, ()) and (inner := recv.arg(0)) is not None:
+            return inner.as_borrowed((name == "as_mut", *inner.borrowed) if inner.borrowed is not None else None)
         if name in _SAME:
             return recv
         family = _STD_RET.get(last)
@@ -2675,7 +2737,12 @@ class CallTracer:
         return None
 
     def _infer_unary(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
-        inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
+        of = node.named_children[0] if node.named_children else None
+        while of is not None and of.type == "parenthesized_expression" and of.named_children:
+            of = of.named_children[0]
+        if of is not None and of.type == "reference_expression" and node.children[0].type == "*":  # `*&mut v` is v
+            return self.infer(of.child_by_field_name("value"), src, frame, cache, depth + 1)
+        inner = self.infer(of, src, frame, cache, depth + 1)
         if inner is not None and inner.borrowed and node.children[0].type == "*":
             return inner.as_borrowed(inner.borrowed[1:])
         if inner is not None and inner.kind == "ext" and inner.last in _DEREF:
@@ -2695,7 +2762,12 @@ class CallTracer:
         if ty is None and "::" in text:  # Enum::Variant { .. }
             ty = self.ty_text(text.rsplit("::", 1)[0], frame.scope)
             return ty if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.kind == "enum" else None
-        return ty
+        body = node.child_by_field_name("body")
+        if ty is None or ty.kind != "item" or body is None:
+            return ty
+        values = {_t(f.child_by_field_name("field"), src): f.child_by_field_name("value") for f in body.named_children if f.type == "field_initializer"}
+        values |= {_t(f, src): f.named_children[0] for f in body.named_children if f.type == "shorthand_field_initializer" and f.named_children}
+        return self._made_of(ty, values, src, frame, cache, depth)
 
     def _infer_cast(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         ty = node.child_by_field_name("type")
@@ -2727,6 +2799,14 @@ class CallTracer:
             return self.ty_text(item.ret, Scope(item.module, {}, Ty("item", item.owner_item)
                                                  if item.owner_item is not None else None))
         return None
+
+    def _infer_number(self, node, src: bytes, _frame: Frame, _cache, _depth: int) -> Ty | None:
+        """`1u16` says its type; what a bare `1` is, its use decides."""
+        text = _t(node, src)
+        said = _NUMBER_TYPE.search(text)
+        if said is None or (said[0][0] == "f" and text.startswith("0x")):  # `0x1f32`: digits of base 16
+            return None
+        return _ext(said[0]).as_borrowed(())
 
     def _infer_str(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         return _ext("str")
@@ -2795,6 +2875,8 @@ class CallTracer:
         "index_expression": _infer_index,
         "scoped_identifier": _infer_scoped,
         "string_literal": _infer_str,
+        "integer_literal": _infer_number,
+        "float_literal": _infer_number,
         "array_expression": _infer_array,
         "tuple_expression": _infer_tuple,
         "macro_invocation": _infer_macro,
@@ -2910,7 +2992,19 @@ class CallTracer:
             return _ext("Option", self.infer(first, src, frame, cache, depth + 1))
         if name == "Ok":
             return _ext("Result", self.infer(first, src, frame, cache, depth + 1))
-        return self._tuple_struct(name, callee, frame)
+        made = self._tuple_struct(name, callee, frame)
+        given = fn.parent.child_by_field_name("arguments") if fn.parent is not None and fn.parent.type == "call_expression" else None
+        values = [a for a in given.named_children if not a.is_extra and a.type != "attribute_item"] if given is not None else []
+        return self._made_of(made, {str(i): value for i, value in enumerate(values)}, src, frame, cache, depth) if made is not None else None
+
+    def _made_of(self, ty: Ty, values: dict[str, Node], src: bytes, frame: Frame, cache, depth: int) -> Ty:
+        """`G(x)`, `G { of: x }`: the struct with the type arguments that its values say, of a field that is a type parameter by itself."""
+        item = ty.definition
+        if ty.args or not item.generics or not values:
+            return ty
+        by_type = {written: values[name] for name, written in item.fields.items() if name in values}
+        args = tuple(self.infer(by_type[name], src, frame, cache, depth + 1) if name in by_type else None for name in item.generics)
+        return Ty("item", item, args=args, likely=ty.likely).as_borrowed(ty.borrowed) if any(arg is not None for arg in args) else ty
 
     def _tuple_struct(self, name: str, callee, frame: Frame) -> Ty | None:
         """The struct a call of ``name`` constructs, when ``name`` is a tuple struct's."""
@@ -3454,13 +3548,14 @@ def _trait_item(ty: Ty | None):
     return None
 
 
-def _impl_member(ty: Ty, trait_name: str | None, name: str):
-    """`<T as Trait>::m`: T's own `m` from its `impl Trait for T`, or None."""
-    if ty.kind == "item" and ty.item is not None and ty.item.kind != "trait":
-        for cand in ty.item.members.get(name, []):
-            if cand.trait == trait_name and cand.kind in _CALLABLE:
-                return cand
-    return None
+def _is_a_parameter(ty: Ty | None) -> bool:
+    return ty is not None and ty.kind == "bound"
+
+
+def _either(*found: _Found) -> _Found:
+    """One of these, and nobody here can say which."""
+    methods = list({id(m): m for one in found for m in (one.method, *one.beside)}.values())
+    return _Found(methods[0], beside=tuple(methods[1:]))
 
 
 def _bounding_traits(st: Ty) -> tuple | None:

@@ -122,6 +122,9 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use i
   that it can be is a possible call (0.6), with their number in `metadata.one_of`.
 - **A type that a macro writes** (`seek!(pub enum Seek { .. })`) has no node. Its methods belong to the `Seek` of the module where its own `impl Seek` stands,
   so a value of that type leads to them, also where several files have a `Seek` each.
+- **What is for a reference or a pointer** (`impl Mark for &Boxed`, `impl Mark for Box<Boxed>`) is not the type's own: a path, `Boxed::mark(&b)`, does not
+  lead to the first, and a call on a box asks the second before it looks at what is in it. Whose an impl with arguments is, `impl Mark for Cache<u8>`,
+  the values of a struct can say, `Cache(1u8)`; where nobody here can, each method that it can be is a possible call.
 - **An impl for a type parameter** (`impl<T: Named> Tag for T`, for `&T` too) gives its methods to each type that meets the bounds, after the type's
   own methods and those of the traits written for it. The trait must be in scope. A bound of the workspace is met by an impl of the project, one
   such impl may lead to the next (four steps); one of std or of another crate by the project's own impl or derive. Of a type of another crate
