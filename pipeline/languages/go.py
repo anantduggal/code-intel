@@ -29,7 +29,7 @@ import logging
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cache, partial, reduce
 from itertools import count
@@ -560,7 +560,7 @@ class GoPlugin(BaseLanguagePlugin):
         self.twins: dict[str, Twins] = {}  # node of a function or a type -> it and the other declarations of its name
         self._declared_twice: list[tuple[str, ...]] = []  # the nodes of each such name, and of each such method
         self._dispatch_by_name: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)
-        self._selected: dict[tuple[str, str, str, str | None, int], tuple[Selected, ...]] = {}  # see select
+        self._selected: dict[tuple[str, str, str, str | None, int, str], tuple[Selected, ...]] = {}  # see select
         self._made_of: dict[tuple[str, str, str | None, int], GoType | None] = {}  # see underlying
         self._from_outside: dict[str, GoPackage | None] = {}  # see package
         self._declared: dict[str, list[tuple[TypeRef, str]]] = {}  # the same, test files included
@@ -1651,33 +1651,35 @@ class GoPlugin(BaseLanguagePlugin):
             t = self._declared_as(t, info, seen_from)
         return t
 
-    def select(self, t: GoType | None, name: str, seen_from: GoFile | None = None) -> tuple[Selected, ...]:
+    def select(self, t: GoType | None, name: str, seen_from: GoFile | None = None, *, of_package: str = "") -> tuple[Selected, ...]:
         """What ``x.name`` is on a value of type ``t``, at the shallowest depth as in Go. Where declarations for different
         builds make that differ there are several, for the builds of the file that says it (``seen_from``) or for any.
+        ``of_package``: the name is one without export of this package, and one of another package is another name, at whatever depth (Go spec,
+        "Uniqueness of identifiers").
 
         The answer is kept for a type that a package declares. Not for one with type arguments, which two equal TypeRefs may
         have differently, nor for a function's own type or type parameter: the next block or function may have another of
         that name."""
         if isinstance(t, EitherOf):
-            return tuple(s for x in t.types for s in self.select(x, name, seen_from))
+            return tuple(s for x in t.types for s in self.select(x, name, seen_from, of_package=of_package))
         condition, release = (seen_from.condition, seen_from.release) if seen_from is not None else (None, 0)
         if not isinstance(t, TypeRef) or not _is_of_package(t):
-            return self._select(t, name, condition, release)
-        asked = t.pkg, t.name, name, condition, release
+            return self._select(t, name, condition, release, of_package)
+        asked = t.pkg, t.name, name, condition, release, of_package
         known = self._selected.get(asked)
         if known is None:
-            known = self._selected[asked] = self._select(t, name, condition, release)
+            known = self._selected[asked] = self._select(t, name, condition, release, of_package)
         return known
 
-    def _select(self, t: GoType | None, name: str, condition: str | None, release: int) -> tuple[Selected, ...]:
+    def _select(self, t: GoType | None, name: str, condition: str | None, release: int, of_package: str) -> tuple[Selected, ...]:
         """``select`` for the builds of a file with this build_condition, or for any."""
-        found, needed = self._candidates(t, name)
+        found, needed = self._candidates(t, name, of_package)
         if len(found) == 1 and not found[0][0].way:
             return (found[0][1],)
         likely, every = nearest(condition, tuple(candidate for candidate, _hit in found), needed, release)
         return tuple(replace(found[i][1], likely=i in likely) for i in every) or (Selected(t),)
 
-    def _candidates(self, t: GoType | None, name: str) -> tuple[list[tuple[Candidate, Selected]], Needed]:
+    def _candidates(self, t: GoType | None, name: str, of_package: str) -> tuple[list[tuple[Candidate, Selected]], Needed]:
         """What ``x.name`` may be on a value of type ``t`` in one build or another, nearest first, and the types on the way
         to it; a single one without a way where that is the same in every build."""
         found: list[tuple[Candidate, Selected]] = []
@@ -1693,12 +1695,13 @@ class GoPlugin(BaseLanguagePlugin):
                 conditions = tuple(gf.condition for gf, _shape, _alias in shapes)
                 if any(conditions):
                     needed[at.way, conditions] = None
-                hits = self._own_methods(at, t_here, info, conditions, name)
+                own = "" if of_package and isinstance(t_here, TypeRef) and t_here.pkg != of_package else name  # "": all its names are others
+                hits = self._own_methods(at, t_here, info, conditions, own) if own else []
                 if all(way for way, _hit in hits):  # else every build has it here
                     versions = self._versions(at, t_here, info, shapes)
                     if depth == 0:
                         ends += ((Candidate(sys.maxsize, 0, way, absent=True), Selected(of)) for _shape, _alias, of, way in versions if way)
-                    beside, below = _look(at, versions, name, hits, self.in_place)
+                    beside, below = _look(at, versions, own, hits, self.in_place)
                     deeper += (replace(each, place=next(places)) for each in below)
                     level += (each for each in beside if each not in level)
                 found += ((Candidate(depth, at.place, way, at.twice), hit) for way, hit in hits)
@@ -2010,7 +2013,7 @@ class GoPlugin(BaseLanguagePlugin):
         has ``there``. Without a node: what a type of another module may bring, where no build has the name itself."""
         selectors, having, out = [], [], dict.fromkeys(asks, ())
         for name, key in asks.items():
-            found, needed = self._candidates(ref, name)
+            found, needed = self._candidates(ref, name, "")
             hits = [hit for _candidate, hit in found]
             keys = [self._unalias(hit.key) if hit.key is not None else None for hit in hits]
             if not any(keys) and not any(hit.is_field for hit in hits) and self.may_bring(ref, name):
@@ -2036,10 +2039,10 @@ class GoPlugin(BaseLanguagePlugin):
         belongs to a package of its own module."""
         return name[:1].isupper() and isinstance(t, (TypeRef, InterfaceOf)) and any(not self._is_known(e) for e in (t, *self._embedded_in(t)))
 
-    def lacks(self, t: TypeRef, name: str, asked: Signature, seen_from: GoFile) -> bool:
+    def lacks(self, t: TypeRef, name: str, asked: Signature, seen_from: GoFile, of_package: str) -> bool:
         """Whether a type surely has no method of that name and signature in the builds of a file. Where something that it is made of is not
-        declared in what was read, nobody can tell."""
-        found = [s for s in self.select(t, name, seen_from) if s.found]
+        declared in what was read, nobody can tell. ``of_package``: see ``select``."""
+        found = [s for s in self.select(t, name, seen_from, of_package=of_package) if s.found]
         if not found:
             return all(e == ERROR or self._info(e) is not None for e in (t, *self._embedded_in(t)))
         return all(s.is_field or (s.key is not None and not self._may_be_one(asked, self._unalias(s.key))) for s in found)
@@ -2065,6 +2068,16 @@ class GoPlugin(BaseLanguagePlugin):
     def method_set(self, iface: TypeRef | InterfaceOf) -> dict[str, Signature]:
         """The methods of an interface, those of the interfaces it embeds included: name -> signature."""
         out: dict[str, Signature] = {}
+        for name, said, _package in self._asked_by(iface):
+            out.setdefault(name, said)
+        return out
+
+    def package_of_hidden(self, iface: TypeRef | InterfaceOf, name: str) -> str:
+        """The package that gives an interface a method without export, see ``select``; "" for one with it, and where the interface has no name."""
+        return "" if name[:1].isupper() else next((package for each, _said, package in self._asked_by(iface) if each == name), "")
+
+    def _asked_by(self, iface: TypeRef | InterfaceOf) -> Iterator[tuple[str, Signature, str]]:
+        """Each method of an interface and of those it embeds: name, signature, and the package that declares it."""
         stack, seen = [self.unaliased(iface)], set()
         while stack:
             at = stack.pop()
@@ -2073,18 +2086,17 @@ class GoPlugin(BaseLanguagePlugin):
             seen.add(at)
             info = self._info(at)
             if isinstance(at, InterfaceOf):
-                out = {name: self._unalias(key) for name, _type, key in at.methods} | out
+                yield from ((name, self._unalias(key), "") for name, _type, key in at.methods)
                 stack += map(self.unaliased, at.embedded)
             elif at == ERROR:
-                out = ERROR_METHODS | out
+                yield from ((name, said, "") for name, said in ERROR_METHODS.items())
             elif info is not None and info.kind == NodeKind.INTERFACE and isinstance(at, TypeRef):
                 sigs = self._reader(at.pkg)._sigs
                 args = at.keys if info.bounds and at.keys else None
-                out = {name: self._unalias(_instance(sigs[node_id], args)) for name, node_id in info.methods.items()} | out
+                yield from ((name, self._unalias(_instance(sigs[node_id], args)), at.pkg) for name, node_id in info.methods.items())
                 stack += (self.unaliased(substitute(e, at.args, at.keys) if args else e) for e in info.embedded)
             elif isinstance(declared_as := self.underlying(at), (TypeRef, InterfaceOf)):  # `type closer io.Closer`
                 stack.append(declared_as)
-        return out
 
     def type_node(self, ipath: str, name: str) -> str | None:
         """The node of a package's type."""
@@ -2931,12 +2943,14 @@ class _CallWalker:
             else:
                 self.method_reference(user, method, conf, n, named, kind=kind, **twin)
 
-    def meant(self, recv: GoType | None, name: str, *, outside: bool = False) -> list[tuple[str, bool, dict[str, bool]]]:
+    def meant(
+        self, recv: GoType | None, name: str, *, outside: bool = False, of_package: str = ""
+    ) -> list[tuple[str, bool, dict[str, bool]]]:
         """The methods that ``recv.name`` may be in the builds of this file, each with whether it is certain; those of an
-        interface from ``outside`` the module only if asked for."""
+        interface from ``outside`` the module only if asked for. ``of_package``: see ``GoPlugin.select``."""
         likely: dict[str, bool] = {}
         missing = False
-        for found in self.p.select(recv, name, self.gf):
+        for found in self.p.select(recv, name, self.gf, of_package=of_package):
             node = found.node
             if node is None and outside and not found.is_field and (found.found or self.p.may_bring(found.of, name)):
                 node = self.p.outside_method(found.of, name, self.gf)

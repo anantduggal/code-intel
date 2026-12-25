@@ -64,6 +64,8 @@ def _handed(tmp_path: Path, code: str) -> list[str]:
         ('var one = box{"a", &Disk{}}', DISK),
         ("func f(c chan Store) { c <- &Disk{} }", DISK),
         ("func f(list []Store) { list = append(list, New()) }", DISK),
+        ("type stores []Store\nfunc f(list, more stores) { list = append(list, more...) }", []),  # a list as it is, and no element of it
+        ("type stores []Store\nfunc f(list, more stores) { list = append(list, New(), more[0]) }", DISK),
         ("func f() { _ = Store(New()) }", DISK),
         ("func f(s Store) { _ = s.(*Disk) }", DISK),
         ("func f(err error) { switch err.(type) { case *Missing: } }", MISSING),
@@ -141,18 +143,31 @@ def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
         ("type Box[T any] interface{ Get() T }\ntype held struct{}\nfunc (held) Get() string { return \"\" }\nfunc f() Box[string] { return held{} }", {}),
         ("func f[T Store](t T) Store { return t }", {}),
         ("type mine struct{}\nfunc (mine) node() {}\nfunc f() box.Node { return mine{} }", {"Node.node": "mine"}),
+        ("type own struct{ box.Node; node int }\nfunc f() box.Node { return own{} }", {}),
+        ("type own struct{ *in }\ntype in struct{ box.Node }\nfunc (own) node(n int) {}\nfunc f() box.Node { return own{} }", {}),
+        ("type own struct{ in; node int }\ntype in struct{}\nfunc f() box.Node { return own{} }", {"Node.node": "own"}),
+        ("type own struct{ box.Loud }\nfunc (own) node() {}\nfunc f() box.Node { return own{} }", {"Node.node": "own"}),
+        ("type own struct{ base }\nfunc (own) seal(n int) {}\nfunc f() Sealer { return own{} }", {"Sealer.seal": "own"}),
+        ("type own struct{ base; seal int }\nfunc f() Sealer { return own{} }", {"Sealer.seal": "own"}),
+        ("type own struct{ Sealer; seal int }\nfunc f() Sealer { return own{} }", {"Sealer.seal": "own"}),
+        ("type own struct{ mid }\ntype mid struct{ base }\nfunc (mid) seal(n int) {}\nfunc f() Sealer { return own{} }", {"Sealer.seal": "own"}),
+        ("type own struct{ base; more }\ntype more struct{ base }\nfunc f() Sealer { return own{} }", {}),
+        ("type own struct{ less; more }\ntype less struct{ base }\ntype more struct{ base }\nfunc f() Sealer { return own{} }", {"Sealer.seal": "own"}),
     ],
     ids=[
         "none of that name", "another signature", "several on one line", "at the top of a file", "the interface is in it", "by a type in it",
         "a type of another module is in it", "a type of another module", "a type that no file declares", "the standard library has it",
         "it has it with another signature", "it does not have it", "by a type without export", "with a type argument", "a type parameter",
-        "a method without export of another package",
+        "a method without export of another package", "a field of that name before it", "a method of that name before it", "a field of that name alone",
+        "a type of that package hides it further in", "in one package its own method hides it", "in one package a field hides it", "and that of the interface itself",
+        "a method hides it one deeper", "the nearer one counts", "two at one depth are none",
     ],
 )  # fmt: skip
 def test_a_type_that_surely_lacks_a_method_is_named(tmp_path: Path, code: str, lacks: dict[str, str]) -> None:
     head = 'package app\nimport ("database/sql"; "net"; "example.com/other"; "shop/box")\nvar _ box.Node\nvar _ sql.DB\nvar _ net.Conn\nvar _ other.Kept\n'
-    box = "package box\ntype Node interface{ node() }\n"
-    graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"{head}{code}\n", "box/box.go": box})
+    box = "package box\ntype Node interface{ node() }\ntype Base struct{}\nfunc (Base) node() {}\ntype Loud struct{ Base }\nfunc (Loud) node(n int) {}\n"
+    sealed = "package app\ntype Sealer interface{ seal() }\ntype base struct{}\nfunc (base) seal() {}\n"
+    graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"{head}{code}\n", "box/box.go": box, "sealed.go": sealed})
     links, _dangling, _double = one_for_each_pair(_given(graph), graph.node_ids())
     assert {target.split(":")[1]: said for (_u, target, _k), e in links.items() if (said := e.metadata.get("lacks"))} == lacks
 
