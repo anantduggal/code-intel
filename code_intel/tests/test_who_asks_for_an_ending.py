@@ -158,6 +158,7 @@ TS_WHY = {
     "pipeline/ts_file_walker.py:_TS_EXTENSIONS": "the endings themselves",
     "pipeline/ts_parser.py:_TS_GRAMMAR_EXTENSIONS": "the endings themselves",
     "pipeline/ts_parser.py:parse_file": IS_ASKED,
+    "pipeline/ts_parser.py:language_of": OF_A_LANGUAGE,
     "pipeline/languages/typescript.py:extensions": "the endings themselves",
     "pipeline/languages/typescript.py:grammar_function": OF_A_LANGUAGE,
     "pipeline/languages/typescript.py:owns": "of a path alone; who has the file asks its first line, too",
@@ -188,7 +189,6 @@ TS_WHY = {
     "pipeline/languages/java.py:parse": OWN,
     "pipeline/languages/kotlin.py:parse": OWN,
     "pipeline/languages/rust.py:parse": OWN,
-    "code_intel/advanced/js_runner.py:_tree": IS_ASKED,
     "code_intel/advanced/spans.py:_SOURCE_EXTS": IS_ASKED,
     "code_intel/advanced/tests_for.py:_JS_EXTS": "what the runners of tests collect: files with an ending",
     "code_intel/explorer/looked_at.py:looked_at": IS_ASKED,
@@ -233,6 +233,7 @@ TS_WHY = {
     "code_intel/skills/source.py:_IMPORTS_FROM": OF_A_LANGUAGE,
     "code_intel/skills/source.py:home": IS_ASKED,
     "code_intel/skills/source.py:_SLASH_COMMENTS": OF_A_LANGUAGE,
+    "code_intel/skills/sites.py:_is_title": IS_ASKED,
     "code_intel/synthesis/module_docs.py:SOURCE_EXTENSIONS": IS_ASKED,
 }
 

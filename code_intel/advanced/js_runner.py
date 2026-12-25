@@ -16,7 +16,7 @@ import json
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -25,7 +25,7 @@ from tree_sitter import Parser
 from code_intel.mcp.formatting import in_code, shell_word
 from pipeline.frameworks.tsast import as_call, string_value, walk
 from pipeline.languages.of_file import as_text_says
-from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+from pipeline.ts_parser import language_of
 
 if TYPE_CHECKING:
     from code_intel.review.ts_names import OthersRead
@@ -45,6 +45,48 @@ _TAKES_FILES = {
     ("bun", "test"): "https://bun.sh/docs/cli/test",
     ("playwright", "test"): "https://playwright.dev/docs/test-cli",
 }
+#: Module -> where its test program's documentation says which functions get the name of a test or of a block of tests first, and these, each with
+#: its members of which the same holds, ``it.only("name")``. One with brackets is called before that, ``it.each(table)("name")``. ``default``:
+#: what the module gives as a whole, ``import test from "ava"``.
+NAMED = {
+    "vitest": (
+        "https://vitest.dev/api/",
+        {
+            "test it": "only skip todo concurrent fails describe suite each() for() skipIf() runIf()",
+            "describe suite": "only skip todo concurrent shuffle each() for() skipIf() runIf()",
+        },
+    ),
+    "@jest/globals": (
+        "https://jestjs.io/docs/api",
+        {"describe fdescribe xdescribe": "only skip each()", "test it fit xit xtest": "only skip todo failing concurrent each()"},
+    ),
+    "mocha": ("https://mochajs.org/interfaces/bdd/", {"describe context it specify": "only skip"}),
+    "ava": (
+        "https://github.com/avajs/ava/blob/main/docs/01-writing-tests.md",
+        {"default": "serial only skip todo failing skipIf() runIf()"},
+    ),
+    "tap": ("https://node-tap.org/basics/", {"default": "test"}),
+    "jasmine": ("https://jasmine.github.io/api/edge/global", {"describe fdescribe xdescribe it fit xit": ""}),
+    "tape": ("https://github.com/tape-testing/tape", {"default": "only skip"}),
+    "qunit": ("https://qunitjs.com/api/QUnit/module/", {"QUnit default": "test module only skip todo if"}),
+    "node:test": ("https://nodejs.org/api/test.html", {"default test it describe suite": "only skip todo"}),
+    "bun:test": (
+        "https://bun.sh/docs/test/writing",
+        {
+            "test": "only skip todo failing each() for() if() runIf() skipIf() todoIf()",
+            "describe": "only each() for() if() skipIf() todoIf()",
+        },
+    ),
+    "@playwright/test": (
+        "https://playwright.dev/docs/api/class-test",
+        {"test": "only skip fixme fail describe serial parallel step"},
+    ),
+    "Deno": ("https://docs.deno.com/api/deno/~/Deno.test", {"Deno": "test only ignore each()"}),  # no module: it is there in each file
+}
+#: Each name that can stand right before the title.
+NAMING = frozenset(
+    name.removesuffix("()") for _, words in NAMED.values() for them, more in words.items() for name in f"{them} {more}".split()
+)
 # What reads a file's name as a pattern. Folders as ``app/[slug]`` and ``app/(shop)`` are routes in several web frameworks, and no match can be
 # green. Of the others the documentation says that they take plain text, or does not say it.
 _BY_EXPRESSION = frozenset({"jest", "playwright"})  # "treated as a regular expression", the pages above say
@@ -124,6 +166,15 @@ def commands(paths: Iterable[str], files: Files) -> dict[str, str]:
 
 def _from(folder: str, command: str) -> str:
     return f"(cd {shell_word(folder)} && {command})" if folder else command
+
+
+def named_by(word: str, members: Collection[str], module: str = "") -> bool:
+    """Whether the first argument of this function, with these members behind it (`NAMED`), is the name of a test or of a block: of what a
+    ``module`` gives by this word, or of a word that stands in a file without an import."""
+    known = [
+        set(more.split()) for of, (_, words) in NAMED.items() if module in ("", of) for them, more in words.items() if word in them.split()
+    ]
+    return bool(known) and set(members) <= set().union(*known)
 
 
 def _given(names: list[str], program: str) -> str:
@@ -297,7 +348,7 @@ def _imported(path: str, text: str) -> set[str]:
 
 
 def _tree(path: str, text: str) -> tuple[Any, Any]:
-    language = TS_LANGUAGE if PurePosixPath(as_text_says(path, text)).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
+    language = language_of(PurePosixPath(as_text_says(path, text)).suffix)
     return Parser(language).parse(text.encode()).root_node, language
 
 

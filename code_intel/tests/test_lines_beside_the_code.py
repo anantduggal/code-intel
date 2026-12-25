@@ -14,6 +14,7 @@ from code_intel.skills import beside
 from code_intel.skills.beside import Home, by_form
 from code_intel.skills.sites import _Edges, _File
 from code_intel.skills.source import MAX_FILE_BYTES, Match, search
+from code_intel.skills.titles import Titles
 from code_intel.tests.differential import Repo, build
 
 FILES = {
@@ -323,7 +324,9 @@ def test_a_line_full_of_the_name_is_read_by_a_few_characters_of_each_place(
     run, declares = Match("a.sh", 1, 0, "pay --now", "pay"), next(m for m in places if m.text.startswith('"./till', m.col + 6))
     uses, others = by_form([*places, run], {Home.of("till.js", "pay", "Function")})
     assert len(places) > 600 and read == [""] and uses == [declares, run] and others == places[: places.index(declares)]
-    hits, _ = _File.open(tmp_path, "a.json", [], False, {}, {}, {}).classify(places, _Edges("", False), [])
+    hits, _ = _File.open(tmp_path, "a.json", [], False, {}, {}, {}, lambda: Titles(tmp_path, lambda _path: {})).classify(
+        places, _Edges("", False), []
+    )
     assert [(hit.line, hit.cls) for hit in hits] == [(1, "unindexed")] and len(classified) == 1
 
 
