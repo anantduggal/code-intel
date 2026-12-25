@@ -398,6 +398,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: what each exported function, field and variable of the standard library gives is known.** Of `httptest.NewRecorder()` or the fields
+  of an `http.Response` the build knew only that they exist, so a call further on, as in `w.Result().Body.Close()`, had no link.
 - **Rust: two `cfg`s that no build has together are told apart however many options they name.** With more than ten options in the two, as in
   tokio's `cfg_process_driver!` and `cfg_not_process_driver!`, code under the one could have a link to code under the other.
 - **In a project with Rust, C or another language whose update takes long, an answer follows your settings files.** A question beside such a
