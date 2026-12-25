@@ -24,6 +24,11 @@ LONG = {
     "a list of lists": (ROW + "export const a: Row[][] = [", "  [{{ id: {i} }}],", "]"),
     "a list of names": ("function f() {}\nexport const a = [", "  f,", "]"),
     "keys with objects": ("export const a = {", "  k{i}: {{ b: {i} }},", "}"),
+    "callbacks": (
+        "import { useCallback } from 'react'",
+        "export function C{i}() {{ const save = useCallback(() => {i}, []); return save }}",
+        "",
+    ),
 }
 
 

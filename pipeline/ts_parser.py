@@ -1130,13 +1130,57 @@ _TRANSPARENT_EXPRESSIONS = frozenset(
 
 
 def unwrap_expression(node: Any) -> Any:
-    """The expression inside ``(x)``, ``x as T``, ``x satisfies T``, ``x!`` and ``<T>x`` (type-only wrappers)."""
-    while node is not None and node.type in _TRANSPARENT_EXPRESSIONS:
-        inner = [c for c in node.named_children if c.type not in ("type_arguments", "comment")]
-        if not inner:
+    """The expression inside ``(x)``, ``x as T``, ``x satisfies T``, ``x!`` and ``<T>x`` (type-only wrappers), and the function that
+    ``useCallback(x, [])`` gives back."""
+    while node is not None:
+        if node.type in _TRANSPARENT_EXPRESSIONS:
+            inner = [c for c in node.named_children if c.type not in ("type_arguments", "comment")]
+            if not inner:
+                break
+            node = inner[-1] if node.type == "type_assertion" else inner[0]
+        elif (given := handed_back(node)) is not None:
+            node = given
+        else:
             break
-        node = inner[-1] if node.type == "type_assertion" else inner[0]
     return node
+
+
+def handed_back(call: Any) -> Any:
+    """The first argument of React's ``useCallback``, which gives back the function that it gets: https://react.dev/reference/react/useCallback.
+    None for any other call or expression."""
+    fn = call.child_by_field_name("function") if call.type == "call_expression" else None
+    of = fn.child_by_field_name("object") if fn is not None and fn.type == "member_expression" else None
+    named = fn.child_by_field_name("property") if fn is not None and of is not None else fn
+    if named is None or named.text != b"useCallback" or not _is_from_react(of or named):
+        return None
+    given = call.child_by_field_name("arguments")
+    return next((a for a in given.named_children if a.type != "comment"), None) if given is not None else None
+
+
+def _is_from_react(name: Any) -> bool:
+    """Whether an import of the file takes this name from React: ``{ useCallback }``, or ``React`` with all that it has."""
+    root = name
+    while root.parent is not None:
+        root = root.parent
+    return name.text in names_from_react(root)
+
+
+@functools.lru_cache(maxsize=16)  # a file asks for each of its callbacks, more than once
+def names_from_react(root: Any) -> frozenset[bytes]:
+    """The names that the imports of a file take from React."""
+    found: set[bytes] = set()
+    for line in root.named_children:
+        source = line.child_by_field_name("source") if line.type == "import_statement" else None
+        if source is None or _node_text(source).strip("'\"") != "react":
+            continue
+        for part in (part for clause in line.named_children if clause.type == "import_clause" for part in clause.named_children):
+            if part.type == "named_imports":
+                specs = (spec for spec in part.named_children if spec.type == "import_specifier")
+                names = [spec.child_by_field_name("alias") or spec.child_by_field_name("name") for spec in specs]
+            else:  # ``React`` or ``* as React``
+                names = [part, *part.named_children]
+            found |= {name.text for name in names if name is not None and name.type == "identifier"}
+    return frozenset(found)
 
 
 def _capture_source(node: Any, source: bytes) -> str:

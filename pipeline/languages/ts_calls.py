@@ -50,7 +50,7 @@ from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
-from pipeline.ts_parser import is_hook_name
+from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
 from pipeline.ts_parser import unwrap_expression as _unwrap
 from pipeline.ts_recover import POSTFIX, marked, prefixed
 from pipeline.ts_recover import called as _called
@@ -3560,12 +3560,16 @@ class _Walker:
             if (c.named_child_count or c.type in _READS) and c.type not in _NO_CALLS:
                 self.walk(c, depth + 1)
 
+    def handed(self, function: Any) -> str | None:
+        """The symbol of a function that a call gets with a text, ``app.get("/x", (c) => ...)``."""
+        return self.m.handed.get((function.start_point.row + 1, function.start_point.column))
+
     def symbol_of(self, function: Any) -> str | None:
         """The graph node of a function: a declaration, a method, the variable or field that holds it, or the call that gets it."""
-        if function.parent is not None and function.parent.type == "arguments":
-            return self.m.handed.get((function.start_point.row + 1, function.start_point.column))
+        if (handed := self.handed(function)) is not None:
+            return handed
         named = function
-        while named is not None and named.type in _UNNAMED:
+        while named is not None and (named.type in _UNNAMED or named.type == "arguments" or handed_back(named) is not None):
             named = named.parent
         if named is None:
             return None
@@ -3578,7 +3582,7 @@ class _Walker:
         holder = self.symbol_of(node)
         if holder is not None:
             in_a_symbol = self.holders or self.m.component or any(self.tr.constant((self.m.path, name)) for name in self.building)
-            if in_a_symbol and node.parent.type == "arguments":  # ``app.get("/x", (c) => ...)`` in a function: that hands it on
+            if in_a_symbol and self.handed(node) is not None:  # ``app.get("/x", (c) => ...)`` in a function: that hands it on
                 self.hand_on(node, holder)
             self.holders.append(holder)
         try:
@@ -4216,6 +4220,8 @@ class _Walker:
         fn = self.callee(call)
         if fn is None:
             return None
+        if (function := handed_back(call)) is not None:
+            return self.infer(function, depth + 1)
         args = _arguments(call)
         if fn.type == "import":
             specifier = _fixed_text(args[0]) if args else None
@@ -4514,7 +4520,7 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     finally:
         PARSED.clear()  # trees are only shared within one build
         TsCallTracer.is_shadowed.cache_clear()  # they hold the trees, too
-        for kept in (_parameters, _type_parameter, _type_parameters_in):
+        for kept in (_parameters, _type_parameter, _type_parameters_in, names_from_react):
             kept.cache_clear()
         from pipeline import ts_import_resolver as tsr
 

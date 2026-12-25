@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -56,3 +57,45 @@ def test_a_constant_that_names_a_function_and_calls_it(tmp_path: Path) -> None:
         ("all", EdgeType.CALLS, 2, 38),
         ("one", EdgeType.REFERENCES, 3, 19),  # the file makes this call when it is loaded
     }
+
+
+HOOK = """import React /* all */, { /* and */ useCallback } from 'react' // of it
+import { send } from './send'
+export function useApi() {
+  const own = React.useCallback(() => send('/own'), [])
+  return { own, get: useCallback(async (url: string) => send(url), []) }
+}
+"""
+PAGE = """import { useCallback } from 'react'
+import { useApi } from './api'
+export function Page() {
+  const { get, own } = useApi()
+  const save = useCallback(() => { get('/x'); own() }, [get, own])
+  const again = useCallback(save, [save])
+  window.addEventListener('focus', useCallback(() => own(), [own]))
+  return <a onClick={save} onBlur={() => again()} />
+}
+"""
+
+
+def _links(repo: Path, hook: str, page: str) -> set[tuple[str, str, str]]:
+    graph = build_graph(repo, {"send.ts": "export function send(url: string) {}\n", "api.ts": hook, "page.tsx": page})
+    return {(e.source_id, e.target_id, e.type) for e in graph.iter_edges() if e.type != EdgeType.IMPORTS}
+
+
+def test_react_gives_back_the_function_that_use_callback_gets(tmp_path: Path) -> None:
+    """So the links are those of the function without it: https://react.dev/reference/react/useCallback"""
+    found = _links(tmp_path / "with", HOOK, PAGE)
+    assert {
+        ("page.tsx:Page.save:Function", "api.ts:useApi.get:Function", EdgeType.CALLS),
+        ("page.tsx:Page.save:Function", "api.ts:useApi.own:Function", EdgeType.CALLS),
+        ("page.tsx:Page.window.addEventListener#1:Function", "api.ts:useApi.own:Function", EdgeType.CALLS),
+        ("api.ts:useApi.get:Function", "send.ts:send:Function", EdgeType.CALLS),
+    } <= found
+    plain = [re.sub(r"(React\.)?useCallback\((.*), \[.*\]\)", r"\2", text) for text in (HOOK, PAGE)]
+    assert found == _links(tmp_path / "without", *plain)
+
+
+def test_a_use_callback_that_is_not_that_of_react_gives_back_nothing_known(tmp_path: Path) -> None:
+    found = _links(tmp_path, HOOK.replace("'react'", "'./own'"), PAGE.replace("'react'", "'./own'"))
+    assert not [link for link in found if "Page.save" in link[0] or "useApi.get" in link[1]]
