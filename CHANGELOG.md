@@ -438,6 +438,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A model's answer that lacks only its last bracket is read.** A review ended with "the model's answer cannot be read" and lost all that it said. The same
+  reader takes the answers about a fix, about what the author accepts and of the model that checks: a backslash that JSON does not know cost the first
+  two their whole answer.
 - **A review no longer names a line that uses another definition of the same name.** A class lost its method `createMiddleware`, and each call of the
   function `createMiddleware` beside it was told as a use that will fail. A line that the graph of the old side already leads to another definition
   is no lost use.
