@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -231,7 +232,7 @@ def test_a_graph_that_the_branch_brings_is_not_believed(git_repo, tmp_path: Path
         link, own = repo.path / LINKED[which], repo.path / "tools/kept"
         own.parent.mkdir()
         link.rename(own)
-        link.symlink_to(own.relative_to(link.parent, walk_up=True))
+        link.symlink_to(os.path.relpath(own, link.parent))
         repo.git("add", "-f", "tools")
     repo.write("rate.py", "def rate(a, b):\n    return a * b\n")
     repo.git("add", "-f", ".code-intel", "rate.py")
