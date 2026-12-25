@@ -34,29 +34,20 @@ def can_hold_together(one: Gates, other: Gates, features: Mapping[str, Mapping[s
     """Whether some build has both. ``features``: package -> feature -> those that it turns on."""
     if not one[1] or not other[1]:
         return True
-    steps = 0
     read = sorted((_read(package, gate) for package, gates in (one, other) for gate in gates), key=lambda each: len(each[1]))
-
-    def some_build(known: dict[Option, bool]) -> bool:
-        """Whether a build that is all of this has both: one option more is settled at a time, and none after a `cfg` that is false already."""
-        nonlocal steps
-        steps += 1
-        if steps > _MOST:
-            return True
-        open_ones: frozenset[Option] = frozenset()
-        for holds, options in read:
-            if (answer := holds(known)) is False:
-                return False
-            if answer is None and not open_ones:
-                open_ones = options - known.keys()
-        if not _is_a_build(known, features):
+    todo: list[dict[Option, bool]] = [{}]
+    for _step in range(_MOST):
+        if not todo:
             return False
-        if not open_ones:
+        known = todo.pop()
+        answers = [holds(known) for holds, _options in read]
+        if False in answers or not _is_a_build(known, features):
+            continue  # whatever the options that are still open say
+        if None not in answers:
             return True
-        option = min(open_ones)
-        return any(some_build({**known, option: value}) for value in (True, False))
-
-    return some_build({})
+        option = min(read[answers.index(None)][1] - known.keys())
+        todo += ({**known, option: False}, {**known, option: True})
+    return bool(todo)
 
 
 def _is_a_build(build: Mapping[Option, bool], features: Mapping[str, Mapping[str, frozenset[str]]]) -> bool:
