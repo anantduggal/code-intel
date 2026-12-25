@@ -442,6 +442,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Fastify: each plugin has its own prefix, whatever its parameter is called.** Two plugins of one file, both with a parameter `app`, had each
+  other's routes, as certain; one whose parameter has the name of the app lost its prefix; one that is written in the call,
+  `app.register(async (api) => { ... }, { prefix: "/v1" })`, had none. Existing graphs are rebuilt once.
 - **A request asks each address that it can have.** With `API.orders = "/api/v2/orders"` in one file and `fetch(API.orders)` in another nobody was
   found to ask for `/api/v2/orders`, and the address that `API` is declared with was told for certain; `let url = "/a"; if (beta) url = "/b"` before
   `fetch(url)` gave no address at all. Each value that is written is an address now, whichever file writes it, and of several none is certain.
