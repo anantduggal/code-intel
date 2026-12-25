@@ -41,7 +41,7 @@ from code_intel.freshness.seen import Look, Seen, as_noted, of_the_same
 from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.repo_top import CONFIG_FILENAME, as_outside_a_hook
-from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, stamp
+from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, is_unparsed, stamp
 
 if TYPE_CHECKING:
     from code_intel.freshness.options import BuildOptions
@@ -142,9 +142,9 @@ def up_to_date(
     status = worktree_status(root) if root is not None else None
     if root is None or (there and not git_answers(status, root, *_given(options))):
         return _in_this_version(resolve_graph(db))
-    home, left = db, dict[str, str]()
+    home = db
     while True:
-        store, names = RevisionStore(state_of(home)), list[str]()
+        store, names, left = RevisionStore(state_of(home)), list[str](), dict[str, str]()
         if home != db and _nothing_moved(home, repo, tell, saw):
             return resolve_graph(home)
         current, look, files = store.input_dir(), _look(store, db, root, options), Scanner()
@@ -243,7 +243,9 @@ def _note(
         if (read := read_of(manifest, mounted)) is not None and not _is_behind_a_link(opened.union(left), mounted, scanner):
             # as they were when they were compared: an edit since then is one that nobody has looked at
             same = {place(path, mounted): FileState(0, 0, 0, 0, digest) for path, why in left.items() if (digest := of_the_same(why))}
-            read, edited = {**read, **same}, {place(path, mounted) for path in left} - same.keys()
+            # nobody can read these, and the graph lacks no edit of them; one that is left to the next build has no word of its own
+            as_it_is = {file for path, why in left.items() if why and (file := place(path, mounted)) in read and is_unparsed(read[file])}
+            read, edited = {**read, **same}, {place(path, mounted) for path in left} - same.keys() - as_it_is
             others = not_read(manifest, mounted, scanner)
             look.note(graph, read, manifest.looked_for.folders_on_disk(root), given, went_by, left, edited, others, is_program, directory)
 

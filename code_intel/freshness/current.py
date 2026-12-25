@@ -139,7 +139,7 @@ def without_what_is_left(
     for path in (path for files in changed for path in (*files.added, *files.modified, *files.removed)):
         state = now.get(path) or stored[path]
         if not waited(path, state) and (suffix(with_ending(path, state.language)) in sources or looked_for.includes(path)):
-            left[path] = ""
+            left[path] = left.get(path, "") if path not in stored else ""  # of a new one that cannot be read there is a word already
     left |= {folder: "" for language, folder in folders if not is_waited(language, waits)}
     kept = {path: state for path, state in stored.items() if not waited(path, state)}
     return kept | {path: state for path, state in now.items() if waited(path, state)}

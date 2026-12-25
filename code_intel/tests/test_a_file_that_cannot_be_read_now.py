@@ -9,6 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.commands import cli as commands
+from code_intel.freshness import current
 from code_intel.freshness.ask import up_to_date
 from code_intel.tests.differential import Repo, build, stored_db_diff
 
@@ -120,6 +121,113 @@ def test_one_that_could_never_be_read_is_named(repo: Repo) -> None:
     assert ["cannot be read" in _callers("old")[1] for _ in range(2)] == [False, False]
     (repo.path / "shop/new.py").unlink()
     assert _callers("old")[0] == set()
+
+
+OF_AN_OLD_PYTHON = "import asyncio\n\n\ndef go(loop):\n    return asyncio.async(loop)\n"
+A_USE = "\n\ndef more():\n    from shop.b import old\n\n    return old()\n"
+
+
+def _is_not_compared_again(monkeypatch: pytest.MonkeyPatch, said: str = "shop/loop.py cannot be read, line 5") -> None:
+    """And each answer names the file."""
+    with monkeypatch.context() as nothing:
+        nothing.setattr(current, "matching_revision", lambda *_args, **_more: pytest.fail("compared again"))
+        assert said in _callers("old")[1]
+
+
+@pytest.mark.parametrize("too_much", [False, True], ids=["an update", "too much for an update"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(OF_AN_OLD_PYTHON, OF_AN_OLD_PYTHON + A_USE), (OF_AN_OLD_PYTHON + A_USE, OF_AN_OLD_PYTHON), (None, OF_AN_OLD_PYTHON + A_USE)],
+    ids=["a use comes", "a use goes", "a new file"],
+)
+def test_the_names_in_one_that_could_never_be_read_keep_a_function_from_being_dead(
+    repo: Repo, tmp_path: Path, before: str | None, after: str, too_much: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.7 made a keyword of `async`. A build finds no function in such a file, and all the same the names that stand there."""
+    if before is not None:
+        repo.write("shop/loop.py", before)
+        build(repo.path, _db(repo), incremental=False)
+    repo.write("shop/loop.py", after)
+    for number in range(9 if too_much else 0):
+        repo.write(f"shop/pad{number}.py", f"pad = -{number}\n")
+    assert ("falling back to full build" in build(repo.path, _db(repo), incremental=True)) == too_much
+    dead = CliRunner().invoke(commands, ["dead", "shop/b.py"], catch_exceptions=False).stdout
+    assert ("old" in dead) == (A_USE not in after)
+    _is_not_compared_again(monkeypatch)
+    _equals_a_fresh_build(repo, tmp_path)
+
+
+def test_an_edit_of_one_that_could_never_be_read_is_taken_once_and_told_each_time(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    for text in (OF_AN_OLD_PYTHON, OF_AN_OLD_PYTHON + A_USE):
+        repo.write("shop/loop.py", text)
+        found, said = _callers("old")
+        assert found == set() and "shop/loop.py cannot be read, line 5" in said
+        _is_not_compared_again(monkeypatch)
+    repo.write("shop/loop.py", OF_AN_OLD_PYTHON.replace("async(", "ensure_future(") + A_USE)
+    found, said = _callers("old")
+    assert found == {"more"} and "cannot be read" not in said
+
+
+def test_one_that_git_begins_to_hold_is_new_whatever_was_noted_of_it(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An import led to it while git ignored it. No build has read it as source, so no answer has it as it was before."""
+    repo.write(".gitignore", ".code-intel/\nshop/loop.py\n")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/c.py", "from shop import loop\n")
+    repo.write("shop/loop.py", OF_AN_OLD_PYTHON + A_USE)
+    build(repo.path, _db(repo), incremental=False)
+    repo.git("add", "-f", "shop/loop.py")
+    asked = CliRunner().invoke(commands, ["dead", "shop/b.py"], catch_exceptions=False)
+    assert "old" not in asked.stdout and "shop/loop.py cannot be read, line 5" in asked.stderr
+    _is_not_compared_again(monkeypatch)
+    _equals_a_fresh_build(repo, tmp_path)
+
+
+def test_an_edit_that_is_left_to_the_next_build_is_compared_once(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Beside Java no question waits for other package folders, also where nobody could read the setup.py before."""
+    setup = "from setuptools import setup\nx.async(1)\nsetup(name='shop', packages=['shop'])\n"
+    repo.write("setup.py", setup)
+    repo.write("src/One.java", "class One {\n  int one() { return 1; }\n}\n")
+    build(repo.path, _db(repo), incremental=False)
+    repo.write("setup.py", setup.replace("x.async(1)\n", "").replace("packages=['shop']", "packages=['lib'], package_dir={'': 'src'}"))
+    assert "setup.py" in _callers("old")[1]
+    _is_not_compared_again(monkeypatch, "setup.py")
+
+
+def test_a_new_one_is_named_at_once_where_the_next_build_brings_it_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Of several repositories with Java in one a question brings no edit in."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    api, till = Repo(tmp_path / "ws/api"), Repo(tmp_path / "ws/till")
+    api.write("shop/b.py", B)
+    till.write("One.java", "class One {\n  int one() { return 1; }\n}\n")
+    for repo in (api, till):
+        repo.commit("start")
+    (tmp_path / "ws/.code-intel.toml").write_text("".join(f'[[repos]]\nname = "{name}"\npath = "{name}"\n' for name in ("api", "till")))
+    monkeypatch.chdir(tmp_path / "ws")
+    build(tmp_path / "ws", tmp_path / "ws/.code-intel/graph.db", incremental=False)
+    api.write("shop/loop.py", OF_AN_OLD_PYTHON)
+    assert "api/shop/loop.py cannot be read, line 5" in _callers("old")[1]
+    _is_not_compared_again(monkeypatch, "api/shop/loop.py cannot be read, line 5")
+
+
+def test_what_is_said_is_of_the_graph_that_answers(repo: Repo) -> None:
+    """The project's own graph, which nobody may write, had the file; the user's, made while it was away, has not."""
+    setup = "from setuptools import setup\n\nsetup(name='shop', packages=['shop'])\n"
+    repo.write("setup.py", setup)
+    repo.commit("a setup.py")
+    build(repo.path, _db(repo), incremental=False)
+    shut = [_db(repo).parent, *(path for path in _db(repo).parent.rglob("*") if path.is_dir())]
+    for folder in shut:
+        folder.chmod(0o555)
+    try:
+        (repo.path / "setup.py").unlink()
+        repo.write("One.java", "class One {\n  int one() { return 1; }\n}\n")
+        assert _callers("far")[0] == {"near"}
+        repo.write("setup.py", "x = (\n" + setup)
+        _, said = _callers("far")
+        assert "setup.py changed since the graph was built" in said and "as it was before" not in said
+    finally:
+        for folder in shut:
+            folder.chmod(0o755)
 
 
 def test_what_only_it_calls_is_not_dead(repo: Repo) -> None:
