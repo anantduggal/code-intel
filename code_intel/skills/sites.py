@@ -614,6 +614,10 @@ class _File:
         around: dict[int, str] = {}
         line_at = functools.cache(self._line_at)
         for m in matches:
+            if (
+                not self.code and m.line in around
+            ):  # there all of a line is of one class, and a data file can have the name thousands of times on it
+                continue
             at = line_at(m.line, m.text)
             hit = self._classify(m, at, edges, by_line, reach)
             around[m.line] = at.graph_def or f"file:{self.path}"

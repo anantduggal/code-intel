@@ -12,6 +12,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.skills import beside
 from code_intel.skills.beside import Home, by_form
+from code_intel.skills.sites import _Edges, _File
 from code_intel.skills.source import MAX_FILE_BYTES, Match, search
 from code_intel.tests.differential import Repo, build
 
@@ -282,7 +283,25 @@ def test_a_line_as_long_as_a_file_is_read_near_each_place(monkeypatch: pytest.Mo
     places = [Match("a.json", 1, at.start(), text, "pay") for at in re.finditer(r"\bpay\b", text)]
     monkeypatch.setattr(beside, "_COMMENT_BEFORE", _Short(beside._COMMENT_BEFORE))
     uses, others = by_form(places, {Home.of("shop/till.py", "pay", "Function")})
-    assert uses == [places[0]] and others == [places[1 + 4 * n] for n in range(200)]  # once it is named, only a key can say more
+    assert uses == [places[0]] and others == []  # the line is named
+
+
+def test_a_line_full_of_the_name_as_a_key_is_judged_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A data file has ``"pay":`` a hundred thousand times. Only a key that says where the symbol is can tell more than the first one."""
+    judged, classified, near, classify = list[Match](), list[Match](), beside._near, _File._classify
+    monkeypatch.setattr(beside, "_near", lambda m: judged.append(m) or near(m))
+    monkeypatch.setattr(_File, "_classify", lambda file, m, *more: classified.append(m) or classify(file, m, *more))
+    (tmp_path / "till.js").write_text("export function pay() {}\n")
+    (tmp_path / "a.json").write_text(
+        "[" + '{"pay": "x"}, ' * 300 + '{"pay": "./till.js"}, ' + '{"pay": "x"}, ' * 300 + '{"does": "pay"}]\n'
+    )
+    places = [m for m in search(tmp_path, ["pay"]) if m.path == "a.json"]
+    run = Match("a.sh", 1, 0, "pay --now", "pay")
+    uses, others = by_form([*places, run], {Home.of("till.js", "pay", "Function")})
+    assert len(places) == 602 and len(judged) == 3 and uses == [places[300], run] and others == [places[0]]
+    file = _File.open(tmp_path, "a.json", [], False, {})
+    hits, _ = file.classify(places, _Edges("", False), [])
+    assert [(hit.line, hit.cls) for hit in hits] == [(1, "unindexed")] and len(classified) == 1
 
 
 class _Short:

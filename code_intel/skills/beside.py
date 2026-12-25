@@ -79,10 +79,17 @@ class Home(NamedTuple):
 def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Match], list[Match]]:
     """Of the ``places`` of a name in files that the graph does not read: those that may use a symbol defined at one of these ``homes``, and
     those that only have the word, for their form shows that it means something else there. Docs are neither."""
-    uses, others, commands, is_ours, told = list[Match](), list[Match](), list[Match](), False, set[tuple[str, int]]()
+    uses, others, commands, is_ours = list[Match](), list[Match](), list[Match](), False
+    told = dict[
+        tuple[str, int], bool
+    ]()  # each line that was judged, and whether it is named: it can have the word a hundred thousand times
+    of_home, of_a_field = {word for home in homes for word in home.words}, any(home.kind == NodeKind.FIELD for home in homes)
     for place in places:
-        if (place.path, place.line) in told and (is_ours or _KEY_AFTER.match(place.text, place.col + len(place.name)) is None):
-            continue  # a line can have the word thousands of times: one that is named is not judged again, but for a key, which can declare a command
+        if (is_named := told.get(line := (place.path, place.line))) is not None:
+            key = _KEY_AFTER.match(place.text, place.col + len(place.name))
+            can_declare = key is not None and not is_ours and any(word in key[1] for word in of_home)
+            if not can_declare and (is_named or (key is not None and not of_a_field and _is_a_key(place))):
+                continue  # it says nothing that the line has not said
         m = _near(place)
         ending, before, after = os.path.splitext(m.path)[1], m.text[: m.col], m.text[m.col + len(m.name) :]
         reached = [home for home in homes if not home.in_go or m.name[0].isupper() or ending in _ASSEMBLER]
@@ -114,8 +121,7 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
         else:
             may_be = behind_home or after.startswith("(") or not _means_another(m, before, after, ending)
         (uses if may_be else others).append(place)
-        if may_be:
-            told.add((place.path, place.line))
+        told[line] = may_be or told.get(line, False)
     (uses if is_ours else others).extend(commands)
     return uses, others
 
@@ -129,6 +135,11 @@ def _near(m: Match) -> Match:
         '"' if first and is_in_a_text(m.text, first) else ""
     )  # no beginning of a line, and the text that is open
     return m.__class__(m.path, m.line, m.col - first + len(cut), cut + m.text[first : m.col + len(m.name) + _AROUND], m.name, m.above)
+
+
+def _is_a_key(place: Match) -> bool:
+    """Whether a key begins at the word, by the few characters before it: the line can be long."""
+    return _KEY_BEFORE.search(place.text, max(place.col - 20, 0), place.col) is not None
 
 
 def _means_another(m: Match, before: str, after: str, ending: str) -> bool:
