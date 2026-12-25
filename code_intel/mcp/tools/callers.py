@@ -108,10 +108,10 @@ def _answer(ids: list[str], adapter: Any, source: Source | None, store: GraphSto
     return lines + text.beside(shown, room) if text.name else lines
 
 
-def beside_the_users(node_id: str, shown: set[Place], store: GraphStore, source: Source) -> tuple[list[dict[str, Any]], list[str]]:
-    """What the text has beside the lines where the graph has a user of the symbol, which are ``shown``, for the command: the lines of code
-    that no link explains, and all of it in the words of the tool."""
-    text = _InText.of([node_id], [store.find_node(node_id)], source, store) if source.roots else _InText()
+def beside_the_users(ids: list[str], shown: set[Place], store: GraphStore, source: Source) -> tuple[list[dict[str, Any]], list[str]]:
+    """What the text has beside the lines where the graph has a user of the symbol, in each version, which are ``shown``, for the command: the
+    lines of code that no link explains, and all of it in the words of the tool."""
+    text = _InText.of(ids, [store.find_node(i) for i in ids], source, store) if source.roots else _InText()
     if not text.name:
         return [], []
     left = [

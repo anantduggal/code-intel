@@ -30,6 +30,10 @@ gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `i
 where the type has a method of that name, with the callers of the method as well. Of a type that stands twice under two `cfg`s each version is
 asked that can be built with the place, and `Handle.raw` finds the field in each version that has it. Search and dead code leave fields out.
 
+A file can define one path twice, mostly under two `cfg`s. `callers`, `impact` and `context` of `crate::pick`, `Handle::new` or `src/lib.rs:pick` then
+answer with each version under a heading of its own, in JSON under `versions`; `pick#2` or an id asks for one alone. The methods of both versions of
+a type are listed at the first one.
+
 ## How the crate and module structure is found
 
 - **Crates come from `Cargo.toml`.** That covers workspace members, the lib, bins (`src/main.rs`, `src/bin/*`,

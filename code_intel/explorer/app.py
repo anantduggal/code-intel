@@ -56,7 +56,7 @@ from code_intel.mcp.descriptions import (
 from code_intel.mcp.envelope import Status, ref_error, text_of, tool_error
 from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState, LastLook
-from code_intel.mcp.resolve import Resolution, resolve_symbol
+from code_intel.mcp.resolve import Resolution, are_versions, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
 from code_intel.mcp.surface import (
@@ -416,9 +416,12 @@ def register_tools(
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
         whole, names = _resolve(symbol), [name for name in map(str.strip, symbol.split(",")) if name]
-        if whole.node_id is not None or whole.candidates or len(names) < 2:
+        if are_versions(whole.candidates):
+            found = {i: Resolution(i) for i in whole.candidates}
+        elif whole.node_id is not None or whole.candidates or len(names) < 2:
             return _about(whole, include)
-        found = {name: _resolve(name) for name in names}
+        else:
+            found = {name: _resolve(name) for name in names}
         if all(r.node_id is None for r in found.values()):
             return tool_error(Status.NOT_FOUND, "\n\n".join(r.message for r in found.values()))
         most, room, weigh = (SHORT_ANSWER, CODE_SHORT, in_json) if short() else (LONG_ANSWERS["context"] - 3_000, CODE_ALONE, len)

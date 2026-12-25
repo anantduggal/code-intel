@@ -27,7 +27,7 @@ from typing import Any
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
 from code_intel.db import LINKS, among, in_any_letters
 from code_intel.dispatch import StoredFits, groups_through
-from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_beside, fields_meant, in_file
+from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_beside, fields_meant, in_file, with_versions
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -123,9 +123,16 @@ def _own_names(end: str) -> list[str]:
 
 
 def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
-    """Every definition named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how).
+    """Every definition named ``name`` (exact, then dotted-qualified, then case-insensitive), in Rust in each of its versions. Returns
+    (matches, how).
 
     All of them: which one is best, and whether it is clearly best, can only be said of the whole list."""
+    rows, how = _find_by_name(adapter, name)
+    found = {row["id"] for row in rows}
+    return rows + _with_ids(adapter, [i for i in with_versions(name, sorted(found), adapter) if i not in found]), how
+
+
+def _find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     kinds = sorted(DEFINITION_KINDS)
     if "::" in name and not name.endswith(":") and (ids := by_path(name, adapter)):
         return _with_ids(adapter, ids), "qualified"
