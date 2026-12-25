@@ -432,6 +432,34 @@ def test_a_name_that_stands_in_very_many_files_is_looked_at_in_each(tmp_path: Pa
     assert "z/last.py" in opened and not [path for path in opened if path.startswith("of_other/")]
 
 
+def test_the_lines_that_no_answer_can_hold_are_counted_and_their_files_are_not_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With that many open lines an answer is not whole, whatever the others say: a common name took two seconds of parsing for a number."""
+    repo, opened, view_of = Repo(tmp_path / "repo"), list[str](), sites.view_of
+    repo.write("lib.py", "def price():\n    return 1\n")
+    for n in range(40):
+        repo.write(f"open/use_{n:02}.py", "def show(box):\n" + "    box.price\n" * 10)
+    repo.write("z.yml", "hook: lib:price\n")
+    repo.write("zz/made.py", "# the price of it\n")
+    repo.commit("shop")
+    db = str(repo.path / ".code-intel" / "graph.db")
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", db, "--exclude", "zz/"]).exit_code == 0
+    monkeypatch.setattr(sites, "view_of", lambda root, path, starts: opened.append(path) or view_of(root, path, starts))
+    said = _told(repo.path, "price", "impact")
+    assert (
+        "zz/made.py" in opened and "in no line that can use it: `zz/made.py`" in said
+    )  # the graph does not have it, so no link says anything
+    assert "160 lines of code name one of these, and no link says what is meant there:\n- `price`: open/use_00.py: 2, 3, 4, " in said
+    assert (
+        "`code-intel sites price --json` has them all); and 240 lines in 24 further files with the name, which that command judges, too"
+        in said
+    )
+    assert len([path for path in opened if path.startswith("open/")]) == 16 and "Whole" not in said and "- `price`: z.yml: 1" in said
+    hits = json.loads(_printed(repo.path, "sites", "price", "--json"))["hits"]
+    assert len({(hit["path"], hit["line"]) for hit in hits if hit["path"].startswith("open/")}) == 400
+
+
 def test_the_names_whose_lines_have_no_room_are_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Nobody can ask `callers` for a name that the answer only counts."""
     repo = Repo(tmp_path / "repo")

@@ -41,7 +41,7 @@ _KEY_BEFORE = re.compile(r"""(?:^|[{,]|^\s*-\s|\bexport\s)\s*["'`]?$|(?:<[^<>]*|
 _KEY_AFTER = re.compile(r"""["'`]?\s*(?::(?![:/])|=(?![=~]))\s*["'`]?([^\s"'`,;}]*)""")
 _SECTION = re.compile(r"""\s*\[+[^\[\]"',]*\]+\s*(?:#.*)?""")
 #: In XML and its kin, whatever the file is called: the name of an element, and all of its text, ``<hook>name</hook>``. An attribute is a key.
-_ELEMENT = re.compile(r"(?<!<)</?(?:[\w.-]+:)?$"), re.compile(r"[\s/>]|$")
+_ELEMENT = re.compile(r"</?(?:[\w.-]+:)?"), re.compile(r"[\s/>]|$")
 _TEXT = (re.compile(r"<[^<]*>\s*$"), re.compile(r"\s*(?:<|$)")), (re.compile(r"(?:^|>)\s*$"), re.compile(r"\s*</"))
 #: A command of its own: it begins the line, or stands behind ``run:``, ``&&`` or ``;``, and has an option, ``set -e``, or it is defined there,
 #: ``pay() {``. Its place alone tells nothing: so stands a name in a list, in a text and in a value, too.
@@ -83,12 +83,15 @@ class _File(NamedTuple):
     docs: bool
     reached: list[Home]  # those that something in this file can use
     words: frozenset[str]  # by which others call these
+    one_of_them: re.Pattern[str]
 
     @classmethod
     def of(cls, path: str, name: str, homes: Collection[Home]) -> _File:
         ending = os.path.splitext(path)[1]
         reached = [home for home in homes if not home.in_go or name[0].isupper() or ending in _ASSEMBLER]
-        return cls(ending, is_docs(path), reached, frozenset(word for home in reached for word in home.words))
+        words = frozenset(word for home in reached for word in home.words)
+        any_word = "|".join(sorted(word for word in words if re.fullmatch(r"\w+", word))) or "(?!)"
+        return cls(ending, is_docs(path), reached, words, re.compile(rf"(?<!\w)(?:{any_word})(?!\w)"))
 
 
 def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Match], list[Match]]:
@@ -100,15 +103,15 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
     uses, others, commands, is_ours = list[Match](), list[Match](), list[Match](), False
     files, named = dict[str, _File](), set[tuple[str, int]]()
     for place in places:
-        key = _KEY_AFTER.match(place.text, place.col + len(place.name))
-        if (place.path, place.line) in named and (key is None or is_ours):
-            continue  # only a key can say more: that the project declares a command
         if (file := files.get(place.path)) is None:
             file = files[place.path] = _File.of(place.path, place.name, homes)
+        key = _KEY_AFTER.match(place.text, place.col + len(place.name))
+        if (place.path, place.line) in named and (is_ours or key is None or not _is_home(key[1], place.name, file.words)):
+            continue  # only a key can say more: that the project declares a command
         m = _near(place)
         before, after = m.text[: m.col], m.text[m.col + len(m.name) :]
         if file.docs:  # but for commands in a file with an ending of docs, crontab.txt
-            if m.path.endswith(".txt") and runs_as_text(m) and _has_one_of(file.words, before):
+            if m.path.endswith(".txt") and runs_as_text(m) and file.one_of_them.search(before):
                 uses.append(place)
             continue
         if not file.reached:
@@ -121,17 +124,19 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
             may_be = declares or any(home.kind == NodeKind.FIELD for home in file.reached)
         elif file.ending not in _YAML and _SECTION.fullmatch(m.text):
             may_be = any(home.kind == NodeKind.FIELD for home in file.reached)
-        elif _stands_between(before, after, _ELEMENT):
+        elif _begins_an_element(before, after):
             may_be = any(home.kind in _ELEMENTS for home in file.reached)
         elif before.endswith("/") and after[:1] in ("/", ".", "@"):  # a folder or a file of the name, an action of a workflow
             may_be = False
+        elif _is_a_part(before, after):
+            may_be = after.startswith("(") or file.one_of_them.search(before) is not None
         elif _names_all_of_a_value(m.name, before, after):
             may_be = True
         elif _is_a_command(m, before, after, file.ending):
             commands.append(place)
             continue
         else:
-            may_be = after.startswith("(") or not _means_another(m, before, after, file.ending) or _has_one_of(file.words, before)
+            may_be = after.startswith("(") or not _means_another(m, before, file.ending) or file.one_of_them.search(before) is not None
         (uses if may_be else others).append(place)
         if may_be:
             named.add((place.path, place.line))
@@ -139,13 +144,16 @@ def by_form(places: Iterable[Match], homes: Collection[Home]) -> tuple[list[Matc
     return uses, others
 
 
-def _has_one_of(words: Collection[str], before: str) -> bool:
-    return any(word in words for word in re.findall(r"\w+", before))
-
-
 def _begins_a_key(before: str) -> bool:
     """The last characters tell it but in a long tag, ``<cart id="1" rate=``."""
     return (_KEY_BEFORE.search(before, max(len(before) - 20, 0)) or _KEY_BEFORE.search(before)) is not None
+
+
+def _begins_an_element(before: str, after: str) -> bool:
+    at = before.rfind("<")
+    return (
+        at != -1 and before[at - 1 : at] != "<" and _ELEMENT[0].fullmatch(before, at) is not None and _ELEMENT[1].match(after) is not None
+    )
 
 
 def _near(m: Match) -> Match:
@@ -159,17 +167,19 @@ def _near(m: Match) -> Match:
     return m.__class__(m.path, m.line, m.col - first + len(cut), cut + m.text[first : m.col + len(m.name) + _AROUND], m.name, m.above)
 
 
-def _means_another(m: Match, before: str, after: str, ending: str) -> bool:
-    """Whether the form shows that the word is no name of a function here: an address, a file that is written, a part of another word, a value
-    that is no text, a comment."""
+def _is_a_part(before: str, after: str) -> bool:
+    """Of a longer word, of an option, or the end of a path: but in ``"#/$defs/name"`` it is all of a value."""
+    if before.endswith("/") and "#/" not in before:
+        return True
+    is_part = _PART_OF_A_WORD[0].search(before, max(len(before) - 3, 0)) or _PART_OF_A_WORD[1].match(after)
+    return is_part is not None and _DEFAULT.search(before) is None
+
+
+def _means_another(m: Match, before: str, ending: str) -> bool:
+    """Whether the form shows that the word is no name of a function here: an address, a file that is written, a value that is no text, a comment."""
     if _DEFAULT.search(before):
         return False
-    if (
-        before.endswith("/")
-        or (ending in _OF_THE_SHELL and _WRITTEN.search(before))
-        or _PART_OF_A_WORD[0].search(before)
-        or _PART_OF_A_WORD[1].match(after)
-    ):
+    if before.endswith("/") or (ending in _OF_THE_SHELL and _WRITTEN.search(before)):
         return True
     if m.name.lower() in _NO_TEXT and _VALUE_BEFORE.search(before):
         return True

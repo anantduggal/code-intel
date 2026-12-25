@@ -222,6 +222,9 @@ class Sites:
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives the symbol there
     unknown: list[str] = field(default_factory=list)  # files that name it, in a language the graph parses, that are not in the graph
     beside: list[Match] = field(default_factory=list)  # the places in files of no language that the graph parses
+    unjudged: dict[str, int] = field(
+        default_factory=dict
+    )  # by file of code, how many lines have the name, where ``enough`` were open before
     mounts: Mounts = field(default_factory=Mounts)  # how the report names a graph symbol's file
 
     def by_class(self, include_tests: bool = True) -> dict[str, list[Hit]]:
@@ -291,11 +294,13 @@ def find_sites_of_each(
     alike: Sequence[Sequence[str]] | None = None,
     means: Callable[[str, str], bool | None] | None = None,
     seen: Seen | None = None,
+    enough: Mapping[str, Callable[[Collection[Hit]], bool]] | None = None,
 ) -> list[Sites]:
     """`find_sites` of several symbols at the cost of little more than one: the graph is asked once for all of them, and each file is
     read and parsed once, one after the other, so that never more than one is held. ``alike``: for each symbol all of its name that are asked
     for with it: a use of one of them is none of another thing. ``means``: for who wants only the places of which no link says what is meant,
-    whether a link to the one symbol means the other, None where it may; a file with no such place is not opened."""
+    whether a link to the one symbol means the other, None where it may; a file with no such place is not opened. ``enough``: by symbol, whether
+    these hits leave more lines open than an answer can hold. From there on a file of code is not opened for it, and its lines are counted."""
     each = []
     for node_id, others in zip(node_ids, alike or [()] * len(node_ids), strict=True):
         target, *more = (Target.lookup(adapter, i) for i in (node_id, *(other for other in others if other != node_id)))
@@ -304,7 +309,10 @@ def find_sites_of_each(
         notes = [] if names else ["the target has no plain name to search for; graph edges only"]
         each.append(
             _Question(
-                Sites(target, names, notes=notes, mounts=mounts), _Edges(target.id, target.kind == "Method"), [*map(Reach, (target, *more))]
+                Sites(target, names, notes=notes, mounts=mounts),
+                _Edges(target.id, target.kind == "Method"),
+                [*map(Reach, (target, *more))],
+                enough[node_id] if enough is not None else None,
             )
         )
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
@@ -314,14 +322,22 @@ def find_sites_of_each(
     found = files.search(names, unknown.union(*(holding[name] for name in names)))
     if means is not None:
         found = {path: by_name for path, by_name in found.items() if not _is_settled(by_name, each, means)}
-    for file, matches in files.each(found, names):
+
+    def is_wanted(path: str, by_name: dict[str, list[Match]]) -> bool:
+        if path not in files.indexed:
+            return True  # new since the build, or no code: there no link says anything
+        asked = [q for q in each if not by_name.keys().isdisjoint(q.sites.names)]
+        wanting = [q for q in asked if not q.has_enough(path, by_name)]  # each is asked, for it counts the lines
+        return bool(wanting)
+
+    for file, matches in files.each(found, names, is_wanted):
         for q in each:
-            if q.take(file, matches, q.sites.names) and follow_import_aliases and not aliases:
+            if file.path not in q.sites.unjudged and q.take(file, matches, q.sites.names) and follow_import_aliases and not aliases:
                 q.note_other_names(file)
     if renamed := [(q, set().union(*q.other_names.values())) for q in each if q.other_names]:
         where = {path for q, _ in renamed for path in (*q.other_names, *q.linked)}
         others = {name for _, names in renamed for name in names}
-        for file, matches in files.each(files.search(others, where), others, names):
+        for file, matches in files.each(files.search(others, where), others, known=names):
             for q, names in renamed:
                 if file.path in q.linked:
                     q.note_imported_names(file, matches, names)
@@ -362,13 +378,21 @@ class _Files:
             found.setdefault(m.path, {}).setdefault(m.name, []).append(m)
         return found
 
-    def each(self, found: _Found, names: Collection[str], known: Collection[str] = ()) -> Iterator[tuple[_File, dict[str, list[Match]]]]:
-        """Each file that has one of these names, in path order, read when it is its turn. ``known``: the names whose places there were found
-        before, and are judged once more."""
+    def each(
+        self,
+        found: _Found,
+        names: Collection[str],
+        is_wanted: Callable[[str, dict[str, list[Match]]], bool] = lambda path, by_name: True,
+        known: Collection[str] = (),
+    ) -> Iterator[tuple[_File, dict[str, list[Match]]]]:
+        """Each file that has one of these names, in path order, read when it is its turn, if it ``is_wanted`` then. ``known``: the names whose
+        places there were found before, and are judged once more."""
         paths = sorted(path for path, by_name in found.items() if not by_name.keys().isdisjoint(names))
         spans = _graph_spans(self._adapter, {self.indexed[path] for path in paths if path in self.indexed})
         fields = _fields_of_a_name(self._adapter, {*names, *known})
         for path in paths:
+            if not is_wanted(path, found[path]):
+                continue
             stored = self.indexed.get(path, "")
             yield _File.open(self._root, path, spans.get(stored, []), path in self.indexed, fields.get(stored, {})), found[path]
 
@@ -380,6 +404,8 @@ class _Question:
     sites: Sites
     edges: _Edges
     reach: list[Reach]  # of it, and of those of its name that are asked for with it
+    enough: Callable[[Collection[Hit]], bool] | None = None
+    is_full: bool = False  # it had ``enough``
     matches: dict[str, list[Match]] = field(default_factory=dict)  # by file
     found: dict[str, tuple[list[Hit], dict[int, str]]] = field(default_factory=dict)  # by file, what `_File.classify` says of them
     other_names: dict[str, set[str]] = field(default_factory=dict)  # by file, what an import calls it there
@@ -396,7 +422,20 @@ class _Question:
             self.matches[file.path] = sorted([*self.matches.get(file.path, ()), *here])
             self.reach = [one.read_in(file.view) if one.target.file_path == file.path else one for one in self.reach]
             self.found[file.path] = file.classify(self.matches[file.path], self.edges, self.reach)
+            if (
+                self.enough is not None
+                and not self.is_full
+                and all(not one.asks_its_file or one.target.file_path in self.found for one in self.reach)
+            ):
+                self.is_full = self.enough(self._where_it_can_be_named(self.found[file.path][0]))
         return bool(here)
+
+    def has_enough(self, path: str, by_name: Mapping[str, list[Match]]) -> bool:
+        """Whether nothing in this file is judged for it. Then its lines are counted."""
+        if self.is_full and _is_code(path):
+            self.sites.unjudged[path] = len({m.line for name in self.sites.names for m in by_name.get(name, ())})
+            return True
+        return False
 
     def note_other_names(self, file: _File) -> None:
         """What the imports of the file rename it to."""

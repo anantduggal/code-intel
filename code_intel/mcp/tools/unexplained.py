@@ -3,7 +3,7 @@ the command alike."""
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from itertools import accumulate
 from typing import Any, NamedTuple
 
@@ -35,6 +35,7 @@ class Unexplained(NamedTuple):
     """The lines of code that name a symbol, or one whose users an answer lists, and that no link explains: each may be a use."""
 
     lines_without_a_link: dict[str, list[Place]]  # by the name that stands there
+    lines_not_judged: dict[str, tuple[int, int]]  # where these are more than an answer holds: further lines with the name, and their files
     lines_beside_the_code: dict[str, list[Place]]  # the lines of settings, scripts and pages that may use it
     handed_on: dict[str, list[Place]]  # the lines that hand one on as a value: who runs it from there need not name it
     inside_itself: list[Place]  # where the symbol asked for uses itself, a class in its own methods: that is no user, and breaks with it
@@ -58,7 +59,7 @@ class Unexplained(NamedTuple):
             told.append(
                 f"\n{files} outside the graph with one of these names, but in no line that can use it: {_names(self.not_in_the_graph)}."
             )
-        told += _by_name(self.lines_without_a_link, "of code", "no link says what is meant there")
+        told += _by_name(self.lines_without_a_link, "of code", "no link says what is meant there", not_judged=self.lines_not_judged)
         told += _by_name(self.lines_beside_the_code, "in settings, scripts or pages", "only reading tells whether it is meant")
         told += _by_name(self.handed_on, "of code", "who runs it from there need not name it", "hand", " on as a value")
         return told + self._by_text() + self._only_the_word()
@@ -120,7 +121,9 @@ def _counts(of: dict[str, int]) -> str:
     return ", ".join(told[:_NOT_FOUND]) + (f" and {len(told) - _NOT_FOUND} more names" if len(told) > _NOT_FOUND else "")
 
 
-def _by_name(lines: dict[str, list[Place]], where: str, why: str, does: str = "name", how: str = "") -> list[str]:
+def _by_name(
+    lines: dict[str, list[Place]], where: str, why: str, does: str = "name", how: str = "", not_judged: Mapping[str, tuple[int, int]] = {}
+) -> list[str]:
     if not lines:
         return []
     count, room = sum(map(len, lines.values())), _ROOM_OPEN
@@ -129,9 +132,15 @@ def _by_name(lines: dict[str, list[Place]], where: str, why: str, does: str = "n
         if room <= 0:
             left = [*lines.values()][n:]
             others = ", ".join(f"`{other}`" for other in [*lines][n:])
-            told.append(f"- and {counted(sum(map(len, left)), 'line')} for {counted(len(left), 'more name')}, `callers` has them: {others}")
+            further = sum(not_judged.get(other, (0, 0))[0] for other in [*lines][n:])
+            told.append(
+                f"- and {counted(sum(map(len, left)) + further, 'line')} for {counted(len(left), 'more name')}, `callers` has them: {others}"
+            )
             break
         told.append(f"- `{name}`: {Room(by_line=_ROOM_OF_A_NAME).by_file(places, f'sites {name}')}")
+        if name in not_judged:
+            more, files = not_judged[name]
+            told[-1] += f"; and {counted(more, 'line')} in {counted(files, 'further file')} with the name, which that command judges, too"
         room -= len(told[-1])
     return told
 
@@ -150,7 +159,7 @@ def unexplained(
 ) -> Unexplained:
     """Of the symbol and of all whose users the answer ``affected`` lists, the nearest first."""
     if source is None or store is None or not source.roots:
-        return Unexplained({}, {}, {}, [], [], [], {}, {}, {}, False)
+        return Unexplained({}, {}, {}, {}, [], [], [], {}, {}, {}, False)
     listed = sorted((s for s in affected if s["kind"] != "File" and s["depth"] != max_depth), key=lambda s: s["depth"])
     own = [node_id, *_seed_members(adapter, node_id)]
     by_itself = [row for rows in users_of(adapter, node_id, own[1:]) for row in rows if row["id"] in own and node_id in row["targets"]]
@@ -159,11 +168,21 @@ def unexplained(
     found = open_lines(ids[:_MOST_SYMBOLS], adapter, source, store, _MOST_FILES)
     names = [str(node[1]) for i in ids if (node := adapter.find_node(i))]
     left_out = [*dict.fromkeys(names[_MOST_SYMBOLS:])]
-    settled = not (found.code or found.beside or found.handed_on or left_out or found.outside or found.nameless) and not source.edited(
-        {i.split(":")[0] for i in ids}
-    )
+    settled = not (
+        found.code or found.unjudged or found.beside or found.handed_on or left_out or found.outside or found.nameless
+    ) and not source.edited({i.split(":")[0] for i in ids})
     its_own = {str(node[1]) for i in own if (node := adapter.find_node(i))}
     its, theirs = ({name: n for name, n in found.only_the_word.items() if (name in its_own) == is_own} for is_own in (True, False))
     return Unexplained(
-        found.code, found.beside, found.handed_on, sorted(inside), left_out, found.outside, found.asked_by_text, its, theirs, settled
+        found.code,
+        found.unjudged,
+        found.beside,
+        found.handed_on,
+        sorted(inside),
+        left_out,
+        found.outside,
+        found.asked_by_text,
+        its,
+        theirs,
+        settled,
     )
