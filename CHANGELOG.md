@@ -1675,6 +1675,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Beside Rust or C, a new version number, a comment or a workflow step that starts no script makes no question wait.** An edit of a
+  settings file has the graph updated, about 7 seconds in a project of our own size, only where it tells the graph something new.
+  Existing graphs are rebuilt once.
 - For contributors: the test of what an update does to links begins with an update that reads only the calling files, and has two stories in which
   the calling file itself is edited: its own branches, and a call that it gets.
 - **A file with thousands of functions no longer slows down the search for unused code.** For each line that reads a name, all functions of the file
