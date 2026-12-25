@@ -105,6 +105,9 @@
   build again.
 
 ### Added
+- **Rust: a method that a type has only through `impl<T: Named> Tag for T` has its callers.** `orange.tag()` had no link, so `callers tag` said that
+  nobody calls it. Now it leads to that impl where the trait is in scope and the type meets the bounds, by the project's own impls and derives;
+  where nobody here can say that (a type of another crate as a `Future`), the call is a possible one.
 - **A handler that stands in an object is a function of its own.** `app.route({ method: "GET", url: "/orders", handler: async (req) => load(req.id) })`
   is how Fastify's documentation declares a route, and `callers load` named the file. It names the handler now, and the route leads to it: also for
   `handler(req) { ... }`, `{ handler }`, `app.get("/orders", { handler })` and `const route = { ... }; app.route(route)`. So does
