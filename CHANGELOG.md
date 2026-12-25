@@ -381,6 +381,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel pr --post`, and so the GitHub Action, edited the first comment on a pull request that holds its hidden
+  marker, whoever wrote it. Somebody who had pasted the marker into a comment got the report written into that comment. It
+  now edits only a comment that its own account wrote, and writes a new one when there is none.
 - `code-intel review --graph-tools` took `WishCart.total` for `Cart.total`, because the one name ends with the other. When
   only `WishCart` had such a method, the model got its code and callers as the answer.
 - `code-intel review --run-tests` called a failing test that the change itself adds a proven regression that "passes at the
