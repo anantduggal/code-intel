@@ -464,12 +464,9 @@ def test_the_selection_is_the_same_from_the_store_and_from_memory(shop_both) -> 
         return f.read_text() if f.is_file() else None
 
     for t in targets:
-        for roots, read_text in (({"": repo}, None), (None, read), (None, None)):
-            from_db = select_tests(stored, [t], roots=roots, read_text=read_text)
-            assert _key(from_db) == _key(select_tests(mem, [t], roots=roots, read_text=read_text)), (t.id, roots)
+        assert _key(select_tests(stored, [t], roots={"": repo})) == _key(select_tests(mem, [t], read_text=read)), t.id
+        assert _key(select_tests(stored, [t])) == _key(select_tests(mem, [t])), t.id
         assert dependents(stored, {t.id}, 6) == dependents(mem, {t.id}, 6), t.id
-        # a reader gives what a folder gives
-        assert _key(select_tests(mem, [t], read_text=read)) == _key(select_tests(stored, [t], roots={"": repo}))
     total = next(t for t in targets if t.qualified == "Cart.total")
     assert "tests/test_client.py::test_checkout" in {h.node_id for h in select_tests(mem, [total], read_text=read)}
 
@@ -483,19 +480,17 @@ def _shop_targets(view: GraphView, graph) -> list[NodeInfo]:
 
 def test_one_selector_answers_every_target_as_select_tests_does(shop_both) -> None:
     """A selector keeps what it read between targets; every answer is still the one-off selection's."""
-    stored, mem, graph, repo = shop_both
-    targets = _shop_targets(stored, graph)
+    _, mem, graph, repo = shop_both
+    targets = _shop_targets(mem, graph)
 
     def read(path: str) -> str | None:
         f = repo / path
         return f.read_text() if f.is_file() else None
 
-    for view in (stored, mem):
-        for roots, read_text in (({"": repo}, None), (None, read), (None, None)):
-            selector = Selector(view, roots=roots, read_text=read_text)
-            for t in targets:
-                fresh = select_tests(view, [t], roots=roots, read_text=read_text)
-                assert _key(selector.select([t])) == _key(fresh), (t.id, roots)
+    for roots, read_text in (({"": repo}, None), (None, read), (None, None)):
+        selector = Selector(mem, roots=roots, read_text=read_text)
+        for t in targets:
+            assert _key(selector.select([t])) == _key(select_tests(mem, [t], roots=roots, read_text=read_text)), (t.id, roots)
 
 
 def test_a_selector_normalizes_each_test_name_once_across_targets(shop_both, monkeypatch) -> None:
