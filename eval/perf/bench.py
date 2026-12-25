@@ -25,7 +25,7 @@ SEED = ("graph.db", "manifest.json", "text_representations.json")
 
 
 def git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+    return subprocess.check_output(["git", "-C", repo, "-c", "maintenance.auto=false", *args], text=True).strip()
 
 
 def changes(repo: Path, ext: str, prefix: str, count: int) -> list[str]:

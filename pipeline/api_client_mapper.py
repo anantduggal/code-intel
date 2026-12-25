@@ -18,6 +18,7 @@ from typing import Any
 
 from code_intel.constants import (
     ASKED_OF_SETTINGS,
+    BASES_GIVEN,
     GIVEN,
     INSIDE,
     LOADED_BY_TESTS,
@@ -41,7 +42,7 @@ logger = logging.getLogger(__name__)
 TIER = "request"  # of the CALLS links drawn here
 THROUGH = "through"  # the function of the project that sends a request for the call that is noted
 
-_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, UNREAD_REQUESTS)
+_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS, GIVEN, ASKED_OF_SETTINGS, BASES_GIVEN, UNREAD_REQUESTS)
 ASKED_ANEW = (GIVEN, ASKED_OF_SETTINGS)  # those that an edit in another file can change (`ts_given.Given.finish`)
 _FRONTEND = "frontend/"  # where the TS stages put a frontend beside the repository
 _COMPUTED = ":param"  # a computed part of an address, as url_path shows it

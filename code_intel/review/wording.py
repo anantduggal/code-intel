@@ -11,7 +11,7 @@ from __future__ import annotations
 import ast
 import re
 import warnings
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
@@ -24,17 +24,29 @@ _ESCAPED = re.compile(r"\\(.)", re.DOTALL)
 _DECIMAL = re.compile(r"(\d*)\.?(\d*)(?:e\+?(-?\d+))?")
 
 
-def says(node: Any) -> tuple[str, ...]:
-    """What *node* says, as a flat list: a tree would be too deep to compare for a sum of a thousand strings."""
+def says(node: Any, without: Collection[int] = ()) -> tuple[str, ...]:
+    """What *node* says, as a flat list: a tree would be too deep to compare for a sum of a thousand strings. *without*: the ids of nodes
+    in it that are left out."""
     out: list[str] = []
     todo = [node]
     while todo:
         one = todo.pop()
         if isinstance(one, str):
             out.append(one)
-        else:
+        elif one.id not in without:
             todo.extend(reversed(_parts(one)))
     return tuple(out)
+
+
+class PlainStrings(ast.NodeTransformer):
+    """Python's syntax with ``u"a"`` and ``f"a"`` as the ``"a"`` that they are."""
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST | None:
+        return ast.copy_location(ast.Constant(node.value), node)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> ast.AST | None:
+        parts = [part.value for part in node.values if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+        return ast.copy_location(ast.Constant("".join(parts)), node) if len(parts) == len(node.values) else self.generic_visit(node)
 
 
 def python_says(statement: Any) -> tuple[str, ...]:
@@ -43,7 +55,7 @@ def python_says(statement: Any) -> tuple[str, ...]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse(statement.text)
-        return (ast.dump(tree),)
+        return (ast.dump(PlainStrings().visit(tree)),)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return says(statement)
 

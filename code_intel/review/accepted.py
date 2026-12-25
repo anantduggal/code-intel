@@ -9,7 +9,6 @@ what they name.
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 from collections.abc import Callable
@@ -19,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.review.backend import UnreadAnswer
 from code_intel.review.crosscheck import QUOTE_MIN
+from code_intel.review.replies import object_of
 from code_intel.review.sources import WORKTREE
 
 if TYPE_CHECKING:
@@ -110,11 +110,7 @@ def leave_out(answer: Answer, description: str, complete: Callable[[str, str], s
 def _rows(answer: str) -> dict[int, tuple[str, str]]:
     """The answer for each number: yes or no, and the words it rests on. One that cannot be read is an error, never a no. Of several for one
     number a no counts."""
-    found = re.search(r"\{.*\}", answer, re.DOTALL)
-    try:
-        rows = json.loads(found[0])["answers"] if found else None
-    except (ValueError, KeyError):
-        rows = None
+    rows = (object_of(answer) or {}).get("answers")
     if not isinstance(rows, list):
         raise UnreadAnswer("the answer is not the JSON object that was asked for")
     said = [(r, str(r.get("named")).strip().lower()) for r in rows if isinstance(r, dict) and str(r.get("id")).isdigit()]

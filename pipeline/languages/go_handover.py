@@ -2,7 +2,8 @@
 
 The place stops compiling when the type no longer has the methods the interface asks for, so it depends on each of them:
 a REFERENCES link to the method, and a USES_TYPE link to the interface's own, whose shape it needs and which it does not run, for each
-place, with the interface in ``via_interface``. The places are
+place, with the interface in ``via_interface``. Where the type surely has no such method, which Go refuses, the second link names it in
+``lacks``. The places are
 those where the language assigns a value to a type (Go spec, "Assignability"), asserts one or satisfies a constraint. An
 interface of another module is left out, unless it is the standard library's: its methods cannot be seen.
 """
@@ -71,9 +72,11 @@ class Handover:
         if not isinstance(given, TypeRef) or given == wanted or not isinstance(wanted, (TypeRef, InterfaceOf)):
             return
         via = interface.written.lstrip(".") if isinstance(interface, TypeRef) else "interface"
-        for name in self.p.method_set(wanted):
+        for name, signature in self.p.method_set(wanted).items():
             offered, asked = self.w.meant(given, name), self.w.meant(wanted, name)
             own = {method for method, _sure, _twin in offered}
+            is_refused = bool(asked) and not (twin or possible) and self.p.lacks(given, name, signature, self.w.gf)
+            lacks = {"lacks": given.name.partition("#")[0]} if is_refused else {}
             for method, sure, _twin in [*offered, *asked] if offered != asked else ():
                 if (user, method, n.start_byte) not in self._done:
                     self._done.add((user, method, n.start_byte))
@@ -81,7 +84,9 @@ class Handover:
                     # which method of the value it is, is worked out; that the place needs the interface as it is, stands there
                     kind, most = (EdgeType.REFERENCES, 0.8) if method in own else (EdgeType.USES_TYPE, 1.0)
                     certain, twin_of = most if same and not possible else 0.5, {} if same else {"build_twin": True}
-                    self.w.method_reference(user, method, certain, n, kind=kind, via_interface=via, **twin_of)
+                    self.w.method_reference(
+                        user, method, certain, n, kind=kind, via_interface=via, **twin_of, **({} if method in own else lacks)
+                    )
 
     def _compared(self, a: GoType | None, b: GoType | None, user: str, n) -> None:
         """One of two compared values must be assignable to the type of the other (Go spec, "Comparison operators")."""

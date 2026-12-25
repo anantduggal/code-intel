@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from typing import NotRequired, TypedDict
 
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.tools.impact import _CUMULATIVE_WILL_BREAK_THRESHOLD, dependent_weight, is_dependent_edge
+from code_intel.mcp.tools.impact import _CUMULATIVE_USES_IT_THRESHOLD, dependent_weight, is_dependent_edge
 from code_intel.models import Node
 from eval.oracle.core import wilson
 
@@ -103,7 +103,7 @@ def score(
         own = {edited, *at.members.get(edited, ())}
         broken = {at.around(b["file"], b["line"]) for b in o["breaks"]} - own
         linked = {s: w for s, w in at.dependents.get(edited, {}).items() if s not in own and s.split(":", 1)[0] in compiled}
-        will = {s for s, w in linked.items() if w >= _CUMULATIVE_WILL_BREAK_THRESHOLD}
+        will = {s for s, w in linked.items() if w >= _CUMULATIVE_USES_IT_THRESHOLD}
         c.update(
             broken=len(broken),
             found=len(broken & linked.keys()),

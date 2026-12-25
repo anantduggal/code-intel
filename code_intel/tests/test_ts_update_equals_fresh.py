@@ -626,7 +626,8 @@ def test_an_update_reads_the_changed_file_and_those_that_import_it(tmp_path: Pat
         [lambda web: web.write("src/price.ts", "export function bill(): number { return 1 }\n\nexport const tax = 1\n")],
     )
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
-    assert "Cascade: 2 additional files" in log, log
+    # entry.ts says bill; pass.ts hands every name on, and shows nothing of its own. A second tree is read by what imports what.
+    assert f"Cascade: {1 if layout == LAYOUTS[0] else 2} additional files" in log, log
 
 
 def test_python_and_typescript_of_one_repository(tmp_path: Path) -> None:
@@ -720,3 +721,45 @@ def test_the_first_override_of_a_method_comes_and_goes_in_another_file(tmp_path:
             "dispatches" in next(row for row in fresh if row.startswith("Node(") and "src/job.ts:Job.run:Method" in row.split(",")[0])
         )
     assert marks == [True, False]
+
+
+def test_what_a_mixin_is_given_changes(tmp_path: Path) -> None:
+    """The function that makes the class, the calls of it and the base stand in four files. What one of them says is a link of another's."""
+    mix = "export function mix(Base: any): any {\n  return class extends %s { open() { return 2 } }\n}\n"
+    files = {
+        "src/y.ts": "export class Y { open() { return 1 } }\n\nexport class W { open() { return 9 } }\n",
+        "src/mix.ts": mix % "Base",
+        "src/a.ts": "import { mix } from './mix'\nimport { Y } from './y'\n\nexport class A extends mix(Y) {}\n",
+        "src/b.ts": "import { mix } from './mix'\nimport { W } from './y'\n\nexport const b = [mix, W]\n",
+    }
+    steps: list[tuple[Callable[[Repo], object], set[str]]] = [
+        (lambda web: web.write("src/b.ts", files["src/b.ts"] + "\nexport class B extends mix(W) {}\n"), {"Y", "W"}),
+        (lambda web: web.write("src/mix.ts", mix % "Object"), set()),
+        (lambda web: web.write("src/mix.ts", (mix % "Base") + "\nexport const more = 1\n"), {"Y", "W"}),
+        (lambda web: web.write("src/a.ts", files["src/a.ts"].replace("mix(Y)", "Y")), {"W"}),
+        (lambda web: web.write("src/y.ts", files["src/y.ts"].replace("class W", "class V")), set()),
+    ]
+    results = _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps])
+    for (_, updated, fresh), (_, bases) in zip(results, steps, strict=True):
+        assert updated == fresh
+        links = [row for row in fresh if "src/mix.ts:mix.class:Class" in row.split(" -> ")[0] and "EXTENDS" in row]
+        assert {base for base in ("Y", "W") if any(f"src/y.ts:{base}:Class" in row for row in links)} == bases, links
+
+
+@pytest.mark.parametrize("edited", ["src/a.ts", "src/b.ts"])
+def test_the_paths_that_a_file_gives_on_are_noted_in_one_order(tmp_path: Path, edited: str) -> None:
+    """An update walks the edited file and the one that calls it, a build all of them: what the calls hand on is the same list."""
+    runs = """import { Umzug } from "umzug"
+
+export function run(glob: string): number { new Umzug({ migrations: { glob } }); return 1 }
+"""
+    files = {
+        "src/a.ts": runs.replace("run(", "first("),
+        "src/b.ts": runs.replace("run(", "second("),
+        "src/main.ts": 'import { first } from "./a"\nimport { second } from "./b"\n\nexport const all = first("a/*.ts") + second("b/*.ts")\n',
+    }
+    [(log, updated, fresh)] = _kept_and_fresh(
+        tmp_path, "its own", files, [lambda web: web.write(edited, files[edited].replace("): number", "): any"))]
+    )
+    assert "Cascade: 1 additional files" in log, log
+    assert updated == fresh, sorted(set(updated) ^ set(fresh))

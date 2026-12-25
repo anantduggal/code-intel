@@ -17,21 +17,22 @@ _MAINS = {
 }
 
 
-def _dead(root: Path, files: dict[str, str]) -> set[str]:
+def _unused(root: Path, files: dict[str, str]) -> set[str]:
+    """What is not in use for sure: an export of a file that no code imports is suspected, not dead."""
     nodes = build_graph(root, files).iter_nodes()
-    return {n.id for n in nodes if (n.metadata or {}).get("dead_status") == "dead" and n.kind.value == "Constant"}
+    return {n.id for n in nodes if (n.metadata or {}).get("dead_status") != "alive" and n.kind.value == "Constant"}
 
 
 @pytest.mark.parametrize("main", _MAINS.values(), ids=_MAINS)
 def test_the_stories_the_settings_name_are_in_use(tmp_path: Path, main: str) -> None:
     files = {".storybook/main.ts": main, "src/ui/button.look.tsx": _STORY, "src/ui/other.stories.tsx": _STORY}
-    assert _dead(tmp_path, files) == {"src/ui/other.stories.tsx:Primary:Constant"}
+    assert _unused(tmp_path, files) == {"src/ui/other.stories.tsx:Primary:Constant"}
 
 
 def test_settings_that_are_computed_keep_the_default_story_files(tmp_path: Path) -> None:
     files = {"ui/.storybook/main.ts": "export default { stories: find() }\n", "ui/a.stories.tsx": _STORY, "app/b.stories.tsx": _STORY}
-    assert "ui/a.stories.tsx:Primary:Constant" not in (dead := _dead(tmp_path, files))
-    assert "app/b.stories.tsx:Primary:Constant" in dead
+    assert "ui/a.stories.tsx:Primary:Constant" not in (unused := _unused(tmp_path, files))
+    assert "app/b.stories.tsx:Primary:Constant" in unused
 
 
 @pytest.mark.parametrize(
@@ -60,4 +61,4 @@ def test_a_group_that_repeats_a_group_takes_no_longer() -> None:
 
 def test_a_glob_that_matches_nothing_leaves_the_others(tmp_path: Path) -> None:
     files = {".storybook/main.ts": 'export default { stories: ["../[z-a].tsx", "../ui/*.look.tsx"] }\n', "ui/a.look.tsx": _STORY}
-    assert _dead(tmp_path, files) == set()
+    assert _unused(tmp_path, files) == set()

@@ -56,14 +56,19 @@ _BRACKET = re.compile(rf"\[(?P<path>{_FILE}):(?P<line>\d+)(?:-(?P<end>\d+))?\]")
 _PAREN = re.compile(rf"\((?P<path>{_FILE}):(?P<line>\d+)(?:-(?P<end>\d+))?\)")
 _BARE = re.compile(rf"(?<![\w/.\[(:`])(?P<path>{_FILE}):(?P<line>\d+)(?:-(?P<end>\d+))?")
 _FILE_ALONE = re.compile(rf"^\s*(?:[-*]\s+)?(?P<path>{_FILE})\s*$")
-#: an impact row under a file heading: - `name`:line -- will break (direct caller)
+#: an impact row under a file heading: - `name`:line -- calls it directly
 _TICKED = re.compile(r"^\s*[-*]\s+`(?P<name>[^`]+)`:(?P<line>\d+)\s*(?:--\s*(?P<rest>.*))?$")
 #: the review's graph tools: an id, two spaces, (path:line); a row may start with its depth and "test"
-_RELAY_ROW = re.compile(rf"^\s*(?:(?P<depth>\d+)\s+)?(?P<test>test\s+)?(?P<id>\S+)\s+\((?P<path>{_FILE})(?::(?P<line>\d+))?\)(?P<tail>.*)$")
-_RELAY_LABEL = re.compile(r"^(?P<label>callers|callees|subclasses|parents|used as a type by) \(\d+\):$")
+_RELAY_ROW = re.compile(
+    rf"^\s*(?:(?P<depth>\d+)\s+)?(?P<test>test\s+)?(?:(?P<how>uses|used by)\s+)?(?P<id>\S+)\s+\((?P<path>{_FILE})(?::(?P<line>\d+))?\)(?P<tail>.*)$"
+)
+_RELAY_LABEL = re.compile(r"^(?P<label>callers|callees|subclasses|parents|used as a type by|tests that call it) \(\d+\):$")
+#: the lines that have a name and no link in the graph; and what a user does with the subject, where that is no call
+_STANDS_IN = re.compile(r"\bstands in \d+ (?:more )?lines\b")
+_NO_CALL = re.compile(r"  (?!calls it,)[a-z][\w ]* it\b")
 #: `callers`: what comes after those that call it, and a line of code of the row above
 _USES = re.compile(r"\d+ (?:refers? to it in other ways|more imports? it|(?P<named>more lines? of code names?))\b")
-_CODE_LINE = re.compile(r"^ {3}\d+ \| ")
+_CODE_LINE = re.compile(r"^ +\d+ \| ")
 _NUMBERED = re.compile(r"^\s*(?:\d+\.|[-*])\s+")
 _DEPTH = re.compile(r"\bdepth (\d+)\b")
 _HOPS = re.compile(r"\((direct caller|\d+ hops?)(?: via [^)]*)?\)")
@@ -127,6 +132,7 @@ def _section(tool: str, heading: str) -> str:
         ("callers", "callers"),
         ("callees", "callees"),
         ("calls ", "callees"),
+        ("tests that call", "callers"),
         ("subclass", "subclasses"),
         ("parent", "parents"),
         ("used as a type", "used-as-type"),
@@ -164,6 +170,12 @@ def _fact(tool: str, section: str, subject: str, who: str, row: str) -> str:
         return f"{who} refers to {s} without a call."
     if section == "named":
         return f"{who} has the name {s}, and no link says what is meant."
+    if section == "may-call":
+        return f"{who} may call {s}, and nothing says what its value is."
+    if section in ("uses", "used-by"):
+        through = re.search(r", through (`[^`]+`)", row)
+        said = f"{s} uses {who}" if section == "uses" else f"{who} uses {s}"
+        return said + (f", through {through[1]}" if through else "") + "."
     if section == "callees":
         if tool == "impact" or depth:
             return f"{s} reaches {who} through its calls" + (f", {depth[1]} call(s) away" if depth else "") + "."
@@ -176,7 +188,8 @@ def _fact(tool: str, section: str, subject: str, who: str, row: str) -> str:
         return f"{who} uses {s} as a type."
     if section == "dependents":
         hops = _HOPS.search(row)
-        how = hops[1] if hops else (f"{depth[1]} step(s) away" if depth else "")
+        direct = "direct caller" if "calls it directly" in row else "uses it directly" if "uses it directly" in row else ""
+        how = hops[1] if hops else (f"{depth[1]} step(s) away" if depth else direct)
         tier = next((t for t in ("will break", "likely affected", "may need testing") if t in row), "")
         text = f"{who} depends on {s}" + (f" ({how})" if how else "")
         return text + (f"; a change to {s} {'' if tier == 'will break' else 'is '}{tier} it." if tier else ".").replace(
@@ -213,7 +226,8 @@ def _relay_name(node_id: str) -> tuple[str, str]:
 def reply_places(call: Call) -> list[Place]:
     """Every place one reply names, with the facts it states about each, in the order the reply shows them."""
     tool = ALIASES.get(call.tool, call.tool)
-    subject = str(call.args.get("symbol") or call.args.get("query") or call.args.get("file_path") or "")
+    asked = call.args.get("symbol") or call.args.get("query") or call.args.get("pattern") or call.args.get("file_path") or ""
+    subject = "" if isinstance(asked, list) else str(asked)  # of a list each name stands above its own answer
     section = "results" if tool == "search" else ("changed" if tool == "detect_changes" else "other")
     out: list[Place] = []
     ranks: Counter[str] = Counter()
@@ -228,6 +242,9 @@ def reply_places(call: Call) -> list[Place]:
         out.append(Place(path, line, end, _fact(tool, sec, subject, who, row), sec, ranks[sec]))
 
     for n, raw in enumerate(call.text.splitlines()):
+        if isinstance(asked, list) and raw.startswith("=== "):
+            subject, section = raw.removeprefix("=== "), "other"
+            continue
         line = raw.rstrip()
         if line.lstrip().startswith("```"):
             fenced = not fenced
@@ -245,9 +262,12 @@ def reply_places(call: Call) -> list[Place]:
             if heading:
                 section = "named" if heading["named"] else "references"
                 continue
-            if _CODE_LINE.match(line):  # of the user above it
-                continue
-            line = line.partition(" | ")[0] if section != "callers" else line
+            line = line.partition(" | ")[0] if section != "callers" and not _CODE_LINE.match(line) else line
+        if tool in ("context", "callers") and _CODE_LINE.match(line):  # of the symbol, or of the user above it
+            continue
+        if _STANDS_IN.search(line):
+            section = "named"
+            continue
         label = _RELAY_LABEL.match(line.strip())
         if label:
             section = _section(tool, label["label"])
@@ -274,7 +294,9 @@ def reply_places(call: Call) -> list[Place]:
             name, kind = _relay_name(relay["id"])
             at = int(relay["line"]) if relay["line"] else None
             tail = relay["tail"].lower()
-            if n == 0 or tail.startswith(":"):  # the subject's own line: first, or "<subject>: N callers" and the like
+            if not relay["how"] and (
+                n == 0 or tail.startswith(":")
+            ):  # the subject's own line: first, or "<subject>: N callers" and the like
                 if "callers" in tail:
                     section = "callers"
                 elif "dependents" in tail:
@@ -286,7 +308,10 @@ def reply_places(call: Call) -> list[Place]:
                     continue
             row = line if not relay["depth"] else f"depth {relay['depth']} {line}"
             who = _who(name, kind, relay["path"], at) + (" (a test)" if relay["test"] else "")
-            add(relay["path"], at, None, who, row)
+            own = relay["how"].replace(" ", "-") if relay["how"] else None
+            if tool == "callers" and section == "callers":
+                own = "may-call" if tail.startswith(" may call it") else "references" if _NO_CALL.match(tail) else None
+            add(relay["path"], at, None, who, row, own)
             continue
         alone = _FILE_ALONE.match(line)
         if alone and ":" not in line:

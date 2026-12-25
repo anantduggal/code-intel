@@ -105,17 +105,27 @@ ROWS: dict[str, tuple[dict[str, str], dict[str, float], set[str]]] = {
             "server/users.test.ts": ALONE.replace('"/"', '"/members"'),
         },
         {"user": 0.6},
-        {"GET /members/{id}"},
+        set(),  # it serves that path, too, behind what cannot be read
     ),
     "the_application_mounts_it_in_a_loop": (
+        {
+            "server/users.py": FASTAPI["server/users.py"],
+            "server/main.py": "from fastapi import FastAPI\nfrom server import users\napp = FastAPI()\nfor module in vars(users).values():\n"
+            '    app.include_router(module.router, prefix="/members")\n',
+            "tests/test_users.py": 'from fastapi import FastAPI\nfrom server.users import router\napp = FastAPI()\napp.include_router(router, prefix="/members")\n',
+        },
+        {"user": 0.6},
+        {"GET /members/{id}"},
+    ),
+    "the_application_mounts_it_in_a_loop_over_names": (
         {
             "server/users.py": FASTAPI["server/users.py"],
             "server/main.py": "from fastapi import FastAPI\nfrom server import users\napp = FastAPI()\nfor module in (users,):\n"
             '    app.include_router(module.router, prefix="/members")\n',
             "tests/test_users.py": 'from fastapi import FastAPI\nfrom server.users import router\napp = FastAPI()\napp.include_router(router, prefix="/members")\n',
         },
-        {"user": 0.6},
-        {"GET /members/{id}"},
+        {"user": 0.95},
+        set(),
     ),
     "the_application_mounts_it_under_a_setting": (
         {

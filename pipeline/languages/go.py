@@ -1840,8 +1840,7 @@ class GoPlugin(BaseLanguagePlugin):
         called = self._called.get(name, ())
         if any(isinstance(self.underlying(self._receiver_of(n)), FuncOf) for n in called):
             asked = None  # `type hook func(string)` with this method can hand the call on to a method of any signature
-        fits = [self._as_known(asked)] if asked is not None else []  # not known: any signature will do
-        return [n for n in called if not fits or instances(fits, [self._as_known(self._sigs[n])])]
+        return [n for n in called if asked is None or self._may_be_one(asked, self._sigs[n])]  # None: any will do
 
     def _receiver_of(self, method: str) -> TypeRef:
         """The type on which a method of the project is declared, by its node."""
@@ -1881,16 +1880,6 @@ class GoPlugin(BaseLanguagePlugin):
             if any(can_hold_a_function(self, t, plain, errors=errors) for t, plain in types):
                 out[name] += [node_id for node_id, _condition in declared]
         return {name: sorted(found) for name, found in out.items()}
-
-    def _as_known(self, key: Signature) -> Signature:
-        """The signature with `?` for each type that is not found: it can be an alias of any other (`golang.org/x/net/context.Context` is
-        one), and of several packages that can have it (`a|b.Thing`) only one is meant."""
-
-        def known(m: re.Match[str]) -> str:
-            path, _dot, name = m[2].rpartition(".")
-            return m[0] if not path or self._info(TypeRef(path, name)) is not None else f"{m[1] or ''}{UNKNOWN}"
-
-        return _WORD.sub(known, key[0]), _WORD.sub(known, key[1])
 
     def is_of_a_library(self, package: str) -> bool:
         """Whether an import path is known to lead out of the project: to the standard library, or to a module that a go.mod names. Any other
@@ -2040,6 +2029,28 @@ class GoPlugin(BaseLanguagePlugin):
         """Whether a type of another module, which is not known, may give a type a method. One with a small first letter
         belongs to a package of its own module."""
         return name[:1].isupper() and isinstance(t, (TypeRef, InterfaceOf)) and any(not self._is_known(e) for e in (t, *self._embedded_in(t)))
+
+    def lacks(self, t: TypeRef, name: str, asked: Signature, seen_from: GoFile) -> bool:
+        """Whether a type surely has no method of that name and signature in the builds of a file. Where something that it is made of is not
+        declared in what was read, nobody can tell."""
+        found = [s for s in self.select(t, name, seen_from) if s.found]
+        if not found:
+            return all(e == ERROR or self._info(e) is not None for e in (t, *self._embedded_in(t)))
+        return all(s.is_field or (s.key is not None and not self._may_be_one(asked, self._unalias(s.key))) for s in found)
+
+    def _may_be_one(self, a: Signature, b: Signature) -> bool:
+        """Whether two signatures can be the same. A type that is declared in nothing that was read can be any: it may be an alias, and two
+        files may have its package under other paths (``_learn_names``)."""
+
+        def opened(said: str) -> str:
+            return _WORD.sub(lambda m: m[0] if self._is_read(m[2]) else f"{m[1] or ''}{UNKNOWN}", said)
+
+        return instances([a], [b]) or instances([(opened(a[0]), opened(a[1]))], [(opened(b[0]), opened(b[1]))])
+
+    def _is_read(self, word: str) -> bool:
+        """Whether a word of a signature is one of the language, a name that is none of a type, or a type whose declaration was read."""
+        path, _dot, name = word.rpartition(".")
+        return not path or word[0] == "=" or self._info(TypeRef(path, name)) is not None
 
     def _is_known(self, t: TypeRef | InterfaceOf) -> bool:
         """Whether what a type has is known: it is one of a package that is known, or the ``error``."""

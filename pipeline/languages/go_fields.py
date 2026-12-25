@@ -12,7 +12,7 @@ from itertools import chain
 from typing import TYPE_CHECKING
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import joined_places
+from code_intel.graph import joined_places, without_the_name
 from code_intel.models import Edge, Node
 from pipeline.languages.engine import text
 from pipeline.languages.go_build import meant
@@ -123,6 +123,7 @@ class Uses:
                 "source_line": lines[0],
                 "lines": lines,
                 "places": joined_places(((*at, sure) for at, sure in places.items()), below=surest),
+                **(without_the_name(places) if kind == EdgeType.WRITES else {}),
             }
             metadata = {**where, "language": "go", "resolution_tier": MEMBER_TIER, **says}
             self.w.graph.add_edge(Edge(source_id=user, target_id=target, type=kind, confidence=surest, metadata=metadata))

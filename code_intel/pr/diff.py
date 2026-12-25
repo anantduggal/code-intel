@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -167,14 +168,14 @@ def read_diff(repo: str, spec: str | None) -> list[FileDiff]:
     return parse_unified_diff(run_git_diff(repo, spec))
 
 
-def symbols_in_files(adapter: Any, paths: list[str]) -> list[dict[str, Any]]:
-    """The nodes defined in ``paths`` that a diff can touch (``SCOPE_KINDS``), with their line spans."""
+def symbols_in_files(adapter: Any, paths: list[str], kinds: Collection[str] = SCOPE_KINDS) -> list[dict[str, Any]]:
+    """The nodes of these *kinds* defined in ``paths`` (as given: those that a diff can touch), with their line spans."""
     if not paths:
         return []
     rows = adapter.query(
         "SELECT id, name, kind, file_path, start_line, end_line, is_test FROM CodeNode "
         f"WHERE file_path {among('files')} AND kind {among('kinds')} ORDER BY {by_place()}",
-        {"files": paths, "kinds": sorted(SCOPE_KINDS)},
+        {"files": paths, "kinds": sorted(kinds)},
     )
     return [
         {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],

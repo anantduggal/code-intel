@@ -21,7 +21,7 @@ from code_intel.db import LINKS, GraphStore, among, by_place
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import Place, places_at
 from code_intel.mcp.serving import ServingGraph
-from code_intel.mcp.tools.impact import _CUMULATIVE_WILL_BREAK_THRESHOLD, _is_test_path, places_between, values_set
+from code_intel.mcp.tools.impact import _CUMULATIVE_USES_IT_THRESHOLD, _is_test_path, places_between, values_set
 from search.build import load_source_roots
 from search.engine import SearchEngine
 from search.text_repr import resolve_source_paths
@@ -43,7 +43,7 @@ USES = (
 ENTRIES = frozenset({NodeKind.ENDPOINT, NodeKind.WORKFLOW, NodeKind.ACTIVITY, NodeKind.RAYSERVE_DEPLOYMENT})
 #: A link, or a way of several, with less confidence only may be: an override, one of the routes that a request can reach. It is the
 #: line that the ``impact`` tool draws.
-SURE = _CUMULATIVE_WILL_BREAK_THRESHOLD
+SURE = _CUMULATIVE_USES_IT_THRESHOLD
 #: A community of fewer members is no group.
 GROUPS_OF = 3
 NO_GROUP = "none"

@@ -13,7 +13,8 @@ from pipeline.frameworks import tsast
 from pipeline.frameworks.context import FrameworkCtx
 
 LANG = "typescript"
-_IN_PLACE = ("arrow_function", "function_expression", "generator_function")
+_IN_PLACE = ("arrow_function", "function_expression", "generator_function", "method_definition")
+_NAMES = ("identifier", "shorthand_property_identifier")
 
 
 class TsIndex:
@@ -55,7 +56,7 @@ class TsIndex:
         s = tsast.string_value(node)
         if s is not None or node is None:
             return s
-        if node.type == "identifier":
+        if node.type in _NAMES:
             name, member = tsast.txt(node), ""
         elif (
             node.type == "member_expression"
@@ -130,8 +131,8 @@ class TsIndex:
             return None
         if expr.type in _IN_PLACE:
             row, column = expr.start_point
-            return self.ctx.by_place.get((file_path, row + 1, column))
-        if expr.type == "identifier":
+            return self.ctx.by_place.get((file_path, row + 1, column)) or self.symbol(file_path, _held_as(expr))
+        if expr.type in _NAMES:
             name = tsast.txt(expr)
             node = self.symbol(file_path, name)
             if node is not None:
@@ -179,6 +180,19 @@ class TsIndex:
                 return False
             call = tsast.as_call(given)
         return True
+
+
+def _held_as(function: Any) -> str:
+    """``route.handler`` for the function in ``const route = { handler: async () => ... }``; "" for one that no constant holds so."""
+    names: list[str] = []
+    at = function
+    while at is not None and at.type != "variable_declarator":
+        if at.type in ("pair", "method_definition"):
+            names.append(tsast.txt(at.child_by_field_name("key") or at.child_by_field_name("name")).strip("'\""))
+        elif at.type in ("arguments", "array", "statement_block") or (at != function and at.type in _IN_PLACE):
+            return ""
+        at = at.parent
+    return ".".join([tsast.txt(at.child_by_field_name("name")), *reversed(names)]) if at is not None else ""
 
 
 def ts_index(ctx: FrameworkCtx) -> TsIndex:

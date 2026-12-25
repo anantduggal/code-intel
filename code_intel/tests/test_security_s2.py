@@ -12,8 +12,9 @@ import pytest
 from code_intel.gitref import BadRef, NotARepository, check_ref
 from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.synthesis.assembler import _git_log_commits
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
-ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+ENV = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
 
 
@@ -23,7 +24,7 @@ def _git(repo: Path, *args: str) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_user_git_config(monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", GIT_SETTINGS)
 
 
 @pytest.fixture(scope="module")

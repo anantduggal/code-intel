@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from code_intel.mcp.formatting import counted
+
 #: Characters of an answer for what it shows, and for the rest of that by file and line alone. The clients of agents cut a longer
 #: answer, and then nobody knows what is missing.
 ROOM, ROOM_BY_LINE = 24_000, 12_000
@@ -51,5 +53,6 @@ class Room:
             del files[path]
         if files:
             left = sum(map(len, files.values()))
-            shown.append(f"{'and ' if shown else ''}{left} more lines in {len(files)} files (`code-intel {command} --json` has them all)")
+            where = f"{counted(left, 'more line')} in {counted(len(files), 'file')}"
+            shown.append(f"{'and ' if shown else ''}{where} (`code-intel {command} --json` has them all)")
         return "; ".join(shown)

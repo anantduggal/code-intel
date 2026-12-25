@@ -6,9 +6,11 @@ count headers used across all three tools (query, context, impact).
 
 from __future__ import annotations
 
+import shlex
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple, Self
 
 from code_intel.graph import CONFIDENT, Place
 from code_intel.models import is_unnamed
@@ -37,6 +39,41 @@ def format_places(places: Sequence[Place], most: int = 10) -> str:
     lines = Counter((line, len(more) > 1 and more[1] < CONFIDENT) for line, *more in places)
     shown = [f"{line}{f' ({n} times)' if n > 1 else ''}{' (uncertain)' if unsure else ''}" for (line, unsure), n in lines.items()]
     return ", ".join(shown[:most]) + (f", ... ({len(places)} places)" if len(shown) > most else "")
+
+
+#: The characters for the lines of direct users beyond the first ten of each.
+ROOM_OF_LINES = 3_000
+
+
+class EveryLine(NamedTuple):
+    """The lines of the direct users of a symbol, for who changes it edits each."""
+
+    at: dict[str, str]  # by id of the user, as :func:`format_places` writes them
+    left: Counter[str]  # by file, how many had no room
+
+    @classmethod
+    def of(cls, users: Iterable[Mapping[str, Any]], room: int = ROOM_OF_LINES) -> Self:
+        """All of them, the first users first, as far as there is ``room`` beyond ten lines each."""
+        at, left = dict[str, str](), Counter[str]()
+        for user in users:
+            places = user.get("called_at", ())
+            first, every = format_places(places), format_places(places, len(places))
+            if len(every) - len(first) > room:
+                most = max(bisect_right(range(len(places)), len(first) + room, lo=10, key=lambda n: len(format_places(places, n))) - 1, 10)
+                every, lines = format_places(places, most), len({place[0] for place in places})
+                left[user["file_path"]] += max(lines - most, 0)
+            room -= max(len(every) - len(first), 0)
+            at[user["id"]] = every
+        return cls(at, +left)
+
+
+def lines_left(left: Counter[str], node_id: str) -> list[str]:
+    """What an answer says of the lines that had no room, with the command that has them."""
+    if not left:
+        return []
+    use = "uses" if left.total() == 1 else "use"
+    command = f"code-intel impact {shlex.quote(node_id)} --json"
+    return [f"\n{counted(left.total(), 'more line')} in {counted(len(left), 'file')} {use} it directly, `{command}` has them all."]
 
 
 def doubtful_lines(places: Sequence[Place]) -> dict[int, bool]:
@@ -112,15 +149,65 @@ def stable_key(sym: dict) -> tuple:
     )
 
 
+#: Said of the files whose code no import names in every answer about dead code, since a forgotten one is worth finding: what is known, and what is not
+MAY_BE_LOADED = (
+    "As far as is known: a framework or a tool may load them by their place, a page, a computed path or an alias of a bundler may name them; "
+    "one that nothing or only a test loads is unused as a whole."
+)
+
+
+def files_not_imported_heading(count: int) -> str:
+    return f"{count} file{'s' if count != 1 else ''} whose code no import in another TS, JS, Vue or Svelte file names, tests aside"
+
+
+def field_label(entry: Mapping[str, Any]) -> str:
+    """``Order.total``, and of a constant or a variable of a file ``conf.py:LIMIT``."""
+    return f"{entry['class']}.{entry['name']}" if entry.get("class") else f"{entry['file_path']}:{entry['name']}"
+
+
 def field_places(entry: Mapping[str, Any], *kinds: str) -> list[str]:
     """Where a changed field (an entry of ``pr.fields.changed_fields``) is set, read or only named: the places of these *kinds*
     (``set_at``, ``read_at``, ``named_at``), or all."""
     refs = [ref for kind in kinds or ("set_at", "read_at", "named_at") for ref in entry[kind] or ()]
-    return [f"{ref['file_path']}:{line}{' (possible)' if ref.get('possible') else ''}" for ref in refs for line in ref["lines"]]
+    return [f"{ref['file_path']}:{line}{place_marks(ref)}" for ref in refs for line in ref["lines"]]
+
+
+def place_marks(ref: Mapping[str, Any]) -> str:
+    """What a place of a changed field says besides where it is: that it reads what is made from it, and that it may be another's."""
+    said = [*([f"through {ref['through']}"] if ref.get("through") else ()), *(["possible"] if ref.get("possible") else ())]
+    return f" ({', '.join(said)})" if said else ""
+
+
+def with_values(symbols: str, fields: Iterable[Mapping[str, Any]]) -> str:
+    """How many *symbols* changed (``3 changed symbols``), and how many constants and variables of a file have another value now."""
+    values = sum(not entry["class"] for entry in fields)
+    said = f"{values} changed value{'s' if values > 1 else ''}"
+    return symbols if not values else said if symbols.startswith("0 ") else f"{symbols} and {said}"
+
+
+def users_of_values(fields: Iterable[Mapping[str, Any]]) -> str:
+    """At how many places one of these is set or read, in words: none of them is in a tier, and the count of these would say that nobody has it."""
+    places = {place.partition(" (")[0] for entry in fields if not entry["class"] for place in field_places(entry, "set_at", "read_at")}
+    return f"{counted(len(places), 'place')} {'uses' if len(places) == 1 else 'use'} a changed value" if places else ""
+
+
+def by_title(fields: Iterable[Mapping[str, Any]]) -> list[tuple[str, list[Mapping[str, Any]]]]:
+    """The changed fields of classes, and the constants and variables of files, each under its title."""
+    of_class = [entry for entry in fields if entry["class"]]
+    of_file = [entry for entry in fields if not entry["class"]]
+    return [(title, found) for title, found in (("Changed fields", of_class), ("Changed values", of_file)) if found]
+
+
+def because(row: Mapping[str, Any], names: Mapping[str, str] | None = None) -> str:
+    """Why a direct user of what changed breaks, or may not fit: ``: `price`: its return type changed``. The same reason once."""
+    said: dict[str, list[str]] = {}
+    for changed, why in row.get("because", {}).items():
+        said.setdefault(why, []).append(f"`{(names or {}).get(changed) or qualified_name_of(changed)}`")
+    return "".join(f"; {', '.join(sorted(of))}: {why}" for why, of in said.items()).replace("; ", ": ", 1)
 
 
 def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:
-    """One changed field in words, with the first *most* places of each kind (None: every one)."""
+    """One changed field, or value of a file, in words, with the first *most* places of each kind (None: every one)."""
 
     def listed(at: list[str]) -> str:
         return ", ".join(at[:most]) + (f" (+{len(at) - most} more)" if most is not None and len(at) > most else "")
@@ -133,9 +220,9 @@ def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:
         said, other = "; ".join(ways) or "nobody in the graph sets or reads it", "other "
     if named:
         said += f"; {len(named)} {other}place{'s' if len(named) > 1 else ''} in code name{'' if len(named) > 1 else 's'} it, unproven: {listed(named)}"
-    elif not other:
+    elif not other and entry["class"]:
         said += "; no code names it"
-    return f"{entry['class']}.{entry['name']} {entry['change']}: {said}"
+    return f"{field_label(entry)} {entry['change']}: {said}"
 
 
 def counted(count: int, word: str) -> str:

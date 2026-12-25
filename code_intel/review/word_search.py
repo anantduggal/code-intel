@@ -6,11 +6,15 @@ all names go into as few patterns as they fit in. Every search for more than one
 
 from __future__ import annotations
 
+import glob
 import os
+import posixpath
 import re
+import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from fnmatch import fnmatchcase
 from functools import cache
 from itertools import groupby
 from pathlib import Path
@@ -35,11 +39,13 @@ def lines_with(folder: Path, head: str | None, names: Iterable[str], *paths: str
     *folder* that is no repository (None). In
     *paths* (git's patterns), or everywhere."""
     wanted = sorted(set(names))
-    if not wanted:
-        return []
+    return lines_matching(folder, head, _perl(wanted) if _knows_perl() else _extended(wanted), *paths) if wanted else []
+
+
+def lines_matching(folder: Path, head: str | None, patterns: Iterable[str], *paths: str) -> list[tuple[str, int, str]]:
+    """The same for git's own arguments that say what to look for."""
     at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []
     rev = [head] if head is not None and head != WORKTREE else []
-    patterns = _perl(wanted) if _knows_perl() else _extended(wanted)
     args = ("grep", "-z", "-n", "-I", *patterns)
     found = grep_rows(folder, *args, *at, *rev, "--", *paths)
     hidden = {os.fsencode(name) for name in hidden_files(folder)} if head == WORKTREE else set[bytes]()
@@ -48,6 +54,98 @@ def lines_with(folder: Path, head: str | None, names: Iterable[str], *paths: str
         found += [row for row in grep_rows(folder, *args, "--cached", "--", *paths) if row[0] in hidden]
     before = f"{head}:" if rev else ""
     return [(path.decode(errors="replace").removeprefix(before), line, text) for path, line, text in found]
+
+
+def places_matching(
+    folder: Path, head: str | None, pattern: str, files: Collection[str], *, most: int
+) -> tuple[dict[str, int], list[tuple[str, int, int, str]]]:
+    """For a regular expression (Perl's, where git knows those): how many lines match in each of these *files* (of all, where none is named), and
+    each of them with its path, its number, the character at which the match begins and its text; none of them where there are more than *most*,
+    which would fill the memory for nobody. git alone reads the pattern: in another program it could mean another thing, and run without an end. It
+    reads these files alone: one line that is too much for it ends the whole search."""
+    at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []
+    rev = [head] if head is not None and head != WORKTREE else []
+    look = ("-I", "-P" if _knows_perl() else "-E", "-e", pattern)
+    hidden = {os.fsencode(name) for name in hidden_files(folder)} if head == WORKTREE else set[bytes]()
+    before = f"{head}:".encode() if rev else b""
+
+    def rows(row: bytes, files: Collection[str], *how: str) -> Iterator[tuple[str, list[bytes]]]:
+        for group in _fitting(files) if files else [[]]:
+            paths, meant = [_for_git(file) for file in group], set(group)
+            said = git(folder, "grep", "-z", *how, *look, *at, *rev, "--", *paths, ok=(0, 1), env=_LETTERS, binary=True)
+            held = git(folder, "grep", "-z", *how, *look, "--cached", "--", *paths, ok=(0, 1), env=_LETTERS, binary=True) if hidden else b""
+            assert isinstance(said, bytes) and isinstance(held, bytes)
+            found = [m for m in re.findall(row, said) if m[0] not in hidden]
+            for path, *rest in found + [m for m in re.findall(row, held) if m[0] in hidden]:  # of what the user hides, what git holds
+                name = path.removeprefix(before).decode(errors="replace")
+                if not meant or name in meant:
+                    yield name, rest
+
+    counts = {name: int(many) for name, (many,) in rows(rb"([^\0]+)\0(\d+)\n?", files, "-c")}
+    if sum(counts.values()) > most:
+        return counts, []
+    found = []
+    line_of = rb"([^\0]+)\0(\d+)\0(\d+)\0([^\n]*)\n?"  # it can have a zero byte
+    for name, (line, column, text) in rows(line_of, counts if files else (), "-n", "--column"):
+        first = len(text[: int(column) - 1].decode(errors="replace"))
+        found.append((name, int(line), first, text.decode(errors="replace").removesuffix("\r")))
+    return counts, found
+
+
+def _for_git(file: str) -> str:
+    """The name of a file as a pattern of git's. What is not ASCII stands for anything there: git can hold a name in other bytes than we have it, in
+    latin-1 or with the accent apart. So its answer can have a file more."""
+    return ":(glob)" + re.sub(r"[^ -[\]-~]+", "*", glob.escape(file))
+
+
+_CHOICE = re.compile(r"(?<!\[)\{([^{},]*,[^{}]*)\}")  # of braces in braces the inner ones; without a comma they are a part of a name
+_MOST_WAYS = 100  # to read one path
+
+
+def files_meant(path: str, files: Collection[str]) -> Collection[str]:
+    """The files that a path means, as people and other searches write one: a file or a folder with all that is in it; ``*`` inside of a name, ``**``
+    over folders, ``{ts,tsx}`` and ``[ab]``; without a folder in it, a name at any depth. What a file of the project is really called comes first:
+    a folder ``[id]`` or ``{{slug}}`` is that folder."""
+    path = posixpath.normpath(path) if path else "."
+    if path == ".":
+        return files
+    if called_so := [file for file in files if file == path or file.startswith(f"{path}/")]:
+        return called_so
+    names = "".join(f"/{file}/" for file in files)
+    path = "/".join(re.sub(r"[*?[{]", r"[\g<0>]", part) if f"/{part}/" in names else part for part in path.split("/"))
+    path = re.sub(r"\[[^]/]+\]", lambda found: glob.escape(found[0]) if found[0] in names else found[0], path).replace("[^", "[!")
+    # the steps of each: whether folders can come before it ("**/", also the two stars of "**.ts"), and the name
+    steps = re.compile(r"((?:\*\*+/+|\*(?=\*+[^*/]))*)([^/]+)")
+    ways = [steps.findall(way) for way in _ways(path if "/" in path else f"**/{path}")]
+    return [file for file in files if any(_leads_to(way, file) for way in ways if way)]
+
+
+def _ways(path: str) -> list[str]:
+    """*path* with each of the choices that its ``{a,b}`` give."""
+    left, ways = [path], []
+    while left:
+        way = left.pop()
+        if braces := _CHOICE.search(way):
+            left += [way[: braces.start()] + choice.strip() + way[braces.end() :] for choice in braces[1].split(",")]
+        else:
+            ways.append(way)
+        if len(left) + len(ways) > _MOST_WAYS:
+            raise ValueError(f"The braces of this path stand for more than {_MOST_WAYS} paths: name fewer.")
+    return ways
+
+
+def _leads_to(way: list[tuple[str, str]], file: str) -> bool:
+    """Whether the steps of a *way* lead to a file or to a folder above it. It goes over the names once, however many stars there are."""
+    at = {0}  # how many of the steps can be done
+    for name in file.split("/"):
+        at = {n for n in at if way[n][0]} | {n + 1 for n in at if fnmatchcase(name, way[n][1])}
+        if len(way) in at:
+            return True
+    return False
+
+
+#: In a pattern of a reader a letter is a letter, also one with an accent. git goes by the language of its environment.
+_LETTERS = {"LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"}
 
 
 def grep_rows(folder: Path, *args: str, env: Mapping[str, str] | None = _ASCII_WORDS, timeout: float = 120) -> list[tuple[bytes, int, str]]:

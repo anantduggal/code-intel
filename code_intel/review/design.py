@@ -18,12 +18,11 @@ Grounding decides what is shown, as for issues:
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from code_intel.review.replies import plain_escapes
+from code_intel.review.replies import object_of
 from code_intel.review.verify import Verifier, claim_of
 
 if TYPE_CHECKING:
@@ -72,12 +71,7 @@ class DesignNote:
 
 def parse_design(text: str) -> list[dict[str, Any]]:
     """The ``design`` list of the first JSON object in *text* (tolerant of prose around it)."""
-    m = re.search(r"\{.*\}", plain_escapes(text), re.DOTALL)
-    try:
-        data = json.loads(m.group(0)) if m else {}
-    except json.JSONDecodeError:
-        return []
-    rows = data.get("design", []) if isinstance(data, dict) else []
+    rows = (object_of(text) or {}).get("design", [])
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
 

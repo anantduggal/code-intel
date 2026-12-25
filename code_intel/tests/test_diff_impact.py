@@ -26,7 +26,7 @@ from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
     _TIER_MAY_NEED_TESTING,
     _TIER_ORDER,
-    _TIER_WILL_BREAK,
+    _TIER_USES_IT,
 )
 from code_intel.models import Edge, Node
 from code_intel.tests.graph_fixture import whole_files
@@ -69,21 +69,23 @@ class TestMergedTiers:
         sym_x = self._make_sym("x.py:x:Function", "x")
         per_symbol_tiers = {
             "root_a": {
+                **{tier: [] for tier in _TIER_ORDER},
                 _TIER_MAY_NEED_TESTING: [sym_x],
                 _TIER_LIKELY_AFFECTED: [],
-                _TIER_WILL_BREAK: [],
+                _TIER_USES_IT: [],
             },
             "root_b": {
-                _TIER_WILL_BREAK: [sym_x],
+                **{tier: [] for tier in _TIER_ORDER},
+                _TIER_USES_IT: [sym_x],
                 _TIER_LIKELY_AFFECTED: [],
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
         merged, _ = _merged(per_symbol_tiers)
 
-        # X should be in WILL BREAK (higher severity)
-        will_break_ids = {s["id"] for s in merged[_TIER_WILL_BREAK]}
-        assert "x.py:x:Function" in will_break_ids
+        # X should be in USE IT DIRECTLY (higher severity)
+        direct_ids = {s["id"] for s in merged[_TIER_USES_IT]}
+        assert "x.py:x:Function" in direct_ids
 
         # X should NOT be in MAY NEED TESTING
         may_test_ids = {s["id"] for s in merged[_TIER_MAY_NEED_TESTING]}
@@ -94,13 +96,15 @@ class TestMergedTiers:
         sym_x = self._make_sym("x.py:x:Function", "x")
         per_symbol_tiers = {
             "root_a": {
-                _TIER_WILL_BREAK: [sym_x],
+                **{tier: [] for tier in _TIER_ORDER},
+                _TIER_USES_IT: [sym_x],
                 _TIER_LIKELY_AFFECTED: [],
                 _TIER_MAY_NEED_TESTING: [],
             },
             "root_b": {
+                **{tier: [] for tier in _TIER_ORDER},
                 _TIER_LIKELY_AFFECTED: [sym_x],
-                _TIER_WILL_BREAK: [],
+                _TIER_USES_IT: [],
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
@@ -123,20 +127,22 @@ class TestMergedTiers:
         sym_b = self._make_sym("b.py:b:Function", "b")
         per_symbol_tiers = {
             "root_a": {
-                _TIER_WILL_BREAK: [sym_a],
+                **{tier: [] for tier in _TIER_ORDER},
+                _TIER_USES_IT: [sym_a],
                 _TIER_LIKELY_AFFECTED: [],
                 _TIER_MAY_NEED_TESTING: [],
             },
             "root_b": {
+                **{tier: [] for tier in _TIER_ORDER},
                 _TIER_LIKELY_AFFECTED: [sym_b],
-                _TIER_WILL_BREAK: [],
+                _TIER_USES_IT: [],
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
         merged, _ = _merged(per_symbol_tiers)
 
-        assert len(merged[_TIER_WILL_BREAK]) == 1
-        assert merged[_TIER_WILL_BREAK][0]["id"] == "a.py:a:Function"
+        assert len(merged[_TIER_USES_IT]) == 1
+        assert merged[_TIER_USES_IT][0]["id"] == "a.py:a:Function"
         assert len(merged[_TIER_LIKELY_AFFECTED]) == 1
         assert merged[_TIER_LIKELY_AFFECTED][0]["id"] == "b.py:b:Function"
 
@@ -145,13 +151,15 @@ class TestMergedTiers:
         sym_x = self._make_sym("x.py:x:Function", "x")
         per_symbol_tiers = {
             "root_a": {
+                **{tier: [] for tier in _TIER_ORDER},
                 _TIER_MAY_NEED_TESTING: [sym_x],
                 _TIER_LIKELY_AFFECTED: [],
-                _TIER_WILL_BREAK: [],
+                _TIER_USES_IT: [],
             },
             "root_b": {
+                **{tier: [] for tier in _TIER_ORDER},
                 _TIER_LIKELY_AFFECTED: [sym_x],
-                _TIER_WILL_BREAK: [],
+                _TIER_USES_IT: [],
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
@@ -249,8 +257,8 @@ class TestDiffImpact:
             include=["all"],
         )
 
-        # shared_caller should appear exactly once in merged summary, in WILL BREAK
-        # (depth 1, conf 0.9 from root A -> WILL BREAK, takes precedence over LIKELY AFFECTED from B)
+        # shared_caller should appear exactly once in merged summary, in USE IT DIRECTLY
+        # (depth 1, conf 0.9 from root A -> USE IT DIRECTLY, takes precedence over LIKELY AFFECTED from B)
         assert "shared_caller" in output
         # caller_a and caller_b also appear
         assert "caller_a" in output
@@ -268,7 +276,7 @@ class TestDiffImpact:
         )
 
         # Has tier counts
-        assert "WILL BREAK" in output
+        assert "USE IT DIRECTLY" in output
         assert "symbols affected" in output
         # Should NOT have expanded symbol details (depth/confidence per symbol)
         assert "depth:" not in output
