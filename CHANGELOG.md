@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel review --graph-tools` took `WishCart.total` for `Cart.total`, because the one name ends with the other. When
+  only `WishCart` had such a method, the model got its code and callers as the answer.
 - `code-intel review --run-tests` called a failing test that the change itself adds a proven regression that "passes at the
   base". It never ran there. It is no longer called proven (`major` in place of `blocker`), and the reason says why.
 - **Python: a comment behind a decorator is no part of it.** `@property  # type: ignore` was no property: `callers` named nobody who reads it.
