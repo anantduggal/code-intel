@@ -144,3 +144,58 @@ def test_an_edit_of_the_file_that_writes(tmp_path: Path, ask: str) -> None:
         build(repo.path, tmp_path / f"{n}.db", incremental=False)
         assert not stored_db_diff(db, tmp_path / f"{n}.db"), n
         assert _asked(load(db)) == reached, n
+
+
+ITEMS = (
+    "import express from 'express'\nconst app = express()\n"
+    + "".join(f"app.get('/{v}/items', (q, r) => r.json([]))\n" for v in ("api", "v2", "v3"))
+    + "app.listen(1)\n"
+)
+HANDS = """export const send = (p, { base = '/api' } = {}) => fetch(base + p)
+export const second = (p, base = '/api') => fetch(base + p)
+export const nullish = (p, o) => fetch((o?.base ?? '/api') + p)
+export const either = (p, o) => fetch((o?.base || '/api') + p)
+export const through = (p, base) => send(p, { base })
+export const get = (url) => fetch(url)
+"""
+SET = "let base\n  if (beta) base = '/v2'\n  "
+
+
+@pytest.mark.parametrize(
+    ("code", "sure", "asked"),
+    [
+        # without a value on some way: the default of the function counts there, so each route that ends so is possible
+        (SET + "return send('/items', { base })", 0.6, "api v2 v3"),
+        (SET + "return second('/items', base)", 0.6, "api v2 v3"),
+        (SET + "return through('/items', base)", 0.6, "api v2 v3"),
+        (SET + "return nullish('/items', { base })", 0.6, "api v2 v3"),
+        (SET + "return either('/items', { base })", 0.6, "api v2 v3"),
+        ("let base\n  const set = () => { base = '/v2' }\n  if (beta) set()\n  return send('/items', { base })", 0.6, "api v2 v3"),
+        ("let base = undefined\n  if (beta) base = '/v2'\n  return send('/items', { base })", 0.6, "api v2 v3"),
+        ("let base = null\n  if (beta) base = '/v2'\n  return nullish('/items', { base })", 0.6, "api v2 v3"),
+        ("let base = ''\n  if (beta) base = '/v2'\n  return either('/items', { base })", 0.6, "api v2 v3"),
+        ("let base\n  if (beta) base = beta.base\n  return send('/items', { base })", 0.6, "api v2 v3"),
+        ("const o = {}\n  if (beta) o.base = '/v2'\n  return send('/items', { base: o.base })", 0.6, "api v2 v3"),
+        ("const o = { base: undefined }\n  if (beta) o.base = '/v2'\n  return send('/items', { base: o.base })", 0.6, "api v2 v3"),
+        ("return send('/items', { base: late })", 0.6, "api v2 v3"),
+        ("return send('/items', { base: other })", 0.6, "api v2 v3"),
+        # with one on every way: that is read
+        ("let base = '/api'\n  if (beta) base = '/v2'\n  return send('/items', { base })", 0.6, "api v2"),
+        (SET + "else base = '/v3'\n  return send('/items', { base })", 0.6, "v2 v3"),
+        ("let base\n  base = '/v2'\n  return send('/items', { base })", 0.95, "v2"),
+        ("let base\n  if (!beta) return\n  base = '/v2'\n  return send('/items', { base })", 0.95, "v2"),
+        ("let url = '/api/items'\n  if (beta) url = '/v2/items'\n  return get(url)", 0.6, "api v2"),
+        # nobody asks for ``undefined``
+        ("let url\n  if (beta) url = '/v2/items'\n  return fetch(url)", 0.95, "v2"),
+    ],
+)  # fmt: skip
+def test_what_may_be_without_a_value_is_not_sure(tmp_path: Path, code: str, sure: float, asked: str) -> None:
+    web = {
+        "web/send.ts": HANDS,
+        "web/late.ts": "export let late\nexport const set = () => { late = '/v2' }\n",
+        "web/page.ts": "import { either, get, nullish, second, send, through } from './send'\nimport { late, late as other } from './late'\n"
+        f"export function load(beta) {{\n  {code}\n}}\n",
+    }
+    graph = build_graph(tmp_path, {**PACKAGE, "server.ts": ITEMS, **web})
+    links = [e for e in graph.iter_edges() if e.type == EdgeType.CALLS_ENDPOINT and "web/page.ts" in e.source_id]
+    assert {e.target_id: e.confidence for e in links} == {f"endpoint:GET:/{version}/items": sure for version in asked.split()}
