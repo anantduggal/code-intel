@@ -14,13 +14,14 @@ if __name__ == "__main__":  # before the imports: the table of commands loads th
     cli()
 
 import contextlib
+import dataclasses
 import importlib.util
 import json
 import logging
 import os
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -36,13 +37,14 @@ from click.core import ParameterSource
 from code_intel.commands import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.extras import LOCAL_SEARCH, how_to_add
+from code_intel.for_others import for_others
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
-from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before
+from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before, read_hidden
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
@@ -70,8 +72,9 @@ from pipeline.repo_files import noted, noting_reads, refused
 from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, printable, tracked_files
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats
+from search import embeddings
 from search.bm25 import build_bm25_index
-from search.build import default_source_roots, write_embedding_index, write_search_indexes
+from search.build import TEXTS_FILE, default_source_roots, write_embedding_index, write_search_indexes
 from search.local_embed import DEFAULT_MODEL as DEFAULT_EMBED_MODEL
 from search.local_embed import MODEL_ENV as EMBED_MODEL_ENV
 from search.local_embed import MODELS as EMBED_MODELS
@@ -173,12 +176,10 @@ def _semantic_search_off_note() -> str:
     return f"  Semantic search is off: {why} (BM25 and exact-name search work without it).\n  Next: {step}"
 
 
-def _semantic_search_step(
-    text_reprs: dict[str, str], output_dir: Path, local_embedder: object | None, log: Callable[[str], None]
-) -> None:
-    """A full build's semantic search: the Gemini index when it is configured. When neither it nor a local model
-    indexed the symbols, one note that says what is missing and the command that turns it on."""
-    if not write_embedding_index(text_reprs, output_dir, log) and local_embedder is None and (note := _semantic_search_off_note()):
+def _semantic_search_step(local_embedder: object | None) -> None:
+    """After a full build where neither the cloud (:func:`_send_texts`) nor a local model gives a search by meaning: one note that says
+    what is missing and the command that turns it on."""
+    if not embeddings.embeddings_configured() and local_embedder is None and (note := _semantic_search_off_note()):
         click.echo(note, err=True)
 
 
@@ -341,12 +342,15 @@ def _publish_build(
             # An incremental build patches a private copy of the current database (GraphStore.update).
             staging = store.stage(seed_from=before, seed_db=incremental)
             try:
+                texts_before = _written_at(staging / TEXTS_FILE)
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language, for_a_question,
                 )
                 sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
                 BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir).save(staging)
+                if _written_at(staging / TEXTS_FILE) != texts_before:
+                    _send_texts(repo_path, staging, verbose)
                 revision = store.publish(staging, sha)
             except BaseException:
                 store.discard(staging)
@@ -361,6 +365,22 @@ def _publish_build(
         _fail(f"{exc}.", "remove the link, or name the folder to use with --db")
     click.echo(f"Published revision {revision.rev}")
     return ("incremental" if went_incremental else "full"), revision
+
+
+def _written_at(file: Path) -> int | None:
+    return file.stat().st_mtime_ns if file.exists() else None
+
+
+def _send_texts(repo_path: Path, staging: Path, verbose: bool) -> None:
+    """Search by meaning in the cloud, when a key for it is set: the texts of the symbols go there, and none of an edit that the user
+    hides from git. Every build passes here, so there is one place that sends them."""
+    log = (lambda message: click.echo(printable(f"  {message}"))) if verbose else (lambda _message: None)
+    if not embeddings.embeddings_configured():
+        write_embedding_index({}, staging, log)  # it says why there is none
+        return
+    stage("embeddings")
+    with for_others(repo_path, staging / DATABASE, "texts of the symbols are sent") as handed:
+        write_embedding_index(json.loads((graph_dir(handed.db) / TEXTS_FILE).read_text()), staging, log)
 
 
 def _stored_graph_serves(
@@ -605,8 +625,7 @@ def _build_into(
         source_roots=default_source_roots(repo_path, frontend_root), embedder=local_embedder,
     )
 
-    stage("embeddings")
-    _semantic_search_step(text_reprs, output_dir, local_embedder, _log)
+    _semantic_search_step(local_embedder)
 
     # ── Intent enrichment (Phase 14 + 21, gated on --enrich) ──
     if enrich:
@@ -622,26 +641,29 @@ def _build_into(
 
                 intent_store = IntentStore(api_key=pinecone_key)
 
-                # Step 1: Extract commits (Phase 14)
+                from code_intel.intent.comment_extractor import extract_comments, take_back_hidden
                 from code_intel.intent.commit_extractor import extract_commits
-
-                _log("Extracting commit intent...")
-                commit_count = extract_commits(repo_path, adapter, intent_store)
-                _log(f"Upserted {commit_count} commit records")
-
-                # Step 2: Extract PR data (Phase 14)
                 from code_intel.intent.pr_enricher import enrich_with_pr_data
 
-                _log("Extracting PR intent...")
-                pr_count = enrich_with_pr_data(repo_path, intent_store)
-                _log(f"Upserted {pr_count} PR records")
+                # this build's: they are not beside its graph yet
+                asked = BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, Path(db).parent)
+                with for_others(repo_path, db_path, "commits and comments are uploaded", frontend=frontend_root, asked=asked) as handed, handed.graph(adapter) as own:
+                    # Step 1: Extract commits (Phase 14), with the names of what they changed
+                    _log("Extracting commit intent...")
+                    commit_count = extract_commits(handed.repo, own, intent_store)
+                    _log(f"Upserted {commit_count} commit records")
 
-                # Step 3: Extract comments (Phase 14)
-                from code_intel.intent.comment_extractor import extract_comments
+                    # Step 2: Extract PR data (Phase 14)
+                    _log("Extracting PR intent...")
+                    pr_count = enrich_with_pr_data(repo_path, intent_store)
+                    _log(f"Upserted {pr_count} PR records")
 
-                _log("Extracting comment intent...")
-                comment_count = extract_comments(repo_path, adapter, intent_store)
-                _log(f"Upserted {comment_count} comment records")
+                    # Step 3: Extract comments (Phase 14)
+                    _log("Extracting comment intent...")
+                    if handed.hidden:
+                        take_back_hidden(handed.hidden, (repo_path, adapter), (handed.repo, own), intent_store)
+                    comment_count = extract_comments(handed.repo, own, intent_store)
+                    _log(f"Upserted {comment_count} comment records")
 
                 # Step 4: Linear enrichment (Phase 21)
                 linear_key = os.getenv("LINEAR_API_KEY")
@@ -740,6 +762,7 @@ def _build_into(
     manifest_out.looked_for = noted()
     manifest_out.read_files = as_noted(source_states(scan, repo_path, frontend_root, ts.real_paths, noted()), {"": repo_path})
     manifest_out.as_before = sorted(noted().as_before)
+    manifest_out.read_hidden = read_hidden(manifest_out.read_files, {"": (repo_path, scan.scanner)}, BuildManifest.load(output_dir))
     keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
@@ -864,9 +887,10 @@ def docs(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
         dry_run=dry_run or check,
     )
-    graph = load_graph(db_path)
     try:
-        result = generate_docs(graph, repo_path, out_dir, opts)
+        with for_others(repo_path, db_path, "the pages are written", frontend=opts.frontend_root) as handed:
+            opts = dataclasses.replace(opts, frontend_root=handed.frontend if opts.frontend_root else None, hidden=handed.hidden)
+            result = generate_docs(load_graph(handed.db), handed.repo, out_dir, opts)
     except LinkedFolder as exc:
         _fail(f"{exc} is a link, and its pages would go where it leads.", "remove that link, or pass another --out")
     if as_json:

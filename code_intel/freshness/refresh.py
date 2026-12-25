@@ -27,7 +27,7 @@ from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import GraphStore, UnreadableDatabase
 from code_intel.freshness.current import compare, is_waited, of_no_language, waited_for, without_what_is_left
 from code_intel.freshness.delta import RowChanges, stale_records
-from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
+from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts, read_hidden
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.profiling import no_op, stage
@@ -91,7 +91,7 @@ from pipeline.ts_real_paths import put_ts_back, ts_alone
 from pipeline.type_analyzer import analyze_types
 from pipeline.workspace_graph import FRONTEND
 from search.bm25 import build_bm25_index
-from search.build import default_source_roots, write_embedding_index, write_search_indexes
+from search.build import default_source_roots, write_search_indexes
 from search.text_repr import generate_text_representations
 
 if TYPE_CHECKING:
@@ -1257,7 +1257,7 @@ def _write_search_and_manifest(
     be_head: str | None,
     changes: _Changes,
 ) -> None:
-    """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
+    """Search indexes and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
     # entries into the old file kept ghosts: re-detected communities and processes stayed searchable under old ids,
     # new folders were missing, and cascade files kept stale text.
@@ -1275,8 +1275,6 @@ def _write_search_and_manifest(
         embedder="auto",
         stale=stale,
     )
-    stage("embeddings")
-    write_embedding_index(text_reprs, output_dir, log)
     log("Writing build manifest...")
     stage("manifest")
     manifest = create_manifest(
@@ -1297,6 +1295,7 @@ def _write_search_and_manifest(
         manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
     manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
     manifest.as_before = sorted(noted().as_before)
+    manifest.read_hidden = read_hidden(manifest.read_files, {"": (repo_path, scan.scanner)}, work.manifest, update=True)
     keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded

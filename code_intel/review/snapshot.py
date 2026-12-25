@@ -43,7 +43,7 @@ from pipeline import checker
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.repo_files import RepoReads, noted, noting_reads
-from pipeline.scan import leads_out
+from pipeline.scan import hidden_among, leads_out
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
@@ -622,10 +622,12 @@ def hidden_files(repo: Path) -> frozenset[str]:
     """The files whose changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``), as people do with a
     password or a setting of their own in a file of the project. No part of the change, and nobody is shown it: a review of open edits
     takes what git holds of them. Every reader of the working tree asks here."""
-    said = git(repo, "ls-files", "-v", "-z", binary=True)  # as bytes: a name can hold a carriage return
+    # as bytes: a name can hold a carriage return. A folder that belongs to another user, as in a container, git does not read without a
+    # setting, since the repository's own settings could start a program. This reads the index alone, and starts none
+    said = git(repo, "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "ls-files", "-v", "-z", binary=True)
     rows = os.fsdecode(said if isinstance(said, bytes) else said.encode()).split("\0")
-    # S is skip-worktree, a small letter assume unchanged. One that a sparse checkout leaves out is not on the disk
-    return frozenset(row[2:] for row in rows if (row[:1] == "S" or row[:1].islower()) and (repo / row[2:]).is_file())
+    # one that a sparse checkout leaves out is not on the disk
+    return frozenset(name for name in hidden_among(rows) if (repo / name).is_file())
 
 
 def working_files(repo: Path) -> WorkingFiles:

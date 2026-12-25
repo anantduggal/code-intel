@@ -72,9 +72,15 @@ class GraphState:
 class GraphFollower:
     """Load ``db`` (a state directory's graph path) and reload it whenever CURRENT moves."""
 
-    def __init__(self, db: str | Path, load: Callable[[Path, str | None], GraphState], repo: str | Path | None = None) -> None:
-        """``repo``: where the user says that the graph's project is."""
-        self.db = Path(db)
+    def __init__(
+        self,
+        db: str | Path,
+        load: Callable[[Path, str | None], GraphState],
+        repo: str | Path | None = None,
+        now: Callable[..., Path] = up_to_date,
+    ) -> None:
+        """``repo``: where the user says that the graph's project is. ``now``: what gives the graph of the code as it is."""
+        self.db, self._now = Path(db), now
         self._repo = repo
         self._store = RevisionStore(state_of(self.db))
         self._current_file = self._store.state_dir / CURRENT_FILE
@@ -96,7 +102,7 @@ class GraphFollower:
         with self._comparing:
             if self._compared_from < came:
                 begin, missing, looks = time.monotonic(), list[str](), list[Seen]()
-                self._follow(up_to_date(self.db, self._repo, apart=True, tell=missing.append, saw=looks.append))
+                self._follow(self._now(self.db, self._repo, apart=True, tell=missing.append, saw=looks.append))
                 self._compared_from, self.missing = begin, missing
                 self.get().look.seen = looks[-1] if looks else None
         state = self.get()
