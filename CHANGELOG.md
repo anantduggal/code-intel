@@ -442,6 +442,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a build no longer slows down with the square of the ways in which a name is set.** `y = make1()` in one branch, `y = make2()` in the next, and so on, then `y.go()`: all of these were followed again
+  for each class that one of them gives, so twice as many ways took four times the work; now they take twice. SymPy builds in 96 seconds of the processor instead of 371, with the same links.
 - **Go: `callers` no longer asks you to read the lines where a library has the same name.** For a method `Context.Header` it listed every
   `req.Header` and `w.Header()` as a line that no link explains. Now it says whose name it is: "Not it: 123 net/http.Request.Header".
 - **NestJS: a route has its version and the path of its module.** With `app.enableVersioning()` or `RouterModule.register([...])` a route stood at
