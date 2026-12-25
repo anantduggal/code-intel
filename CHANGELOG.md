@@ -398,6 +398,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: two `cfg`s that no build has together are told apart however many options they name.** With more than ten options in the two, as in
+  tokio's `cfg_process_driver!` and `cfg_not_process_driver!`, code under the one could have a link to code under the other.
 - **In a project with Rust, C or another language whose update takes long, an answer follows your settings files.** A question beside such a
   language left an edit of `pyproject.toml` or a workflow to the next build, and yet looked for unused code by the edited
   file. A function that you had named there stayed "alive" after you took the name back, and `build --incremental` did not see it. Now the
