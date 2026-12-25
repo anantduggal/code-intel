@@ -25,6 +25,8 @@ from pipeline.ts_parser import parse_file
 from pipeline.ts_scopes import FUNCTIONS, binder, is_rebound, parameters, pattern_names
 
 Answer = Literal["broken", "unclear", "found"]
+#: What a name leads to; "value": a number, a text, a list or an object, which only a call of it breaks on.
+Found = Literal["broken", "unclear", "found", "value"]
 _NAMES = frozenset({"identifier", "type_identifier", "shorthand_property_identifier"})
 #: Nodes whose field ``name`` declares a name in the scope around them.
 _DECLARES = frozenset({
@@ -55,6 +57,13 @@ class _File:
     )  # `const { rate } = shop`, `shop["rate"]`: (where, object)
     named: list[tuple[int, str, str]] = field(default_factory=list)  # (line, name, the import, export or specifier it is in)
     default: Any = None  # the value or the declaration behind ``export default``
+    modules: dict[str, list[tuple[Any, str]]] = field(
+        default_factory=lambda: defaultdict(list)
+    )  # name -> (where, the specifier of the ``require`` or ``import()`` whose whole module it is)
+    defaults: list[tuple[int, str]] = field(default_factory=list)  # (line, specifier) of ``const { default: run } = await import("./run")``
+    handed_on: list[tuple[int, str, bool]] = field(
+        default_factory=list
+    )  # (line, specifier, under a key) of ``lazy(() => import("./run"))``
     used: dict[str, list[tuple[Any, str | None]]] = field(default_factory=lambda: defaultdict(list))  # name -> (where, object)
     says_all: bool = False  # it has an ``export`` or ``import`` statement: then those say all that others can take (ECMAScript modules)
     sets_more: bool = False  # ... but for ``module.exports``, ``exports.price`` and ``export = run``
@@ -80,12 +89,20 @@ class TsFiles:
         return _text(said) == gone.name or file.exports.get(DEFAULT) == ("", gone.name)
 
     def uses(
-        self, path: str, gone: Node, home: str, had_it: frozenset[str] = frozenset(), *, as_default: bool = False
+        self,
+        path: str,
+        gone: Node,
+        home: str,
+        had_it: frozenset[str] = frozenset(),
+        *,
+        given_as: frozenset[str] = frozenset(),
+        with_names: bool = False,
     ) -> Iterator[tuple[int, Answer]]:
         """The lines of the file at *path* that use *gone*, which the file *home* lost, or have what took its place. *had_it*: the files that
-        passed the name on and do no more. *as_default*: it was the default of its file, so an import of a default can have been one of it, and
-        has whatever is the default there now: the same one wrapped, or another."""
-        name, homes, names = gone.name, had_it | {home}, {gone.name, *([DEFAULT] if as_default else [])}
+        passed the name on and do no more. *given_as*: it was the default of its file, and these are the names that others can take it by,
+        ``DEFAULT`` and those of :meth:`passes_on`: they have whatever is the default there now, the same one wrapped, or another. *with_names*:
+        the file gave names beside it."""
+        name, homes, names = gone.name, had_it | {home}, {gone.name} | given_as
         if not self.reads(path):
             return
         file = self._file(path)
@@ -94,22 +111,62 @@ class TsFiles:
             for line, there, specifier in file.named:
                 if there in names:
                     yield from self._answer(line, self._follow(path, specifier, there, homes))
+            if DEFAULT in names:  # taken off the module itself
+                for line, specifier in file.defaults:
+                    yield from self._answer(line, self._follow(path, specifier, DEFAULT, homes))
+                for (
+                    line,
+                    specifier,
+                    under_a_key,
+                ) in file.handed_on:  # who gets it reads its default, if anything: no other name is said here
+                    if under_a_key and with_names:
+                        continue  # a router reads names it knows itself: ``{ path: "/", lazy: () => import("./page") }``
+                    if self._follow(path, specifier, DEFAULT, homes) in ("broken", "value"):
+                        yield line, "unclear"
+                for at, _on in file.used.get(DEFAULT, ()):
+                    if specifier := _module_read(file, at):
+                        yield from self._answer(
+                            at.start_point[0] + 1, self._follow(path, specifier, DEFAULT, homes), called=_is_called(at.parent)
+                        )
         for local, (specifier, there) in file.imports.items():
             if there in names and not member:
-                for line, on in _lines(file, local):
-                    if on is None:
+                for at, on in file.used.get(local, ()):
+                    line = at.start_point[0] + 1
+                    if on is None and (line, specifier) not in file.defaults:
                         found = self._follow(path, specifier, there, homes)
-                        yield from self._answer(line, "unclear" if found == "broken" and local in file.declared else found)
-        for line, on in _lines(file, name):
+                        in_doubt = found in ("broken", "value") and local in file.declared
+                        yield from self._answer(line, "unclear" if in_doubt else found, called=_is_called(at))
+        for each, line, on in ((one, *use) for one in sorted(names - {DEFAULT}) for use in _lines(file, one)):
             if on is not None:
                 specifier, there = file.imports.get(on, ("", ""))
                 if member or not specifier:
                     yield from self._answer(line, "unclear" if member else None)
                 elif there == "*":
-                    found = self._follow(path, specifier, name, homes)
+                    found = self._follow(path, specifier, each, homes)
                     yield from self._answer(line, "unclear" if found == "broken" and on in file.declared else found)
-            elif name not in file.imports and not member and path == home and name not in file.declared:
+            elif each == name and name not in file.imports and not member and path == home and name not in file.declared:
                 yield line, "unclear"  # the platform or a declaration file may give a global of that name
+
+    def passes_on(self, path: str, names: frozenset[str], home: str) -> frozenset[str]:
+        """The names by which the file at *path* gives what *home*, which has it no more, gave as one of *names*:
+        ``export { default as Card } from "./Card"``."""
+        file, out = self._file(path), set[str]()
+        for name, (specifier, there) in file.exports.items():
+            if not specifier and there in file.imports:
+                specifier, there = file.imports[there]
+            if specifier and there in names and self._lost(path, specifier, there, home):
+                out.add(name)
+        return frozenset(out | {name for name in names - {DEFAULT} if any(self._lost(path, star, name, home) for star in file.stars)})
+
+    def hands_on(self, path: str) -> set[int]:
+        """The lines that give a module to somebody else, whole."""
+        return {line for line, *_ in self._file(path).handed_on}
+
+    def gave_names(self, old_path: str, before: str) -> bool:
+        """Whether the file gave more than a default when it was *before*."""
+        old = self._read_before(f"{old_path} on the old side", before)
+        own = old.default.child_by_field_name("name") if old.default is not None and old.default.type != "identifier" else None
+        return bool(old.stars or (old.given | old.exports.keys()) - {DEFAULT, _text(own)})
 
     def exported_no_more(self, path: str, old_path: str, before: str) -> Iterator[tuple[str, int]]:
         """The names that the file exported when it was *before*, at *old_path*, and does not now, each with its old line."""
@@ -120,8 +177,15 @@ class TsFiles:
             if name not in new.exports and name not in new.given and not (name == DEFAULT and new.sets_more):
                 yield name, lines.get(there) or min((line for line, _ in _lines(old, there)), default=1)
         # ``export default``; of a file that sets ``module.exports`` or has ``export = run``, that is what an import of the default gets
-        if DEFAULT in old.given and DEFAULT not in new.exports and DEFAULT not in new.given and not new.sets_more:
+        gone = DEFAULT in old.given and DEFAULT not in new.exports and DEFAULT not in new.given and not new.sets_more
+        in_vain = (
+            DEFAULT in new.given and _is_nothing_to_call(new) and DEFAULT in old.given | old.exports.keys() and not _is_nothing_to_call(old)
+        )
+        if gone or in_vain:  # what is there now can be a list, on which only a call fails
             yield DEFAULT, old.default.start_point[0] + 1 if old.default is not None else 1
+
+    def gives_a_default(self, path: str) -> bool:
+        return path in self.files and DEFAULT in self._file(path).given
 
     def named(self, path: str, gone: Node, home: str, before: str) -> dict[int, bool | None]:
         """The lines whose code has the name of *gone*, and whether it can be that one. False: another thing gives the name there, and did not in
@@ -165,11 +229,11 @@ class TsFiles:
         return bool(specifier) and (specifier.startswith(".") or not self._outside(specifier))
 
     @staticmethod
-    def _answer(line: int, found: Answer | None) -> Iterator[tuple[int, Answer]]:
+    def _answer(line: int, found: Found | None, *, called: bool = False) -> Iterator[tuple[int, Answer]]:
         if found is not None:
-            yield line, found
+            yield line, found if found != "value" else "broken" if called else "unclear"
 
-    def _follow(self, path: str, specifier: str, name: str, homes: frozenset[str], seen: frozenset[str] = frozenset()) -> Answer | None:
+    def _follow(self, path: str, specifier: str, name: str, homes: frozenset[str], seen: frozenset[str] = frozenset()) -> Found | None:
         """What *name* is in the module that *specifier* names in *path*: "found" where it leads to a definition or out of the
         repository, "broken" where it came from one of *homes* and nothing gives it any more, None where neither is known."""
         if specifier.startswith("."):
@@ -189,13 +253,15 @@ class TsFiles:
                 return "found" if there == "*" else self._follow(target, onward, there, homes, seen)
             return "found" if there in file.declared else None
         if name in file.given:
-            return "unclear" if name == DEFAULT and _is_nothing_to_call(file) else "found"
+            return "value" if name == DEFAULT and _is_nothing_to_call(file) else "found"
         if name == DEFAULT and file.sets_more:
             return "found"  # what the file sets as a whole
         stars = file.stars if name != DEFAULT else ()  # a star gives all but the default
         found = [self._follow(target, star, name, homes, seen) for star in stars]
         if "found" in found:
             return "found"
+        if "value" in found:
+            return "value"
         if target in homes:
             here = name in file.declared or any(on is None for _, on in file.used.get(name, ()))  # ``tax.rate`` is no name of this file
             here = here and (file.sets_more or not file.says_all)
@@ -204,7 +270,7 @@ class TsFiles:
 
     def _lost(self, path: str, specifier: str, name: str, home: str) -> bool:
         """Whether an import can have brought *name* from *home*, which no longer has it."""
-        return self._follow(path, specifier, name, frozenset({home})) in ("broken", "unclear")
+        return self._follow(path, specifier, name, frozenset({home})) in ("broken", "unclear", "value")
 
     def _outside(self, specifier: str) -> bool:
         """No folder or file of the repository has the last part of the name a non-relative import writes."""
@@ -261,6 +327,18 @@ def _brought_by(file: _File, name: str, at: Any, *, imports: bool) -> str:
     return next(required, file.imports.get(name, ("",))[0] if imports and around is None else "")
 
 
+def _module_read(file: _File, read: Any) -> str:
+    """The specifier of the module that a property is *read* from: ``all.default``, ``require("./run").default``; "" for one of any other object."""
+    on = read.parent.child_by_field_name("object") or read.parent.child_by_field_name("module")
+    if on is None or on.type != "identifier":
+        return _whole_module(on)
+    name = _text(on)
+    around = binder(on, name)
+    given = next((specifier for declared, specifier in file.modules.get(name, ()) if binder(declared, name) == around), "")
+    specifier, there = file.imports.get(name, ("", ""))
+    return given or (specifier if there == "*" and around is None else "")
+
+
 def _specifiers(file: _File, name: str) -> set[str]:
     """What the imports of a file, and each ``require`` or ``import()``, bring a name from."""
     return {specifier for _declared, specifier in file.required.get(name, ())} | {
@@ -286,6 +364,16 @@ def _value(declared: Any) -> Any:
 
 def _is_no_function(value: Any) -> bool:
     return value is not None and value.type in _NO_FUNCTION
+
+
+def _is_called(name: Any) -> bool:
+    """``run(1)``, ``new Run()``, ``<Run />``, ``class Fast extends Run``: only a function or a class can be what has the name."""
+    at = name.parent
+    if at.type in ("call_expression", "new_expression"):
+        return name in (at.child_by_field_name("function"), at.child_by_field_name("constructor"))
+    if at.type in ("jsx_self_closing_element", "jsx_opening_element"):
+        return name == at.child_by_field_name("name") and not _text(name)[:1].islower()  # in small letters it is an element of the page
+    return at.type in ("class_heritage", "extends_clause")
 
 
 def _is_nothing_to_call(file: _File) -> bool:
@@ -346,12 +434,19 @@ def _read_file(path: str, source: bytes) -> _File:
             _read_require(node, out)
         elif kind == "assignment_expression":
             _read_module_exports(node, out)
+        elif kind == "call_expression" and (to := _handed_to(node)):
+            out.handed_on.append((node.start_point[0] + 1, _module_in(node), to == "pair"))
         name = node.child_by_field_name("name") if kind in _DECLARES else None
-        for pattern_of, brought in _brought(node):
+        for pattern_of, brought, module in _brought(node):
             given: set[str] = set()
             pattern_names(pattern_of, given)
             for each in given:
                 out.required[each].append((pattern_of, brought))
+            if module and pattern_of.type == "identifier":
+                out.modules[_text(pattern_of)].append((pattern_of, module))
+            for part in pattern_of.named_children if module and pattern_of.type == "object_pattern" else ():
+                if part.type == "pair_pattern" and _text(part.child_by_field_name("key")).strip("'\"") == DEFAULT:
+                    out.defaults.append((part.start_point[0] + 1, module))
         if name is not None and name.type in _NAMES:
             out.declared[_text(name)].append(name)
         elif kind == "member_expression":
@@ -405,9 +500,9 @@ def _taken_from(part: Any) -> str:
     return _text(value) if value is not None and value.type == "identifier" else ""
 
 
-def _brought(node: Any) -> Iterator[tuple[Any, str]]:
+def _brought(node: Any) -> Iterator[tuple[Any, str, str]]:
     """The names that a node gives to what a ``require`` or ``import()`` brings, and its specifier: ``const { rate } = require("./shop")``,
-    ``import("./shop").then((shop) => ...)``."""
+    ``import("./shop").then((shop) => ...)``. The specifier once more where they stand for the whole module, "" where for a part of one."""
     if node.type == "variable_declarator":
         named, value = node.child_by_field_name("name"), node.child_by_field_name("value")
     elif node.type == "call_expression" and (called := node.child_by_field_name("function")).type == "member_expression":
@@ -419,7 +514,7 @@ def _brought(node: Any) -> Iterator[tuple[Any, str]]:
     else:
         return
     if specifier := _module_in(value):
-        yield named, specifier
+        yield named, specifier, _whole_module(value)
 
 
 def _module_in(value: Any) -> str:
@@ -429,6 +524,29 @@ def _module_in(value: Any) -> str:
     if value is None or value.type != "call_expression" or _text(value.child_by_field_name("function")) not in ("require", "import"):
         return ""
     return _text(next(iter(value.child_by_field_name("arguments").named_children), None)).strip("'\"`")
+
+
+def _handed_to(call: Any) -> str:
+    """How somebody else gets the module of an ``import()``, whole: "arguments" for ``lazy(() => import("./Card"))``, "pair" for
+    ``{ component: () => import("./Card") }``. "" where nobody does, or the file itself reads what comes back, behind an ``await`` or a dot."""
+    if _text(call.child_by_field_name("function")) != "import":
+        return ""
+    at = call
+    while at.parent.type in ("parenthesized_expression", "await_expression"):
+        at = at.parent
+    function = at.parent.parent.parent if at.parent.type == "return_statement" else at.parent
+    if function is None or function.type not in FUNCTIONS or (function == at.parent and function.child_by_field_name("body") != at):
+        return ""
+    given = function.parent
+    read_here = given.type == "arguments" and given.parent.parent.type in ("await_expression", "member_expression")
+    return given.type if given.type in ("arguments", "pair") and not read_here else ""
+
+
+def _whole_module(value: Any) -> str:
+    """The specifier in ``require("./shop")`` or ``(await import("./shop"))``; "" for a part of one, and for any other value."""
+    while value is not None and value.type in ("await_expression", "parenthesized_expression"):
+        value = next(iter(value.named_children), None)
+    return _module_in(value) if value is not None and value.type == "call_expression" else ""
 
 
 def _read_import(node: Any, specifier: str, out: _File) -> None:
