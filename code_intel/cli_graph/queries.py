@@ -209,6 +209,7 @@ def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False
     return {"path": data["path"], "confirmed": [{k: s.get(k) for k in keep} for s in data["confirmed"]],
             "unreachable": [{k: s.get(k) for k in keep} for s in data["unreachable"]],
             "possibly": [{**{k: s.get(k) for k in keep}, "status": s["status"]} for s in data["possibly"]],
+            "files_not_imported": data["files_not_imported"],
             "counts": {k: data["counts"][k] for k in ("confirmed", "unreachable", "possibly")}}
 
 

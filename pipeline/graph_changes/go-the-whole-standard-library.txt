@@ -1,0 +1,2 @@
+The table of Go's standard library holds every exported function, and the type of every exported field: a call on what these give has a link
+where it had none.

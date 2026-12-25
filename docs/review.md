@@ -513,9 +513,8 @@ The JSON report lists the claims it read under `description`.
 Maintainers write their review policy down: `AGENTS.md`, `CLAUDE.md`, `rule.md` / `rules.md`, `.cursorrules`,
 `.cursor/rules/`, `rules/*.md`, `CONTRIBUTING`, `.github/copilot-instructions.md`, `.github/instructions/` and the
 pull-request template. `code_intel.qa.rules.rule_files` reads them from the **base** side of the change (a change
-cannot rewrite the rules it is judged by), straight from git, so a `.github/` folder that `export-ignore` keeps out
-of a source archive still counts. Each file comes with its sha256, so a reviewer run can record exactly which rules
-it was given.
+cannot rewrite the rules it is judged by), straight from git. Each file comes with its sha256, so a reviewer run can
+record exactly which rules it was given.
 
 Most of that text needs a reader. Three requirements are common and can be checked against the diff, and
 `code-intel review --rules` notes the ones a code change does not meet, in one `repo-rule-unmet` note (info) that

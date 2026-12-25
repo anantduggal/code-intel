@@ -105,6 +105,18 @@
   build again.
 
 ### Added
+- **Rust: whoever hands a function over has a link to it.** `app.add_systems(Update, (first, second).chain())`, `.map(Shape::area)`,
+  `Hold { run }` or a `static` table of functions named a function, and `callers` and `impact` of it said that nobody uses it. Now they
+  name who hands it over, with the line. The link holds each line and column in the order of the source, so `(first, second)` and
+  `(second, first)` can be told apart, also in a macro's arguments.
+- **`code-intel dead` answers for React components and hooks, and calls no export dead because no code imports its file.** A component or a hook that nobody
+  renders, imports or calls is listed with its line, and one that only an unused one renders is "unreachable", as with functions. A tag, `lazy`, `dynamic`,
+  `memo`, `as={Card}`, a story of Storybook and an import in an `.mdx` or `.astro` page (or a `.md` page of Docusaurus) are uses; `Card.displayName = "Card"`
+  is none. `--kind component` and `--kind hook` ask for them alone. A framework loads a route module or an endpoint by its place, and its exports were told dead:
+  `load` of SvelteKit, `GET` of Astro, `loader` of React Router, a composable that Nuxt imports by itself. What a file exports that no import names, or
+  whose default export no import takes, is possibly dead now, not confirmed, and so is what only a page of Vue, Svelte, Astro, MDX or HTML names. The
+  answer has one row for each file whose code no import in another TypeScript, JavaScript, Vue or Svelte file names, tests aside: a forgotten file
+  stands there, and such a route.
 - **A class that is written as a value is a symbol, in TypeScript and JavaScript, and mixins are followed.** `const Shop = class {}`, `{ Shop: class {} }`,
   `export default class extends Base {}`, `static Inner = class {}` and a class that a function gives back had none, so nobody could ask for it, `callers`
   knew no call of its methods, and whoever changed `Base.open` was not told that it is overridden there. With `const walks = (Base) => class extends Base
@@ -398,6 +410,29 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **What only a dead circle uses is dead too.** Two functions that call each other, and that nobody else calls, were found. What only they
+  call stayed "alive: has live callers".
+- **A review reads every file of the commit.** Folders that a project keeps out of its releases (`export-ignore` in `.gitattributes`: often
+  `tests/`, `scripts/`, `docs/`) were missing on both sides of a review: a caller there was not named, and what only they use could be
+  called dead. A review names them now, and the folder that `--backend claude-agent` reads has them, too.
+- **Python: every build ends again.** Where names are set from their own calls (`up = node.parent`, then `node = up()`), a build could stop with
+  "maximum recursion depth exceeded", and a build of files with many such names could go on without an end. A function that a function gives
+  back is not followed for now, so calls through one have no link until that comes back.
+- **An edit of a value that Python code names inside a sum at the top of a file is seen by the files that import it.** After `n = 1 + len([cart := Cart()])`
+  became `cart := Order()`, who imports `cart` kept the links to `Cart` until it was edited itself.
+  - Your next build builds the graph once in full.
+- **Rust: a review tells a field, a method and a function of one name apart.** A function `iter` was removed, and `aliases.iter()` was told as a call of it
+  that will fail. Behind a dot stands a method if it is called and a field if it is not, and never a function.
+- **Python: a build ends where a name is set from its own call.** `task = task().then`, also in a loop, by two names in turns or in a field, ended the build with
+  `RecursionError: maximum recursion depth exceeded`, and the repository got no graph. Such a name is followed as far as any other chain now, and then left.
+- **Hono: an app that is mounted in a chain has its path.** `app.route("/orders", orders).route("/bills", bills)` gave the routes of `bills` at `/`,
+  as certain, and `app.basePath("/api")` and `app.use(guard).get(...)` gave none. What gives the app back stands for it now, in Express, too. An app
+  that is mounted on something that cannot be read, `createApp().route("/bills", bills)`, is no longer shown at `/`: its routes are `/bills`, marked
+  as open in front. Existing graphs are rebuilt once.
+- **Go: what each exported function, field and variable of the standard library gives is known.** Of `httptest.NewRecorder()` or the fields
+  of an `http.Response` the build knew only that they exist, so a call further on, as in `w.Result().Body.Close()`, had no link.
+- **Rust: two `cfg`s that no build has together are told apart however many options they name.** With more than ten options in the two, as in
+  tokio's `cfg_process_driver!` and `cfg_not_process_driver!`, code under the one could have a link to code under the other.
 - **In a project with Rust, C or another language whose update takes long, an answer follows your settings files.** A question beside such a
   language left an edit of `pyproject.toml` or a workflow to the next build, and yet looked for unused code by the edited
   file. A function that you had named there stayed "alive" after you took the name back, and `build --incremental` did not see it. Now the
@@ -1551,6 +1586,20 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **After an edit in the body of a TypeScript function you wait about a third less for the answer in a large project.** Of a function without a
+  written return type its callers learn from the body what they get, so an update took any line of it for one that they can see, and read whoever
+  imports the file again, directly or through others. Now only what leads to the returned value counts. In umami one more line in `getWebsite`
+  read 1,059 files again.
+  - An edit inside a callback that fills or sets what the function around it returns was missed: whoever uses the result kept the links from before.
+  - Your next build builds the graph once in full.
+- **A model that reviews with code-intel's graph gets the code that it asks for.** With `code-intel review --graph-tools` a model that lacked a function
+  to judge a place could name it, and got its first six lines. `context` now gives the whole code of a function, method, class or constant, then a
+  line for each thing that it uses and for each that uses it. It takes a field, a key or a column, too (the lines where it stands), a file, a
+  place such as `shop/cart.py:120-180`, a name with its file in front, or a few words where the name is not known. `callers` shows the text of
+  each use, and also who renders a component, hands a function on, extends it, names it as a type, reads a field or sets it. Both take several
+  names at once. `search` looks for a pattern in all files. The tools answer for 300 seconds, then the model is told to decide.
+- **A commit that a test makes no longer starts git's own maintenance behind it.** The tests have one file of git settings, which switches it
+  off; 19 files of the tests named an empty one, where git's defaults hold.
 - **In a project with large settings or translation files the answer after an edit comes sooner.** The search for definitions that a settings file
   names by path went through every character of each one twice. Now one sign that every such path has is looked for first. In umami, with 3.3 MB
   of them, 0.21 s became 0.01.

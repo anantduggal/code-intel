@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.tests.go_fixture import go_of_the_facts, link_module
-from pipeline.languages.go_std import read_release, std_declarations, std_fields, std_name
+from pipeline.languages.go_std import read_release, std_declarations, std_name
 
 pytest.importorskip("tree_sitter_go")
 
@@ -125,6 +125,69 @@ def test_an_unknown_type_argument_gives_no_link(tmp_path: Path, body: str) -> No
     assert _calls(tmp_path, body) == []
 
 
+def test_what_a_function_of_the_library_gives_is_known(tmp_path: Path) -> None:
+    """`NewRecorder` asks for no interface, and `Body` is a field some calls away."""
+    source = """
+        package app
+        import ("io"; "net/http/httptest")
+        type file struct{ io.ReadCloser }
+        func (file) Close() error { return nil }
+        func f() { w := httptest.NewRecorder(); w.Result().Body.Close() }
+        """
+    assert link_module(tmp_path, {"a.go": source}).calls("a.go:f") == ["<external>:io.ReadCloser.Close"]
+
+
+def test_a_declaration_of_the_library_is_written_on_one_line(tmp_path: Path) -> None:
+    (tmp_path / "VERSION").write_text("go1.99\n")
+    lines = [
+        "package far",
+        "// Open opens.",
+        "func Open(",
+        "  name string, // of a file",
+        "  mode int,",
+        ") (*Box, error) { return nil, nil }",
+        "func hidden() {}",
+        "var Default = &Box{}",
+        "type Box struct {",
+        '  Copy func(dst, src []byte, n int) (done int, err error) `json:"copy"`',
+        "  Sizes [4]struct { // of each kind",
+        "    Size uint32 // in bytes",
+        "    Of struct {",
+        "      Kind string",
+        "      Many int",
+        "    }",
+        "  }",
+        "  own int",
+        "}",
+    ]
+    (tmp_path / "src" / "far").mkdir(parents=True)
+    (tmp_path / "src" / "far" / "far.go").write_text("\n".join(lines))
+    assert read_release(tmp_path)["packages"] == {
+        "far": {
+            "": "func Open(string, int) (*Box, error)\n"
+            "type Box struct{Copy func(_, _ []byte, _ int) (int, error); Sizes [4]struct { Size uint32; Of struct { Kind string; Many int; }; }}\n"
+            "var Default *Box"
+        }
+    }
+
+
+def test_a_struct_that_each_system_has_with_other_numbers_is_written_once(tmp_path: Path) -> None:
+    (tmp_path / "VERSION").write_text("go1.99\n")
+    folder = tmp_path / "src" / "far"
+    folder.mkdir(parents=True)
+    both = "type Mode struct{ At Time }\ntype Time struct{}\nfunc (t Time) Unix() int64 { return 0 }\n"
+    (folder / "far.go").write_text(f"package far\n{both}")
+    stat = "package far\ntype Stat struct {\n%s\n}\ntype Open struct{ F func(a int, b string) error; N %s }\ntype Way struct{ To %s }\n"
+    (folder / "far_linux_amd64.go").write_text("//go:build linux && amd64\n\n" + stat % ("Dev uint64\nAt Time", "int32", "Time"))
+    (folder / "far_darwin.go").write_text(stat % ("Dev, Gen int32\nAt Time\nName [16]byte", "int64", "*Mode"))
+    assert read_release(tmp_path)["packages"]["far"] == {
+        "": "func (Time) Unix() int64\ntype Mode struct{At Time}\ntype Open struct{F func(int, string) error; N int32}\n"
+        "type Stat struct{Dev uint64; At Time; Gen int32; Name [16]byte}\ntype Time struct{}",
+        "darwin": "type Way struct{To *Mode}",
+        "linux && amd64": "type Way struct{To Time}",
+    }
+
+
 def test_the_standard_library_facts_are_those_of_their_release() -> None:
     go = go_of_the_facts()
     release = read_release(Path(go("env", "GOROOT").strip()))
@@ -139,7 +202,6 @@ def test_the_standard_library_facts_are_those_of_their_release() -> None:
         path: names[path] for path in std_declarations() if path in names
     }
     listed = list(names)
-    assert release["fields"] == std_fields(), "write go_std.json again (see go_std.py)"
     importable = {path for path in listed if not {"internal", "vendor"} & set(path.split("/"))}
     assert set(release["packages"]) >= importable, "a package of the standard library is not listed"
 

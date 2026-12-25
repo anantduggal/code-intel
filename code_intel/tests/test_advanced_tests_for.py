@@ -40,6 +40,7 @@ from code_intel.models import Edge, Node
 from code_intel.review.checks import Index
 from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 CART = (
     "class Cart:\n"
@@ -107,7 +108,7 @@ SHOP = {
     "tests/test_prices.py": "def test_price_of_rounding():\n    assert True\n",
     "shop/audit.py": "def write_log(line):\n    return line\n",
 }
-_GIT = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+_GIT = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 @pytest.fixture()

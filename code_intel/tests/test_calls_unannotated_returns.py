@@ -74,8 +74,8 @@ def test_defs_returning_each_other_give_no_type(tmp_path: Path) -> None:
     assert _callees(tmp_path, make, USE) == {"stock/make.py:make:Function"}
 
 
-def test_a_def_inside_a_def_reads_the_names_around_it(tmp_path: Path) -> None:
-    """``Made`` is Box in the def around it, and Cart in the module."""
+def test_a_def_inside_a_def_is_not_read(tmp_path: Path) -> None:
+    """Its names may be locals of the def around it (``Made`` is Box here), which the module scope reads as Cart."""
     make = (
         "from stock.box import Box\nfrom stock.cart import Cart as Made\n\n\n"
         "def make():\n    Made = Box\n\n    class Local:\n        def get(self):\n            return Made()\n\n"
@@ -83,7 +83,7 @@ def test_a_def_inside_a_def_reads_the_names_around_it(tmp_path: Path) -> None:
     )
     graph = build_python_graph(tmp_path, {**STOCK, "stock/make.py": make}, dead_code=False)
     calls = {e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id == "stock/make.py:make:Function"}
-    assert {"stock/make.py:make.Local.get:Method", "stock/box.py:Box.total:Method"} <= calls
+    assert "stock/make.py:make.Local.get:Method" in calls
     assert CART_TOTAL not in calls
 
 

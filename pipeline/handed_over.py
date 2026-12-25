@@ -1,7 +1,7 @@
 """Files of a project that it gives to a package: the folder of the migrations, the glob of the entities, the file of a job. The package
 loads them, and which exports it takes only the package knows. So the project itself has to say what is in use, and it does:
 
-1. A path that means one file: all that it exports is in use.
+1. A path that means one file: all that it exports is in use, also what it passes on from others (``export * from "./cart"``).
 2. A folder or a glob of which no file is imported by the rest of the project: the package loads them, all is in use.
    In the settings that a file exports for a tool, both may be in use and no more: ``schema: "./src/db.ts"`` is loaded, but the
    ``files: ["src/legacy/*.ts"]`` of a linter are only read, and the project does not say which it is.
@@ -29,7 +29,9 @@ from code_intel.models import Node
 from pipeline.globs import Glob, fixed_start, literal
 from pipeline.languages.of_file import is_written_in
 from pipeline.languages.ts_loads import with_endings
+from pipeline.languages.ts_outside import all_passed_on
 from pipeline.test_paths import is_test_path
+from pipeline.ts_parser import NAMED_TOO
 
 _GLOB = re.compile(r"[*?\[{]|[@+!]\(")
 _REGEX = re.compile(r"[\\^$.*+?()\[\]{}|]")
@@ -54,6 +56,7 @@ class _File:
     takes: set[str] = field(default_factory=set)  # what it imports: the texts behind ``from``
     taken: set[str] = field(default_factory=set)  # the names that other files import from it
     users: set[str] = field(default_factory=set)  # the files that import it
+    passed_on: set[str] = field(default_factory=set)  # the symbols that it exports from others, and of an ``export *`` the files
 
 
 def handed_over(graph: KnowledgeGraph, handed: Iterable[Handed]) -> tuple[dict[str, str], dict[str, str]]:
@@ -62,6 +65,11 @@ def handed_over(graph: KnowledgeGraph, handed: Iterable[Handed]) -> tuple[dict[s
     if not handed:
         return {}, {}
     files = _files(graph)
+    passed_on = {path: file.passed_on for path, file in files.items()}
+
+    def named_exports(path: str) -> set[str]:
+        return _symbols([files[path]], files[path].exports.keys() - {_DEFAULT})
+
     specifiers = {str(item["source"]) for n in graph.iter_nodes() if n.kind == NodeKind.FILE for item in _imports(n)}
     used: dict[str, str] = {}
     perhaps: dict[str, str] = {}
@@ -71,7 +79,8 @@ def handed_over(graph: KnowledgeGraph, handed: Iterable[Handed]) -> tuple[dict[s
         meant, is_file, globs = _meant(one, files)
         lone = [path for path in meant if not files[path].users]
         if is_file or (lone and len(lone) == len(meant)):
-            for symbol in _symbols(files[path] for path in meant):
+            others = all_passed_on(meant, passed_on, named_exports) if is_file else set()
+            for symbol in _symbols(files[path] for path in meant) | others:
                 (perhaps if one.is_setting else used).setdefault(symbol, one.reason)
         elif lone and ("/" in one.text or "." in one.text):  # a word alone, ``app``, need not be a path
             for symbol in _asked_for(one.package, globs, {path: files[path] for path in meant}):
@@ -138,6 +147,8 @@ def _files(graph: KnowledgeGraph) -> dict[str, _File]:
         if node.file_path in files and marks.get("exported"):
             owner = node.id.split(":")[1].split(".")[0]
             files[node.file_path].exports[_DEFAULT if marks.get("default_export") else owner].add(node.id)
+            if marks.get(NAMED_TOO):
+                files[node.file_path].exports[owner].add(node.id)
     for edge in graph.get_edges(EdgeType.IMPORTS):
         source, target = nodes.get(edge.source_id), nodes.get(edge.target_id)
         if (
@@ -149,8 +160,12 @@ def _files(graph: KnowledgeGraph) -> dict[str, _File]:
         ):
             file = files[target.file_path]
             file.users.add(source.file_path)
+            said = (edge.metadata or {}).get("source_specifier")
+            if (edge.metadata or {}).get("reexport") and source.file_path in files:
+                is_whole = any(item["source"] == said and item.get("reexport") and not item["specifiers"] for item in _imports(source))
+                if target.kind != NodeKind.FILE or is_whole:
+                    files[source.file_path].passed_on.add(target.id)
             if target.kind == NodeKind.FILE:
-                said = (edge.metadata or {}).get("source_specifier")
                 file.taken.update(*(_taken(item, file.exports) for item in _imports(source) if item["source"] == said))
     return files
 

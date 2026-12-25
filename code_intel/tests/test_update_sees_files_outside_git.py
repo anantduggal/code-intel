@@ -19,6 +19,7 @@ from code_intel.freshness.revisions import graph_dir
 from code_intel.graph_diff import load_graph
 from code_intel.review.snapshot import commit_side
 from code_intel.tests.differential import Repo, run_replay
+from code_intel.tests.hermetic_git import own_settings
 from code_intel.tests.test_update_sees_every_change import (
     FORGETS,
     STORES,
@@ -288,7 +289,7 @@ def test_a_rule_that_comes_or_goes_is_seen_when_nothing_else_changed(
         options = ["--frontend", str(beside.path)]
     if rules == "the user's own":
         ignored = tmp_path / "ignored"
-        (tmp_path / "gitconfig").write_text(f"[core]\n\texcludesFile = {ignored}\n")
+        (tmp_path / "gitconfig").write_text(own_settings(f"[core]\n\texcludesFile = {ignored}\n"))
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     else:
         ignored = repo.path / rules

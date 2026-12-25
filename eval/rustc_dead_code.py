@@ -37,6 +37,7 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph_diff import load_graph
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 _LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 _TEST_GATE = re.compile(r"cfg\s*\(\s*test\s*\)")
@@ -351,7 +352,7 @@ def _plant_one(f: Path, i: int, added: dict[Path, str], dest: Path) -> list[dict
 def _commit(repo: Path) -> None:
     """One commit of the copy. Its git directory sits beside it (``<copy>.gitdir``): some sandboxes refuse writes
     to a ``.git/`` directory, and a separate one keeps the copy's tree to the sources alone."""
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS}
     git = ["git", "-c", "user.name=plant", "-c", "user.email=plant@example.com", "-c", "commit.gpgsign=false"]
     gitdir = repo.resolve().with_name(repo.name + ".gitdir")  # git reads a relative path from the copy
     if gitdir.exists():

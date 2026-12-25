@@ -4,6 +4,7 @@ come to."""
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Set
 
 from tree_sitter import Node
 
@@ -177,11 +178,12 @@ def names_bound_by(node: Node) -> set[str]:
     return names
 
 
-def binder(node: Node, name: str) -> Node | None:
-    """What is around a node, below the top level of its file, and binds a name for it."""
+def binder(node: Node, name: str, binds: Callable[[Node], Set[str]] = names_bound_by) -> Node | None:
+    """What is around a node, below the top level of its file, and binds a name for it. Who asks for many hands in a ``names_bound_by`` that
+    keeps its answers."""
     around = node.parent
     while around is not None and around.type != "program":
-        if name in names_bound_by(around):
+        if name in binds(around):
             return around
         around = around.parent
     return None

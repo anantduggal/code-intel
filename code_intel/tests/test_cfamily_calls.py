@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 from pipeline.languages.cfamily_text import taken_back
 
 FILES = {
@@ -149,7 +150,7 @@ def edges(tmp_path_factory) -> dict[tuple[str, str], dict]:
     root = tmp_path_factory.mktemp("calls")
     repo = write_repo(root / "repo", {rel: textwrap.dedent(text).lstrip() for rel, text in FILES.items()})
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
-    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS})
     db = root / "out" / "graph.db"
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
     assert result.exit_code == 0, result.output

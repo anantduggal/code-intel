@@ -527,17 +527,3 @@ def test_the_requests_of_a_frontend_come_after_the_routes_as_in_a_full_build(git
     asked = {e.metadata.get("resolution_tier") for e in after.graph.iter_edges() if e.target_id == "shop/api.py:price:Function"}
     assert {"test_client", "request"} <= asked
     assert _shape(after.graph) == _clean(repo, head)
-
-
-@pytest.mark.parametrize("folder", ["shop", "src/lib"])
-def test_the_worktree_holds_files_that_git_archive_leaves_out(git_repo, folder):
-    """The base is read from an archive, the worktree as it is: a file can be new to the graph and in no diff."""
-    repo = git_repo()
-    for file, code in _WEB.items():
-        repo.write(file, code)
-    repo.write(".gitattributes", f"{folder}/** export-ignore\n")
-    base = repo.commit("shop")
-    repo.write("src/other.ts", "export const other = () => 2\n")
-    with SnapshotBuilder(repo.path) as builder:
-        _, dirty, _ = builder.pair(base, WORKTREE)
-    assert _shape(dirty.graph) == _clean(repo, WORKTREE)

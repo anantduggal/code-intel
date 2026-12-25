@@ -27,6 +27,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping
 from itertools import chain, pairwise
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import tree_sitter_python
@@ -751,7 +752,8 @@ NAMED = (
     "(import_specifier name: (_) @name)",
     "(import_clause (identifier) @name)",  # often the name of the default export, and all that is known of a path that is not resolved
     "(export_statement source: (_)) @given_on",  # ``export { quote } from "./b"``: with its names in the pattern, each would stay open to the end
-    "(export_specifier name: (_) @name alias: (_))",  # ``export { quote }`` alone uses nothing: who takes it has to name it
+    # ``export { quote }`` alone uses nothing: who takes it has to name it. Nor does ``export { quote as default }``, see `_is_the_default`
+    '((export_specifier name: (_) @name alias: (_) @as) (#not-eq? @as "default"))',
 )
 _BARE = frozenset({"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern", "type_identifier"})
 #: What gives a name to a definition or a variable, and the field that holds it ("" for any part).
@@ -764,12 +766,17 @@ _DECLARES = {
 }  # fmt: skip
 
 
-def names_read(tree: Tree, source: bytes, own: Mapping[str, bool], named: Mapping[str, list[Any]]) -> dict[str, list[int]]:
+def names_read(
+    tree: Tree, source: bytes, own: Mapping[str, bool], named: Mapping[str, list[Any]], kinds: Mapping[str, set[str]] = MappingProxyType({})
+) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
     """The names that a TypeScript or JavaScript file reads, as :func:`collect_name_reads` stores them for Python: the members of any
     object, what it imports, and what it defines itself. *own*: the names of its definitions, each with whether one of them stands inside
-    a function. *named*: what :data:`NAMED` finds in it. Which definition a name means is not asked: that keeps more alive, never less."""
+    a function. *kinds*: what each of these names means. *named*: what :data:`NAMED` finds in it. Which definition a name means is not
+    asked: that keeps more alive, never less. And of each definition the lines where its name stands and uses nothing, ``export default
+    Card``: a link to it from there is no use."""
     root = tree.root_node
     lines: dict[str, set[int]] = {}
+    idle: dict[str, list[int]] = {}
     for node in named.get("name", ()):
         lines.setdefault((node.text or b"").decode("utf-8", errors="replace"), set()).add(node.start_point[0] + 1)
     for clause in (c for statement in named.get("given_on", ()) for c in statement.named_children if c.type == "export_clause"):
@@ -790,11 +797,19 @@ def names_read(tree: Tree, source: bytes, own: Mapping[str, bool], named: Mappin
     for name, found in _bare_names(root, tree.language, source, own, module).items():
         declared = {node.start_byte for node in found if declares(node)}
         hidden = len(declared) > 1 and own.get(name) is False  # a variable of a function may have the name, too
+        unused = set[int]()
         for node in found:
-            if node.start_byte not in declared and not _only_exports(node) and not (hidden and _is_variable(node, name, bound)):
+            if node.start_byte in declared or _only_exports(node):
+                continue
+            if _uses_nothing(node, kinds.get(name, set())):
+                unused.add(node.start_point[0] + 1)
+                continue
+            if not (hidden and _is_variable(node, name, bound)):
                 lines.setdefault(name, set()).add(node.start_point[0] + 1)
+        if unused := unused - lines.get(name, set()):
+            idle[name] = sorted(unused)
     # a query gives its nodes in another order at each parse, and a graph is compared as it is written
-    return {name: _kept(sorted(at)) for name, at in sorted(lines.items())}
+    return {name: _kept(sorted(at)) for name, at in sorted(lines.items())}, dict(sorted(idle.items()))
 
 
 def _kept(lines: list[int]) -> list[int]:
@@ -811,6 +826,34 @@ def is_script(root: Any) -> bool:
 def _only_exports(node: Any) -> bool:
     """``export { quote }``. With another name it stays a use: an import of that name may lead nowhere, and then nothing says ``quote``."""
     return node.parent.type == "export_specifier" and node.parent.child_by_field_name("alias") is None
+
+
+_FUNCTIONS = frozenset({NodeKind.FUNCTION, NodeKind.COMPONENT, NodeKind.HOOK})
+
+
+def _uses_nothing(name: Any, kinds: set[str]) -> bool:
+    """Whether a name of the file's own stands in a line that is no use of it. *kinds*: what the name means here."""
+    if not kinds or not kinds <= _FUNCTIONS | {NodeKind.CLASS}:
+        return False
+    return _is_the_default(name) or (kinds <= _FUNCTIONS and _only_gets_a_member(name))
+
+
+def _is_the_default(node: Any) -> bool:
+    """``export default Card``, ``export { Card as default }``. Who imports it has a link to the function or class, as to one that is written there."""
+    alias = node.parent.child_by_field_name("alias") if node.parent.type == "export_specifier" else None
+    if alias is not None:
+        return alias.text == b"default"
+    return node.parent.type == "export_statement" and any(child.type == "default" for child in node.parent.children)
+
+
+def _only_gets_a_member(node: Any) -> bool:
+    """``OldCard.displayName = "Card"``, as a statement. Of a function that says something about it and takes nothing from it; of another
+    object it may be all that the code does with it: ``status.textContent = "ready"``."""
+    whole = node
+    while whole.parent.type == "member_expression" and whole.parent.child_by_field_name("object") == whole:
+        whole = whole.parent
+    to = whole.parent
+    return whole is not node and to.type == "assignment_expression" and to.child_by_field_name("left") == whole and to.parent.type == "expression_statement"
 
 
 def _on_this(index: Any) -> bool:

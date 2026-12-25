@@ -64,7 +64,7 @@ BASE_TAG = "r7-base"
 
 def _git(work: Path, *cmd: str) -> str:
     p = subprocess.run(
-        ["git", "-C", str(work), "-c", "core.hooksPath=/dev/null", *cmd],
+        ["git", "-C", str(work), "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", *cmd],
         capture_output=True,
         text=True,
         check=True,
