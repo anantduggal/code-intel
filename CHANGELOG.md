@@ -381,6 +381,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a comment behind a decorator is no part of it.** `@property  # type: ignore` was no property: `callers` named nobody who reads it.
+  The same held for `@cached_property`, `@classmethod` and every other decorator that is told by its name. Existing graphs are rebuilt once.
 - A function that returns the words "do not edit", or a decorator named `@generated`, made a review treat the whole file as
   generated. The words count only in a comment or in the module's docstring now.
 - **An edit that you hide from git while a server for other machines makes its answer is not told any more.** Where one change was hidden
