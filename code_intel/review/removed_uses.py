@@ -341,8 +341,14 @@ def _who_can_take(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> d
         everything = {p for p, lines in beside.items() if _takes_everything(modules, lines)}  # it passes on what it does not even write
         new = {p for p in beside.keys() & hits.keys() if p in everything or _can_take(gone.name, modules, hits[p].values())}
         out |= {p: hits[p] for p in sorted(new)}
-        todo = everything | {p for p in new if (m := head.module(p)) is not None and gone.name in m.bound_in(m.tree)}
+        todo = everything | {p for p in new if (m := head.module(p)) is not None and _passes_on(m, gone.name, modules)}
     return out
+
+
+def _passes_on(file: Module, name: str, modules: set[str]) -> bool:
+    """Whether a file imports *name* from one of the *modules*, so that others can take it from there as well. One that has it from elsewhere, by an
+    ``import json`` of its own or by setting it, still has it: whoever takes it there loses nothing."""
+    return any(by is not None and _names_one(by.module, modules) for by in file.bound_in(file.tree).get(name, ()))
 
 
 def _written_as(path: str) -> set[str]:
@@ -358,7 +364,11 @@ def _takes_everything(modules: set[str], lines: Iterable[str]) -> bool:
 
 def _is_from(said: re.Match[str], modules: set[str]) -> bool:
     """``from`` names one of the *modules*, or the package that the file is in: a dot."""
-    return said[1].rpartition(".")[2] in modules or not said[1].strip(".")
+    return _names_one(said[1], modules)
+
+
+def _names_one(module: str, modules: set[str]) -> bool:
+    return module.rpartition(".")[2] in modules or not module.strip(".")
 
 
 def _can_take(name: str, modules: set[str], lines: Iterable[str]) -> bool:
