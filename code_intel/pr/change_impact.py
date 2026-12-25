@@ -13,6 +13,8 @@ from code_intel.advanced.trace import OVERRIDE_CONFIDENCE
 from code_intel.cli_graph.queries import hub_scores, merge_tiers
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
+    _TIER_USES_IT,
+    _TIER_WILL_BREAK,
     _affected_symbol,
     _batch_query_callers,
     _classify_tier,
@@ -21,9 +23,11 @@ from code_intel.mcp.tools.impact import (
     linked_to,
     name_places,
 )
+from code_intel.pr.bases import Bases, lost_by_bases
 from code_intel.pr.diff import DiffError, touched_in_graph
 from code_intel.pr.fields import changed_fields, members_apart
 from code_intel.pr.removed import RemovedImpact, removed_impact
+from code_intel.pr.verdict import USES_IT, Judge, Verdict
 from code_intel.review.made_constructor import Constructors, changed_constructors
 from code_intel.review.removed_uses import is_dunder, unnoticed
 from code_intel.review.touched import range_diff, touched_symbols
@@ -43,6 +47,8 @@ class Change:
     fields: list[dict[str, Any]] = field(default_factory=list)  # each changed field and the places that name it
     alone: set[str] = field(default_factory=set)  # the classes of which only fields changed
     constructors: Constructors | None = None  # those that Python makes from a changed field
+    judge: Judge | None = None  # who of the direct users breaks
+    from_base: dict[str, str] = field(default_factory=dict)  # a member that a class lost with a base, and the name of that one
 
 
 @dataclass
@@ -74,23 +80,55 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     alone = {t.node.id for t in symbols if t.only_fields}
     with_fields = [t.node.id for t in symbols if t.fields and is_python(t.node)]
     made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None
-    removed = removed_impact(adapter, repo, diff, touched.removed)
-    return Change(changed, code, removed, len(diff.files), touched.notes, fields, alone, made)
+    bases = Bases(adapter, root, diff, touched.removed)
+    lost = lost_by_bases(bases, symbols)
+    removed = removed_impact(adapter, repo, diff, touched.removed, lost)
+    judge = Judge(adapter, {t.node.id: t for t in symbols}, root, diff, bases)
+    return Change(changed, code, removed, len(diff.files), touched.notes, fields, alone, made, judge, lost.base_of)
 
 
 def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     """Everything that depends on the changed code or still uses what was removed."""
     per_seed = batch_bfs_each(adapter, [s["id"] for s in change.code], depth, change.alone)
+    if change.judge is not None:
+        per_seed = change.judge.judged(per_seed)
     merged = merge_tiers(per_seed)
     overriding = _through_base(adapter, change.code)
+    lacking = _without_it(adapter, change.judge, per_seed) if change.judge is not None else []
     may_run = {method: OVERRIDE_CONFIDENCE for row, _ in overriding for method in row["uses"]}
     built = _through_constructors(adapter, change.constructors, per_seed) if change.constructors is not None else []
-    for row, seed in [*overriding, *built]:
-        _add_direct(merged, row, {seed})
-        _add_best(per_seed[seed], row)
+    for row, seed in (*overriding, *lacking):
+        tier = _classify_tier(row["path_confidence"], row["path_confidence"])
+        tier, why, is_open = change.judge.of(seed, row) if tier == _TIER_USES_IT and change.judge is not None else (tier, "", False)
+        _add_direct(merged, row, {seed}, tier, why)
+        merged[row["id"]]["unread"] = merged[row["id"]].get("unread", False) or is_open
+        _add_best(per_seed[seed], row, tier)
+    for row, seed in built:
+        _add_direct(merged, row, {seed}, _TIER_WILL_BREAK, "what it gives to build one is refused now")
+        _add_best(per_seed[seed], row, _TIER_WILL_BREAK)
+    for user, seed, said in change.judge.builders_below(per_seed.keys()) if change.judge is not None else ():
+        if (sure := _classify_tier(user["confidence"], user["confidence"])) != _TIER_USES_IT:
+            said = Verdict(sure, "")
+        row = _direct_user(user) | ({"called_at": user["called_at"]} if "called_at" in user else {})
+        _add_direct(merged, row, {seed}, said.tier, said.why)
+        merged[row["id"]]["unread"] = merged[row["id"]].get("unread", False) or said.is_open
+        _add_best(per_seed[seed], row, said.tier)
     for user in change.removed.users.values():
-        _add_direct(merged, {k: v for k, v in user.items() if k != "uses"}, user["uses"])
+        row = {k: v for k, v in user.items() if k != "uses"}
+        for gone, sure in sorted(user["uses"].items()):
+            base = change.from_base.get(gone)
+            why = f"it came from `{base}`, which is no base of it any more" if base is not None else "it is gone"
+            tier, is_open = _classify_tier(sure, sure), False
+            if tier == _TIER_USES_IT:
+                tier = _TIER_WILL_BREAK
+            elif change.judge is not None and (said := change.judge.of_another(change.removed.nodes[gone], row)) is not None:
+                tier, why, is_open = said  # another definition answers now
+            _add_direct(merged, row, {gone}, tier, why)
+            merged[row["id"]]["unread"] = merged[row["id"]].get("unread", False) or is_open
     for entry in merged.values():
+        entry["sym"] = {k: v for k, v in entry["sym"].items() if k != "because"} | (
+            {"because": why} if (why := entry["why"].get(entry["tier"])) else {}
+        )
         if entry["uses"]:
             entry["sym"] = {**entry["sym"], "uses": entry["uses"]}
     asked = {s["id"] for s in change.code}
@@ -98,12 +136,13 @@ def dependents(adapter: Any, change: Change, depth: int) -> Dependents:
     return Dependents(per_seed, merged)
 
 
-def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: set[str]) -> None:
+def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: Collection[str], tier: str, why: str) -> None:
     """Add a direct dependent. One already there keeps its best tier and confidence and becomes direct; a use of a
     removed name says more than any other edge."""
-    tier = _classify_tier(row["path_confidence"], row["path_confidence"])
-    have = merged.setdefault(row["id"], {"sym": row, "tier": tier, "roots": set(), "uses": {}})
-    have["roots"] |= roots
+    have = merged.setdefault(row["id"], {"sym": row, "tier": tier, "roots": set(), "uses": {}, "why": {}})
+    have["roots"] |= set(roots)
+    if why:
+        have["why"].setdefault(tier, {}).update(dict.fromkeys(sorted(roots), why))
     add_uses(have["uses"], row.get("uses", {}))
     best = max(row["path_confidence"], have["sym"]["path_confidence"])
     if have["sym"]["depth"] > 1 or row["via"] == "REMOVED":
@@ -112,9 +151,8 @@ def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: s
     have["tier"] = min(have["tier"], tier, key=_TIER_ORDER.index)
 
 
-def _add_best(tiers: dict[str, list[dict[str, Any]]], row: dict[str, Any]) -> None:
+def _add_best(tiers: dict[str, list[dict[str, Any]]], row: dict[str, Any], tier: str) -> None:
     """Add a direct dependent to one symbol's tiers, unless it is there already and as sure."""
-    tier = _classify_tier(row["path_confidence"], row["path_confidence"])
     have = next((t for t, rows in tiers.items() if any(r["id"] == row["id"] for r in rows)), None)
     if have is not None and _TIER_ORDER.index(have) <= _TIER_ORDER.index(tier):
         return
@@ -188,6 +226,21 @@ def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[
         for caller in callers.get(m, ())
         if caller["via"] == "CALLS" and caller["id"] != method
     ]
+
+
+def _without_it(adapter: Any, judge: Judge, seeds: Collection[str]) -> list[tuple[dict[str, Any], str]]:
+    """Who says that it implements an interface that asks for one method more now, and does not have that, with the method's id: the method has no
+    link to who lacks it."""
+    out = []
+    for method, owner in judge.asked().items():
+        seen, todo = {owner}, [owner] if method in seeds else []
+        while todo:
+            below = [u for u in _batch_query_callers(adapter, todo) if u["via"] in ("EXTENDS", "IMPLEMENTS") and u["id"] not in seen]
+            seen.update(u["id"] for u in below)
+            lacking = [u for u in below if judge.of(method, u) != USES_IT]
+            todo = [u["id"] for u in lacking if u["kind"] == "Interface"]  # it need not have it, and who implements it has to
+            out += [(_direct_user(u), method) for u in lacking if u["id"] not in todo]
+    return out
 
 
 def _above(cls: str, bases: dict[str, set[str]]) -> list[str]:

@@ -16,12 +16,13 @@ from typing import Any
 
 from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
-from code_intel.mcp.formatting import field_places, format_changed_field, format_places, format_symbol_ref
+from code_intel.mcp.formatting import because, field_places, format_changed_field, format_places, format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
 from code_intel.mcp.scope import ScopeType
 from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
+    _TIER_USES_IT,
     _batch_process_lookup,
     _filter_tiers_by_scope,
     surest_first,
@@ -87,7 +88,7 @@ def format_diff_impact(
     parts += _report_lines(radius, include)
     if include_hints:
         found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed) + sum(len(field_places(f)) for f in change.fields)
-        parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), bool(change.notes)))
+        parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), len(radius.merged["MAY NOT FIT"]), bool(change.notes)))
     return "\n".join(parts)
 
 
@@ -231,7 +232,7 @@ def _affected_line(sym: dict[str, Any]) -> str:
     """One affected symbol, with how far it is from the change, how sure the path to it is and the places of its calls."""
     ref_str = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
     at = f" at {places}" if (places := format_places(sym.get("called_at", []))) else ""
-    return f"- {ref_str} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}){at}"
+    return f"- {ref_str} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}){at}{because(sym)}"
 
 
 def _tier_lists(merged_tiers: dict[str, list[dict[str, Any]]]) -> list[str]:
@@ -239,7 +240,8 @@ def _tier_lists(merged_tiers: dict[str, list[dict[str, Any]]]) -> list[str]:
     lines: list[str] = []
     for tier_name in _TIER_ORDER:
         if tier_syms := merged_tiers[tier_name]:
-            lines += [f"## {tier_name} ({len(tier_syms)})\n", *[_affected_line(s) for s in sorted(tier_syms, key=surest_first)], ""]
+            title = f"{tier_name} ({len(tier_syms)})" + (", may behave differently" if tier_name == _TIER_USES_IT else "")
+            lines += [f"## {title}\n", *[_affected_line(s) for s in sorted(tier_syms, key=surest_first)], ""]
     return lines
 
 

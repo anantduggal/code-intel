@@ -21,11 +21,12 @@ def _grammar(ending: str) -> tuple[Language, BaseLanguagePlugin] | None:
     return Language(getattr(import_module(plugin.grammar_module), plugin.grammar_function(ending))()), plugin
 
 
-def syntax_tree(path: str, source: bytes) -> Tree | None:
-    """The text of the file *path* as the grammar of its language reads it; None when there is no grammar, or it cannot read all of it."""
+def syntax_tree(path: str, source: bytes, *, in_part: bool = False) -> Tree | None:
+    """The text of the file *path* as the grammar of its language reads it; None when there is no grammar, or it cannot read all of it. *in_part*:
+    who asks looks for errors itself (``has_error`` of the node that matters)."""
     grammar = _grammar(PurePosixPath(path).suffix)
     tree = Parser(grammar[0]).parse(source) if grammar is not None else None
-    return tree if tree is not None and not tree.root_node.has_error else None
+    return tree if tree is not None and (in_part or not tree.root_node.has_error) else None
 
 
 def import_statements(path: str) -> frozenset[str]:

@@ -110,7 +110,9 @@ def members_apart(adapter: Any, touched: list[TouchedSymbol]) -> list[TouchedSym
         for f, method in own.items():
             if method is not None:
                 change = {"added": "added", "moved": "text"}.get(f.change, "modified")
-                out.append(TouchedSymbol(method, change, len(t.field_lines.get(f.name, ()))))
+                differs = t.fields_differ.get(f.name)
+                before = replace(t.before, id=method.id, name=method.name, kind=NodeKind.METHOD) if t.before is not None else None
+                out.append(TouchedSymbol(method, change, len(t.field_lines.get(f.name, ())), differs=differs, before=before))
     return out
 
 

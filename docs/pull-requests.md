@@ -6,8 +6,8 @@ each push, so the conversation is not buried under a new report per push.
 
 The comment shows:
 
-- the changed symbols (hunk-level, most-called first) and every dependent by tier (will break / likely / may need
-  testing);
+- the changed symbols (hunk-level, most-called first) and every dependent by tier (will break / may not fit / use it
+  directly / likely / may need testing), with the reason why one breaks;
 - **callers outside the diff**: code that depends on the change but that the pull request does not touch, with the lines of
   its calls;
 - **removed but still referenced**: a deleted definition that code still uses, and, listed apart, uses that another
@@ -61,6 +61,9 @@ jobs:
 The action restores the graph cached for the pull request's base commit and builds the head incrementally over it.
 With no cache it builds in full. A fork's token cannot comment: the action then prints a warning, writes the report to
 the job summary and still passes, so a fork's pull request is never red over a permission it cannot have.
+
+`will-break-outside` fails for a caller outside the diff that will break, and for one of which nobody can tell whether its call fits the new
+parameters. A changed body fails nothing.
 
 Inputs: `install` (what to `pip install`, default this repository), `python-version`, `build-args`, `fail-on`,
 `review`, `review-event`, `docs`, `docs-dir`, `docs-branch`, `github-token` and `graph-dir`.

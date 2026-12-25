@@ -103,7 +103,7 @@ def test_a_surer_path_counts_for_all_that_lies_behind_it(tmp_path: Path) -> None
     edges = [("near", "seed", 0.5), ("one", "seed", 1.0), ("near", "one", 1.0), ("behind", "near", 1.0), ("last", "behind", 0.5)]
     adapter, _ = _graph(tmp_path, edges)
     assert _rows(_batch_bfs(adapter, "a.py:seed:Function", 9)) == {
-        "one": ("WILL BREAK", 1, 1.0),
+        "one": ("USE IT DIRECTLY", 1, 1.0),
         "near": ("LIKELY AFFECTED", 1, 1.0),
         "behind": ("LIKELY AFFECTED", 2, 1.0),
         "last": ("LIKELY AFFECTED", 3, 0.5),

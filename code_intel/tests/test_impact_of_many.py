@@ -36,5 +36,5 @@ def test_many_at_once_is_each_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         return {tier: sorted((s["id"], s["depth"], s["via"], s["path_confidence"]) for s in found) for tier, found in tiers.items()}
 
     assert {i: rows(t) for i, t in together.items()} == {i: rows(t) for i, t in alone.items()}
-    assert any(rows(t)["WILL BREAK"] for t in together.values())
+    assert any(rows(t)["USE IT DIRECTLY"] for t in together.values())
     assert len(asked) <= (0 if served else 5)  # two for members (a file's, then its classes'), one for each of three levels
