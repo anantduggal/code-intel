@@ -63,6 +63,13 @@ Place = list[Any]
 SurePlace = tuple[int, int | None, float]
 
 
+def without_the_name(places: Iterable[tuple[int, int | None]]) -> dict[str, list[int]]:
+    """For the metadata of a link to a field: the lines where a value gets into it by its position alone, with no column for its name. No
+    word there is a use of the field: the ``size`` in ``Box(x.size)`` is another object's."""
+    lines = sorted({line for line, column in places if column is None})
+    return {"unnamed": lines} if lines else {}
+
+
 def places_of(metadata: Mapping[str, Any] | None) -> list[Place]:
     """Where the source of a link calls or uses its target, in the order of the text."""
     found = metadata or {}

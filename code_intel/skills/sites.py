@@ -200,7 +200,7 @@ class Hit:
 
 @dataclass
 class GraphOnly:
-    """A graph edge into the target from a def where no code use of a searched name appears."""
+    """A graph edge into the target from a def, or a line of one, where no code use of a searched name appears."""
 
     caller: str  # node id
     path: str
@@ -487,6 +487,7 @@ class _Edges:
     #: caller id -> same-name symbol it calls -> the edge's recorded lines
     by_caller: dict[str, dict[str, set[int]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     into_target: dict[str, GraphOnly] = field(default_factory=dict)  # caller id -> its first edge into the target itself
+    sets_unnamed: dict[str, GraphOnly] = field(default_factory=dict)  # caller id -> its edge into it at a line without its name
     certain: set[tuple[str, int]] = field(default_factory=set)  # (file, call line) where a call surely reaches the target
     leads: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # file -> the symbols of the name that its links lead to
     # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
@@ -511,16 +512,20 @@ class _Edges:
         )
         for caller, graph_file, meta, confidence, edge_type, callee, name, is_test in rows:
             user = GraphOnly(caller, mounts.to_text(graph_file or ""), None, edge_type, bool(is_test))
-            places = places_at(confidence, meta)
+            said = json.loads(meta or "{}")
+            places = places_at(confidence, said)
             for edges in by_name[name]:
-                edges._add(user, callee, places)
+                edges._add(user, callee, places, said.get("unnamed", ()))
 
-    def _add(self, user: GraphOnly, callee: str, places: Sequence[Place]) -> None:
-        """A link of ``user``, whose line is not known yet, to ``callee``."""
+    def _add(self, user: GraphOnly, callee: str, places: Sequence[Place], unnamed: Collection[int] = ()) -> None:
+        """A link of ``user``, whose line is not known yet, to ``callee``. ``unnamed``: the lines where the link stands without the name, for a
+        value gets into a field by its position. No word there is a use of it."""
         caller, path = user.caller, user.path
         self.leads[path].add(callee)
         if callee != self.target and is_variable(callee):  # what may be this one may be the target, too
             places = [at for at in places if not any(doubtful_lines([at]).values())]
+        first = min(unnamed, default=next(iter(doubtful_lines(places)), None))
+        places = [at for at in places if at[0] not in unnamed or (len(at) > 1 and at[1] is not None)]
         lines = doubtful_lines(places)
         for line, *more in places if path else ():
             column = more[0] if more else None
@@ -533,7 +538,7 @@ class _Edges:
             self.by_caller[caller][callee].add(line)
         if callee == self.target:
             if caller != callee:
-                self.into_target.setdefault(caller, dataclasses.replace(user, line=next(iter(lines), None)))
+                (self.sets_unnamed if unnamed else self.into_target).setdefault(caller, dataclasses.replace(user, line=first))
             self.certain.update((path, line) for line, doubtful in lines.items() if not doubtful)
 
     def resolve(self, m: Match, graph_def: str, shape: Shape, by_line: Mapping[int, Collection[Match]]) -> _Resolution:
@@ -572,11 +577,12 @@ class _Edges:
         return self.receivers[path, line, symbol]
 
     def uncovered(self, covered: set[str]) -> list[GraphOnly]:
-        """Edges into the target from a def (or, for a module-level edge, a file) that holds no code use of the names."""
+        """Edges into the target at a line without the names, and those from a def (or, for a module-level edge, a file) that holds no code
+        use of them."""
         return [
             g
-            for caller, g in sorted(self.into_target.items())
-            if caller not in covered and not (caller.endswith(":File") and f"file:{g.path}" in covered)
+            for caller, g in sorted((self.into_target | self.sets_unnamed).items())
+            if caller in self.sets_unnamed or (caller not in covered and not (caller.endswith(":File") and f"file:{g.path}" in covered))
         ]
 
 
