@@ -78,8 +78,8 @@ class LanguagePlugin(Protocol):
     programs: frozenset[str]  # that run a file of this language without an ending, as its first line names them, without a version
     maturity: Maturity
     shares_code_with: frozenset[str]  # the ids of the languages that its code can use without a binding, and that can use it
-    # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was
-    # measured under 2 s on a large project, not merely where there is an update file by file.
+    # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was measured, and
+    # takes no longer than in the languages that say yes on a project of the same size.
     quick_update: bool
     # A file beside its sources that its phases look for (``go.mod``) may change, and what the last build kept still serves: in each run
     # they ask all such files again, and take over only what depends on answers that are the same.

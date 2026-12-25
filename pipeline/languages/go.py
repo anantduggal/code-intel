@@ -491,6 +491,7 @@ class GoPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    quick_update = True
     import_statements = frozenset({"import_declaration"})
     asks_settings_again = True  # see go_kept.py and `Tables.others`
 
