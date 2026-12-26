@@ -6,7 +6,8 @@ including the call sites in files the change never touched. It needs no graph da
 git. An exact cache hit reuses that tree. For a missing base, review starts from the graph that the fewest files differ
 from, of all that are kept for the repository: those of earlier reviews, and those of `code-intel build` and of the
 questions since, on any branch and with uncommitted edits, too. Only the files that differ are read again.
-For a missing head, it applies the diff to a private copy of the base, even with `--no-cache`.
+For a missing head, it applies the diff to a private copy of the base, even with `--no-cache`. `code-intel pr` and `code-intel prepush` have
+the graph of the code that is open and hand it to their review, which takes it where that code is the head.
 
 Run `code-intel review main...HEAD --no-model --verbose` to see which trees were reused or refreshed
 and why a full build was needed. Review can refresh edits in every language: Python and TypeScript by file, any other by
