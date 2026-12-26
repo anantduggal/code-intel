@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript type that is written with its module, `import("./shop").Shop`, is that type.** `callers` and `impact` name the calls on a value of it, as after
+  `import type { Shop } from "./shop"`. Behind `import("./shop").Shop[]`, `import("./shop").Page<Shop>` or `keyof import("./shop").Shop` the whole declaration
+  was missing. Existing graphs are rebuilt once.
 - **A review blames only the Go values that lack the method which an interface asks for now.** In `[]Rule{Size{}, Color{}, Weight{}}` with one of them forgotten, each of the three lines was
   called a break, with the name of the forgotten type.
 - **Rust: `Arc::new(..)` is not a call of a method that the project has for `Arc`.** Where a trait of the project gives a type of another crate a method
