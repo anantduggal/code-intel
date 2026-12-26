@@ -16,7 +16,7 @@ from posixpath import normpath
 from typing import TYPE_CHECKING
 
 from pipeline.languages.engine import text
-from pipeline.languages.go_build import build_condition, build_rank, head_of
+from pipeline.languages.go_build import build_condition, build_rank, head_of, is_read
 from pipeline.languages.go_modules import ModFile, OtherModules, module_path, oldest_go, read_mod_file
 from pipeline.languages.go_parse import FUNCTIONS, go_grammar, in_scope, names_declared, parse_go, part, type_param_nodes
 from pipeline.languages.go_std import std_declarations, std_name
@@ -187,6 +187,7 @@ class Package:
     unreadable: dict[str, Place] = field(default_factory=dict)  # each word in what a syntax error spoils
     means: dict[str, dict[str, Meaning]] = field(default_factory=dict)  # `Open`, `File.Close` -> what it is, by the build_condition
     interfaces: set[str] = field(default_factory=set)
+    values: dict[str, set[str]] = field(default_factory=dict)  # each name that a `const` or a `var` declares -> the files in which one does
 
 
 _ERRORS = Package("", members={"error": {name: Member(Place("", 0, 0), ("", "error")) for name in ERROR_METHODS}})
@@ -228,8 +229,8 @@ def read_package(at: str, files: Iterable[tuple[str, bytes]], called: str = "", 
     out = Package(at)
     for path, source in files:
         head, name, cgo = head_of(source.decode(errors="replace"))
-        file, condition = path.rpartition("/")[2], build_condition(path, head, cgo)
-        if file.startswith((".", "_")) or (file.endswith("_test.go") and not tests) or (name != called if called else name == "main"):
+        condition = build_condition(path, head, cgo)
+        if not is_read(path) or (path.endswith("_test.go") and not tests) or (name != called if called else name == "main"):
             continue
         if not called and not build_rank(condition):  # only `-tags` compiles it
             continue
@@ -242,6 +243,15 @@ def read_package(at: str, files: Iterable[tuple[str, bytes]], called: str = "", 
             if own and link.how == STANDS_FOR and not link.package and link.name in out.names:
                 out.members.setdefault(link.name, {}).update({n: m for n, m in own.items() if m.with_receiver})
     return out
+
+
+def values_of(source: bytes) -> list[str]:
+    """The names that the `const` and `var` of one file give its package."""
+    declared = (
+        decl for decl in parse_go(go_grammar(), source).root_node.named_children if decl.type in ("const_declaration", "var_declaration")
+    )
+    specs = (spec for decl in declared for spec in _specs(decl, "const_spec", "var_spec"))
+    return [said for spec in specs for name in spec.children_by_field_name("name") if (said := text(name, source)) != "_"]
 
 
 class _File:
@@ -279,6 +289,7 @@ class _File:
                     values = spec.child_by_field_name("value")
                     for i, name in enumerate(names):
                         self._declare(name, decl)
+                        self.package.values.setdefault(text(name, self.source), set()).add(self.path)
                         value = values.named_children[i] if values is not None and len(values.named_children) == len(names) else None
                         self._means(text(name, self.source), self._value(written, value, constant=spec.type == "const_spec"))
                         kind = written or _made_by(value)
