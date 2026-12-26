@@ -800,6 +800,23 @@ def test_a_question_that_gets_its_answer_while_the_review_ends_is_none_of_those_
     assert said["calls"] == len(json.loads((tmp_path / "calls.json").read_text())) == 1 and said["left"] == ""
 
 
+def test_how_lines_come_takes_no_line_from_the_change_nor_from_what_may_be_read(change, monkeypatch):
+    _repo, report = change
+    text = report.change + "".join(
+        f"diff --git a/a{n}.py b/a{n}.py\n--- a/a{n}.py\n+++ b/a{n}.py\n@@ -1 +1 @@\n-x = 0\n+x = '{'y' * 400 * n}'\n" for n in range(1, 9)
+    )
+
+    def below(opens: int) -> tuple[str, int]:
+        asked = flows.question(report, text, limits=flows.Limits(90_000, opens))
+        return asked.text[asked.text.index(flows.MATERIAL) :], asked.counts
+
+    sizes = range(flows.LEAST * 2, flows.LEAST * 2 + 6_000, 150)
+    told = [below(opens) for opens in sizes]
+    assert "Lines asked for by number come whole, 200 at once" in flows.question(report, text).text
+    monkeypatch.setattr(flows, "_LINES", "")
+    assert told == [below(opens) for opens in sizes]
+
+
 def test_a_folder_below_the_top_is_the_whole_repository(change, monkeypatch, capsys):
     repo, _report = change
     row = {
@@ -1295,7 +1312,7 @@ def test_a_change_with_many_users_keeps_its_size_with_all_that_is_added_to_it(gi
     with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
         sure = flows.certain(report.context)
         asked = flows.question(report, change, sure=sure)
-    assert flows.estimate_tokens(asked.text) <= asked.limits.opens, flows.estimate_tokens(asked.text)
+    assert asked.counts <= asked.limits.opens, asked.counts
     listed = asked.text.partition("## LEADS\n")[2].partition("\n\n")[0].split("\n")
     assert len(sure) > flows.MOST_LEADS == len(listed), listed
 
@@ -1345,7 +1362,7 @@ def test_a_large_change_leaves_room_to_ask(git_repo):
     repo.commit("after")
     with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
         asked = flows.question(report, change)
-    assert flows.estimate_tokens(asked.text) <= asked.limits.opens
+    assert asked.counts <= asked.limits.opens
     assert all(f"| def {name}_7(items):" in asked.text for name in "abcdef")
 
 

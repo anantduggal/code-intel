@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.review import backend, folder_tools, graph_tools
+from code_intel.review import backend, flows, folder_tools, graph_tools
 from code_intel.review.engine import review
 from code_intel.review.scratch import LOCK
 
@@ -272,6 +272,30 @@ def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp
         # no script runs, and both are refused in the same words; or they run, and what they say can be read here
         assert scripted == seven if _said_by(seven) is None else (_said_by(seven), _said_by(scripted)) == ("7", "1")
         assert len(said) == len(patches) and len(set(said)) == 1
+
+
+@needs_codex
+@pytest.mark.parametrize("by", ["function_call", "custom_tool_call"])
+def test_all_lines_that_the_graph_gives_reach_the_model(catcher, git_repo, by):
+    """codex cuts the middle out of a long answer of a tool, and out of what a script prints: 585 of these 1,600 lines arrived."""
+    repo = git_repo("long")
+    repo.write("long.py", "".join(f"line_{n} = '{'x' * 45}'\n" for n in range(1, 1601)))
+    repo.commit("a long file")
+    repo.write("new.py", "new = 1\n")
+    repo.commit("a new one")
+    report = review(repo.path, "HEAD~1..HEAD")
+    asked = json.dumps({"symbol": [f"long.py:{n}-{n + 199}" for n in range(1, 1601, 200)]})
+    tool = f"mcp__{graph_tools.SERVER}"
+    if by == "function_call":  # as a codex without scripts asks
+        ask = {"type": by, "id": "c", "call_id": "c", "name": "context", "namespace": tool, "arguments": asked}
+    else:
+        [first] = [line for line in flows.question(report, "").text.splitlines() if line.startswith("// @exec")]  # as the model is told
+        script = f"{first}\nconst said = await tools.{tool}__context({asked}); text(said.content[0].text);"
+        ask = {"type": by, "id": "c", "call_id": "c", "name": "exec", "input": script}
+    with graph_tools.GraphTools(report, repo.path, flows.OFFERED) as tools:
+        mcp = tools.overrides(tools.next_draw())
+        [said] = catcher.outputs(lambda prompt, model: backend._without_a_shell(prompt, model, timeout=lambda: 60, mcp=mcp), [ask])
+    assert len(set(re.findall(r"line_(\d+) =", said))) == 1600
 
 
 @needs_codex
