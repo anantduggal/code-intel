@@ -810,3 +810,54 @@ def test_a_field_and_a_type_with_its_arguments_are_looked_up_once_however_often_
     }
     assert max(Counter(fields).values()) == 1
     assert max(Counter(arguments).values()) == 1
+
+
+@pytest.mark.parametrize(
+    ("base", "code", "read"),
+    [
+        ("Omit<Shape, 'name'>", "x.area; x.side", {"Shape.area": 1.0, "Held.side": 1.0}),
+        (
+            "Omit<Shape, 'area'>",
+            "(x as any as Held & { area: 1 }).area; x.name",
+            {"Shape.name": 1.0},
+        ),  # what is left out is no use of the field
+        ("Pick<Shape, 'area'>", "x.area", {"Shape.area": 1.0}),
+        ("Partial<Shape>", "x.area", {"Shape.area": 1.0}),
+        ("Rest", "x.name", {"Shape.name": 1.0}),  # a name for such a type
+        ("Of<Shape>", "x.data; x.meta", {"Of.data": 1.0, "Of.meta": 1.0}),
+        ("Ordered<Shape>", "x.area; x.index", {"Shape.area": 1.0, "Ordered.index": 1.0}),
+        ("Shape", "x.area", {"Shape.area": 1.0}),
+        ("Of<Shape>, Shape", "x.meta; x.area", {"Of.meta": 1.0, "Shape.area": 1.0}),
+        ("Away<Shape>", "x.area; x.side", {"Held.side": 1.0}),  # of a package: what it has is not known
+    ],
+)
+def test_an_interface_has_the_fields_of_its_one_base(tmp_path: Path, base: str, code: str, read: dict[str, float]) -> None:
+    """Whatever is written behind ``extends``: a type with something left out, or with what stands for its parameters."""
+    types = f"""import type {{ Away }} from "away"
+export interface Shape {{ area: number; name: string }}
+export interface Of<T> {{ data: T; meta: string }}
+export type Ordered<T> = T & {{ index: string }}
+export type Rest = Omit<Shape, "area">
+export interface Held extends {base} {{ side: number }}
+export interface Below extends Held {{ below: number }}
+export type Joined = Held & {{ on: boolean }}
+"""
+    use = "import type { Below, Held, Joined } from './types'\n" + "".join(
+        f"export function f{n}(x: {of}) {{ {code} }}\n" for n, of in enumerate(("Held", "Below", "Joined"))
+    )
+    links = [e for e in build_graph(tmp_path, {"types.ts": types, "use.ts": use}).iter_edges() if e.type == EdgeType.READS]
+    for user in ("f0", "f1", "f2"):
+        assert {e.target_id.split(":")[1]: e.confidence for e in links if e.source_id == f"use.ts:{user}:Function"} == read, user
+
+
+def test_a_method_is_called_through_a_base_with_arguments(tmp_path: Path) -> None:
+    """Also where two declarations of the interface are one, and only the second names the base."""
+    types = "export interface Store<T> { get(): T }\nexport interface Till { side: number }\nexport interface Till extends Store<number> { open: 1 }\n"
+    use = "import type { Till } from './types'\nexport function f(x: Till) { return x.get() + x.side }\n"
+    links = {
+        (e.type, e.target_id.split(":")[1]): e.confidence
+        for e in build_graph(tmp_path, {"types.ts": types, "use.ts": use}).iter_edges()
+        if ":f:" in e.source_id
+    }
+    assert links[EdgeType.CALLS, "Store.get"] >= 0.7
+    assert links[EdgeType.READS, "Till.side"] == 1.0
