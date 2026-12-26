@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact`, `pr` and `review` no longer end with an error when you delete a Python function whose name a file sets on another module.** With
+  `rate` gone from `shop/tax.py` and still called, a line such as `other.rate = fake`, as tests write it, ended the command with "ValueError: not
+  enough values to unpack". Now the calls that break are named.
 - **A TypeScript function whose parameters only have other names is no change for who calls it.** `days(dateLeft, dateRight)` that becomes
   `days(laterDate, earlierDate)` told every caller "what this call gives for `dateLeft` goes to `laterDate` now". So did a name that stands in a
   type (`a is Row`, `keyof typeof row`), in a callback or in a tuple, and a type parameter more or less that this call does not meet (`<T>(x: T): T`
