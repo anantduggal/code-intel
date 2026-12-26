@@ -391,8 +391,7 @@ through the functions it calls, followed two or three calls down; and {broken} I
 report the issues: each break the walk found, and any other problem it did not reach.
 
 Report a problem only when all of these hold:
-1. This change introduced it, or made an existing problem reachable. A problem the code this change touches already \
-had is reported too, marked "new": false: it is listed apart, as a bug already there.
+1. This change introduced it, or made an existing problem reachable. {old}
 2. You can name what goes wrong and where: the input, caller or state that triggers it, and the wrong result (an \
 exception, a wrong value, lost data, a security hole). "This might affect other code" is not an issue: name the \
 affected code, or drop it.
@@ -498,9 +497,14 @@ class Asks(NamedTuple):
 
     walk: int | None  # changed functions at most; None: each of them
     fill: int  # issues at least
+    old: str  # which problems of before the change it is to tell
 
 
-OF_A_CHANGE = Asks(WALK_MAX, FILL_TO)
+OF_A_CHANGE = Asks(
+    WALK_MAX,
+    FILL_TO,
+    'A problem the code this change touches already had is reported too, marked "new": false: it is listed apart, as a bug already there.',
+)
 
 
 #: How the model must use code-intel, in every prompt that has it: read its flags and facts before judging, and rest any
@@ -528,14 +532,14 @@ def issues_prompt(
     in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it, unless *steps* is False (the
     graph tools' note says the same steps). *form*: how the answer is written (:data:`Form`); all but "copies" are without facts.
     *max_issues*: only who asks for a limit gets one; a model that is told one leaves out what does not fit, unsaid. *asks*: how much of the change it goes
-    through, and how many issues it is to find."""
+    through, how many issues it is to find, and which old ones."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     parts = _WITH[facts] | _FORMS[form] | (asked if design else _NO_DESIGN)
     parts |= {"severity_key": severity.KEY, "severity_ask": severity.ask(max_issues)}
     walk = "each of them" if asks.walk is None else f"at most {asks.walk}"
-    text = ISSUES.format(fill=min(asks.fill, max_issues or asks.fill), walk=walk, not_reported=NOT_REPORTED, **parts)
+    text = ISSUES.format(fill=min(asks.fill, max_issues or asks.fill), walk=walk, old=asks.old, not_reported=NOT_REPORTED, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text

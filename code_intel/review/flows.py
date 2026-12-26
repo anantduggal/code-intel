@@ -47,7 +47,7 @@ from code_intel.review.checks import Context, build_context, is_test_path, span
 from code_intel.review.code_view import in_the_change
 from code_intel.review.coverage import coverage
 from code_intel.review.graph_tools import ROOM, Clock, GraphTools
-from code_intel.review.issues import SAME_PLACE, Issue, as_one, as_said
+from code_intel.review.issues import OLDER, SAME_PLACE, Issue, _on_diff, as_one, as_said
 from code_intel.review.linemap import git_diff, parse_unified
 from code_intel.review.llm import NOT_REPORTED, _answer_object, as_json, cut_in, diff_text, in_parts, unread_in
 from code_intel.review.model import IN_A_REPORT, Report
@@ -55,7 +55,8 @@ from code_intel.review.price import Reply, Use, counted
 from code_intel.review.replies import closes_a_row, object_of, repaired
 from code_intel.review.resident import index_for
 from code_intel.review.scratch import scratch_folder, stop_waits
-from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, resolve_ref
+from code_intel.review.shares import is_nobodys
+from code_intel.review.snapshot import WORKTREE, Snapshot, SnapshotBuilder, resolve_ref
 from code_intel.review.start import MOST_LEADS, PLACES, Front, Lead, Start, front, start, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, patches, read_of
 from code_intel.review.ways import Place
@@ -75,8 +76,8 @@ LEAST = 6_000  # tokens for what the graph knows, also where the change is a few
 #: and codex does not say how many do; so all count as the dearer ones. One that is sent again in a later round costs a 25th of that, one of the answer four
 #: times as much. Where that is more, it may cost two thirds of what a model of the next class takes to read the same text alone, and that is 3.5 times what
 #: the first step took; but never more than a dollar. The steps after the first one get what is left. A large change that is read in parts
-#: (:mod:`code_intel.review.shares`) leaves them no less than the same one read in one question (:func:`left_by`), so it can cost more, by what its parts take
-#: beyond that one: an answer each, the words of the question and the hunks to compare. The largest change, with 540,000 characters (WITH_THE_DIFF) in six parts
+#: (:mod:`code_intel.review.shares`) leaves them what the same one read in one question would (:func:`left_by`), so it can cost more, by what its parts take
+#: beyond that one: an answer each, the words of the question, and the diff or the hunks to compare. The largest change, with 540,000 characters (WITH_THE_DIFF) in six parts
 #: (MOST_PARTS), costs about 1.20 dollars in the first step, where no answer is longer than ANSWER: 0.47 for that text, 0.13 for the words and hunks of the parts and
 #: 0.60 for the answers. With 0.56 for all that comes after it the review costs about 1.76 dollars.
 REVIEW, TIMES, NEVER_OVER = 160_000, 2 / 3 * 3.5, 400_000
@@ -121,11 +122,23 @@ def left_of(used: Iterable[Use], asked: Iterable[str], later: Sequence[tuple[Use
 
 
 def left_by(first: First, later: Sequence[tuple[Use, str]] = ()) -> Limits:
-    """What the *first* step leaves for what comes after it. One that read a large change in parts wrote an answer for each of them: that is no reason to look
-    less at the code around the change, so it leaves at least what one question with all of it would have left."""
+    """What the *first* step leaves for what comes after it. How many parts read a large change says nothing of how much there is to see around it, so it leaves what
+    one question with all of it would have left."""
     asked = first.asked
-    left = left_of(first.uses, asked.texts, later)
-    return left if asked.texts == asked.in_one else max(left, left_of([Use("")] * len(asked.in_one), asked.in_one, later))
+    is_of_all = asked.texts == asked.in_one or len(first.uses) < len(asked.texts)  # one answer that was given stands for all the parts
+    return left_of(first.uses if is_of_all else _undivided(first), asked.in_one, later)
+
+
+def _undivided(first: First) -> list[Use]:
+    """What one question with all of the change would have taken, by what its parts took: as many tokens for a character, and an answer as long as one of theirs.
+    An estimate says three times that of the answer, and so leaves twice the room."""
+    asked, said = first.asked, [use for use in first.uses if use.input is not None]
+    if not said:
+        return [Use("")] * len(asked.in_one)
+    of_a_part = sum(map(len, asked.texts)) / len(asked.texts)
+    cached, new = (sum(tokens) / len(said) for tokens in ([use.cached for use in said], [(use.input or 0) - use.cached for use in said]))
+    output = sum(use.output for use in said) // len(said)
+    return [Use("", int(cached + new * len(text) / of_a_part), int(cached), output=output) for text in asked.in_one]
 
 
 OFFERED = ("context", "callers", "search", "impact", graph_tools.FOUND)
@@ -193,7 +206,7 @@ line, in "dropped"; in doubt it stays. A point on a line that this change delete
 goes wrong now. Give that line in "points"; it can be in any file.
 
 Where one correction, alone, cures several of those points whole, they are one defect: name them in "same", one group for each such correction. A point that needs \
-another correction as well is in no group; in doubt make none.
+another correction as well is in no group; in doubt make none.{readers}
 
 {asks}
 
@@ -202,6 +215,10 @@ another correction as well is in no group; in doubt make none.
 letter>", "why": "<one sentence>"}}], "points": [{{"n": <the number of a point>, "at": "<file>:<line, outside of the changed files, or of a point on a deleted line>", "code": "<that line, \
 letter by letter>", "why": "<one sentence>"}}], "same": [{{"points": [<the numbers of the points that it cures>], "at": "<file>:<the line to correct>", \
 "code": "<that line, letter by letter>", "fix": "<the correction, in a few words>"}}], "withdrawn": ["<file>:<line of an issue that you handed in and that did not hold>"], {form}"""
+#: What it is told besides where several readers gave the points.
+READERS = """ Here the points come from {many} readers, each with other files of the change, and none knew what the others say. So one cause can stand among them \
+several times, once for each place where it shows. That is one defect, too, though the same correction has to be made at each of the places: name all of these points \
+in one group, with the first line to correct in "at"."""
 #: What a reader gets whose only task is what the one before left without an answer.
 ONCE_MORE = """\
 You review a pull request for the people who maintain this project, before it is merged. Another reader went through it with code-intel, which knows the \
@@ -284,9 +301,11 @@ def question(
     limits: Limits | None = None,
     links: Front | None = None,
     sure: Sequence[Issue] = (),
+    tools: Collection[str] = (),
+    readers: int = 1,
 ) -> Asked:
-    """What the reader with the graph is asked. *change*: the text of what is read of it. *points*: what the first reader found. *sure*: what the graph
-    itself is certain of, which the model checks."""
+    """What the reader with the graph is asked. *change*: the text of what is read of it. *points*: what the first reader found, or so many *readers*. *sure*: what
+    the graph itself is certain of, which the model checks. *tools*: the files that no person wrote."""
     ctx, limits, failed = report.context, limits or left_of([], []), list[str]()
     assert ctx is not None
     leads = [_lead(one) for one in sure[:MOST_LEADS]]
@@ -295,13 +314,19 @@ def question(
         f"{one_line(one.what, 600)}"
         for n, one in enumerate(points, 1)
     )
-    before = [_instructions(QUESTION, limits), MATERIAL, f"## The points of the first reader\n{found or '(none)'}", _listed(ctx, leads)]
+    before = [
+        _instructions(QUESTION, limits, readers),
+        MATERIAL,
+        f"## The points of the first reader\n{found or '(none)'}",
+        _listed(ctx, leads),
+    ]
     opens = limits.opens
     left = opens - estimate_tokens("".join(before))
-    code, tests = _without_tests(change)
+    written, unwritten = _by_people(change, tools)
+    code, tests = _without_tests(written)
     text = _fitting(code, max((left - LEAST) * 2 // 3, LEAST // 2))
     fence = fence_for(text)
-    before += [f"## The pull request{tests}\n{fence}diff\n{text}\n{fence}"]
+    before += [f"## The pull request{tests}{unwritten}\n{fence}diff\n{text}\n{fence}"]
     room = min(max(2 * LEAST, estimate_tokens(text)), max(opens - estimate_tokens("".join(before)), LEAST))
     say("what the change touches, by the graph")
     first = tried(failed, lambda: start(ctx, in_the_change(text), room, of=links, sure=leads), Start("", [], {}, leads=leads))
@@ -314,6 +339,17 @@ def question(
         nothing = "(this part could not be made: ask context, callers and search for what the change alters)"
     asked = "\n\n".join([*before, f"## What it alters and adds, by the graph\n{first.text or nothing}"]) + "\n"
     return Asked(on_one_line(ctx, asked), first, limits)
+
+
+def _by_people(change: str, tools: Collection[str]) -> tuple[str, str]:
+    """The *change* without the files that no person wrote, at any size, and half a sentence that names them; all of it, where there is nothing else."""
+    files = patches(change)
+    written = [patch for patch in files if not is_nobodys(patch.path, tools)]
+    if not written or len(written) == len(files):
+        return change, ""
+    nobodys = [patch.path for patch in files if patch not in written]
+    named = ", ".join(nobodys[:10]) + (f" and {len(nobodys) - 10} more" if nobodys[10:] else "")
+    return "".join(patch.text for patch in written), f", without what no person wrote: {named}"
 
 
 def _without_tests(change: str) -> tuple[str, str]:
@@ -381,8 +417,9 @@ def _listed(ctx: Context, leads: Sequence[Lead]) -> str:
     return "## LEADS\n" + ("\n".join(rows) or "(none)")
 
 
-def _instructions(text: str, limits: Limits) -> str:
+def _instructions(text: str, limits: Limits, readers: int = 1) -> str:
     parts = {
+        "readers": READERS.format(many=readers) if readers > 1 else "",
         "asks": _LEADS,
         "tools": _TOOLS.format(most=graph_tools.MOST_AT_ONCE, reads=int(limits.reads * (1 - FOR_WRITING)), turns=limits.turns),
         "leads": _LEADS_FORM.format(),
@@ -497,9 +534,12 @@ def _same(row: dict[str, Any]) -> tuple[str, str]:
     return f"{row.get('path')}:{row.get('line')}", str(row.get("what"))
 
 
-def in_order(issues: list[Issue]) -> list[Issue]:
-    """What the change brings before what was there, the worst first."""
-    return sorted(severity.worst_first(issues), key=lambda issue: issue.older)
+def in_order(issues: list[Issue], change: str = "") -> list[Issue]:
+    """What the change brings before what was there, the worst first; of what was there, that on the lines of the *change*, or right beside them, comes first."""
+    diff = parse_unified(change)
+    return sorted(
+        severity.worst_first(issues), key=lambda issue: (issue.older, not _on_diff(diff, issue.path, issue.line) if issue.older else False)
+    )
 
 
 def _rows_of(said: object, most: int, ctx: Context) -> Iterator[tuple[int, dict[str, Any], str, tuple[str, int, str]]]:
@@ -508,7 +548,7 @@ def _rows_of(said: object, most: int, ctx: Context) -> Iterator[tuple[int, dict[
     for row in said if isinstance(said, list) else ():
         n, why = (row.get("n"), one_line(str(row.get("why") or ""), 400)) if isinstance(row, dict) else (None, "")
         if type(n) is int and 1 <= n <= most and isinstance(row, dict):
-            yield n, row, why, _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx)
+            yield n, row, why, _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx.head)
 
 
 def _with_places(said: object, points: Sequence[Issue], ctx: Context, repo: Path, changed: Collection[str]) -> list[Issue]:
@@ -615,11 +655,28 @@ class _Around:
 
 def _dropped(said: object, points: Sequence[Issue], ctx: Context) -> dict[int, tuple[str, str]]:
     """The *points* that the second reader *said* do not hold, by their place in the list: the line that shows it, and why. Without a line that stands
-    there as the answer has it, a point stays; also by a line of a test, or by what a comment or the docs say."""
+    there as the answer has it, a point stays; also by what a comment or the docs say, or by a line of a test where the point is about something else."""
+
+    def shows(point: Issue, path: str, line: int) -> bool:
+        return on_purpose.is_code(ctx, path, line, of_a_test=on_purpose.is_test(ctx, point.path, None if point.side else point.line))
+
     rows = _rows_of(said, len(points), ctx)
     return {
-        n - 1: (f"{path}:{line}", why) for n, _row, why, (path, line, _code) in rows if path and why and on_purpose.is_code(ctx, path, line)
+        n - 1: (f"{path}:{line}", why) for n, _row, why, (path, line, _code) in rows if path and why and shows(points[n - 1], path, line)
     }
+
+
+def _were_there(said: object, points: Sequence[Issue], ctx: Context) -> list[Issue]:
+    """The *points* of the first reader. One that the second reader *said* does not hold, by a line as it was before the change, was there already."""
+    points = list(points)
+    for row in said if isinstance(said, list) else ():
+        if not isinstance(row, dict) or type(n := row.get("n")) is not int or not 1 <= n <= len(points):
+            continue
+        at, why = _OLD_LINE.subn(r":\1", str(row.get("at") or "")), one_line(str(row.get("why") or ""), 400)
+        path, line, _code = _that_line(at[0], str(row.get("code") or ""), ctx.base) if at[1] and why else ("", 0, "")
+        if path:
+            points[n - 1] = replace(points[n - 1], why=OLDER, also=[*points[n - 1].also, f"{why} ({path}:b{line})"])
+    return points
 
 
 def _of_one_cause(said: object, points: Sequence[Issue], ctx: Context, apart: Collection[int]) -> list[Issue]:
@@ -629,7 +686,7 @@ def _of_one_cause(said: object, points: Sequence[Issue], ctx: Context, apart: Co
     groups = list[tuple[set[int], bool]]()
     for row in said if isinstance(said, list) else ():
         if isinstance(row, dict) and isinstance(cures := row.get("points"), list):
-            path, _line, _code = _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx)
+            path, _line, _code = _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx.head)
             numbers, fix = {n - 1 for n in cures if type(n) is int}, row.get("fix")
             is_named = bool(path) and isinstance(fix, str) and bool(fix.strip())
             groups.append((numbers, is_named and all(type(n) is int for n in cures) and len(numbers) > 1))
@@ -743,7 +800,7 @@ def in_one_text(
     report: Report, repo: Path, model: str, one: First, links: Front | None, sure: Sequence[Issue], seconds: float, out: Path | None
 ) -> Flows:
     """One reader gets all of it: the change, what the program noticed, and the code around, with the tools of the graph beside it."""
-    asked = question(report, one.read.text, one.issues, left_by(one), links, sure)
+    asked = question(report, one.read.text, one.issues, left_by(one), links, sure, one.read.tools, len(one.asked.texts))
     second, failed = look(report, repo, asked, model, seconds=seconds, out=out), list[str]()
     said, ours = _answer_object(second.answer), len(asked.first.leads)
     own = _own(second.opened, said.get("opened"))
@@ -793,7 +850,8 @@ def _until_answered(
         if limits.opens < SHORT_QUESTION:
             break
         say(f"{len(left)} of {len(leads)} leads got no answer and are asked once more")
-        again, second.again = once_more(report, one.read.text, [lead for _, lead in left], issues(), limits), second.again + 1
+        change, _ = _by_people(one.read.text, one.read.tools)
+        again, second.again = once_more(report, change, [lead for _, lead in left], issues(), limits), second.again + 1
         try:
             more = look(report, repo, again, model, seconds=seconds, out=out / f"again{second.again}" if out is not None else None)
         except Exception as exc:  # noqa: BLE001 -- told: what the others found stands
@@ -882,18 +940,20 @@ def _on_deleted_lines(said: object, points: Sequence[Issue], ctx: Context) -> tu
     return points, asked
 
 
-def _that_line(at: str, code: str, ctx: Context) -> tuple[str, int, str]:
-    """The place that is meant by *at*, a file and a line, where this *code* stands there or a line or two beside it; else no path."""
+#: How a line of the old file is written, by the tools and by the first reader.
+_OLD_LINE = re.compile(r":b(\d{1,9})(?!\d)")
+
+
+def _that_line(at: str, code: str, side: Snapshot) -> tuple[str, int, str]:
+    """The place that is meant by *at*, a file and a line, where this *code* stands there on that *side*, or a line or two beside it; else no path."""
     path, _, number = at.strip("` ").rpartition(":")
-    if (
-        posixpath.normpath(path) not in ctx.head.files
-    ):  # in brackets, as the tools write a place; a folder of a project can begin with one, too
+    if posixpath.normpath(path) not in side.files:  # in brackets, as the tools write a place; a folder of a project can begin with one, too
         path, _, number = at.strip("`()[] ").rpartition(":")
     first, said = re.match(r"\d{1,9}(?!\d)", number), code.split("\n")[0]
     wanted = {" ".join(one.split()) for one in (said, _NUMBERED.sub("", said)) if re.search(r"\w", one)}
     if not path or first is None or not wanted:
         return "", 0, ""
-    path, lines = posixpath.normpath(path), ctx.head.lines(posixpath.normpath(path))
+    path, lines = posixpath.normpath(path), side.lines(posixpath.normpath(path))
     near = sorted(range(int(first[0]) - SAME_PLACE, int(first[0]) + SAME_PLACE + 1), key=lambda n: abs(n - int(first[0])))
     there = next((n for n in near if 0 < n <= len(lines) and " ".join(lines[n - 1].split()) in wanted), 0)
     return (path, there, lines[there - 1].strip()) if there else ("", 0, "")
@@ -1165,7 +1225,7 @@ def review(
                 report.tree = head_of(repo, WORKTREE, scratch)
             known.update(report=report, change=change, tools=_by_tools(repo, report, change), most=most_lines(repo))
             if change.strip() and not strict and not is_too_large(change, known["tools"], known["most"]):
-                first = pool.submit(read_alone, Read(change))
+                first = pool.submit(read_alone, Read(change, tools=known["tools"]))
 
         why, failed, links = "", list[str](), None
         try:
@@ -1287,7 +1347,8 @@ def questions(
         points = alone.issues([given], report, repo, model) if given is not None else []
         uses = [given.use] if given is not None else [Use(model)] * len(asked.texts)
         limits = left_by(First(read, asked, [], uses, points, [], []))
-        second = question(report, read.text, points, limits, links, tried([], lambda: certain(report.context), []))
+        sure = tried([], lambda: certain(report.context), [])
+        second = question(report, read.text, points, limits, links, sure, read.tools, len(asked.texts))
         return [*(asked.texts if given is None else []), second.text]
 
 
@@ -1329,6 +1390,7 @@ def _joined(
             for issue, row in zip(sure, found, strict=False)
             if row["holds"] is False
         ]
+        points = tried(failed, partial(_were_there, said.get("dropped"), points, ctx), points)
         points, asked = _on_deleted_lines(said.get("points"), _with_places(said.get("points"), points, ctx, repo, changed), ctx)
         out.asked = [points[n].to_dict() for n in asked if n not in gone]
         points = _of_one_cause(said.get("same"), points, ctx, {*gone, *asked})
@@ -1339,7 +1401,7 @@ def _joined(
     # what was wrong before the change stays as the first step said it: one of the second is a row of its own, also at the same place
     # and what the second one names beside a point, which it had before it, is another defect
     more_new = one_list(points, [issue for issue in more if not issue.older], beside=0)
-    out.issues = in_order([*more_new, *(issue for issue in more if issue.older)])
+    out.issues = in_order([*more_new, *(issue for issue in more if issue.older)], report.change if report is not None else "")
     out.unread, out.problems = one.read.unread | one.asked.whole.unread, one.problems
     ctx = report.context if report is not None else None
     change = report.change if report is not None else ""

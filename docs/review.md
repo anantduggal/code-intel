@@ -237,8 +237,9 @@ issues only.
 
   1. **The pull request alone.** The model gets what the author writes, the diff, and the changed files whole; nothing of code-intel is in this
      question. It is asked at once, while the graph is built. What it finds is in the review also when the graph cannot be built; the second step can leave a point out only by a line of the project that disproves it.
-     A large pull request, with more than 50,000 characters in its changed files, is read in parts side by side, at most six (`gpt-6.3-astra` reads it in one): each has files that belong together, whole and with
-     their diff, the hunks of other parts that they depend on, and the names of all else that changes. A part that gets no answer is not asked again: the review names its files and calls itself `incomplete`.
+     A large pull request, with more than 50,000 characters in its changed files, is read in parts side by side, at most six (`gpt-6.3-astra` reads it in one): each has files that belong together, whole, and the diff
+     of all files. Where that is longer than 40,000 characters, it has the diff of its own files, the hunks of other parts that they depend on, and the names of all else that changes. Of the old problems that your
+     change leaves as they are, a part names the two worst at most, and only serious ones. No part gets a lock file or what `.gitattributes` marks `linguist-generated`, and neither does the second step: they are named. A part that gets no answer is not asked again: the review names its files and calls itself `incomplete`.
   2. **The code around it.** A second question has the change, what the graph knows of it, the code of the places nearest to it, and the points of the
      first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at
      most eight rounds. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
@@ -247,8 +248,8 @@ issues only.
 
   The second step also names, for a point of the first one, the lines outside of your change that bring its harm about or show it. And it can drop a point
   that does not hold, by a line of code that shows it. code-intel checks that such a line is there, and that it is no test's; without one the point stays.
-  What was dropped stands in the notes, with that line. Where several points of the first step are one defect that one correction at one line cures, they are one issue,
-  with the words of each. The second step says so, and names that line; it is not guessed from the place.
+  What was dropped stands in the notes, with that line. Where several points of the first step are one defect that one correction at one line cures, or one cause that several parts met
+  in files of their own, they are one issue: the worst harm leads, with its grade, and the words of the others follow. The second step says so, and names that line; it is not guessed from the place.
 
   What you did on purpose is not told. When all points are found and graded, the model is asked once more: which of them does your pull request say
   itself, and in which words? That can be its description, or a comment, a docstring or a line of the docs that it adds; a test does not count, nor

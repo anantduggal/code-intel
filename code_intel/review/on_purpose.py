@@ -118,24 +118,24 @@ def meant(ctx: Context, answer: str, issues: Sequence[Issue], words: Sequence[Wo
     return {n: one for n, one in agreed.items() if one.at == "description" or not _stood_before(ctx, one.text)}
 
 
-def is_code(ctx: Context, path: str, line: int) -> bool:
-    """Whether the line is code that runs outside of the tests: only such a one can show that a point does not hold."""
-    return (
-        not _is_test(ctx, path, line) and dict(_lines_with_words(ctx, path, idle=True)).get(line, "") != ctx.head.line(path, line).strip()
-    )
+def is_code(ctx: Context, path: str, line: int, *, of_a_test: bool = False) -> bool:
+    """Whether the line is code that runs outside of the tests, or also *of a test*: only such a one can show that a point does not hold."""
+    return (of_a_test or not is_test(ctx, path, line)) and dict(_lines_with_words(ctx, path, idle=True)).get(line, "") != ctx.head.line(
+        path, line
+    ).strip()
 
 
 def _added_words(ctx: Context, path: str) -> Iterable[tuple[int, str]]:
     """The lines of a comment, a docstring or the docs that the change adds to the file, without what marks them as such; none of a test."""
     added = ctx.added_by_file[path]
-    if not added or _is_test(ctx, path):
+    if not added or is_test(ctx, path):
         return
     for line, text in _lines_with_words(ctx, path):
-        if line in added and (bare := _MARKS.sub("", text).strip()) and not _is_test(ctx, path, line):
+        if line in added and (bare := _MARKS.sub("", text).strip()) and not is_test(ctx, path, line):
             yield line, bare
 
 
-def _is_test(ctx: Context, path: str, line: int | None = None) -> bool:
+def is_test(ctx: Context, path: str, line: int | None = None) -> bool:
     """Whether a file is a test's; or the *line*, by the code around it, as in Rust. What stands in no definition belongs to the one below it."""
     if is_test_path(path) or is_test_place(path) or checks.is_test_path(path):
         return True

@@ -48,6 +48,7 @@ class Read:
     text: str
     lines: int = 0  # changed ones that somebody wrote
     unread: dict[str, str] = field(default_factory=dict)  # a file that is not in the text, or not all of it -> how much of it
+    tools: Collection[str] = ()  # the files that no person wrote
 
     def said(self) -> list[str]:
         """What stands at the top of the review."""
@@ -72,7 +73,7 @@ def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | Non
     written = [patch for patch in patches(change) if patch.path not in out]
     lines = sum(_lines(patch.text) for patch in written)
     if not _too_many(written, most):
-        return Read(change, lines)
+        return Read(change, lines, tools=tools)
     pieces = [piece for patch in written for piece in _smaller(patch, max(most // 4, 1))]
     hangs_on = _hangs_on(ctx, links) if ctx is not None and links is not None else {}
 
@@ -95,7 +96,9 @@ def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | Non
     held = {pieces[n].path for n in taken}
     said = {path: f"{many} changed lines{' of it' if path in held else ''}" for path, many in unread.items()}
     there = {patch.path for patch in patches(change)}
-    return Read("".join(pieces[n].text for n in sorted(taken)), lines, said | {path: why for path, why in out.items() if path in there})
+    return Read(
+        "".join(pieces[n].text for n in sorted(taken)), lines, said | {path: why for path, why in out.items() if path in there}, tools
+    )
 
 
 def _too_many(written: list[Patch], most: int) -> bool:

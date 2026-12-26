@@ -19,7 +19,20 @@ from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.issues import Issue, _once, as_said
 from code_intel.review.linemap import parse_unified
 from code_intel.review.llm import AT_ONCE, OF_A_CHANGE, Asks, _answer_rows, _ask, _issue_row, _readable, issues_prompt
-from code_intel.review.shares import IN_ALL, MOST_PARTS, ROOM, WITH_THE_DIFF, File, Piece, Share, Shared, numbered, shares
+from code_intel.review.shares import (
+    FOR_ALL,
+    IN_ALL,
+    MOST_PARTS,
+    ROOM,
+    WITH_THE_DIFF,
+    File,
+    Piece,
+    Share,
+    Shared,
+    is_nobodys,
+    numbered,
+    shares,
+)
 from code_intel.review.whole import Whole, patches, room, split, written_by_tools
 
 if TYPE_CHECKING:
@@ -27,8 +40,14 @@ if TYPE_CHECKING:
 
 
 #: What a part is asked for. It has few functions, so it goes through each of them; and what would fill the list of a whole change is, from each of six parts, a
-#: list of guesses.
-A_PART = Asks(walk=None, fill=2)
+#: list of guesses. Its files stand there whole, with every old problem in them: six parts told 55 of these for 8 new ones.
+A_PART = Asks(
+    walk=None,
+    fill=2,
+    old='An old problem in the lines that this change alters, or that it makes worse, is reported too, marked "new": false. Of the old ones that it leaves as they '
+    "are, report at most two, the worst, marked the same, and only serious ones: data that is lost or wrong without a word, a secret or money at risk, a crash in an "
+    "ordinary use. A smaller one of these is not written at all, however sure you are of it.",
+)
 
 
 @dataclass
@@ -41,7 +60,8 @@ class Questions:
 
 def questions(repo: Path, report: Report, change: str, says: str, model: str) -> Questions:
     """*change*: the text of the diff. *says*: what its author writes about it. The changed files stand below the diff, the shortest first, as many as
-    there is room for. Where they are more than one reader goes through well, each part has the diff and the text of its own files; CODEX_MODEL gets one question."""
+    there is room for. Where they are more than one reader goes through well, each part has the text of its own files, and the diff of all of them where that is not
+    long; CODEX_MODEL gets one question."""
     whole, lines_of = split(repo, report.head_sha, change, room(model)), cited.sides(report, repo)
     out = Questions([], Whole(unread=whole.unread))
     texts = max(len(whole.parts), 1)  # a change that no question holds is several already: they share the number of parts and the room
@@ -51,7 +71,10 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str) ->
         lines = {path: found for path in paths if path not in tools and _is_text(found := lines_of("head", path))}
         files, shown = {path: numbered(found) for path, found in lines.items()}, dict[str, str]()
         left = room(model) - len(diff)
-        in_all = max(min(IN_ALL // texts, WITH_THE_DIFF // texts - len(diff)), left)  # no less than one question has
+        by_people = "".join(patch.text for patch in patches(diff) if not is_nobodys(patch.path, tools))
+        is_for_all = len(by_people) <= FOR_ALL
+        diffs = len(by_people) * (MOST_PARTS // texts if is_for_all else 1)
+        in_all = max(min(IN_ALL // texts, WITH_THE_DIFF // texts - diffs), left)  # no less than one question has
         for path, code in sorted(files.items(), key=lambda one: len(one[1])):
             if len(code) <= left:
                 left -= len(code)
@@ -79,9 +102,13 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str) ->
             out.whole.lines |= {(len(out.texts), path): _lines(pieces) for path, pieces in changed.items() if pieces[0].of}
             out.shown |= {piece.path for piece in part.pieces if piece.code and not piece.of}
             own = "".join(piece.diff for piece in part.pieces)
-            said = [_asks(says, A_PART), f"## The diff\n{own}", *([others] if others else []), ""]
+            said = [_asks(says, A_PART), f"## The diff\n{by_people if is_for_all else own}", *([others] if others else []), ""]
             code = "".join(_shown(_which(piece), piece.code) for piece in part.pieces if piece.code)
-            around = [_to_compare(part), _what_else(shared, n, paths), _yours(part, len(parts))]
+            around = [
+                "" if is_for_all else _to_compare(part),
+                _what_else(shared, n, paths, is_for_all),
+                _yours(part, len(parts), is_for_all),
+            ]
             text = "\n".join(said) + code + "".join(f"\n{one}\n" for one in around if one)
             _add(out, text, own, list(changed), others)
     return out
@@ -113,11 +140,11 @@ def _to_compare(part: Share) -> str:
     return "\n".join(["## From other files of this change", why, *rows]).rstrip("\n") if rows else ""
 
 
-def _what_else(shared: Shared, n: int, paths: Sequence[str]) -> str:
-    """The names of all that part *n* does not have: the files of the others with their changed functions, those that no person wrote, and what stays as it was of a
-    file that is cut."""
+def _what_else(shared: Shared, n: int, paths: Sequence[str], is_for_all: bool) -> str:
+    """The names of all that part *n* does not have: the files of the others with their changed functions, where it has not the diff *for all*, those that no person
+    wrote, and what stays as it was of a file that is cut."""
     others = [piece for k, part in enumerate(shared.parts) if k != n for piece in part.pieces]
-    rows = [f"- {_named(piece)}" for piece in others if piece.diff]
+    rows = [f"- {_named(piece)}" for piece in others if piece.diff and not is_for_all]
     rows += [f"- {path} (no person wrote it)" for path in paths if not any(p.path == path for part in shared.parts for p in part.pieces)]
     still = sorted((piece for piece in [*others, *shared.unchanged] if not piece.diff), key=lambda piece: (piece.path, piece.first))
     rows += [f"- {path}, lines {_lines(list(p))}: not changed" for path, p in groupby(still, key=lambda piece: piece.path)]
@@ -142,7 +169,7 @@ def _named(piece: Piece) -> str:
     return f"{_where(piece)}: {', '.join(piece.functions)}" if piece.functions else _where(piece)
 
 
-def _yours(part: Share, many: int) -> str:
+def _yours(part: Share, many: int, is_for_all: bool) -> str:
     """What a part is asked to do, behind all that it is to read."""
     whole = [piece.path for piece in part.pieces if piece.code and not piece.of]
     cut = [_where(piece) + ("" if piece.diff else " (not changed)") for piece in part.pieces if piece.code and piece.of]
@@ -154,11 +181,17 @@ def _yours(part: Share, many: int) -> str:
     ]
     mine = "; ".join(f"{what}: {', '.join(paths)}" for what, paths in has if paths)
     functions = [_named(piece) for piece in part.pieces if piece.functions]
+    each, rest = "some of its files", "What the others have is named so that you know what else changed"
+    if is_for_all:
+        each, rest = (
+            "the whole diff above and at some of its files",
+            "The diff of the other files is there so that you know what else changed",
+        )
     return (
-        f"## Your part\n{many} readers look at this change at the same time, each at some of its files. Yours are {mine}. "
+        f"## Your part\n{many} readers look at this change at the same time, each at {each}. Yours are {mine}. "
         + (f"The changed functions in them: {'; '.join(functions)}. " if functions else "")
-        + "Walk the changed functions of THESE files, each of them, and report the problems whose cause or whose harm lies in them. One cause that shows at several places is one point: name the places in its sentence. What the others have is "
-        "named so that you know what else changed; what lies in those files alone is for the other readers. Answer with the one JSON object."
+        + "Walk the changed functions of THESE files, each of them, and report the problems whose cause or whose harm lies in them. One cause that shows at several places is one point: name the places in its sentence. "
+        f"{rest}; what lies in those files alone is for the other readers. Answer with the one JSON object."
     )
 
 

@@ -1,4 +1,5 @@
-"""A large pull request is read in parts, side by side: each has its own files whole and their diff, and the names of all the rest. The model is a stand-in."""
+"""A large pull request is read in parts, side by side: each has its own files whole, the diff of all of them or, where that is long, of its own, and the names of
+all the rest. The model is a stand-in."""
 
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ FILES = {
     "uv.lock": "one\n",
 }
 ONE_POINT = "One cause that shows at several places is one point: name the places in its sentence."
+SMALL_OLD_ONES = "A smaller one of these is not written at all"
 FILLER = "".join(f"# what stands here is only long, line {n}\n" for n in range(12))
 
 
@@ -70,14 +72,34 @@ def test_a_change_that_one_reader_goes_through_is_asked_about_as_before(shop):
     diff = "".join(sorted(rows, key=lambda row: "a/uv.lock" in row))  # what no person wrote stands last
     assert text == f"{prompt}\n\n## What the author says\nOne more.\n\n## The diff\n{diff}\n{code}" and asked.in_one == asked.texts
     assert "the riskiest first, at most 8:" in prompt and prompt.count("fewer than 5") == 2 and "until you have 5," in prompt
+    assert "made an existing problem reachable. A problem the code this change touches already had is reported too, marked " in prompt
+    assert SMALL_OLD_ONES not in prompt
 
 
 def _numbered(repo, path: str) -> str:
     return "\n".join(f"{n} | {line}" for n, line in enumerate((repo.path / path).read_text().split("\n")[:-1], 1))
 
 
-def test_each_part_has_the_diff_and_the_text_of_its_own_files_and_the_names_of_the_rest(shop, monkeypatch):
+def test_each_part_reads_all_that_people_changed_where_that_is_short_and_only_its_own_files_whole(shop, monkeypatch):
+    """What one file says and another one no longer does is seen by a reader who has both, and by each of them."""
     monkeypatch.setattr(alone, "ROOM", 1_400)
+    change = diff_text(shop.path, "HEAD~1", "HEAD")
+    by_people = "".join(row for row in re.split(r"(?m)^(?=diff --git )", change) if row and "a/uv.lock" not in row)
+    monkeypatch.setattr(alone, "FOR_ALL", len(by_people))
+    asked, _report, _change = _asked(shop)
+    assert len(asked.texts) == 2
+    for text, own in zip(asked.texts, asked.whole.paths, strict=True):
+        assert f"\n## The diff\n{by_people}\n" in text and "+two" not in text and "- uv.lock (no person wrote it)\n" in text
+        assert set(re.findall(r"\n## (\S+), whole, after the change\n", text)) == {*own} & asked.shown
+        assert "2 readers look at this change at the same time, each at the whole diff above and at some of its files." in text
+        assert "\n## From other files of this change\n" not in text
+    monkeypatch.setattr(alone, "FOR_ALL", len(by_people) - 1)
+    assert not any(by_people in text for text in _asked(shop)[0].texts)
+
+
+def test_of_a_long_diff_each_part_has_that_of_its_own_files_and_the_names_of_the_rest(shop, monkeypatch):
+    monkeypatch.setattr(alone, "ROOM", 1_400)
+    monkeypatch.setattr(alone, "FOR_ALL", 0)
     asked, _report, change = _asked(shop)
     assert len(asked.texts) == 2
     owned = [path for paths in asked.whole.paths for path in paths]
@@ -93,6 +115,7 @@ def test_each_part_has_the_diff_and_the_text_of_its_own_files_and_the_names_of_t
     for text in asked.texts:
         assert "- uv.lock (no person wrote it)\n" in text and "+two" not in text
         assert "the riskiest first, each of them:" in text and "at most 8" not in text and text.count("fewer than 2") == 2
+        assert "report at most two, the worst, marked the same, and only serious ones: " in text and SMALL_OLD_ONES in text
         yours = text.rpartition("\n## Your part\n")[2]
         assert "2 readers look at this change at the same time" in yours and ONE_POINT in yours
     assert "+two" in asked.in_one[0] and ONE_POINT not in asked.in_one[0]
@@ -117,6 +140,7 @@ def test_the_changed_functions_are_named_each_in_one_part(shop, monkeypatch):
 def test_a_hunk_of_another_part_that_belongs_to_this_one_stands_there_to_compare(shop, monkeypatch):
     """The two have no room together, so who shows the price sees what became of it, and who says it sees who asks."""
     monkeypatch.setattr(alone, "ROOM", 800)
+    monkeypatch.setattr(alone, "FOR_ALL", 0)
     monkeypatch.setattr(share_out, "TO_COMPARE", 2)
     asked, _report, _change = _asked(shop)
     head = "\n## From other files of this change\n"
@@ -310,6 +334,7 @@ def _long(git_repo, *altered: int):
 
 def test_what_of_a_cut_file_nobody_read_is_told_by_its_lines(git_repo, monkeypatch):
     repo = _long(git_repo, 1, 59)
+    monkeypatch.setattr(alone, "FOR_ALL", 0)
     monkeypatch.setattr(alone, "ROOM", 1_500)
     asked, _report, _change = _asked(repo)
     first, last = asked.texts  # and the lines between them, which are as they were, open no part
@@ -373,11 +398,15 @@ def test_all_the_changed_code_stands_whole_or_cut_where_one_question_had_no_room
     code = {path for path in FILES if path.endswith(".py") and not path.startswith("tests/")}
     says = len(diff_text(shop.path, "HEAD~1", "HEAD"))
     monkeypatch.setattr(alone, "ROOM", 1_400)
+    monkeypatch.setattr(alone, "FOR_ALL", 0)
     monkeypatch.setattr(alone, "room", lambda _model: says + 1_000)
     asked, _report, _change = _asked(shop)
     assert code <= asked.shown and sum(f"\n## {path}, whole" in asked.in_one[0] for path in code) == 1
     monkeypatch.setattr(alone, "WITH_THE_DIFF", says + 1_300)  # the diff takes its part of the room, and what one question has is the least
     assert len(code & _asked(shop)[0].shown) == 2
+    monkeypatch.setattr(alone, "FOR_ALL", says)  # each part has it: then it counts as often as there can be parts
+    assert len(code & _asked(shop)[0].shown) == 1
+    monkeypatch.setattr(alone, "FOR_ALL", 0)
     monkeypatch.setattr(alone, "WITH_THE_DIFF", 0)
     assert len(code & _asked(shop)[0].shown) == 1
 
@@ -447,21 +476,67 @@ def test_the_same_fault_of_two_parts_is_one_and_two_faults_two_lines_apart_are_t
     assert sorted(found) == [(3, "The tax is new."), (5, "Nobody pays."), (5, "The price is wrong.")]
 
 
-@pytest.mark.parametrize(
-    "use", [Use("m"), Use("m", 9_000, output=400), Use("m", 30_000, output=9_000), Use("m", 90_000, 8_000, output=9_000)]
-)
-def test_parts_leave_the_second_step_what_one_question_would_have_left_it(shop, monkeypatch, use):
-    def left(asked: alone.Questions, uses: list[Use]) -> flows.Limits:
-        return flows.left_by(flows.First(Read(""), asked, [], uses, [], [], []))
+def _left(asked: alone.Questions, uses: list[Use]) -> flows.Limits:
+    return flows.left_by(flows.First(Read(""), asked, [], uses, [], [], []))
 
-    whole = left(_asked(shop)[0], [Use("m")])
+
+@pytest.mark.parametrize("answer", [600, 3_000, 9_000])
+@pytest.mark.parametrize("size", [120_000, 360_000])
+def test_parts_leave_the_second_step_what_one_question_really_leaves_it(size, answer):
+    """The service counted some 26 tokens for a hundred characters, and answers of 3,000 tokens; an estimate has 10,000, and left twice the room."""
+    text = "x" * size
+    of_all = Use("m", 8_704 + size * 26 // 100, 8_704, output=answer)
+    whole = _left(alone.Questions([text], in_one=[text]), [of_all])
+    parts = alone.Questions([text[: size // 6 + 6_000]] * 6, in_one=[text])  # each has some text that the others have, too
+    use = Use("m", 8_704 + len(parts.texts[0]) * 26 // 100, 8_704, output=answer)
+    assert all(abs(one - other) < 20 for one, other in zip(_left(parts, [use] * 6), whole, strict=True))
+    assert _left(parts, [use] * 5 + [Use("m")]) == _left(parts, [use] * 6)  # one that ended without an answer says nothing of the others
+    assert _left(parts, [of_all]) == whole  # the answer to the one question was given, and nobody asked the parts
+
+
+def test_where_the_service_does_not_say_what_it_took_the_parts_leave_what_one_question_would(shop, monkeypatch):
+    whole = _left(_asked(shop)[0], [Use("m")])
     monkeypatch.setattr(alone, "ROOM", 800)
     asked, _report, _change = _asked(shop)
-    assert len(asked.texts) == 4 and asked.in_one != asked.texts
-    assert left(asked, [use] * len(asked.texts)) >= whole
-    text = "x" * 200_000  # as one that costs more than the smallest review
-    large = alone.Questions([text[:40_000]] * 6, in_one=[text])
-    assert left(large, [use] * 6) >= left(alone.Questions([text], in_one=[text]), [Use("m")])
+    assert len(asked.texts) == 4 and asked.in_one != asked.texts and _left(asked, [Use("m")] * 4) == whole
+
+
+def test_the_second_step_gets_nothing_that_no_person_wrote_at_any_size(shop, monkeypatch):
+    shop.write(".gitattributes", "web/mail.py linguist-generated\n")
+    shop.commit("mail is generated")
+    shop.write("web/mail.py", MAIL.replace("return ", "return 2 + "))
+    shop.write("uv.lock", "three\n")
+    shop.write("core/price.py", PRICE.replace("TAX = 2", "TAX = 7"))
+    shop.commit("a new tax")
+    text = flows.questions(shop.path, "HEAD~1", "HEAD", "gpt-6.2-sol")[-1]
+    assert "+TAX = 7\n" in text and "+three" not in text and "+    return 2 + person.mail" not in text
+    assert "\n## The pull request, without what no person wrote: uv.lock, web/mail.py\n" in text
+    shop.write("uv.lock", "four\n")
+    shop.commit("only the lock file")  # then it is the change
+    text = flows.questions(shop.path, "HEAD~1", "HEAD", "gpt-6.2-sol")[-1]
+    assert "+four\n" in text and "without what no person wrote" not in text
+
+
+def test_one_cause_that_several_parts_name_at_their_own_files_is_one_issue_with_the_worst_harm_first(shop, monkeypatch):
+    assert "each with other files of the change" not in flows.questions(shop.path, "HEAD~1", "HEAD", "gpt-6.2-sol")[-1]
+    monkeypatch.setattr(alone, "ROOM", 800)
+    asked, second = _asked(shop)[0], list[str]()
+    says = {"core/price.py": ("medium", "The price is one too much."), "core/stock.py": ("high", "The shelf is sold twice.")}
+
+    def ask(prompt: str, _model: str, **_how: object) -> str:
+        if prompt in asked.texts:
+            own = asked.whole.paths[asked.texts.index(prompt)]
+            rows = [{"path": path, "line": 5, "what": what, "severity": how} for path, (how, what) in says.items() if path in own]
+            return json.dumps({"issues": rows})
+        second.append(prompt)
+        cured = {"points": [1, 2], "at": "core/stock.py:2", "code": "return 1 + shelf.count", "fix": "Take the 1 away, in both."}
+        return json.dumps({"same": [cured], "issues": [], "answers": []})
+
+    monkeypatch.setattr(flows, "_without_a_shell", ask)
+    [found] = flows.review(shop.path, "HEAD~1", "HEAD", "gpt-6.2-sol", says="One more.").issues
+    assert (found.severity, found.path, found.what) == ("high", "core/stock.py", "The shelf is sold twice.")
+    assert [text.partition(" (core/price.py:5")[0] for text in found.also] == ["The price is one too much."]
+    assert "Here the points come from 4 readers, each with other files of the change" in second[0]
 
 
 def test_a_review_in_parts_shows_what_all_of_them_found_and_is_incomplete_where_one_was_not_read(shop, monkeypatch):
@@ -472,7 +547,7 @@ def test_a_review_in_parts_shows_what_all_of_them_found_and_is_incomplete_where_
         seen.append(prompt)
         if prompt not in asked.texts:
             return '{"issues": [], "answers": []}'
-        if "diff --git a/web/page.py" not in prompt:
+        if "web/page.py" not in asked.whole.paths[asked.texts.index(prompt)]:
             raise TimeoutError("no answer")
         return json.dumps({"issues": [{"path": "web/page.py", "line": 5, "what": "The page shows too much.", "severity": "high"}]})
 

@@ -1,7 +1,7 @@
 """A large pull request for several first readers: what each of them gets of it.
 
 A model names hardly more problems in a long question than in a short one. So a change with more than :data:`ROOM` characters of code is read in parts, side by
-side, and each reader has the diff and the text of its own files alone. What belongs together stands in one part:
+side, and each reader has the text of its own files alone. What belongs together stands in one part:
 
 - **By names.** A function, a class, a method or a constant that one file defines and another one uses links the two, the rarer the name, the more. The two parts
   with the strongest link become one while they fit, then those with files of one folder, then the smallest.
@@ -11,7 +11,9 @@ side, and each reader has the diff and the text of its own files alone. What bel
 - **At most** :data:`MOST_PARTS`: where there would be more, each part gets more room.
 - **Whole**, in all parts together, stand up to :data:`IN_ALL` characters: code before tests and prose, the files with the most altered lines first.
 - **What no person wrote** belongs to nobody.
-- **To compare.** The hunks of other parts that change what this one uses, or that use what this one changes, stand there as well, as far as there is room.
+- **The whole diff** of what persons wrote stands in each part where it has at most :data:`FOR_ALL` characters: what goes wrong between two files is seen by whoever
+  has both, and by several. A longer one is shared out like the files.
+- **To compare.** Where it is shared out, the hunks of other parts that change what this one uses, or that use what this one changes, stand there as well, as far as there is room.
 
 Nothing here needs the graph, which is built at the same time: the files are read by a parser of their own (:func:`pipeline.languages.grammars.syntax_tree`)."""
 
@@ -43,6 +45,7 @@ ROOM = 50_000
 MOST_PARTS = 6
 #: Characters of text in all the parts together, and of that text and the diff together, which is what the money allows (:data:`code_intel.review.flows.REVIEW`).
 IN_ALL, WITH_THE_DIFF = 350_000, 540_000
+FOR_ALL = 40_000  # characters of a diff that each part has whole
 TO_COMPARE = 5  # one part in how many of that is, at most, for the hunks of others
 _PROSE = re.compile(r"\.(?:mdx?|rst|txt|adoc)$", re.I)
 _HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)")
@@ -121,7 +124,7 @@ def shares(
 ) -> Shared:
     """At most so many parts, in the order of *files*; none where no code is changed. *tools*: the files that no person wrote. Each altered line of every other
     file is in one part. *in_all*: how many characters of their text stand in all the parts together; what has no room is there by its diff."""
-    written = [(file, _both(file)) for file in files if not _is_nobodys(file.path, tools)]
+    written = [(file, _both(file)) for file in files if not is_nobodys(file.path, tools)]
     to_compare = room // TO_COMPARE
     while len((shared := _shared(written, room, in_all, to_compare)).parts) > most:
         room += max(room // 10, 1)
@@ -179,8 +182,8 @@ def _with_room(pieces: Sequence[Piece], in_all: int | None) -> list[Piece]:
     return out
 
 
-def _is_nobodys(path: str, tools: Collection[str]) -> bool:
-    """Lock files, data and pictures. A folder ``docs`` says nothing of who wrote the code in it."""
+def is_nobodys(path: str, tools: Collection[str]) -> bool:
+    """What no person wrote: *tools*, lock files, data and pictures. A folder ``docs`` says nothing of who wrote the code in it."""
     return path in tools or (NO_SETTINGS.search(PurePosixPath(path).name) is not None and _PROSE.search(path) is None)
 
 
