@@ -1652,7 +1652,11 @@ def test_an_integration_test_can_import_a_file_already_in_the_library(roots_buil
 
 
 def test_a_macro_body_is_read_as_code() -> None:
-    assert _transcriber(b"$crate::log($x); $( v.push($e); )* $($a),+") == b"crate::log(__ci_x);   v.push(__ci_e);    __ci_a "
+    rule = b"{$crate::log($x); $( v.push($e); )* $($a),+}"
+    read = _transcriber(rule, 1, len(rule) - 1)
+    assert read.text == b"fn __ci_m(){crate::log(__ci_x);   v.push(__ci_e);    __ci_a }"
+    for word in (b"log", b"push"):
+        assert read.stands_at(read.text.index(word)) == rule.index(word)
 
 
 def test_heritage_types_and_methods_to_their_traits(built) -> None:

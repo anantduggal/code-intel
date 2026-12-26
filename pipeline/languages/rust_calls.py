@@ -669,9 +669,9 @@ class CallTracer:
         self.query = Query(plugin._grammar.language, _QUERY)
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
-        self.seen: dict[tuple[str, str, int], Edge] = {}
+        self.seen: dict[tuple[str, str, tuple[int, int]], Edge] = {}
         self.asker: tuple[Crate | None, str, tuple[str, ...]] = (None, "", ())  # what is read: the crate whose test it is, its package, its `cfg`s
-        self.places: dict[tuple[str, int, int], set[str]] | None = None  # while a function is read under each `cfg`: a call's place -> where it leads
+        self.places: dict[tuple[str, tuple[int, int]], set[str]] | None = None  # while a function is read under each `cfg`: a call's place -> where it leads
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
             if item.kind == "macro":
@@ -759,10 +759,11 @@ class CallTracer:
             self.walk(tree.root_node, src, 0, spans, None, units)
             self._under_other_cfgs(units, src, spans)
             for at, macro in {call.at: call.macro for call in rf.in_calls}.items():
-                self._macro_edge(macro, at, src.count(b"\n", 0, at) + 1, self._of_the_file(*self.st.item_macros[path, at][:2]))
+                name = at + len(macro) - len(macro.rpartition("::")[2])
+                self._macro_edge(macro, self._place_of(name, src), self._of_the_file(*self.st.item_macros[path, at][:2]))
             for use in self.st.macro_attributes.get(path, ()):
                 if use.path.rsplit("::", 1)[-1] in self.attribute_macros:
-                    self._attribute_edge(use)
+                    self._attribute_edge(use, src)
         self._ask_as((None, "", ()))
         self._link_body_types()
         self._link_body_constants()
@@ -779,9 +780,9 @@ class CallTracer:
                 self._begin(node, spans)
                 self.walk(node, src, 0, spans, None)
                 self.res.with_other_choices(met, lambda node=node: self.walk(node, src, 0, spans, None))
-                for (caller_id, line, _start), targets in self.places.items():
+                for (caller_id, at), targets in self.places.items():
                     for target in targets if len(targets) > 1 else ():
-                        edge = self.seen[caller_id, target, line]
+                        edge = self.seen[caller_id, target, at]
                         edge.metadata = {**(edge.metadata or {}), "cfg_twin": True}
         self.places = None
 
@@ -1057,7 +1058,7 @@ class CallTracer:
             return
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
-            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra, node.start_byte)
+            self.edge(frame.caller, callee, tier, self._place(_callee_name(node), src), extra)
         elif callee is None or callee.kind in CONSTANTS:
             fn = _callee_of(node)
             last = fn if fn is None or fn.type == "identifier" else fn.child_by_field_name("name")
@@ -1155,7 +1156,7 @@ class CallTracer:
         """A macro call: an edge to the macro, then the calls in its arguments, re-parsed as a body."""
         mac = node.child_by_field_name("macro")
         if mac is not None:
-            self._macro_edge(_t(mac, src), mac.start_byte, line0 + node.start_point[0] + 1, frame)
+            self._macro_edge(_t(mac, src), self._place(mac.child_by_field_name("name") or mac, src), frame)
         tt = next((c for c in node.named_children if c.type == "token_tree"), None)
         if tt is None or tt.end_byte - tt.start_byte < 4:
             return
@@ -1374,13 +1375,15 @@ class CallTracer:
                 return True
         return False
 
-    def _place(self, name, src: bytes, line0: int) -> tuple[int, int]:
+    def _place(self, name, src: bytes) -> tuple[int, int]:
         """The line of the file where ``name`` stands, and its column there, in characters from 0."""
-        return self._place_of(name.start_byte, line0 + name.start_point[0], src)
+        return self._place_of(name.start_byte, src)
 
-    def _place_of(self, at: int, row: int, src: bytes) -> tuple[int, int]:
-        """The same of the byte ``at`` of a text that is read, in the row ``row`` of the file."""
-        line, column = self.columns.at(row, self._byte_in_the_file(at, src) - self.line_starts[row])
+    def _place_of(self, at: int, src: bytes) -> tuple[int, int]:
+        """The same of the byte ``at`` of a text that is read."""
+        byte = self._byte_in_the_file(at, src)
+        row = bisect_right(self.line_starts, byte) - 1
+        line, column = self.columns.at(row, byte - self.line_starts[row])
         return line, column
 
     @staticmethod
@@ -1389,13 +1392,13 @@ class CallTracer:
         uses: list[Use] = []
         return Frame(file_id, None, module, Scope(module, uses=uses), uses, end, None)
 
-    def _macro_edge(self, macro: str, at: int, line: int, frame: Frame) -> None:
+    def _macro_edge(self, macro: str, at: tuple[int, int], frame: Frame) -> None:
         target = self.resolve_macro(macro, frame)
         if target is not None and target.node_id:
             by_place = (frame.caller, frame.passed, *map(id, frame.uses)) if frame.uses or frame.scope.locals else ()
             self.macro_users[target.node_id].setdefault((id(frame.module), *by_place), frame.as_here())
             in_a_body, self.ref_only = self.ref_only, self.ref_only and not target.is_macro  # a macro whose rule calls one is its user
-            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True}, at)
+            self.edge(frame.caller, target, self.tier(frame, target), at, {"macro": True})
             self.ref_only = in_a_body
 
     def _names_of_attribute_macros(self) -> set[str]:
@@ -1405,7 +1408,7 @@ class CallTracer:
             names |= more
         return names
 
-    def _attribute_edge(self, use: MacroAttribute) -> None:
+    def _attribute_edge(self, use: MacroAttribute, src: bytes) -> None:
         """`#[traced]` and `#[derive(Show)]`: the item that they stand on uses the macro, of an `impl` its type."""
         segs = tuple(use.path.removeprefix("::").split("::"))
         target = _macro_of(self.res.resolve(use.module, ("", *segs) if use.path.startswith("::") else segs, macro="#"))
@@ -1416,7 +1419,7 @@ class CallTracer:
             of = self.res.resolve(use.module, use.on, ns="type") if use.on else None
             user = of[1].node_id if of is not None and of[0] == "item" else ""
         file_id = f"{self.path}:{self.path.rsplit('/', 1)[-1]}:File"
-        self.edge(user or file_id, target, "import_resolved", use.line, {"macro": True}, use.at)
+        self.edge(user or file_id, target, "import_resolved", self._place_of(use.at, src), {"macro": True})
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -1468,7 +1471,7 @@ class CallTracer:
                     [item, *by_a_bound.beside], MAY_RUN if by_a_bound.likely or by_a_bound.beside else 1.0)
                 if node.type == "scoped_identifier" and self._has_it_itself(item, node, src, frame) in ("likely", "unread"):
                     sure = MAY_RUN
-                at = self._place(*written)
+                at = self._place(*written[:2])
                 for target in (target for one in fit for target in self._alike(one)):
                     places = self.handed[frame.caller, target.node_id]
                     places[at] = max(min(sure, handed), places.get(at, 0.0))
@@ -1531,7 +1534,7 @@ class CallTracer:
                 return False  # an argument's name in a macro: `info!(LEN = 1)`
         lent = place.parent
         is_lent = lent.type == "reference_expression" and any(c.type == "mutable_specifier" for c in lent.children)
-        at = self._place(*written)
+        at = self._place(*written[:2])
         may_change = all(item.kind == "static" for item, _ in found)  # `LIST[0] = 1` of a constant sets a value made of it
         for target, is_it in self._each_of(found):
             if setting is not None and may_change:
@@ -1700,7 +1703,7 @@ class CallTracer:
                     if self.ref_only:
                         self.body_constants[frame.caller].append((name, row + 1))
                         continue
-                    place = self._place_of(text.start_byte + len(whole[:start].encode()), row, src)
+                    place = self._place_of(text.start_byte + len(whole[:start].encode()), src)
                     for target, sure in self._each_of(self._constant_at(name, frame)):
                         self.constants.add(frame.caller, target, place, sure=sure and at is not None)
 
@@ -1944,8 +1947,9 @@ class CallTracer:
             right = rule.child_by_field_name("right") if rule.type == "macro_rule" else None
             if right is None or right.end_byte - right.start_byte < 4:
                 continue
-            body = _transcriber(src[right.start_byte + 1: right.end_byte - 1])
-            synthetic = b"fn __ci_m(){" + body + b"}"
+            reread = _transcriber(src, right.start_byte + 1, right.end_byte - 1)
+            synthetic = reread.text
+            self.read_from[id(synthetic)] = src, reread
             frame = self.push(caller, len(synthetic) + 1, None)
             saved, self.ref_only = self.ref_only, True
             try:
@@ -2195,10 +2199,11 @@ class CallTracer:
     def tier(self, frame: Frame, item) -> str:
         return "same_file" if self.file_of.get(id(item)) == self.path else "import_resolved"
 
-    def edge(self, caller: str, callee, tier: str, line: int, extra: dict, start: int) -> None:
+    def edge(self, caller: str, callee, tier: str, at: tuple[int, int], extra: dict) -> None:
+        """``at``: where the name of what is called stands, as `_place` gives it."""
         if beside := extra.get("beside", ()):  # which of them it is, the code does not say
             for one in (callee, *beside):
-                self.edge(caller, one, tier, line, {**{k: v for k, v in extra.items() if k != "beside"}, "one_of": len(beside) + 1}, start)
+                self.edge(caller, one, tier, at, {**{k: v for k, v in extra.items() if k != "beside"}, "one_of": len(beside) + 1})
             return
         if self.ref_only:
             self.ref(caller, callee)
@@ -2210,19 +2215,19 @@ class CallTracer:
             confidence = MAY_RUN
         alike = self._alike(callee)
         for target in alike:
-            key = (caller, target.node_id, line)
+            key = (caller, target.node_id, at)
             if target.node_id and self.places is not None:
-                self.places[caller, line, start].add(target.node_id)
+                self.places[caller, at].add(target.node_id)
             if target.node_id:
                 self._by_a_test(caller, target.node_id)
             known = self.seen.get(key)
             if not target.node_id or (known is not None and known.confidence >= confidence):
                 continue
             self.stats[tier] += known is None
-            meta = {"resolution_tier": tier, "call_line": line, "source_line": line, "language": "rust", **extra}
+            meta = {"resolution_tier": tier, "call_line": at[0], "call_at": [*at], "source_line": at[0], "language": "rust", **extra}
             if len(alike) > 1:
                 meta["cfg_twin"] = True
-            if known is not None:  # of two calls on one line the surer one counts
+            if known is not None:  # it is read twice, under another `cfg` or in the words of a macro: the surer one counts
                 known.confidence, known.metadata = confidence, meta
                 continue
             self.seen[key] = Edge(source_id=caller, target_id=target.node_id, type=EdgeType.CALLS, confidence=confidence, metadata=meta)
@@ -4382,7 +4387,7 @@ class _Reread(NamedTuple):
 
     def stands_at(self, at: int) -> int:
         """Where a byte of this text stands in the text it is from."""
-        here, there = next(piece for piece in reversed(self.pieces) if piece[0] <= at)
+        here, there = self.pieces[bisect_right(self.pieces, at, key=itemgetter(0)) - 1]
         return at + there - here
 
 
@@ -4648,31 +4653,33 @@ def _arguments_of(head: str | None) -> str:
 _CALLEE_NAME = {"field_expression": "field", "scoped_identifier": "name", "generic_function": "function"}
 
 
-def _callee_line(call) -> int:
-    """The 0-based line where a call's callee is named: in a chain written over several lines
+def _callee_name(call):
+    """The name of what is called: in a chain written over several lines
     (``Builder::new()`` then ``.line_number(true)`` on the next) each call is on its method's line, not the chain's
     first line. So the line is the same as the Java plug-in's and the indexers' (rust-analyzer records the method
     name), and precise mode reads plug-in and index sites as the same site."""
     node = call.child_by_field_name("function") or call
     while (field := _CALLEE_NAME.get(node.type)) and (inner := node.child_by_field_name(field)) is not None:
         node = inner
-    return node.start_point[0]
+    return node
 
 
 def _t(node, src: bytes) -> str:
     return src[node.start_byte:node.end_byte].decode("utf-8", "replace")
 
 
-def _transcriber(body: bytes) -> bytes:
+def _transcriber(src: bytes, start: int, end: int) -> _Reread:
     """A macro rule's right-hand side as Rust that parses: ``$crate`` -> ``crate``, ``$x`` -> a placeholder name, and
     ``$( ... ),*`` -> its contents (the separator and the repetition operator dropped)."""
-    out = bytearray()
+    body, out = src[start:end], bytearray(b"fn __ci_m(){")
+    pieces: list[tuple[int, int]] = []
     stack: list[bool] = []  # one entry per open paren: True for a `$(` repetition
     i = 0
     while i < len(body):
+        pieces.append((len(out), start + i))
         text, i = _transcribe_at(body, i, stack)
         out += text
-    return bytes(out)
+    return _Reread(bytes(out + b"}"), pieces)
 
 
 _PLAIN = re.compile(rb"[^$()]+")

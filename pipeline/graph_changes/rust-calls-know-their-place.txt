@@ -1,0 +1,3 @@
+A link of a Rust call or macro use says where the called name begins (`call_at`: line, and column in characters), and two calls of one function
+on one line are two places.
+Two calls of one chain, `a.b().c()`, are no longer said to be one call under two `cfg`s (`cfg_twin`).
