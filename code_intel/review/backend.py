@@ -595,13 +595,15 @@ CODEX_REVIEW_OFF = (
 #: codex's own; it can switch both off since 0.147.
 CODEX_HANDS = ("shell_tool", "view_image")
 #: The settings of every codex call: no project docs, nothing from the folders above its own, no analytics, no web search,
-#: no list of skills, and none of the skills that codex brings along.
+#: no list of skills, none of the skills that codex brings along, and no agents that the model starts by itself: what those
+#: read and write is in no count that codex gives, so neither the price of a review nor its limit would know of it.
 CODEX_REVIEW_CONFIG: dict[str, object] = {
     "project_doc_max_bytes": 0,
     "project_root_markers": [],
     "analytics": {"enabled": False},
     "web_search": "disabled",
     "skills": {"include_instructions": False, "bundled": {"enabled": False}},
+    "agents": {"enabled": False},
 }
 #: What codex keeps a login in, the locks that keep two calls from writing it at once, and the file of variables it reads
 #: at its start, where the key of the user's own service can stand.

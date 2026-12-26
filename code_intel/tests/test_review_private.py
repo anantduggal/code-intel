@@ -179,6 +179,7 @@ def test_of_the_users_codex_setup_a_call_has_the_service_they_chose_and_nothing_
     rules = {"MARK-OVERRIDE", "MARK-PROJECT-RULES", "MARK-PARENT-RULES", "MARK-CONFIG"}
     skills = {"MARK-CODEX-SKILL", "MARK-HOME-SKILL", "MARK-NAMED-SKILL", "MARK-PARENT-SKILL"}
     assert rules | skills <= catcher.marks() and (tmp_path / "mcp-started").exists()  # seen when there
+    assert any("spawn_agent" in body for body in catcher.bodies)
     (tmp_path / "mcp-started").unlink()
     _start_files(tmp_path / "again", monkeypatch)  # a shell of the codex above can still be starting, and writes to its own
     calls: list[Callable[[], str]] = [
@@ -191,6 +192,7 @@ def test_of_the_users_codex_setup_a_call_has_the_service_they_chose_and_nothing_
             call()
         assert catcher.marks() == set() and not (tmp_path / "mcp-started").exists()
         assert not any("<skill>" in body for body in catcher.bodies)
+        assert not any("spawn_agent" in body for body in catcher.bodies)  # what such an agent uses is in no count of ours
         assert os.listdir(tmp_path / "again") == [".zshenv"]  # no shell started, and codex left no file of its own
 
 
