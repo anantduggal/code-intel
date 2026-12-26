@@ -1,0 +1,1 @@
+What a file of TypeScript or JavaScript shows to others names the module of `import(/* .. */ "./shop")` and `require(/* .. */ "./shop")` too.

@@ -14,7 +14,9 @@ from collections.abc import Mapping
 from typing import NamedTuple
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.cli_graph.render import Out, render_report
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.removed import removed_impact
@@ -26,6 +28,7 @@ from code_intel.review.removed_uses import Verdict, lines_naming, named_in_code,
 from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import assert_none_answers_for_another, git
+from code_intel.tests.test_changed_fields import _changed
 from code_intel.tests.test_pr_report import _report
 
 LIB = """def keep(x):
@@ -304,6 +307,64 @@ def test_a_module_level_use_is_named_by_file_and_line(tmp_path):
     (gone,) = (x for x in report["removed"] if x["name"] == "fetch_rate")
     assert gone["referenced_by"] == [{"file_path": "app/bill.py", "lines": [1, 3]}]
     assert report["counts"]["removed_referenced"] == 1
+
+
+GOES = {
+    "python": ("shop.py", "def price(n):\n    return n\n\n\ndef total(n):\n    return n\n"),
+    "typescript": ("shop.ts", "export function price(n: number) {\n  return n;\n}\n\nexport function total(n: number) {\n  return n;\n}\n"),
+    "go": ("shop.go", "package shop\n\nfunc price(n int) int { return n }\n\nfunc total(n int) int { return n }\n"),
+}
+PY, TS, GO_MOD = "from shop import price\n\n", 'import { price } from "./shop";\n\n', "module example.com/shop\n\ngo 1.21\n"
+#: What uses ``price`` and ``total`` when both go, and who is told with which lines
+OUTSIDE_OF_FUNCTIONS: dict[str, tuple[dict[str, str], dict[str, list[int]]]] = {
+    "python: a call": ({"use.py": PY + "price(1)\n"}, {"use.py": [3]}),
+    "python: a value": ({"use.py": PY + "three = price(3)\n"}, {"use.py": [3]}),
+    "python: a call and a function": ({"use.py": PY + "price(1)\n\n\ndef f():\n    return price(1)\n"}, {"f": [7], "use.py": [3]}),
+    "python: an import alone": ({"use.py": PY}, {"use.py": [1]}),
+    "python: an import beside a function": ({"use.py": PY + "\ndef f():\n    return price(1)\n"}, {"f": [5]}),
+    "python: another name of the import": (
+        {"use.py": "from shop import price, total\n\n\ndef f():\n    return price(1)\n"},
+        {"f": [5], "use.py": [1]},
+    ),
+    "python: an import of an import": ({"use.py": PY, "more.py": "from use import price\n"}, {"use.py": [1], "more.py": [1]}),
+    "python: one that is caught": ({"use.py": "try:\n    from shop import price\n\n    price(1)\nexcept ImportError:\n    pass\n"}, {}),
+    "python: one that is asked for": ({"use.py": 'import shop\n\nif hasattr(shop, "price"):\n    shop.price(1)\n'}, {}),
+    "python: one for the type checker": (
+        {"use.py": "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop import price\n"},
+        {},
+    ),
+    "typescript: a call": ({"use.ts": TS + "price(1);\n"}, {"use.ts": [3]}),
+    "typescript: a constant": ({"use.ts": TS + "export const three = price(3);\n"}, {"three": [3]}),
+    "typescript: a test": ({"use.test.ts": TS + 'it("is one", () => {\n  price(1);\n});\n'}, {"use.test.ts": [4]}),
+    "typescript: an import alone": ({"use.ts": TS}, {"use.ts": [1]}),
+    "typescript: an import beside a function": ({"use.ts": TS + "export function f() {\n  return price(1);\n}\n"}, {"f": [4]}),
+    "typescript: an export of another file's": ({"use.ts": 'export { price } from "./shop";\n'}, {"use.ts": [1]}),
+    "go: a variable": ({"go.mod": GO_MOD, "use.go": "package shop\n\nvar three = price(3)\n"}, {"three": [3]}),
+    "go: one without a name": ({"go.mod": GO_MOD, "use.go": "package shop\n\nvar _ = price(3)\n"}, {"use.go": [3]}),
+}
+
+
+@pytest.mark.parametrize("case", OUTSIDE_OF_FUNCTIONS)
+def test_a_use_outside_of_every_function_breaks_and_an_import_where_nothing_else_does(tmp_path, case):
+    """The import is the line that fails first; beside a use that is told it says nothing new."""
+    files, told = OUTSIDE_OF_FUNCTIONS[case]
+    path, text = GOES[case.partition(":")[0]]
+    _, report = _changed(tmp_path, {path: text, **files}, path, (text, text.replace("price", "one").replace("total", "two")))
+    rows = [row for tier in report["tiers"].values() for row in tier]
+    assert {row["name"]: [place[0] for place in row["called_at"]] for row in rows} == told and len(rows) == len(told)
+    assert {(row["tier"], row["why"].rpartition(": ")[2]) for row in rows} <= {("will_break", "it is gone")} and report["importers"] == []
+    gate = [
+        "prepush",
+        "--db",
+        str(tmp_path / "out" / "graph.db"),
+        "--repo",
+        str(tmp_path / "repo"),
+        "--base",
+        "HEAD~1",
+        "--fail-on",
+        "will-break-outside",
+    ]
+    assert CliRunner().invoke(cli, gate, catch_exceptions=False).exit_code == bool(told)
 
 
 def test_the_removed_section_lists_what_is_gone_everywhere_or_still_used_most_used_first(tmp_path):

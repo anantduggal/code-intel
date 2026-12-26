@@ -308,6 +308,28 @@ def test_a_module_that_is_loaded_when_it_is_first_needed_ends_no_review(git_repo
     assert not [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.severity == "error"]
 
 
+MODULE_USED = {
+    "something else of it": ("from app import rate\n\n\ndef show():\n    return rate.OLD, rate.other()\n", set()),
+    "the function in it": ("from app import rate\n\n\ndef show():\n    return rate.rate()\n", {5}),
+    "the function itself": ("from app.rate import rate\n\n\ndef show():\n    return rate()\n", {1, 5}),
+}
+
+
+@pytest.mark.parametrize("edited", ["", "\n\nMORE = 1\n"], ids=["as it was", "edited"])
+@pytest.mark.parametrize(("use", "told"), MODULE_USED.values(), ids=MODULE_USED)
+def test_an_import_of_a_module_is_no_use_of_the_function_of_its_name(git_repo, use, told, edited):
+    repo = git_repo("rates")
+    rate = "OLD = 1\n\n\ndef other():\n    return 2\n"
+    for path, text in {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/rate.py": rate + "\n\ndef rate():\n    return 1\n", "app/desk.py": use}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("app/rate.py", rate)
+    repo.write("app/desk.py", use + edited)
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert {e.line for f in found for e in f.evidence if e.path == "app/desk.py"} == told
+
+
 def test_a_function_that_is_imported_when_it_is_first_needed_is_told_when_it_went(git_repo):
     """The name of the file has two givers, ``None`` and the import, and the import fails."""
     repo = git_repo("late")
@@ -2076,6 +2098,28 @@ def test_in_python_a_method_can_stay_as_another_name_of_a_method(git_repo, above
     repo.write("shop.py", shop.replace("def create(self)", f"{above}def define(self)").replace("    def all", "    create = define\n\n    def all"))
     findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
     assert [e.line for f in findings for e in f.evidence] == ([] if stays else [5])
+
+
+@pytest.mark.parametrize(
+    ("before", "value", "stays"),
+    [
+        ("@staticmethod\n    def ready(server)", "staticmethod(when_ready)", True),
+        ("@classmethod\n    def ready(server)", "classmethod(when_ready)", True),
+        ("@staticmethod\n    def ready(server)", "staticmethod(others)", False),
+        ("def ready(server)", "staticmethod(when_ready)", False),
+    ],
+    ids=["static", "of the class", "another function, called otherwise", "a method of an object before"],
+)
+def test_in_python_a_name_that_staticmethod_gives_is_there(git_repo, before, value, stays):
+    """gunicorn's settings: ``@staticmethod def default(server)`` became ``default = staticmethod(on_starting)``, fifteen times."""
+    repo = git_repo("hooks")
+    hooks = f"def others(a, b):\n    return a, b\n\n\nclass Hooks:\n    {before}:\n        return server\n"
+    repo.write("hooks.py", hooks)
+    repo.write("use.py", "from hooks import Hooks\n\n\ndef one():\n    return Hooks.ready(1)\n")
+    repo.commit("start")
+    repo.write("hooks.py", hooks.replace(before, "def when_ready(server)") + f"    ready = {value}\n")
+    findings = [f for f in review(repo.path).findings if f.rule in ("removed-still-referenced", "public-api-break")]
+    assert [e.line for f in findings for e in f.evidence] == ([] if stays else [5]) and bool(findings) != stays
 
 
 def test_removed_override_of_an_external_base_is_not_flagged(git_repo):

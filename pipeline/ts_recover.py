@@ -23,6 +23,9 @@ from pipeline.languages.ts_builtins import WRITES_FIRST_ARGUMENT
 
 _CALL_SIGNATURE = re.compile(rb"^([ \t]*)[ \t](?=<[\s\w$])", re.MULTILINE)
 _EXPORT_TYPE_STAR = re.compile(rb"^([ \t]*export[ \t]+)type(?=[ \t]*\*)", re.MULTILINE)
+# A comment is read to its end in one way only: with a second one, as by ``.*?``, a few comments in brackets that do not close take hours.
+COMMENT = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*(?=\n|\Z)"
+GAP = rb"(?:\s|" + COMMENT + rb")*"  # what may stand between two words
 
 
 def parse_ts(parser: Parser, source: bytes) -> Tree:

@@ -15,6 +15,7 @@ from typing import Any
 
 from code_intel.review.heads import _declaration, _functions, function_type
 from code_intel.review.parameters import JS, TS, parameters_of
+from code_intel.review.ts_types import Types
 from code_intel.review.wording import COMMENTS, says
 from pipeline.languages.ts_calls import _is_required, _is_rest, _rest_elements, _takes_count
 from pipeline.ts_scopes import parameters as ts_parameters
@@ -109,6 +110,10 @@ class Declared:
             return count >= len(self.parameters) - 1
         return count == len(self.parameters)
 
+    def has_place(self, index: int) -> bool:
+        """Whether an argument of a call goes anywhere there."""
+        return any(self.takes(n) for n in range(index + 1, _MOST))
+
     def in_words(self) -> str:
         fitting = [n for n in range(_MOST) if self.takes(n)]
         if not fitting:
@@ -124,20 +129,17 @@ class Declared:
         names = {*voids, *(_text(n) for n in _leaves(own))} if own is not None else {*voids}
         return kind is not None and any(_text(n) == "void" or _text(n) in names for n in _of_its_own(kind))
 
-    def widens(self, index: int, old: Declared) -> bool:
-        """TypeScript: whether the type of a parameter takes all that it took: ``number | string`` where it said ``number``, or an object that may
-        have one key more."""
+    def widens(self, index: int, old: Declared, types: Types) -> bool:
+        """TypeScript: whether the type of a parameter takes all that it took."""
         was, now = (each.parameters[min(index, len(each.parameters) - 1)].child_by_field_name("type") for each in (old, self))
-        if self.suffix not in TS or was is None or now is None:
-            return False
-        return all(any(_takes_all(one, other) for other in _of_its_own(now)) for one in _of_its_own(was))
+        return self.suffix in TS and was is not None and now is not None and types.widens(was, now)
 
-    def takes_undefined(self, index: int) -> bool:
+    def takes_undefined(self, index: int, types: Types, *, is_new: bool) -> bool:
         """TypeScript: whether a parameter takes ``undefined``: it can be left out, or its type says so."""
         one = self.parameters[min(index, len(self.parameters) - 1)]
         kind = one.child_by_field_name("type")
         is_left_out = one.type == "optional_parameter" or one.child_by_field_name("value") is not None
-        return is_left_out or kind is None or any(_text(n) in ("undefined", "any", "unknown") for n in _of_its_own(kind))
+        return is_left_out or kind is None or types.can_be(kind, ("undefined", "any", "unknown"), is_new=is_new)
 
     def slot(self, index: int) -> tuple[str, tuple[str, ...]]:
         """The name and the type of the parameter that takes an argument: not its default, nor whether it can be left out."""
@@ -209,7 +211,7 @@ def _fitted(old: Declared, call: Given, voids: Collection[str]) -> bool:
 
 
 def fits(
-    old: Declared | None, new: Declared, call: Given, *, is_new: bool, runs_anyway: bool, voids: Collection[str] = ()
+    old: Declared | None, new: Declared, call: Given, types: Types, *, is_new: bool, runs_anyway: bool, voids: Collection[str] = ()
 ) -> tuple[str, str]:
     """``fits``, ``refused`` or ``open``, and why. *old*: None where there was nothing of it before. *is_new*: the diff wrote it, so what it gives is meant for what is declared now."""
     if call.is_unread:
@@ -233,12 +235,16 @@ def fits(
     if old.receiver != new.receiver:
         return "open", "how it takes `self` changed"
     for i, ((was, its_type), (now, type_now)) in enumerate((old.slot(i), new.slot(i)) for i in range(count)):
+        if not old.has_place(i):  # only JavaScript ran such a call, and the change puts it right everywhere else
+            said = f"argument {i + 1} of this call had no parameter before, and {f'goes to `{now}`' if now else 'has one'} now"
+            return ("open", said) if runs_anyway else ("fits", "")
         if was and now and was != now:
             return "open", f"what this call gives for `{was}` goes to `{now}` now"
-        if its_type != type_now and not new.widens(i, old):
+        if its_type != type_now and not new.widens(i, old, types):
             return "open", f"the type of `{now}` changed" if now else f"what it takes in place {i + 1} changed"
-        if new.suffix in TS and i not in call.something and old.takes_undefined(i) and not new.takes_undefined(i):
-            return "open", f"{f'`{now}`' if now else 'what it takes in place ' + str(i + 1)} takes no `undefined` any more"
+        if new.suffix in TS and i not in call.something and old.takes_undefined(i, types, is_new=False):
+            if not new.takes_undefined(i, types, is_new=True):
+                return "open", f"{f'`{now}`' if now else 'what it takes in place ' + str(i + 1)} takes no `undefined` any more"
     return "fits", ""
 
 
@@ -346,23 +352,6 @@ def _on_line(root: Any, row: int) -> Iterator[Any]:
             todo.extend(reversed(node.children))
         elif node.start_point[0] == row:
             yield node
-
-
-def _takes_all(was: Any, now: Any) -> bool:
-    """Whether one of the types that a value can have now takes what *was* the type, as far as the text says it."""
-    if says(was) == says(now):
-        return True
-    if was.type != "object_type" or now.type != "object_type":
-        return False
-    had, has = _keys_of(was), _keys_of(now)
-    return all(key in has and (has[key] or not had[key]) for key in had) and all(has[key] for key in has if key not in had)
-
-
-def _keys_of(kind: Any) -> dict[tuple[str, ...], bool]:
-    """What an object type says of each key, and whether it can be left out."""
-    return {
-        says(one, {c.id for c in one.children if c.type == "?"}): any(c.type == "?" for c in one.children) for one in kind.named_children
-    }
 
 
 def _of_its_own(kind: Any) -> Iterator[Any]:

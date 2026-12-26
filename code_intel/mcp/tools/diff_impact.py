@@ -187,8 +187,8 @@ def _field_lines(fields: list[dict[str, Any]], everything: bool) -> list[str]:
 
 
 def _removed_lines(removed: list[dict[str, Any]], everything: bool) -> list[str]:
-    """What the diff removed and code still uses. It is always shown: a use at module level is in no tier, and an unclear
-    one is in none either. *everything* lists every name and place."""
+    """What the diff removed and code still uses. It is always shown: an unclear use is in no tier. *everything* lists every
+    name and place."""
     lines: list[str] = []
     most, places = (len(removed), None) if everything else (_MAX_REMOVED, _MAX_PLACES)
     cut = False
@@ -202,7 +202,7 @@ def _removed_lines(removed: list[dict[str, Any]], everything: bool) -> list[str]
             continue
         lines.append(f"## {title} ({len(used)})\n")
         for x in used[:most]:
-            at = [f"{ref['file_path']}:{line}" for ref in x[key] for line in ref["lines"]]
+            at = [f"{ref['file_path']}:{line}{ref.get('where', '')}" for ref in x[key] for line in ref["lines"]]
             more = f" (+{len(at) - len(at[:places])} more)" if len(at) > len(at[:places]) else ""
             lines.append(f"- {x['name']} (was {x['file_path']}:{x['old_line']}): {', '.join(at[:places])}{more}")
             cut = cut or bool(more)

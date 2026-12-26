@@ -783,17 +783,21 @@ def _declared(snap: Snapshot, n: Node) -> tuple[frozenset[str], str] | None:
 def _gives_by_a_field(ctx: Context, class_id: str, gone: Node, of: str) -> bool:
     """Whether a class of TypeScript or Python has a field with the name of the method *gone* that is called like it: it is another method of the
     class *of*, ``create = this.define``, or a function of the file, that is declared as the method was, and whoever could reach the method
-    can reach the field. (A field whose type is a function's is a method of the graph.)"""
+    can reach the field. (A field whose type is a function's is a method of the graph.) In Python ``create = staticmethod(define)`` is what
+    ``@staticmethod`` above it is (https://docs.python.org/3/library/functions.html#staticmethod)."""
     ix = ctx.hix
     field = ix.nodes.get(f"{class_id.rsplit(':', 1)[0]}.{gone.name}:{NodeKind.FIELD}")
     if field is None:
         return False
-    before, this, given = str((field.metadata or {}).get("default", "")).rpartition("this.")
+    value = str((field.metadata or {}).get("default", ""))
+    wrapped = re.fullmatch(r"(staticmethod|classmethod)\((\w+)\)", value) if is_python(field) else None
+    before, this, given = (wrapped[2] if wrapped else value).rpartition("this.")
     methods = {name: one for sid in reversed((of, *ix.ancestors(of))) for name, one in ix.methods_of(sid).items()}
     functions = {n.name: n for n in ix.by_file.get(ix.file_of(class_id), ()) if n.kind == NodeKind.FUNCTION}
     now = None if before else methods.get(given) if this or (is_python(field) and given in methods) else functions.get(given)
     if now is None or (was := _declared(ctx.base, gone)) is None or (by := _declared(ctx.head, field)) is None or (does_it := _declared(ctx.head, now)) is None:
         return False
+    does_it = (does_it[0] | {f"@{wrapped[1]}"}, does_it[1]) if wrapped else does_it
     narrower = (by[0] - was[0]) | (was[0] - by[0]) & {"static"}  # who had it only below the class can have it anywhere now
     return was[1] == does_it[1] and (was[0] ^ does_it[0]) <= _NOTHING_TO_A_CALLER and not narrower & _REACHED_BY
 
