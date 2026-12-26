@@ -606,7 +606,7 @@ _THERE, _MISSING = "there", "missing"
 
 def look_in(folder: Path, *, fixed: bool) -> bool:
     """Whether a folder that no scan lists is there. ``fixed``: its name says what is in it, as a version does; of any other
-    the content of its files is noted."""
+    the content of its files is noted, and which folders it has."""
     reads = noted()
     inside = reads.root is not None and folder.is_relative_to(reads.root)
     each = _language.get() or "", folder.relative_to(reads.root).as_posix() if inside and reads.root is not None else str(folder)
@@ -626,7 +626,9 @@ def _folder_state(folder: Path, *, fixed: bool) -> str:
         return _THERE
     held = hashlib.sha256()
     for file in sorted(folder.iterdir()):
-        if file.is_file():
+        if file.is_dir():
+            held.update(file.name.encode() + b"/\0")
+        elif file.is_file():
             try:
                 text = hashlib.sha256(file.read_bytes()).digest()
             except OSError:  # not to be read: it says nothing now, and is another state once it can be

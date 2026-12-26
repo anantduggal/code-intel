@@ -1,5 +1,6 @@
 """A value in a wrapper of another crate: actix's `web::Data<App>`, axum's `State<App>`, once_cell's `Lazy<App>`. Nobody reads that crate, so what stands
-behind the wrapper is likely and no more (`?`), as for a wrapper that is taken apart."""
+behind the wrapper is likely and no more (`?`), as for a wrapper that is taken apart. So is a method that the project gives the wrapper itself, for it
+can have one of that name (test_rust_own_methods.py has the same with the crate's source there)."""
 
 from __future__ import annotations
 
@@ -54,7 +55,7 @@ pub struct Ban;
 impl Act for Ban { type Of = App; fn act(&self, s: &web::State<Self::Of>) -> u8 { s.add(1) } }
 pub trait Names { fn named(&self) -> u8; }
 impl Names for web::State<App> { fn named(&self) -> u8 { 1 } }
-pub fn a_trait_for_it(s: &web::State<App>) -> u8 { s.named() }  // <State as Names>.named
+pub fn a_trait_for_it(s: &web::State<App>) -> u8 { s.named() }  // <State as Names>.named?
 pub fn sure_beside_it(s: web::State<App>, app: App) -> u8 { drop(s); app.add(1) }  // App.add
 pub fn other_arguments(s: &web::Sender<App>, one: App) { s.send(one); }  //
 pub fn takes_the_value(s: web::State<App>) -> u8 { s.into_inner().run() }  //

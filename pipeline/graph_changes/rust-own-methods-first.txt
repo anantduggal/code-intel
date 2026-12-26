@@ -1,0 +1,1 @@
+Rust: a method that the project gives a type of another crate has no link from where the type's own method of that name runs, and a possible one where nobody here can say what the type has.

@@ -1277,6 +1277,19 @@ class Resolver:
         finally:
             (self._always, self._answers), self._in_any, self.only_built = outside, {}, False
 
+    @contextmanager
+    def aside(self) -> Iterator[None]:
+        """What is asked meanwhile is asked by nobody and with no choice made, so that its answer can be kept for whoever asks; and it leaves no name in
+        ``met``: what is asked beside it is not asked again for it."""
+        outside = self.asked_by, self.choice, self.met, self._answers, self._always, self._in_any, self.only_built
+        self._always, self._in_any, self.only_built = self._in_any if self.only_built else self._always, {}, False
+        self.asked_by, self.choice, self.met = (None, ()), {}, {}
+        self._answers = self._of_asker[self.asked_by]
+        try:
+            yield
+        finally:
+            self.asked_by, self.choice, self.met, self._answers, self._always, self._in_any, self.only_built = outside
+
     def _built(self, declared: list[_Gated], crate: Crate) -> list[_Gated]:
         """Those that count now (`in_one_build`)."""
         return [by for by in declared if self._counts(by, crate)] if self.only_built else declared
