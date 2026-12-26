@@ -134,10 +134,13 @@ def file_request(name: str) -> tuple[str, bool] | None:
 
 
 def _is_path(ix: Index, said: str) -> bool:
-    """Whether it is written as the path of a file: with a folder, and with an ending that files of the project have, or that is the name of nothing in it, as
-    ``Rate`` is in ``shop/cart.Rate``."""
+    """Whether it is written as a file: with an ending that files of the project have, or with a folder. What is defined by the word behind the last point, as
+    ``Rate`` in ``shop/cart.Rate``, is asked for by that name: then only a folder and an ending of the project make it a file."""
     ending = PurePosixPath(said).suffix
-    return "/" in said and ending != "" and (any(path.endswith(ending) for path in ix.snap.files) or not ix.names.defined(ending[1:]))
+    if ending == "":
+        return False
+    is_known, is_name = any(path.endswith(ending) for path in ix.snap.files), bool(ix.names.defined(ending[1:]))
+    return (is_known or not is_name) if "/" in said else (is_known and not is_name)
 
 
 def named_place(ix: Index, name: str, *, is_old: bool = False) -> tuple[str, int, int] | None:

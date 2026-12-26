@@ -317,7 +317,13 @@ def why(base_ix: Index | None, repo: Path, base: str, symbol: str, max_commits: 
 
 
 def answer(
-    report: Report, repo: Path, tool: str, args: dict[str, Any], left: list[tuple[str, int]] | None = None, *, unshown_files: Collection[str] = ()
+    report: Report,
+    repo: Path,
+    tool: str,
+    args: dict[str, Any],
+    left: list[tuple[str, int]] | None = None,
+    *,
+    unshown_files: Collection[str] = (),
 ) -> str:
     """One tool call, by name, as the relay forwards it. An unknown tool or a bad argument is an answer, not an error:
     the model reads it and asks again. *left* gets the lines that callers and search found and had no room for."""
@@ -334,7 +340,9 @@ def answer(
 
     calls: dict[str, Callable[..., str]] = {
         "review_context": lambda tokens=12000, flag=None, page=1: _review_context(report, tokens, flag, page),
-        "context": lambda symbol, include=None: _each(symbol, lambda one, of: with_file_status(one, lambda: context(ix, one, include, of=of))),
+        "context": lambda symbol, include=None: _each(
+            symbol, lambda one, of: with_file_status(one, lambda: context(ix, one, include, of=of))
+        ),
         "callers": lambda symbol: _each(symbol, lambda one, of: with_file_status(one, lambda: callers(ix, one, of=of, left=left))),
         "search": lambda pattern, path="": search(ix, pattern, path, left),
         "impact": lambda symbol, max_depth=3, direction="callers", include=None: impact(ix, symbol, max_depth, direction),
@@ -403,9 +411,7 @@ def _with_note(note: str, read: Callable[[], str]) -> str:
     return f"{note}\n\n{text}" if note else text
 
 
-def _requested_places(
-    report: Report, tool: str, args: dict[str, Any], unshown_files: Collection[str]
-) -> dict[str, Callable[[], str]]:
+def _requested_places(report: Report, tool: str, args: dict[str, Any], unshown_files: Collection[str]) -> dict[str, Callable[[], str]]:
     """Line requests on either side and old-only file notices, which do not depend on wide answer room."""
     from code_intel.review.code_of import named_place, place_lines  # the relay does not use the graph
 
@@ -526,7 +532,13 @@ class GraphTools:
     ``tools.overrides(draw)`` for its ``-c`` arguments and, after it, ``tools.record(draw, ...)``."""
 
     def __init__(
-        self, report: Report, repo: Path, offered: Collection[str] = TOOLS, clock: Clock | None = None, *, unshown_files: Collection[str] = ()
+        self,
+        report: Report,
+        repo: Path,
+        offered: Collection[str] = TOOLS,
+        clock: Clock | None = None,
+        *,
+        unshown_files: Collection[str] = (),
     ):
         """*offered*: the tools that the model sees. *clock*: how long they answer; it can be set while they do."""
         self.clock = clock or Clock()

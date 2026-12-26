@@ -584,8 +584,11 @@ def test_a_path_that_names_no_file_is_said_to_be_none_and_no_word_that_stands_so
         code_of.context(ix, "docs/api.py:12")
         == "There is no file `docs/api.py` in the project after the change. Files called so: shop/api.py."
     )
-    for path in ("docs/py.py", "docs/items.yaml"):  # no file of the project ends so, and `items` is no more than a word in it
+    for path in ("docs/py.py", "docs/items.yaml", "conf.py"):  # with a folder also where no file of the project ends so
         assert code_of.callers(ix, path) == f"There is no file `{path}` in the project after the change."
+    assert "No symbol named `items.yaml`" in code_of.context(ix, "items.yaml") and "No symbol named `cart.items`" in code_of.context(
+        ix, "cart.items"
+    )
     assert "No symbol named `shop/cart.total`" in (said := code_of.context(ix, "shop/cart.total")) and "shop/cart.py:total:Function" in said
     assert "shop/api.py" in code_of.context(ix, "shop/api.py") and "No symbol named `shop/nothing`" in code_of.context(ix, "shop/nothing")
 

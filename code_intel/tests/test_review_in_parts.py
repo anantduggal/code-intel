@@ -149,6 +149,17 @@ def test_each_part_is_told_which_changed_files_nobody_reads_and_that_they_are_th
     assert not any("nobody reads them" in text for text in alone.questions(shop.path, report, change, "", "gpt-6.2-sol").texts)
 
 
+def test_over_the_limit_the_reader_of_the_diffs_is_told_what_nobody_reads_and_not_that_it_has_all(shop, monkeypatch):
+    monkeypatch.setattr(alone, "ROOM", 1_400)
+    monkeypatch.setattr(alone, "FOR_ALL", 0)
+    report, change = review(shop.path, "HEAD~1..HEAD", graphs=False), diff_text(shop.path, "HEAD~1", "HEAD")
+    read = "".join(row for row in re.split(r"(?m)^(?=diff --git )", change) if "a/core/stock.py" not in row)
+    *parts, of_all = alone.questions(shop.path, report, read, "", "gpt-6.2-sol", {"core/stock.py": "1 changed line"}).texts
+    assert parts and "shelf.count" not in of_all and "+    return 1 + person.mail" in of_all
+    assert "nobody reads them in this step: core/stock.py (1 changed line). They are there" in of_all
+    assert "You have the diff of all their code together" in of_all and "whole diff" not in of_all
+
+
 def test_the_dearer_model_gets_a_large_change_in_one_question_as_before(shop, monkeypatch):
     small, _report, _change = _asked(shop, CODEX_MODEL)
     monkeypatch.setattr(alone, "ROOM", 1_400)
