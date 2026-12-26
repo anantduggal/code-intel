@@ -406,6 +406,32 @@ def test_a_parameter_that_holds_a_scripts_options(tmp_path, base):
     assert _broken(report) == {}
 
 
+@pytest.mark.parametrize("sets", ["other.rate = 2", "setattr(other, 'rate', 2)"])
+@pytest.mark.parametrize(
+    "gone", ["def rate():\n    return 1\n", "class Cart:\n    def rate(self):\n        return 1\n"], ids=["a function", "a method"]
+)
+def test_a_file_that_sets_the_name_on_another_module(tmp_path, gone, sets):
+    """That gives nothing back to who uses the one that is gone."""
+    of_class = gone.startswith("class")
+    use = "from shop.tax import Cart\n\nk = Cart().rate()\n" if of_class else "from shop import tax\n\nk = tax.rate()\n"
+    base = {"shop/__init__.py": "", "shop/tax.py": gone, "shop/other.py": "y = 1\n", "use.py": f"{use}\nfrom shop import other\n\n{sets}\n"}
+    (told,) = _report(tmp_path, base, {**base, "shop/tax.py": "class Cart:\n    x = 1\n" if of_class else "x = 1\n"})["removed"]
+    assert (told["referenced_by"], told["unclear"]) == ([{"file_path": "use.py", "lines": [3]}], [])
+    assert _is_reviewed(tmp_path, "use.py", 3)
+
+
+def test_a_file_that_sets_the_name_on_one_of_two_modules_makes_it_unclear(tmp_path):
+    """Which of them ``import tax`` means depends on where the program is started."""
+    base = {
+        "one/tax.py": "def rate():\n    return 1\n",
+        "two/tax.py": "x = 1\n",
+        "one/main.py": "from tax import rate\n\nk = rate()\n",
+        "start.py": "import tax\n\n\ndef fake():\n    tax.rate = 2\n    return tax.rate\n",
+    }
+    (told,) = _report(tmp_path, base, {**base, "one/tax.py": "x = 1\n"})["removed"]
+    assert not told["referenced_by"] and {"file_path": "one/main.py", "lines": [1, 3]} in told["unclear"]
+
+
 def test_the_repository_is_searched_once_for_all_variables_that_may_be_set(tmp_path, monkeypatch):
     """One search for each file's variable made the report slower with each file."""
     searches: dict[int, int] = {}

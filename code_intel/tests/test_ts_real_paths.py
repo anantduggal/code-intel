@@ -144,7 +144,10 @@ def test_a_note_that_names_a_symbol_finds_it(tmp_path: Path, repos: list[str]) -
     g, _ = _build(tmp_path / "ws", tmp_path / "out" / "graph.db")
     ids = {n.id for n in g.iter_nodes()}
     said = [each for held in (*g.iter_nodes(), *g.iter_edges()) for each in _texts(held.metadata) if _names_a_symbol(each[1])]
-    assert {"nested_in", "said_with", "dispatches", "owner", "dead_code_refs"} <= {key for key, _ in said}
+    assert {"nested_in", "said_with", "dispatches", "owner"} <= {key for key, _ in said}
+    assert all(
+        "dead_code_refs" not in (n.metadata or {}) for n in g.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.endswith(".ts")
+    )
     inside = {
         i.removeprefix(f"{name}/") for i in ids for name in repos if name
     }  # what sends requests is noted without its repository's folder

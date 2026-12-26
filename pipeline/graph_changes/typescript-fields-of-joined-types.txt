@@ -1,0 +1,1 @@
+In TypeScript, a field that is read or set has its link also where the type that declares it is a part of another one, `{ box: string } & Text`, also by a name with a parameter, `Ordered<Item>`. A member that `Omit` or `Pick` leaves out is not looked for in that type.

@@ -506,6 +506,13 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **TypeScript: who reads a field is known also where its type is a part of another one.** With `type Text = Base & Readonly<{ kind: "text" }>` and
+  `type Label = { box: string } & Text`, `label.kind` had no link to the field, nor had `item.id` of `type Ordered<T> = T & { index: string }`, `item: Ordered<Item>`.
+  A field that each value of a type has is certain, one of several is possible, and what `Omit` or `Pick` leaves out is no use any more. Existing graphs are rebuilt once.
+- TypeScript dead-code analysis and caller lookup follow the current symbols in a file’s resolved imports. Incremental updates can change a default export from a function to a component or back without misreporting an imported symbol as unused.
+- **`diff-impact`, `pr` and `review` no longer end with an error when you delete a Python function whose name a file sets on another module.** With
+  `rate` gone from `shop/tax.py` and still called, a line such as `other.rate = fake`, as tests write it, ended the command with "ValueError: not
+  enough values to unpack". Now the calls that break are named.
 - **A TypeScript function whose parameters only have other names is no change for who calls it.** `days(dateLeft, dateRight)` that becomes
   `days(laterDate, earlierDate)` told every caller "what this call gives for `dateLeft` goes to `laterDate` now". So did a name that stands in a
   type (`a is Row`, `keyof typeof row`), in a callback or in a tuple, and a type parameter more or less that this call does not meet (`<T>(x: T): T`
