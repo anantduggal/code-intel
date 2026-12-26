@@ -2069,6 +2069,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **For contributors: the type check knows that a TypeScript function may be unknown.** The lists of functions in
+  `pipeline/languages/ts_calls.py` say in their type that a function may be None, so code that reads one without asking for None is an error.
+  Where it is handed on as `Any`, the check does not see it. A build ended at a place that did not ask.
 - **`code-intel build --incremental` needs less processor time after a small change, and other commands end sooner.** In four open projects
   (rich, hono, cli/cli, tokio; one ordinary commit each) such an update took 3 to 11 % less, with the same graph. When the graph was stored, Python
   went through everything in memory once more, for objects that hold each other, and again when the program ended. A process that ends with
