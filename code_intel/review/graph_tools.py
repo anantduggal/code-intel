@@ -41,6 +41,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -371,9 +372,9 @@ class _ReplyPart(NamedTuple):
     wide: bool = True
 
 
-def _requested_places(report: Report, args: dict[str, Any]) -> dict[str, tuple[str, int, int]]:
-    """Recognize explicit line requests using the same name and path rules as context."""
-    from code_intel.review.code_of import named_place  # the relay does not use the graph
+def _requested_places(report: Report, args: dict[str, Any]) -> dict[str, Callable[[], str]]:
+    """Recognize explicit line requests using the same name and path rules as context, on either side of the change; each with what gives its lines."""
+    from code_intel.review.code_of import named_place, place_lines  # the relay does not use the graph
 
     ctx, symbol = report.context, args.get("symbol")
     if ctx is None or args.keys() - {"symbol", "include"}:
@@ -384,24 +385,26 @@ def _requested_places(report: Report, args: dict[str, Any]) -> dict[str, tuple[s
         names, _ = _names(symbol)
     else:
         return {}
-    return {name: place for name in names if (place := named_place(ctx.hix, name)) is not None}
+    out: dict[str, Callable[[], str]] = {}
+    for name in names:
+        for ix, is_old in ((ctx.hix, False), (ctx.bix, True)):
+            if (place := named_place(ix, name, is_old=is_old)) is not None:
+                out[name] = partial(place_lines, ix, *place, is_old=is_old)
+    return out
 
 
 def _with_places(
-    report: Report, repo: Path, args: dict[str, Any], places: dict[str, tuple[str, int, int]], has_room: bool
+    report: Report, repo: Path, args: dict[str, Any], places: dict[str, Callable[[], str]], has_room: bool
 ) -> list[_ReplyPart]:
     """A mixed context call keeps its order. Only the names without an exact range spend answer room."""
-    from code_intel.review.code_of import place_lines  # the relay does not use the graph
-
-    assert report.context is not None
-    ix, symbol = report.context.hix, args["symbol"]
+    symbol = args["symbol"]
     if isinstance(symbol, str):
-        return [_ReplyPart(place_lines(ix, *places[symbol]), False)]
+        return [_ReplyPart(places[symbol](), False)]
     names, later = _names(symbol)
     parts: list[_ReplyPart] = []
     for name in names:
         if name in places:
-            parts.append(_ReplyPart(f"=== {name}\n{place_lines(ix, *places[name])}", False))
+            parts.append(_ReplyPart(f"=== {name}\n{places[name]()}", False))
         elif has_room:
             text = answer(report, repo, "context", {**args, "symbol": name})
             parts.append(_ReplyPart(f"=== {name}\n{text}"))

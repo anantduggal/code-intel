@@ -147,7 +147,7 @@ OFFERED = ("context", "callers", "search", "impact", graph_tools.FOUND)
 #: what an issue needs, and nothing of where to look: that depends on the change, and the model sees it.
 _TOOLS = """\
 No file of the project is open to you. You see it through code-intel's graph; a long answer says what it leaves out:
-- context(name): the whole code of a function, class, constant or field, and what is around it; also of a place ("shop/cart.py:120-180").
+- context(name): the whole code of a function, class, constant or field, and what is around it; also of a place ("shop/cart.py:120-180", and "shop/cart.py:b120-180" for these lines as they were before the change).
 - callers(name): everybody who uses it, with the text of each place, who reads a field and who sets it, too.
 - search(pattern, path): each line of any file that matches a regular expression, with the function around it: for a table, a setting, a key, a route.
 - impact(name, direction): what it reaches, by steps.
@@ -669,10 +669,11 @@ class _Around:
 
 def _dropped(said: object, points: Sequence[Issue], ctx: Context) -> dict[int, tuple[str, str]]:
     """The *points* that the second reader *said* do not hold, by their place in the list: the line that shows it, and why. Without a line that stands
-    there as the answer has it, a point stays; also by what a comment or the docs say, or by a line of a test where the point is about something else."""
+    there as the answer has it, a point stays; also by what a comment or the docs say, or by a line of a test, where the point is about something else."""
 
     def shows(point: Issue, path: str, line: int) -> bool:
-        return on_purpose.is_code(ctx, path, line, of_a_test=on_purpose.is_test(ctx, point.path, None if point.side else point.line))
+        is_of_a_test = on_purpose.is_test(ctx, point.path, None if point.side else point.line)
+        return on_purpose.is_docs(point.path) or on_purpose.is_code(ctx, path, line, of_a_test=is_of_a_test)
 
     rows = _rows_of(said, len(points), ctx)
     return {

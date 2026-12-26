@@ -565,6 +565,29 @@ def test_one_long_answer_leaves_room_for_the_next_rounds(change, monkeypatch):
     assert ask("context") == gt.NO_MORE
 
 
+def test_the_lines_of_before_the_change_are_there_in_the_form_in_which_an_issue_names_them(change):
+    repo, report = change
+    tools = gt.GraphTools(report, repo.path)
+    draw = tools.next_draw()
+    said = _forwarded(tools, draw, "context", ["shop/cart.py:b1-2", "shop/cart.py:b5", "shop/cart.py:1-2"])
+    assert (
+        "The lines at shop/cart.py:b1-2, as they were before the change\n    1 | def total(items):\n    2 |     return sum(items)\n" in said
+    )
+    assert "The lines at shop/cart.py:b5-5, as they were before the change\n    5 | def helper():" in said
+    assert "The lines at shop/cart.py:1-2\n    1 | def total(items):\n    2 |     if not items:" in said
+
+
+def test_a_path_that_names_no_file_is_said_to_be_none_and_no_word_that_stands_somewhere(change):
+    """The ending of ``docs/conf.yml`` stood in 142 lines: the answer was these, and the model wrote that the file is no longer read."""
+    ix = change[1].context.hix
+    assert (
+        code_of.context(ix, "docs/api.py:12")
+        == "There is no file `docs/api.py` in the project after the change. Files called so: shop/api.py."
+    )
+    assert code_of.callers(ix, "docs/py.py") == "There is no file `docs/py.py` in the project after the change."
+    assert "shop/api.py" in code_of.context(ix, "shop/api.py") and "No symbol named `shop/nothing`" in code_of.context(ix, "shop/nothing")
+
+
 def _forwarded(tools: gt.GraphTools, draw: int, tool: str, symbol: str | list[str]) -> str:
     request = {"draw": draw, "tool": tool, "args": {"symbol": symbol}}
     out = io.BytesIO()

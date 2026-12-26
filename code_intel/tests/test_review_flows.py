@@ -413,6 +413,19 @@ def test_a_line_of_a_test_disproves_a_point_about_a_test_and_no_other(change, mo
     assert [(gone["what"], gone["at"]) for gone in said["dropped"]] == [("The test fails.", shows["at"])]
 
 
+def test_a_line_of_the_docs_disproves_a_point_about_the_docs_and_no_other(change, monkeypatch, capsys):
+    """A model said that a file which the docs include is missing. The line that names it was found, and did not count, for it is no code."""
+    repo, _report = change
+    repo.write("docs/pay.md", "# Pay\n\nThe cart gives a total.\n")
+    repo.commit("the docs")
+    shows = {"at": "docs/pay.md:3", "code": "The cart gives a total.", "why": "It is there."}
+    points = [ALONE | {"path": "docs/pay.md", "line": 1, "what": "The docs say nothing."}, ALONE | {"what": "The cart is wrong."}]
+    answer = json.dumps({"dropped": [{"n": 1} | shows, {"n": 2} | shows], "issues": []})
+    said = _run(repo, monkeypatch, capsys, _model(answer, alone=json.dumps({"issues": points}))[0])
+    assert [issue["what"] for issue in said["issues"]] == ["The cart is wrong."]
+    assert [(gone["what"], gone["at"]) for gone in said["dropped"]] == [("The docs say nothing.", "docs/pay.md:3")]
+
+
 @pytest.mark.parametrize(
     ("code", "is_old"), [("        return None", True), ("        return 0", False)], ids=["it stood there", "it did not"]
 )

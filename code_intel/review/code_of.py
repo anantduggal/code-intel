@@ -12,6 +12,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from functools import cache
+from pathlib import PurePosixPath
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType
@@ -46,7 +47,12 @@ _RUNS = {USES[str(kind)] for kind in RUNS}  # who does one of these is a caller,
 
 def no_symbol(ix: Index, symbol: str, side: str) -> str:
     """What *symbol* is, if no function, class or constant of the graph: a model also asks for fields, columns and keys. The lines where the
-    name stands, each with the function around it; and for ``Owner.member`` with a known owner, where the owner is."""
+    name stands, each with the function around it; and for ``Owner.member`` with a known owner, where the owner is. A path that names no file is none of these:
+    the lines that have its ending say nothing of it."""
+    if (place := _PLACE.fullmatch(symbol.strip())) and _is_path(ix, place[1]):
+        called = [path for path in ix.snap.files if PurePosixPath(path).name == PurePosixPath(place[1]).name]
+        others = f" Files called so: {', '.join(called[:8])}{f' and {len(called) - 8} more' if called[8:] else ''}." if called else ""
+        return f"There is no file `{place[1]}` in the project {'after' if side == 'head' else 'before'} the change.{others}"
     name = re.sub(r"\W+$", "", re.split(r"::|[.:#/]", symbol.strip().rstrip("()"))[-1])
     owner = symbol.strip()[: symbol.strip().rfind(name)].rstrip(".:") if name else ""
     ids = ix.names.find(owner)[0] if owner and ix.names.file(owner) is None else []
@@ -115,9 +121,18 @@ def _inside(ix: Index, path: str, line: int) -> str:
 _PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
 
 
-def named_place(ix: Index, name: str) -> tuple[str, int, int] | None:
-    """An exact file and line request, with an unambiguous path and a forward range."""
-    if (place := _PLACE.fullmatch(name.strip())) and place[2] and (path := ix.names.file(place[1])):
+#: ``shop/cart.py:b12-40``: the same lines before the change, in the form in which an issue names them
+_OLD_PLACE = re.compile(r"([^:]+):b(\d+)(?:-b?(\d+))?")
+
+
+def _is_path(ix: Index, said: str) -> bool:
+    """Whether it is written as the path of a file: with a folder, and with an ending that files of the project have."""
+    return "/" in said and PurePosixPath(said).suffix in {PurePosixPath(path).suffix for path in ix.snap.files} - {""}
+
+
+def named_place(ix: Index, name: str, *, is_old: bool = False) -> tuple[str, int, int] | None:
+    """An exact file and line request, with an unambiguous path and a forward range. *is_old*: one for lines as they were before the change, whose index *ix* is."""
+    if (place := (_OLD_PLACE if is_old else _PLACE).fullmatch(name.strip())) and place[2] and (path := ix.names.file(place[1])):
         try:
             first, last = int(place[2]), int(place[3] or place[2])
         except ValueError:  # Python limits integer conversion of unusually long strings of digits
@@ -127,16 +142,17 @@ def named_place(ix: Index, name: str) -> tuple[str, int, int] | None:
     return None
 
 
-def place_lines(ix: Index, path: str, first: int, last: int) -> str:
+def place_lines(ix: Index, path: str, first: int, last: int, *, is_old: bool = False) -> str:
     """The requested lines themselves. Long lines use the same clipping as any other code excerpt."""
+    b, before = ("b", ", as they were before the change") if is_old else ("", "")
     last = min(last, len(ix.snap.lines(path)))
     rows = _numbered(ix, path, first, min(last, first + MAX_PLACE_LINES - 1))
     if not rows:
-        return f"{path} has {last} lines."
+        return f"{path} has {last} lines{before}."
     end = first + len(rows) - 1
     if end < last:
-        rows.append(f'      … ask context("{path}:{end + 1}-{last}")')
-    return "\n".join([f"The lines at {path}:{first}-{end}", *rows])
+        rows.append(f'      … ask context("{path}:{b}{end + 1}-{last}")')
+    return "\n".join([f"The lines at {path}:{b}{first}-{end}{before}", *rows])
 
 
 def callers(ix: Index, symbol: str, *, of: int = 1, left: list[tuple[str, int]] | None = None) -> str:
