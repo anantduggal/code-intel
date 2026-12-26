@@ -199,3 +199,25 @@ def test_what_may_be_without_a_value_is_not_sure(tmp_path: Path, code: str, sure
     graph = build_graph(tmp_path, {**PACKAGE, "server.ts": ITEMS, **web})
     links = [e for e in graph.iter_edges() if e.type == EdgeType.CALLS_ENDPOINT and "web/page.ts" in e.source_id]
     assert {e.target_id: e.confidence for e in links} == {f"endpoint:GET:/{version}/items": sure for version in asked.split()}
+
+
+HELD = "const options = { headers: settings }\n  return fetch('/api/orders', options)"
+GIVEN = "const options = {}\n  options.headers = settings\n  return fetch('/api/orders', options)"
+CALLED = "const options = { url: '/api/orders', go: settings }\n  options.go()\n  return fetch(options.url)"
+
+
+@pytest.mark.parametrize(
+    ("of", "file", "code", "reached"),
+    [
+        *((of, "ask.ts", HELD, ONE) for of in ("any", "unknown", "object", "Settings", "z.infer<typeof shape>")),
+        ("any", "ask.js", HELD, ONE),
+        ("any", "ask.ts", GIVEN, ONE),
+        ("any", "ask.ts", CALLED, {OLD: 0.6}),  # what runs there may write into its object
+    ],
+)
+def test_a_value_whose_type_cannot_be_read_ends_no_build(tmp_path: Path, of: str, file: str, code: str, reached: dict[str, float]) -> None:
+    """It may be a function, and nobody can say which. The build of the whole project ended there with an AttributeError."""
+    types = "import type { Settings } from 'some-package'\nimport { z } from 'zod'\nconst shape = z.object({ a: z.string() })\n"
+    conf = f"{types}export let settings: {of}\nexport function init(given: {of}): void {{ settings = given }}\n"
+    ask = f"import {{ settings }} from './conf'\nexport function ask() {{\n  {code}\n}}\n"
+    assert _asked(build_graph(tmp_path, {**PACKAGE, "conf.ts": conf, file: ask})) == reached
