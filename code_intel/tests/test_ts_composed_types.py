@@ -125,6 +125,20 @@ export function both(...all: any[]): any {}
     assert _opened(tmp_path, f"import {{ both }} from './both'\n{nested}.open()", more={"both.ts": code}) == {"Box": True}
 
 
+@pytest.mark.parametrize("types", ["Goer<Box> & Goer<Crate>", "Named<Box> & Goer<Crate>"])
+def test_a_method_that_comes_in_twice_is_still_one(tmp_path: Path, types: str) -> None:
+    """Both parts are made of the same declaration, so the call can enter no other."""
+    code = f"""import {{ Box, Crate }} from "./box"
+export class Way {{ go(n: number) {{}} }}
+type Goer<T> = Way & {{ held: T }}
+type Named<T> = Goer<T> & {{ name: string }}
+export function f(x: {types}) {{ x.go(1) }}
+"""
+    files = {"box.ts": "export class Box { open() {} }\nexport class Crate { open() {} }\n", "way.ts": code}
+    links = [e for e in build_graph(tmp_path, files).iter_edges() if e.type == EdgeType.CALLS and e.source_id == "way.ts:f:Function"]
+    assert [(e.target_id, e.confidence >= 0.7) for e in links] == [("way.ts:Way.go:Method", True)]
+
+
 @pytest.mark.parametrize(
     ("code", "opened"),
     [
@@ -439,3 +453,14 @@ export class Shop { "on-save"(app: any) { app.get("/x", () => load()) }\n 'open'
     links = build_graph(tmp_path, {"lib.ts": "export function load() {}\n", "a.ts": code}).iter_edges()
     handed = {e.source_id.split(":")[1] for e in links if e.type == EdgeType.REFERENCES and "app.get" in e.target_id}
     assert handed == {"Shop.on-save", "Shop.open"}
+
+
+@pytest.mark.parametrize(
+    "held", ["Store & { name: string }", "{ name: string } & Pick<Store, 'get' | 'set'>", "Omit<Store, 'name'> & { on: 1 }"]
+)
+def test_a_method_that_is_written_inside_an_omit_is_one_of_the_alias(tmp_path: Path, held: str) -> None:
+    code = f"""type Store = Omit<{{ get(): number; set(v: number): void; drop(): void }}, "drop">
+export function f(x: {held}) {{ x.get(); x.set(1) }}
+"""
+    links = [e for e in build_graph(tmp_path, {"a.ts": code}).iter_edges() if e.type == EdgeType.CALLS]
+    assert {e.target_id.split(":")[1]: e.confidence >= 0.7 for e in links} == {"Store.get": True, "Store.set": True}
