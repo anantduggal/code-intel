@@ -1253,7 +1253,11 @@ class _Head:
             thing = self.type_of(module, on, at)
             if thing is None and owner is not None:
                 return True
-            if thing is not None and thing.id and (thing.id == gone.file_path or owner in self._line(thing.id)):
+            if thing is None:
+                continue
+            if thing.id == gone.file_path or (thing.what in ("class", "instance", "super") and owner in self._line(thing.id)):
+                return True
+            if thing.what == "unsure" and owner is None and self.can_mean(module.path, thing.id, gone.file_path):
                 return True
         return False
 
