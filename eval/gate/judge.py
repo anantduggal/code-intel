@@ -232,13 +232,18 @@ def _stands_in(name: str, text: str) -> bool:
     return len(text) >= A_TEXT or re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text) is not None
 
 
+def _sure(graph: dict[str, Any], link: str, line: int) -> float:
+    """How sure a link is in one of its lines: it has the certainty of its surest one, and a line that is less sure says so itself."""
+    return graph.get("less_sure", {}).get(link, {}).get(str(line), graph["links"][link][0])
+
+
 def _leads(graph: dict[str, Any]) -> dict[str | tuple[str, int], dict[str, float]]:
     """Where each symbol and each line of a file leads to, and how surely."""
     leads: dict[str | tuple[str, int], dict[str, float]] = defaultdict(dict)
     for link, (sure, lines, _) in graph["links"].items():
         _, user, target = link.split("\t")
-        for start in (user, *((_file(user), line) for line in lines)):
-            leads[start][target] = max(leads[start].get(target, 0.0), sure)
+        for start, how in ((user, sure), *(((_file(user), line), _sure(graph, link, line)) for line in lines)):
+            leads[start][target] = max(leads[start].get(target, 0.0), how)
     return leads
 
 
@@ -256,7 +261,7 @@ def _new_ones(
 
 
 def links(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[Fault]:
-    """Each link that is gone or less sure. One is not gone where the same line leads to the same symbol still, from another user or by another kind of
+    """Each link that is gone or less sure, as a whole or in one of its lines. One is not gone where the same line leads to the same symbol still, from another user or by another kind of
     link: a function in a function that is a symbol now takes over the calls in it. Nor where the line leads there through symbols that are new:
     ``api.get(..)`` was a use of all that ``const api = create(root())`` uses, and now it is one of ``api``. A line that names the symbol itself has to
     lead to it: ``api.get(root())``."""
@@ -275,20 +280,23 @@ def links(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[F
         return next((first for first, symbol in ways if leads[symbol].get(target, 0.0) >= sure), None)
 
     before: dict[tuple[str, int, str], float] = defaultdict(float)
-    for link, (sure, lines, _) in was.items():
+    for link, (_, lines, _) in was.items():
         _, user, target = link.split("\t")
         for line in lines:
-            before[_file(user), line, target] = max(before[_file(user), line, target], sure)
+            before[_file(user), line, target] = max(before[_file(user), line, target], _sure(base["graph"], link, line))
     for link, (sure, lines, _) in now.items():
-        if sure < CERTAIN or was.get(link, [0.0])[0] >= CERTAIN:
+        if sure < CERTAIN:
             if link not in was:
                 notes.seen["uncertain links that are new"].append(f"{_shown(link)} | {sure}, lines {lines[:8]}")
             continue
         _, user, target = link.split("\t")
-        if link in was:
-            yield Fault("surer", _shown(link), f"{was[link][0]} -> {sure}, lines {lines[:8]}")
-        elif not lines or any(before.get((_file(user), line, target), 0.0) < CERTAIN for line in lines):
-            yield Fault("new link", _shown(link), f"{sure}, lines {lines[:8]}")
+        surely = [line for line in lines if _sure(new["graph"], link, line) >= CERTAIN > before.get((_file(user), line, target), 0.0)]
+        if link in was and was[link][0] < CERTAIN:
+            yield Fault("surer", _shown(link), f"{was[link][0]} -> {sure}, lines {(surely or lines)[:8]}")
+        elif link not in was and (surely or not lines):
+            yield Fault("new link", _shown(link), f"{sure}, lines {surely[:8]}")
+        elif surely:
+            yield Fault("new line of a link", _shown(link), f"{sure}, lines {surely[:8]}")
     for link, (sure, lines, _) in was.items():
         if link in now:
             if now[link][2] != base["graph"]["links"][link][2]:
@@ -296,14 +304,19 @@ def links(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[F
             if now[link][0] < sure:
                 yield Fault("less sure", _shown(link), f"{sure} -> {now[link][0]}")
             _, user, target = link.split("\t")
-            for line in sorted({*lines} - {*now[link][1]}):
-                if through((_file(user), line), target, sure) is None:
+            for line in lines:
+                place, had = (_file(user), line), _sure(base["graph"], link, line)
+                if line in now[link][1]:
+                    if now[link][0] >= sure and leads[place][target] < had:
+                        yield Fault("less sure", _shown(link), f"line {line}: {had} -> {leads[place][target]}")
+                elif through(place, target, had) is None:
                     yield Fault("line of a link", _shown(link), f"line {line}")
                 else:
                     notes.many["lines that lead there by another user or a new symbol"] += 1
             continue
         _, user, target = link.split("\t")
-        by = [through(start, target, sure) for start in ([(_file(user), line) for line in lines] or [user])]
+        starts = [((_file(user), line), _sure(base["graph"], link, line)) for line in lines] or [(user, sure)]
+        by = [through(start, target, how) for start, how in starts]
         if None in by:
             yield Fault("link", _shown(link), f"{sure}, lines {lines[:8]}")
         elif not any(by):

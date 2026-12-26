@@ -307,6 +307,39 @@ def test_a_line_that_leads_there_by_a_new_symbol_is_there_still(
     assert lost == ({"line of a link" if is_a_line else "link"} if is_lost else set())
 
 
+OF_TOTAL = f"CALLS\t{TOTAL}\t{PRICE}"
+
+
+@pytest.mark.parametrize(
+    ("case", "was", "now", "told"),
+    [
+        ("the line falls", {CALL: {5: 0.9, 7: 0.9}}, {CALL: {5: 0.9, 7: 0.6}}, ["less sure"]),
+        ("both fall, which is one thing to read", {CALL: {5: 0.9, 7: 0.9}}, {CALL: {5: 0.6, 7: 0.6}}, ["less sure"]),
+        ("it falls, and another user has it", {CALL: {5: 0.9, 7: 0.9}}, {CALL: {5: 0.9, 7: 0.6}, OF_TOTAL: {7: 0.9}}, []),
+        ("it was unsure and is with another user", {CALL: {5: 0.9, 7: 0.6}}, {CALL: {5: 0.9}, OF_TOTAL: {7: 0.6}}, []),
+        ("both are with another user", {CALL: {5: 0.9, 7: 0.6}}, {OF_TOTAL: {5: 0.9, 7: 0.6}}, []),
+        ("it was unsure and is gone", {CALL: {5: 0.9, 7: 0.6}}, {CALL: {5: 0.9}}, ["line of a link"]),
+        ("a sure line more", {CALL: {5: 0.9}}, {CALL: {5: 0.9, 7: 0.9}}, ["new line of a link"]),
+        ("an unsure one is sure", {CALL: {5: 0.9, 7: 0.6}}, {CALL: {5: 0.9, 7: 0.9}}, ["new line of a link"]),
+        ("an unsure line more", {CALL: {5: 0.9}}, {CALL: {5: 0.9, 7: 0.6}}, []),
+        ("the first sure line beside an unsure one", {CALL: {7: 0.6}}, {CALL: {5: 0.9, 7: 0.6}}, ["surer"]),
+    ],
+)
+def test_each_line_of_a_link_is_as_sure_as_it_says(
+    case: str, was: dict[str, dict[int, float]], now: dict[str, dict[int, float]], told: list[str]
+) -> None:
+    """The link has the certainty of its surest line. A list of ``A | B`` writes ``A.name`` perhaps, and the constant of ``A`` below it surely."""
+
+    def side_of(links: dict[str, dict[int, float]]) -> dict[str, Any]:
+        graph = {
+            "links": {link: [max(at.values()), sorted(at), "x"] for link, at in links.items()},
+            "less_sure": {link: {str(line): sure for line, sure in at.items() if sure < max(at.values())} for link, at in links.items()},
+        }
+        return {**SIDE, "graph": {**SIDE["graph"], **graph}}
+
+    assert [fault.what for fault in judge.judged(side_of(was), side_of(now))[0]] == told, case
+
+
 @pytest.mark.parametrize(
     ("case", "users", "not_looked_at", "is_lost"),
     [
@@ -402,6 +435,12 @@ def test_a_note_that_kept_the_folder_of_its_build_names_no_symbol(tmp_path: Path
         "https://a.net:80:Function": False,
     }
     assert {text: (is_id := ask.ID.match(text)) is not None and is_id[3] in ask.KINDS for text in said} == said
+
+
+def test_a_line_is_less_sure_where_all_its_places_are() -> None:
+    """``places``: a line, its column, and how sure it is where that is less than the link."""
+    places = [[4, None, 0.6], [7], [9, 3, 0.6], [9, 8], [12, 1, 0.8], [12, 5, 0.6]]
+    assert _load("ask")._less_sure(1.0, {"places": places}) == {"4": 0.6, "12": 0.8}
 
 
 def test_what_is_said_to_break_in_merged_code_is_false_whoever_says_it() -> None:

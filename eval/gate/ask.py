@@ -45,6 +45,14 @@ def _lines(metadata: Any) -> list[int]:
     return sorted({*places, *([one] if one else [])})
 
 
+def _less_sure(of_link: float, metadata: Any) -> dict[str, float]:
+    """The lines of a link that are less sure than it: a link is as sure as its surest place."""
+    sure = dict[str, float]()
+    for line, *more in (metadata or {}).get("places", ()):
+        sure[str(line)] = max(sure.get(str(line), 0.0), more[1] if len(more) > 1 else of_link)
+    return {line: how for line, how in sure.items() if how < of_link}
+
+
 def _texts(said: Any) -> Iterator[str]:
     if isinstance(said, str):
         yield said
@@ -69,20 +77,19 @@ def graph(db: Path) -> dict[str, Any]:
         for text in _texts(notes):
             if (said := ID.match(text)) is not None and said[3] in KINDS and text not in ids:
                 nowhere.add(f"{of}\t{text}")
-    links = {}
+    links, less_sure = {}, {}
     for edge in stored.iter_edges():
         if str(edge.type) not in GROUPS:
-            links["\t".join((str(edge.type), edge.source_id, edge.target_id))] = [
-                edge.confidence,
-                _lines(edge.metadata),
-                _says(edge.metadata),
-            ]
+            link = "\t".join((str(edge.type), edge.source_id, edge.target_id))
+            links[link] = [edge.confidence, _lines(edge.metadata), _says(edge.metadata)]
+            if lines := _less_sure(edge.confidence, edge.metadata):
+                less_sure[link] = lines
     nodes = {
         node.id: [str(node.kind), node.start_line, node.end_line, _says(node.metadata), (node.metadata or {}).get("dead_status")]
         for node in stored.iter_nodes()
         if str(node.kind) not in ("Community", "Process")
     }
-    return {"links": links, "nodes": nodes, "nowhere": sorted(nowhere)}
+    return {"links": links, "less_sure": less_sure, "nodes": nodes, "nowhere": sorted(nowhere)}
 
 
 def drawn(db: Path, many: int) -> list[str]:
