@@ -43,7 +43,10 @@ A call links only to the definition its name binds to. Nothing is matched by nam
   - a parameter or inner declaration that shadows a module name.
 - **Exports follow the ES rules.** An explicit export beats `export *`. A name that two stars both provide is
   ambiguous and binds nothing, and `default` never passes through a star. A barrel (`index.ts`) resolves to the
-  real definition.
+  real definition, for a call and for the import itself: `import { Cart } from "./index"` links the file to `Cart` (IMPORTS, or USES_TYPE for
+  `import type`) and to `index.ts`, which it loads.
+  An import of a default that calls make, `export default connect(state)(memo(Nav))`, leads to what is in the middle, `Nav`; a call of it does not, for
+  what `connect` gives is no `Nav`.
 - **Method calls use types:** annotations, constructor parameter properties, `this.x = new C()`, `as`, return
   annotations (`Promise<T>` through `await`), element types of arrays, sets and maps (through `for…of`, indexing and
   callbacks such as `.map(x => …)`), interfaces and `extends` chains. A function without a return annotation that

@@ -904,14 +904,14 @@ export function builtIn() { const xs: Array<A> = []; return xs[0].go() }
 def test_what_a_name_of_a_module_is_is_worked_out_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each use of a name asks."""
     asked: Counter[tuple[str, str]] = Counter()
-    bound_by = TsCallTracer._bound_by
+    bound_by = TsCallTracer.bound_by
 
     def counted(self: TsCallTracer, m: Module, name: str) -> tuple | None:
         if m.path == "frontend/use.ts":
             asked[m.path, name] += 1
         return bound_by(self, m, name)
 
-    monkeypatch.setattr(TsCallTracer, "_bound_by", counted)
+    monkeypatch.setattr(TsCallTracer, "bound_by", counted)
     uses = "\n".join(f"export function f{n}(b: Box) {{ const x = new Box(); x.go(); b.go(); load().go() }}" for n in range(20))
     found = _calls(
         tmp_path,
