@@ -62,7 +62,7 @@ from pipeline.languages.go_of_a_library import NOTED_IN, NOTES
 from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
-from pipeline.ts_import_resolver import import_liveness
+from pipeline.ts_import_liveness import import_liveness
 from pipeline.ts_parser import DECLARED
 
 if TYPE_CHECKING:

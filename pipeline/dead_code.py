@@ -49,7 +49,7 @@ from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
 from pipeline.test_paths import is_only_a_conftest, is_test_path, is_test_place
 from pipeline.ts_file_walker import is_ts
-from pipeline.ts_import_resolver import import_liveness
+from pipeline.ts_import_liveness import import_liveness
 from pipeline.ts_parser import IDLE_LINES
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of

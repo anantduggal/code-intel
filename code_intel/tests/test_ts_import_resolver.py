@@ -21,6 +21,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.symbol_table import SymbolTable
+from pipeline.ts_import_liveness import import_liveness
 
 # ---------------------------------------------------------------------------
 # Helpers: build synthetic Frontend directory tree for testing
@@ -547,7 +548,7 @@ class TestEdgeCreation:
 
     def test_value_import_is_an_import_not_a_call(self, tmp_path: Path) -> None:
         """import { Foo } from '../components/Foo' links the file to Foo as an import; only a call site makes a call."""
-        from pipeline.ts_import_resolver import import_liveness, resolve_ts_imports
+        from pipeline.ts_import_resolver import resolve_ts_imports
 
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
@@ -768,7 +769,7 @@ class TestCLIIntegration:
 
 
 def test_a_file_forgets_what_its_import_no_longer_leads_to(tmp_path: Path) -> None:
-    from pipeline.ts_import_resolver import import_liveness, resolve_ts_imports
+    from pipeline.ts_import_resolver import resolve_ts_imports
 
     graph = KnowledgeGraph()
     shop = Node("frontend/shop.ts:shop.ts:File", "shop.ts", NodeKind.FILE, "frontend/shop.ts")
