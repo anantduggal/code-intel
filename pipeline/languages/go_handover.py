@@ -3,7 +3,8 @@
 The place stops compiling when the type no longer has the methods the interface asks for, so it depends on each of them:
 a REFERENCES link to the method, and a USES_TYPE link to the interface's own, whose shape it needs and which it does not run, for each
 place, with the interface in ``via_interface``. Where the type surely has no such method, which Go refuses, the second link names it in
-``lacks``. The places are
+``lacks``, with its package in ``lacks_of``; an interface that is not the module's has no symbol, so there the link goes to the type itself and
+has the method in ``asks_for``. The places are
 those where the language assigns a value to a type (Go spec, "Assignability"), asserts one or satisfies a constraint. An
 interface of another module is left out, unless it is the standard library's: its methods cannot be seen.
 """
@@ -77,8 +78,11 @@ class Handover:
             hidden_in = self.p.package_of_hidden(wanted, name)
             offered, asked = self.w.meant(given, name, of_package=hidden_in), self.w.meant(wanted, name)
             own = {method for method, _sure, _twin in offered}
-            is_refused = bool(asked) and not (twin or possible) and self.p.lacks(given, name, signature, self.w.gf, hidden_in)
-            lacks = {"lacks": given.name.partition("#")[0]} if is_refused else {}
+            itself = None if asked else self.p.type_node(given.pkg, given.name)
+            is_refused = bool(asked or itself) and not (twin or possible) and self.p.lacks(given, name, signature, self.w.gf, hidden_in)
+            lacks = {"lacks": given.name.partition("#")[0], "lacks_of": given.pkg} if is_refused else {}
+            if itself and is_refused:
+                self.w.method_reference(user, itself, 1.0, n, kind=EdgeType.USES_TYPE, via_interface=via, asks_for=name, **lacks)
             for method, sure, _twin in [*offered, *asked] if offered != asked else ():
                 if (user, method, n.start_byte) not in self._done:
                     self._done.add((user, method, n.start_byte))
@@ -96,7 +100,8 @@ class Handover:
             interface = self.p.underlying(wanted) if self._asks(wanted) else None
             if given is not None and isinstance(interface, (TypeRef, InterfaceOf)):
                 asked = self.p.method_set(interface)
-                if all(self.p.member_type(given, name, self.w.gf) is not None for name in asked):
+                is_a_type = isinstance(given, TypeRef) and self.p.is_type(given) and not self.p.may_be_an_interface(given)
+                if is_a_type or all(self.p.member_type(given, name, self.w.gf) is not None for name in asked):
                     return self.give(given, wanted, user, n)
 
     def _asks(self, t: GoType | None) -> bool:
