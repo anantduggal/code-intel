@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An update follows a module that is loaded behind a comment.** `export const load = () => import(/* webpackChunkName: "till" */ "./shop")` in one
+  file, `(await load()).open()` in another: when `open` was taken out of `shop.ts` and came back, or was new there, an update of the graph did not link
+  the call again; a whole build did. The same held for `require` and for a comment on a line of its own.
 - **Go: a program's own packages are no public API.** A review of a change to `gh` or `golangci-lint` warned of each exported name that changed, as if others imported it. A
   module that has a program and nowhere offers itself as a library promises only the packages that its texts or examples show by their import path, as `ollama/api`. A
   library that also ships a command is told of as before.
