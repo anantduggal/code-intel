@@ -1,0 +1,14 @@
+# What code-intel says for certain of a commit that people merged, and that was read: project | commit | true or false | what
+# False: a new version may take a line away and never needs a new one. True: merged code can break in a test that is skipped or in a file that nobody
+# loads, and a version that says it no more has lost a right answer. Whoever writes a line here says in the pull request who read it.
+# `//go:build ignore`: Go never compiles this file (read in its source, 25 December 2026)
+ugorji-go | a005343c297d | false | codec/xml.go:xml.go:File
+ugorji-go | a005343c297d | false | codec/xml.go:XMLHandle.newEncDriver:Method
+# `**extra` goes out of Field, and two tests that are skipped still call it with `include=`; pydantic/color.py goes, and a plugin for hypothesis still
+# imports it (read in its source, 26 December 2026)
+pydantic | f0521865387b | true | broken-call pydantic/fields.py:Field:Function
+pydantic | f0521865387b | true | tests/test_main.py:test_model_export_inclusion.Model:Class
+pydantic | f0521865387b | true | tests/test_main.py:test_model_export_inclusion_inheritance.Parent:Class
+pydantic | f0521865387b | true | tests/test_main.py:test_model_export_inclusion_inheritance.Sub:Class
+pydantic | f0521865387b | true | removed-still-referenced pydantic/color.py:Color:Class
+pydantic | f0521865387b | true | pydantic/v1/_hypothesis_plugin.py:_hypothesis_plugin.py:File

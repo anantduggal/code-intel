@@ -571,17 +571,18 @@ def answers(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator
         yield from fields(name, old, young, notes)
 
 
-def certain(base: dict[str, Any], new: dict[str, Any], known: set[str], notes: Notes) -> Iterator[Fault]:
+def certain(base: dict[str, Any], new: dict[str, Any], known: dict[str, str], notes: Notes) -> Iterator[Fault]:
     """What the new version says for certain about a commit that people merged: that a caller breaks, that something is an error. Merged code compiles and
     its callers were changed with it, so each such word is false, whoever said it first. What both say wrongly is seen here alone, and stands apart: it is
-    a fault of the present version. *known*: those that were read, ``project | commit | what``."""
+    a fault of the present version. *known*: those that were read, ``project | commit | what``, each true or false.
+    A true one that the new version says no more is gone from its answer, and :func:`answers` tells it."""
     for name, said in new["answers"].items():
         if (commit := re.match(r"[0-9a-f]{12}(?=, )", name)) is None or not said:
             continue
         rows = [row["id"] for row in (said.get("tiers") or {}).get("will_break", ())]
         for what in rows + _errors(said):
-            if f"{new['project']} | {commit[0]} | {what}" in known:
-                notes.many["false for certain, and known"] += 1
+            if (read := known.get(f"{new['project']} | {commit[0]} | {what}")) is not None:
+                notes.many[f"said for certain of merged code, and read: {read}"] += 1
             else:
                 before = base["answers"].get(name) or {}
                 is_old = what in _errors(before) or what in [row["id"] for row in (before.get("tiers") or {}).get("will_break", ())]
@@ -593,7 +594,7 @@ def _errors(said: dict[str, Any]) -> list[str]:
     return [f"{f.get('rule')} {f.get('symbol')}" for f in said.get("findings") or () if f.get("severity") == "error"]
 
 
-def judged(base: dict[str, Any], new: dict[str, Any], known: set[str] | None = None) -> tuple[list[Fault], Notes]:
+def judged(base: dict[str, Any], new: dict[str, Any], known: dict[str, str] | None = None) -> tuple[list[Fault], Notes]:
     notes = Notes()
     found = [*endings(base, new, notes), *costs(base, new, notes), *complaints(base, new)]
     if known is not None:
@@ -699,9 +700,10 @@ def parts(path: Path) -> list[dict[str, Any]]:
     return said if isinstance(said, list) else [said]
 
 
-def _known() -> set[str]:
-    lines = (Path(__file__).resolve().parent / "known_false.txt").read_text().splitlines()
-    return {" | ".join(part.strip() for part in line.split("|")) for line in lines if line and not line.startswith("#")}
+def _known() -> dict[str, str]:
+    lines = (Path(__file__).resolve().parent / "certain.txt").read_text().splitlines()
+    parts = [[part.strip() for part in line.split("|")] for line in lines if line and not line.startswith("#")]
+    return {f"{project} | {commit} | {what}": read for project, commit, read, what in parts}
 
 
 def _step(fault: Fault, side: dict[str, Any]) -> str:

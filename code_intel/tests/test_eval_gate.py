@@ -561,12 +561,18 @@ def test_a_line_is_less_sure_where_all_its_places_are() -> None:
 def test_what_is_said_to_break_in_merged_code_is_false_whoever_says_it() -> None:
     side_of_a_commit = {**copy.deepcopy(SIDE), "answers": {"0123456789ab, one of the last: pr": SIDE["answers"]["one: diff-impact"]}}
     rule = side_of_a_commit["answers"]["0123456789ab, one of the last: pr"]["findings"][0]
-    said = [fault[:2] for fault in judge.judged(side_of_a_commit, side_of_a_commit, set())[0]]
+    said = [fault[:2] for fault in judge.judged(side_of_a_commit, side_of_a_commit, {})[0]]
     where = f"0123456789ab, one of the last: pr: {PAY}"
     assert said == [("false for certain, and the present version says it, too", where)] and rule["severity"] == "info"
     silent = {**side_of_a_commit, "answers": {}}
-    assert ("false for certain", where) in [fault[:2] for fault in judge.judged(silent, side_of_a_commit, set())[0]]
-    assert judge.judged(side_of_a_commit, side_of_a_commit, {f"shop | 0123456789ab | {PAY}"})[0] == []
+    assert ("false for certain", where) in [fault[:2] for fault in judge.judged(silent, side_of_a_commit, {})[0]]
+    # it can be true, too: in a test that is skipped, say. Then a version that says it no more has lost it
+    known = {f"shop | 0123456789ab | {PAY}": "true"}
+    assert judge.judged(side_of_a_commit, side_of_a_commit, known)[0] == []
+    lost = copy.deepcopy(side_of_a_commit)
+    lost["answers"]["0123456789ab, one of the last: pr"]["tiers"]["will_break"] = []
+    assert ("answer", where) in [fault[:2] for fault in judge.judged(side_of_a_commit, lost, known)[0]]
+    assert set(judge._known().values()) == {"true", "false"}
 
 
 def test_what_a_repair_brings_back_is_told_and_speaks_against_nothing() -> None:
@@ -730,7 +736,7 @@ def test_what_one_commit_costs_begins_with_the_graph_of_the_one_before_and_no_ot
     assert finds_it == {f"{warm}: pr"}  # it looks below the folder it is started in, and that is another one
     assert out["updates"][judge.ONE] == {"mode": mode, "gone": [], "new": [], "says something else": [], "symbols": []}
     # merged code compiles, so an error that a warm answer tells is false, too
-    told = {fault.where.rpartition(": ")[0] for fault in judge.certain({"answers": {}}, out, set(), judge.Notes())}
+    told = {fault.where.rpartition(": ")[0] for fault in judge.certain({"answers": {}}, out, {}, judge.Notes())}
     assert told == {
         f"{warm}: review",
         f"{warm}: {judge.HANDED}",
