@@ -15,10 +15,9 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from code_intel.review.checks import Context, is_test_path
-from code_intel.review.contracts import dotted, file_imports, resolve
+from code_intel.review.contracts import dotted, resolve
 from code_intel.review.libraries import RULE_PACKS, RulePack
 from code_intel.review.model import Evidence, Finding
-from pipeline.source import parse_python
 
 # where a repository declares its dependencies, root first
 _DEP_FILES = (
@@ -71,12 +70,8 @@ def _changed_files(ctx: Context) -> Iterator[_File]:
     for path, added in sorted(ctx.added_by_file.items()):
         if not ctx.head.is_python(path) or is_test_path(path) or not added:
             continue
-        lines = ctx.head.lines(path)
-        try:
-            tree = parse_python("\n".join(lines))
-        except (SyntaxError, ValueError):
-            continue
-        yield _File(path, tree, file_imports(lines), added)
+        if (source := ctx.python_head.get(path)) is not None:
+            yield _File(path, source.tree, source.imports, added)
 
 
 def _functions(node: ast.AST) -> Iterator[_Function]:

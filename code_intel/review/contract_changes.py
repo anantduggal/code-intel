@@ -32,12 +32,11 @@ from code_intel.constants import PYTHON_EXTENSIONS, NodeKind
 from code_intel.review.checks import by_name_alone, class_bases, qual_of, span
 from code_intel.review.model import Evidence, Finding
 from pipeline.languages.of_file import is_written_in
-from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.models import Node
     from code_intel.review.checks import Context
-    from code_intel.review.snapshot import Snapshot
+    from code_intel.review.python_sites import Sources
 
 MAX_SITES = 8  # call sites listed as evidence of one contract change
 _BROAD = {"Exception", "BaseException"}
@@ -79,7 +78,7 @@ def check_contracts(ctx: Context) -> list[Finding]:
         head, base = ctx.hix.symbols.get(sid), ctx.bix.symbols.get(sid)
         if head is None or base is None or head.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or ctx.hix.is_test(head):
             continue
-        new, old = contract_of(ctx.head, head), contract_of(ctx.base, base)
+        new, old = contract_of(ctx.python_head, head), contract_of(ctx.python_base, base)
         if new is None or old is None:
             continue
         for change in _changes(new, old):
@@ -92,9 +91,9 @@ def check_contracts(ctx: Context) -> list[Finding]:
 # -- a function's contract -------------------------------------------------------------------------------------------
 
 
-def contract_of(snap: Snapshot, n: Node) -> Contract | None:
-    """What *n* (a Python function or method) returns and raises at *snap*; None when its def cannot be read."""
-    fn = _function(snap, n)
+def contract_of(sources: Sources, n: Node) -> Contract | None:
+    """What *n* (a Python function or method) returns and raises on this review side."""
+    fn = _function(sources, n)
     if fn is None:
         return None
     c = Contract()
@@ -145,19 +144,12 @@ def _changes(new: Contract, old: Contract) -> Iterator[Change]:
         yield Change("keys", what, min(new.keys.values()), tuple(gone))
 
 
-def _function(snap: Snapshot, n: Node) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-    """The def of *n* in its file at *snap*: the one of its name nearest its start line."""
+def _function(sources: Sources, n: Node) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The definition of *n* nearest its start line."""
     if not is_written_in(n, "python", PYTHON_EXTENSIONS):
         return None
-    try:
-        tree = parse_python("\n".join(snap.lines(n.file_path)))
-    except (SyntaxError, ValueError):
-        return None
-    defs = [d for d in ast.walk(tree) if isinstance(d, ast.FunctionDef | ast.AsyncFunctionDef) and d.name == n.name]
-    a, b = span(n)
-    inside = [d for d in defs if a <= d.lineno <= b]
-    at = n.start_line or a
-    return min(inside or defs, key=lambda d: abs(d.lineno - at), default=None)
+    parsed = sources.get(n.file_path, python=True)
+    return parsed.nearest_function(n, *span(n)) if parsed is not None else None
 
 
 def own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
@@ -225,7 +217,7 @@ def _at_risk(ctx: Context, fn: Node, change: Change, new: Contract, old: Contrac
 
 def _calls(ctx: Context, caller: Node, line: int, name: str) -> Iterator[tuple[ast.Call, dict[ast.AST, ast.AST], ast.AST]]:
     """The calls of *name* on *line* inside *caller*, with the parent links of the caller's body and that body."""
-    scope = _function(ctx.head, caller) if caller.kind in (NodeKind.FUNCTION, NodeKind.METHOD) else None
+    scope = _function(ctx.python_head, caller) if caller.kind in (NodeKind.FUNCTION, NodeKind.METHOD) else None
     if scope is None:
         return
     parents = {child: node for node in ast.walk(scope) for child in ast.iter_child_nodes(node)}
