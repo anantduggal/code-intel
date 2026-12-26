@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review by Codex costs what it says.** Codex 0.180 offers the model tools to start agents of its own, and the review left them on. Codex tells what the first agent used and nothing of the others, so the price under
+  a review could be too low, and the limit of what a review may cost did not see them. They are off now in every call of Codex that a review makes.
 - **A review by Codex no longer waits 15 minutes for nothing.** When Codex took more than two seconds to read its question, as on a busy machine, it got only the beginning of it and waited for the rest, which never came. That
   step of the review ended after 900 seconds without an answer; where it was the first one, there was no review at all. Now the whole question lies ready before Codex starts.
 - **A review with the graph tells of as many questions as it kept.** One that was still being answered when the model had ended could be counted besides, so now and then a review said that a question was
