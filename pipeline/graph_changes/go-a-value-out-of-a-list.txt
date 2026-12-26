@@ -1,0 +1,2 @@
+A value out of a list of lists by two names (`grid[p.x][p.y]`) and what a function out of a list gives and takes (`handlers[n](c)`) have their types in Go:
+the calls, the fields and the places at an interface behind them have links.

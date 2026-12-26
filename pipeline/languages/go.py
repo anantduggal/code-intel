@@ -2713,6 +2713,19 @@ class _CallWalker:
         given = self.p.type_given(pkg, name, self.gf) if own is None and ipath in self.p._packages else None
         return given[0] if given is not None else own or pkg.func_types.get(name) or self.p.var_type(ipath, name)
 
+    def out_of_a_list(self, call) -> GoType | None:
+        """The function that `all[i](x)` or `x.y.all[r.at](x)` calls: the grammar reads the index as a type argument, and the first as a conversion."""
+        return self.p.underlying(_first(settled(self._out_of_a_list(call))))
+
+    def _out_of_a_list(self, call) -> _Asking:
+        if call.type == "type_conversion_expression":
+            written = instantiated(call)
+            called = _first((yield self._values(written))) if written is not None and written.type == "generic_type" else None
+        else:
+            listed = self.p.underlying(_first((yield self._values(call.child_by_field_name("function")))))
+            called = listed.elem if isinstance(listed, ListOf) and call.child_by_field_name("type_arguments") is not None else None
+        return (called,) if isinstance(self.p.underlying(called), FuncOf) else ()
+
     def called_as_conversion(self, n) -> SyntaxNode | None:
         """What `f[T](x)` or `x.m[T](y)` calls: the grammar reads one type and one value as a conversion to a generic type,
         which it is only where the name is one of a type."""
@@ -2802,6 +2815,8 @@ class _CallWalker:
         t = expr.type
         if t == "call_expression":
             return (yield self._once(expr, self._called))
+        if t == "type_conversion_expression" and (of_list := (yield self._out_of_a_list(expr))):
+            return (yield self._results(_first(of_list), [expr.child_by_field_name("operand")], []))
         if expr.type == "type_conversion_expression" and (called := self.called_as_conversion(expr)) and (written := instantiated(expr)):
             types = part(written, "type_arguments").named_children
             return (yield self._results(_first((yield self._values(called))), [expr.child_by_field_name("operand")], types))
@@ -2830,7 +2845,8 @@ class _CallWalker:
             return (yield self._once(expr, self._part_of))
         if t == "slice_expression":
             return (yield self._values(expr.child_by_field_name("operand")))[:1]
-        if t == "generic_type":
+        # `x.all[i]` where the grammar expects a type, and `x.all[r.at][r.key]`, which it takes for one
+        if t == "generic_type" or (t == "type_instantiation_expression" and part(expr, "type").type == "generic_type"):
             of = self.p.underlying(_first((yield self._values(expr.child_by_field_name("type")))))
             return (of.elem if isinstance(of, ListOf) else None,)
         return (None,)
@@ -2876,6 +2892,8 @@ class _CallWalker:
                 return ()
             value = _first((yield self._values(first))) if name != "make" else None
             return (value if value is not None or name not in ("new", "make") else self.type_of(first),)
+        if of_list := (yield self._out_of_a_list(expr)):
+            return (yield self._results(_first(of_list), values, []))
         written = expr.child_by_field_name("type_arguments")
         return (yield self._results(_first((yield self._values(fn))), values, written.named_children if written is not None else []))
 

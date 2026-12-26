@@ -66,6 +66,12 @@ def _handed(tmp_path: Path, code: str) -> list[str]:
         ("func f(list []Store) { list = append(list, New()) }", DISK),
         ("type stores []Store\nfunc f(list, more stores) { list = append(list, more...) }", []),  # a list as it is, and no element of it
         ("type stores []Store\nfunc f(list, more stores) { list = append(list, New(), more[0]) }", DISK),
+        # a function out of a list: the grammar reads the index as a type
+        ("func f(all []func(Store), n int) { all[n](New()) }", DISK),
+        ("type T func(Store) *Disk\ntype r struct{ all []T; at int; in *r }\nfunc f(x *r) { x.all[x.at](New()) }", DISK),
+        ("type T func(Store) *Disk\ntype r struct{ all map[int]T; at int; in *r }\nfunc f(x *r) { x.in.all[x.at](New()) }", DISK),
+        ("type T = func(Store, int) *Disk\ntype r struct{ all []T; at int; in *r }\nfunc f(x *r) { x.in.all[x.at](New(), 1) }", DISK),
+        ("type T func(int) *Disk\ntype r struct{ all []T; at int }\nfunc f(x *r) { var s Store = x.all[x.at](1); _ = s }", DISK),
         ("func f() { _ = Store(New()) }", DISK),
         ("func f(s Store) { _ = s.(*Disk) }", DISK),
         ("func f(err error) { switch err.(type) { case *Missing: } }", MISSING),
