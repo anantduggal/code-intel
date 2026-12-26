@@ -35,8 +35,10 @@ if TYPE_CHECKING:
 
 _HOLE = "\2"  # around the number of a parameter
 _HOLES = re.compile(f"{_HOLE}(\\d+){_HOLE}")
-_NO_PATH = re.compile(r"[\s<>|;\"']")
-_MAX_LENGTH = 300  # of a path
+_NON_PATH_SIGNS = re.compile(r"[\x03-\x1f\x7f<>|;\"'\ud800-\udfff]")
+_MAX_PATH_CHARS = 300
+_MAX_PATH_BYTES = 1024 - 255  # Reserve one filename within macOS's 1,024-byte path limit.
+_MAX_NAME_BYTES = 255
 _MAX_DEPTH = 6  # objects in objects, and functions that give a path on to the next one
 #: The last names of functions that make a path. Whether it is one of these functions is asked later.
 _MAKES_A_PATH = frozenset({"join", "resolve", "dirname", "fileURLToPath", "pathToFileURL", "URL", "toString"})
@@ -303,7 +305,9 @@ class Given:
             of: set[str] = set()
             # ``path.resolve("src/jobs")`` and ``${process.cwd()}/src/jobs``: from where the program is started
             text = self.tr.requests.text(m, node, beyond=partial(self._beyond, walker, of)).removeprefix(f"{ANY}/")
-            for one in (text, *self._sources_of(walker, m, text)) if len(of) < 2 else ():
+            if len(of) >= 2 or not _path_shaped(text):
+                return
+            for one in (text, *self._sources_of(walker, m, text)):
                 if self._may_be_a_path(walker, m, one):
                     yield one, names, next(iter(of), "")
 
@@ -335,18 +339,27 @@ class Given:
             }
         else:
             return []
-        inside = sorted(path for path in paths if not path.startswith(".."))
+        inside = sorted(path for path in paths if not path.startswith("..") and ANY not in path and _path_shaped(path))
         return sorted({f"{HERE}{source}" for path in inside for source in self.tr.of_settings(walker.m.path, "sources", path)})
 
     def _may_be_a_path(self, walker: _Walker, m: Module, text: str) -> bool:
         """Whether it leads somewhere in the project, or says that it is a path. Where it leads, the first folder is known already."""
-        if not text.strip(f"{HERE}{ANY}./") or len(text) > _MAX_LENGTH or _NO_PATH.search(text):
+        if not _path_shaped(text):
             return False
         if text.startswith((HERE, "./", "../", _HOLE)):
             return True
         if text.startswith((ANY, "/", "#", "@")) or SCHEME.match(text):
             return False
         return text.partition("/")[0] in self._folders_near(walker, m)
+
+
+def _path_shaped(text: str) -> bool:
+    """Check text before it can ask the filesystem or leave a saved question."""
+    path = text.removeprefix(HERE)
+    if len(path) > _MAX_PATH_CHARS or not path.strip(f"{ANY}./ ") or _NON_PATH_SIGNS.search(path):
+        return False
+    encoded = path.encode("utf-8")
+    return len(encoded) <= _MAX_PATH_BYTES and all(len(part) <= _MAX_NAME_BYTES for part in encoded.split(b"/"))
 
 
 def _with_a_note_too_many(held: Mapping[str, _Notes], asked: Set[str]) -> list[str]:
