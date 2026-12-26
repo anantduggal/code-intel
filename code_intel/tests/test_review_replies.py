@@ -55,15 +55,15 @@ ROW = '{"issues":[{"path":"a.py","line":3,"what":"a \\"b\\" ]","evidence":["x"]}
         ('{"issues":[]}', 0),
         ('{"issues":[', 0),
         (ROW[:20], 0),
-        (f'{ROW},{{"what":"cut', 0),
-        (f"{ROW},", 0),
+        (f'{ROW},{{"what":"cut', 1),
+        (f"{ROW},", 1),
         ('{"issues":[{"what":"a","line":12', 0),  # of 123, say
         ("", 0),
         ("no", 0),
     ],
 )
 def test_an_answer_that_lacks_only_its_last_brackets_is_read(answer, many):
-    """One that breaks off inside of a sentence or behind a comma lacks more than that: nobody knows how much."""
+    """Of one that breaks off inside of a sentence or behind a comma, the finished ones are read: nobody knows how many it lacks."""
     assert len(parse_issues(answer)) == many
 
 

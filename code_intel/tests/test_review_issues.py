@@ -1020,6 +1020,16 @@ def test_an_answer_with_an_empty_list_is_a_review_that_found_nothing(shop, monke
     assert (code, json.loads(out)["verdict"]) == (0, "no-issues"), err
 
 
+@pytest.mark.parametrize("draws", [1, 2])
+def test_an_answer_that_breaks_off_gives_its_finished_issues_and_is_no_complete_review(shop, monkeypatch, draws):
+    """It gave none of them. Where another answer is whole, nothing is missing."""
+    cut = json.dumps({"issues": [CALLER]})[:-2] + ', {"path": "shop/cart.py", "line": 3, "what": "An em'
+    _said_by_codex(monkeypatch, cut, json.dumps({"issues": []}))
+    code, out, err = run(shop, "--backend", "codex", "--draws", str(draws), "--format", "json")
+    assert [i["path"] for i in json.loads(out)["issues"]] == ["shop/api.py"] and code == (2 if draws == 1 else 0), err
+    assert ("the model's answer is cut off or broken: one point is finished and stands here, there can be more" in err) == (draws == 1)
+
+
 def test_of_two_answers_the_one_that_can_be_read_is_the_review(shop, monkeypatch):
     _said_by_codex(monkeypatch, NOT_READ["cut off"], json.dumps({"issues": [CALLER]}))
     code, out, err = run(shop, "--backend", "codex", "--draws", "2", "--format", "json")

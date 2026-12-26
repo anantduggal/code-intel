@@ -41,7 +41,7 @@ from code_intel.review import start as start_text
 from code_intel.review.after import one_row
 from code_intel.review.already_there import Candidate, candidates
 from code_intel.review.around import ASKS, BY_THE_AUTHOR, TELLS, one_list
-from code_intel.review.backend import CODEX_MODEL, CODEX_REVIEW_OFF, _without_a_shell, codex_review_argv, head_of
+from code_intel.review.backend import CODEX_MODEL, CODEX_REVIEW_OFF, UnreadAnswer, _without_a_shell, codex_review_argv, head_of
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, build_context, is_test_path, span
 from code_intel.review.code_view import in_the_change
@@ -49,9 +49,10 @@ from code_intel.review.coverage import coverage
 from code_intel.review.graph_tools import ROOM, Clock, GraphTools
 from code_intel.review.issues import SAME_PLACE, Issue, as_one, as_said
 from code_intel.review.linemap import git_diff, parse_unified
-from code_intel.review.llm import NOT_REPORTED, _answer_object, diff_text, in_parts, unread_in
+from code_intel.review.llm import NOT_REPORTED, _answer_object, as_json, cut_in, diff_text, in_parts, unread_in
 from code_intel.review.model import IN_A_REPORT, Report
 from code_intel.review.price import Reply, Use, counted
+from code_intel.review.replies import closes_a_row, object_of, repaired
 from code_intel.review.resident import index_for
 from code_intel.review.scratch import scratch_folder, stop_waits
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, resolve_ref
@@ -911,7 +912,7 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
             "codex.json",
             json.dumps({"argv": codex_review_argv(model, "answer.txt", mcp), "off": CODEX_REVIEW_OFF, "shell": False}, indent=1),
         )
-        asked_at, ended = time.monotonic(), ""
+        asked_at, ended, is_cut = time.monotonic(), "", False
 
         def time_left() -> float:
             left = tools.left(draw)
@@ -923,6 +924,7 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
             events = out / "events.jsonl" if out is not None else None
             text = _without_a_shell(asked.text, model, timeout=time_left, mcp=mcp, events=events)
             keep("answer.txt", text)
+            text, is_cut = _finished(text)
             issues = read_answer(text, report, repo, model, tools.issues.get(draw, ()))
         except Exception as exc:
             ended = f"{type(exc).__name__}: {exc}"
@@ -936,7 +938,7 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
     late = sum(not call["in_time"] for call in questions)
-    left = "it was ended before it had written its answer, and these it had by then" if ended else ""
+    left = "it was ended before it had written its answer, and these it had by then" if ended else CUT if is_cut else ""
     gone = " and ".join(dict.fromkeys(call["used_up"] for call in questions if not call["in_time"]))
     left = left or (
         f"{gone} {'was' if gone == ROOM else 'were'} used up, with {late} question{'s' if late > 1 else ''} still open" if late else ""
@@ -954,6 +956,24 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
         answer=text,
         opened=_opened(report, questions),
     )
+
+
+CUT = "its answer is cut off or broken, and what is finished of it is here"
+
+
+def _finished(answer: str) -> tuple[str, bool]:
+    """The *answer*, or what is finished of one that is cut off; and whether there can be more in it."""
+    text = as_json(answer)
+    is_half = closes_a_row(text)
+    if not is_half and isinstance(_answer_object(answer).get("issues"), list):
+        return answer, False
+    text, is_all = repaired(text)
+    said = object_of(text) or {}
+    if said.keys() & {"leads", "issues"}:
+        return Reply(json.dumps({"issues": []} | said), getattr(answer, "use", Use(""))), not is_all
+    if is_half:
+        raise UnreadAnswer("its answer is cut off before anything in it is finished")
+    return answer, False  # it is no answer to the question
 
 
 def _opened(report: Report, calls: Iterable[dict[str, Any]]) -> list[tuple[str, str, int, int]]:
@@ -1054,6 +1074,13 @@ class First:
     issues: list[Issue]
     problems: list[str]  # a part of the change that nobody answered for
     notes: list[str]  # files that no question holds
+    cut: list[str] = field(default_factory=list)  # what is told of an answer of which only the finished points could be read
+
+    @property
+    def unread(self) -> Exception | None:
+        """Why nobody knows what it found, where that is so of all of it."""
+        why = [one for one in self.said if isinstance(one, Exception)]
+        return why[0] if why and len(why) == len(self.said) else None
 
 
 def review(
@@ -1104,9 +1131,16 @@ def review(
             for line in in_parts(asked.whole, model):
                 say(TELLS + line)
             say(ASKS)
-        said = alone.answers(asked if given is None else replace(asked, texts=asked.texts[:1]), model, counted(complete, uses))
+        try:
+            said = alone.answers(asked if given is None else replace(asked, texts=asked.texts[:1]), model, counted(complete, uses))
+        except UnreadAnswer as exc:
+            if given is not None:
+                raise
+            why = f"the answer of the model that reads the pull request alone could not be read, so only the one with the code graph has judged this change ({exc})"
+            return First(read, asked, [exc] * len(asked.texts), uses, [], [why], unread_in(asked.whole, [[""] * len(asked.texts)])[1])
         nobody = unread_in(asked.whole, [said if given is None else said * len(asked.texts)])
-        found = First(read, asked, said, uses, alone.issues(said, known["report"], repo, model, named=False), *nobody)
+        cut = cut_in(asked.whole, [said if given is None else said * len(asked.texts)])
+        found = First(read, asked, said, uses, alone.issues(said, known["report"], repo, model, named=False), *nobody, cut)
         early(_joined(found, None, [], [NOT_YET] if asked.texts else []))
         return found
 
@@ -1142,11 +1176,15 @@ def review(
         sure = tried(failed, lambda: certain(ctx), []) if ctx is not None else []
         for line in failed:
             say(line)
+
+        def nobody(why: Exception) -> Unread:
+            leads = _checked(None, [_lead(issue) for issue in sure], None, sure)
+            return Unread(why, leads, _apart([], leads, ctx, known["change"]))
+
         try:
             one = first.result()
         except Exception as exc:
-            leads = _checked(None, [_lead(issue) for issue in sure], None, sure)
-            raise Unread(exc, leads, _apart([], leads, ctx, known["change"])) from exc
+            raise nobody(exc) from exc
         one.issues = tried(failed, lambda: alone.issues(one.said, report, repo, model), one.issues)
         if ctx is not None:
             tried(failed, lambda: _Around(ctx, report.change).fill(one.issues), None)
@@ -1161,6 +1199,11 @@ def review(
                     f"no answer {WRITING} seconds after the time for its questions" if isinstance(exc, subprocess.TimeoutExpired) else exc
                 )
                 why = f"{type(exc).__name__}: {late}"[:600]
+                one.problems.append(
+                    f"the model gave no answer on the code around this change: {why}"
+                )  # it was asked, so this is no clean review
+        if one.unread is not None and second is None:
+            raise nobody(one.unread) from one.unread
         suggestions = tried(failed, lambda: candidates(ctx), []) if ctx is not None else []
         found = _joined(one, second, sure, [*([why] if why else []), *failed], report, repo)
         found.repeated_code = suggestions
@@ -1240,7 +1283,14 @@ def _joined(
 ) -> Flows:
     """One list of what both steps found, the same place once, with the words of both. *open_*: why there can be more around the change."""
     out = Flows(
-        [], [], 0.0, 0, list(one.uses), first=one.read.said(), alone=[issue.to_dict() for issue in one.issues], steps=int(bool(one.said))
+        [],
+        [],
+        0.0,
+        0,
+        list(one.uses),
+        first=[*one.read.said(), *one.cut],
+        alone=[issue.to_dict() for issue in one.issues],
+        steps=int(bool(one.said)),
     )
     points, more = list(one.issues), list[Issue]()
     for n, text in second.beside if second is not None else ():

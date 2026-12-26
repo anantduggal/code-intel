@@ -10,4 +10,5 @@ Changed
   changed lines are read (`[review] most_lines` in `.code-intel.toml`), and what was not read is named. `gpt-6.2-sol` is asked, or `gpt-6.3-astra`
   where codex does not list that model for your account. When your change writes again what the project has already, `review` suggests sharing it: that is
   no issue, and no gate counts it. And `review` and `pr` call it an error again when a class loses a method and the object is surely of that class
-  (`Cart().pay()`), though a class below it still has the method.
+  (`Cart().pay()`), though a class below it still has the method. And an answer of the model that lacks a closing
+  bracket, or is cut off, gives its finished points: it ended the review with an error.

@@ -543,6 +543,47 @@ def test_the_whole_way_with_the_real_program_and_its_tools(shop, monkeypatch, tm
     assert not any("outside" in note for note in data["notes"]), data["notes"]
 
 
+CUT = '{"issues": [{"path": "shop/cart.py", "line": 3, "what": "It is None.", "severity": "low"}, {"path": "shop/cart.py", "what": "An em'
+
+
+UNREAD = "the answer of the model that reads the pull request alone could not be read, so only the one with the code graph has judged this change"
+
+
+@pytest.mark.parametrize(
+    ("answer", "found", "code", "places", "told"),
+    [
+        ("It is fine.", "[issue]", 2, ["shop/api.py"], UNREAD),
+        ("It is fine.", "[]", 2, [], UNREAD),  # and this is no clean review
+        (
+            CUT,
+            "[issue]",
+            0,
+            ["shop/api.py", "shop/cart.py"],
+            "is cut off or broken: one point is finished and stands here, there can be more",
+        ),
+    ],
+    ids=["nothing can be read", "nothing can be read, and the other one finds nothing", "one point is finished"],
+)
+def test_a_broken_first_answer_does_not_end_the_review(shop, monkeypatch, tmp_path, answer, found, code, places, told):  # noqa: F811
+    """The command ended with an error and no issue, though the reader with the graph had not been asked yet."""
+    played = PLAYED.replace('    answer = {"issues": []}\n', f"    answer = {answer!r}\n").replace("[issue] if found else []", found)
+    written = played.replace("    json.dump(answer, file)\n", "    file.write(answer if isinstance(answer, str) else json.dumps(answer))\n")
+    _plays_codex(written, monkeypatch, tmp_path)
+    done = _review(shop, "--format", "json", code=code)
+    data = json.loads(done.stdout)
+    assert (data["verdict"], [i["path"] for i in data["issues"]]) == ("incomplete", places) and told in done.stdout, done.output
+
+
+def test_a_review_without_an_answer_on_the_code_around_is_not_clean(shop, monkeypatch, tmp_path):  # noqa: F811
+    """The reader of the pull request alone found nothing, the one with the graph said nothing that can be read, and the command ended with "no issues"."""
+    _plays_codex(PLAYED.replace("else:\n    answer = ", "    answer = 'It is fine.'\nelse:\n    answer = "), monkeypatch, tmp_path)
+    done = _review(shop, "--format", "json", code=2)
+    data = json.loads(done.stdout)
+    assert (data["verdict"], data["issues"]) == ("incomplete", []) and "gave no answer on the code around this change" in done.stderr, (
+        done.output
+    )
+
+
 def test_the_whole_way_when_codex_fails(shop, monkeypatch, tmp_path):  # noqa: F811
     """Codex is started once, and what the graph noticed reaches the user without its answer, as a note: nobody checked it."""
     shop.write("shop/cart.py", "def total(items, currency):\n    return 1\n")

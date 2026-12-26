@@ -276,7 +276,8 @@ issues only.
   Where the graph cannot be built, or is not ready after 120 seconds, the first step is the review, and a line says that the code around it was not
   checked. (Of a change that is too large the graph says what is read, so there the review is the one without a graph.) When no changed file is in a language that the graph reads, and with `--quick`, there is no graph and the change is asked about alone. Once the
   model is asked, it is not asked again: when the first step gives no answer, the review has no issues, names in its notes what the graph noticed and nobody checked, says `incomplete`, and ends
-  with exit 2.
+  with exit 2. When there is an answer that cannot be read, the second step goes on without the points of the first, and the review shows what it finds, as `incomplete`, with exit 2. And where the second step gives no answer, the points of the first stand,
+  and the review is `incomplete` as well. Of an answer that is cut off, the finished points stand, and the review says that there can be more.
 
   Without the graph, Codex opens the files itself. It walks the
   changed functions, the riskiest first and at most eight a question. For each of these it is asked to name every kind of input,

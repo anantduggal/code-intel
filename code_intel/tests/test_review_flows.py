@@ -191,12 +191,74 @@ def test_nothing_that_breaks_is_an_empty_list_and_nobody_who_reads_it_is_an_erro
         '{"issues": [{"problem": "An empty cart raises."}]}',
     )
     for nothing in ("I could not decide.", "", '{"walk": []}', *cut):  # an empty list is an answer, and none of these is one
-        monkeypatch.setattr(flows, "_without_a_shell", _model(EMPTY, alone=nothing)[0])
+        monkeypatch.setattr(flows, "_without_a_shell", _model("I could not decide either.", alone=nothing)[0])
         with pytest.raises(SystemExit) as end:
             flows.main(["--repo", str(repo.path), *HOW])
         out, err = capsys.readouterr()
         assert end.value.code == 2 and "the model's answer cannot be read" in err.strip().rpartition("\n")[2], err
         assert json.loads(out)["issues"] == [] and "cannot be read" in json.loads(out)["left"]
+
+
+@pytest.mark.parametrize("nothing", ["I could not decide.", "", '{"issues": [{"path": "shop/cart.py", "line": 12, "what": "An em'])
+def test_where_the_first_answer_cannot_be_read_the_reader_with_the_graph_goes_on_and_that_is_told(change, monkeypatch, capsys, nothing):
+    """It ended the whole review, and what was paid for it was gone."""
+    repo, _report = change
+    ask, seen = _model(json.dumps({"issues": [ISSUE]}), alone=nothing)
+    said = _run(repo, monkeypatch, capsys, ask)
+    assert "## The points of the first reader\n(none)\n" in seen["prompt"] and len(said["uses"]) == 2
+    assert [issue["what"] for issue in said["issues"]] == [ISSUE["what"]] and said["alone"] == []
+    [why] = said["problems"]
+    assert why.startswith(
+        "the answer of the model that reads the pull request alone could not be read, so only the one with the code graph has judged this change"
+    )
+
+
+#: The end of an answer with one finished issue -> whether something is lost.
+BROKEN = {
+    "the list is open before the last brace": (" }", False),
+    "cut in a sentence": (', {"path": "shop/cart.py", "line": 11, "what": "An em', True),
+}
+
+
+def _then(answer: str):
+    """The first reader names one point, and the one with the graph says just this, which can be no JSON."""
+    ask = _model(EMPTY, alone=json.dumps({"issues": [ALONE]}))[0]
+
+    def reply(prompt, model, **how):
+        said = ask(prompt, model, **how)
+        return answer if any(".args=" in value for value in how["mcp"]) else said
+
+    return reply
+
+
+@pytest.mark.parametrize(("end", "is_cut"), BROKEN.values(), ids=BROKEN)
+def test_what_is_finished_of_a_broken_answer_stands_in_each_of_the_two_steps(change, monkeypatch, capsys, end, is_cut):
+    repo, _report = change
+    alone = f'{{"issues": [{json.dumps(ALONE)}{end}'
+    said = _run(repo, monkeypatch, capsys, _model(json.dumps({"issues": [ISSUE]}), alone=alone)[0])
+    assert {issue["what"] for issue in said["issues"]} == {ALONE["what"], ISSUE["what"]} and said["left"] == ""
+    told = "the model's answer is cut off or broken: one point is finished and stands here, there can be more"
+    assert (said["first"], said["problems"]) == ([told] if is_cut else [], [])
+
+    said = _run(repo, monkeypatch, capsys, _then(f'{{"leads": [], "issues": [{json.dumps(ISSUE)}{end}'))
+    assert {issue["what"] for issue in said["issues"]} == {ALONE["what"], ISSUE["what"]} and said["problems"] == []
+    assert said["left"] == (flows.CUT if is_cut else "") and (flows.CUT in said["open"]) == is_cut
+
+
+@pytest.mark.parametrize(
+    ("answer", "left", "why"),
+    [
+        ('{"leads": [{"n": 1, "holds": false}, {"n": 2, "ho', True, flows.CUT),
+        ('{"issues": [{"path": "shop/pay.py", "evidence": ["caller shop/pay.py:6"]', False, "is cut off before anything in it is finished"),
+        ("It is fine.", False, "the answer has no list of issues"),
+    ],
+    ids=["before its issues", "in the first one", "no JSON"],
+)
+def test_what_the_first_step_found_stands_whatever_the_second_answer_looks_like(change, monkeypatch, capsys, answer, left, why):
+    repo, _report = change
+    said = _run(repo, monkeypatch, capsys, _then(answer))
+    assert [issue["what"] for issue in said["issues"]] == [ALONE["what"]] and any(why in one for one in said["open"]), said["open"]
+    assert said["left"] == (flows.CUT if left else "")
 
 
 def test_where_the_reader_with_the_graph_fails_the_first_one_stands_and_that_is_told(change, monkeypatch, capsys, tmp_path):
@@ -809,7 +871,10 @@ def test_who_reads_a_part_of_a_change_is_told_what_nobody_read(git_repo, monkeyp
     said = _run(repo, monkeypatch, capsys, one_part)
     assert [issue["path"] for issue in said["issues"]] == ["a.py"] and "client.py" in said["notes"][0], said
     assert told.index(f"{flows.TELLS}this change is long: m reads it in 2 parts, each asked by itself") < told.index(flows.ASKS), told
-    assert len(said["problems"]) == 1 and said["problems"][0].startswith("not read: b.py (the model could not answer"), said["problems"]
+    part, around = said["problems"]  # and the one with the graph gave no answer either
+    assert part.startswith("not read: b.py (the model could not answer") and "no answer on the code around this change" in around, said[
+        "problems"
+    ]
 
 
 def test_no_point_is_lost_for_the_form_that_it_is_written_in(change, monkeypatch, capsys):
@@ -1121,7 +1186,7 @@ def test_what_the_graph_noticed_is_told_the_model_and_is_no_issue_without_an_ans
     repo.commit("a till")
     repo.write("till.py", "def close(day, by):\n    return day, by\n")
     repo.commit("who closed it")
-    monkeypatch.setattr(flows, "_without_a_shell", _model(EMPTY, alone="I could not decide.")[0])
+    monkeypatch.setattr(flows, "_without_a_shell", _model("I could not decide either.", alone="I could not decide.")[0])
     with pytest.raises(SystemExit) as end:
         flows.main(["--repo", str(repo.path), "--base", "HEAD~1", "--head", "HEAD", "--model", "m", "--stays"])
     out, err = capsys.readouterr()

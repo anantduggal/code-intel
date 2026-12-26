@@ -34,7 +34,7 @@ from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
-from code_intel.review.replies import object_of, plain_escapes
+from code_intel.review.replies import closes_a_row, object_of, plain_escapes, repaired
 from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import as_lines, read_listed, read_text
 from code_intel.review.whole import Whole, fence_for, lines_in, room, split
@@ -285,7 +285,7 @@ def _ask(
 def _say_unread(report: Report, whole: Whole, answers: list[list[str | Exception]]) -> None:
     """What of the change no model has read stands in the review."""
     problems, notes = unread_in(whole, answers)
-    report.problems += problems
+    report.problems += problems + cut_in(whole, answers)
     report.notes += notes
 
 
@@ -303,6 +303,18 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
         names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
         notes.append(f"Not read, or not to the end: {names}")
     return problems, notes
+
+
+def cut_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> list[str]:
+    """What the user is told of each part whose every answer is cut off: its finished points stand, and nobody knows how many it lacks."""
+    out = list[str]()
+    for n, paths in enumerate(whole.paths):
+        said = [one for draw in answers if isinstance(one := draw[n], str)]
+        if said and all(_read_rows(one)[1] for one in said):
+            many, of = max(len(_answer_rows(one) or ()) for one in said), f" on {', '.join(paths)}" if len(whole.paths) > 1 else ""
+            points = "one point is finished and stands" if many == 1 else f"{many} points are finished and stand"
+            out.append(f"the model's answer{of} is cut off or broken: {points} here, there can be more")
+    return out
 
 
 @dataclass
@@ -554,6 +566,11 @@ _ANSWER_KEYS = frozenset({"verdict", "issues", "findings", "comments", "bugs", "
 _OLD_LINE = re.compile(r'((?<!\\)"line"\s*:\s*)(b\d+)\b')
 
 
+def as_json(text: str) -> str:
+    """The *text* of an answer without what JSON refuses in it: an escape, and a bare ``b12``."""
+    return _OLD_LINE.sub(r'\1"\2"', plain_escapes(text))
+
+
 def _answer_object(text: str) -> dict[str, Any]:
     """The JSON object in *text*, prose around it allowed; {} for none. First the span from the first "{" to the last
     "}" (an answer as a whole); when that is not JSON (prose before it with a brace of its own, a note after it), each
@@ -598,6 +615,22 @@ def parse_issues(text: str) -> list[dict[str, Any]]:
 
 
 def _answer_rows(text: str) -> list[dict[str, object]] | None:
+    """The first list of problems in an answer, of one that is cut off those that are finished. None where there is no list, and where none of them is finished: then nobody
+    knows what the model found."""
+    return _read_rows(text)[0]
+
+
+def _read_rows(text: str) -> tuple[list[dict[str, object]] | None, bool]:
+    """:func:`_answer_rows`, and whether there can be more in the answer."""
+    rows, said = _listed(text), as_json(text)
+    if rows is not None and not closes_a_row(said):
+        return rows, False
+    said, is_all = repaired(said)
+    rows = _listed(said)
+    return (rows, not is_all) if rows or (is_all and rows is not None) else (None, False)
+
+
+def _listed(text: str) -> list[dict[str, object]] | None:
     """The first list of problems in an answer, read by :func:`_objects`."""
     text = plain_escapes(text)
     answers: list[object] = [_answer_object(text)]
