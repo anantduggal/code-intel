@@ -34,14 +34,14 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import LINKS
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from code_intel.review.bound_again import lines_bound_again
+from code_intel.review.bound_again import asks_before, comes_to, lines_bound_again
 from code_intel.review.checks import Index, class_id_of, code_uses, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.go_uses import GoJudge
 from code_intel.review.judges import Judge, SideFiles
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import FUNCTIONS, Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
+from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_names import DEFAULT, TsFiles, either
@@ -534,13 +534,20 @@ def _member_verdict(head: _Head, module: Module, ref: Ref, name: str, owner: str
         return None
     if ref.on is None:
         return _in_class_body(module, ref, name, owner)
+    # ``c: Paper = Big()`` is a ``Big``, whatever type is written on it; and ``Paper.total(c)`` asks ``Paper`` itself
+    itself = head.class_itself(module, ref.on, ref.at)
+    made = frozenset({itself}) if itself is not None else head.made_here(module, ref.on, ref.at)
+    said = {head.lookup(cid, name, owner, below=False) for cid in made if cid is not None}
+    if None not in made:
+        return said.pop() if len(said) == 1 else Verdict.UNCLEAR
+    if Verdict.BROKEN in said:  # for whoever gives nothing: ``cart = cart or Cart()``
+        return Verdict.BROKEN
     thing = head.type_of(module, ref.on, ref.at)
     if thing is None or (thing.id == _OPTIONS and head.extends(owner, _OPTIONS)):
         return Verdict.UNCLEAR
     if thing.what not in ("class", "instance", "super"):
         return None
-    made = head.made_here(module, ref.on, ref.at)  # ``c: Paper = Big()`` is a ``Big``, whatever type is written on it
-    return head.lookup(made or thing.id, name, owner, above=thing.what == "super", below=made is None)
+    return head.lookup(thing.id, name, owner, above=thing.what == "super")
 
 
 def _in_class_body(module: Module, ref: Ref, name: str, owner: str) -> Verdict | None:
@@ -571,6 +578,8 @@ class _Thing:
 
 
 _Things: TypeAlias = "frozenset[_Thing | None]"  # all that an expression can be; None: the code does not say
+_Made: TypeAlias = "frozenset[str | None]"  # the classes whose call makes it, see :meth:`_Head.made_here`
+_UNMADE: _Made = frozenset({None})
 
 _EXTERNAL = _Thing("external")
 _NOT_SAID: _Things = frozenset({None})
@@ -622,6 +631,7 @@ class _Head:
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
     _open: set[tuple[str, str] | tuple[str, str, int]] = field(default_factory=set)  # the names being worked out: a circle of them ends
     _judges: dict[str, Judge | None] = field(default_factory=dict)  # by ending, see judge
+    _making: set[tuple[str, int]] = field(default_factory=set)  # the expressions of which it is being worked out what makes them
 
     @cached_property
     def files(self) -> set[str]:
@@ -1301,17 +1311,133 @@ class _Head:
         thing = self.type_of(module, stands_for, at) if stands_for is not None else None
         return _Thing("super", cid, of_class=thing is not None and thing.what == "class")
 
-    def made_here(self, module: Module, node: ast.expr, at: Place) -> str | None:
-        """The class of what a call of it by its name makes, on the spot or in a variable of a function that holds only that: ``Cart()`` is a
-        ``Cart`` and nothing below it, where a parameter ``c: Cart`` may be more. None where the class says itself what a call gives."""
-        if isinstance(node, ast.Name):
-            found, held = module.binding(node.id, at), _values(module, node, at)
-            if found is None or not isinstance(found[1].scopes[-1], FUNCTIONS) or len(held) != 1:
+    def made_here(self, module: Module, node: ast.expr, at: Place) -> _Made:
+        """The class that an object is of, and of none below it: the one that a call of it by its name makes, ``Cart()``, also where a variable, a field of
+        the object itself or a plain function gives that. With None beside it where it is made only if nothing is given, ``cart or Cart()``. None alone:
+        nobody can say it, as of a parameter ``c: Cart``, which may be of a class below."""
+        if (here := (module.path, id(node))) in self._making:
+            return _UNMADE  # it leads back to itself
+        self._making.add(here)
+        try:
+            if isinstance(node, ast.BoolOp):
+                return self.made_here(module, node.values[-1], at) | _UNMADE if isinstance(node.op, ast.Or) else _UNMADE
+            if isinstance(node, ast.IfExp):
+                made = self.made_here(module, node.body, at) | self.made_here(module, node.orelse, at)
+                is_given = {ast.dump(one) for one in (node.body, node.orelse)} & {ast.dump(one) for one in ast.walk(node.test)}
+                return made if None not in made or is_given else _UNMADE  # ``cart if cart is not None else Cart()``
+            if isinstance(node, ast.Call):
+                return self._made_by_a_call(module, node, at)
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and (cls := module.owner_of(node.value.id, at)) is not None
+            ):
+                held = self._only_value_of_a_field(module, cls, node.attr)
+                made = self.made_here(*held) if held is not None else _UNMADE
+                always = isinstance(at.scopes[-1], (ast.FunctionDef, ast.AsyncFunctionDef)) and not asks_before(node, at.scopes[-1])
+                return made if None not in made or always else _UNMADE  # a test can know which of them it is
+            return self._made_for_a_name(module, node, at)
+        finally:
+            self._making.discard(here)
+
+    def _made_by_a_call(self, module: Module, call: ast.Call, at: Place) -> _Made:
+        cid = self._class_by_name(module, call.func, at)
+        if cid is None:
+            return self._always_given(module, call.func, at)
+        said = [self._statement(c) for c in self._line(cid)]  # a class can say itself what a call gives
+        return frozenset({cid if all(s is not None and "__new__" not in s[0].bound_in(s[1]) for s in said) else None})
+
+    def _made_for_a_name(self, module: Module, node: ast.expr, at: Place) -> _Made:
+        home = self.home_of(module, node, at)
+        if home is None or isinstance(scope := home.inside.scopes[-1], ast.ClassDef):
+            return _UNMADE
+        there, name, bound = home.module, home.name, home.module.bound_in(scope)[home.name]
+        given = [n for n in own_nodes(scope) if isinstance(n, (ast.Assign, ast.AnnAssign)) and _is_given(n, name)]
+        held = [(n, n.value) for n in given if n.value is not None and not isinstance(n.value, ast.Constant)]
+        if len(held) == 1 and len(given) == len(bound):  # nothing else gives it anything
+            if isinstance(scope, ast.Module) and self._set_elsewhere(there.path, name):
+                return _UNMADE
+            made = self.made_here(there, held[0][1], home.inside)
+            if None not in made:
+                return made
+        from_within = any(isinstance(n, ast.Nonlocal) and name in n.names and scope in place.scopes for n, place in there.nodes)
+        if at.scopes[-1] is not scope or isinstance(scope, ast.Module) or from_within or module.tested(name, at):
+            return _UNMADE
+        out = _UNMADE
+        for statement, value in held:
+            made = self.made_here(there, value, home.inside) if _where_none_is_given(scope, statement, name) else _UNMADE
+            if made != _UNMADE and comes_to(statement, name, node, scope, {name, *_that_decide(value)}):
+                out |= made | _UNMADE
+        return out
+
+    def _always_given(self, module: Module, name: ast.expr, at: Place) -> _Made:
+        """The class of what a plain function gives, ``def make(): return Cart()``, whatever way it ends. A method can be another one below."""
+        home = self.home_of(module, name, at)
+        if home is None or isinstance(scope := home.inside.scopes[-1], ast.ClassDef) or len(home.module.bound_in(scope)[home.name]) != 1:
+            return _UNMADE
+        function = next((n for n in own_nodes(scope) if isinstance(n, ast.FunctionDef) and n.name == home.name), None)
+        if (
+            function is None
+            or function.decorator_list
+            or (isinstance(scope, ast.Module) and self._set_elsewhere(home.module.path, home.name))
+        ):
+            return _UNMADE
+        inside, own = Place((*home.inside.scopes, function)), list(own_nodes(function))
+        given = [n.value for n in own if isinstance(n, ast.Return) and n.value is not None]
+        if not given or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in own):
+            return _UNMADE
+        made = frozenset().union(*(self.made_here(home.module, value, inside) for value in given))
+        return made if len(made) == 1 else _UNMADE
+
+    def class_itself(self, module: Module, node: ast.expr, at: Place) -> str | None:
+        """The class that a name says, ``Cart`` of ``Cart.pay(cart)``, and no variable that can hold one below it: ``cls``, ``kind: type[Cart]``."""
+        named = isinstance(node, ast.Name) or (
+            isinstance(node, ast.Attribute) and (on := self.type_of(module, node.value, at)) is not None and on.what == "module"
+        )
+        cid = self._class_by_name(module, node, at) if named else None
+        return cid if cid is not None and self.type_of(module, node, at) == _Thing("class", cid) else None
+
+    def _only_value_of_a_field(self, module: Module, cls: ast.ClassDef, name: str) -> tuple[Module, ast.expr, Place] | None:
+        """What a field of the object itself holds, and where that is written: ``self.cart = Cart()``, or ``cart = Cart()`` in the body of its class. None where
+        a class above or below sets it as well, or other code does, ``desk.cart = other``. A constant is left out, as in :func:`_values`."""
+        cid = self._class_id(module, Place((*module.place[id(cls)].scopes, cls)))
+        line = {*self._line(cid), *self._below(cid)}
+        held: list[tuple[Module, ast.expr | None, Place]] = []
+        for said in map(self._statement, line):
+            own = said[0].own.get(id(said[1])) if said is not None else None
+            if said is None or (own is not None and own.sets_any):
                 return None
-            node, at = held[0]
-        cid = self._class_by_name(module, node.func, at) if isinstance(node, ast.Call) else None
-        said = [self._statement(c) for c in self._line(cid)] if cid is not None else [None]
-        return cid if all(s is not None and "__new__" not in s[0].bound_in(s[1]) for s in said) else None
+            there, statement = said
+            if name in there.bound_in(statement):
+                inside = Place((*there.place[id(statement)].scopes, statement))
+                if any(
+                    isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name for n in own_nodes(statement)
+                ):
+                    return None  # of a dataclass or a model: whoever makes the object gives it
+                values = _values(there, asked := ast.Name(name, ast.Load()), inside)
+                if any(value is asked or self._is_asked_itself(there, value, place) for value, place in values):
+                    return None
+                held += [(there, value, place) for value, place in values]
+            if own is not None and name in own.set:
+                if (given := there.given_to_itself(statement, name)) is None:
+                    return None
+                held += [(there, value, place) for value, place in given]
+        found = [(there, value, place) for there, value, place in held if value is not None and not isinstance(value, ast.Constant)]
+        if len(found) != 1:
+            return None
+        for path in self.lines_with({name})[name]:
+            other = self.module(path) if is_python_text(path, self.text(path)) else None
+            if other is None:
+                continue
+            for on, place in other.set_from_outside(name):
+                if (thing := self.type_of(other, on, place)) is None or thing.id in line:
+                    return None
+        return found[0]
+
+    def _is_asked_itself(self, module: Module, value: ast.expr, at: Place) -> bool:
+        """An object in the body of a class that says what is read there (``__get__``): that is not the object."""
+        said = [self._statement(c) for cid in self.made_here(module, value, at) - _UNMADE if cid is not None for c in self._line(cid)]
+        return any(one is None or "__get__" in one[0].bound_in(one[1]) for one in said)
 
     def _class_by_name(self, module: Module, name: ast.expr, at: Place) -> str | None:
         """The class of the project whose statement a name leads to, through imports and variables that are set once; None for one that
@@ -1702,6 +1828,24 @@ def _one(things: _Things) -> _Thing | None:
 
 def _of_each(things: _Things, of: Callable[[_Thing], _Things]) -> _Things:
     return frozenset().union(*(of(t) if t is not None else _NOT_SAID for t in things))
+
+
+def _is_given(statement: ast.Assign | ast.AnnAssign, name: str) -> bool:
+    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+    return any(isinstance(t, ast.Name) and t.id == name for t in targets)
+
+
+def _where_none_is_given(scope: ast.AST, statement: ast.stmt, name: str) -> bool:
+    """Whether a statement runs always, or where the *name* has nothing yet, ``if cart is None:``, and hangs on nothing else."""
+    kinds = (ast.If, ast.While, ast.Match, ast.ExceptHandler)
+    around = [n for n in own_nodes(scope) if isinstance(n, kinds) and any(one is statement for one in ast.walk(n))]
+    return all(isinstance(n, ast.If) and {one.id for one in ast.walk(n.test) if isinstance(one, ast.Name)} == {name} for n in around)
+
+
+def _that_decide(value: ast.expr) -> set[str]:
+    """The names by which an expression takes one of its values, ``given or Cart()``."""
+    either = (n for n in ast.walk(value) if isinstance(n, (ast.BoolOp, ast.IfExp)))
+    return {n.id for one in either for n in ast.walk(one) if isinstance(n, ast.Name)}
 
 
 def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, Place]]:

@@ -14,6 +14,55 @@ SOURCE = "class Source:\n    async def take(self): ...\n\n    async def stay(sel
 NO_SOURCE = {"shop/source.py": SOURCE.replace("    async def take(self): ...\n\n", "")}
 OR_ANOTHER = "from shop.source import Source\n\n\nclass Desk:\n    def __init__(self, src=None):\n        self.src = src or Source()\n\n    async def go(self):\n        return await self.src.take()\n"
 DISK = "from shop.source import Source\n\n\nclass Disk(Source):\n    async def take(self):\n        return 1\n\n\ndef make(kind): ...\n"
+HOLDS = "from shop.source import Source\n\n\nclass Desk:\n    def open(self):\n        self.src = Source()\n\n    async def go(self):\n        return await self.src.take()\n"
+SET_BY_OTHERS = HOLDS + "\n\ndef fill(desk, src):\n    desk.src = src\n"
+BY_THE_CLASS = "from shop.source import Source\n\n\nasync def one(src):\n    return await Source.take(src)\n\n\nasync def two(kind: type[Source], src):\n    return await kind.take(src)\n"
+MADE_ELSEWHERE = """from shop.source import Source
+
+FIRST = Source()
+
+
+def make():
+    return Source()
+
+
+class Desk:
+    src = Source()
+
+    async def go(self):
+        await self.src.take()
+        await FIRST.take()
+        await make().take()
+"""
+ON_ONE_WAY = """from shop.source import Source
+
+
+async def one(src: Source = None):
+    src = src or Source()
+    await src.take()
+
+
+async def two(src: Source = None):
+    if src is None:
+        src = Source()
+    await src.take()
+
+
+async def back(src: Source = None):
+    if src is None:
+        src = Source()
+        return src
+    await src.take()
+
+
+async def asked(mine, other):
+    if mine:
+        src = Source()
+    else:
+        src = other()
+    if not mine:
+        await src.take()
+"""
 LINK = "from urllib.parse import urlsplit\n\n\nclass Link:\n    def __init__(self, text):\n        self._val = urlsplit(text)\n\n    @property\n    def path(self):\n        return self._val.path\n\n    def stay(self):\n        return self._val.path\n"
 LINKS = {"shop/link.py": LINK}
 NO_LINKS = {"shop/link.py": LINK.replace("    def path(self)", "    def path_text(self)")}
@@ -45,6 +94,11 @@ MEANS_IT = {
         {"shop/source.py": SOURCE, "shop/disk.py": DISK, "shop/run.py": "from shop.source import Source\n\n\nasync def go(src: Source):\n    return await src.take()\n"},
         NO_SOURCE, set(),
     ),
+    "but one that a call of the class itself made": ({"shop/source.py": SOURCE, "shop/disk.py": DISK, "shop/run.py": HOLDS}, NO_SOURCE, {("shop/run.py", 9)}),
+    "and that field where other code can set it": ({"shop/source.py": SOURCE, "shop/disk.py": DISK, "shop/run.py": SET_BY_OTHERS}, NO_SOURCE, set()),
+    "the class itself, and a variable that can be one below": ({"shop/source.py": SOURCE, "shop/disk.py": DISK, "shop/run.py": BY_THE_CLASS}, NO_SOURCE, {("shop/run.py", 5)}),
+    "a body of a class, a module and a function that make it": ({"shop/source.py": SOURCE, "shop/disk.py": DISK, "shop/run.py": MADE_ELSEWHERE}, NO_SOURCE, {("shop/run.py", n) for n in (14, 15, 16)}),
+    "one that is made where none is given, and not where that way is gone": ({"shop/source.py": SOURCE, "shop/disk.py": DISK, "shop/run.py": ON_ONE_WAY}, NO_SOURCE, {("shop/run.py", 6), ("shop/run.py", 12)}),
     "no class below has it": (
         {"shop/source.py": SOURCE, "shop/run.py": "from shop.source import Source\n\n\nasync def go(src: Source):\n    return await src.take()\n"}, NO_SOURCE, {("shop/run.py", 5)},
     ),

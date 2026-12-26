@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import FUNCTIONS, Import, Module, Place, params, qualified
+from code_intel.review.py_names import FUNCTIONS, Import, Module, Place, own_nodes, params, qualified
 
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _NO_FUNCTIONS = (ast.Constant, ast.JoinedStr, ast.List, ast.Dict, ast.Set, ast.Tuple, *_COMPREHENSIONS)
@@ -37,6 +37,31 @@ def lines_bound_again(module: Module, around: str, name: str, no_function: Calla
             lines |= {line for statement in ways.binding(name, at) for line in _lines(statement)}
     texts = (n for n, _ in module.nodes if isinstance(n, ast.Constant) and isinstance(n.value, str) and name in n.value)
     return lines - {line for text in texts for line in _lines(text)}  # a text can name it, too
+
+
+def comes_to(given: ast.stmt, name: str, use: ast.AST, scope: ast.AST, hangs_on: set[str]) -> bool:
+    """Whether the *name* has what the statement *given* gives it when the *use* runs, on one way through the *scope* at least: ``if cart is None: cart =
+    Cart()``. False also where a test on the way reads something that this *hangs_on*: the way with the one can be the way without the other."""
+    flow = _Flow(scope, name, takes=given)
+    flow.after(getattr(scope, "body", []), True)
+    return not flow.at(use) and not asks_before(use, scope, hangs_on, since=_end(given))
+
+
+def asks_before(use: ast.AST, scope: ast.AST, names: set[str] | None = None, since: tuple[int, int] = (0, 0)) -> bool:
+    """Whether a test of the *scope*, behind *since* and above the *use* or around it, reads one of these *names*, or what is made of them; with None, any test."""
+    nodes, related = list(own_nodes(scope)), set(names or ())
+    held = [(_names(n), _read(n.value)) for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None]
+    while more := {name for to, of in held if of & related for name in to} - related:
+        related |= more
+    tests = [n.test for n in nodes if isinstance(n, (ast.If, ast.While, ast.IfExp, ast.Assert))]
+    tests += [n for n in nodes if isinstance(n, ast.BoolOp)] + [n.subject for n in nodes if isinstance(n, ast.Match)]
+    tests += [one for n in nodes if isinstance(n, ast.comprehension) for one in n.ifs]
+    place = getattr(use, "lineno", 0), getattr(use, "col_offset", 0)
+    return any(since <= (t.lineno, t.col_offset) <= place and (names is None or _read(t) & related) for t in tests)
+
+
+def _read(node: ast.AST) -> set[str]:
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
 
 
 @dataclass
@@ -142,6 +167,7 @@ class _Flow:
     before: dict[ast.stmt, bool] = field(default_factory=dict)
     fails: set[int] = field(default_factory=set)  # the statements that give the name something and cannot run
     goes_on: set[int] = field(default_factory=set)  # each ``with`` that can end anywhere in its body, and goes on behind it
+    takes: ast.stmt | None = None  # the one that takes away what the name had, see :func:`comes_to`
     end: bool = False
 
     def at(self, node: ast.AST) -> bool:
@@ -183,7 +209,7 @@ class _Flow:
                 case ast.Delete(targets=gone) if self.name in {n.id for n in gone if isinstance(n, ast.Name)}:
                     bound = False
                 case _:
-                    bound = bound or given
+                    bound = s is not self.takes and (bound or given)
         return bound
 
 
