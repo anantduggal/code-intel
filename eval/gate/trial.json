@@ -1,0 +1,30 @@
+{
+ "at_once": 4,
+ "pairs": [
+  {
+   "base": "2830d5155d5e2031e415706e1976954070c81cc6",
+   "new": "79abf0284f3b12c612c25c5bf681cb7ee877af87",
+   "shown": "a finding is lost",
+   "projects": [
+    "hard-typescript: a name goes that a long file uses",
+    "hard-python: a long table"
+   ]
+  },
+  {
+   "base": "13490a698c0986e6e367213a85cb73061b23d049",
+   "new": "64b600230a61f88a00c2a38340a4e9ddee3bdd38",
+   "shown": "slow in Go",
+   "projects": [
+    "golang-sys"
+   ]
+  },
+  {
+   "base": "2830d5155d5e2031e415706e1976954070c81cc6",
+   "new": "2830d5155d5e2031e415706e1976954070c81cc6",
+   "shown": "fails on both sides",
+   "projects": [
+    "crates.io"
+   ]
+  }
+ ]
+}
