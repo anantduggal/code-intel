@@ -1,0 +1,17 @@
+{
+ "at_once": 14,
+ "pairs": [
+  {
+   "base": "096fc0c42f17582fc46b8644dc7997688115e25d",
+   "new": "869292aa70ee115ae0936845013dd93d49fd2cc1",
+   "shown": "#990, #993 and #998, without #986",
+   "projects": [
+    "freeCodeCamp",
+    "excalidraw",
+    "directus",
+    "ghostfolio",
+    "hono"
+   ]
+  }
+ ]
+}
