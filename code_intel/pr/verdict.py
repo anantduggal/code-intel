@@ -150,7 +150,7 @@ class Judge:
         self._modules: dict[str, ast.Module] = {}
         self._declared: dict[str, tuple[Declared | None, Declared | None]] = {}
         self._at: dict[tuple[str, str, str], list[SurePlace]] = {}
-        self._handed: dict[str, list[tuple[str, tuple[str, int | None, int | None], str]]] = {}  # by a user: see _handed_without
+        self._handed: dict[str, list[tuple[str, tuple[str, int | None, int | None], str]]] = {}  # by a user: see _handed_by
         self._sources: dict[str, bytes] = {}
         self._rows: dict[str, list[bytes]] = {}
         self._trees: dict[tuple[str, bool], Any | None] = {}
@@ -431,28 +431,17 @@ class Judge:
             if row["id"].endswith(f":{NodeKind.METHOD}") or self._has(row["id"], one.node):
                 return USES_IT
             return Verdict(_TIER_MAY_NOT_FIT, "it is new, and nothing here shows that this has it", True)
-        if one.node.file_path.endswith(".go") and (lacks := self._lacks(one.node.id, row["id"])):
-            return Verdict(_TIER_WILL_BREAK, f"it is new, and what this hands over has no such method: `{'`, `'.join(lacks.split(', '))}`")
+        if one.node.file_path.endswith(".go") and (lacks := self._lacks(one.node.id, row)):
+            return Verdict(_TIER_WILL_BREAK, f"it is new, and what this hands over has no such method: `{'`, `'.join(lacks)}`")
         return USES_IT
 
     def _handed_without(self, method: Node, row: Mapping[str, Any]) -> str | None:
         """Go: the type that a place of *row* hands over as an interface which asks for *method* in a form that the type does not have. The interface
         or the type can be the one that changed: the build has compared what they are now. One place can hand over several values, each as an
         interface of its own (``return pair()``): what another one of them lacks has nothing to do with *method*."""
-        if row["id"] not in self._handed:
-            self._handed[row["id"]] = [
-                (target, (call.metadata["via_interface"], line, column), call.metadata.get("lacks", ""))
-                for target, metadata in self.adapter.query(
-                    f"SELECT b.id, r.metadata FROM {LINKS} WHERE a.id = :id AND r.type IN (:uses, :names) AND instr(r.metadata, '\"via_interface\"') > 0",
-                    {"id": row["id"], "uses": EdgeType.USES_TYPE.value, "names": EdgeType.REFERENCES.value},
-                )
-                for call in each_call(Edge(row["id"], target, EdgeType.USES_TYPE, 1.0, json.loads(metadata)))
-                if "via_interface" in call.metadata
-                for line, column, _ in sure_places(1.0, places_of(call.metadata))
-            ]
         targets = {method.id, *row.get("uses", ())}
         here = {(line, column) for via in (EdgeType.REFERENCES, EdgeType.USES_TYPE) for line, column in self._places(row, via)}
-        handed = [each for each in self._handed[row["id"]] if each[1][1:] in here]
+        handed = [each for each in self._handed_by(row["id"]) if each[1][1:] in here]
         as_what = {at for target, at, _lacks in handed if target in targets}
         return next(
             (
@@ -463,14 +452,27 @@ class Judge:
             None,
         )
 
-    def _lacks(self, method: str, user: str) -> str | None:
-        """The types that *user* hands over as an interface with this *method*, and that surely do not have it
-        (``pipeline/languages/go_handover.py``)."""
-        rows = self.adapter.query(
-            f"SELECT r.metadata FROM {LINKS} WHERE a.id = :user AND b.id = :method AND r.type = :via",
-            {"user": user, "method": method, "via": EdgeType.USES_TYPE.value},
-        )
-        return next((said for (data,) in rows if (said := json.loads(data or "{}").get("lacks"))), None)
+    def _lacks(self, method: str, row: Mapping[str, Any]) -> list[str]:
+        """The types that the places of *row* hand over as an interface with this *method*, and that surely do not have it. Another place of the same
+        function can hand over one that has it."""
+        here = {(line, column) for line, column in self._places(row, EdgeType.USES_TYPE)}
+        return sorted({lacks for target, at, lacks in self._handed_by(row["id"]) if lacks and target == method and at[1:] in here})
+
+    def _handed_by(self, user: str) -> list[tuple[str, tuple[str, int | None, int | None], str]]:
+        """What *user* hands over as an interface (``pipeline/languages/go_handover.py``): a method that it depends on by that, as what and where, and the
+        type where that surely does not have it."""
+        if user not in self._handed:
+            self._handed[user] = [
+                (target, (call.metadata["via_interface"], line, column), call.metadata.get("lacks", ""))
+                for target, metadata in self.adapter.query(
+                    f"SELECT b.id, r.metadata FROM {LINKS} WHERE a.id = :id AND r.type IN (:uses, :names) AND instr(r.metadata, '\"via_interface\"') > 0",
+                    {"id": user, "uses": EdgeType.USES_TYPE.value, "names": EdgeType.REFERENCES.value},
+                )
+                for call in each_call(Edge(user, target, EdgeType.USES_TYPE, 1.0, json.loads(metadata)))
+                if "via_interface" in call.metadata
+                for line, column, _ in sure_places(1.0, places_of(call.metadata))
+            ]
+        return self._handed[user]
 
     def _without_its_name(self, one: TouchedSymbol, row: Mapping[str, Any]) -> bool | None:
         """Whether the user sees nothing of the function but what it gives: True where it asks for the route that runs it, ``fetch("/orders")``,

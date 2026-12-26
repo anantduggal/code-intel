@@ -480,6 +480,23 @@ def _listed(repo) -> list[str]:
     return text.partition("## LEADS\n")[2].partition("\n\n## ")[0].split("\n")
 
 
+def test_an_interface_of_go_that_asks_for_more_is_told_at_the_values_without_it(git_repo) -> None:
+    """One function hands over three: the line of the one that has the new method fits, and each of the others names its own type."""
+    pytest.importorskip("tree_sitter_go")
+    asks = "type Totaler interface{ Total() int }"
+    has = "func ({0}) Total() int {{ return 1 }}\n"
+    shop = f"package shop\n\n{asks}\n\ntype Order struct{{}}\ntype Cart struct{{}}\ntype Gift struct{{}}\n\n{''.join(map(has.format, ('Order', 'Cart', 'Gift')))}"
+    use = 'package use\n\nimport "tiny/shop"\n\nfunc All() []shop.Totaler {\n\treturn []shop.Totaler{\n\t\tshop.Order{},\n\t\tshop.Cart{},\n\t\tshop.Gift{},\n\t}\n}\n'
+    repo = git_repo("tiny")
+    for path, text in {"go.mod": "module tiny\n\ngo 1.24\n", "shop/shop.go": shop, "use/use.go": use}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("shop/shop.go", shop.replace(asks, asks.replace(" }", "; Shut() error }")) + "func (Cart) Shut() error { return nil }\n")
+    repo.commit("after")
+    told = [re.search(r"no such method: (.*) At (.*?)(?: in \w+)?$", row) for row in _listed(repo)]
+    assert [found.groups() for found in told if found] == [("`Order`", "use/use.go:7"), ("`Gift`", "use/use.go:9")]
+
+
 def test_every_line_that_does_not_fit_any_more_is_told_with_what_is_wrong(git_repo):
     """More than eight with one reason, more than four of one certain finding, more than one in a function, and one that the change itself shows, for it stands right
     below an edit: none is left out, for there is room."""
