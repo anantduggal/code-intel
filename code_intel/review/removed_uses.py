@@ -41,7 +41,7 @@ from code_intel.review.go_uses import GoJudge, ReadOfGo
 from code_intel.review.judges import Judge, SideFiles
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
+from code_intel.review.py_names import Bindings, Else, Import, Module, Own, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_names import DEFAULT, TsFiles, either
@@ -73,10 +73,13 @@ _FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
 _BRINGS = re.compile(r"""(?:\bfrom|\bimport|\brequire)\b.*['"]""")
 #: A line of a longer import or export: ``rate,``, ``LIMIT as MOST, Base)``.
 _ONLY_NAMES = re.compile(r"(?!\s*import\b)[\s\w,(){}]*(?:[#\\].*)?")
-
-
 #: In the metadata of a name that a file gave and gives no more: the file defined it.
 _DEFINED = "defined_there"
+#: What an import gives each module, whatever its code says (https://docs.python.org/3/reference/datamodel.html#module-objects).
+_EVERY_MODULE_HAS = frozenset(
+    {"__name__", "__spec__", "__package__", "__loader__", "__file__", "__cached__", "__doc__", "__annotations__", "__dict__"}
+)
+_EVERY_PACKAGE_HAS = _EVERY_MODULE_HAS | {"__path__"}
 
 
 class Verdict(StrEnum):
@@ -328,8 +331,9 @@ def _function_at(at: Place, depth: int) -> str:
 
 def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     """The names that a changed file gave and gives no more, but for the functions and classes that are *removed*, each like a definition that
-    was removed there, with who still takes it from there: what it only passed on (an import of Python, a re-export), and in a language with a
-    judge its constants and variables. A name that was passed on and that a *removed* definition of its language had is told with that one
+    was removed there, with who still takes it from there: what it only passed on (an import of Python, a re-export), and in Python and in
+    a language with a judge the constants and variables that it set itself. The files are asked and not the graph, which has no node for most of
+    them. A name that was passed on and that a *removed* definition of its language had is told with that one
     (:meth:`_Head._was`)."""
     told = {(n.name, ending) for n in removed if class_id_of(n) is None for ending in code_that_can_use(as_written(n))}
     paths = sorted(f.old_path for f in head.diff.files if f.old_path and (_may_lose_an_import(f) or asks_who_uses(f.old_path)))
@@ -352,7 +356,7 @@ def was_defined_there(gone: Node) -> bool:
 
 def asks_who_uses(path: str) -> bool:
     """Whether :func:`passed_on` looks for who uses a constant or a variable that this file has no more."""
-    return suffix(path) in _JUDGES
+    return path.endswith(".py") or suffix(path) in _JUDGES
 
 
 def _may_lose_an_import(file: FileDiff) -> bool:
@@ -365,7 +369,9 @@ def _who_can_take(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> d
     file with ``Path`` in it would be read because one file imports it no more."""
     if not gone.file_path.endswith(".py"):
         return hits
-    out, todo = {p: lines for p, lines in hits.items() if p == head.moved.get(gone.file_path, gone.file_path)}, {gone.file_path}
+    home = head.moved.get(gone.file_path, gone.file_path)  # with another path, and all that it gives, it has lost nothing itself
+    is_there = home != gone.file_path and gone.name in head.given_now(home)
+    out, todo = {p: lines for p, lines in hits.items() if p == home and not is_there}, {gone.file_path}
     seen: set[str] = set()
     while todo:
         seen |= todo
@@ -531,13 +537,13 @@ def _name_verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict 
             return None
         may_be = thing.what == "unsure" and head.can_mean(module.path, thing.id, gone.file_path)
         return head.lost(thing.id if thing.what == "module" else None, gone, may_be=may_be)
-    bound = module.binding(ref.bare, ref.at)
+    bound = module.binding(ref.bare, ref.at) if not ref.first else None
     if bound is not None and not ref.at.unread:
         bound = (head.at_run_time(module, bound[0]), bound[1])
     if bound is not None and bound[0]:
         at_the_top = bound[1].scopes == (module.tree,)  # else it is a name of the function's own, and no use of the removed one
         return _as_verdict(head.all_of(module.path, bound[0], gone, defined=not at_the_top or gone.name in module.defined))
-    found = _as_verdict(head.find(module.path, gone.name, gone))
+    found = _as_verdict(head.find(module.path, gone.name, gone, its_own=not ref.first))
     return Verdict.REBOUND if found is Verdict.BROKEN and hasattr(builtins, gone.name) else found
 
 
@@ -883,16 +889,32 @@ class _Head:
                 yield Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, line, metadata=said or None)
         elif (old := self._module_before(path)) is not None:
             here = self._path_now(path)
-            now = self.module(here)
-            still = {name for name, by in now.bound_in(now.tree).items() if self.at_run_time(now, by)} if now is not None else set[str]()
-            for name in self._before(path).keys() - still:
+            here = here if here in self.files else self.found_now_at(path, "")  # below ``src`` it is ``shop.rates`` as before
+            given = _EVERY_PACKAGE_HAS if here.endswith("__init__.py") else _EVERY_MODULE_HAS
+            for name in sorted(self._before(path).keys() - self.given_now(here) - given):
                 bound = self._before(path)[name]
                 brought = [by for by in self.at_run_time(old, bound) if by is not None and by.module != "__future__"]
                 if here.endswith("__init__.py") and any(by.name == name and self.resolve_module(here, by.module) == here for by in brought):
                     continue  # ``from . import _core``: a module of the package, be it one that only a build makes. It is found without this line
-                gone = Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, brought[0].line if brought else None)
-                if brought and self.find(here, name, gone) is _Found.LOST:
+                own = [] if brought else self._set_there(old, name)
+                if not brought and not own:
+                    continue
+                line, said = (brought or own)[0].line, {_DEFINED: True} if own else None
+                gone = Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, line, metadata=said)
+                # of one that the file set itself and may still give itself, by ``exec`` say, who uses it is told as unclear, like for a function
+                if self.find(here, name, gone) in ({_Found.LOST, _Found.UNKNOWN} if own else {_Found.LOST}):
                     yield gone
+
+    def given_now(self, path: str) -> set[str]:
+        """The names that a module of Python gives itself, by an import or a value, as a running program has them. None where no module is."""
+        now = self.module(path)
+        return {name for name, by in now.bound_in(now.tree).items() if self.at_run_time(now, by, name)} if now is not None else set[str]()
+
+    def _set_there(self, module: Module, name: str) -> list[Own]:
+        """Where the module sets the constant or variable *name* as it runs. None for a function or a class, which the graph has as a symbol, and
+        for a file that is no module: ``LIMIT = 3`` is TOML, too."""
+        own = [o for o in module.given.get(name, ()) if not self._for_type_checkers(module, o.at)] if asks_who_uses(module.path) else []
+        return own if all(o.variable for o in own) else []
 
     def lost_by(self, gone: Node) -> list[Node]:
         """*gone* as it is asked for. A method whose class went, too: one of each class that its old place can give now, if none of these has
@@ -1054,8 +1076,8 @@ class _Head:
             return Verdict.UNCLEAR if may_be else None
         return _as_verdict(self.find(path, gone.name, gone))
 
-    def find(self, path: str, name: str, gone: Node) -> _Found:
-        """What the module at *path* has under *name* now, and whether that was *gone*."""
+    def find(self, path: str, name: str, gone: Node, *, its_own: bool = True) -> _Found:
+        """What the module at *path* has under *name* now, and whether that was *gone*. Not *its_own*: before it gives itself one."""
         if path in self._deleted:
             return _Found.LOST if self._was(path, name, gone) else _Found.NEVER
         module = self.module(path)
@@ -1065,7 +1087,7 @@ class _Head:
             return _Found.NEVER
         self._open.add((path, name))
         try:
-            bound = self.at_run_time(module, module.bound_in(module.tree).get(name) or [])
+            bound = self.at_run_time(module, module.bound_in(module.tree).get(name) or [], name) if its_own else []
             if bound:
                 what = self.all_of(path, bound, gone, defined=name in module.defined)
                 runs = any(by is None or not by.at.guards for by in bound)  # else the import that fails may not run, and the module goes on
@@ -1165,10 +1187,14 @@ class _Head:
         top = written.partition(".")[0]
         return bool(top) and top not in self._folders and not self.files_of(path, written) and not self.files_of("", top)
 
-    def at_run_time(self, module: Module, bound: Bindings) -> Bindings:
+    def at_run_time(self, module: Module, bound: Bindings, name: str = "") -> Bindings:
         """The bindings that a running program has: an import for type checkers alone gives it no name. A module that can change
-        itself as it runs often says by such an import what it will have then."""
-        return bound if module.reaches_itself else [by for by in bound if by is None or not self._for_type_checkers(module, by.at)]
+        itself as it runs often says by such an import what it will have then. *name*: the one that they bind at the top level, to leave
+        out the module's own, too, if none gives it a value: ``price: float``."""
+        if module.reaches_itself:
+            return bound
+        own = not name or any(not self._for_type_checkers(module, o.at) for o in module.given.get(name, ()))
+        return [by for by in bound if (own if by is None else not self._for_type_checkers(module, by.at))]
 
     def _for_type_checkers(self, module: Module, at: Place) -> bool:
         """It stands where no running program comes: under ``if TYPE_CHECKING:``, or in the other branch of ``if not TYPE_CHECKING:``."""
@@ -1194,11 +1220,14 @@ class _Head:
 
     def _was(self, path: str, name: str, gone: Node) -> bool:
         """The file at *path* had *gone* under *name* before: its own definition, or one it took from elsewhere. Another
-        definition of that name that the diff removed is that one's to report."""
+        definition of that name that the diff removed is that one's to report, and so is a variable of the file; whoever passed a variable on
+        and does no more has a row of its own."""
         old = self._path_before(path) or path
         if self.moved.get(old, old) == gone.file_path or old == gone.file_path:
             return True
-        return name in self._before(path) and not any(f"{old}:{name}:{kind}" in self.gone for kind in (NodeKind.FUNCTION, NodeKind.CLASS))
+        if was_defined_there(gone) or not any(by is not None for by in self._before(path).get(name, ())):
+            return False
+        return not any(f"{old}:{name}:{kind}" in self.gone for kind in (NodeKind.FUNCTION, NodeKind.CLASS))
 
     def _submodule(self, path: str, name: str) -> str | None:
         folder = PurePosixPath(path)
@@ -1239,6 +1268,8 @@ class _Head:
     def guarded(self, module: Module, ref: Ref) -> bool:
         """The code goes on without the name: it catches the error, or reads the name only for a type checker."""
         error = ImportError if ref.imported is not None else NameError if ref.bare or ref.path else AttributeError
+        if ref.imported is not None and self.resolve_module(module.path, ref.imported.module) in self._deleted:
+            error = ModuleNotFoundError
         return self._runs_without(module, ref.at, error)
 
     def _runs_without(self, module: Module, at: Place, error: type[Exception]) -> bool:
@@ -1598,7 +1629,10 @@ class _Head:
             return _NOT_SAID
         sub = self._submodule(on.id, name)
         module = self.module(on.id)
-        if sub is not None:
+        brought = [by for by in module.bound_in(module.tree).get(name, ()) if by is not None and by.name] if module is not None else []
+        if sub is not None and all(
+            self.resolve_module(on.id, by.module) != sub for by in brought
+        ):  # else ``from .tax import tax``: what that has
             return frozenset({_Thing("module", sub)})
         return self._name(module, name, Place((module.tree,))) if module is not None else _NOT_SAID
 
@@ -1892,7 +1926,7 @@ def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, P
 
 def _parsed(path: str, source: str, *, lazy: bool = False) -> Module | None:
     try:
-        return Module(path, parse_python(source), lazy=lazy)
+        return Module(path, parse_python(source.removeprefix("\ufeff")), lazy=lazy)  # the mark that an editor of Windows puts first
     except (SyntaxError, ValueError, RecursionError):
         return None
 

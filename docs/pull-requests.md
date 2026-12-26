@@ -182,6 +182,9 @@ settled by the package, its builds and the scopes: with `Limit` renamed in `mone
 does not. In other languages, and for a method of Go, a use is found by name alone and is always the third. A name put together at run time is not
 found.
 
-A name that a file had only by an import goes the same way. With `from shop.tax import rate` taken out of `shop/api.py`, or moved into a function, `rate` is
+In Python a constant or a variable goes the same way: with `LIMIT = 30` renamed in `shop/rates.py`, `from shop.rates import LIMIT` in another file fails
+when it is loaded. Only a file that can take the name from there is read, so an ordinary word like `now` or `log` is no use of it.
+
+A name that a file had only by an import goes the same way, too. With `from shop.tax import rate` taken out of `shop/api.py`, or moved into a function, `rate` is
 still defined, and `api.rate()` in another file fails. So the names that a changed Python, TypeScript or JavaScript file passed on are compared, too, and those that
 nobody can take from there any more are listed with who still does.
