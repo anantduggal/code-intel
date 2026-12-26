@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Pull request and prepush JSON distinguish failed checks from an empty result.** When the checks fail, `checks.error`
+  explains why and `findings` is absent. A script that indexes `report["findings"]` directly gets a `KeyError` in this case.
 - **A TypeScript project is built whose request options hold an imported value of type `any`, `unknown`, `object` or of a package's type.** The build
   ended with "'NoneType' object has no attribute 'type'", and the project had no graph.
 - **A review test no longer fails by chance on a slow machine.** The test of a review that waits for a program at work gave that program a fixed
