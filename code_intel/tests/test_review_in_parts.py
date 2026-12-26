@@ -330,6 +330,18 @@ def test_a_small_fix_in_a_long_file_is_one_question_with_the_whole_file_as_befor
     assert asked.texts == asked.in_one and asked.shown == {"long.py"} and "\n240 | \n" in asked.texts[0] and asked.whole.lines == {}
 
 
+def test_a_change_that_stays_one_question_has_its_tests_whole_however_long_they_are(git_repo):
+    """Little code with long tests: they opened no part, had no room in the one that there was, and stood there by their diff alone, which nobody gained by."""
+    repo = git_repo("shop")
+    for n in (1, 2):
+        repo.write("price.py", f"def price():\n    return {n}\n")
+        repo.write("tests/test_price.py", f"def test_price():\n    assert price() == {n}\n" + "# a long table\n" * 4_000)
+        repo.commit(f"price {n}")
+    asked, _report, _change = _asked(repo)
+    assert asked.texts == asked.in_one and asked.shown == {"price.py", "tests/test_price.py"}
+    assert len(asked.texts[0]) > alone.ROOM and "\n## tests/test_price.py, whole" in asked.texts[0]
+
+
 def test_the_code_that_is_altered_most_stands_whole_first(git_repo, monkeypatch):
     """One question has the shortest files first: of a large change the longest one, its heart, was there by its diff alone."""
     repo = git_repo("shop")

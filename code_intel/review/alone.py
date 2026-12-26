@@ -71,10 +71,7 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str) ->
             )
         parts = shared.parts
         if len(parts) < 2:
-            if parts and not any(piece.of for piece in parts[0].pieces):  # tests and prose for which there is no room are read by the diff
-                own = [(piece.path, piece.code) for piece in parts[0].pieces if piece.code]
-                shown = dict(sorted(own, key=lambda one: len(one[1])))
-            _add(out, "\n".join(said) + _whole(shown), diff, paths, others)
+            _add(out, out.in_one[-1], diff, paths, others)
             out.shown |= shown.keys()
             continue
         for n, part in enumerate(parts):
