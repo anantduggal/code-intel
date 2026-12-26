@@ -12,8 +12,7 @@ side, and each reader has the text of its own files alone. What belongs together
 - **Whole**, in all parts together, stand up to :data:`IN_ALL` characters: code before tests and prose, the files with the most altered lines first.
 - **What no person wrote** belongs to nobody.
 - **The whole diff** of what persons wrote stands in each part where it has at most :data:`FOR_ALL` characters: what goes wrong between two files is seen by whoever
-  has both, and by several. A longer one is shared out like the files, and one more reader has that of the code, whole, and no file
-  (:data:`code_intel.review.alone.THE_WORST`).
+  has both, and by several. A longer one is shared out like the files.
 - **To compare.** Where it is shared out, the hunks of other parts that change what this one uses, or that use what this one changes, stand there as well, as far as there is room.
 
 Nothing here needs the graph, which is built at the same time: the files are read by a parser of their own (:func:`pipeline.languages.grammars.syntax_tree`)."""
@@ -134,12 +133,12 @@ def shares(
 
 def _shared(written: Sequence[tuple[File, tuple[_Code, _Code]]], room: int, in_all: int | None, to_compare: int) -> Shared:
     """The same with parts of so much *room*, however many they are."""
-    code = [piece for file, says in written if not is_beside(file.path) for piece in _pieces(file, says, room)]
+    code = [piece for file, says in written if not _is_beside(file.path) for piece in _pieces(file, says, room)]
     changed = sorted((piece for piece in code if piece.diff), key=lambda piece: -piece.altered)
     if not changed:
         return Shared([], [])
     beside = sorted(
-        (piece for file, says in written if is_beside(file.path) for piece in _pieces(file, says)), key=lambda piece: len(piece.code)
+        (piece for file, says in written if _is_beside(file.path) for piece in _pieces(file, says)), key=lambda piece: len(piece.code)
     )
     pieces = _with_room([*changed, *beside, *(piece for piece in code if not piece.diff)], in_all)
     links, many = _links(pieces), len(changed) + len(beside)
@@ -188,7 +187,7 @@ def is_nobodys(path: str, tools: Collection[str]) -> bool:
     return path in tools or DATA.search(path) is not None
 
 
-def is_beside(path: str) -> bool:
+def _is_beside(path: str) -> bool:
     """Tests, and what is written for readers."""
     is_test = checks.is_test_path(path) or test_paths.is_test_path(path)
     return is_test or _PROSE.search(path) is not None or (NO_SETTINGS.search(path) is not None and not has_parser(path))

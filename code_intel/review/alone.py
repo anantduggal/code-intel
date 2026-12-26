@@ -18,7 +18,7 @@ from code_intel.review import cited
 from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.issues import Issue, _once, as_said
 from code_intel.review.linemap import parse_unified
-from code_intel.review.llm import AT_ONCE, OF_A_CHANGE, WALK_MAX, Asks, _answer_rows, _ask, _issue_row, _readable, issues_prompt
+from code_intel.review.llm import AT_ONCE, OF_A_CHANGE, Asks, _answer_rows, _ask, _issue_row, _readable, issues_prompt
 from code_intel.review.shares import (
     FOR_ALL,
     IN_ALL,
@@ -29,7 +29,6 @@ from code_intel.review.shares import (
     Piece,
     Share,
     Shared,
-    is_beside,
     is_nobodys,
     numbered,
     shares,
@@ -51,17 +50,11 @@ A_PART = Asks(
     "the rule of severity below, at most three, the worst, marked the same: data that is lost or wrong without a word, a secret or money at risk, a crash, in an ordinary use. "
     "A smaller one of these is not written at all, however sure you are of it.",
 )
-#: What the reader of the whole diff is asked for, beside the parts: what is wrong in one file alone is theirs.
-OF_THE_WHOLE = Asks(
-    walk=WALK_MAX,
-    fill=1,
-    old="Look at the lines that the change takes away, too: where they did the same, the problem is an old one, and it is for those who read the files.",
-)
 
 
 @dataclass
 class Questions:
-    texts: list[str]  # one, or one for each part of a large change, and one more on its whole diff where that is too long for all the parts
+    texts: list[str]  # one, or one for each part of a large change
     whole: Whole = field(default_factory=Whole)  # those parts, and the files whose change is in none, or not all of it
     shown: set[str] = field(default_factory=set)  # the files that stand in them whole
     in_one: list[str] = field(default_factory=list)  # what would be asked if nobody shared the files out
@@ -128,16 +121,6 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str, un
             ]
             text = "\n".join(said) + code + missing + "".join(f"\n{one}\n" for one in around if one)
             _add(out, text, own, list(changed), others)
-        code = [patch for patch in patches(diff) if not is_nobodys(patch.path, tools) and not is_beside(patch.path)]
-        if code and texts == 1 and not is_for_all:
-            of_code = "".join(patch.text for patch in code)
-            rest = [f"- {path}" for path in paths if all(path != patch.path for patch in code)]
-            said = [
-                _asks(says, OF_THE_WHOLE),
-                f"## The diff of the code\n{of_code}",
-                *(["## What else this change alters", *rest] if rest else []),
-            ]
-            _add(out, "\n".join(said) + f"\n{missing}\n{THE_WORST.format(many=len(parts))}", of_code, [], others)
     return out
 
 
@@ -213,14 +196,6 @@ def _named(piece: Piece) -> str:
 WORST = """First answer one question on the whole diff above, whatever files are yours: what is the worst that this change does to somebody who updates to it, or who uses \
 it, and through which line? That is the first issue of your list, also where all of it lies in the files of others; where the change harms nobody, there is none. Then """
 
-#: The same where the diff is too long for each part: one more reader has it, and no file. Six copies of it would cost more than all the files.
-THE_WORST = """## Your question
-{many} other readers go through the functions of this change at the same time, each through those of its own files. You have the diff of all \
-their code together, for what none of them can see. Answer one question: what is the worst that this change does to somebody who updates to it, or who uses it, and through which line? Put \
-together what it does in one file and what it does in another. That is the first issue of your list. The next worst can follow, three in all, each of them high by the rule of \
-severity; where the change harms nobody, there is none. The line of an issue is the one that goes wrong, and its evidence the changed line that leads there. Of a file you see only what changed: what only a line that is not here could settle is no issue of yours. Answer with \
-the one JSON object."""
-
 
 def _yours(part: Share, many: int, is_for_all: bool) -> str:
     """What a part is asked to do, behind all that it is to read."""
@@ -258,10 +233,8 @@ def answers(asked: Questions, model: str, complete: Callable[[str, str], str]) -
     the review."""
     if not asked.texts:
         return []  # nobody could read a file of it (Questions.whole.unread)
-    many = len(
-        asked.texts
-    )  # more than the parts and the one with the whole diff there are only of a change that no question holds: these run as before
-    [said], _ = _ask(_readable(complete, _rows), asked.texts, model, 1, at_once=many if many <= MOST_PARTS + 1 else AT_ONCE)
+    many = len(asked.texts)  # more than MOST_PARTS there are only of a change that no question holds, and these run as they did before
+    [said], _ = _ask(_readable(complete, _rows), asked.texts, model, 1, at_once=many if many <= MOST_PARTS else AT_ONCE)
     return said
 
 
