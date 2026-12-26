@@ -119,6 +119,8 @@ export const b = conf.get("worker.pool_size", { infer: true });  // 0
 export const c = conf.get("worker.pool_size", 4);  // 2
 export const d = (conf.get("worker.pool_size") as number) ?? 4;  // 2
 conf["worker"]["pool_size"] = 4;  // -
+export const e = conf["worker"]!["pool_size"]!;  // 0
+export const f = (conf["worker"] as any)["pool_size"];  // 0
 """,
     "run.go": """\
 package main
@@ -140,6 +142,7 @@ fn run(c: &Config) -> Result<(), E> {
     let e = c["worker"]["pool_size"].as_i64().unwrap_or_default(); // 2
     let f = c["worker"]["pool_size"].as_str().unwrap().parse().unwrap_or(4); // 0
     if let Ok(g) = c.get_int("worker.pool_size") {} // 1
+    let h = c.get_table("worker")?.get("pool_size").unwrap(); // 0
     Ok(())
 }
 """,

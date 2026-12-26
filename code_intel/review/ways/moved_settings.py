@@ -39,6 +39,8 @@ _DEEPEST = 12  # names around a setting: an alias of YAML can lead back to itsel
 
 _ARGUMENTS = frozenset({"argument_list", "arguments", "value_arguments"})
 _INDEXES = frozenset({"subscript", "subscript_expression", "index_expression", "array_access"})
+#: ``(a)``, ``a as T``, ``a!``, ``await a``: the same thing with something around it.
+_WRAPPED = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression", "await_expression"})
 _INNER = ("function", "object", "value", "operand", "receiver")  # the fields that hold what an expression asks something of
 _FUNCTION = re.compile(r"function|method|lambda|closure")
 #: What reads a folder as a whole, in the libraries of the languages.
@@ -256,7 +258,8 @@ def _asked_of(holder: Any) -> Iterator[str]:
 def _inner(at: Any) -> Any:
     if (inner := next((inner for name in _INNER if (inner := at.child_by_field_name(name)) is not None), None)) is not None:
         return inner
-    return at.named_children[0] if at.type in _INDEXES else None  # the grammar of Rust has no names for the parts of ``config["worker"]``
+    # the first part has no name in Rust's ``config["worker"]``, nor in what only stands around a thing, ``config["worker"]!``, ``table("worker")?``
+    return at.named_children[0] if at.type in _INDEXES | _WRAPPED | {"try_expression"} else None
 
 
 # -- how a line asks ---------------------------------------------------------------------------------------------------------
@@ -270,7 +273,6 @@ _GIVEN = re.compile(r"default|fallback", re.I)  # the name of an argument that g
 #: What is called on the answer and has another one: ``unwrap_or``, ``map_or``, ``or_else`` of Rust's Option and Result, ``MustInt(4)`` of Go's ini.
 _INSTEAD = re.compile(r"(?:^|_)or(?:_|$)|^Must")
 _FAILS = frozenset({"unwrap", "expect"})
-_WRAPPED = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression", "await_expression"})
 _CALLED = ("field", "property", "attribute")  # the fields that hold the name behind the dot
 _ASSIGNS = frozenset({"assignment", "assignment_expression", "assignment_statement"})
 
