@@ -61,6 +61,7 @@ class Bases:
         self._lines: dict[str, list[str]] = {}
         self._lost: dict[str, dict[str, tuple[Node, str]]] = {}
         self._built: dict[str, Built] = {}
+        self._kept: dict[str, bool] = {}
 
     def lost(self, one: TouchedSymbol) -> dict[str, tuple[Node, str]]:
         """The names that the type had from above, where nothing answers to them now, or a method that takes something else, since a base went, came
@@ -215,6 +216,11 @@ class Bases:
 
     def keeps_all(self, one: TouchedSymbol) -> bool:
         """Whether each base that a type has no more is above it still, by another way or under another name, or brought nothing (``abc.ABC``)."""
+        if one.node.id not in self._kept:
+            self._kept[one.node.id] = self._keeps_all(one)
+        return self._kept[one.node.id]
+
+    def _keeps_all(self, one: TouchedSymbol) -> bool:
         assert one.differs is not None
         line = self._line(one.node.id)
         said = [says for each in line[1:] if (says := self._says(each)) is not None]
