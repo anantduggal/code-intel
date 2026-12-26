@@ -6,17 +6,17 @@ Each import is looked up in the files it can name; no name is searched for acros
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
 from collections.abc import Mapping, Set
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Any
 
-from code_intel.constants import ASKED_OF_SETTINGS, INSIDE, EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, INSIDE, EdgeType
 from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline.languages import http_clients, ts_kept
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_files import frontend_files
+from pipeline.ts_import_liveness import _find_symbol_in_file, _Import, _Lead, _leads_to, _Specifier
 from pipeline.ts_modules import GUESSED, ModuleResolver
 from pipeline.ts_shown import DEFAULT, EVERYBODY
 
@@ -59,70 +59,12 @@ def resolve_ts_imports(
     modules = LOADED[frontend_root.resolve()] = module_resolver(graph, frontend_root)
 
     before = graph.edge_count
-    exports = _Exports(graph, modules)
     for node in frontend_files(graph, changed_files):
         if node.metadata and "imports" in node.metadata:
-            _link_imports(graph, node, node.metadata["imports"], modules, exports)
+            _link_imports(graph, node, node.metadata["imports"], modules)
     logger.info("TS import resolver created %d edges", graph.edge_count - before)
 
     return graph
-
-
-class _Specifier(TypedDict):
-    name: str
-    at: NotRequired[list[int]]  # where it is written: [line, column]
-    type_only: NotRequired[bool]
-    default: NotRequired[bool]  # ``import Home from './x'``: the name is this file's own
-
-
-class _Lead(TypedDict, total=False):
-    """What the graph keeps of an import's lookup: an update looks it up again where a file or a project setting changed."""
-
-    leads_to: list[str]  # the file, the way it was found and, for a guess, that file's package (``ts_calls.is_guess`` asks for it)
-    outside: bool  # it means a package from outside, or a module of Node
-    named: bool  # and a package.json around the file names it
-
-
-class _Import(_Lead):
-    source: str
-    whole: NotRequired[bool]  # used other than by the names of its exports
-    at: NotRequired[list[int]]  # where the module is written
-    type_only: NotRequired[bool]
-    specifiers: NotRequired[list[_Specifier]]
-    reexport: NotRequired[bool]
-    deferred: NotRequired[bool]
-    loaded_by: NotRequired[str]
-
-
-class _Exports:
-    """What the files of a graph export."""
-
-    def __init__(self, graph: KnowledgeGraph, modules: ModuleResolver) -> None:
-        self._graph, self._modules = graph, modules
-        self.default: dict[str, str] = {}
-        self._of: dict[str, set[str]] = defaultdict(set)
-        for node in graph.iter_nodes():
-            marks = node.metadata or {}
-            if node.kind == NodeKind.METHOD:  # it carries the marks of its class
-                continue
-            if marks.get("default_export"):
-                self.default[node.file_path] = node.id
-            if marks.get("exported"):
-                self._of[node.file_path].add(node.id)
-
-    def every(self, file: str) -> set[str]:
-        """All that a file exports, with what ``export * from`` passes on."""
-        reached, todo = {file}, [file]
-        while todo:
-            path = todo.pop()
-            node = self._graph.get_node(f"{path}:{Path(path).name}:File")
-            for item in (node.metadata or {}).get("imports", ()) if node is not None else ():
-                if item.get("reexport") and not item.get("specifiers"):
-                    found = self._modules.resolve(item["source"], path.removeprefix("frontend/"), None)
-                    if found is not None and (passed := f"frontend/{found.path}") not in reached:
-                        reached.add(passed)
-                        todo.append(passed)
-        return set().union(*(self._of.get(path, ()) for path in reached))
 
 
 def _look_up(item: _Import, importing: str, modules: ModuleResolver) -> _Lead:
@@ -166,12 +108,10 @@ def _link_imports(
     node: Node,
     imports: list[_Import],
     modules: ModuleResolver,
-    exports: _Exports,
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
     seen: dict[str, Edge] = {}
-    used: set[str] = set()
     source = f"{node.file_path}:{Path(node.file_path).name}:File"
     looked_up: list[_Import] = []
     for before in imports:
@@ -200,10 +140,6 @@ def _link_imports(
             seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
             # What another import of the same file uses can still have come by a guess.
             seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
-        if target in exports.default and _takes_the_default(item):
-            used.add(exports.default[target])
-        if item.get("whole"):
-            used |= exports.every(target)
         for spec in item.get("specifiers", []):
             symbol = _find_symbol_in_file(spec["name"], target, graph)
             if symbol is None:
@@ -212,18 +148,7 @@ def _link_imports(
             kind = EdgeType.USES_TYPE if is_type else EdgeType.IMPORTS
             place = {"call_at": spec["at"]} if "at" in spec else {}
             graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata, **place}))
-            if not is_type:
-                used.add(symbol)
-    kept = {**{key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}, "imports": looked_up}
-    node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
-
-
-def _takes_the_default(item: _Import) -> bool:
-    """Whether an import may use what the module exports as its default. The importer calls it as it likes, so no name says it:
-    ``import Home from './x'``, ``export { default } from './x'``, ``import * as x``, and ``import('./x')``, which gives the whole module."""
-    specifiers = item.get("specifiers", [])
-    whole = item.get("loaded_by") == "import" or (not specifiers and "loaded_by" in item)
-    return whole or any(spec.get("default") or spec["name"] == "default" or spec["name"].startswith("* as ") for spec in specifiers)
+    node.metadata = {**(node.metadata or {}), "imports": looked_up}
 
 
 def taken_from(node: Node, file: str) -> dict[str, set[str]]:
@@ -270,10 +195,6 @@ def passes_everything_on(node: Node, files: Set[str]) -> bool:
     return any(item.get("reexport") and not item.get("specifiers") and _leads_to(item) in files for item in imports)
 
 
-def _leads_to(item: _Import) -> str:
-    return item["leads_to"][0] if "leads_to" in item else ""
-
-
 def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root: Path) -> tuple[set[str], set[str]]:
     """The files of the stored *graph* that have an import which leads elsewhere among the files of *now*, by the project
     settings of today, or that belong to another package. A file that comes or goes can do that to any import: it is its
@@ -284,32 +205,3 @@ def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root:
     modules = module_resolver(now, frontend_root)
     moved = {node.file_path for node in frontend_files(graph, None) if _reads_otherwise(node, modules)}
     return moved, {node.file_path for node in frontend_files(graph, None) if _asks_otherwise(node, modules, _FOLDERS)} - moved
-
-
-# Node kinds to probe when looking up a symbol in a file
-_SYMBOL_KINDS = [
-    NodeKind.FUNCTION,
-    NodeKind.COMPONENT,
-    NodeKind.HOOK,
-    NodeKind.CLASS,
-    NodeKind.INTERFACE,
-    NodeKind.TYPE_ALIAS,
-    NodeKind.CONSTANT,
-    NodeKind.ENUM,
-]
-
-
-def _find_symbol_in_file(symbol_name: str, target_file: str, graph: KnowledgeGraph) -> str | None:
-    """Find a symbol node ID in the target file by probing all possible NodeKinds.
-
-    Constructs candidate IDs like ``{target_file}:{symbol_name}:{kind}`` and
-    checks each against the graph until a match is found.
-
-    Returns:
-        The node ID string if found, or None.
-    """
-    for kind in _SYMBOL_KINDS:
-        candidate_id = f"{target_file}:{symbol_name}:{kind.value}"
-        if graph.get_node(candidate_id):
-            return candidate_id
-    return None

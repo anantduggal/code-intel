@@ -32,10 +32,10 @@ from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeTy
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.freshness.seen import Seen
-from code_intel.graph import Place, places_at
+from code_intel.graph import KnowledgeGraph, Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
-from code_intel.models import can_be_run, is_aside, is_property, is_variable
+from code_intel.models import Node, can_be_run, is_aside, is_property, is_variable
 from code_intel.skills.grammar import THROUGH_ITS_OWNER, Stands
 from code_intel.skills.reach import Reach
 from code_intel.skills.source import (
@@ -62,6 +62,7 @@ from pipeline.languages.go_of_a_library import NOTED_IN, NOTES
 from pipeline.languages.of_file import LANGUAGE, as_file_says, suffix, with_ending
 from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_import_liveness import import_liveness
 from pipeline.ts_parser import DECLARED
 
 if TYPE_CHECKING:
@@ -785,27 +786,62 @@ def _given_with_all_around(adapter: GraphStore, ids: Collection[str]) -> set[str
     a module that is used as a whole, ``{ ...prices }``, also through files that only pass it on."""
     if not ids:
         return set()
-    of_an_object = adapter.query(
-        f"SELECT id FROM CodeNode WHERE id {among('ids')} AND json_extract(metadata, '$.member') = 1", {"ids": sorted(ids)}
-    )
-    found = {row[0] for row in of_an_object}
-    for path in {i.split(":", 1)[0] for i in ids}:
-        seen: set[str] = set()
-        todo = {f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}"}
-        while todo:
-            seen |= todo
-            rows = adapter.query(
-                f"SELECT a.id, a.metadata FROM {LINKS} WHERE b.id {among('ids')} AND r.type = :imports AND a.kind = :file",
-                {"ids": sorted(todo), "imports": EdgeType.IMPORTS, "file": NodeKind.FILE},
+    symbols = adapter.query(f"SELECT id, name, kind, file_path, metadata FROM CodeNode WHERE id {among('ids')}", {"ids": sorted(ids)})
+    graph = KnowledgeGraph()
+    found: set[str] = set()
+    for symbol, name, kind, path, raw in symbols:
+        metadata = json.loads(raw or "{}")
+        graph.add_node(Node(symbol, name, NodeKind(kind), path, metadata=metadata))
+        if metadata.get("member"):
+            found.add(symbol)
+
+    # Walk the stored file edges to get the actual mounted target of each import.
+    seen: set[str] = set()
+    todo = {f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}" for _, _, _, path, _ in symbols}
+    files_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    file_imports: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    named: dict[str, set[str]] = {}
+    while todo:
+        seen |= todo
+        rows = adapter.query(
+            f"SELECT a.id, a.file_path, a.metadata, b.file_path, r.metadata FROM {LINKS} "
+            f"WHERE b.id {among('ids')} AND r.type = :imports AND a.kind = :file",
+            {"ids": sorted(todo), "imports": EdgeType.IMPORTS, "file": NodeKind.FILE},
+        )
+        todo = set()
+        for importer, path, raw, target, edge in rows:
+            metadata = json.loads(raw or "{}")
+            imports = metadata.get("imports", ())
+            specifier = json.loads(edge or "{}").get("source_specifier")
+            mount = next(
+                (
+                    target.removesuffix(record["leads_to"][0])
+                    for record in imports
+                    if record.get("source") == specifier
+                    and record.get("leads_to")
+                    and (target == record["leads_to"][0] or target.endswith("/" + record["leads_to"][0]))
+                ),
+                None,
             )
-            todo = set()
-            for importer, metadata in rows:
-                said = json.loads(metadata or "{}")
-                imports = said.get("imports", ())
-                if any(one.get("whole") for one in imports):
-                    found |= {i for i in ids if i in said.get("dead_code_refs", ())} - _named_by(imports, ids)
-                if importer not in seen and any(one.get("reexport") for one in imports):
+            if mount is None:
+                continue
+            for record in imports:
+                lead = record.get("leads_to")
+                if not lead or mount + lead[0] != target:
+                    continue
+                if not record.get("whole") and not record.get("reexport"):
+                    continue
+                files_by_id[importer] = path, metadata
+                file_imports[importer].append({**record, "leads_to": [target, *lead[1:]]})
+                if record.get("whole") and importer not in named:
+                    named[importer] = _named_by(imports, ids)
+                if record.get("reexport") and importer not in seen:
                     todo.add(importer)
+    files = (
+        Node(i, path.rpartition("/")[2], NodeKind.FILE, path, metadata={**metadata, "imports": file_imports[i]})
+        for i, (path, metadata) in files_by_id.items()
+    )
+    found.update(symbol for owner, symbol in import_liveness(graph, files) if owner in named and symbol not in named[owner])
     return found
 
 

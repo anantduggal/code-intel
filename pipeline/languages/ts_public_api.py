@@ -71,7 +71,7 @@ def take_over_marks(graph: KnowledgeGraph, done: KnowledgeGraph) -> None:
 
 
 def _set_marks(node: Node, given: str | None, keeps: Collection[str]) -> None:
-    """Of a definition; a file's ``dead_code_refs`` are what it imports. A root for another reason stays."""
+    """Of a definition. File imports are resolved by liveness analysis. A root for another reason stays."""
     if node.kind == NodeKind.FILE:
         return
     meta = {key: held for key, held in (node.metadata or {}).items() if key != KEEPS}
