@@ -1293,7 +1293,8 @@ def test_go_names_the_place_that_hands_over_a_type_without_the_new_method(tmp_pa
     use += "type part struct{ box.Store }\n\nfunc good() string { return box.Serve(&box.Mem{}) }\n\nfunc holds() string { return box.Serve(part{}) }\n\n"
     use += 'func takes(s box.Store) string { return s.Get("b") }\n\nfunc calls() string { return box.Make().Get("c") }\n\n'
     use += "func bad() string { return box.Serve(&fake{}) }\n\nfunc gives() box.Store { return &fake{} }\n\n"
-    use += "func both() []box.Store { return []box.Store{&box.Mem{}, &fake{}} }\n"
+    use += "func both() []box.Store { return []box.Store{&box.Mem{}, &fake{}} }\n\n"
+    use += "type shelf []box.Store\n\nfunc adds(all, more shelf) shelf { return append(all, more...) }\n"
     edit = (
         "\tGet(k string) string\n}\n\ntype Mem struct{}\n",
         "\tGet(k string) string\n\tDel(k string)\n}\n\ntype Mem struct{}\n\nfunc (m *Mem) Del(k string) {}\n",

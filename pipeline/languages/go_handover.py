@@ -73,9 +73,10 @@ class Handover:
             return
         via = interface.written.lstrip(".") if isinstance(interface, TypeRef) else "interface"
         for name, signature in self.p.method_set(wanted).items():
-            offered, asked = self.w.meant(given, name), self.w.meant(wanted, name)
+            hidden_in = self.p.package_of_hidden(wanted, name)
+            offered, asked = self.w.meant(given, name, of_package=hidden_in), self.w.meant(wanted, name)
             own = {method for method, _sure, _twin in offered}
-            is_refused = bool(asked) and not (twin or possible) and self.p.lacks(given, name, signature, self.w.gf)
+            is_refused = bool(asked) and not (twin or possible) and self.p.lacks(given, name, signature, self.w.gf, hidden_in)
             lacks = {"lacks": given.name.partition("#")[0]} if is_refused else {}
             for method, sure, _twin in [*offered, *asked] if offered != asked else ():
                 if (user, method, n.start_byte) not in self._done:
@@ -242,7 +243,8 @@ class Handover:
                 self.w.built(self.w.type_of(args[0]), n, user)
             first = self.p.underlying(self.w.infer(args[0])) if name in ("append", "delete") and args else None
             if isinstance(first, ListOf):
-                self._values(args[1:], [first.elem if name == "append" else first.key] * (len(args) - 1), user)
+                each = [value for value in args[1:] if value.type != "variadic_argument"]  # `append(all, more...)` takes a list as it is
+                self._values(each, [first.elem if name == "append" else first.key] * len(each), user)
             return
         types = _items(written)
         called = self.p.underlying(self.w.infer(fn.child_by_field_name("operand") if fn.type == "index_expression" else fn))
