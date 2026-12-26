@@ -55,6 +55,8 @@ failed 73 of the 127 commits in which every changed function that was compared h
   takes another number of them (TS2558).
 - An annotation that comes where Python had none says nothing new of a call (PEP 484: without one it is `Any`), and so do the arguments of a
   generic that had none. That holds without a decorator, or under one from the standard library: another one can read the annotation when it runs.
+  Another type is told to a call that gives this parameter, or may. One that takes all that it took is not, where the text and Python's own classes
+  prove it: `str` to `str | None`, `list[int]` to `Iterable[int]`; of what can be written to, a `list` or a `dict`, only with the same parts.
 - A Go type in other words (`any` for `interface{}`, `os.FileMode` for `fs.FileMode`) is no changed type.
 - The types of what a call gives are asked in Go alone. A changed type is "may not fit" elsewhere, and so is a call of a name with several
   signatures in TypeScript, unless none of them takes so many arguments. A TypeScript type that only has another name (`type Id = string`; for
