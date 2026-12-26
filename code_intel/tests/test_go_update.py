@@ -374,6 +374,15 @@ EDITS: dict[str, tuple[Files, Files, set[str]]] = {
         {"a.go": "package shop\ntype One struct{ count int }\ntype Two struct{ count int }\ntype Till Two\n"},
         {"b.go"},
     ),
+    "a field comes before the method without export of another package": (
+        {
+            "box/a.go": "package box\ntype Node interface{ node(); Name() string }\n",
+            "a.go": 'package shop\nimport "shop/box"\ntype own struct{ box.Node }\n',
+            "b.go": 'package shop\nimport "shop/box"\nfunc give(all, more []box.Node) []box.Node { all = append(all, own{}); return append(all, more...) }\n',
+        },
+        {"a.go": 'package shop\nimport "shop/box"\ntype own struct{ box.Node; node int }\n'},
+        {"b.go"},
+    ),
     "a constant has the name of one from a dot import": (
         {
             "conf/a.go": "package conf\nconst Limit = 4\n",

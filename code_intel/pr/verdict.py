@@ -46,6 +46,7 @@ from code_intel.review.snapshot import hidden_files, tracked_at
 from code_intel.review.sources import WORKTREE, Snapshot, read_blob
 from code_intel.review.touched import TouchedSymbol
 from code_intel.review.ts_built import names_a_class
+from code_intel.review.ts_types import Sides, Types
 from pipeline.call_tracer import _is_property, _keeps_what_is_set
 from pipeline.languages import go, java, rust
 from pipeline.languages.grammars import syntax_tree
@@ -122,6 +123,7 @@ class Judge:
         repo: Path,
         diff: Diff,
         bases: Bases | None = None,
+        sides: Sides | None = None,
         go_types: GoTypes | None = None,
     ) -> None:
         self.adapter = adapter
@@ -133,6 +135,8 @@ class Judge:
         self.brought = {f.new_path: f.added_lines for f in diff.files if f.new_path}  # the lines of each file that the diff wrote
         self._sites: dict[str, dict[tuple[int, int], tuple[CallSite, ast.Call]]] = {}
         self._imported: dict[str, dict[str, str]] = {}  # by file: the name that an import gives, and the one that it stands for
+        self._sides = sides if sides is not None else Sides(repo, diff)
+        self._types: dict[str, Types] = {}  # by the changed function: what was found is the same for each of its callers
         self._classes: set[str] | None = None
         self._modules: dict[str, ast.Module] = {}
         self._declared: dict[str, tuple[Declared | None, Declared | None]] = {}
@@ -513,12 +517,16 @@ class Judge:
         if new is None or (old is None and one.before is not None):
             return [Verdict(_TIER_MAY_NOT_FIT, "its parameters changed", True)]
         runs_anyway = not {self._ending(p) for p in (path, one.node.file_path)}.isdisjoint(JS)
+        if one.node.id not in self._types:
+            self._types[one.node.id] = Types(self._sides, (one.before or one.node).file_path, one.node.file_path)
+        types = self._types[one.node.id]
         found = []
         for call in self._calls(one, path, [place]):
             if call is None:
                 found.append(_NAMED)
                 continue
-            said, why = fits(old, new, call, is_new=self._is_new(path, call.first, call.last), runs_anyway=runs_anyway, voids=self._voids)
+            is_new = self._is_new(path, call.first, call.last)
+            said, why = fits(old, new, call, types, is_new=is_new, runs_anyway=runs_anyway, voids=self._voids)
             found.append(Verdict(_SAID[said], why))
         return found
 

@@ -81,6 +81,7 @@ def with_names(text: str, full: Callable[[str], str]) -> str:
 #: Stands between a name and the line of the ``def`` or ``class`` that reads it (0: the module). No Python source can hold it: Python
 #: refuses a file with one.
 _READ_AT = "\0"
+_OUT_OF_A_TABLE = "\1"
 
 
 def read_at(text: str, names: Collection[str], line: int) -> str:
@@ -90,10 +91,20 @@ def read_at(text: str, names: Collection[str], line: int) -> str:
 
 
 def place_of(text: str) -> tuple[str, int | None]:
-    """``read_at`` taken back: the text, and the line that was written to it."""
+    """``read_at`` and ``out_of_a_table`` taken back: the text, and the line that was written to it."""
+    text = text.replace(_OUT_OF_A_TABLE, "")
     if _READ_AT not in text:
         return text, None
     return re.sub(f"{_READ_AT}\\d+", "", text), int(re.findall(f"{_READ_AT}(\\d+)", text)[0])
+
+
+def out_of_a_table(name: str) -> str:
+    """The name of a class or a def as a list or a dict gives it. Which one that is hangs on a key, and on all that is done to the table."""
+    return name if is_out_of_a_table(name) else f"{name}{_OUT_OF_A_TABLE}"
+
+
+def is_out_of_a_table(name: str) -> bool:
+    return name.endswith(_OUT_OF_A_TABLE)
 
 
 def imported_in(scope_node: Any) -> frozenset[str]:

@@ -260,8 +260,10 @@ It reports:
 - **callers outside the diff**: code that depends on the change but that the diff does not touch, which is the part
   a reviewer has not seen, with every line that calls or uses what changed;
 - **what still uses a definition the diff deletes**: that code will break. The function around the use is in the tiers too
-  (via `REMOVED`); a use at module level has none and is in this list alone. A use that another definition answers now, and
-  one the code does not settle (`x.name` on an object of unknown class, a guarded import), are listed apart;
+  (via `REMOVED`), and for a use outside of every function the file, or what is made with it: in TypeScript an exported constant, in Go a
+  variable of the package. An import at the top of a file is there only where nothing else in that file is told for the same name.
+  A use that another definition answers now, and one the code does not settle (`x.name` on an object of unknown class, a guarded
+  import), are listed apart;
 - **notes** on what of the diff the lists do not cover: a file that does not parse, code changed at module level;
 - dead code the diff adds;
 - hubs it touches (8+ callers), and whether any test reaches them;

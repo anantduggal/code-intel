@@ -28,6 +28,7 @@ class ModFile:
 
     requires: dict[str, str] = field(default_factory=dict)  # module path -> version
     replaces: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)  # (path, version or "") -> what stands for it
+    uses: list[str] = field(default_factory=list)  # the folders of the modules that a go.work joins
 
 
 def read_mod_file(written: str) -> ModFile:
@@ -46,6 +47,8 @@ def read_mod_file(written: str) -> ModFile:
                 at = rest.index("=>")
                 old, new = [*rest[:at], ""], [*rest[at + 1 :], ""]
                 said.replaces[old[0], old[1]] = new[0], new[1]
+            elif told == "use" and len(rest) == 1:
+                said.uses.append(rest[0])
     return said
 
 

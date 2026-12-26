@@ -220,6 +220,7 @@ TS_WHY = {
     "code_intel/review/removed_uses.py:_was_typescript": IS_ASKED,
     "code_intel/review/ts_names.py:reads": IS_ASKED,
     "code_intel/review/written.py:language_of": OF_A_LANGUAGE,
+    "code_intel/review/ts_types.py:__init__": "a program without an ending is JavaScript, which declares no type",
     "pipeline/file_walker.py:is_walked": "of a path alone; walk_repo and source_states ask for the program, too",
     "pipeline/file_walker.py:walk_repo": IS_ASKED,
     "pipeline/fingerprint.py:source_states": IS_ASKED,

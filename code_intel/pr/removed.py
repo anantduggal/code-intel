@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import SCOPE_KINDS
+from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS, NodeKind
 from code_intel.db import among
 from code_intel.graph import joined_places, sure_places
 from code_intel.models import Node
@@ -77,23 +77,31 @@ def _defined_nowhere(adapter: Any, names: list[str]) -> set[str]:
 
 
 def _by_file(uses: Any) -> list[dict[str, Any]]:
-    lines: dict[str, set[int]] = {}
+    """With ``where``, in words, for the lines that lose the name in some builds only: " on windows"."""
+    lines: dict[tuple[str, str], set[int]] = {}
     for u in uses:
-        lines.setdefault(u.path, set()).add(u.line)
-    return [{"file_path": path, "lines": sorted(at)} for path, at in sorted(lines.items())]
+        lines.setdefault((u.path, u.where), set()).add(u.line)
+    return [{"file_path": path, "lines": sorted(at), **({"where": where} if where else {})} for (path, where), at in sorted(lines.items())]
 
 
 def _users(adapter: Any, uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]]:
-    """The symbols whose code holds the uses that break or change; a use at module level is in no symbol."""
+    """The symbols whose code holds the uses that break or change, and the file for one that is in none. The import of such a name is the line that
+    fails first: it is told where nothing else of its file is, for that name."""
     settled = [(nid, u) for nid, found in uses.items() for u in found if u.verdict is not Verdict.UNCLEAR]
+    paths = sorted({u.path for _, u in settled})
     symbols: dict[str, list[dict[str, Any]]] = {}
-    for s in symbols_in_files(adapter, sorted({u.path for _, u in settled})):
+    for s in symbols_in_files(adapter, paths, DEFINITION_KINDS):
         symbols.setdefault(s["file_path"], []).append(s)
+    files = {f["file_path"]: f for f in symbols_in_files(adapter, paths, {NodeKind.FILE})}
     out: dict[str, dict[str, Any]] = {}
-    for nid, use in settled:
+    told: set[tuple[str, str]] = set()
+    for nid, use in sorted(settled, key=lambda one: one[1].is_import):
         at = _around(symbols.get(use.path, []), use)
+        if at is None and not (use.is_import and (nid, use.path) in told):
+            at = files.get(use.path)
         if at is None or at["id"] == nid:
             continue
+        told.add((nid, use.path))
         confidence = _REBOUND if use.verdict is Verdict.REBOUND else _PROVEN
         row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": {}, "called_at": []})
         row["path_confidence"] = max(row["path_confidence"], confidence)

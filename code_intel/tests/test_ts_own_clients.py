@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
-from code_intel.constants import NodeKind
+from code_intel.cli import cli
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
@@ -299,22 +301,28 @@ def test_a_file_that_an_update_walks_twice_notes_its_requests_once(tmp_path: Pat
     assert ("orders", LIST, 0.95) in _asked(db) and not stored_db_diff(db, tmp_path / "anew.db")
 
 
-def test_a_class_that_gives_a_field_another_value_in_a_file_that_nobody_touched(tmp_path: Path) -> None:
+@pytest.mark.parametrize("folder", ["web", "frontend"])
+def test_a_class_that_gives_a_field_another_value_in_a_file_that_nobody_touched(tmp_path: Path, folder: str) -> None:
     """Who is asked is read for the class that is made. Each time an update has what a build from nothing has."""
     base = "export class Api {\n  base = '/x'\n  get(path: string) { return fetch(%spath) }\n}\n"
     shop = "import { Api } from './api'\nexport class Shop extends Api {\n  base = '%s'\n}\nexport const shop = new Shop()\n"
     page = "import { shop } from './shop'\nexport const page = () => shop.get('/orders')\n"
-    files = {"web/api.ts": base % "", "web/shop.ts": shop % "/api", "web/page.ts": page, "web/main.ts": "import './page'\n"}
+    files = {
+        f"{folder}/api.ts": base % "",
+        f"{folder}/shop.ts": shop % "/api",
+        f"{folder}/page.ts": page,
+        f"{folder}/main.ts": "import './page'\n",
+    }
     repo, db = _shop(tmp_path, files)
     known, other = {("page", LIST, 0.95)}, "GET:/orders"
     assert _asked(db) == {("page", other, 0.95)}
     states = [
-        ("web/api.ts", base % "this.base + ", known),
-        ("web/shop.ts", shop % "", {("page", other, 0.95)}),
-        ("web/shop.ts", shop % "/api", known),
-        ("web/main.ts", "import { shop } from './shop'\nshop.base = location.host\n", {("page", LIST, 0.6), ("page", other, 0.6)}),
-        ("web/main.ts", "import './page'\n", known),
-        ("web/api.ts", base % "", {("page", other, 0.95)}),
+        (f"{folder}/api.ts", base % "this.base + ", known),
+        (f"{folder}/shop.ts", shop % "", {("page", other, 0.95)}),
+        (f"{folder}/shop.ts", shop % "/api", known),
+        (f"{folder}/main.ts", "import { shop } from './shop'\nshop.base = location.host\n", {("page", LIST, 0.6), ("page", other, 0.6)}),
+        (f"{folder}/main.ts", "import './page'\n", known),
+        (f"{folder}/api.ts", base % "", {("page", other, 0.95)}),
     ]
     for n, (path, text, asked) in enumerate(states):
         repo.write(path, text)
@@ -350,3 +358,126 @@ def test_an_open_path_of_a_test_does_not_answer_for_the_page(tmp_path: Path) -> 
     real = SERVER + "app.get('/bills/open', open)\nfunction open(req, res) {}\n"
     _, db = _shop(tmp_path, {"server.ts": real, "web/api.ts": send, "web/page.ts": page, "test/a.test.ts": STAND_IN % "/bills/:id"})
     assert _asked(db) == {("page", "GET:/bills/open", 0.95)}
+
+
+#: Who sends a request through a class or a function, and the only thing that is known of its address, in five ways.
+THROUGH = {
+    "of_base/api.ts": "import { Base } from './base'\nexport class Api extends Base {\n  get(path: string) { return fetch(this.base + path) }\n}\n",
+    "of_base/base.ts": "export class Base {\n  base = '/api'\n}\n",
+    "of_base/page.ts": "import { Api } from './api'\nexport const of_base = () => new Api().get('/items/7')\n",
+    "of_subclass/api.ts": "export class Api {\n  base = '/api'\n  get(path: string) { return fetch(this.base + path) }\n}\n",
+    "of_subclass/two.ts": "import { Api } from './api'\nexport class Two extends Api {\n  base = '/v2'\n}\n",
+    "of_subclass/page.ts": "import { Two } from './two'\nexport const of_subclass = () => new Two().get('/items/7')\n",
+    "from_outside/api.ts": "export class Api {\n  base = '/api'\n  get(path: string) { return fetch(this.base + path) }\n}\nexport const api = new Api()\n",
+    "from_outside/boot.ts": "import { api } from './api'\nexport function boot() { api.base = '/v2' }\n",
+    "from_outside/page.ts": "import { api } from './api'\nexport const from_outside = () => api.get('/items/7')\n",
+    "of_interface/port.ts": "export interface Port { get(path: string): any }\n",
+    "of_interface/api.ts": "import type { Port } from './port'\nexport class Api implements Port {\n  get(path: string) { return fetch('/api' + path) }\n}\n",
+    "of_interface/page.ts": "import type { Port } from './port'\nexport const of_interface = (port: Port) => port.get('/items/7')\n",
+    "plain/api.ts": "export const get = (path: string) => fetch('/api' + path)\n",
+    "plain/page.ts": "import { get } from './api'\nexport const plain = () => get('/items/7')\n",
+}
+#: In Python, for ``--frontend`` reads no TypeScript beside that of the other repository.
+ITEMS = """from fastapi import FastAPI
+app = FastAPI()
+@app.get("/api/items/{id}")
+def one(id): ...
+@app.get("/v2/items/{id}")
+def two(id): ...
+"""
+
+
+@pytest.mark.parametrize(
+    "layout", ["", "web/", "frontend/", "apps/frontend/", "frontend/frontend/", "frontend/src/", "--frontend", "[[repos]]"]
+)
+def test_a_request_leads_to_the_same_route_from_any_folder(tmp_path: Path, layout: str) -> None:
+    """``frontend/`` is a folder like any other, but where ``--frontend`` puts another repository there."""
+    apart, folder = layout in ("--frontend", "[[repos]]"), "" if layout.startswith(("--", "[[")) else layout
+    server, pages = Repo(tmp_path / "ws/server"), Repo(tmp_path / "ws/frontend")
+    server.write("server.py", ITEMS)
+    for path, text in THROUGH.items():
+        (pages if apart else server).write(folder + path, text)
+    server.commit("server")
+    if apart:
+        pages.commit("pages")
+    (tmp_path / "ws/.code-intel.toml").write_text(
+        '[[repos]]\nname = "server"\npath = "server"\n\n[[repos]]\nname = "pages"\npath = "frontend"\n'
+    )
+    repo = tmp_path / "ws" if layout == "[[repos]]" else server.path
+    more = ["--frontend", str(pages.path)] if layout == "--frontend" else []
+    done = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(tmp_path / "graph.db"), *more])
+    assert done.exit_code == 0, done.output
+    api, v2 = "GET:/api/items/{id}", "GET:/v2/items/{id}"
+    assert _asked(tmp_path / "graph.db") == {
+        ("of_base", api, 0.95),
+        ("of_subclass", v2, 0.95),
+        ("from_outside", api, 0.6),
+        ("from_outside", v2, 0.6),
+        ("of_interface", api, 0.6),
+        ("plain", api, 0.95),
+    }
+
+
+@pytest.mark.parametrize("folder", ["", "web/", "frontend/"])
+def test_the_route_of_the_own_app_answers_a_page_in_any_folder(tmp_path: Path, folder: str) -> None:
+    """Two servers have the route. The page is in no package of its own, so the one beside it answers, and not that of the package."""
+    mock = "import express from 'express'\nconst app = express()\nexport function mocked(req, res) {}\napp.get('/api/items/:id', mocked)\n"
+    page = "export const page = () => fetch('/api/items/7')\n"
+    files = {"server.py": ITEMS, "tools/mock/package.json": '{"name": "mock"}\n', "tools/mock/server.ts": mock, f"{folder}page.ts": page}
+    links = build_graph(tmp_path, files).get_edges(EdgeType.CALLS)
+    assert {(e.target_id, e.confidence) for e in links if e.source_id.endswith("page.ts:page:Function")} == {
+        ("server.py:one:Function", 0.95)
+    }
+
+
+@pytest.mark.parametrize("folder", ["web/", "frontend/", "frontend/frontend/"])
+@pytest.mark.parametrize("field", ["base = API.base", "base\n  constructor() { this.base = API.base }"], ids=["a field", "the constructor"])
+def test_an_edit_of_a_file_that_writes_into_what_a_class_reads(tmp_path: Path, folder: str, field: str) -> None:
+    """The class takes its base address from an object, and another file writes into that. Only that file is edited."""
+    files = {
+        "urls.ts": "export const API = { base: '/api' }\n",
+        "setup.ts": "import { API } from './urls'\nAPI.base = '/v1'\n",
+        "api.ts": f"import {{ API }} from './urls'\nexport class Api {{\n  {field}\n  get(path: string) {{ return fetch(this.base + path) }}\n}}\n",
+        "page.ts": "import { Api } from './api'\nexport const page = () => new Api().get('/items/7')\n",
+    }
+    repo, db = Repo(tmp_path / "repo"), tmp_path / "graph.db"
+    for path, text in {"server.py": ITEMS, **{folder + path: text for path, text in files.items()}}.items():
+        repo.write(path, text)
+    repo.commit("pages")
+    build(repo.path, db, incremental=False)
+    repo.write(f"{folder}setup.ts", files["setup.ts"].replace("/v1", "/v2"))
+    build(repo.path, db, incremental=True)
+    assert _asked(db) == {("page", "GET:/api/items/{id}", 0.6), ("page", "GET:/v2/items/{id}", 0.6)}
+    build(repo.path, tmp_path / "anew.db", incremental=False)
+    assert not stored_db_diff(db, tmp_path / "anew.db")
+
+
+#: What sends a request for the page beside it: a class, a function with the address from another one, and a function alone.
+SENDERS = {
+    "a class": "class Api {\n  base = '%s'\n  get(path: string) { return fetch(this.base + path) }\n}\nexport const get = (path: string) => new Api().get(path)\n",
+    "two functions": "const url = (path: string) => '%s' + path\nexport const get = (path: string) => fetch(url(path))\n",
+    "one function": "export const get = (path: string) => fetch('%s' + path)\n",
+}
+
+
+@pytest.mark.parametrize("sender", SENDERS)
+@pytest.mark.parametrize("base", ["/api", "/v2"])
+@pytest.mark.parametrize("folder", ["web/", "frontend/"])
+def test_two_files_of_a_name_send_a_request_each(tmp_path: Path, folder: str, base: str, sender: str) -> None:
+    """One at the root and one in a folder: neither says anything of the other, also after an edit of the first."""
+    repo, db, routes = Repo(tmp_path / "repo"), tmp_path / "graph.db", {"/api": "one", "/v2": "two"}
+    for at, address in (("", "/api"), (folder, base)):
+        repo.write(f"{at}api.ts", SENDERS[sender] % address)
+        repo.write(f"{at}page.ts", THROUGH["plain/page.ts"])
+    repo.write("server.py", ITEMS)
+    repo.commit("pages")
+    for number, address in enumerate(("/api", "/v2")):
+        repo.write("api.ts", SENDERS[sender] % address)
+        build(repo.path, db, incremental=number > 0)
+        links = load(db).get_edges(EdgeType.CALLS)
+        assert {(e.source_id, e.target_id, e.confidence) for e in links if e.target_id.startswith("server.py:")} == {
+            ("page.ts:plain:Function", f"server.py:{routes[address]}:Function", 0.95),
+            (f"{folder}page.ts:plain:Function", f"server.py:{routes[base]}:Function", 0.95),
+        }
+    build(repo.path, tmp_path / "anew.db", incremental=False)
+    assert not stored_db_diff(db, tmp_path / "anew.db")

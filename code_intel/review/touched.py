@@ -35,6 +35,8 @@ from code_intel.review.removed_uses import runs_unnamed
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
+from code_intel.review.ts_types import Sides, Types
+from code_intel.review.wording import says
 from pipeline.call_tracer import _is_property
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
@@ -73,6 +75,7 @@ class Touched:
     unread: list[Node] = field(default_factory=list)  # symbols of the old side in the hunks of a file whose new side no parser reads
     values: list[Node] = field(default_factory=list)  # constants and variables of a file that have another type or value now
     new_values: list[Node] = field(default_factory=list)  # those that are new in their file, but for one that only moved there
+    sides: Sides | None = None  # what was read of TypeScript for it
     go: GoTypes | None = None  # what was read of Go for it
 
 
@@ -102,8 +105,8 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
         head = _side(repo, diff.head, [f.new_path for f in diff.files if f.new_path], scratch.path / "head")
         unread = coverage(diff, base, head)
         had, has = _variables(base), _variables(head)
-        go = GoTypes(repo, diff)
-        out = Touched([], [], [*unread.not_in_graph, *unread.notes], go=go)
+        sides, go = Sides(repo, diff), GoTypes(repo, diff)
+        out = Touched([], [], [*unread.not_in_graph, *unread.notes], sides=sides, go=go)
         came: list[tuple[_File, int]] = []  # the added symbols, by their place in ``out.symbols``
         went: list[tuple[_File, Node]] = []
         gone: set[tuple[str, tuple[str, ...]]] = set()  # name and value of the constants that a file has no more
@@ -111,7 +114,7 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
         for f in diff.files:
             if f.new_path not in unread.unread_head and f.hunks:
                 was, now = _File(base, f.old_path, f.removed_lines, had), _File(head, f.new_path, f.added_lines, has)
-                _compare(was, now, go, f.old_path in unread.unread_base, out, came, went)
+                _compare(was, now, sides, go, f.old_path in unread.unread_base, out, came, went)
                 gone |= {(name, value.code) for name, value in was.values.items() if name not in {*now.values, *now.variables}}
                 fresh += [(now.variables[name], now.values[name].code) for name in now.only(was)]
                 # Who imports a constant that is exported no more is not found by who reads its value.
@@ -121,7 +124,7 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
             elif f.hunks:
                 was = _File(base, f.old_path, {line for h in f.hunks for line in range(h.old_start, h.old_start + h.old_len)})
                 out.unread.extend(n for n in was.symbols if was.changed_in(n))
-        _pair(out, go, came, went)
+        _pair(out, sides, go, came, went)
         out.new_values.extend(n for n, code in fresh if (n.name, code) not in gone)
         return out
     finally:
@@ -182,7 +185,14 @@ def _variables(side: Index) -> dict[str, dict[str, Node]]:
 
 
 def _compare(
-    was: _File, now: _File, go: GoTypes, was_unread: bool, out: Touched, came: list[tuple[_File, int]], went: list[tuple[_File, Node]]
+    was: _File,
+    now: _File,
+    sides: Sides,
+    go: GoTypes,
+    was_unread: bool,
+    out: Touched,
+    came: list[tuple[_File, int]],
+    went: list[tuple[_File, Node]],
 ) -> None:
     old = {was.places[n.id]: n for n in was.symbols}
     here = set(now.places.values())
@@ -222,7 +232,7 @@ def _compare(
                     fields,
                     only and bool(fields),
                     now.declared(n, fields),
-                    _differs(was, before, now, n, go, implicit) if change == "modified" and before is not None else None,
+                    _differs(was, before, now, n, sides, go, implicit) if change == "modified" and before is not None else None,
                     before,
                     fields_differ,
                 )
@@ -232,7 +242,7 @@ def _compare(
     out.values.extend(now.variables[name] for name in now.with_value(was) if was.values[name].code != now.values[name].code)
 
 
-def _pair(out: Touched, go: GoTypes, came: list[tuple[_File, int]], went: list[tuple[_File, Node]]) -> None:
+def _pair(out: Touched, sides: Sides, go: GoTypes, came: list[tuple[_File, int]], went: list[tuple[_File, Node]]) -> None:
     """A symbol that went from one file and came in another is compared with what it was there: who uses it through an import that hands it on, or
     in the same package of Go, has no line of the diff. Only where one of its name went and one came. In Go each package by itself: one that is in
     another package now is a new one, and whoever uses it has to say so."""
@@ -251,10 +261,10 @@ def _pair(out: Touched, go: GoTypes, came: list[tuple[_File, int]], went: list[t
             continue
         (now, at), (was, before) = found[0], old[place][0]
         n = out.symbols[at].node
-        out.symbols[at] = replace(out.symbols[at], differs=_differs(was, before, now, n, go, ()), before=before)
+        out.symbols[at] = replace(out.symbols[at], differs=_differs(was, before, now, n, sides, go, ()), before=before)
 
 
-def _differs(was: _File, before: Node, now: _File, n: Node, go: GoTypes, implicit: Collection[str]) -> Differs | None:
+def _differs(was: _File, before: Node, now: _File, n: Node, sides: Sides, go: GoTypes, implicit: Collection[str]) -> Differs | None:
     """*implicit*: the methods that the class has no more and that the language calls by itself."""
     old, new = was.head(before), now.head(n)
     if old is None or new is None or now.root is None:
@@ -262,14 +272,24 @@ def _differs(was: _File, before: Node, now: _File, n: Node, go: GoTypes, implici
     is_retyped = False
     if n.kind in _RUNS and (had := was.annotated(before)) is not None and (has := now.annotated(n)) is not None:
         new, is_retyped = in_the_words_of(had, has, old, new)
-    is_go = suffix(now.written) == ".go"
-    is_one = go.same(was.path, now.path) if is_go else None
+    is_go, is_one = suffix(now.written) == ".go", _says_one(was, now, sides, go)
     found = differs(old, new, is_exported_apart=exported_apart(now.root, n.name), is_one=is_one, by_place=is_go)
     has_no_constructor = "constructor" in implicit
     more = ["a method that Python calls by itself is gone"] if implicit and not has_no_constructor else []
     if len(was.defined(before)) > len(now.defined(n)) and _is_property(n):
         more.append(LESS_TO_SET)
     return replace(found, what=(*found.what, *more), has_no_constructor=has_no_constructor, is_retyped=is_retyped)
+
+
+def _says_one(was: _File, now: _File, sides: Sides, go: GoTypes) -> Callable[..., bool] | None:
+    """Who says in the language of a file whether two types are one. In TypeScript the same words are: what changed below them is told where it
+    changed."""
+    if suffix(now.written) == ".go":
+        return go.same(was.path, now.path)
+    if suffix(now.written) not in TS:
+        return None
+    same = Types(sides, was.path, now.path).same
+    return lambda old, new, *, is_taken=False: says(old) == says(new) or same(old, new, is_taken=is_taken)
 
 
 def _fields_differ(was: _File, before: Node, now: _File, n: Node, go: GoTypes, fields: tuple[ChangedField, ...]) -> dict[str, Differs]:

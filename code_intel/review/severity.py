@@ -56,6 +56,7 @@ _ERROR, _WRONG, _OTHERS, _WAIT, _FRAMEWORK, _NOTHING = _SEEN
 SEEN_BY_RULE = {
     "broken-call": _ERROR,
     "removed-still-referenced": _ERROR,
+    "member-became-value": _ERROR,
     "public-api-break": _OTHERS,
     "override-drift": _WRONG,
     "untested-hub-change": _NOTHING,

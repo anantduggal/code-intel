@@ -14,14 +14,16 @@ import textwrap
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from tree_sitter import Parser, Tree
+
 from code_intel.constants import BUILTIN_BLOCKLIST, RUNS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import places_of
-from code_intel.models import Edge, Node
+from code_intel.models import Edge, Node, is_property
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
 from code_intel.review.go_breaks import removed_from_go
@@ -41,8 +43,9 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
-from code_intel.review.written import ONLY_BEHIND, Does, declared, does, language_of
+from code_intel.review.written import ONLY_BEHIND, Does, _grammar, declared, does, language_of
 from pipeline.languages.of_file import as_text_says, as_written, is_python
+from pipeline.ts_fields import _of_a_body
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
@@ -492,6 +495,24 @@ class Context:
 
         return head_of(self.bix, self.hix, self.diff, set())
 
+    @cached_property
+    def member_values(self) -> dict[str, tuple[Node, Node]]:
+        """The named fields that take the place of a removed member on its class or a base."""
+        out = {}
+        for sid in sorted(self.removed_ids):
+            was = self.bix.symbols[sid]
+            if was.kind != NodeKind.METHOD or language_of(as_written(was)) not in ("python", "typescript"):
+                continue
+            if (cls := self.bix.nodes.get(class_id_of(was) or "")) is None or (owner := _now(self, cls)) is None:
+                continue
+            for cid in (owner, *self.hix.ancestors(owner)):
+                if was.name in self.hix.methods_of(cid):
+                    break
+                if (field := self.hix.nodes.get(f"{cid.rsplit(':', 1)[0]}.{was.name}:{NodeKind.FIELD}")) is not None:
+                    out[sid] = field, self.hix.nodes[owner]
+                    break
+        return out
+
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)
         return bool(lines) and line in lines
@@ -783,17 +804,21 @@ def _declared(snap: Snapshot, n: Node) -> tuple[frozenset[str], str] | None:
 def _gives_by_a_field(ctx: Context, class_id: str, gone: Node, of: str) -> bool:
     """Whether a class of TypeScript or Python has a field with the name of the method *gone* that is called like it: it is another method of the
     class *of*, ``create = this.define``, or a function of the file, that is declared as the method was, and whoever could reach the method
-    can reach the field. (A field whose type is a function's is a method of the graph.)"""
+    can reach the field. (A field whose type is a function's is a method of the graph.) In Python ``create = staticmethod(define)`` is what
+    ``@staticmethod`` above it is (https://docs.python.org/3/library/functions.html#staticmethod)."""
     ix = ctx.hix
     field = ix.nodes.get(f"{class_id.rsplit(':', 1)[0]}.{gone.name}:{NodeKind.FIELD}")
     if field is None:
         return False
-    before, this, given = str((field.metadata or {}).get("default", "")).rpartition("this.")
+    value = str((field.metadata or {}).get("default", ""))
+    wrapped = re.fullmatch(r"(staticmethod|classmethod)\((\w+)\)", value) if is_python(field) else None
+    before, this, given = (wrapped[2] if wrapped else value).rpartition("this.")
     methods = {name: one for sid in reversed((of, *ix.ancestors(of))) for name, one in ix.methods_of(sid).items()}
     functions = {n.name: n for n in ix.by_file.get(ix.file_of(class_id), ()) if n.kind == NodeKind.FUNCTION}
     now = None if before else methods.get(given) if this or (is_python(field) and given in methods) else functions.get(given)
     if now is None or (was := _declared(ctx.base, gone)) is None or (by := _declared(ctx.head, field)) is None or (does_it := _declared(ctx.head, now)) is None:
         return False
+    does_it = (does_it[0] | {f"@{wrapped[1]}"}, does_it[1]) if wrapped else does_it
     narrower = (by[0] - was[0]) | (was[0] - by[0]) & {"static"}  # who had it only below the class can have it anywhere now
     return was[1] == does_it[1] and (was[0] ^ does_it[0]) <= _NOTHING_TO_A_CALLER and not narrower & _REACHED_BY
 
@@ -966,6 +991,32 @@ def check_removed_overrides(ctx: Context) -> list[Finding]:
         base_m = _overridden_base(ctx, bn)
         if base_m is None or not (sid in ctx.renamed or ctx.bix.callers(base_m.id) or ctx.bix.callers(sid)):
             continue
+        if (value := ctx.member_values.get(sid)) is not None:
+            if not (is_property(bn.decorators) or (bn.metadata or {}).get("accessor")):
+                field = value[0]
+                evidence = Evidence(
+                    base_m.file_path,
+                    base_m.start_line,
+                    "the base method it formerly overrode",
+                    ctx.head.line(base_m.file_path, base_m.start_line).strip()[:160],
+                    "RIGHT",
+                    "EXTENDS chain + same method name",
+                    ctx.in_diff(base_m.file_path, base_m.start_line),
+                )
+                out.append(
+                    Finding(
+                        rule="member-became-value",
+                        severity="warning",
+                        confidence=0.7,
+                        title=f"`{qual_of(sid)}` is a value now",
+                        message=f"Check the calls that reach it through `{qual_of(base_m.id)}`.",
+                        path=field.file_path,
+                        line=field.start_line,
+                        symbol=field.id,
+                        evidence=[evidence],
+                    )
+                )
+            continue
         renamed = sid in ctx.renamed
         new_name = ctx.hix.symbols[ctx.renamed[sid]].name if renamed else ""
         cls = qual_of(class_id_of(bn) or "")
@@ -1016,6 +1067,83 @@ def check_removed_overrides(ctx: Context) -> list[Finding]:
     return out
 
 
+def _member_syntax(ctx: Context, path: str, parsed: dict[str, tuple[Tree | None, list[bytes]]]) -> tuple[Tree | None, list[bytes]]:
+    if path not in parsed:
+        raw = ctx.head.source(path)
+        grammar = _grammar(as_text_says(path, raw.decode("utf-8", "replace")))
+        parsed[path] = (Parser(grammar).parse(raw) if grammar else None, raw.split(b"\n"))
+    return parsed[path]
+
+
+def _plain_member_value(ctx: Context, field: Node, owner: Node, parsed: dict[str, tuple[Tree | None, list[bytes]]]) -> bool:
+    meta = field.metadata or {}
+    if owner.id != meta.get("owner") or (owner.metadata or {}).get("has_base"):
+        return False
+    value = meta.get("default")
+    if is_python(field):
+        if not isinstance(value, str) or (said := ctx.names._statement(owner.id)) is None:
+            return False
+        module, cls = said
+        if len(module.bound_in(cls).get(field.name, ())) != 1 or any(
+            not isinstance(b, ast.Name) or b.id != "object" or module.binding(b.id, module.place[id(cls)]) is not None for b in cls.bases
+        ):
+            return False
+        try:
+            return isinstance(ast.literal_eval(value), (int, float, complex, str, bytes, list, dict, tuple))
+        except (ValueError, SyntaxError, RecursionError):
+            return False
+    from code_intel.review.call_fits import named_at  # this module is imported by ts_names
+
+    tree, rows = _member_syntax(ctx, field.file_path, parsed)
+    bodies = set()
+    for leaf in named_at(tree, rows, field.name, field.start_line, None) if tree and field.start_line is not None else ():
+        at = leaf.parent
+        while at is not None and at.type != "class_body":
+            at = at.parent
+        if at is not None:
+            bodies.add(at)
+    written = [n.default for b in bodies for n in _of_a_body(b, typed=False) if n.name == field.name]
+    if len(written) != 1 or (node := written[0]) is None:
+        return False
+    while node.type == "parenthesized_expression" and len(node.named_children) == 1:
+        node = node.named_children[0]
+    if node.type == "unary_expression" and (operator := node.child_by_field_name("operator")) is not None and operator.type in ("+", "-"):
+        argument = node.child_by_field_name("argument")
+        return not node.has_error and argument is not None and argument.type == "number"
+    return not node.has_error and node.type in {"number", "string", "template_string", "true", "false", "array", "object"}
+
+
+def _value_findings(
+    ctx: Context, was: Node, field: Node, owner: Node, uses: list[Evidence], has_error: bool,
+    parsed: dict[str, tuple[Tree | None, list[bytes]]],
+) -> Iterator[Finding]:
+    """Keep only errors the existing removal check found. A warning carries the remaining sites for review."""
+    from code_intel.review.call_fits import calls_at  # call_fits reaches checks through ts_names
+
+    prop = is_property(was.decorators) or bool((was.metadata or {}).get("accessor"))
+    certain = has_error and not prop and _plain_member_value(ctx, field, owner, parsed) and not any(
+        e.type == EdgeType.WRITES and (ctx.hix.file_of(e.source_id) != field.file_path
+                                      or {at[0] for at in places_of(e.metadata)} != {field.start_line})
+        for e in ctx.hix.other_in.get(field.id, ())
+    )
+    remaining = []
+    for site in uses:
+        path, line = site.path, site.line
+        if certain and line is not None and not site.fact.startswith("text"):
+            if (calls := calls_at(*_member_syntax(ctx, path, parsed), was.name, line, None)) and all(calls):
+                where, _ = ctx.hix.names.find(f"{path}:{line}")
+                location = f" in `{qual_of(where[0])}`" if where else ""
+                yield Finding("member-became-value", "error", 0.95, f"`{qual_of(was.id)}` is a plain value now (line {line})",
+                              f"This call fails{location}.", path, line,
+                              evidence=[replace(site, note=f"calls `{was.name}`", fact="remaining call of the member replaced by a literal")],
+                              facts={"member": was.id})
+                continue
+        remaining.append(replace(site, note=f"uses `{was.name}`", fact="remaining use found by the review"))
+    if remaining:
+        yield Finding("member-became-value", "warning", 0.95, f"`{qual_of(was.id)}` is a value now",
+                      "Check the remaining uses of this member.", field.file_path, field.start_line, symbol=field.id, evidence=remaining)
+
+
 def check_removed_references(ctx: Context) -> list[Finding]:
     """What the head still names although it is gone. A name is looked up where it is used, in Python, TypeScript and JavaScript: one
     that an import, a re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know
@@ -1023,12 +1151,14 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
 
     findings: list[Finding] = []
+    parsed: dict[str, tuple[Tree | None, list[bytes]]] = {}
     looked_up = (".py", *ctx.names.ts.extensions)
     left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if as_written(ctx.bix.symbols[sid]).endswith(looked_up)])
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
             continue
+        value = ctx.member_values.get(sid)
         if _inherited_in_head(ctx, bn):
             continue
         in_go = bn.file_path.endswith(".go") and "#" not in qual_of(sid)  # with one it has no name of its own that others could write
@@ -1098,6 +1228,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         if not sites:
             continue
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
+        if value is not None:
+            findings.extend(_value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed))
+            continue
         conf = max(site_conf) if site_conf else 0.55
         outside = [s for s in sites if not ctx.changed_file(s.path)]
         what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
@@ -1126,12 +1259,13 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
-    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.symbol for e in f.evidence}
-    lines = {(path, line) for _, path, line in told}
+    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.evidence}
+    lines = {(path, line) for _, path, line in told if line is not None}
     stays = {*ctx.moved, *ctx.renamed}
-    files = {ctx.bix.symbols[f.symbol].file_path for f in findings if f.symbol and _is_a_default(ctx.bix.symbols[f.symbol]) and f.symbol not in stays}
+    files = {ctx.bix.symbols[f.symbol].file_path for f in findings if f.rule == "removed-still-referenced" and f.symbol
+             and _is_a_default(ctx.bix.symbols[f.symbol]) and f.symbol not in stays}
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
-    for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids) if is_python(n := ctx.bix.symbols[sid])]):
+    for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids - ctx.member_values.keys()) if is_python(n := ctx.bix.symbols[sid])]):
         if _is_a_default(gone) and gone.file_path in files:
             continue  # told with the definition that was it
         at = {(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}
@@ -1684,12 +1818,14 @@ def check_public_api(ctx: Context) -> list[Finding]:
         if class_id_of(bn) in classes:
             continue  # it goes with its class
         what = f"renamed to `{ctx.hix.symbols[ctx.renamed[sid]].name}`" if sid in ctx.renamed else "removed"
+        if sid in ctx.member_values:
+            what = "replaced by a value"
         with_it = f" Its {members[sid]} public member(s) go with it." if members[sid] else ""
         out.append(Finding(
             rule="public-api-break", severity="warning", confidence=0.8,
             title=f"public `{qual_of(sid)}` was {what}",
             message=(f"`{qual_of(sid)}` is public API ({(bn.metadata or {}).get('alive_reason', '')}); code outside this "
-                     f"repository that uses it breaks.{with_it}"),
+                     f"repository {'may need to change' if sid in ctx.member_values else 'that uses it breaks'}.{with_it}"),
             path=bn.file_path, line=bn.start_line, side="LEFT", symbol=sid,
             facts={"callers": ctx.bix.fan_in(sid), "public_reason": (bn.metadata or {}).get("alive_reason"),
                    "members": members[sid]},

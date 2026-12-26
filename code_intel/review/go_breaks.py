@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from code_intel.review.checks import Context, Index
+    from code_intel.review.go_uses import TwoSides
+    from code_intel.review.judges import SideFiles
     from code_intel.review.sources import Snapshot
 
 _TYPES = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS)
@@ -72,12 +74,12 @@ def where_taken(taken: Taken) -> str:
     return f" on {said}" if taken.whole else f" in some builds for {said}"
 
 
-def _surface(snap: Snapshot) -> Surface:
+def _surface(snap: Snapshot | SideFiles) -> Surface:
     """What a side has in no commit, as a `vendor` folder that git ignores, is in its folder alone, where it has one."""
-    return Surface(snap.root if snap.root.exists() else None, snap.files, snap.source)
+    return Surface(snap.root if snap.root is not None and snap.root.exists() else None, snap.files, snap.source)
 
 
-def sides(ctx: Context) -> tuple[Surface, Surface]:
+def sides(ctx: Context | TwoSides) -> tuple[Surface, Surface]:
     """The Go packages before and after the change, each read once."""
     if ctx.go_sides is None:
         ctx.go_sides = _surface(ctx.base), _surface(ctx.head)

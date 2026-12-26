@@ -38,6 +38,7 @@ FACT_RULES = frozenset(
         "public-api-break",
         "broken-call",
         "removed-still-referenced",
+        "member-became-value",
         "unchecked-none",
         "field-contract",
     }

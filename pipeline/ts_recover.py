@@ -29,23 +29,25 @@ from pipeline.languages.ts_builtins import WRITES_FIRST_ARGUMENT
 
 _CALL_SIGNATURE = re.compile(rb"^([ \t]*)[ \t](?=<[\s\w$])", re.MULTILINE)
 _EXPORT_TYPE_STAR = re.compile(rb"^([ \t]*export[ \t]+)type(?=[ \t]*\*)", re.MULTILINE)
+_ENDS_A_LINE = rb"\xe2\x80[\xa8\xa9]"  # U+2028 and U+2029, beside LF and CR: https://tc39.es/ecma262/#sec-line-terminators
 # A comment is read to its end in one way only: with a second one, as by ``.*?``, a few comments in brackets that do not close take hours.
-_COMMENT, _STRING = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*(?=\n|\Z)", rb""""[^"\n]*"|'[^'\n]*'"""
-_GAP = rb"(?:\s|" + _COMMENT + rb")*"
-_STRING_OR_COMMENT = re.compile(_STRING + rb"|" + _COMMENT)
+COMMENT = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//(?:[^\n\r\xe2]|(?!" + _ENDS_A_LINE + rb")\xe2)*(?=[\n\r]|" + _ENDS_A_LINE + rb"|\Z)"
+GAP = rb"(?:\s|" + _ENDS_A_LINE + rb"|" + COMMENT + rb")*"  # what may stand between two words
+_STRING = rb""""[^"\n]*"|'[^'\n]*'"""
+_STRING_OR_COMMENT = re.compile(_STRING + rb"|" + COMMENT)
 _MODULE_OF_A_NAME = re.compile(  # ``import(/* the till's */ "./shop", { with: { type: "json" } }).Order``
     rb"(?<![\w$])import"
-    + _GAP
+    + GAP
     + rb"\("
-    + _GAP
+    + GAP
     + rb"(?P<module>"
     + _STRING
     + rb")(?:"
-    + _COMMENT
+    + COMMENT
     + rb"|"
     + _STRING
     + rb"""|[^()"'/])*\)(?="""
-    + _GAP
+    + GAP
     + rb"\.)"
 )
 _NAME, _ANY_NAME = b"$%05d", re.compile(rb"\$\d{5}")  # as long as ``import``, all of which stands on one line

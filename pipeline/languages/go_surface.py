@@ -12,11 +12,12 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import count
 from pathlib import Path, PurePosixPath
+from posixpath import normpath
 from typing import TYPE_CHECKING
 
 from pipeline.languages.engine import text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
-from pipeline.languages.go_modules import OtherModules, module_path, oldest_go, read_mod_file
+from pipeline.languages.go_modules import ModFile, OtherModules, module_path, oldest_go, read_mod_file
 from pipeline.languages.go_parse import FUNCTIONS, go_grammar, in_scope, names_declared, parse_go, part, type_param_nodes
 from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, UNKNOWN, array_length, unquoted
@@ -563,6 +564,12 @@ def _words(node: Node) -> Iterator[Node]:
             yield at
 
 
+def _below(folder: str, path: str) -> str:
+    """Where a path leads from a folder of the project; `../x` for outside of it."""
+    at = normpath(PurePosixPath(folder, path))
+    return "" if at == "." else at
+
+
 class Surface:
     """The packages of a project at one commit. Each is read on the first question about it. ``root``: where they are checked out."""
 
@@ -621,7 +628,24 @@ class Surface:
 
     def requires(self, module: str) -> dict[str, str]:
         """The other modules that the go.mod in a folder asks for -> their versions."""
-        return read_mod_file(self._written["/".join(filter(None, (module, "go.mod")))]).requires
+        return self._says(_below(module, "go.mod")).requires
+
+    def _says(self, path: str) -> ModFile:
+        return read_mod_file(self._written.get(path, ""))
+
+    def reads_here(self, user: str, name: str, module: str) -> bool:
+        """Whether the module in a folder (``user``) finds the one of a ``name`` in the folder ``module``: as its own files, by a `replace`, or by a
+        go.work that has both. Otherwise it reads the version that is published. A name that no go.mod has any more leads nowhere, unless
+        it is asked for (go.dev/ref/mod)."""
+        if user == module and name in self.modules:
+            return True
+        own = self._says(_below(user, "go.mod"))
+        joined = [(path.rpartition("/")[0], self._says(path)) for path in self._mod_files if path.endswith("go.work")]
+        joined = [(at, work) for at, work in joined if user in {_below(at, each) for each in work.uses}]
+        if name in self.modules and any(module in {_below(at, each) for each in work.uses} for at, work in joined):
+            return True
+        to = [_below(at, new) for at, file in ((user, own), *joined) for (old, _), (new, _) in file.replaces.items() if old == name]
+        return module in to if to else name not in self.modules and name not in own.requires
 
     @cached_property
     def _others(self) -> OtherModules:

@@ -1,0 +1,3 @@
+In a project that has its TypeScript in a folder `frontend/` at its top, a request leads to the route and the server that it leads to in any other
+folder: what the class of the object, a base class, an interface and code outside of the class say of it was not found there, the folder counted as
+another app, and a file in it was taken for the one of the same name at the top.

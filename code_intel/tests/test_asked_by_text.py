@@ -14,6 +14,7 @@ from code_intel.db import GraphStore
 from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.mcp.code import Source
 from code_intel.mcp.serving import ServingGraph
+from code_intel.mcp.tools import asked_by_text
 from code_intel.mcp.tools.asked_by_text import Asked
 from code_intel.mcp.tools.callers import open_lines
 from code_intel.models import is_unnamed
@@ -203,3 +204,15 @@ def test_the_texts_of_a_long_table_do_not_fill_the_answer(tmp_path: Path) -> Non
     code = f"import {{ load }} from './store'\ntranslate({{ {table}, items: (n) => load(n) }})\n"
     *_, printed = _printed(tmp_path, {"src/texts.ts": code})
     assert "Text number 0 or Text number 1 or" in printed and "Text number 399" not in printed
+
+
+def test_the_word_to_look_for_is_worked_out_once_for_each_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each place in the project that has the word is held beside the text: with 400 of them the word is still the same."""
+    asked = list[str]()
+    words = asked_by_text._words
+    monkeypatch.setattr(asked_by_text, "_words", lambda text: asked.append(text) or words(text))
+    lines = "".join(f"export const n{n} = 'reorders{n}'\n" for n in range(400))
+    assert _asking(tmp_path, {"src/server.ts": AT_THE_END, "src/many.ts": lines, "src/ask.ts": "fetch('/api/orders')\n"}) == {
+        ("src/ask.ts", 1)
+    }
+    assert asked.count("orders") < 10, asked.count("orders")

@@ -6,6 +6,7 @@ communities and processes run on the merged graph. TS/JS API calls link to route
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from pathlib import Path
@@ -16,7 +17,9 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.freshness.revisions import graph_dir
+from code_intel.db import GraphStore
+from code_intel.explorer.app import create_mcp_server
+from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
@@ -98,6 +101,64 @@ class Built(NamedTuple):
     graph: KnowledgeGraph
     out: Path  # the published revision's folder: graph.db, workspace.json and manifest.json
     output: str  # what the build printed
+
+
+@pytest.mark.parametrize("command", ["impact", "callers", "mcp impact"])
+def test_same_named_imports_in_two_repositories(tmp_path: Path, command: str) -> None:
+    files = {
+        "supply.py": "def eventEmitter():\n    return 3\n",
+        "use.py": "from supply import eventEmitter, eventEmitter as emit\n\ndef run():\n    return eventEmitter() + emit()\n",
+    }
+    for name in ("one", "two"):
+        _git_repo(tmp_path / name, files)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    # Keep the workspace outside both roots, as with a configuration of sibling repositories.
+    (ws / ".code-intel.toml").write_text('[[repos]]\nname = "one"\npath = "../one"\n[[repos]]\nname = "two"\npath = "../two"\n')
+    solo_root = tmp_path / "two"
+    solo_db, multi_db = (str(tmp_path / folder / "graph.db") for folder in ("alone", "combined"))
+    _build("--repo", str(solo_root), "--db", solo_db)
+    _build("--repo", str(ws), "--db", multi_db)
+
+    if command == "mcp impact":
+        for root, db, prefix in ((solo_root, solo_db, ""), (ws, multi_db, "two/"), (ws, multi_db, "one/")):
+            with GraphStore(resolve_graph(db)) as adapter:
+                adapter.init_db(read_only=True)
+                server = create_mcp_server(Path(db), repo_path=root, adapter=adapter)
+                result = asyncio.run(server.call_tool("impact", {"symbol": f"{prefix}supply.py:eventEmitter:Function"}))
+                assert "affects 1 symbol in 1 file" in str(result)
+                assert f"{prefix}use.py" in str(result)
+        return
+
+    def ask(root: Path, db: str, prefix: str) -> dict:
+        result = CliRunner().invoke(
+            cli,
+            [
+                command,
+                f"{prefix}supply.py:eventEmitter:Function",
+                "--repo",
+                str(root),
+                "--db",
+                db,
+                "--json",
+            ],
+        )
+        assert result.exit_code == 0, result.exception or result.output
+        return json.loads(result.stdout)
+
+    expected = ask(solo_root, solo_db, "")
+    for prefix in ("two/", "one/"):
+        answer = ask(ws, multi_db, prefix)
+        assert answer["lines_without_a_link"] == expected["lines_without_a_link"]
+        if command == "impact":
+            assert answer["counts"] == expected["counts"]
+            groups = [(answer["tiers"]["uses_it"], expected["tiers"]["uses_it"])]
+        else:
+            groups = [(answer[key], expected[key]) for key in ("callers", "references")]
+        for rows, solo_rows in groups:
+            assert [(row["file_path"], row["via"], row["called_at"]) for row in rows] == [
+                (prefix + row["file_path"], row["via"], row["called_at"]) for row in solo_rows
+            ]
 
 
 @pytest.fixture(scope="module")

@@ -649,8 +649,7 @@ class _NamesOfTheTracer:
         return f"{_plain(at.path)}:{name}" if is_in_it else None
 
     def object_named(self, name: str) -> tuple[Module, Node] | None:
-        path, _, constant = name.rpartition(":")
-        path = path if path in self.tr.nodes_by_file else f"{_FRONTEND}{path}"
+        path, _, constant = f"{_FRONTEND}{name}".rpartition(":")
         m = self.tr.module(path) if path in self.tr.nodes_by_file else None
         value = _unwrap(m.variables.get(constant, (None, None))[1]) if m is not None else None
         return (m, value) if m is not None and value is not None and value.type == "object" else None

@@ -233,6 +233,11 @@ CALLS = [
     ("new.ts", "(n: number)", "(n: number, m: number)", "new Box(1)", "will_break", "takes 2 arguments now"),
     ("member.ts", "(n: number)", "(n: number, m: number)", "b.fill(1)", "will_break", "takes 2 arguments now"),
     ("js", "(n)", "(n, limit)", "price(1)", "may_not_fit", "JavaScript runs it all the same"),
+    ("ts", "()", "(n: number)", "price(1)", "uses_it", ""),
+    ("js", "()", "(n)", "price(1)", "may_not_fit", "argument 1 of this call had no parameter before, and goes to `n` now"),
+    ("js", "()", "({ n })", "price({ n: 1 })", "may_not_fit", "had no parameter before, and has one now"),
+    ("js", "(n)", "(n, limit)", "price(1, 2)", "may_not_fit", "argument 2 of this call had no parameter before"),
+    ("rs", "(&self)", "(&self, n: i32)", "c.fill(1)", "uses_it", ""),
     ("rs", "(&self, n: i32)", "(&self, n: i32, m: i32)", "c.fill(1)", "will_break", "it takes 2 arguments now, and this gives 1"),
     ("rs", "(&self, n: i32)", "(&self, n: i32, m: i32)", "Cart::fill(&c, 1)", "will_break", "it takes 2 arguments now, and this gives 1"),
     ("rs", "(&self, n: i32)", "(self, n: i32)", "c.fill(1)", "may_not_fit", "how it takes `self` changed"),
@@ -1288,7 +1293,8 @@ def test_go_names_the_place_that_hands_over_a_type_without_the_new_method(tmp_pa
     use += "type part struct{ box.Store }\n\nfunc good() string { return box.Serve(&box.Mem{}) }\n\nfunc holds() string { return box.Serve(part{}) }\n\n"
     use += 'func takes(s box.Store) string { return s.Get("b") }\n\nfunc calls() string { return box.Make().Get("c") }\n\n'
     use += "func bad() string { return box.Serve(&fake{}) }\n\nfunc gives() box.Store { return &fake{} }\n\n"
-    use += "func both() []box.Store { return []box.Store{&box.Mem{}, &fake{}} }\n"
+    use += "func both() []box.Store { return []box.Store{&box.Mem{}, &fake{}} }\n\n"
+    use += "type shelf []box.Store\n\nfunc adds(all, more shelf) shelf { return append(all, more...) }\n"
     edit = (
         "\tGet(k string) string\n}\n\ntype Mem struct{}\n",
         "\tGet(k string) string\n\tDel(k string)\n}\n\ntype Mem struct{}\n\nfunc (m *Mem) Del(k string) {}\n",
