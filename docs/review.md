@@ -230,8 +230,8 @@ issues only.
   repository. When the tools do not start, a review without the graph asks no model and ends with the reason; with it the first step, which needs no tools, stands. Each call runs in a new home folder, as the check above, so it has your
   login and the model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. It starts in
   an empty folder, so the reviewed repository's own rules and skills do not steer it either. Web search, apps, plugins,
-  the browser, computer use, image generation, hooks, memories, project docs, the saved session and analytics are all
-  off. Like the check, it needs codex 0.147 or newer. It is one model.
+  the browser, computer use, image generation, hooks, memories, project docs, agents that codex starts by itself, the
+  saved session and analytics are all off. Like the check, it needs codex 0.147 or newer. It is one model.
 
   It reads your change in two steps, and code-intel makes one list of both:
 
