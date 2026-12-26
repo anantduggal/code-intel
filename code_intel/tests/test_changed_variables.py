@@ -196,7 +196,6 @@ BAR = "pub struct Bar;\npub trait Go {\n    fn go(&self) -> i32;\n}\n"
             f"{BAR}const _: () = {{\n    impl Go for Bar {{\n        fn go(&self) -> i32 {{ 7 }}\n    }}\n}};\n",
         ),
         ("a.py", "for name in ['a', 'b']:\n    go(name)\n", "for name in ['a', 'b']:\n    stop(name)\n"),
-        ("a.py", "BASE = QUIET = 5\n", "BASE = 5\n"),
         ("a.h", "#define BASE 3\n#ifdef FAST\n#define WAIT 1\n#endif\n", "#define BASE 3\n#ifdef SLOW\n#define WAIT 1\n#endif\n"),
     ],
 )

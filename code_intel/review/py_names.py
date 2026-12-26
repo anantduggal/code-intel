@@ -65,7 +65,7 @@ Bindings = list[Import | None]
 class Ref:
     """One place that names a definition. One of ``on`` (what the name is read from), ``imported``, ``bare`` (the name as
     written there) and ``path`` (the dotted text before it in a string) is set. ``optional``: it need not fail when the
-    definition is gone."""
+    definition is gone. ``first``: the file has none of its own yet, as in ``X = [*X, 1]`` below a ``from base import *``."""
 
     line: int
     at: Place
@@ -74,6 +74,16 @@ class Ref:
     bare: str = ""
     path: str = ""
     optional: bool = False
+    first: bool = False
+
+
+@dataclass(frozen=True)
+class Own:
+    """Where a file gives a name at its top level a value of its own: not by an import."""
+
+    line: int
+    at: Place
+    variable: bool  # and no ``def`` or ``class``
 
 
 @dataclass
@@ -99,6 +109,9 @@ class Module:
         self._bound: defaultdict[int, defaultdict[str, Bindings]] = defaultdict(lambda: defaultdict(list))
         self._elsewhere: defaultdict[int, dict[str, tuple[ast.AST, ...]]] = defaultdict(dict)  # ``global``, ``nonlocal``: whose
         self._later: list[tuple[tuple[ast.AST, ...], str, Import | None]] = []  # what a ``nonlocal`` name is bound to
+        self.given: defaultdict[str, list[Own]] = defaultdict(list)  # the names of the top level that get a value there
+        self._no_value: set[int] = set()  # the ``price`` of ``price: float``: in a running program there is none
+        self._added_to: set[int] = set()  # that of ``price += 1``, which is read first: a use, and nothing that makes the name
         self._calls: dict[int, ast.Call] = {}  # a string -> the call it is an argument of
         self._read()
 
@@ -119,6 +132,7 @@ class Module:
         scope = at.scopes[-1]
         if isinstance(node, DEFS):
             self._bind(scope, node.name)
+            self._give(scope, node.name, Own(node.lineno, at, variable=False))
             if isinstance(node, ast.ClassDef):
                 self.classes.setdefault(qualified(at, node.name), node)
                 self.place[id(node)] = at
@@ -139,12 +153,24 @@ class Module:
                     self.stars.append(Import(module, "*", at, node.lineno))
                 else:
                     self._bind(scope, a.asname or a.name, Import(module, a.name, at, node.lineno))
+        elif isinstance(node, ast.AnnAssign) and node.value is None and not self.path.endswith(".pyi"):
+            self._no_value.add(id(node.target))
+        elif isinstance(node, ast.AugAssign):
+            self._added_to.add(id(node.target))
+        elif isinstance(node, ast.Name) and id(node) in self._added_to:
+            if self._elsewhere[id(scope)].get(node.id, (scope,))[-1] is not self.tree:  # in a function it is that one's own
+                self._bind(scope, node.id)
         elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
             self._bind(scope, node.id)
+            if isinstance(node.ctx, ast.Store) and id(node) not in self._no_value:
+                self._give(scope, node.id, Own(node.lineno, at, variable=True))
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
             self._bind(scope, node.name)
+            if not isinstance(node, ast.ExceptHandler):  # its name is gone behind it
+                self._give(scope, node.name, Own(node.lineno, at, variable=True))
         elif isinstance(node, ast.MatchMapping) and node.rest:
             self._bind(scope, node.rest)
+            self._give(scope, node.rest, Own(node.lineno, at, variable=True))
         elif isinstance(node, ast.Call):
             self._calls.update({id(a): node for a in node.args if isinstance(a, ast.Constant)})
 
@@ -154,6 +180,10 @@ class Module:
             self._later.append((to, name, by))
         else:
             self._bound[id(to[-1])][name].append(by)
+
+    def _give(self, scope: ast.AST, name: str, own: Own) -> None:
+        if self._elsewhere[id(scope)].get(name, (scope,))[-1] is self.tree:
+            self.given[name].append(own)
 
     # -- names
 
@@ -362,7 +392,7 @@ class Module:
         """What the file sets *name* on (``rule.name = f``), other than a method's own object."""
         for node, at in self._nodes:
             on = None
-            if isinstance(node, ast.Attribute) and node.attr == name and isinstance(node.ctx, ast.Store):
+            if isinstance(node, ast.Attribute) and node.attr == name and isinstance(node.ctx, ast.Store) and id(node) not in self._added_to:
                 on = node.value
             elif isinstance(node, ast.Call) and _names(node, 1, name) and self.origin(node.func, at) == "builtins.setattr":
                 on = node.args[0]
@@ -458,11 +488,11 @@ class Module:
         if isinstance(node, ast.ImportFrom):
             hit = next((a for a in node.names if a.name == name), None)
             return Ref(hit.lineno, at, imported=Import("." * node.level + (node.module or ""), name, at)) if hit else None
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if isinstance(node, ast.Name) and (isinstance(node.ctx, ast.Load) or id(node) in self._added_to):
             found = self.binding(node.id, at) if node.id != name else None
             if node.id == name or (found is not None and any(b is not None and b.name == name for b in found[0])):
-                return Ref(node.lineno, at, bare=node.id)
-        elif isinstance(node, ast.Attribute) and node.attr == name and not isinstance(node.ctx, ast.Store):
+                return Ref(node.lineno, at, bare=node.id, first=at.scopes == (self.tree,) and not bound_before(self.tree, node))
+        elif isinstance(node, ast.Attribute) and node.attr == name and (not isinstance(node.ctx, ast.Store) or id(node) in self._added_to):
             return Ref(node.end_lineno or node.lineno, at, on=node.value)
         elif isinstance(node, ast.Call) and _names(node, 1, name):
             called = self.origin(node.func, at)
@@ -508,7 +538,7 @@ def own_nodes(scope: ast.AST) -> Iterator[ast.AST]:
             todo.extend(ast.iter_child_nodes(node))
 
 
-def bound_before(body: ast.ClassDef, read: ast.Name) -> bool:
+def bound_before(body: ast.ClassDef | ast.Module, read: ast.Name) -> bool:
     """A statement of the *body* that ends before the name is *read* gives it something: ``Slot = Slot`` reads the one outside."""
     start = (read.lineno, read.col_offset)
     for node in own_nodes(body):
