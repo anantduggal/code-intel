@@ -58,6 +58,7 @@ class Questions:
     whole: Whole = field(default_factory=Whole)  # those parts, and the files whose change is in none, or not all of it
     shown: set[str] = field(default_factory=set)  # the files that stand in them whole
     in_one: list[str] = field(default_factory=list)  # what would be asked if nobody shared the files out
+    included: set[str] = field(default_factory=set)  # files whose diff or source appears in a question, even partly
 
 
 def questions(repo: Path, report: Report, change: str, says: str, model: str, unread: Mapping[str, str] | None = None) -> Questions:
@@ -73,7 +74,8 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str, un
         lines = {path: found for path in paths if path not in tools and _is_text(found := lines_of("head", path))}
         files, shown = {path: numbered(found) for path, found in lines.items()}, dict[str, str]()
         left = room(model) - len(diff)
-        by_people = "".join(patch.text for patch in patches(diff) if not is_nobodys(patch.path, tools))
+        written = [patch for patch in patches(diff) if not is_nobodys(patch.path, tools)]
+        by_people = "".join(patch.text for patch in written)
         is_for_all = len(by_people) <= FOR_ALL
         diffs = len(by_people) * (MOST_PARTS // texts if is_for_all else 1)
         in_all = max(min(IN_ALL // texts, WITH_THE_DIFF // texts - diffs), left)  # no less than one question has
@@ -107,6 +109,11 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str, un
             own = "".join(piece.diff for piece in part.pieces)
             said = [_asks(says, A_PART), f"## The diff\n{by_people if is_for_all else own}", *([others] if others else []), ""]
             code = "".join(_shown(_which(piece), piece.code) for piece in part.pieces if piece.code)
+            out.included.update(piece.path for piece in part.pieces if piece.code)
+            if is_for_all:
+                out.included.update(patch.path for patch in written)
+            else:
+                out.included.update(hunk.path for hunk in part.beside)
             around = [
                 "" if is_for_all else _to_compare(part),
                 _what_else(shared, n, paths, is_for_all),
@@ -133,6 +140,7 @@ def _add(out: Questions, text: str, diff: str, paths: list[str], others: str) ->
     out.whole.parts.append(diff)
     out.whole.paths.append(paths)
     out.whole.others.append(others)
+    out.included.update(paths)
 
 
 def _asks(says: str, asks: Asks) -> str:

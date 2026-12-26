@@ -12,6 +12,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from functools import cache
+from pathlib import PurePosixPath
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType
@@ -20,7 +21,7 @@ from code_intel.models import Node
 from code_intel.review.checks import Index, is_test_path, own_span, qual_of, span
 from code_intel.review.cited import RUN
 from code_intel.review.drift import words
-from code_intel.review.graph_tools import ROOM_TOKENS, beside, capped, linked, resolve, where
+from code_intel.review.graph_tools import MAX_PLACE_LINES, ROOM_TOKENS, beside, capped, linked, resolve, where
 from code_intel.review.reach import Reached, walk
 from code_intel.review.word_search import files_meant, lines_with, places_matching
 
@@ -46,7 +47,12 @@ _RUNS = {USES[str(kind)] for kind in RUNS}  # who does one of these is a caller,
 
 def no_symbol(ix: Index, symbol: str, side: str) -> str:
     """What *symbol* is, if no function, class or constant of the graph: a model also asks for fields, columns and keys. The lines where the
-    name stands, each with the function around it; and for ``Owner.member`` with a known owner, where the owner is."""
+    name stands, each with the function around it; and for ``Owner.member`` with a known owner, where the owner is. A path that names no file is none of these:
+    the lines that have its ending say nothing of it."""
+    if (place := _PLACE.fullmatch(symbol.strip())) and _is_path(ix, place[1]):
+        called = [path for path in ix.snap.files if PurePosixPath(path).name == PurePosixPath(place[1]).name]
+        others = f" Files called so: {', '.join(called[:8])}{f' and {len(called) - 8} more' if called[8:] else ''}." if called else ""
+        return f"There is no file `{place[1]}` in the project {'after' if side == 'head' else 'before'} the change.{others}"
     name = re.sub(r"\W+$", "", re.split(r"::|[.:#/]", symbol.strip().rstrip("()"))[-1])
     owner = symbol.strip()[: symbol.strip().rfind(name)].rstrip(".:") if name else ""
     ids = ix.names.find(owner)[0] if owner and ix.names.file(owner) is None else []
@@ -113,6 +119,53 @@ def _inside(ix: Index, path: str, line: int) -> str:
 
 #: ``shop/cart.py``, ``shop/cart.py:12``, ``shop/cart.py:12-40``, ``shop/cart.py:12:5`` with a column
 _PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
+
+
+#: ``shop/cart.py:b12-40``: the same lines before the change, in the form in which an issue names them
+_OLD_PLACE = re.compile(r"([^:]+):b(\d+)(?:-b?(\d+))?")
+
+
+def file_request(name: str) -> tuple[str, bool] | None:
+    """The path part of a file or line request, and whether its line is from before the change."""
+    name = name.strip()
+    if old := _OLD_PLACE.fullmatch(name):
+        return old[1], True
+    return (place[1], False) if (place := _PLACE.fullmatch(name)) else None
+
+
+def _is_path(ix: Index, said: str) -> bool:
+    """Whether it is written as a file: with an ending that files of the project have, or with a folder. What is defined by the word behind the last point, as
+    ``Rate`` in ``shop/cart.Rate``, is asked for by that name: then only a folder and an ending of the project make it a file."""
+    ending = PurePosixPath(said).suffix
+    if ending == "":
+        return False
+    is_known, is_name = any(path.endswith(ending) for path in ix.snap.files), bool(ix.names.defined(ending[1:]))
+    return (is_known or not is_name) if "/" in said else (is_known and not is_name)
+
+
+def named_place(ix: Index, name: str, *, is_old: bool = False) -> tuple[str, int, int] | None:
+    """An exact file and line request, with an unambiguous path and a forward range. *is_old*: one for lines as they were before the change, whose index *ix* is."""
+    if (place := (_OLD_PLACE if is_old else _PLACE).fullmatch(name.strip())) and place[2] and (path := ix.names.file(place[1])):
+        try:
+            first, last = int(place[2]), int(place[3] or place[2])
+        except ValueError:  # Python limits integer conversion of unusually long strings of digits
+            return None
+        if 0 < first <= last:
+            return path, first, last
+    return None
+
+
+def place_lines(ix: Index, path: str, first: int, last: int, *, is_old: bool = False) -> str:
+    """The requested lines themselves. Long lines use the same clipping as any other code excerpt."""
+    b, before = ("b", ", as they were before the change") if is_old else ("", "")
+    last = min(last, len(ix.snap.lines(path)))
+    rows = _numbered(ix, path, first, min(last, first + MAX_PLACE_LINES - 1))
+    if not rows:
+        return f"{path} has {last} lines{before}."
+    end = first + len(rows) - 1
+    if end < last:
+        rows.append(f'      … ask context("{path}:{b}{end + 1}-{last}")')
+    return "\n".join([f"The lines at {path}:{b}{first}-{end}{before}", *rows])
 
 
 def callers(ix: Index, symbol: str, *, of: int = 1, left: list[tuple[str, int]] | None = None) -> str:
