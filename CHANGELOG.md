@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: a program's own packages are no public API.** A review of a change to `gh` or `golangci-lint` warned of each exported name that changed, as if others imported it. A
+  module that has a program and nowhere offers itself as a library promises only the packages that its texts or examples show by their import path, as `ollama/api`. A
+  library that also ships a command is told of as before.
 - Review keeps errors on remaining calls of methods replaced by plain literals when the target is still known. It lists uses of other replacements at the field.
 - **Rust: who uses a value that stands in another crate's wrapper.** With `context: web::Data<App>`, `State<App>` or a static `Lazy<App>`, what is
   called on it had no link, so `callers` could say "0 callers" of a method that every handler uses. Such a call, a field of the value and what goes on
