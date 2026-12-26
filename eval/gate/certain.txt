@@ -1,6 +1,7 @@
 # What code-intel says for certain of a commit that people merged, and that was read: project | commit | true or false | what
-# False: a new version may take a line away and never needs a new one. True: merged code can break in a test that is skipped or in a file that nobody
-# loads, and a version that says it no more has lost a right answer. Whoever writes a line here says in the pull request who read it.
+# False: it is a fault of ours, and the line goes with its cure. True: merged code can break, in a test that is skipped or in a file that nobody loads.
+# Either way both versions may say it, and a version that says it no more has a row against it: the cure of a false one names it, as whatever goes, and
+# whoever loses a true one has lost a right answer. Whoever writes a line here says in the pull request who read it.
 # `//go:build ignore`: Go never compiles this file (read in its source, 25 December 2026)
 ugorji-go | a005343c297d | false | codec/xml.go:xml.go:File
 ugorji-go | a005343c297d | false | codec/xml.go:XMLHandle.newEncDriver:Method

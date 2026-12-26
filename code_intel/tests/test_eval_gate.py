@@ -575,6 +575,16 @@ def test_what_is_said_to_break_in_merged_code_is_false_whoever_says_it() -> None
     assert set(judge._known().values()) == {"true", "false"}
 
 
+@pytest.mark.parametrize("read", ["ture", "", "True"])
+def test_a_line_of_what_was_read_says_true_or_false_and_not_both(read: str) -> None:
+    """With another word in its place it covered what nobody had read."""
+    line = "shop | 0123456789ab | {} | pay.py:pay:Function"
+    assert judge._known([line.format("true"), "", "# why"]) == {f"shop | 0123456789ab | {PAY}": "true"}
+    for lines in ([line.format(read)], [line.format("true"), line.format("false")], [line.format("true").replace("0123456789ab", "0123")]):
+        with pytest.raises(SystemExit):
+            judge._known(lines)
+
+
 def test_what_a_repair_brings_back_is_told_and_speaks_against_nothing() -> None:
     before = copy.deepcopy(SIDE)
     _whole(before)["handed_on"].clear()

@@ -700,10 +700,20 @@ def parts(path: Path) -> list[dict[str, Any]]:
     return said if isinstance(said, list) else [said]
 
 
-def _known() -> dict[str, str]:
-    lines = (Path(__file__).resolve().parent / "certain.txt").read_text().splitlines()
-    parts = [[part.strip() for part in line.split("|")] for line in lines if line and not line.startswith("#")]
-    return {f"{project} | {commit} | {what}": read for project, commit, read, what in parts}
+def _known(lines: list[str] | None = None) -> dict[str, str]:
+    if lines is None:
+        lines = (Path(__file__).resolve().parent / "certain.txt").read_text().splitlines()
+    known: dict[str, str] = {}
+    for line in lines:
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split("|", 3)]
+        if len(parts) != 4 or not all(parts) or parts[2] not in ("true", "false") or not re.fullmatch("[0-9a-f]{12}", parts[1]):
+            raise SystemExit(f"project | commit, 12 signs | true or false | what: {line!r}")
+        project, commit, read, what = parts
+        if known.setdefault(f"{project} | {commit} | {what}", read) != read:
+            raise SystemExit(f"it is said to be true and to be false: {line!r}")
+    return known
 
 
 def _step(fault: Fault, side: dict[str, Any]) -> str:
