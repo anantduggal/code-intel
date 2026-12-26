@@ -937,7 +937,7 @@ def _args(s: str) -> list[str]:
 
 
 def _macros_named(attributes) -> Iterator[tuple[str, int, int]]:
-    """The path of each macro that `#[path(..)]` or `#[derive(path, ..)]` names, `cfg_attr` or not, with its line and its first byte."""
+    """The path of each macro that `#[path(..)]` or `#[derive(path, ..)]` names, `cfg_attr` or not, with the line and the first byte of its last name."""
     for attribute in attributes:
         given = attribute.child_by_field_name("arguments")
         yield from _macros_in([*_leaves(attribute.named_children[0]), *([given] if given is not None else [])])
@@ -950,7 +950,7 @@ def _macros_in(tokens: list) -> Iterator[tuple[str, int, int]]:
     path = "".join((token.text or b"").decode("utf-8", "replace") for token in names)
     if path not in ("derive", "cfg_attr") or given is None:
         if names and re.fullmatch(r"[\w:]+", path):
-            yield path, names[-1].start_point[0] + 1, names[0].start_byte
+            yield path, names[-1].start_point[0] + 1, names[-1].start_byte
         return
     parts: list[list] = [[]]
     for token in given.children[1:-1]:
