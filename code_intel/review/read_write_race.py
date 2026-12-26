@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.review.contract_changes import own_nodes
 from code_intel.review.model import Evidence, Finding
-from code_intel.review.python_sites import Function, Sources
+from code_intel.review.python_sites import Function
 from pipeline.languages.of_file import is_python
 
 if TYPE_CHECKING:
@@ -566,7 +566,7 @@ def _guard_finding(ctx: Context, path: str, symbol: str, g: _Guarded) -> Finding
 def check_read_write_race(ctx: Context) -> list[Finding]:
     """Changed Python functions (not tests) with a read, a decision on it and a write that does not re-check it, where
     at least one of the three lines is in the diff."""
-    sources = Sources(ctx.head)
+    sources = ctx.python_head
     out: list[Finding] = []
     for sid in sorted(ctx.modified_ids | ctx.added_ids):
         node = ctx.hix.symbols.get(sid)

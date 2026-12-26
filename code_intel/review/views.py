@@ -92,8 +92,8 @@ def _contract(report, ctx, target: str) -> list[str]:
     if (base or head) is None or (base or head).kind not in _FUNCTIONS:
         return []
     sides = [
-        (label, n, contract_of(snap, n) if n is not None else None)
-        for label, n, snap in (("base", base, ctx.base), ("head", head, ctx.head))
+        (label, n, contract_of(sources, n) if n is not None else None)
+        for label, n, sources in (("base", base, ctx.python_base), ("head", head, ctx.python_head))
     ]
     shown = [f"{label}: {_describe(n, c)}" for label, n, c in sides if n is not None]
     return [f"contract of `{(head or base).name}` ({'; '.join(shown)})"]

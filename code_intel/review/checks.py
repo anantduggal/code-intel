@@ -31,6 +31,7 @@ from code_intel.review.go_uses import lost_to, new_signature, refused, type_stay
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
+from code_intel.review.python_sites import Sources
 from code_intel.review.signatures import (
     SIGNATURE_KEEPING_DECORATORS,
     CallSite,
@@ -513,6 +514,14 @@ class Context:
                     out[sid] = field, self.hix.nodes[owner]
                     break
         return out
+
+    @cached_property
+    def python_head(self) -> Sources:
+        return Sources(self.head)
+
+    @cached_property
+    def python_base(self) -> Sources:
+        return Sources(self.base)
 
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)

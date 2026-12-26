@@ -383,7 +383,7 @@ def _batch_sites(report: Report, issues: list[Issue], *, structured_only: bool =
     """Share parsed files within one review, never across snapshots."""
     if report.context is None:
         return [None] * len(issues)
-    sources = Sources(report.context.head)
+    sources = report.context.python_head
     return [_sites(report, issue, sources) if issue.input_claim or not structured_only else None for issue in issues]
 
 
@@ -392,7 +392,7 @@ def _sites(report: Report, issue: Issue, sources: Sources | None = None) -> Call
     fn = _function_of(report, issue)
     if fn is None or report.context is None:
         return None
-    return caller_context(report.context, fn, issue.input_claim, MAX_SITES, 160, sources or Sources(report.context.head))
+    return caller_context(report.context, fn, issue.input_claim, MAX_SITES, 160, sources or report.context.python_head)
 
 
 def _excluded(view: CallerView | None, reachable: str, proof: str) -> str:

@@ -33,8 +33,9 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import Context, is_test_path
-from code_intel.review.contracts import contract_of, dotted, file_imports, resolve
+from code_intel.review.contracts import contract_of, dotted, resolve
 from code_intel.review.model import Report
+from code_intel.review.python_sites import absolute_imports
 from code_intel.review.snapshot import NamedFiles, tracked_at
 from code_intel.review.sources import as_lines
 from pipeline.source import parse_python
@@ -115,7 +116,7 @@ def called(lines: list[str], added: Iterable[int], local: frozenset[str] = froze
         tree = parse_python("\n".join(lines))
     except (SyntaxError, ValueError):
         return []
-    imports, wanted = file_imports(lines), set(added)
+    imports, wanted = absolute_imports(ast.walk(tree)), set(added)
     found = sorted(
         (node.lineno, node.col_offset, name)
         for node in ast.walk(tree)
