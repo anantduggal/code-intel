@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel pr` and the other commands that hand something on work again where the temp folder lies behind a link, as on a Mac.** With an edit
+  that you hide from git in a project of several `[[repos]]`, or one built with `--frontend`, they ended with "would be read as it stands on the disk".
 - **A test of what Codex can learn about your files no longer fails with codex 0.180.** It knew a refusal by one word, which that version says in others. It asks now what a script has said of its
   answers, and a second script shows that this can be read. Nothing changes in how code-intel behaves.
 - **`diff-impact`, `pr` and `review` name the Python code that still uses a constant or a variable you take away.** Rename `LIMIT` in `shop/rates.py`, and
