@@ -258,6 +258,7 @@ def test_what_neither_side_can_do_is_told_by_name(tmp_path: Path, monkeypatch: p
     [
         ("nothing", []),
         ("the finding", ["broken-call pay.py:pay:Function", "pay.py:5", "till.py:9"]),
+        ("nothing, and there is more before it", []),
         ("a line of it", ["till.py:9"]),
         ("how bad it is", [""]),
         ("the code around it", []),
@@ -279,13 +280,23 @@ def test_what_a_model_is_handed_is_compared(loses: str, told: list[str]) -> None
     both = ("pay.py:5", "till.py:9")
     after = {
         "nothing": handed(both),
+        "nothing, and there is more before it": handed(both),
         "the finding": handed(()),
         "a line of it": handed(both[:1]),
         "how bad it is": handed(both, severity="info"),
         "the code around it": handed(both, code=""),
     }
+    # words that go from one list have no symbol and stand on one line, and which of them comes first is by chance
+    proof = [{"path": "till.py", "line": 9}]
+    words = [
+        {"rule": "text-link", "symbol": "", "path": "pay.py", "line": line, "title": f"`{word}` goes", "proof": proof}
+        for line, word in ((3, "cash"), (5, "card"), (5, "cash"))
+    ]
+    after[loses]["flags"] += words if loses.endswith("before it") else words[2:]
     sides = [copy.deepcopy(SIDE) for _ in range(2)]
     for each, answer in zip(sides, (handed(both), after[loses]), strict=True):
+        if each is sides[0]:
+            answer["flags"] += words[2:]
         name = f"one: {judge.HANDED}"
         each["answers"], each["ran"][name] = {name: answer}, each["ran"]["build"]
     assert sorted(fault.thing for fault in judge.judged(*sides)[0]) == told
@@ -795,7 +806,7 @@ def test_a_second_run_makes_the_slow_steps_and_the_builds_they_stand_on(
     pinned, before = f"{shas[3][:12]}, one of the last", f"{shas[2][:12]}, one of the last"
     warm, over, one_whole = f"{shas[3][:12]}, {judge.ONE}", "the last 2 commits", f"{judge.ONE}, whole"
 
-    def ran(only: set[str] | None, than: dict[str, Any]) -> set[str]:
+    def ran(only: set[str] | None, than: dict[str, Any]) -> list[str]:
         with tempfile.TemporaryDirectory(dir=tmp_path) as work:
             one = side.Side({"name": "shop", "language": "python", "sha": shas[3]}, tmp_path, than, None, Path(work), only)
             one.repo, asks_git, steps = made.path, one.git, []
@@ -818,9 +829,9 @@ def test_a_second_run_makes_the_slow_steps_and_the_builds_they_stand_on(
             monkeypatch.setattr(one, "git", lambda *args, at=None: "" if args[0] == "checkout" else asks_git(*args))
             one.all()
             assert len(steps) == len(set(steps))
-            return set(steps)
+            return steps
 
-    first = ran(None, {})
+    first = set(ran(None, {}))
     than = {"updates": {over: {}, judge.ONE: {}}}
     stands_on = {
         "build": set(),
@@ -838,7 +849,7 @@ def test_a_second_run_makes_the_slow_steps_and_the_builds_they_stand_on(
     assert first >= stands_on.keys() and f"{one_whole}: build" not in first  # the pinned commit is the one that is asked about
     for step in first:
         steps = ran({step}, than)
-        assert step in steps and (step not in stands_on or steps == {step} | stands_on[step]), step
+        assert step in steps and (step not in stands_on or (steps[-1], set(steps[:-1])) == (step, stands_on[step])), step
 
 
 @pytest.mark.parametrize(

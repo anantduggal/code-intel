@@ -446,9 +446,13 @@ class Told:
     def row(self, heading: str, row: dict[str, Any], file: str) -> None:
         line = row.get("line")
         by_line = f"{file}:{line}" if isinstance(line, int) else file
-        who = str(f"{row['rule']} {row.get('symbol')}" if "rule" in row else row.get("id") or row.get("name") or by_line)
+        who = str(row.get("id") or row.get("name") or by_line)
+        if "rule" in row:
+            # A review has one finding of a rule for a symbol. Several without one can stand on one line, and each says what it is about.
+            about = row.get("symbol") or f"at {by_line}: {row.get('title')}"
+            who = f"{row['rule']} {about}"
         self.many[heading, who] += 1
-        if (nth := self.many[heading, who]) > 1:  # two findings of one rule at one symbol
+        if (nth := self.many[heading, who]) > 1:
             who = f"{who} ({nth})"
         self.named.add((heading, who))
         for word in ("called_at", "lines", "places"):
