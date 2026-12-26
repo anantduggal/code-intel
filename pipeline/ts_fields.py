@@ -39,13 +39,13 @@ class Declared(NamedTuple):
     optional: bool = False
 
 
-def one_line(node: SyntaxNode | None) -> str:
-    """What is written, on one line."""
-    text = node.text.decode("utf-8", errors="replace") if node is not None and node.text is not None else ""
+def one_line(node: SyntaxNode | None, source: bytes) -> str:
+    """What is written there in *source*, on one line."""
+    text = source[node.start_byte : node.end_byte].decode("utf-8", errors="replace") if node is not None else ""
     return re.sub(r"\s*\n\s*", " ", text)[:MAX_TEXT]
 
 
-def fields_of(tree: Tree, file_path: str, symbols: list[Node], *, typed: bool) -> list[Node]:
+def fields_of(tree: Tree, source: bytes, file_path: str, symbols: list[Node], *, typed: bool) -> list[Node]:
     """The fields of a file. *symbols*: its other symbols, of which each field gets its owner. A constant among them gets its written type
     and its value, as a field has them."""
     owners = {(n.start_line, n.name): n for n in symbols if n.kind in _OWNERS}
@@ -62,7 +62,7 @@ def fields_of(tree: Tree, file_path: str, symbols: list[Node], *, typed: bool) -
         if how == "variable":
             constant = owners.get(((holder.parent or holder).start_point.row + 1, _name(holder)))
             if constant is not None and constant.kind == NodeKind.CONSTANT:
-                about = {"type": one_line(_written(holder)), "default": one_line(holder.child_by_field_name("value"))}
+                about = {"type": one_line(_written(holder), source), "default": one_line(holder.child_by_field_name("value"), source)}
                 constant.metadata = {**(constant.metadata or {}), **{k: v for k, v in about.items() if v}}
             continue
         around = holder.parent
@@ -83,7 +83,7 @@ def fields_of(tree: Tree, file_path: str, symbols: list[Node], *, typed: bool) -
                 continue
             statics[path] = _has(field.place, "static")
             taken.add(path)
-            found.append(_symbol(field, path, owner, file_path))
+            found.append(_symbol(field, path, owner, file_path, source))
     return found
 
 
@@ -92,14 +92,14 @@ def _query(language: Language) -> Query:
     return Query(language, _QUERY)
 
 
-def _symbol(field: Declared, path: str, owner: Node, file_path: str) -> Node:
+def _symbol(field: Declared, path: str, owner: Node, file_path: str, source: bytes) -> Node:
     said = {word: True for word in _SAID if _has(field.place, word)}
-    about = {"owner": owner.id, "type": one_line(field.type), "default": one_line(field.default)}
+    about = {"owner": owner.id, "type": one_line(field.type, source), "default": one_line(field.default, source)}
     typescript = {**said, **({"optional": True} if field.optional else {})}
     return Node(
         id=f"{path}:{NodeKind.FIELD}", name=field.name, kind=NodeKind.FIELD, file_path=file_path,
         start_line=field.place.start_point.row + 1, end_line=field.place.end_point.row + 1,
-        qualified_name=path.split(":", 1)[1], source=one_line(field.place),
+        qualified_name=path.split(":", 1)[1], source=one_line(field.place, source),
         metadata={"repo": "fe", **{k: v for k, v in about.items() if v}, **({"typescript": typescript} if typescript else {})},
     )  # fmt: skip
 
@@ -142,7 +142,7 @@ def _of_a_body(body: SyntaxNode, typed: bool) -> Iterator[Declared]:
                     pattern = p.child_by_field_name("pattern")
                     if pattern is not None and pattern.type == "identifier":
                         optional = p.type == "optional_parameter"
-                        yield Declared(one_line(pattern), p, _written(p), p.child_by_field_name("value"), optional)
+                        yield Declared(member_key(pattern), p, _written(p), p.child_by_field_name("value"), optional)
         elif kind == "enum_assignment":
             yield Declared(_name(member), member, default=member.child_by_field_name("value"))
         elif body.type == "enum_body" and kind in ("property_identifier", "string"):
@@ -157,7 +157,7 @@ def _of_a_type(value: SyntaxNode) -> Iterator[Declared]:
         for member in value.named_children:
             if member.type == "property_signature":
                 yield from _property(member)
-    elif value.type == "generic_type" and one_line(value.child_by_field_name("name")) in SAME_MEMBERS:
+    elif value.type == "generic_type" and member_key(value.child_by_field_name("name")) in SAME_MEMBERS:
         arguments = value.child_by_field_name("type_arguments")
         for given in arguments.named_children[:1] if arguments is not None else ():
             yield from _of_a_type(given)
@@ -225,9 +225,9 @@ def _imported(root: SyntaxNode) -> dict[str, str]:
         while todo:
             part = todo.pop()
             if part.type == "import_specifier":
-                names[one_line(part.child_by_field_name("alias") or part.child_by_field_name("name"))] = package
+                names[member_key(part.child_by_field_name("alias") or part.child_by_field_name("name"))] = package
             elif part.type == "identifier":
-                names[one_line(part)] = package
+                names[member_key(part)] = package
             else:
                 todo.extend(part.named_children)
     return names
@@ -261,7 +261,7 @@ def _root(node: SyntaxNode | None) -> str:
     """The name that ``z.string().min(1)`` begins with."""
     while node is not None and node.type in ("call_expression", "member_expression"):
         node = node.child_by_field_name("function" if node.type == "call_expression" else "object")
-    return one_line(node) if node is not None and node.type == "identifier" else ""
+    return member_key(node) if node is not None and node.type == "identifier" else ""
 
 
 def _written(node: SyntaxNode) -> SyntaxNode | None:
