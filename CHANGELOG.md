@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review by Codex no longer waits 15 minutes for nothing.** When Codex took more than two seconds to read its question, as on a busy machine, it got only the beginning of it and waited for the rest, which never came. That
+  step of the review ended after 900 seconds without an answer; where it was the first one, there was no review at all. Now the whole question lies ready before Codex starts.
 - **A review with the graph tells of as many questions as it kept.** One that was still being answered when the model had ended could be counted besides, so now and then a review said that a question was
   left open where none was.
 - **`code-intel pr` and the other commands that hand something on work again where the temp folder lies behind a link, as on a Mac.** With an edit
