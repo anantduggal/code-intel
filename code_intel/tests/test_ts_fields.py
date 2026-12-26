@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from code_intel.tests.differential import Repo, load
 from code_intel.tests.graph_fixture import build_graph
+from pipeline.languages import ts_field_uses
+from pipeline.languages.ts_calls import TsCallTracer
 
 TILL = """export interface Price { amount: number; readonly unit?: string }; export interface Cost { amount: string }
 export interface Dear extends Price { amount: 1 }; export enum Kind { Big, Small = "small" }
@@ -770,3 +773,40 @@ def test_a_field_belongs_to_the_type_that_it_is_written_in(tmp_path: Path, types
     )
     links = [e for e in build_graph(tmp_path, files).iter_edges() if e.type == EdgeType.READS]
     assert {e.target_id.split(":")[1]: e.confidence for e in links} == read
+
+
+def test_a_field_and_a_type_with_its_arguments_are_looked_up_once_however_often_they_are_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fields: list[tuple[str, str]] = []
+    arguments: list[str] = []
+    find, read = ts_field_uses._field, TsCallTracer._as_argument
+
+    def counted_field(graph: KnowledgeGraph, path: str, name: str, *, static: bool) -> Any:
+        fields.append((path, name))
+        return find(graph, path, name, static=static)
+
+    def counted_argument(tracer: TsCallTracer, ty: Any) -> Any:
+        arguments.append(f"{ty[0].path}:{ty[1].start_byte}")
+        return read(tracer, ty)
+
+    monkeypatch.setattr(ts_field_uses, "_field", counted_field)
+    monkeypatch.setattr(TsCallTracer, "_as_argument", counted_argument)
+    types = [
+        "type Base = { id: 1; at: 1 }",
+        "type Ordered<T> = T & { index: string }",
+        "type Held = Ordered<Base> & { kind: 1 }",
+        "type Rest = Omit<Ordered<Base>, 'at'>",
+        "type Some = Partial<Ordered<Base>>",
+    ]
+    uses = (f"export function f{n}(x: Held, y: Rest, z: Some) {{ return [x.id, x.kind, y.id, y.index, z.at] }}\n" for n in range(9))
+    files = {
+        "types.ts": "".join(f"export {line}\n" for line in types),
+        "use.ts": 'import type { Held, Rest, Some } from "./types"\n' + "".join(uses),
+    }
+    links = [e for e in build_graph(tmp_path, files).iter_edges() if e.type == EdgeType.READS]
+    assert Counter((e.target_id.split(":")[1], e.confidence) for e in links) == {
+        (name, 1.0): 9 for name in ("Base.id", "Base.at", "Ordered.index", "Held.kind")
+    }
+    assert max(Counter(fields).values()) == 1
+    assert max(Counter(arguments).values()) == 1

@@ -238,6 +238,7 @@ class ClassInfo:
     stands: dict[str, tuple[Any, Any]] = field(default_factory=dict)  # of ``{ value: T }`` in a call: T, and its type there
     depth: int = 0  # how many such types stand in one another
     ways: dict[tuple[str, bool], Any] = field(default_factory=dict)  # see `_ways`
+    declared: dict[tuple[str, bool], str | None] = field(default_factory=dict)  # see `FieldUses._declared`
 
     def declares(self, name: str) -> bool:
         return any(name in names for names in (self.methods, self.fields, self.returns, self.functions, self.typed))
@@ -356,6 +357,7 @@ class TsCallTracer:
         self._arguments: dict[tuple[Any, ...], Any] = {}  # what `_as_argument` made of a type and of what stands for the names in it
         self._texts: dict[tuple[Any, ...], tuple[dict[str, bool], list[tuple[_Type, bool]]]] = {}  # see `_names_of`
         self._arguments_now: dict[tuple[Any, ...], Any] = {}  # the same by place, while the arguments of one type are being read
+        self._applied: dict[tuple[Any, ...], ClassInfo] = {}  # what `with_arguments` made at a place that names nothing of what is given
         self._in_hand: dict[tuple, int] = {}  # what is being worked out, outermost first
         self._open: dict[tuple, int] = {}  # found, but part of a circle with one that is still being worked out
         self._low = _MAX_ASKED  # the outermost of those that something asked for since
@@ -1218,6 +1220,9 @@ class TsCallTracer:
         if declaration is None or not parameters:
             return c
         place = (m.path, end.start_byte, "with arguments")
+        is_plain = given is None or given.names.keys().isdisjoint(_names_in(end))  # it names nothing of what is given: the same type each time
+        if is_plain and place in self._applied:
+            return self._applied[place]
         if place in self._in_hand:  # as in `worked_out`
             self._low = min(self._low, self._in_hand[place])
             return c
@@ -1246,6 +1251,8 @@ class TsCallTracer:
         )
         if key not in self._shapes:
             self._shapes[key] = replace(c, stands=stands, depth=depth, ways={})
+        if is_plain and is_first:
+            self._applied[place] = self._shapes[key]
         return self._shapes[key]
 
     def _as_argument(self, ty: _Type) -> Any:

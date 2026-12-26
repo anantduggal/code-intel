@@ -92,11 +92,14 @@ class FieldUses:
         return {field for field in always if field is not None}, {field for field in found if field is not None}
 
     def _declared(self, info: ClassInfo, name: str, *, static: bool = False) -> str | None:
-        # A part without a name of its own, ``type Seat = Readonly<{ no: number }> & ...``, has the fields of the type that it is written in.
-        owner = info.name or (alias_of(info.typed[name]) if name in info.typed else "")
-        path = info.node_id.rsplit(":", 1)[0] if info.node_id is not None else f"{info.module.path}:{owner}"
-        field = _field(self.graph, path, name, static=static) if owner else None
-        return field.id if field is not None else None
+        """The field that a type itself declares by a name, looked up once for each: most reads of a file are of the same few fields."""
+        if (name, static) not in info.declared:
+            # A part without a name of its own, ``type Seat = Readonly<{ no: number }> & ...``, has the fields of the type that it is written in.
+            owner = info.name or (alias_of(info.typed[name]) if name in info.typed else "")
+            path = info.node_id.rsplit(":", 1)[0] if info.node_id is not None else f"{info.module.path}:{owner}"
+            field = _field(self.graph, path, name, static=static) if owner else None
+            info.declared[name, static] = field.id if field is not None else None
+        return info.declared[name, static]
 
     def _of_an_enum(self, obj: Any, name: str) -> dict[str, float]:
         """``Kind.Big``."""
