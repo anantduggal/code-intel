@@ -49,7 +49,7 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS
 
 if TYPE_CHECKING:
-    from code_intel.review.checks import Index
+    from code_intel.review.checks import Context, Index
     from code_intel.review.model import Report
 
 SERVER = "code_intel"
@@ -316,7 +316,9 @@ def why(base_ix: Index | None, repo: Path, base: str, symbol: str, max_commits: 
     return capped(lines, head) if lines else f"No history for `{sid}` up to the change's base."
 
 
-def answer(report: Report, repo: Path, tool: str, args: dict[str, Any], left: list[tuple[str, int]] | None = None) -> str:
+def answer(
+    report: Report, repo: Path, tool: str, args: dict[str, Any], left: list[tuple[str, int]] | None = None, *, unshown_files: Collection[str] = ()
+) -> str:
     """One tool call, by name, as the relay forwards it. An unknown tool or a bad argument is an answer, not an error:
     the model reads it and asks again. *left* gets the lines that callers and search found and had no room for."""
     from code_intel.review.code_of import callers, context, search  # not at the top: the relay loads this file and answers nothing itself
@@ -325,10 +327,15 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any], left: li
     if ctx is None:
         return "No graph for this review."
     ix, base = ctx.hix, report.base_sha
+
+    def with_file_status(name: str, read: Callable[[], str]) -> str:
+        note, old_only = _file_status(ctx, name, unshown_files)
+        return note if old_only else _with_note(note, read)
+
     calls: dict[str, Callable[..., str]] = {
         "review_context": lambda tokens=12000, flag=None, page=1: _review_context(report, tokens, flag, page),
-        "context": lambda symbol, include=None: _each(symbol, lambda one, of: context(ix, one, include, of=of)),
-        "callers": lambda symbol: _each(symbol, lambda one, of: callers(ix, one, of=of, left=left)),
+        "context": lambda symbol, include=None: _each(symbol, lambda one, of: with_file_status(one, lambda: context(ix, one, include, of=of))),
+        "callers": lambda symbol: _each(symbol, lambda one, of: with_file_status(one, lambda: callers(ix, one, of=of, left=left))),
         "search": lambda pattern, path="": search(ix, pattern, path, left),
         "impact": lambda symbol, max_depth=3, direction="callers", include=None: impact(ix, symbol, max_depth, direction),
         "coupling": lambda file_path, scope=None, include_hints=True: coupling(repo, base, file_path),
@@ -372,12 +379,39 @@ class _ReplyPart(NamedTuple):
     wide: bool = True
 
 
-def _requested_places(report: Report, args: dict[str, Any]) -> dict[str, Callable[[], str]]:
-    """Recognize explicit line requests using the same name and path rules as context, on either side of the change; each with what gives its lines."""
+def _file_status(ctx: Context, name: str, unshown_files: Collection[str]) -> tuple[str, bool]:
+    """Tell the reader where a file was seen, and whether its requested side did not contain it."""
+    from code_intel.review.code_of import file_request  # the relay does not use the graph
+
+    if (request := file_request(name)) is None:
+        return "", False
+    path, old = request
+    ix = ctx.bix if old else ctx.hix
+    matches = ix.names.files(path)
+    if not old and path not in matches and (before := ctx.bix.names.file(path)) and (not matches or before == path):
+        old_only = f'`{before}` exists before the change only. To read it, ask context("{before}:b1-{MAX_PLACE_LINES}").'
+        return "\n\n".join(filter(None, (old_only, _unshown_note(before, unshown_files)))), True
+    return (_unshown_note(matches[0], unshown_files) if len(matches) == 1 else ""), False
+
+
+def _unshown_note(path: str, unshown_files: Collection[str]) -> str:
+    return f"`{path}` is in the change. It was not shown in any of the first reader's parts." if path in unshown_files else ""
+
+
+def _with_note(note: str, read: Callable[[], str]) -> str:
+    text = read()
+    return f"{note}\n\n{text}" if note else text
+
+
+def _requested_places(
+    report: Report, tool: str, args: dict[str, Any], unshown_files: Collection[str]
+) -> dict[str, Callable[[], str]]:
+    """Line requests on either side and old-only file notices, which do not depend on wide answer room."""
     from code_intel.review.code_of import named_place, place_lines  # the relay does not use the graph
 
     ctx, symbol = report.context, args.get("symbol")
-    if ctx is None or args.keys() - {"symbol", "include"}:
+    accepted = {"symbol", "include"} if tool == "context" else {"symbol"}
+    if ctx is None or args.keys() - accepted:
         return {}
     if isinstance(symbol, str):
         names = [symbol]
@@ -387,16 +421,20 @@ def _requested_places(report: Report, args: dict[str, Any]) -> dict[str, Callabl
         return {}
     out: dict[str, Callable[[], str]] = {}
     for name in names:
-        for ix, is_old in ((ctx.hix, False), (ctx.bix, True)):
-            if (place := named_place(ix, name, is_old=is_old)) is not None:
-                out[name] = partial(place_lines, ix, *place, is_old=is_old)
+        note, old_only = _file_status(ctx, name, unshown_files)
+        if old_only:
+            out[name] = lambda note=note: note
+        elif tool == "context":
+            for ix, is_old in ((ctx.hix, False), (ctx.bix, True)):
+                if (place := named_place(ix, name, is_old=is_old)) is not None:
+                    out[name] = partial(_with_note, note, partial(place_lines, ix, *place, is_old=is_old))
     return out
 
 
 def _with_places(
-    report: Report, repo: Path, args: dict[str, Any], places: dict[str, Callable[[], str]], has_room: bool
+    tools: GraphTools, tool: str, args: dict[str, Any], places: dict[str, Callable[[], str]], has_room: bool, left: list[tuple[str, int]]
 ) -> list[_ReplyPart]:
-    """A mixed context call keeps its order. Only the names without an exact range spend answer room."""
+    """Mixed calls keep their order. Exact ranges and old-only notices do not spend wide answer room."""
     symbol = args["symbol"]
     if isinstance(symbol, str):
         return [_ReplyPart(places[symbol](), False)]
@@ -406,7 +444,7 @@ def _with_places(
         if name in places:
             parts.append(_ReplyPart(f"=== {name}\n{places[name]()}", False))
         elif has_room:
-            text = answer(report, repo, "context", {**args, "symbol": name})
+            text = answer(tools.report, tools.repo, tool, {**args, "symbol": name}, left, unshown_files=tools.unshown_files)
             parts.append(_ReplyPart(f"=== {name}\n{text}"))
     if not has_room and len(places) < len(names):
         parts.append(_ReplyPart(_WIDE_USED, False))
@@ -451,12 +489,12 @@ def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> st
         tools.keep(draw, begun, {"tool": FOUND, "args": args, "chars": len(text), "first": text, "in_time": False})
         return text
     left_out: list[tuple[str, int]] = []
-    places = _requested_places(tools.report, args) if tool == "context" else {}
+    places = _requested_places(tools.report, tool, args, tools.unshown_files) if tool in ("context", "callers") else {}
     if not (gone := tools.used_up(draw, wide=not places)):
         if places:
-            parts = _with_places(tools.report, tools.repo, args, places, not tools.used_up(draw))
+            parts = _with_places(tools, tool, args, places, not tools.used_up(draw), left_out)
         else:
-            parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, left_out))]
+            parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, left_out, unshown_files=tools.unshown_files))]
         text = tools.gave(draw, parts, left_out)
         if (left := tools.left(draw)) is not None and left < SOON_OVER:
             text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then write your answer.]"
@@ -487,10 +525,13 @@ class GraphTools:
     ``with GraphTools(report, repo) as tools:`` then, per codex run, ``draw = tools.next_draw()``,
     ``tools.overrides(draw)`` for its ``-c`` arguments and, after it, ``tools.record(draw, ...)``."""
 
-    def __init__(self, report: Report, repo: Path, offered: Collection[str] = TOOLS, clock: Clock | None = None):
+    def __init__(
+        self, report: Report, repo: Path, offered: Collection[str] = TOOLS, clock: Clock | None = None, *, unshown_files: Collection[str] = ()
+    ):
         """*offered*: the tools that the model sees. *clock*: how long they answer; it can be set while they do."""
         self.clock = clock or Clock()
         self.report, self.repo, self.offered = report, Path(repo), [tool for tool in (*TOOLS, FOUND) if tool in offered]
+        self.unshown_files = frozenset(unshown_files)
         self.folder: Path | None = None
         self._server: socketserver.ThreadingUnixStreamServer | None = None
         self._lock = threading.Lock()

@@ -180,6 +180,32 @@ def _run(repo, monkeypatch, capsys, ask, *more: str) -> dict:
     return json.loads(capsys.readouterr().out.splitlines()[-1])
 
 
+def test_graph_reader_is_told_which_files_were_absent_from_all_first_parts(git_repo, monkeypatch):
+    repo = git_repo("first-part-coverage")
+    shown, omitted = "docs/providers-reference.rst", "docs/configuration.rst.jinja2"
+    repo.write("docs/intro.rst", "An introduction.\n")
+    repo.commit("the project docs")
+    repo.write(shown, "The providers.\n")
+    repo.write(omitted, "The configuration.\n")
+    repo.commit("the new reference")
+    diff = repo.git("diff", "HEAD~1", "HEAD", "--", shown) + "\n"
+    got: list[frozenset[str]] = []
+
+    def look(_report, _repo, asked, model, **_options):
+        got.append(asked.unshown_files)
+        return flows.Flows([], [], 0.0, 0, [Use(model)], answer=EMPTY)
+
+    monkeypatch.setattr(flows, "look", look)
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _change):
+        read = flows.Read(diff, unread={omitted: "1 changed line"})
+        questions = alone.questions(repo.path, report, diff, "", "m", read.unread)
+        assert omitted in questions.texts[0]  # naming the file is not showing its diff or its lines
+        one = flows.First(read, questions, [EMPTY], [Use("m", input=1_000)], [], [], [])
+        flows.in_one_text(report, repo.path, "m", one, None, [], 10, None)
+
+    assert got == [frozenset({omitted})]
+
+
 def test_nothing_that_breaks_is_an_empty_list_and_nobody_who_reads_it_is_an_error(change, monkeypatch, capsys):
     repo, _report = change
     said = _run(repo, monkeypatch, capsys, _model(EMPTY)[0])

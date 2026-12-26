@@ -293,6 +293,7 @@ class Asked:
     text: str  # what is sent, letter for letter
     first: Start
     limits: Limits
+    unshown_files: frozenset[str] = frozenset()
 
 
 def question(
@@ -817,6 +818,14 @@ def in_one_text(
 ) -> Flows:
     """One reader gets all of it: the change, what the program noticed, and the code around, with the tools of the graph beside it."""
     asked = question(report, one.read.text, one.issues, left_by(one), links, sure, one.read.tools, len(one.asked.texts), one.read.unread)
+    assert report.context is not None
+    asked.unshown_files = frozenset(
+        path
+        for file in report.context.diff.files
+        if file.old_path not in one.asked.included and file.new_path not in one.asked.included
+        for path in (file.old_path, file.new_path)
+        if path
+    )
     second, failed = look(report, repo, asked, model, seconds=seconds, out=out), list[str]()
     said, ours = _answer_object(second.answer), len(asked.first.leads)
     own = _own(second.opened, said.get("opened"))
@@ -868,6 +877,7 @@ def _until_answered(
         say(f"{len(left)} of {len(leads)} leads got no answer and are asked once more")
         change, _ = _by_people(one.read.text, one.read.tools)
         again, second.again = once_more(report, change, [lead for _, lead in left], issues(), limits), second.again + 1
+        again.unshown_files = asked.unshown_files
         try:
             more = look(report, repo, again, model, seconds=seconds, out=out / f"again{second.again}" if out is not None else None)
         except Exception as exc:  # noqa: BLE001 -- told: what the others found stands
@@ -992,7 +1002,7 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
     reads = int(limits.reads * (1 - FOR_WRITING))
     clock, keep = Clock(seconds, limits.turns, reads, estimate_tokens(asked.text), AGAIN), partial(_keep, out)
 
-    with GraphTools(report, repo, OFFERED, clock) as tools:
+    with GraphTools(report, repo, OFFERED, clock, unshown_files=asked.unshown_files) as tools:
         draw = tools.next_draw()
         mcp = [*tools.overrides(draw), *_effort(model)]
         keep("question.txt", asked.text)

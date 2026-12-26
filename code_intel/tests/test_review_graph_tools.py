@@ -549,7 +549,7 @@ def test_one_long_answer_leaves_room_for_the_next_rounds(change, monkeypatch):
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
     broad = "one more caller and its source line\n" * 2500
     exact = "The lines at shop/web.py:2-4\n    2 | \n    3 | \n    4 | def handle(request):"
-    monkeypatch.setattr(gt, "answer", lambda _report, _repo, _tool, _args, _left: broad)
+    monkeypatch.setattr(gt, "answer", lambda _report, _repo, _tool, _args, _left, **_options: broad)
     tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=4, tokens=16_000, question=5_000, again=0.04))
     draw = tools.next_draw()
 
@@ -595,6 +595,45 @@ def _forwarded(tools: gt.GraphTools, draw: int, tool: str, symbol: str | list[st
     out = io.BytesIO()
     gt.serve_one(tools, io.BytesIO(json.dumps(request).encode()), out)
     return json.loads(out.getvalue())["text"]
+
+
+def test_context_says_a_removed_reference_is_in_the_base(git_repo):
+    repo = git_repo("old-reference")
+    old = "docs/configurations-ref.rst"
+    repo.write(old, "Old name\n========\n\nSee the previous options.\n")
+    repo.commit("the previous reference")
+    (repo.path / old).unlink()
+    repo.write(f"archive/{old}", "The new reference.\n")
+    repo.commit("move the reference")
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, clock=gt.Clock(tokens=0))
+    draw = tools.next_draw()
+
+    for tool, request in (("context", old), ("callers", old), ("context", f"{old}:4")):
+        reply = _forwarded(tools, draw, tool, request)
+        assert f"`{old}` exists before the change only." in reply
+        assert f'context("{old}:b1-200")' in reply
+    assert "See the previous options." in _forwarded(tools, draw, "context", f"{old}:b4")
+
+
+def test_changed_template_omitted_from_first_parts_is_reported_as_present(git_repo, monkeypatch):
+    repo = git_repo("unshown-reference")
+    omitted, shown = "docs/configuration.rst.jinja2", "docs/providers-reference.rst"
+    repo.write("docs/other.rst", "Already in the project.\n")
+    repo.commit("the docs")
+    repo.write(omitted, "Generated options\n=================\n\nProvider data here.\n")
+    repo.write(shown, "Provider lookup.\n")
+    repo.commit("add the provider references")
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path)
+    monkeypatch.setattr(tools, "unshown_files", {omitted}, raising=False)
+    draw = tools.next_draw()
+
+    notice = f"`{omitted}` is in the change. It was not shown in any of the first reader's parts."
+    assert notice in _forwarded(tools, draw, "context", omitted)
+    assert notice in _forwarded(tools, draw, "callers", omitted)
+    reply = _forwarded(tools, draw, "context", [f"{omitted}:2-4", f"{shown}:1"])
+    assert reply.count(notice) == 1
+    assert "Provider data here." in reply and "Provider lookup." in reply
+    assert "was not shown" not in _forwarded(tools, draw, "context", shown)
 
 
 def test_exact_places_are_whole_in_every_round_even_with_no_wide_room(git_repo, monkeypatch):

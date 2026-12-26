@@ -125,6 +125,14 @@ _PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
 _OLD_PLACE = re.compile(r"([^:]+):b(\d+)(?:-b?(\d+))?")
 
 
+def file_request(name: str) -> tuple[str, bool] | None:
+    """The path part of a file or line request, and whether its line is from before the change."""
+    name = name.strip()
+    if old := _OLD_PLACE.fullmatch(name):
+        return old[1], True
+    return (place[1], False) if (place := _PLACE.fullmatch(name)) else None
+
+
 def _is_path(ix: Index, said: str) -> bool:
     """Whether it is written as the path of a file: with a folder, and with an ending that files of the project have, or that is the name of nothing in it, as
     ``Rate`` is in ``shop/cart.Rate``."""
