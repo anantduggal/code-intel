@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 import click
 
 from code_intel import question
-from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
+from code_intel.constants import GIVES_OUT, IS_A_NAME, EdgeType, NodeKind
 from code_intel.freshness.delta import RowChanges
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph, one_for_each_pair
@@ -88,6 +88,8 @@ _INDEXES = (
 
 #: Every link ``r`` with the symbols at its two ends: ``a`` where it starts, ``b`` where it leads. For ``FROM``.
 LINKS = "Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target"
+#: Whether ``a`` is a constant that is only a name. The key with its colon: the value of a constant is stored beside it, and can be the same word.
+ONLY_A_NAME = f"a.kind = '{NodeKind.CONSTANT}' AND instr(a.metadata, '\"{IS_A_NAME}\": ') > 0"
 
 _INSERT_NODE = f"INSERT INTO CodeNode VALUES ({', '.join('?' * (len(_COLUMNS) + 1))})"
 _UPDATE_NODE = f"UPDATE CodeNode SET {', '.join(f'{name} = ?' for name in _COLUMNS)} WHERE num = ?"

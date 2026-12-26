@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.advanced.trace import _expand
 from code_intel.db import GraphStore
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _batch_bfs
@@ -122,3 +123,17 @@ def test_one_of_several_is_no_surer_by_way_of_the_name(tmp_path: Path, value: st
     told = {row["name"]: (tier, row["depth"], row["confidence"]) for tier, rows in tiers.items() for row in rows if row["kind"] != "File"}
     assert told["outer"] == ("may_not_fit", 1, 1.0)
     assert (told["calls"][1:], told["far"][1:]) == ((1, 0.6), (2, 0.6)) and (served["calls"], served["far"]) == (0.6, 0.6)
+
+
+@pytest.mark.parametrize("value", ['lookup("is_a_name")', "is_a_name", """lookup('"is_a_name": true')"""])
+def test_a_constant_with_the_word_of_the_mark_in_its_value_is_no_name(tmp_path: Path, value: str) -> None:
+    """The value of a constant is stored beside the mark. Who reads one that is given out where it is made is found by way of it."""
+    shop = "export function lookup(word: string) { return word }\nexport const is_a_name = lookup('a')\n"
+    build_graph(tmp_path, {"shop.ts": f"{shop}export const run = {value}\nexport function use() {{ return run }}\n"})
+    start = "shop.ts:is_a_name:Constant" if value == "is_a_name" else "shop.ts:lookup:Function"
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        for store in (adapter, ServingGraph(adapter)):
+            assert {"run", "use"} <= {row["name"] for rows in _batch_bfs(store, start).values() for row in rows}
+        ways = _expand(adapter, {start}, False, ("CALLS", "REFERENCES", "READS"), {})
+        assert {source.split(":")[1]: info.from_a_name for source, _, info in ways}["run"] is False

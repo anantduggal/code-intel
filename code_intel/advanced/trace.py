@@ -32,8 +32,8 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
-from code_intel.constants import ASIDE_EDGES, IS_A_NAME, MAY_RUN
-from code_intel.db import LINKS, GraphStore, among
+from code_intel.constants import ASIDE_EDGES, MAY_RUN
+from code_intel.db import LINKS, ONLY_A_NAME, GraphStore, among
 from code_intel.dispatch import StoredFits, groups_through, may_run
 from code_intel.graph import Place, joined_places, places_at, sure_places
 from code_intel.mcp.formatting import format_places, qualified_name_of
@@ -176,7 +176,7 @@ def _expand(
         return []
     near, far = ("a", "b") if forward else ("b", "a")
     rows = adapter.query(
-        f"SELECT a.id, b.id, r.type, r.confidence, r.metadata, {far}.kind, a.kind = 'Constant' AND instr(a.metadata, '{IS_A_NAME}') > 0 FROM {LINKS} "
+        f"SELECT a.id, b.id, r.type, r.confidence, r.metadata, {far}.kind, {ONLY_A_NAME} FROM {LINKS} "
         f"WHERE {near}.id {among('ids')} AND r.type {among('types')}",
         {"ids": list(ids), "types": list(edge_types)},
     )

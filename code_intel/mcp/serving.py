@@ -14,8 +14,8 @@ import math
 from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, GIVES_OUT, IS_A_NAME
-from code_intel.db import GraphStore
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, GIVES_OUT
+from code_intel.db import ONLY_A_NAME, GraphStore
 from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
 from code_intel.graph import places_at
 from code_intel.mcp.given_out import Given, names_given_out
@@ -122,9 +122,7 @@ class ServingGraph:
             f"WHERE a.kind = 'Class' AND r.type = 'CALLS' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0"
         )
         self.constructs = {(a, b) for a, b in built}
-        self.only_names = {
-            i for (i,) in db.query(f"SELECT id FROM CodeNode WHERE kind = 'Constant' AND instr(metadata, '{IS_A_NAME}') > 0")
-        }
+        self.only_names = {i for (i,) in db.query(f"SELECT a.id FROM CodeNode a WHERE {ONLY_A_NAME}")}
         fits = (kinds == self.types.index("IMPLEMENTS")).nonzero()[0] if "IMPLEMENTS" in self.types else ()
         links = [(self.ids[starts[i]], self.ids[ends[i]], None if math.isnan(confidence[i]) else float(confidence[i])) for i in fits]
         methods = sorted({i for link in links for i in link[:2]})

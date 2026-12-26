@@ -21,8 +21,8 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, IS_A_NAME, MAY_RUN, RUNS, EdgeType, NodeKind
-from code_intel.db import LINKS, GraphStore, among
+from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, MAY_RUN, RUNS, EdgeType, NodeKind
+from code_intel.db import LINKS, ONLY_A_NAME, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
 from code_intel.mcp.formatting import format_places, format_symbol_ref, qualified_name_of, stable_key
@@ -355,7 +355,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
     rows = adapter.query(
         "SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, b.id, r.type, a.is_test, "
-        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0, a.kind = 'Constant' AND instr(a.metadata, '{IS_A_NAME}') > 0 "
+        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0, {ONLY_A_NAME} "
         f"FROM {LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
         {"target_ids": target_ids, "types": [*weights]},
     )
