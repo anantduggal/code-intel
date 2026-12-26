@@ -9,6 +9,7 @@ import itertools
 import json
 import re
 import shutil
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -347,6 +348,45 @@ def test_several_repositories_of_which_one_has_a_hidden_edit(shop, monkeypatch, 
     monkeypatch.chdir(tmp_path)
     sent = _texts([])(shop, monkeypatch)
     assert "MINE" not in sent and "api/shop/login.py" in sent and "lib/shop/login.py" in sent
+
+
+@pytest.mark.parametrize("built", ["of several repositories", "with a frontend"])
+def test_a_temp_folder_behind_a_link_is_no_other_folder(shop, monkeypatch, tmp_path, built):
+    """As a Mac's is: ``/var/folders``, where ``/var`` is a link."""
+    shop.write("web/page.ts", "export const page = 1\n")
+    if built == "of several repositories":
+        shop.write(".code-intel.toml", "".join(f'[[repos]]\nname = "{name}"\npath = "{name}"\n\n' for name in ("shop", "web")))
+    shop.commit("a page")
+    shop.write("shop/cart.py", CART.format(", key=None"))
+    shop.commit("the total takes a key again")
+    _hide(shop, FLAGS[0])
+    _run("build", *(["--frontend", "web"] if built == "with a frontend" else []))
+    real, link = tmp_path / "temp", tmp_path / "linked"
+    real.mkdir()
+    link.symlink_to(real)
+    reports = []
+    for temp in (real, link):
+        monkeypatch.setenv("TMPDIR", str(temp))
+        monkeypatch.setattr(tempfile, "tempdir", None)  # it is asked once and kept
+        _run("pr", "--base", "HEAD~1", "--no-checks", "--output", "report.md")
+        reports.append(re.sub(r"\d+ ms", "", (shop.path / "report.md").read_text()))
+    assert reports[0] == reports[1] and "total" in reports[1] and "MINE" not in reports[1]
+    assert list(real.iterdir()) == []
+
+
+def test_a_repository_that_would_be_read_as_it_stands_is_not_handed_on(shop, tmp_path):
+    """The settings spell its full path in another way, so the second folder's settings lead to it still."""
+    (tmp_path / "lib").mkdir()
+    lib = type(shop)(tmp_path / "lib")
+    lib.write("price.py", "def price():\n    return 1\n")
+    lib.commit("start")
+    spelled = f"{lib.path.parent}/\\u006cib"
+    shop.write(".code-intel.toml", f'[[repos]]\nname = "shop"\npath = "shop"\n\n[[repos]]\nname = "lib"\npath = "{spelled}"\n')
+    shop.commit("the other one")
+    _hide(shop, FLAGS[0])
+    _run("build")
+    done = CliRunner().invoke(cli.cli, ["pr", "--base", "HEAD~1", "--no-checks"])
+    assert done.exit_code == 1 and f"nothing is handed on: {lib.path.resolve()} would be read as it stands" in done.output
 
 
 def test_the_second_graph_leaves_out_what_the_stored_one_does(shop, monkeypatch):
