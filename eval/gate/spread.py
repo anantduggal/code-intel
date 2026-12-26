@@ -1,5 +1,6 @@
 """A version that is a little slower in every project: no project alone shows it, ten of them do. In the job of a project it keeps what its steps took, and
-after all of them it takes, for each language and each kind of work, the middle over the projects::
+after all of them it takes, for each language and each kind of work, the middle over the projects. Beside it stands what each command costs, in whole
+builds of the same project: a small change has to cost what is small::
 
     python3 spread.py --of shop base.json.gz new.json.gz --named NAMED.. > seconds.json
     python3 spread.py FOLDER                                every seconds.json below it; it ends with 1 where a middle is too high
@@ -16,15 +17,15 @@ from statistics import median
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from judge import OVER, QUESTIONS, Fault, Named, parts
+from judge import ONE, OVER, QUESTIONS, Fault, Named, parts
 
 #: Seconds of the processor from which on a step says something
 SOME = 3
 #: So many projects have to be there. Fewer move by chance as far as a real loss
 PROJECTS = 8
-#: How many times as long each kind of work may take. Languages that a group did not touch moved by chance up to 1.04, and an update up to 1.06; the
-#: group that made TypeScript slower took 1.06 to 1.07 for builds and reviews and 1.18 for an update, in both of two trials
-LIMITS = {"build": 1.05, "review": 1.05, "questions": 1.05, "update": 1.1}
+#: How many times as long each kind of work may take. The present version beside itself, 31 projects in three trials: a middle of eleven of them is over
+#: the limit in 1 to 4 of 100 draws. Of updates those of TypeScript move most, a single one by up to 1.36, and pass 1.1 in 16 of 100 draws
+LIMITS = {"build": 1.05, "review": 1.05, "questions": 1.05, "update": 1.18}
 
 
 def kind(step: str) -> str | None:
@@ -45,6 +46,41 @@ def of(project: str, base: dict[str, Any], new: dict[str, Any]) -> dict[str, flo
         if (what := kind(step)) and before["end"] == after.get("end") == "ok" and before["cpu"] >= SOME:
             times[what].append(after["cpu"] / before["cpu"])
     return {what: median(each) for what, each in times.items()}
+
+
+#: What a command costs, by its step. "base there": the graph of the commit before is kept, and that of the commit itself is not
+COSTS = {
+    "update, 1 commit": lambda step: step == f"{ONE}: update",
+    "update, 20": lambda step: step == "the last 20 commits: update",
+    "diff-impact": lambda step: step.endswith(": diff-impact"),
+    "review, base there": lambda step: step == f"{ONE}: review",
+    "review, nothing there": lambda step: step.endswith(": review") and not step.startswith(ONE),
+    "pr, base there": lambda step: step == f"{ONE}: pr",
+    "pr, nothing there": lambda step: step.endswith(": pr") and not step.startswith(ONE),
+}
+
+
+def in_builds(side: dict[str, Any]) -> dict[str, float]:
+    """What each command costs in one project, its middle, where the middle of the whole builds is 1."""
+    ran = {step: how["cpu"] for step, how in side["ran"].items() if how["end"] == "ok"}
+    builds = [cpu for step, cpu in ran.items() if kind(step) == "build"]
+    out = {}
+    for word, is_it in COSTS.items():
+        if builds and (took := [cpu for step, cpu in ran.items() if is_it(step)]):
+            out[word] = median(took) / median(builds)
+    return out
+
+
+def costs(records: list[dict[str, Any]]) -> list[str]:
+    """The table: a row for each language and side, the middle over its projects."""
+    rows = ["what it costs, a whole build of the same project = 1 | " + " | ".join(COSTS)]
+    for language in sorted({record["language"] for record in records}):
+        for nth, side in enumerate(("present", "new")):
+            sides = [record["builds"][nth] for record in records if record["language"] == language and record.get("builds")]
+            if sides:
+                each = [[one[word] for one in sides if word in one] for word in COSTS]
+                rows.append(f"{language}, {side} ({len(sides)}) | " + " | ".join(f"{median(some):.2f}" if some else "-" for some in each))
+    return rows
 
 
 def judged(records: list[dict[str, Any]]) -> tuple[list[Fault], list[str]]:
@@ -76,9 +112,8 @@ def main(asked: list[str]) -> int:
         )
         lines = [line for path in asked[5:] for line in Path(path).read_text().splitlines() if line.startswith(f"{language} |")]
         is_real = len(base) == len(new) == 1 and ": " not in project  # what is made is small, and each of its kinds slow in its own way
-        print(
-            json.dumps({"language": language, "project": project, "took": of(project, base[0], new[0]) if is_real else {}, "named": lines})
-        )
+        took, builds = (of(project, base[0], new[0]), [in_builds(base[0]), in_builds(new[0])]) if is_real else ({}, [])
+        print(json.dumps({"language": language, "project": project, "took": took, "builds": builds, "named": lines}))
         return 0
     trials: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for path in sorted(Path(asked[0]).glob("*/seconds.json")):
@@ -92,7 +127,7 @@ def main(asked: list[str]) -> int:
         faults, said = judged(records)
         print(
             f"== {shown}: {len(faults)} against it",
-            *(f"   {line}" for line in said),
+            *(f"   {line}" for line in [*said, *costs(records)]),
             *(f"-- slower: {f.where} | {f.said}" for f in faults),
             sep="\n",
         )

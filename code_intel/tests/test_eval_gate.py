@@ -43,7 +43,10 @@ SIDE: dict[str, Any] = {
         "nodes": {PAY: ["Function", 4, 8, "b", None], PRICE: ["Function", 1, 2, "c", "alive"]},
         "nowhere": [],
     },
-    "updates": {"20 commits": {"mode": "incremental", "gone": ["old fault"], "new": [], "says something else": [], "symbols": []}},
+    "updates": {
+        "20 commits": {"mode": "incremental", "gone": ["old fault"], "new": [], "says something else": [], "symbols": []},
+        judge.ONE: {"mode": "incremental", "gone": [], "new": [], "says something else": [], "symbols": []},
+    },
     "answers": {
         "one: diff-impact": {"tiers": {"will_break": [ROW], "uses_it": []}, "elapsed_ms": 7, **MORE},
         "the whole project": {
@@ -102,6 +105,11 @@ STOPPED: dict[str, tuple[Callable[[dict[str, Any]], object], set[tuple[str, str]
         {("update", "20 commits, new"), ("update", "20 commits, new")},
     ),
     "an update that was a build": (lambda new: new["updates"]["20 commits"].update(mode="full"), {("update", "20 commits")}),
+    "an update over one commit that is a build now": (lambda new: new["updates"][judge.ONE].update(mode="full"), {("update", judge.ONE)}),
+    "an update over one commit that is not what a build is": (
+        lambda new: new["updates"][judge.ONE].update(gone=[CALL]),
+        {("update", f"{judge.ONE}, gone")},
+    ),
     "a milder tier": (
         lambda new: new["answers"]["one: diff-impact"].update(tiers={"will_break": [], "uses_it": [ROW]}),
         {("tier", f"one: diff-impact: {PAY}")},
@@ -575,6 +583,59 @@ def test_the_slowest_question_is_told_and_nothing_leaves_without_a_word(
     assert (tmp_path / "all").read_text().count(
         "only told"
     ) == 42  # the forty questions, the middle of them, and the build that was slow once
+
+
+def test_one_commit_that_needs_a_whole_build_on_both_sides_is_no_fault() -> None:
+    both = copy.deepcopy(SIDE)
+    both["updates"][judge.ONE] = {"mode": "full"}
+    assert judge.judged(both, copy.deepcopy(both))[0] == []
+
+
+def test_a_review_and_a_pr_of_one_commit_find_the_graph_of_the_one_before_and_no_other(
+    git_repo: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each keeps the graphs of both sides: the next one would find its answer ready, and look as if it cost nothing."""
+    made = git_repo("shop")
+    made.write("shop.py", "price = 1\n")
+    before = made.commit("one")
+    made.write("shop.py", "price = 2\n")
+    after = made.commit("two")
+    one = side.Side({"name": "shop", "language": "python", "sha": after}, tmp_path, {}, None, tmp_path)
+    one.repo = made.path
+    seen = []
+
+    def run(name: str, *args: str, tree: Path | None = None) -> str:
+        repo = Path(args[args.index("--repo") + 1])
+        state, now = repo / ".code-intel", one.git("rev-parse", "HEAD", at=repo).strip()
+        if "build" in args:
+            Path(args[args.index("--db") + 1]).parent.mkdir()
+        seen.append((name, now, sorted(path.name for path in state.iterdir())))
+        (state / f"by {args[2]}").touch()
+        return "{}"
+
+    monkeypatch.setattr(one, "run", run)
+    out: dict[str, Any] = {"updates": {}, "answers": {}, "texts": {}}
+    one.small(out, after, None)
+    steps = {f"{judge.ONE}: build": (before, []), f"{judge.ONE}: review": (after, ["by build"]), f"{judge.ONE}: pr": (after, ["by build"])}
+    assert seen == [(name, *how) for name, how in steps.items()] and list(out["answers"]) == list(steps)[1:]
+
+
+def test_what_a_command_costs_is_told_in_whole_builds() -> None:
+    steps = {"build": 10.0, "a, one of the last: build": 14.0, "a, one of the last: pr": 24.0, f"{judge.ONE}: before": 12.0}
+    steps |= {
+        f"{judge.ONE}: update": 6.0,
+        f"{judge.ONE}: review": 3.0,
+        f"{judge.ONE}: pr": 4.2,
+    }
+    record = {"ran": {step: {"end": "ok", "cpu": cpu} for step, cpu in steps.items()}}
+    quick = copy.deepcopy(record)
+    quick["ran"][f"{judge.ONE}: update"]["cpu"] = 1.2
+    quick["ran"][f"{judge.ONE}: pr"]["end"] = "crash"
+    builds = [spread.in_builds(record), spread.in_builds(quick)]
+    assert spread.costs([{"language": "go", "builds": builds}, {"language": "go", "builds": []}])[1:] == [
+        "go, present (1) | 0.50 | - | - | 0.25 | - | 0.35 | 2.00",
+        "go, new (1) | 0.10 | - | - | 0.25 | - | - | 2.00",
+    ]
 
 
 def test_both_programs_have_the_same_words() -> None:

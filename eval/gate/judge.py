@@ -44,6 +44,8 @@ SAID_TO_BREAK = TIERS[:2]
 #: The update that only the new side makes, see :mod:`side`
 OVER = "over the graph of the present version"
 NONE = "the present version makes no graph"
+#: The update over one ordinary commit, and the review of it
+ONE = "one commit"
 #: What stands there is told to be wrong
 SAYS_IT_FAILS = ("findings", "removed", "dead_code", "removed, referenced_by", "confirmed", "unreachable")
 NOT_RUN = "it did not run on the new side"
@@ -349,6 +351,10 @@ def updates(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator
         was, now = base["updates"].get(name, {}), new["updates"].get(name)
         if name == OVER and now is not None and now["mode"] == NONE:
             notes.many["left out, as the present version makes no graph: its update"] += 1
+            continue
+        if name == ONE and now is not None and now["mode"] == "full":  # one commit can change what a whole build is needed for
+            if was.get("mode") == "incremental":
+                yield Fault("update", name, "it was no update but a build: full")
             continue
         if now is None or "gone" not in now:
             yield Fault("ended", f"update, {name}", "nothing to compare")

@@ -15,6 +15,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -36,6 +37,8 @@ LIMIT, LEAST, TIMES = 1500, 60, 10
 OF_WHAT_IS_MADE = 120
 #: The update that only the new side makes
 OVER = "over the graph of the present version"
+#: What one ordinary commit costs who has the graph of the commit before it: an update, a review, a ``pr``
+ONE = judge.ONE
 #: Its mode where the present version makes no graph that could be updated
 NONE = "the present version makes no graph"
 #: An update that crashes is caught, and a whole build made in its place, which ends well
@@ -225,14 +228,16 @@ class Side:
                 out[place] = of[file][int(line) - 1].strip()[: judge.A_TEXT]
         return out
 
-    def update(self, name: str, old: str, whole: dict[str, Any], tree: Path | None = None, *, is_tried: bool = False) -> dict[str, Any]:
-        """An update from a commit to the pinned one beside the *whole* build of that: what differs. The graph that is updated is of this version, and
-        with *tree* of that one. *is_tried*: where it is no update but a build, that is all."""
+    def update(
+        self, name: str, old: str, whole: dict[str, Any], tree: Path | None = None, *, to: str | None = None, is_tried: bool = False
+    ) -> dict[str, Any]:
+        """An update from a commit to the pinned one, or to that one, beside the *whole* build of it: what differs. The graph that is updated is of
+        this version, and with *tree* of that one. *is_tried*: where it is no update but a build, that is all."""
         repo = self.checkout(name, old)
         if self.build(f"{name}: before", repo, name, tree=tree) is None and tree is not None:
             del self.ran[f"{name}: before"]  # the other version could not build it, and that is told on its own side
             return {"mode": NONE}
-        self.git("checkout", "-q", "-f", "--detach", self.project["sha"], at=repo)
+        self.git("checkout", "-q", "-f", "--detach", to or self.project["sha"], at=repo)
         mode = self.build(f"{name}: update", repo, name, "--incremental")
         if mode == "full" and is_tried:
             return {"mode": mode}
@@ -280,11 +285,37 @@ class Side:
         if nth == 0:  # it builds both sides of the commit itself, and asks no model
             asked.append(("review", [spec, "--no-model", "--no-cache", "--no-description"], ["--format", "json"]))
         for command, args, as_json in asked:
-            said = out["answers"][f"{name}: {command}"] = self.json(f"{name}: {command}", repo, command, *args, *as_json)
-            named = {what for _, what in judge.Told(said or {}).named}
-            out["texts"].update({f"{commit[:12]}:{place}": text for place, text in self.texts(repo, named).items()})
+            self.said(out, f"{name}: {command}", repo, commit, command, *args, *as_json)
             if nth == 0:  # other code writes the text
                 self.cli(f"{name}: {command}, for a person", repo, command, *args)
+        if nth == 0 and not self.project.get("made"):
+            self.small(out, commit, out["graph"] if graph == "whole" else self.read(f"{name}: read", repo, graph, "graph"))
+
+    def said(self, out: dict[str, Any], name: str, repo: Path, commit: str, *args: str) -> None:
+        """What a command answers about a commit, and the lines that it names."""
+        answer = out["answers"][name] = self.json(name, repo, *args)
+        named = {what for _, what in judge.Told(answer or {}).named}
+        out["texts"].update({f"{commit[:12]}:{place}": text for place, text in self.texts(repo, named).items()})
+
+    def small(self, out: dict[str, Any], commit: str, whole: dict[str, Any] | None) -> None:
+        """One commit for who has built the one before it: an update, and a review and a ``pr`` that find that graph where a build puts it. They keep
+        their own graphs beside it, so each of the two begins with what lay there before, in a checkout that nothing else works in."""
+        if whole is not None:
+            out["updates"][ONE] = self.update(ONE, f"{commit}^", whole, to=commit, is_tried=True)
+        repo = self.checkout(f"{ONE}, reviewed", f"{commit}^")
+        state, kept = repo / ".code-intel", self.work / "kept-state"
+        db = ("--db", str(state / "graph.db"))  # said, for a command looks for it below the folder that it is started in
+        if self.cli(f"{ONE}: build", repo, "build", *db) is None:
+            return
+        self.git("checkout", "-q", "-f", "--detach", commit, at=repo)
+        shutil.copytree(state, kept, symlinks=True)
+        for command, args in (
+            ("review", [f"{commit}^..{commit}", "--no-model", "--no-description", "--format", "json"]),
+            ("pr", ["--base", f"{commit}^", "--head", commit, *db, "--json"]),
+        ):
+            shutil.rmtree(state)
+            shutil.copytree(kept, state, symlinks=True)
+            self.said(out, f"{ONE}: {command}", repo, commit, command, *args)
 
     def commits(self) -> list[tuple[str, str]]:
         """The commits that are asked about, each with its name: those that are named, and the last ordinary ones before the pinned one."""
