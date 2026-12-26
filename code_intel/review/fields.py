@@ -30,7 +30,7 @@ from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.review.async_contracts import _bindings, _qualified, _scope
 from code_intel.review.checks import _COMMON_NAMES, Context, Index, is_test_path, qual_of
 from code_intel.review.libraries import own_names
-from code_intel.review.model import Evidence, Finding
+from code_intel.review.model import IN_A_REPORT, Evidence, Finding
 from code_intel.review.py_names import Module, Place
 from code_intel.review.snapshot import Snapshot
 from pipeline.module_roots import ANY_NAME, repo_tops
@@ -676,7 +676,8 @@ def _finding(ctx: Context, changes: list[tuple[FieldChange, list[Read]]]) -> Fin
         line=line,
         side=side,
         symbol=first.model.id,
-        evidence=[_evidence(ctx, c, r) for c, r in sites],
+        evidence=[_evidence(ctx, c, r) for c, r in sites[:IN_A_REPORT]],
+        more=[_evidence(ctx, c, r) for c, r in sites[IN_A_REPORT:]],
         facts=_facts(changes),
         suggestion=suggestion,
     )

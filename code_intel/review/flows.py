@@ -50,7 +50,7 @@ from code_intel.review.graph_tools import ROOM, Clock, GraphTools
 from code_intel.review.issues import SAME_PLACE, Issue, as_one, as_said
 from code_intel.review.linemap import git_diff, parse_unified
 from code_intel.review.llm import NOT_REPORTED, _answer_object, diff_text, in_parts, unread_in
-from code_intel.review.model import Report
+from code_intel.review.model import IN_A_REPORT, Report
 from code_intel.review.price import Reply, Use, counted
 from code_intel.review.resident import index_for
 from code_intel.review.scratch import scratch_folder, stop_waits
@@ -532,9 +532,13 @@ class _Around:
             self._of[side, path] = [n for n in nodes if n.file_path == path and n.kind in _STANDS_IN]
         return self._of[side, path]
 
-    def name(self, path: str, line: int | None, side: str = "") -> str:
+    def name(self, path: str, line: int | None, side: str = "", last: int = 0) -> str:
         """*side*: "LEFT" for the old file, "RIGHT" for the new one; "" where only the number is known, which can be of both."""
-        return self._where.name({"path": path, "line": line, "side": side}, partial(self._nodes, "LEFT"), partial(self._nodes, ""))
+
+        def holds_all(side: str, path: str) -> list[Node]:
+            return [n for n in self._nodes(side, path) if (n.end_line or 0) >= last]
+
+        return self._where.name({"path": path, "line": line, "side": side}, partial(holds_all, "LEFT"), partial(holds_all, ""))
 
     def fill(self, issues: Iterable[Issue]) -> None:
         """Say it of each issue. The reader's own word counts where the graph is not sure, and only when it stands in that file: it can be "module".
@@ -578,7 +582,8 @@ class _Around:
 
         def place(found: re.Match[str]) -> str:
             path, start = self._path_before(text[max(found.start() - self._LONGEST, 0) : found.start()])
-            name = self.name(path, int(found["line"]), "LEFT" if found["old"] else "") if path else ""
+            lines = [int(n) for n in re.findall(r"\d+", found[0])]
+            name = self.name(path, min(lines), "LEFT" if found["old"] else "", max(lines)) if path else ""
             begins, room = found.start() - start, len(name) + 12  # what a reader sees as one with the place
             said = name and _names_it(name, text[max(begins - room, 0) : begins], text[found.end() : found.end() + room])
             return found[0] if not name or said else f"{found[0]} in {name}"
@@ -1243,6 +1248,8 @@ def _joined(
     if report is not None and report.context is not None:
         _Around(report.context, report.change).fill([*points, *sure, *(second.issues if second is not None else ())])
     out.leads = _checked(None, [_lead(issue) for issue in sure], None, sure)
+    # the model was shown every place; whoever reads the review gets as many of them as of a finding
+    sure = [replace(issue, evidence=issue.evidence[:IN_A_REPORT]) for issue in sure]
     if second is not None and report is not None and repo is not None and (ctx := report.context) is not None:
         changed, said = (
             {path for f in parse_unified(report.change).files for path in (f.new_path, f.old_path) if path},

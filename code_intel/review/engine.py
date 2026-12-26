@@ -125,6 +125,8 @@ def _merge(findings: list[Finding]) -> list[Finding]:
             g = by_key[key]
             seen = {(e.path, e.line) for e in g.evidence}
             g.evidence.extend(e for e in f.evidence if (e.path, e.line) not in seen)
+            seen = {(e.path, e.line) for e in g.evidence}
+            g.more = list({at: e for e in (*f.more, *g.more) if (at := (e.path, e.line)) not in seen}.values())
             g.confidence = max(g.confidence, f.confidence)
             if _SEV_RANK[f.severity] > _SEV_RANK[g.severity]:
                 g.severity = f.severity

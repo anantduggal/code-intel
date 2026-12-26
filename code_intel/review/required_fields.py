@@ -40,7 +40,7 @@ from code_intel.review.fields import (
     _Side,
     _type_of,
 )
-from code_intel.review.model import Evidence, Finding
+from code_intel.review.model import IN_A_REPORT, Evidence, Finding
 
 # The kinds whose constructor takes the fields as parameters, and whether only by keyword. A TypedDict is a dict at
 # run time, so a missing key fails no call; an Enum is not constructed with its members.
@@ -308,7 +308,8 @@ def _finding(ctx: Context, change: RequiredChange, sites: list[Site]) -> Finding
         line=first.line,
         side="RIGHT",
         symbol=change.model.id,
-        evidence=[_evidence(ctx, s) for s in sites],
+        evidence=[_evidence(ctx, s) for s in sites[:IN_A_REPORT]],
+        more=[_evidence(ctx, s) for s in sites[IN_A_REPORT:]],
         facts=_facts(change, sites),
         suggestion="Pass the new field at each of these calls, or give it a default.",
     )

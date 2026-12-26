@@ -27,11 +27,10 @@ def certain(ctx: Context) -> list[Issue]:
 
 
 def _without_doubt(f: Finding) -> Finding | None:
-    """A finding with the lines alone that the graph is sure of. The others are errors as well, and somebody has to look at them."""
-    doubtful = f.facts.get("doubtful", ())
-    if not doubtful:
-        return f
-    left = [e for e in f.evidence if f"{e.path}:{e.line}" not in doubtful]
-    sites = f.facts.get("sites", len(f.evidence))
-    title = f.title.replace(f"{sites} reference(s)", f"{sites - len(doubtful)} reference(s)")
-    return replace(f, evidence=left, title=title) if left else None
+    """A finding with every place, and with the lines alone that the graph is sure of. The others are errors as well, and somebody has to look at them."""
+    if not f.doubtful:
+        return replace(f, evidence=f.places, more=[])
+    left = [e for e in f.places if f"{e.path}:{e.line}" not in f.doubtful]
+    sites = f.facts.get("sites", len(f.places))
+    title = f.title.replace(f"{sites} reference(s)", f"{sites - len(f.doubtful)} reference(s)")
+    return replace(f, evidence=left, more=[], title=title) if left else None

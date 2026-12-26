@@ -4,7 +4,10 @@ its proof and the code behind it, ranked and fitted to a token budget, in one mo
 from __future__ import annotations
 
 from code_intel.review import review_context
-from code_intel.review.engine import review
+from code_intel.review.certain import certain
+from code_intel.review.engine import _merge, review
+from code_intel.review.issues import from_graph
+from code_intel.review.model import Evidence, Finding
 
 CART = "def total(items):\n    return sum(items)\n"
 CART_HEAD = "def total(items):\n    if not items:\n        return None\n    return sum(items)\n"
@@ -50,6 +53,43 @@ def test_what_does_not_fit_the_budget_is_counted_and_a_flag_pages_its_context(gi
     first = review_context.build(report)["flags"][0]
     paged = review_context.build(report, flag=first["id"], page=1)["flags"]
     assert [f["id"] for f in paged] == [first["id"]] and paged[0]["context"] == first["context"][: review_context.PAGE]
+
+
+def test_a_name_that_is_gone_and_used_hundreds_of_times_is_told_with_its_first_places(git_repo):
+    """With every place as its proof the flag alone was longer than the whole answer may be, and nobody was told of it. The review looks at each."""
+    repo, uses = git_repo("shop"), 400
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", CART + "\n\ndef weight(items):\n    return 1\n")
+    repo.write(
+        "shop/api.py",
+        "from shop.cart import total\n" + "".join(f"\n\ndef checkout_{n}(items):\n    return total(items) + {n}\n" for n in range(uses)),
+    )
+    for n in range(25):
+        repo.write(f"shop/page_{n}.py", "from shop.cart import total\n")
+    repo.commit("cart")
+    repo.write("shop/cart.py", "def weight(items):\n    return 1\n")
+    repo.commit("nobody adds up")
+    report = review(repo.path, "HEAD~1..HEAD")
+    for everything in (False, True):
+        out = review_context.build(report, every=everything)
+        [flag] = [f for f in out["flags"] if f["rule"] == "removed-still-referenced"]
+        assert len(flag["proof"]) == 20 and out["omitted"]["flags"] == 0 and f"{uses + 26} reference(s)" in flag["title"]
+    [told] = [f for f in report.to_dict()["findings"] if f["rule"] == "removed-still-referenced"]
+    assert len(told["evidence"]) == 20 and not {"more", "doubtful"} & {*told, *told["facts"]}
+    [issue] = [issue for issue in from_graph(report, with_model=False)[0] if issue.symbol == "total"]
+    assert len(issue.fix_at) <= 20  # without a model each import is an issue of its own
+    [sure] = certain(report.context)
+    pages = {(f"shop/page_{n}.py", 1) for n in range(25)}
+    assert {(c.path, c.line) for c in sure.evidence} == {("shop/api.py", 1), *(("shop/api.py", 5 + 4 * n) for n in range(uses))} | pages
+
+
+def test_two_findings_of_one_name_have_each_place_once():
+    def of(first, more):
+        rows = ([Evidence("a.py", n, "") for n in some] for some in (first, more))
+        return Finding("broken-call", "error", 0.9, "t", "m", "a.py", 1, symbol="a", evidence=next(rows), more=next(rows))
+
+    [one] = _merge([of([1, 2], [3, 4]), of([2, 3], [4, 5])])
+    assert ([e.line for e in one.evidence], sorted(e.line or 0 for e in one.more)) == ([1, 2, 3], [4, 5])
 
 
 def test_the_cli_prints_the_review_context_as_json_or_markdown(git_repo):

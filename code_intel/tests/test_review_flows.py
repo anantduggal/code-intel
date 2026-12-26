@@ -465,6 +465,49 @@ def _one_after_the_other(*answers: str):
     return ask, asked
 
 
+def test_the_model_looks_at_every_place_and_the_review_shows_the_first_ones(git_repo, monkeypatch, capsys):
+    """An issue with hundreds of places is longer than a comment on GitHub may be; its sentence says how many there are."""
+    repo = git_repo("shop")
+    repo.write("cart.py", "def total():\n    return 1\n\n\ndef stay():\n    return 2\n")
+    repo.write("pay.py", "from cart import total\n" + "".join(f"\n\ndef pay_{n}():\n    return total()\n" for n in range(30)))
+    repo.commit("before")
+    repo.write("cart.py", "def stay():\n    return 2\n")
+    repo.commit("after")
+    lead = {"n": 1, "holds": True, "at": "pay.py:5", "code": "return total()", "why": "It is gone."}
+    ask, seen = _model(json.dumps({"leads": [lead], "issues": []}))
+    said = _run(repo, monkeypatch, capsys, ask)
+    [issue], [asked] = said["certain"], _leads_of(seen["prompt"])
+    assert "31 reference(s)" in issue["what"] and len(issue["evidence"]) == 20
+    assert len(said["leads"][0]["places"]) == 31 and "pay.py:1" in asked
+
+
+def test_lines_from_one_to_another_have_the_name_of_what_holds_them_all(git_repo):
+    """The name of the first line's function stood behind a range that went on into the next one: a wrong place, on the user's screen."""
+    repo = git_repo("shop")
+    desk = (
+        "class Desk:\n    def open(self):\n        a = 1\n        return a\n\n    def close(self):\n        b = 2\n        return b\n\n\n"
+    )
+    repo.write("desk.py", f"{desk}def alone():\n    return 1\n")
+    repo.commit("before")
+    repo.write("other.py", "x = 1\n")
+    repo.commit("after")
+    stands = {
+        "3": "Desk.open",
+        "3-4": "Desk.open",
+        "2–4": "Desk.open",
+        "3-7": "Desk",
+        "3,7": "Desk",
+        "7,3": "Desk",
+        "8-12": "",
+        "3/12": "",
+        "12": "alone",
+    }
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        around = flows._Around(report.context, change)
+        said = {lines: around.said(f"It breaks (desk.py:{lines}).") for lines in stands}
+    assert said == {lines: f"It breaks (desk.py:{lines}{f' in {name}' if name else ''})." for lines, name in stands.items()}
+
+
 def test_a_lead_without_an_answer_comes_back_until_an_issue_says_what_goes_wrong(unfit, monkeypatch, capsys):
     """First without a word, then with half of one: neither the sentence nor the grade of an issue is the program's."""
     repo, _report = unfit

@@ -30,7 +30,7 @@ from code_intel.review.go_breaks import removed_from_go
 from code_intel.review.go_uses import lost_to, new_signature, refused, type_stays
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
-from code_intel.review.model import ChangedSymbol, Evidence, Finding
+from code_intel.review.model import IN_A_REPORT, ChangedSymbol, Evidence, Finding
 from code_intel.review.python_sites import Sources
 from code_intel.review.signatures import (
     SIGNATURE_KEEPING_DECORATORS,
@@ -1376,11 +1376,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         if value is not None:
             of_a_value = _value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed, may_be)
-            findings.extend(replace(f, facts={**f.facts, "doubtful": doubtful}) if doubtful else f for f in of_a_value)
+            findings.extend(replace(f, doubtful=doubtful) for f in of_a_value)
             continue
         conf = max(site_conf) if site_conf else 0.55 if sites else 0.5
         can = f"{len(may_be)} line(s) may still use `{bn.name}`"
-        where_it_can = [f"{s.path}:{s.line}" for s in may_be]
+        where_it_can = [f"{s.path}:{s.line}" for s in may_be[:IN_A_REPORT]]
         outside = [s for s in sites if not ctx.changed_file(s.path)]
         what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
         if lost_where and "" not in lost_where:
@@ -1400,16 +1400,16 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                      + ". They will fail at import or call time." + (f" {can}: {', '.join(where_it_can[:5])}." if may_be else "")
                      if sites else f"{can}: the code does not say what object it is read from there."),
             path=anchor_path, line=anchor_line, side=side, symbol=sid,
-            evidence=sites or may_be,
+            evidence=(sites or may_be)[:IN_A_REPORT], more=(sites or may_be)[IN_A_REPORT:], doubtful=doubtful,
             facts={"callers": ctx.bix.fan_in(sid), "sites": len(sites), "sites_outside_diff": len(outside),
-                   "change": what, **({"may_be": where_it_can} if may_be else {}), **({"doubtful": doubtful} if doubtful else {}), **({"new_symbol": new_id} if new_id else {})},
+                   "change": what, **({"may_be": where_it_can} if may_be else {}), **({"new_symbol": new_id} if new_id else {})},
             suggestion=(f"Update the remaining references to `{new_name}`, or keep `{bn.name} = {new_name}` as an alias."
                         if sid in ctx.renamed else
                         f"Update the remaining references, or keep `{bn.name}` (a deprecated alias) until they move."),
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
-    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.evidence}
+    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
     lines = {(path, line) for _, path, line in told if line is not None}
     stays = {*ctx.moved, *ctx.renamed}
     files = {ctx.bix.symbols[f.symbol].file_path for f in findings if f.rule == "removed-still-referenced" and f.symbol
@@ -1460,7 +1460,8 @@ def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Findi
         line=gone.start_line,
         side="LEFT",
         symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
-        evidence=sites,
+        evidence=sites[:IN_A_REPORT],
+        more=sites[IN_A_REPORT:],
         facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
         suggestion=f"{'Call it another way' if in_vain else 'Import it by its name'}, or keep the function as the `export default` of {gone.file_path}."
         if default
@@ -1872,7 +1873,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
                      + (f" Before this change such calls reached {', '.join(f'`{b}`' for b in sorted(reached_before[tid]))}."
                         if reached_before[tid] and not changed_sig else "")),
             path=path, line=line, side="RIGHT", symbol=tid,
-            evidence=bad,
+            evidence=bad[:IN_A_REPORT], more=bad[IN_A_REPORT:],
             facts={"callers": ix.fan_in(tid), "broken_sites": len(bad), "sites_outside_diff": len(outside),
                    "signature": sig.render(), "signature_changed": changed_sig},
             suggestion=("Update the call sites listed, or give the new parameter a default so existing calls keep "
@@ -1909,7 +1910,7 @@ def check_go_calls(ctx: Context) -> list[Finding]:
             title=f"{len(places)} call(s) of `{qual_of(sid)}` no longer match its signature",
             message=(f"`{qual_of(sid)}` is `{change.written[1]}` (was `{change.written[0]}`); Go refuses {len(places)} call(s)"
                      + (f", {outside} in files this change does not touch." if outside else ".")),
-            path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=sites,
+            path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=sites[:IN_A_REPORT], more=sites[IN_A_REPORT:],
             facts={"callers": ctx.hix.fan_in(sid), "broken_sites": len(places), "sites_outside_diff": outside, "signature": change.written[1],
                    "signature_changed": True},
             suggestion="Update the calls listed, or keep the old function beside one with a new name.",

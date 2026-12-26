@@ -72,6 +72,9 @@ class Evidence:
     in_diff: bool = False
 
 
+IN_A_REPORT = 20  # places of one finding: more fill what an agent or a page can take, and the title says how many there are
+
+
 @dataclass
 class Finding:
     rule: str
@@ -89,11 +92,18 @@ class Finding:
     tests: list[str] = field(default_factory=list)  # test ids that reach the symbol (run these)
     tags: list[str] = field(default_factory=list)
     source: str = "graph"  # graph | llm
+    more: list[Evidence] = field(default_factory=list)  # the places behind the first :data:`IN_A_REPORT`, for :mod:`code_intel.review.certain`; no report has them
+    doubtful: list[str] = field(default_factory=list)  # "path:line" of those that are errors, and yet not certain; the same
 
     @property
     def id(self) -> str:
         key = f"{self.rule}|{self.symbol or self.path}|{self.title if not self.symbol else ''}"
         return hashlib.sha1(key.encode()).hexdigest()[:12]
+
+    @property
+    def places(self) -> list[Evidence]:
+        """Every one that was found."""
+        return [*self.evidence, *self.more]
 
     @property
     def score(self) -> float:
@@ -102,6 +112,7 @@ class Finding:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        del d["more"], d["doubtful"]
         d["id"] = self.id
         d["confidence"] = round(self.confidence, 2)
         return d
