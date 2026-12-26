@@ -1,0 +1,1 @@
+In Rust a call or a field on a value whose type is of another crate, `web::Data<App>`, `Lazy<App>`, is a possible use (0.6) of what its type argument has, where the number of arguments fits. `Lazy<App, fn() -> App>` has two arguments, not five.

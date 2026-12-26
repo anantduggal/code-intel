@@ -506,6 +506,19 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An update follows a module that is loaded behind a comment.** `export const load = () => import(/* webpackChunkName: "till" */ "./shop")` in one
+  file, `(await load()).open()` in another: when `open` was taken out of `shop.ts` and came back, or was new there, an update of the graph did not link
+  the call again; a whole build did. The same held for `require` and for a comment on a line of its own.
+- **Go: a program's own packages are no public API.** A review of a change to `gh` or `golangci-lint` warned of each exported name that changed, as if others imported it. A
+  module that has a program and nowhere offers itself as a library promises only the packages that its texts or examples show by their import path, as `ollama/api`. A
+  library that also ships a command is told of as before.
+- Review keeps errors on remaining calls of methods replaced by plain literals when the target is still known. It lists uses of other replacements at the field.
+- **Rust: who uses a value that stands in another crate's wrapper.** With `context: web::Data<App>`, `State<App>` or a static `Lazy<App>`, what is
+  called on it had no link, so `callers` could say "0 callers" of a method that every handler uses. Such a call, a field of the value and what goes on
+  from there are named now, as possible (0.6): nobody reads the other crate, and it can have a method of that name itself.
+- `impact` and `callers` answer for a workspace with same-named imports in more than one repository.
+- **Python: an object of a class that is written inside a function is as sure as any other.** Where that class, or one above it, has a `__call__` with a decorator of the project, `each = Inner()` and then `each.go()` was
+  only possible in `callers` and `impact`.
 - **Go: `diff-impact` no longer says "will break" of two places that go on compiling when an interface gets a method.** `append(all, more...)` hands over a list, and none of its
   elements, also where the list has a type with a name (`type shelf []Store`). And a type that embeds the interface has its methods without export, whatever field or method
   of that name it has itself, as `tracer` in opentelemetry-go: names without export of two packages are two names.
@@ -1995,6 +2008,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` works less where its answer reaches many routes or events.** Such a function has no name, so the lines that ask for it are looked for by its
+  text, `/orders`. The word to look for was worked out again at each place in the project that has it; now once for each text. The answers are the same.
 - For contributors: a pull request may write in the short version of `CHANGELOG.md`, the part above "Unreleased", beside
   its own entry. The check refused every edit of that file. The full list below is still written by the release script
   alone.

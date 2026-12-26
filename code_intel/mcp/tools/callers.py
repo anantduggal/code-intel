@@ -337,7 +337,7 @@ def _place_imports(others: list[Rows], text: _InText) -> None:
     for rows in others:
         for row in rows:
             if row["via"] == "IMPORTS" and not row["places"]:
-                row["places"] = [[line] for line in text.imports.get(row["file_path"], ())]
+                row["places"] = [[line] for line in sorted(text.imports.get(row["file_path"], ()))]
 
 
 def _take_moved(running: list[Rows], others: list[Rows], text: _InText, code: Mapping[str, list[str]], source: Source) -> list[Place]:
@@ -436,7 +436,7 @@ class _InText:
 
     name: str = ""  # its own; "" where it has none that can be searched for
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives it there
-    imports: dict[str, list[int]] = field(default_factory=dict)  # by file, the lines that import a symbol of this name
+    imports: dict[str, set[int]] = field(default_factory=dict)  # import locations from all scans, for rows without a graph location
     code: dict[Place, tuple[str, str]] = field(default_factory=dict)  # a use as code: the function around it, and the line
     other: dict[Place, str] = field(default_factory=dict)  # a link says that this is another symbol of the name: which
     no_use: dict[Place, str] = field(default_factory=dict)  # what else such a line is
@@ -482,6 +482,7 @@ class _InText:
 
     def _take(self, ids: list[str], nodes: list[Any], sites: Sites, mounts: Mounts, by_shape: ByShape) -> None:
         own = {(node[3], node[4]) for node in nodes}  # the lines that define them: each has its heading
+        imports: dict[str, set[int]] = {}  # only the import sites collected in this scan
         self.outside |= {mounts.to_graph(path) for path in sites.unknown}
         self.unjudged |= {mounts.to_graph(path): lines for path, lines in sites.unjudged.items()}
         self.name = sites.names[0] if sites.names else ""
@@ -491,7 +492,7 @@ class _InText:
             if place in own:
                 continue
             if hit.cls == "import":
-                self.imports.setdefault(place[0], []).append(hit.line)
+                imports.setdefault(place[0], set()).add(hit.line)
                 self.code.setdefault(place, (hit.enclosing, hit.code))
             elif hit.cls == "calls-other" and hit.how == AT_LINE and not any(i == to or by_shape.may_run(to, i) for i in ids):
                 self.other[place] = to
@@ -509,12 +510,14 @@ class _InText:
         named, others = ({(mounts.to_graph(m.path), m.line) for m in each} for each in by_form(sites.beside, homes))
         self.in_settings |= named
         self.only_the_word |= others - named
-        self._sort_imports(set(ids), {mounts.to_graph(path): to for path, to in sites.leads.items()})
+        self._sort_imports(set(ids), {mounts.to_graph(path): to for path, to in sites.leads.items()}, imports)
+        for path, lines in imports.items():
+            self.imports.setdefault(path, set()).update(lines)
 
-    def _sort_imports(self, ids: set[str], leads: Mapping[str, set[str]]) -> None:
+    def _sort_imports(self, ids: set[str], leads: Mapping[str, set[str]], imports: Mapping[str, set[int]]) -> None:
         """An import is of the symbol to which the links of its file lead, where they lead to one of the name."""
         for path, to in leads.items():
-            for line in self.imports.get(path, ()):
+            for line in imports.get(path, ()):
                 if to <= ids:
                     self.its_imports.add((path, line))
                 elif not to & ids:

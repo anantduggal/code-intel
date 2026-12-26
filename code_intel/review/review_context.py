@@ -38,6 +38,7 @@ PAGE = 8  # context items per flag page
 KINDS = {
     "broken-call": "signature",
     "removed-still-referenced": "signature",
+    "member-became-value": "signature",
     "public-api-break": "signature",
     "override-drift": "signature",
     "contract-change": "contract",

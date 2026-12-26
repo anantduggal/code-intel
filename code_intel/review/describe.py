@@ -50,9 +50,9 @@ from code_intel.review.sources import read_blob
 logger = logging.getLogger(__name__)
 
 # Rules whose findings mean "behaviour changes for callers". A "no behaviour change" claim next to one is false.
-BEHAVIOUR_RULES = {"broken-call", "removed-still-referenced", "public-api-break", "override-drift", "logic-flip"}
+BEHAVIOUR_RULES = {"broken-call", "removed-still-referenced", "member-became-value", "public-api-break", "override-drift", "logic-flip"}
 # Rules whose findings mean "existing callers can break". A "non-breaking" claim next to one is false.
-BREAKING_RULES = {"broken-call", "removed-still-referenced", "public-api-break", "override-drift"}
+BREAKING_RULES = {"broken-call", "removed-still-referenced", "member-became-value", "public-api-break", "override-drift"}
 
 MAX_UNCLAIMED = 8  # beyond this the description is not a summary of the change at all; one note says so
 MAX_WHY = 5  # five reasons are enough to make the point
