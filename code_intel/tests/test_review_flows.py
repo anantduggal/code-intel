@@ -373,7 +373,13 @@ NO_LINE = {
     "no such file": PAYS | {"at": "shop/paid.py:6"},
     "no line is named": {"why": "I looked."},
     "no reason": PAYS | {"why": ""},
+    "an old line that is not said to be one": {"at": "shop/cart.py:12", "code": "return None", "why": "It gives None."},
+    "another text stood there before": {"at": "shop/cart.py:b12", "code": "return 0", "why": "It gave 0 before."},
+    "an old line that still stands": {"at": "shop/pay.py:b5", "code": "due = total(items)", "why": "It asked for the total before, too."},
+    "an old line of a test": {"at": "tests/test_cart.py:b5", "code": "assert total([1]) == 1", "why": "It was so before."},
 }
+#: A line as it was before the change, written as the question asks for it.
+WAS_SO = {"at": "shop/cart.py:b7", "code": "self.paid = True", "why": "close saved nothing before, either."}
 
 
 @pytest.mark.parametrize("row", NO_LINE.values(), ids=NO_LINE)
@@ -384,10 +390,8 @@ def test_a_point_goes_only_by_a_line_that_stands_there_and_is_named(change, monk
         json.dumps({"dropped": [{"n": 1} | row, {"n": 2} | PAYS, {"n": 3} | PAYS], "issues": []}), alone=json.dumps({"issues": points})
     )[0]
     said = _run(repo, monkeypatch, capsys, ask)
-    assert [issue["what"] for issue in said["issues"]] == ["point 1."] and [issue["what"] for issue in said["alone"]] == [
-        "point 1.",
-        "point 2.",
-    ]
+    assert [(issue["what"], "older" in issue) for issue in said["issues"]] == [("point 1.", False)]
+    assert [issue["what"] for issue in said["alone"]] == ["point 1.", "point 2."]
     [gone] = said["dropped"]
     assert (gone["what"], gone["by"], gone["at"], gone["in"], gone["why"]) == (
         "point 2.",
@@ -400,6 +404,38 @@ def test_a_point_goes_only_by_a_line_that_stands_there_and_is_named(change, monk
     assert note.startswith("left out after a look at the project: shop/cart.py:2") and note.endswith(
         "But: pay goes on without it. (shop/pay.py:6 in pay)"
     )
+
+
+def test_a_point_that_an_old_line_disproves_was_there_before(change, monkeypatch, capsys):
+    repo, _report = change
+    points = [ALONE | {"line": 7, "what": "A closed cart is not saved."}, ALONE]
+    ask = _model(json.dumps({"dropped": [{"n": 1} | WAS_SO], "issues": []}), alone=json.dumps({"issues": points}))[0]
+    said = _run(repo, monkeypatch, capsys, ask)
+    assert [(issue["what"], issue.get("older", False)) for issue in said["issues"]] == [(ALONE["what"], False), (points[0]["what"], True)]
+    assert said["issues"][1]["also"] == [f"{WAS_SO['why']} (shop/cart.py:b7 in Cart.close)"] and said["dropped"] == []
+
+
+@pytest.mark.parametrize("name", ["till.py", "desk.py"])
+def test_an_old_line_of_a_file_with_a_new_name_is_found_by_either_name(git_repo, monkeypatch, capsys, name):
+    repo = git_repo("renamed")
+    old = "def due(items):\n    return sum(items)\n\n\ndef paid(items):\n    return not items\n"
+    repo.write("till.py", old)
+    repo.commit("a till")
+    repo.git("mv", "till.py", "desk.py")
+    repo.write("desk.py", old.replace("return sum(items)", "return max(sum(items), 0)"))
+    repo.commit("a desk")
+    row = {"n": 1, "at": f"{name}:b2", "code": "return sum(items)", "why": "It added them up before, too."}
+    point = ALONE | {"path": "desk.py", "line": 2}
+    said = _run(repo, monkeypatch, capsys, _model(json.dumps({"dropped": [row], "issues": []}), alone=json.dumps({"issues": [point]}))[0])
+    assert [(issue["older"], issue["also"]) for issue in said["issues"]] == [(True, ["It added them up before, too. (till.py:b2 in due)"])]
+
+
+def test_an_old_line_says_nothing_of_a_lead_which_is_asked_for_again(unfit, monkeypatch, capsys):
+    repo, _report = unfit
+    row = {"n": 1, "holds": False, "at": "shop/cart.py:b10", "code": "def total(items):", "why": "pay gives all that it takes."}
+    ask, asked = _one_after_the_other(json.dumps({"leads": [row], "issues": []}), EMPTY)
+    [lead] = _run(repo, monkeypatch, capsys, ask)["leads"]
+    assert len(asked) == 2 and lead["holds"] is None  # what total took before does not show that pay fits it now
 
 
 CURED = {"at": "shop/cart.py:12", "code": "raise ValueError('empty')", "fix": "Return 0."}
@@ -798,6 +834,23 @@ def test_a_question_that_gets_its_answer_while_the_review_ends_is_none_of_those_
     monkeypatch.setattr(flows.GraphTools, "__exit__", one_more)
     said = _run(repo, monkeypatch, capsys, _model(EMPTY, [("callers", {"symbol": "total"})])[0], "--out", str(tmp_path))
     assert said["calls"] == len(json.loads((tmp_path / "calls.json").read_text())) == 1 and said["left"] == ""
+
+
+def test_how_lines_come_takes_no_line_from_the_change_nor_from_what_may_be_read(change, monkeypatch):
+    _repo, report = change
+    text = report.change + "".join(
+        f"diff --git a/a{n}.py b/a{n}.py\n--- a/a{n}.py\n+++ b/a{n}.py\n@@ -1 +1 @@\n-x = 0\n+x = '{'y' * 400 * n}'\n" for n in range(1, 9)
+    )
+
+    def below(opens: int) -> tuple[str, int]:
+        asked = flows.question(report, text, limits=flows.Limits(90_000, opens))
+        return asked.text[asked.text.index(flows.MATERIAL) :], asked.counts
+
+    sizes = range(flows.LEAST * 2, flows.LEAST * 2 + 6_000, 150)
+    told = [below(opens) for opens in sizes]
+    assert "Lines asked for by number come whole, 200 at once" in flows.question(report, text).text
+    monkeypatch.setattr(flows, "_LINES", "")
+    assert told == [below(opens) for opens in sizes]
 
 
 def test_a_folder_below_the_top_is_the_whole_repository(change, monkeypatch, capsys):
@@ -1295,7 +1348,7 @@ def test_a_change_with_many_users_keeps_its_size_with_all_that_is_added_to_it(gi
     with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
         sure = flows.certain(report.context)
         asked = flows.question(report, change, sure=sure)
-    assert flows.estimate_tokens(asked.text) <= asked.limits.opens, flows.estimate_tokens(asked.text)
+    assert asked.counts <= asked.limits.opens, asked.counts
     listed = asked.text.partition("## LEADS\n")[2].partition("\n\n")[0].split("\n")
     assert len(sure) > flows.MOST_LEADS == len(listed), listed
 
@@ -1345,7 +1398,7 @@ def test_a_large_change_leaves_room_to_ask(git_repo):
     repo.commit("after")
     with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
         asked = flows.question(report, change)
-    assert flows.estimate_tokens(asked.text) <= asked.limits.opens
+    assert asked.counts <= asked.limits.opens
     assert all(f"| def {name}_7(items):" in asked.text for name in "abcdef")
 
 
