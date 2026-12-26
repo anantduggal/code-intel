@@ -2028,6 +2028,9 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The explorer's tests need less than half of the processor for Chrome, and leave no copy of it on a Mac.** They started Chrome with two settings
+  for the 3D map that is gone, and ended it from outside, after which Chrome leaves a copy of its whole app behind. Nothing changes in how
+  code-intel behaves.
 - **`impact` works less where its answer reaches many routes or events.** Such a function has no name, so the lines that ask for it are looked for by its
   text, `/orders`. The word to look for was worked out again at each place in the project that has it; now once for each text. The answers are the same.
 - For contributors: a pull request may write in the short version of `CHANGELOG.md`, the part above "Unreleased", beside
