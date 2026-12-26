@@ -244,6 +244,12 @@ def test_no_model_reviews_when_its_tools_do_not_start(catcher, folder, monkeypat
     assert not catcher.bodies
 
 
+def _said_by(scripted: str) -> str | None:
+    """The number that a script has said. However codex says that it runs none, there is no number in it."""
+    number = re.search(r'"text": "(\d+)"', scripted)
+    return number and number[1]
+
+
 @needs_codex
 def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp_path):
     """codex's patch tool answers in other words when a file is there, and when a line stands in it."""
@@ -255,13 +261,17 @@ def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp
     script = "const said = [];" + "".join(
         f"try {{ said.push(await tools.apply_patch({json.dumps(patch)})); }} catch (e) {{ said.push(String(e)); }}" for patch in patches
     )
-    asks = [{"type": "custom_tool_call", "id": "s", "call_id": "s", "name": "exec", "input": f"{script} text(String(new Set(said).size));"}]
+    # the second one says what the first cannot, for that has three answers at most
+    scripts = (f"{script} text(String(new Set(said).size));", 'text("7");')
+    asks = [{"type": "custom_tool_call", "id": f"s{n}", "call_id": f"s{n}", "name": "exec", "input": one} for n, one in enumerate(scripts)]
     asks += [
         {"type": "custom_tool_call", "id": f"p{n}", "call_id": f"p{n}", "name": "apply_patch", "input": p} for n, p in enumerate(patches)
     ]
     for call in (backend.codex_complete, backend.codex_review_complete(_head(folder))):
-        scripted, *said = catcher.outputs(call, asks)
-        assert ('"text": "1"' in scripted or "unsupported" in scripted) and len(said) == len(patches) and len(set(said)) == 1
+        scripted, seven, *said = catcher.outputs(call, asks)
+        # no script runs, and both are refused in the same words; or they run, and what they say can be read here
+        assert scripted == seven if _said_by(seven) is None else (_said_by(seven), _said_by(scripted)) == ("7", "1")
+        assert len(said) == len(patches) and len(set(said)) == 1
 
 
 @needs_codex
