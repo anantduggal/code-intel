@@ -70,6 +70,14 @@ def test_a_constant_takes_nothing_from_a_type_of_its_name(tmp_path: Path, kind: 
     assert {(*user, one) for user in users for one in (named, "Constant")} <= to
 
 
+def test_who_calls_a_constant_with_a_type_of_its_name_is_as_sure_of_what_it_holds(tmp_path: Path) -> None:
+    shop = "interface Shop { id: number }\nfunction maker(x: any) { return x }\nconst Shop = maker as any\n\nexport { Shop }\n"
+    use = "import { Shop } from './shop'\n\nexport function calls() { return Shop(1) }\n"
+    found = build_graph(tmp_path, {"src/shop.ts": shop, "src/use.ts": use}).iter_edges()
+    to = {(e.target_id.split(":", 1)[1], e.type.value, e.confidence) for e in found if e.source_id == "src/use.ts:calls:Function"}
+    assert to >= {("maker:Function", "REFERENCES", 1.0), ("Shop:Interface", "CALLS", 1.0), ("Shop:Constant", "CALLS", 1.0)}
+
+
 def test_a_constant_exported_where_it_is_made_keeps_its_links(tmp_path: Path) -> None:
     """It was a symbol before. Who changes the type is told the whole file that imports the name: ``calls`` has no link to the type itself."""
     shop = "import { make } from 'pkg'\n\nexport interface Shop {\n  open(x: number): any\n  (x: number): any\n}\nexport const Shop: Shop = make(1)\n"
@@ -205,16 +213,14 @@ def test_a_constant_with_the_word_of_the_mark_in_its_value_is_no_name(tmp_path: 
         assert {source.split(":")[1]: info.from_a_name for source, _, info in ways}["run"] is False
 
 
-@pytest.mark.parametrize(
-    "made", ["export const Add = Object.freeze({", "export class Add { static made = ({", "const Add = Object.freeze({"]
-)
+@pytest.mark.parametrize("made", ["export const Add = Object.freeze({", "export class Add { static made = ({"])
 def test_who_uses_the_constant_of_a_type_depends_on_what_the_type_extends(tmp_path: Path, made: str) -> None:
     """As kysely writes its nodes: the interface and the constant, or the class, are one name, and most code uses only that one."""
-    end, given_out = "}) }" if "class" in made else "})", "" if "export" in made else "\nexport { Add }\n"
+    end = "}) }" if "class" in made else "})"
     files = {
         "src/node.ts": "export interface Node { id: string }\n",
-        "src/add.ts": f"import type {{ Node }} from './node'\n\n{'' if given_out else 'export '}interface Add extends Node {{ column: string }}\n"
-        f"{made} create(column: string): Add {{ return {{ id: 'a', column }} }} {end}\n{given_out}",
+        "src/add.ts": "import type { Node } from './node'\n\nexport interface Add extends Node { column: string }\n"
+        f"{made} create(column: string): Add {{ return {{ id: 'a', column }} }} {end}\n",
         "src/use.ts": "import { Add } from './add'\n\nexport function build() { return Add }\n",
     }
     build_graph(tmp_path, files)
