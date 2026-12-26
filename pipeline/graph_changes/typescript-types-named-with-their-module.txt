@@ -1,0 +1,2 @@
+A type written with its module, `import("./shop").Order`, is that type: what is called on a value of it, what it extends and what its fields
+are read by have links. The file's import of it is a type import that names the type.
