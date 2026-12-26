@@ -1,0 +1,2 @@
+A place where Go code hands a value over as an interface that the value's type surely does not satisfy says the package of the type, too (`lacks_of`),
+and has a link to the type where the interface is the standard library's (`asks_for` names the method). Code that compiles has no such place.

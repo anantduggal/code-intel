@@ -69,7 +69,8 @@ These places stop compiling when the function or method changes, so each has a c
 
 - **A type handed over as an interface** (`return &NotFound{}` as an `error`, `http.Client{Transport: retry}`,
   `var _ Store = &Disk{}`): to the type's methods that the interface asks for. The link to the interface's own is of the kind
-  USES_TYPE: the place needs its shape and runs no other type's method. `metadata.via_interface` names the interface, and `metadata.lacks` a type that surely has no such method, a place that Go refuses. Comparing the two, a map key, `range` into a variable that exists and a
+  USES_TYPE: the place needs its shape and runs no other type's method. `metadata.via_interface` names the interface, and `metadata.lacks` a type that surely has no such method, a place that Go refuses. An interface of
+  the standard library has no symbol: there that link goes to the type, and `metadata.asks_for` names the method. Comparing the two, a map key, `range` into a variable that exists and a
   type argument count as well. The standard library's interfaces are known, and what its functions, types and variables
   ask for.
 - **A package variable that takes its type from a function** (`var sleep = pause`): from each user of the variable to

@@ -230,8 +230,8 @@ def test_the_blank_identifier_has_no_type(tmp_path: Path) -> None:
     [
         ("io.Closer", ["Pipe.Close"]),
         ("io.ReadCloser", ["Pipe.Close", "Pipe.Read"]),
-        ("http.File", ["Pipe.Close", "Pipe.Read"]),
-        ("fmt.Stringer", []),
+        ("http.File", ["Pipe.Close", "Pipe.Read", "Pipe: Readdir", "Pipe: Seek", "Pipe: Stat"]),  # which it lacks: Go refuses this
+        ("fmt.Stringer", ["Pipe: String"]),
         ("other.Closer", []),
         ("Mine", ["Mine.Own", "Pipe.Close", "Pipe.Own"]),
     ],
@@ -248,7 +248,8 @@ def test_the_standard_librarys_interfaces_are_known(tmp_path: Path, wanted: str,
         func f(p *Pipe) {{ var x {wanted} = p; x.Close() }}
     """
     graph = link_module(tmp_path, {"f.go": code})
-    assert sorted(e.target_id.split(":")[1] for e in _given(graph)) == methods
+    told = [(e.target_id.split(":")[1], e.metadata.get("asks_for")) for e in _given(graph)]
+    assert sorted(f"{target}: {lacks}" if lacks else target for target, lacks in told) == methods
     called = graph.calls("f.go:f", certain=False)
     assert called == (["f.go:Pipe.Close"] if wanted == "Mine" else [])  # a call on another module's interface links to nothing
 
