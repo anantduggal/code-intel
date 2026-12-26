@@ -373,7 +373,13 @@ NO_LINE = {
     "no such file": PAYS | {"at": "shop/paid.py:6"},
     "no line is named": {"why": "I looked."},
     "no reason": PAYS | {"why": ""},
+    "an old line that is not said to be one": {"at": "shop/cart.py:12", "code": "return None", "why": "It gives None."},
+    "another text stood there before": {"at": "shop/cart.py:b12", "code": "return 0", "why": "It gave 0 before."},
+    "an old line that still stands": {"at": "shop/pay.py:b5", "code": "due = total(items)", "why": "It asked for the total before, too."},
+    "an old line of a test": {"at": "tests/test_cart.py:b5", "code": "assert total([1]) == 1", "why": "It was so before."},
 }
+#: A line as it was before the change, written as the question asks for it.
+WAS_SO = {"at": "shop/cart.py:b7", "code": "self.paid = True", "why": "close saved nothing before, either."}
 
 
 @pytest.mark.parametrize("row", NO_LINE.values(), ids=NO_LINE)
@@ -384,10 +390,8 @@ def test_a_point_goes_only_by_a_line_that_stands_there_and_is_named(change, monk
         json.dumps({"dropped": [{"n": 1} | row, {"n": 2} | PAYS, {"n": 3} | PAYS], "issues": []}), alone=json.dumps({"issues": points})
     )[0]
     said = _run(repo, monkeypatch, capsys, ask)
-    assert [issue["what"] for issue in said["issues"]] == ["point 1."] and [issue["what"] for issue in said["alone"]] == [
-        "point 1.",
-        "point 2.",
-    ]
+    assert [(issue["what"], "older" in issue) for issue in said["issues"]] == [("point 1.", False)]
+    assert [issue["what"] for issue in said["alone"]] == ["point 1.", "point 2."]
     [gone] = said["dropped"]
     assert (gone["what"], gone["by"], gone["at"], gone["in"], gone["why"]) == (
         "point 2.",
@@ -400,6 +404,38 @@ def test_a_point_goes_only_by_a_line_that_stands_there_and_is_named(change, monk
     assert note.startswith("left out after a look at the project: shop/cart.py:2") and note.endswith(
         "But: pay goes on without it. (shop/pay.py:6 in pay)"
     )
+
+
+def test_a_point_that_an_old_line_disproves_was_there_before(change, monkeypatch, capsys):
+    repo, _report = change
+    points = [ALONE | {"line": 7, "what": "A closed cart is not saved."}, ALONE]
+    ask = _model(json.dumps({"dropped": [{"n": 1} | WAS_SO], "issues": []}), alone=json.dumps({"issues": points}))[0]
+    said = _run(repo, monkeypatch, capsys, ask)
+    assert [(issue["what"], issue.get("older", False)) for issue in said["issues"]] == [(ALONE["what"], False), (points[0]["what"], True)]
+    assert said["issues"][1]["also"] == [f"{WAS_SO['why']} (shop/cart.py:b7 in Cart.close)"] and said["dropped"] == []
+
+
+@pytest.mark.parametrize("name", ["till.py", "desk.py"])
+def test_an_old_line_of_a_file_with_a_new_name_is_found_by_either_name(git_repo, monkeypatch, capsys, name):
+    repo = git_repo("renamed")
+    old = "def due(items):\n    return sum(items)\n\n\ndef paid(items):\n    return not items\n"
+    repo.write("till.py", old)
+    repo.commit("a till")
+    repo.git("mv", "till.py", "desk.py")
+    repo.write("desk.py", old.replace("return sum(items)", "return max(sum(items), 0)"))
+    repo.commit("a desk")
+    row = {"n": 1, "at": f"{name}:b2", "code": "return sum(items)", "why": "It added them up before, too."}
+    point = ALONE | {"path": "desk.py", "line": 2}
+    said = _run(repo, monkeypatch, capsys, _model(json.dumps({"dropped": [row], "issues": []}), alone=json.dumps({"issues": [point]}))[0])
+    assert [(issue["older"], issue["also"]) for issue in said["issues"]] == [(True, ["It added them up before, too. (till.py:b2 in due)"])]
+
+
+def test_an_old_line_says_nothing_of_a_lead_which_is_asked_for_again(unfit, monkeypatch, capsys):
+    repo, _report = unfit
+    row = {"n": 1, "holds": False, "at": "shop/cart.py:b10", "code": "def total(items):", "why": "pay gives all that it takes."}
+    ask, asked = _one_after_the_other(json.dumps({"leads": [row], "issues": []}), EMPTY)
+    [lead] = _run(repo, monkeypatch, capsys, ask)["leads"]
+    assert len(asked) == 2 and lead["holds"] is None  # what total took before does not show that pay fits it now
 
 
 CURED = {"at": "shop/cart.py:12", "code": "raise ValueError('empty')", "fix": "Return 0."}

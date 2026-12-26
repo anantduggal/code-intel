@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -56,7 +56,7 @@ from code_intel.review.code_of import lines_given, named_place
 from code_intel.review.code_view import in_the_change
 from code_intel.review.coverage import coverage
 from code_intel.review.graph_tools import ROOM, Clock, GraphTools
-from code_intel.review.issues import SAME_PLACE, Issue, as_one, as_said
+from code_intel.review.issues import OLDER, SAME_PLACE, Issue, as_one, as_said
 from code_intel.review.linemap import git_diff, parse_unified
 from code_intel.review.llm import NOT_REPORTED, _answer_object, as_json, cut_in, diff_text, in_parts, unread_in
 from code_intel.review.model import IN_A_REPORT, Report
@@ -64,7 +64,7 @@ from code_intel.review.price import Reply, Use, counted
 from code_intel.review.replies import closes_a_row, object_of, repaired
 from code_intel.review.resident import index_for
 from code_intel.review.scratch import scratch_folder, stop_waits
-from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, resolve_ref
+from code_intel.review.snapshot import WORKTREE, Snapshot, SnapshotBuilder, resolve_ref
 from code_intel.review.start import MOST_LEADS, PLACES, Front, Lead, Start, front, start, tried
 from code_intel.review.too_large import Read, is_too_large, most_lines, patches, read_of
 from code_intel.review.ways import Place
@@ -525,7 +525,7 @@ def _rows_of(said: object, most: int, ctx: Context) -> Iterator[tuple[int, dict[
     for row in said if isinstance(said, list) else ():
         n, why = (row.get("n"), one_line(str(row.get("why") or ""), 400)) if isinstance(row, dict) else (None, "")
         if type(n) is int and 1 <= n <= most and isinstance(row, dict):
-            yield n, row, why, _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx)
+            yield n, row, why, _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx.head)
 
 
 def _with_places(said: object, points: Sequence[Issue], ctx: Context, repo: Path, changed: Collection[str]) -> list[Issue]:
@@ -635,8 +635,25 @@ def _dropped(said: object, points: Sequence[Issue], ctx: Context) -> dict[int, t
     there as the answer has it, a point stays; also by a line of a test, or by what a comment or the docs say."""
     rows = _rows_of(said, len(points), ctx)
     return {
-        n - 1: (f"{path}:{line}", why) for n, _row, why, (path, line, _code) in rows if path and why and on_purpose.is_code(ctx, path, line)
+        n - 1: (f"{path}:{line}", why)
+        for n, _row, why, (path, line, _code) in rows
+        if path and why and on_purpose.is_code(ctx.hix, path, line)
     }
+
+
+def _were_there(said: object, points: Sequence[Issue], ctx: Context) -> list[Issue]:
+    """The *points* of the first reader. One that the second reader *said* does not hold, by a line of code that the change took away, was there already. The line has
+    to be written as an old one: else a check that the change takes away would seem to stand there still. One that still stands says nothing of before."""
+    points, now = list(points), {f.new_path: f.old_path for f in ctx.diff.files if f.new_path and f.old_path}
+    for row in said if isinstance(said, list) else ():
+        if not isinstance(row, dict) or type(n := row.get("n")) is not int or not 1 <= n <= len(points):
+            continue
+        at, old = _OLD_LINE.subn(r":\1", str(row.get("at") or ""))
+        code, why = str(row.get("code") or ""), one_line(str(row.get("why") or ""), 400)
+        path, line, _code = _that_line(at, code, ctx.base, now) if old and why else ("", 0, "")
+        if line in ctx.removed_by_file.get(path, ()) and on_purpose.is_code(ctx.bix, path, line):
+            points[n - 1] = replace(points[n - 1], why=OLDER, also=[*points[n - 1].also, f"{why} ({path}:b{line})"])
+    return points
 
 
 def _of_one_cause(said: object, points: Sequence[Issue], ctx: Context, apart: Collection[int]) -> list[Issue]:
@@ -646,7 +663,7 @@ def _of_one_cause(said: object, points: Sequence[Issue], ctx: Context, apart: Co
     groups = list[tuple[set[int], bool]]()
     for row in said if isinstance(said, list) else ():
         if isinstance(row, dict) and isinstance(cures := row.get("points"), list):
-            path, _line, _code = _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx)
+            path, _line, _code = _that_line(str(row.get("at") or ""), str(row.get("code") or ""), ctx.head)
             numbers, fix = {n - 1 for n in cures if type(n) is int}, row.get("fix")
             is_named = bool(path) and isinstance(fix, str) and bool(fix.strip())
             groups.append((numbers, is_named and all(type(n) is int for n in cures) and len(numbers) > 1))
@@ -899,18 +916,23 @@ def _on_deleted_lines(said: object, points: Sequence[Issue], ctx: Context) -> tu
     return points, asked
 
 
-def _that_line(at: str, code: str, ctx: Context) -> tuple[str, int, str]:
-    """The place that is meant by *at*, a file and a line, where this *code* stands there or a line or two beside it; else no path."""
+#: How a line of the old file is written, by the tools and by both readers.
+_OLD_LINE = re.compile(r":b(\d{1,9})(?!\d)")
+
+
+def _that_line(at: str, code: str, side: Snapshot, called: Mapping[str, str] | None = None) -> tuple[str, int, str]:
+    """The place that is meant by *at*, a file and a line, where this *code* stands there on that *side*, or a line or two beside it; else no path. *called*: how a file
+    is called on that side, by its name on the other one."""
     path, _, number = at.strip("` ").rpartition(":")
-    if (
-        posixpath.normpath(path) not in ctx.head.files
-    ):  # in brackets, as the tools write a place; a folder of a project can begin with one, too
+    if posixpath.normpath(path) not in side.files:  # in brackets, as the tools write a place; a folder of a project can begin with one, too
         path, _, number = at.strip("`()[] ").rpartition(":")
     first, said = re.match(r"\d{1,9}(?!\d)", number), code.split("\n")[0]
     wanted = {" ".join(one.split()) for one in (said, _NUMBERED.sub("", said)) if re.search(r"\w", one)}
     if not path or first is None or not wanted:
         return "", 0, ""
-    path, lines = posixpath.normpath(path), ctx.head.lines(posixpath.normpath(path))
+    path = posixpath.normpath(path)
+    path = path if path in side.files else (called or {}).get(path, path)
+    lines = side.lines(path)
     near = sorted(range(int(first[0]) - SAME_PLACE, int(first[0]) + SAME_PLACE + 1), key=lambda n: abs(n - int(first[0])))
     there = next((n for n in near if 0 < n <= len(lines) and " ".join(lines[n - 1].split()) in wanted), 0)
     return (path, there, lines[there - 1].strip()) if there else ("", 0, "")
@@ -1354,6 +1376,7 @@ def _joined(
             for issue, row in zip(sure, found, strict=False)
             if row["holds"] is False
         ]
+        points = tried(failed, partial(_were_there, said.get("dropped"), points, ctx), points)
         points, asked = _on_deleted_lines(said.get("points"), _with_places(said.get("points"), points, ctx, repo, changed), ctx)
         out.asked = [points[n].to_dict() for n in asked if n not in gone]
         points = _of_one_cause(said.get("same"), points, ctx, {*gone, *asked})
