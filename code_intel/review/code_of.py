@@ -10,14 +10,15 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import cache
+from types import MappingProxyType
 
 from code_intel.advanced.budget import estimate_tokens
-from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType
+from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType, NodeKind
 from code_intel.graph import places_of
 from code_intel.models import Node
-from code_intel.review.checks import Index, is_test_path, own_span, qual_of, span
+from code_intel.review.checks import Index, is_named, is_test_path, own_span, qual_of, span
 from code_intel.review.cited import RUN
 from code_intel.review.drift import words
 from code_intel.review.graph_tools import ROOM_TOKENS, beside, capped, linked, resolve, where
@@ -44,10 +45,11 @@ _AROUND = tuple(map(EdgeType, USES))
 _RUNS = {USES[str(kind)] for kind in RUNS}  # who does one of these is a caller, as for the rest of the review
 
 
-def no_symbol(ix: Index, symbol: str, side: str) -> str:
+def no_symbol(ix: Index, symbol: str, side: str, apart: Collection[tuple[str, int]] = ()) -> str:
     """What *symbol* is, if no function, class or constant of the graph: a model also asks for fields, columns and keys. The lines where the
-    name stands, each with the function around it; and for ``Owner.member`` with a known owner, where the owner is."""
-    name = re.sub(r"\W+$", "", re.split(r"::|[.:#/]", symbol.strip().rstrip("()"))[-1])
+    name stands, each with the function around it, but for those *apart*, which are told already; and for ``Owner.member`` with a known owner, where
+    the owner is."""
+    name = _last_of(symbol)
     owner = symbol.strip()[: symbol.strip().rfind(name)].rstrip(".:") if name else ""
     ids = ix.names.find(owner)[0] if owner and ix.names.file(owner) is None else []
     held = f" `{owner}` is {where(ix, ids[0])}, and it defines no symbol named `{name}`." if len(ids) == 1 else ""
@@ -57,13 +59,13 @@ def no_symbol(ix: Index, symbol: str, side: str) -> str:
         held += f" `{name}` is defined as {shown}: if that is what you mean, ask by its id."
     new = " A symbol new in this change has no history before it." if side == "base" else ""
     head = f"No symbol named `{symbol}` in the change's {side}.{held}{new}"
-    found = _lines_with(ix, name)
+    found = [row for row in _lines_with(ix, name) if row[:2] not in apart]
     if not found:
-        return f"{head} The name stands in no line of the project."
+        return f"{head} The name stands in no {'other ' if apart else ''}line of the project."
     given = ((path, line) for path, line, text in found if re.search(_DEFINES.format(name=re.escape(name)), text))
     defined = [(path, line) for path, line in given if line <= len(ix.snap.lines(path))][:3]  # none of a file that this side does not hold
     head += "".join(f"\n{_statement(ix, path, line)}" for path, line in defined) + ("\n" if defined else " ")
-    said = f"`{name}` stands in {len(found)} lines (a field, key, column, setting or text)"
+    said = f"`{name}` stands in {len(found)} {'more ' if apart else ''}lines (a field, key, column, setting or text)"
     begins = {(path, line): _word_at(text, name) for path, line, text in found}
     return head + "\n".join(_spread(ix, found, said, begins.get, most=60, chars=8_000, narrow="search(the name, a file) shows them"))
 
@@ -115,13 +117,47 @@ def _inside(ix: Index, path: str, line: int) -> str:
 _PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
 
 
-def callers(ix: Index, symbol: str, *, of: int = 1, left: list[tuple[str, int]] | None = None) -> str:
+_WENT = 20_000  # characters for the uses of what is gone: a lead sends its reader here for those that it only counts
+
+
+def _of_what_went(
+    ix: Index,
+    gone: Mapping[str, Sequence[tuple[str, int]]],
+    shown: Collection[tuple[str, int]],
+    of: int,
+    left: list[tuple[str, int]] | None,
+) -> str:
+    """The places found by the review that use what the change took away, or may, but for those that are *shown*. *gone*: its id -> its places."""
+    parts = []
+    for sid, places in gone.items():
+        name, room = qual_of(sid), max(8_000, _WENT // of) // len(gone)
+        rows = [(path, line, ix.snap.lines(path)[line - 1]) for path, line in dict.fromkeys(places) if (path, line) not in shown]
+        size = sum(len(path) + min(len(text.strip()), _PIECE) + 40 for path, _, text in rows)
+        begins = {(path, line): _word_at(text, name.rpartition(".")[2]) for path, line, text in rows}
+        head = f"The review found {len(rows)} places that still use `{name}`, gone from {sid.rsplit(':', 2)[0]}, or may"
+        most = len(rows) if size <= room else max(1, len(rows) * room // size)  # then as many of each file
+        narrow = "search(the name, a file or a folder) shows them"
+        parts += _spread(ix, rows, head, begins.get, most=most, chars=room, narrow=narrow, left=left, name_all=True) if rows else []
+    return "\n".join(parts)
+
+
+def callers(
+    ix: Index,
+    symbol: str,
+    *,
+    of: int = 1,
+    left: list[tuple[str, int]] | None = None,
+    told: Mapping[str, Mapping[str, Sequence[tuple[str, int]]]] = MappingProxyType({}),
+) -> str:
     """Who uses *symbol*, each with its file and the text of each place: who calls it, then every other kind of use, and says which; those that
     only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer. *left* gets the
-    places (path, line) that had no room."""
-    sid, why = resolve(ix, symbol)
+    places (path, line) that had no room. *told*: by the name of what the change took away, the places that the review has: no graph has a link to it."""
+    asked = symbol.strip().rstrip("()")
+    gone = told.get(_last_of(symbol), {}) if not ix.names.files(asked) else {}
+    gone = {sid: at for sid, at in gone.items() if sid == asked or sid.startswith(f"{asked}:") or is_named(sid, asked)} or gone
+    sid, why = resolve(ix, symbol, apart={at for places in gone.values() for at in places})
     if sid is None:
-        return why
+        return "\n\n".join(filter(None, [_of_what_went(ix, gone, (), of, left), why]))
     node = ix.nodes[sid]
     named = _lines_with(ix, node.name)
     uses, may, imports = _uses(ix, sid, named)
@@ -142,13 +178,24 @@ def callers(ix: Index, symbol: str, *, of: int = 1, left: list[tuple[str, int]] 
     )
     first, last = span(node)
     shown = {(ix.file_of(who), line) for found in (uses, may) for who, at in found.items() for line in at} | imports
+    more = _of_what_went(ix, gone, shown, of, left)
+    shown |= {at for places in gone.values() for at in places}
     unlinked = [
         (p, n, s) for p, n, s in named if (p, n) not in shown and not (p == node.file_path and first <= n <= last) and not _IMPORT.match(s)
     ]
     shown_rows, fitted = _as_many(ix, rows, of)
     if left is not None:
         left += [(ix.file_of(who), line) for who, _ in rows[fitted:] for line in {*uses.get(who, ()), *may.get(who, ())} if line]
-    return "\n".join([head, *shown_rows, *_without_a_link(ix, unlinked, node.name)]) + beside(why)
+    return "\n".join([head, *shown_rows, *filter(None, [more]), *_without_a_link(ix, unlinked, node.name)]) + beside(why)
+
+
+_KIND = re.compile(rf"(?<=:)([^:]+):(?:{'|'.join(NodeKind)})$")  # at the end of an id
+
+
+def _last_of(symbol: str) -> str:
+    """``total`` of ``cart.total()``, ``shop/cart.py:total``, ``shop/cart.py:total:Function``, ``Cart::total``; ``users$`` is a name of its own."""
+    asked = _KIND.sub(r"\1", symbol.strip())
+    return re.sub(r"[^\w$]+$", "", re.split(r"::|[.:#/]", asked.rstrip("()"))[-1])
 
 
 def _uses(
@@ -264,8 +311,10 @@ def _spread(
     chars: int,
     narrow: str,
     left: list[tuple[str, int]] | None = None,
+    name_all: bool = False,
 ) -> list[str]:
-    """Which files the lines stand in and how many in each (the first 40), then lines of as many files as there is room for, as many of each: of a
+    """Which files the lines stand in and how many in each (the first 40; or, with *name_all*, each by its folder: nobody can ask for a file that
+    is not named), then lines of as many files as there is room for, as many of each: of a
     pattern that one file has eighty times a reader needs the other files. Code before tests. *head*: what the lines have in common. *begins*: at
     which character of a line that is, to show it where the line is cut. *left* gets the places (path, line)
     that had no room."""
@@ -274,7 +323,8 @@ def _spread(
     for path, line, text in sorted(found, key=lambda row: (is_test[row[0]], row[0], row[1])):
         by_file[path].append((line, text))
     counts = [f"{path} ({len(rows)})" for path, rows in by_file.items()]
-    out = [f"{head}, in {len(by_file)} files: {', '.join(counts[:40])}{' ...' if counts[40:] else ''}"]
+    named = _by_folder(by_file) if name_all and counts[40:] else f"{', '.join(counts[:40])}{' ...' if counts[40:] else ''}"
+    out = [f"{head}, in {len(by_file)} files: {named}"]
     each = most if len(found) <= most else max(1, most // len(by_file))
     size = count = 0
     for path, rows in by_file.items():
@@ -287,6 +337,27 @@ def _spread(
             out.append(f"  ({path}:{line})  {piece}{_inside(ix, path, line)}")  # looked up for a line that is shown alone
             size, count = size + len(out[-1]), count + 1
     return [*out, f"... {len(found) - count} more lines in these files: {narrow}"] if count < len(found) else out
+
+
+_NAMES = 8_000  # characters for the names of files
+
+
+def _by_folder(by_file: Mapping[str, Sequence[object]]) -> str:
+    """Each file with the number of its lines, a folder said once: ``shop/: cart.py (3), pay.py (1); tests/: ...``. Those that have no room are
+    counted by the first folder of their path: a search can be asked for that."""
+    folders: defaultdict[str, list[str]] = defaultdict(list)
+    rest: Counter[str] = Counter()
+    size = 0
+    for path, rows in by_file.items():
+        folder, slash, name = path.rpartition("/")
+        said = f"{name} ({len(rows)})"
+        size += len(said) + 2 + (0 if folder + slash in folders else len(folder) + 5)
+        if size > _NAMES:
+            rest[f"{path.partition('/')[0]}/" if slash else "./"] += 1
+        else:
+            folders[folder + slash].append(said)
+    named = [f"{folder or './'}: {', '.join(names)}" for folder, names in folders.items()]
+    return "; ".join([*named, *(f"{many} more files in {top}" for top, many in rest.items())])
 
 
 _PIECE = 240  # characters of a line
