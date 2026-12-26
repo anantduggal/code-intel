@@ -53,6 +53,7 @@ WHY = {
     "code_intel/review/removed_uses.py:_other_form": BY_NAME,
     "code_intel/review/ways/relying.py:_is_code": "a stub has no symbols in the graph: what it no longer says, the code beside it can have",
     "code_intel/review/ways/relying.py:said_elsewhere": BY_NAME,
+    "code_intel/review/ways/web_requests.py:_CLIENTS": "which files git looks through for a request: a program without an ending is not among them",
     "pipeline/call_tracer.py:_build_name_to_nodes_index": BY_NAME,
     "pipeline/dead_code.py:_api_module": BY_NAME,
     "pipeline/dead_code.py:_module_names_for_file": BY_NAME,
