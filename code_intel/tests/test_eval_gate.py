@@ -6,6 +6,7 @@ import copy
 import gzip
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -256,47 +257,58 @@ def test_what_neither_side_can_do_is_told_by_name(tmp_path: Path, monkeypatch: p
     ("loses", "told"),
     [
         ("nothing", []),
-        ("the finding", ["broken-call pay.py:pay:Function", "pay.py:5", "pay.py:5", "till.py:9"]),
+        ("the finding", ["broken-call pay.py:pay:Function", "pay.py:5", "till.py:9"]),
         ("a line of it", ["till.py:9"]),
+        ("how bad it is", [""]),
         ("the code around it", []),
     ],
 )
 def test_what_a_model_is_handed_is_compared(loses: str, told: list[str]) -> None:
     """A finding with six thousand places had no room there any more, and every other answer still had it."""
 
-    def handed(lines: list[tuple[str, int]], code: str) -> dict[str, Any]:
-        proof = [{"path": path, "line": line, "note": "one argument less", "snippet": "price(1)"} for path, line in lines]
-        flag = {
-            "rule": "broken-call",
-            "symbol": PAY,
-            "path": "pay.py",
-            "line": 5,
-            "proof": proof,
-            "context": [{"path": "a.py", "code": code}],
-        }
-        return {"budget": {"used": len(code)}, "omitted": {"flags": 0, "context_items": len(code)}, "flags": [flag] if lines else []}
+    def handed(lines: tuple[str, ...], code: str = "price(1)", severity: str = "error") -> dict[str, Any]:
+        def flag(who: str, lines: tuple[str, ...], severity: str) -> dict[str, Any]:
+            proof = [{"path": path, "line": int(line), "note": "one less"} for path, line in (each.split(":") for each in lines)]
+            row = {"rule": "broken-call", "symbol": who, "path": "pay.py", "line": 5, "severity": severity, "proof": proof}
+            return row | {"context": [{"path": "a.py", "code": code}]}
 
-    lines = [("pay.py", 5), ("till.py", 9)]
-    after = handed({"the finding": [], "a line of it": lines[:1]}.get(loses, lines), "" if loses == "the code around it" else "price(1)")
+        # the second one stands on the same lines
+        flags = [flag(PAY, lines, severity), flag(TOTAL, both, "info")][not lines :]
+        return {"budget": {"used": len(code)}, "omitted": {"flags": 0, "context_items": len(code)}, "flags": flags}
+
+    both = ("pay.py:5", "till.py:9")
+    after = {
+        "nothing": handed(both),
+        "the finding": handed(()),
+        "a line of it": handed(both[:1]),
+        "how bad it is": handed(both, severity="info"),
+        "the code around it": handed(both, code=""),
+    }
     sides = [copy.deepcopy(SIDE) for _ in range(2)]
-    for each, answer in zip(sides, (handed(lines, "price(1)"), after), strict=True):
+    for each, answer in zip(sides, (handed(both), after[loses]), strict=True):
         name = f"one: {judge.HANDED}"
         each["answers"], each["ran"][name] = {name: answer}, each["ran"]["build"]
     assert sorted(fault.thing for fault in judge.judged(*sides)[0]) == told
 
 
-@pytest.mark.parametrize(("fails", "ends", "is_told"), [("both", 0, True), ("new", 1, False), ("base", 0, False)])
+@pytest.mark.parametrize(
+    ("fails", "ends", "is_told"), [("both", 0, True), ("new", 1, False), ("base", 0, False), ("both, and a line is gone", 1, True)]
+)
 def test_a_pr_whose_checks_failed_did_not_end_well(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fails: str, ends: int, is_told: bool
 ) -> None:
     """Its error stood in the answer with the name of a temporary folder, another one on each side: red for that alone, and the error itself was not told."""
     for name in ("base", "new"):
         one = side.Side({"name": "shop", "language": "python"}, tmp_path, {}, None, Path(tempfile.mkdtemp(dir=tmp_path)))
-        error = {"error": f"OSError: [Errno 36] File name too long: '{one.work}/<svg/a.json'"} if fails in ("both", name) else {}
+        said: dict[str, Any] = {"checks": {"schema": 1}, "removed": [{"path": "till.py", "line": 9}], "findings": MORE["findings"]}
+        if fails == name or fails.startswith("both"):  # what the other side finds is no fault of it
+            said |= {"checks": {"error": f"OSError: [Errno 36] File name too long: '{one.work}/<svg/a.json'"}, "findings": []}
+        if fails.endswith("gone") and name == "new":
+            said["removed"] = []
 
-        def json_of(step: str, *_: Any, one: Any = one, error: dict[str, str] = error) -> dict[str, Any]:
+        def json_of(step: str, *_: Any, one: Any = one, said: dict[str, Any] = said) -> dict[str, Any]:
             one.ran[step] = {"end": "ok", "wall": 1.0, "cpu": 1.0, "mib": 9}
-            return {"checks": {"schema": 1, **error}, "removed": []}
+            return said
 
         monkeypatch.setattr(one, "json", json_of)
         record = copy.deepcopy(SIDE) | {"texts": {}}
@@ -786,9 +798,11 @@ def test_a_second_run_makes_the_slow_steps_and_the_builds_they_stand_on(
     def ran(only: set[str] | None, than: dict[str, Any]) -> set[str]:
         with tempfile.TemporaryDirectory(dir=tmp_path) as work:
             one = side.Side({"name": "shop", "language": "python", "sha": shas[3]}, tmp_path, than, None, Path(work), only)
-            one.repo = Path(work) / "repo"
-            subprocess.run(["git", "clone", "-q", str(made.path), str(one.repo)], check=True)
-            steps = []
+            one.repo, asks_git, steps = made.path, one.git, []
+
+            def checkout(name: str, _: str) -> Path:  # no command runs, so nothing has to lie there
+                (at := Path(work) / re.sub(r"\W+", "-", name)).mkdir()
+                return at
 
             def run(name: str, *args: str, tree: Path | None = None) -> str:
                 steps.append(name)
@@ -800,6 +814,8 @@ def test_a_second_run_makes_the_slow_steps_and_the_builds_they_stand_on(
 
             monkeypatch.setattr(one, "run", run)
             monkeypatch.setattr(one, "fetch", lambda: None)
+            monkeypatch.setattr(one, "checkout", checkout)
+            monkeypatch.setattr(one, "git", lambda *args, at=None: "" if args[0] == "checkout" else asks_git(*args))
             one.all()
             assert len(steps) == len(set(steps))
             return set(steps)
@@ -809,10 +825,11 @@ def test_a_second_run_makes_the_slow_steps_and_the_builds_they_stand_on(
     stands_on = {
         "build": set(),
         judge.QUESTIONS: {"build"},
-        "dead, for a person": {"build"},
+        "dead, for a person": {"build", "dead"},
         f"{pinned}: review": set(),
-        f"{pinned}: pr, for a person": {"build"},
-        f"{before}: pr": {f"{before}: build"},
+        # it finds what the ``pr`` before it kept: without that one both sides built it again, and a version that keeps nothing looked as fast
+        f"{pinned}: pr, for a person": {"build", *(f"{pinned}: {each}" for each in ("diff-impact", "diff-impact, for a person", "pr"))},
+        f"{before}: pr": {f"{before}: build", f"{before}: diff-impact"},
         f"{over}: update": {f"{over}: before"},
         f"{over}: read": {f"{over}: before", f"{over}: update"},
         f"{judge.ONE}: update": {f"{judge.ONE}: before"},

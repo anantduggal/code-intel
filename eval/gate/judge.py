@@ -52,6 +52,8 @@ HANDED = "review-context"
 #: What stands there is told to be wrong
 SAYS_IT_FAILS = ("findings", "removed", "dead_code", "removed, referenced_by", "confirmed", "unreachable")
 NOT_RUN = "it did not run on the new side"
+#: How a ``pr`` ended that says in its answer that its checks failed: it has no findings, and the rest of it stands
+NO_CHECKS = "no checks"
 #: What stands in the place of an answer
 NO_ANSWER = ("crash", "none")
 THE_SAME = "answers that are the same"
@@ -452,7 +454,7 @@ class Told:
         for word in ("called_at", "lines", "places"):
             self.places(heading, row.get(word) or (), file)
         if isinstance(shown := row.get("proof"), list):  # the lines of a finding as a model gets them, each with its file
-            self.named.update((f"{heading}, proof", f"{each['path']}:{each['line']}") for each in shown)
+            self.named.update((f"{heading}, proof of {who}", f"{each['path']}:{each['line']}") for each in shown)
         for milder in (row.get("also_at") or {}).values():
             self.places(heading, milder, file)
         if isinstance(line, int):
@@ -466,7 +468,7 @@ def _is_acted_on(heading: str, field: str, before: str, after: str, tier: str | 
         return before in ('"alive"', "alive", "null") and after not in ('"alive"', "alive", "null")
     if heading == "tiers":
         return field in ("why", "unread") and tier in SAID_TO_BREAK
-    return "findings" in heading and field in OF_A_FINDING
+    return ("findings" in heading or heading == "flags") and field in OF_A_FINDING
 
 
 def fields(name: str, before: Told, after: Told, notes: Notes) -> Iterator[Fault]:
@@ -522,7 +524,10 @@ def answers(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator
             notes.seen[NEITHER[1]].append(f"{name} | {after['crash'].strip().splitlines()[-1][:200]}")
         if not before or not before.keys().isdisjoint(NO_ANSWER) or "crash" in after:
             continue
-        if new["ran"].get(name, new["ran"].get(QUESTIONS, {})).get("end") != "ok":
+        if NO_CHECKS in (ends := [side["ran"].get(name, side["ran"].get(QUESTIONS, {})).get("end") for side in (base, new)]):
+            # What the other side finds is no fault of it, and the rest of the answer stands
+            before, after = ({word: said for word, said in side.items() if word != "findings"} for side in (before, after))
+        if ends[1] not in ("ok", NO_CHECKS):
             continue  # told above, as what it is
         if not after or "none" in after:
             yield Fault("answer", name, f"no answer any more: {after.get('none', '')[-200:]}")

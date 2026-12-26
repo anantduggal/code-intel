@@ -214,7 +214,7 @@ class Side:
         many = str(self.project.get("names", 6))
         if self.wants(judge.QUESTIONS):
             out["answers"]["the whole project"] = self.read(judge.QUESTIONS, self.repo, "whole", "names", many, str(self.work / "names"))
-        if self.wants("dead"):
+        if self.wants("dead", "dead, for a person"):
             out["answers"]["dead"] = self.json("dead", self.repo, "dead", "--json", "--limit", "100000", "--db", self.graph("whole"))
         if self.wants("dead, for a person"):
             self.cli("dead, for a person", self.repo, "dead", "--db", self.graph("whole"))
@@ -294,7 +294,8 @@ class Side:
 
     @staticmethod
     def of_its_graph(name: str) -> list[str]:
-        """What is asked about a commit of the graph that lies there. The review is not: it builds both sides itself."""
+        """What is asked about a commit of the graph that lies there, in this order: a ``pr`` keeps graphs that the next one finds. The review is not: it
+        builds both sides itself, and keeps and finds nothing."""
         return [f"{name}: {command}{whom}" for command in ("diff-impact", "pr") for whom in ("", ", for a person")]
 
     def commit(self, out: dict[str, Any], nth: int, commit: str, why: str) -> None:
@@ -312,20 +313,25 @@ class Side:
             asked.append(("review", [spec, "--no-model", "--no-cache", "--no-description"], ["--format", "json"]))
         if nth == 0 and self.project.get("made"):  # a real one is asked where the graph of the commit before is there
             asked.append((judge.HANDED, [spec, "--no-cache"], ["--format", "json"]))
+        in_turn = self.of_its_graph(name)
+
+        def is_wanted(step: str) -> bool:
+            """Itself, or one after it, which would begin with less than it did in the first run."""
+            return self.wants(step, *(in_turn[in_turn.index(step) :] if step in in_turn else ()))
+
         for command, args, as_json in asked:
-            if self.wants(f"{name}: {command}"):
+            if is_wanted(f"{name}: {command}"):
                 self.said(out, f"{name}: {command}", repo, commit, command, *args, *as_json)
-            if nth == 0 and command != judge.HANDED and self.wants(f"{name}: {command}, for a person"):  # other code writes the text
+            if nth == 0 and command != judge.HANDED and is_wanted(f"{name}: {command}, for a person"):  # other code writes the text
                 self.cli(f"{name}: {command}, for a person", repo, command, *args)
 
     def said(self, out: dict[str, Any], name: str, repo: Path, commit: str, *args: str) -> None:
         """What a command answers about a commit, and the lines that it names."""
         answer = out["answers"][name] = self.json(name, repo, *args)
         checks = (answer or {}).get("checks")
-        if isinstance(checks, dict) and (
-            why := checks.pop("error", None)
-        ):  # a ``pr`` ends well where its checks do not, and says so in its answer
-            self.ran[name] |= {"end": "no checks", "why": why}
+        # A ``pr`` ends well where its checks do not, and says so in its answer
+        if isinstance(checks, dict) and (why := checks.pop("error", None)):
+            self.ran[name] |= {"end": judge.NO_CHECKS, "why": why}
         named = {what for _, what in judge.Told(answer or {}).named}
         out["texts"].update({f"{commit[:12]}:{place}": text for place, text in self.texts(repo, named).items()})
 

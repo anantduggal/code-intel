@@ -146,6 +146,7 @@ jobs:
           path: |
             base.json.gz
             new.json.gz
+            again-*.json.gz
             said.txt
             all.txt
           retention-days: 7
