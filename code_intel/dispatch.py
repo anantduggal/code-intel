@@ -21,7 +21,7 @@ import json
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from typing import Any, NamedTuple, NotRequired, Protocol, TypedDict
 
-from code_intel.constants import MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, FIELD_OVERRIDE_READ, FIELD_RUNTIME_FALLBACK, MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import KnowledgeGraph
 from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
@@ -34,6 +34,32 @@ _METHOD, _PROTOCOL = f":{NodeKind.METHOD}", "Protocol"
 _PYTHON = frozenset(PYTHON_EXTENSIONS)
 #: The languages where a type fits another by its shape (:class:`ByShape`). Go's does, too, and its build knows every type that fits.
 _FITS_BY_SHAPE = (_PYTHON, frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"}))
+
+
+def possible_field_route(kind: str, source_id: str, confidence: float | None, metadata: Mapping[str, Any] | str | None) -> bool:
+    """Whether test selection should mark a field read, binding or implicit invocation as possible."""
+    if kind == EdgeType.WRITES and source_id.endswith(f":{NodeKind.FIELD}"):
+        return True  # a subclass's binding does not run the base field's callable
+    if confidence is None or confidence > MAY_RUN:
+        return False
+    if kind in ASIDE_EDGES:
+        return True
+    return kind == EdgeType.REFERENCES and _field_marker(metadata, FIELD_RUNTIME_FALLBACK)
+
+
+def inherited_field_read(kind: str, metadata: Mapping[str, Any] | str | None) -> bool:
+    """Whether this read assumes that the base reader runs on an instance of a subclass."""
+    return kind == EdgeType.READS and _field_marker(metadata, FIELD_OVERRIDE_READ)
+
+
+def _field_marker(metadata: Mapping[str, Any] | str | None, marker: str) -> bool:
+    if not metadata:
+        return False
+    try:
+        fields = json.loads(metadata) if isinstance(metadata, str) else metadata
+    except ValueError:
+        return False
+    return isinstance(fields, Mapping) and bool(fields.get(marker))
 
 
 class Fit(NamedTuple):
@@ -123,6 +149,7 @@ class Dependent(TypedDict):
     via: str
     is_test: bool
     constructs: bool
+    possible_field_route: NotRequired[bool]
     through: NotRequired[str]
 
 

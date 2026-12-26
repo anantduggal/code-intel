@@ -154,9 +154,8 @@ def test_facts(ix: Index, sid: str, limit: int = MAX_TESTS) -> list[Fact]:
     out = []
     for hit in sorted(ix.selected_tests(sid), key=lambda h: (*h.rank(), h.node_id))[:limit]:
         hops = f"{hit.depth} hop(s)" if hit.depth is not None else hit.reason
-        out.append(
-            Fact(f"test:{hit.node_id}", "test", sid, hit.node.file_path, hit.node.start_line, "", f"selected test, reaches it: {hops}")
-        )
+        reach = "may reach it" if hit.may else "reaches it"
+        out.append(Fact(f"test:{hit.node_id}", "test", sid, hit.node.file_path, hit.node.start_line, "", f"selected test, {reach}: {hops}"))
     return out
 
 

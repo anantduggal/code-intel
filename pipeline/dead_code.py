@@ -29,7 +29,16 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
-from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, RUNS, USED_ON_VALUE, EdgeType, NodeKind
+from code_intel.constants import (
+    CLASS_FIELD_OWNER,
+    DUNDER_METHODS,
+    FIELD_RUNTIME_FALLBACK,
+    MODULE_HOOKS,
+    RUNS,
+    USED_ON_VALUE,
+    EdgeType,
+    NodeKind,
+)
 from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -1956,6 +1965,8 @@ def detect_dead_code(
     idle = {(n.file_path, name): set(lines) for n in files for name, lines in (n.metadata or {}).get(IDLE_LINES, {}).items()}
     # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
     for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
+        if edge.metadata.get(FIELD_RUNTIME_FALLBACK):
+            continue  # the field reference accounts for the class-time use
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
         target = symbol_by_id.get(edge.target_id)
@@ -1965,7 +1976,8 @@ def detect_dead_code(
         used = target if edge.type == EdgeType.REFERENCES else None
         if used is not None and used.kind == NodeKind.CONSTANT and is_python(used):
             continue  # the name-read rule judges it, by every read of its name, also where no link can say whose it is
-        user, source = symbol_by_id.get(edge.source_id) if edge.type == EdgeType.REFERENCES else None, edge.source_id
+        source = str(edge.metadata.get(CLASS_FIELD_OWNER) or edge.source_id)
+        user = symbol_by_id.get(source) if edge.type == EdgeType.REFERENCES else None
         if user is not None and user.kind == NodeKind.CONSTANT and is_python(user):
             source = file_ids[user.file_path]  # ``TABLE = {"a": table}``: the file runs that line, whoever asks for TABLE, a framework too
         callers_of[edge.target_id].add(source)

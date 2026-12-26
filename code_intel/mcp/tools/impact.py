@@ -21,7 +21,16 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, MAY_RUN, RUNS, EdgeType, NodeKind
+from code_intel.constants import (
+    ASIDE_EDGES,
+    CONSTRUCTOR_INIT,
+    FIELD_OVERRIDE_READ,
+    FIELD_RUNTIME_FALLBACK,
+    MAY_RUN,
+    RUNS,
+    EdgeType,
+    NodeKind,
+)
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -72,14 +81,19 @@ _METHOD_OWNERS = ("Class", "Interface", "Enum")
 
 
 def is_dependent_edge(edge_type: str, source_kind: str, target_kind: str) -> bool:
-    """Whether an edge's source depends on its target. The one rule for cold queries and the hot hubs."""
-    return edge_type in DEPENDENT_EDGE_WEIGHTS or (
+    """Whether an edge's source depends on its target. The one rule for all readers of a graph."""
+    return edge_type in ASIDE_EDGES or edge_type in DEPENDENT_EDGE_WEIGHTS or (
         edge_type == "DEFINES" and source_kind in ("Function", "Method") and target_kind in NESTED_KINDS)
 
 
 def dependent_weight(edge_type: str) -> float:
     """The weight a path through a dependent edge carries (see ``is_dependent_edge``)."""
-    return DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
+    return _NESTED_DEF_WEIGHT if edge_type == "DEFINES" else DEPENDENT_EDGE_WEIGHTS.get(edge_type, 1.0)
+
+
+def dependent_edge_types() -> tuple[str, ...]:
+    """Stored dependency types that need no further restriction on the two node kinds."""
+    return (*DEPENDENT_EDGE_WEIGHTS, *ASIDE_EDGES)
 
 
 _EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES", *ASIDE_EDGES])}
@@ -345,7 +359,7 @@ def _batch_query_callers(adapter: GraphStore | ServingGraph, target_ids: list[st
 
 def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> list[Dependent]:
     """The stored links of ``_batch_query_callers``, those of who reads or sets a field and of who sets a variable among them."""
-    weights = {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT, **dict.fromkeys(ASIDE_EDGES, 1.0)}
+    weights = {kind: dependent_weight(kind) for kind in (*dependent_edge_types(), "DEFINES")}
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.
@@ -355,13 +369,17 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
     rows = adapter.query(
         "SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, b.id, r.type, a.is_test, "
-        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0 "
+        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0, "
+        f"r.confidence <= {MAY_RUN} AND ((r.type = 'READS' AND instr(r.metadata, '{FIELD_OVERRIDE_READ}') > 0) OR "
+        f"(r.type = 'REFERENCES' AND instr(r.metadata, '{FIELD_RUNTIME_FALLBACK}') > 0)) "
         f"FROM {LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
         {"target_ids": target_ids, "types": [*weights]},
     )
-    rows = [r for r in rows if _is_dependent(r[7], r[2], r[6])]
-    return [
-        {
+    found: list[Dependent] = []
+    for r in rows:
+        if not _is_dependent(r[7], r[2], r[6]):
+            continue
+        row: Dependent = {
             "id": r[0],
             "name": r[1],
             "kind": r[2],
@@ -373,12 +391,14 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
             "is_test": bool(r[8]),
             "constructs": bool(r[9]),
         }
-        for r in rows
-    ]
+        if r[10]:
+            row["possible_field_route"] = True
+        found.append(row)
+    return found
 
 
 def _is_dependent(edge_type: str, source_kind: str, target_id: str) -> bool:
-    return edge_type in ASIDE_EDGES or is_dependent_edge(edge_type, source_kind, target_id.rsplit(":", 1)[-1])
+    return is_dependent_edge(edge_type, source_kind, target_id.rsplit(":", 1)[-1])
 
 
 def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
@@ -798,7 +818,7 @@ def who_reaches(node_id: str, adapter: Any, max_depth: int | None = None) -> tup
 
 def _only_may(row: Mapping[str, Any]) -> bool:
     """Whether this link only may be: a call through an interface, of an override, or on a value whose type nobody knows."""
-    return only_possible(row) or (row["via"] in RUNS and row["confidence"] <= MAY_RUN)
+    return bool(row.get("possible_field_route")) or only_possible(row) or (row["via"] in RUNS and row["confidence"] <= MAY_RUN)
 
 
 def _surest_and_nearest(row: dict[str, Any]) -> tuple[Any, ...]:
@@ -866,10 +886,8 @@ def batch_bfs_each(
     them: one query a level, however many symbols there are. ``alone``: the symbols whose members did not change with them, and
     of which no direct use surely breaks: a class of which one field changed, which who uses the class may never read.
     ``no_use``: which of these links of files are no use by the code of the file, see ``_traverse``."""
-    hubs = getattr(adapter, "impact_hubs", None)
-    ready = {s: hubs[s] for s in symbol_ids if s in hubs and s not in alone} if max_depth is None and isinstance(hubs, dict) else {}
-    members = _members_of(adapter, [s for s in symbol_ids if s not in ready and s not in alone])
-    seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
+    members = _members_of(adapter, [s for s in symbol_ids if s not in alone])
+    seeds = {s: {s, *members.get(s, ())} for s in symbol_ids}
     known = Dependents()
     of_files: list[Dependent] = []
     level = {s for found in seeds.values() for s in found}
@@ -889,7 +907,7 @@ def batch_bfs_each(
         unsure = {s for s in own if s in alone or _interface_of(s) in own}
         return _traverse(own, max_depth, partial(known.into, once=True), unsure, last=last)
 
-    return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
+    return {s: walk(seeds[s]) for s in symbol_ids}
 
 
 def _interface_of(symbol_id: str) -> str:

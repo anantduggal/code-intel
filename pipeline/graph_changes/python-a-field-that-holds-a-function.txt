@@ -1,0 +1,1 @@
+Class-body callable bindings and possible overrides now produce links through the fields that hold them.

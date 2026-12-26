@@ -2,10 +2,10 @@
 
 Signals, strongest first:
 
-1. **Graph reach.** Tests that reach the target backwards through dependent edges (CALLS, EXTENDS, IMPLEMENTS,
-   IMPORTS, USES_TYPE), 6 hops deep by default, plus two hops the graph has no edge for: a method to its class
-   (INSTANCE: whoever holds an object of it may run it; such hits are marked "may") and a class to the code that
-   names it (MENTION). Score: path confidence, decayed by 0.85 per hop past the first.
+1. **Graph reach.** Tests that reach the target backwards through impact's dependent edges, including field reads
+   and writes, 6 hops deep by default. Two more hops go from a method to its class (INSTANCE) and from a class to
+   the code that names it (MENTION). Instance hops and possible field routes are marked "may". Score: path
+   confidence, decayed by 0.85 per hop past the first.
 2. **Fixtures.** A pytest fixture (``@pytest.fixture``) that reaches the target selects the tests that take it as a
    parameter, in the fixture's own file or under its conftest's folder. A call on a fixture's object
    (``runner.invoke``) reaches the method it names. The graph cannot see injection by parameter name, so this step
@@ -32,6 +32,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
+from enum import IntEnum
 from functools import cache, cached_property
 from pathlib import Path
 from typing import Any
@@ -46,11 +47,11 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
-from code_intel.advanced.trace import EdgeInfo
-from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
+from code_intel.advanced.trace import _DISPATCH, _OVERRIDE, EdgeInfo
+from code_intel.constants import DEFINITION_KINDS, MAY_RUN, SCOPE_KINDS
 from code_intel.db import GraphStore
 from code_intel.mcp.formatting import notes_of, shell_word
-from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
+from code_intel.mcp.tools.impact import dependent_edge_types, dependent_weight
 from pipeline.languages.of_file import suffix
 from pipeline.py_imports import bound_by
 from pipeline.ts_import_resolver import files_behind
@@ -83,7 +84,7 @@ class SelectedTest:
     reason: str  # "is the test" / "calls" / "fixture" / "fixture call" / "name"
     depth: int | None = None
     via: str = ""  # the target / fixture it reaches, for the explanation
-    may: bool = False  # the path holds an object of a class whose method reaches the target (an INSTANCE hop)
+    may: bool = False  # the path takes a possible field route or an INSTANCE hop
     named: bool = False  # the test file is named after the target's module or class (a tie-breaker in the ranking)
     target: str = ""  # the id of the target it reaches, of several the one its path starts from
 
@@ -106,7 +107,7 @@ class SelectedTest:
         }
 
     def rank(self) -> tuple[int, int, int, float]:
-        """Sort key: a path without an INSTANCE hop first; then fewer hops; then a test file named after the target's module
+        """Sort key: a definite path first; then fewer hops; then a test file named after the target's module
         or class; then confidence."""
         return (int(self.may), self.depth if self.depth is not None else 99, int(not self.named), -self.score)
 
@@ -529,6 +530,7 @@ _INSTANCE_FULL_AT = 5  # public methods: up to this many, the hop keeps its full
 # graph records calls, not name references, so the hop reads the source of the files that import the class.
 MENTION = "MENTION"
 _MENTION_CONF = 0.6
+FIELD_BINDING = "FIELD_BINDING"
 
 
 def _dispatchable(name: str) -> bool:
@@ -670,7 +672,14 @@ class _Mentions:
         return out
 
 
-_State = tuple[str, bool]  # (node, whether the path to it already took its one INSTANCE hop)
+class _Route(IntEnum):
+    DIRECT = 0
+    FIELD = 1  # a definite route through a callable stored in a class field
+    POSSIBLE_FIELD = 2
+    INSTANCE = 3  # only this state has spent the path's one INSTANCE hop
+
+
+_State = tuple[str, _Route]
 _Best = dict[_State, tuple[int, float, str]]  # state -> (depth, path confidence, edge type of its last hop)
 
 
@@ -683,7 +692,7 @@ def dependents(
     read_text: ReadText | None = None,
 ) -> dict[str, tuple[int, float, str, bool]]:
     """Everything that depends on ``seeds`` within ``max_depth`` hops: id -> (depth, path confidence, edge type,
-    whether the path takes an INSTANCE hop). A node reached both ways keeps the path without one.
+    whether the path is possible). A node reached both ways keeps the definite path.
 
     The reverse search of ``trace`` (dependent edges, a base method for its overrides, a class for its constructor),
     plus two hops the graph has no edge for: a method to its class (INSTANCE: whoever holds an instance may run it)
@@ -694,15 +703,16 @@ def dependents(
     client whose other method takes a cart.
     """
     view = as_view(graph)
-    return _walk(view, seeds, max_depth, _Mentions(view, Source(roots, read_text)))
+    reached = _walk(view, seeds, max_depth, _Mentions(view, Source(roots, read_text)))
+    return {nid: (depth, conf, via, route >= _Route.POSSIBLE_FIELD) for nid, (depth, conf, via, route) in reached.items()}
 
 
 def _walk(
     view: GraphView, seeds: set[str], max_depth: int, mentions: _Mentions, origins: dict[_State, str] | None = None
-) -> dict[str, tuple[int, float, str, bool]]:
+) -> dict[str, tuple[int, float, str, _Route]]:
     """:func:`dependents`, reading class names through ``mentions`` (a :class:`Selector` keeps one for all its walks).
     ``origins`` holds the target of each seed, and gets that of each state reached: where its first path starts."""
-    best: _Best = {(s, False): (0, 1.0, "") for s in seeds}
+    best: _Best = {(s, _Route.DIRECT): (0, 1.0, "") for s in seeds}
     kinds: dict[str, str] = {}
     hops = _Hops(view, mentions, kinds)
     frontier: set[_State] = set(best)
@@ -714,11 +724,11 @@ def _walk(
         start = {st: best[st][1] for st in frontier}
         came = {st: origins[st] for st in frontier} if origins is not None else {}
         for g, methods in groups.items():  # it stands for all of them: as sure as the surest, and from the first origin
-            for flag in (False, True):
-                if states := [st for m in methods if (st := (m, flag)) in frontier]:
-                    start[g, flag] = max(start[st] for st in states)
+            for route in _Route:
+                if states := [st for m in methods if (st := (m, route)) in frontier]:
+                    start[g, route] = max(start[st] for st in states)
                     if origins is not None:
-                        came[g, flag] = min(came[st] for st in states)
+                        came[g, route] = min(came[st] for st in states)
         reached = _relax(edges, start, best, kinds, depth)
         if origins is not None:
             _note_origins(edges, came, known, origins)
@@ -729,26 +739,53 @@ def _walk(
 class _Hops:
     """The edges one level of the reverse search follows back from its frontier: the stored dependent edges (with
     trace's override and constructor hops), then a method to its class (INSTANCE), then a class to the code that
-    names it (MENTION, once per class)."""
+    names it (MENTION, with its places read once per class)."""
 
     def __init__(self, view: GraphView, mentions: _Mentions, kinds: dict[str, str]) -> None:
         self.view, self.kinds = view, kinds
         self.mentions = mentions
-        self.mentioned: set[str] = set()
 
     def into(self, frontier: set[_State]) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
         """The edges, and what stands for several methods of the frontier: the calls that may run any of these through an
         interface lead to it."""
         ids = {n for n, _ in frontier}
-        edges = list(self.view.reverse_edges(ids, tuple(DEPENDENT_EDGE_WEIGHTS), self.kinds))
+        stored = self.view.reverse_edges(ids, dependent_edge_types(), self.kinds)
+        # A base reader alone supplies no evidence that its receiver uses a subclass's binding.
+        # The holder hop below reaches code that actually uses the subclass.
+        edges = [link for link in stored if not link[2].inherited_field_read]
+        edges += self._field_holders(stored)
         calls, run = self.view.calls_through(ids, self.kinds)
         edges += [(src, f"may run: {g}", info) for src, g, info in calls]
         infos = self.view.infos(ids)
         edges += self._instance_hops(infos, frontier) + self._mention_hops(infos)
         return edges, {f"may run: {g}": methods for g, methods in run.items()}
 
+    def _field_holders(self, edges: list[tuple[str, str, EdgeInfo]]) -> list[tuple[str, str, EdgeInfo]]:
+        """Keep the direct possible route through the class that gives a field its callable."""
+        bindings: dict[str, list[str]] = defaultdict(list)
+        for source, target, info in edges:
+            if info.type == "REFERENCES" and self.kinds.get(source) == "Field":
+                bindings[source].append(target)
+        if not bindings:
+            return []
+        hop = EdgeInfo(FIELD_BINDING, MAY_RUN, None, possible_field_route=True)
+        out = []
+        for field_id, metadata in self.view.field(bindings, "metadata").items():
+            try:
+                owner = json.loads(metadata).get("owner")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if isinstance(owner, str) and owner.endswith(":Class"):
+                self.kinds[owner] = "Class"
+                out.extend((owner, target, hop) for target in bindings[field_id])
+        return out
+
     def _instance_hops(self, infos: dict[str, NodeInfo], frontier: set[_State]) -> list[tuple[str, str, EdgeInfo]]:
-        free = [i for i, n in infos.items() if n.kind == "Method" and (i, False) in frontier and _dispatchable(n.name)]
+        free = [
+            i
+            for i, n in infos.items()
+            if n.kind == "Method" and _dispatchable(n.name) and any((i, route) in frontier for route in _Route if route != _Route.INSTANCE)
+        ]
         owners = _owners(self.view, free)
         sizes = _public_method_counts(self.view, sorted({cid for _, cid in owners}))
         out = []
@@ -759,9 +796,21 @@ class _Hops:
         return out
 
     def _mention_hops(self, infos: dict[str, NodeInfo]) -> list[tuple[str, str, EdgeInfo]]:
-        classes = [n for i, n in infos.items() if n.kind in _TYPE_KINDS and i not in self.mentioned]
-        self.mentioned |= {c.id for c in classes}
+        classes = [n for n in infos.values() if n.kind in _TYPE_KINDS]
         return [(sid, cid, EdgeInfo(MENTION, _MENTION_CONF, None)) for sid, cid in self.mentions.referrers_of(classes)]
+
+
+def _route_of(source: str, info: EdgeInfo) -> _Route:
+    if info.type == INSTANCE:
+        return _Route.INSTANCE
+    if info.possible_field_route:
+        return _Route.POSSIBLE_FIELD
+    return _Route.FIELD if info.type == "REFERENCES" and source.endswith(":Field") else _Route.DIRECT
+
+
+def _cannot_follow(route: _Route, hop: _Route, info: EdgeInfo) -> bool:
+    # A virtual base caller supplies no evidence for the receiver that holds this callable.
+    return hop == route == _Route.INSTANCE or (route in (_Route.FIELD, _Route.POSSIBLE_FIELD) and info.type in (_OVERRIDE, _DISPATCH))
 
 
 def _relax(
@@ -775,11 +824,12 @@ def _relax(
     """
     reached: set[_State] = set()
     for src, dst, info in edges:
-        for flag in (False, True):
-            if (dst, flag) not in start or (info.type == INSTANCE and flag):
-                continue  # one INSTANCE hop per path
-            state = (src, flag or info.type == INSTANCE)
-            conf = start[(dst, flag)] * info.confidence * DEPENDENT_EDGE_WEIGHTS.get(info.type, 1.0)
+        hop = _route_of(src, info)
+        for route in _Route:
+            if (dst, route) not in start or _cannot_follow(route, hop, info):
+                continue
+            state = (src, max(route, hop))
+            conf = start[dst, route] * info.confidence * dependent_weight(info.type)
             if _offer(best, state, (depth, conf, info.type)) and kinds.get(src) != "File":
                 reached.add(state)  # nothing depends on a file's code through the file
     return reached
@@ -790,10 +840,11 @@ def _note_origins(edges: list[tuple[str, str, EdgeInfo]], came: dict[_State, str
     ``came``: that of each state of the frontier."""
     found: dict[_State, str] = {}
     for src, dst, info in edges:
-        for flag in (False, True):
-            state = (src, flag or info.type == INSTANCE)
-            if (dst, flag) in came and state not in known and not (info.type == INSTANCE and flag):
-                found[state] = min(found.get(state, came[dst, flag]), came[dst, flag])
+        hop = _route_of(src, info)
+        for route in _Route:
+            state = (src, max(route, hop))
+            if (dst, route) in came and state not in known and not _cannot_follow(route, hop, info):
+                found[state] = min(found.get(state, came[dst, route]), came[dst, route])
     origins.update(found)
 
 
@@ -811,18 +862,17 @@ def _offer(best: _Best, state: _State, path: tuple[int, float, str]) -> bool:
 
 
 def _next_frontier(reached: set[_State], best: _Best) -> set[_State]:
-    """The states to expand next: a node reached without an INSTANCE hop needs no second visit with one."""
-    return {st for st in reached if not (st[1] and (st[0], False) in best)}
+    """A node reached by a stronger route need not also be expanded by a weaker one."""
+    return {(node, route) for node, route in reached if not any((node, stronger) in best for stronger in _Route if stronger < route)}
 
 
-def _per_node(best: _Best, seeds: set[str]) -> dict[str, tuple[int, float, str, bool]]:
-    """One answer per node, seeds left out: the path without an INSTANCE hop first, then the shallower, then the
-    surer one."""
-    out: dict[str, tuple[int, float, str, bool]] = {}
-    for (node, flag), (d, conf, etype) in best.items():
+def _per_node(best: _Best, seeds: set[str]) -> dict[str, tuple[int, float, str, _Route]]:
+    """One answer per node, seeds left out: the strongest route, then the shallower, then the higher confidence."""
+    out: dict[str, tuple[int, float, str, _Route]] = {}
+    for (node, route), (d, conf, etype) in best.items():
         old = out.get(node)
-        if d > 0 and (old is None or (flag, d, -conf) < (old[3], old[0], -old[1])):
-            out[node] = (d, conf, etype, flag)
+        if d > 0 and (old is None or (route, d, -conf) < (old[3], old[0], -old[1])):
+            out[node] = (d, conf, etype, route)
     return {k: v for k, v in out.items() if k not in seeds}
 
 
@@ -901,7 +951,7 @@ def select_tests(
     fall back to the name reads the build stores, and fixture-object calls are skipped.
 
     Each hit's tier is stable: ``depth`` (hops; 0 = the target is the test; None = a name guess), ``may`` (the path
-    goes through an object of a class), ``reason``. Direct = ``depth is not None and not may``. Sorted by
+    takes a possible field route or goes through an object of a class), ``reason``. Direct = ``depth is not None and not may``. Sorted by
     :meth:`SelectedTest.rank`.
     """
     return Selector(graph, roots=roots, read_text=read_text).select(targets, max_depth=max_depth)
@@ -926,9 +976,10 @@ class Selector:
         the tests that use a fixture it reaches, then calls on fixture objects, then tests named after a target."""
         hits = _Hits()
         seeds = self._seeds(targets, hits)
-        origins = {(seed, False): target for seed, target in seeds.items()}
-        deps = _walk(self.view, set(seeds), max_depth, self._mentions, origins)
-        starts = {**seeds, **{nid: origins[(nid, may)] for nid, (_, _, _, may) in deps.items()}}
+        origins = {(seed, _Route.DIRECT): target for seed, target in seeds.items()}
+        reached = _walk(self.view, set(seeds), max_depth, self._mentions, origins)
+        starts = {**seeds, **{nid: origins[nid, route] for nid, (_, _, _, route) in reached.items()}}
+        deps = {nid: (depth, conf, via, route >= _Route.POSSIBLE_FIELD) for nid, (depth, conf, via, route) in reached.items()}
         self._graph_hits(deps, starts, {t.id: t.qualified for t in targets}, hits)
         if self.source and self._typed:
             self._fixture_calls({**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}, starts, hits)
@@ -1276,7 +1327,7 @@ def format_tests_for(result: SelectionResult, *, token_budget: int = DEFAULT_TOK
     files = len({h.node.file_path for h in hits})
     parts = [
         f"{direct} reach it",
-        f"{may} hold an object of a class that does" if may else "",
+        f"{may} may reach it through a field or class instance" if may else "",
         f"{named} are named after it" if named else "",
     ]
     budget.add(
@@ -1287,7 +1338,7 @@ def format_tests_for(result: SelectionResult, *, token_budget: int = DEFAULT_TOK
         budget.add(f"Then all {len(hits)}:\n" + _in_lines(result.commands))
     else:
         budget.add("\nRun:\n" + _in_lines(result.commands))
-    budget.add('\nClosest first (hops from the code; "may" = through an object of a class whose method reaches it):')
+    budget.add('\nClosest first (hops from the code; "may" = through a possible field route or class instance):')
     shown = 0
     for i, h in enumerate(hits[:max_tests], 1):
         why = _REASON.get(h.reason, h.reason)

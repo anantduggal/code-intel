@@ -111,20 +111,26 @@ def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp
 def test_only_an_update_starts_with_a_copy_of_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     """A full build writes a new one, whatever ``--db`` calls it."""
     from code_intel.freshness import revisions
+    from code_intel.freshness.made_here import MadeHere, digests_of
 
     repo = _shop(tmp_path)
     db = tmp_path / "state" / name
     assert _build(repo, db).exit_code == 0
+    assert not (graph_dir(db) / "hot_graph.json").exists()
     (graph_dir(db) / "graph.pickle").write_bytes(b"the graph a second time, as an older version kept it")
+    (graph_dir(db) / "hot_graph.json").write_text("the answers for a few symbols, as an older version kept them")
     clone, copied = revisions.clone_or_copy, []
     monkeypatch.setattr(revisions, "clone_or_copy", lambda src, dst: copied.append(dst.name) or clone(src, dst))
     assert _build(repo, db).exit_code == 0
     assert "manifest.json" in copied and "graph.db" not in copied and "graph.pickle" not in copied
+    assert not (graph_dir(db) / "hot_graph.json").exists()
     copied.clear()
+    (graph_dir(db) / "hot_graph.json").write_text("the same, before an update")
+    MadeHere(repo.path).note_build(graph_dir(db).name, digests_of(graph_dir(db)))  # which says that its build wrote all of these
     repo.write("shop/added_here.py", "def added_here():\n    return 1\n")
     repo.commit("one more file")
     assert _build(repo, db, "--incremental").exit_code == 0
-    assert copied.count("graph.db") == 1
+    assert copied.count("graph.db") == 1 and not (graph_dir(db) / "hot_graph.json").exists()
 
 
 def test_crash_before_publish_keeps_current_and_gc_cleans_up(tmp_path: Path) -> None:
