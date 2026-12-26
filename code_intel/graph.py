@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
+import operator
 import pickle
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
-from typing import Any, cast
+from types import MappingProxyType
+from typing import Any, NamedTuple, cast
 
 from code_intel.constants import ASIDE_EDGES, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
+
+logger = logging.getLogger(__name__)
 
 # Language plug-ins write these during tracing (decision 0060). They are inputs to global analysis.
 _DEAD_CODE_INPUTS = frozenset({"dead_code_root", "dead_code_roots", "dead_code_refs", "dead_code_unsure", "dead_code_unplaced", "dead_code_uses"})
@@ -113,12 +118,33 @@ def places_at(confidence: float | None, metadata: str | Mapping[str, Any] | None
     return joined_places(sure_places(confidence, places_of(json.loads(metadata) if isinstance(metadata, str) else metadata)))
 
 
-def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[dict[tuple[str, str, EdgeType], Edge], int, int]:
+#: Which link it is in the store, which has one for each source, target and type.
+Pair = tuple[str, str, EdgeType]
+_NO_LINKS: Mapping[Pair, Edge] = MappingProxyType({})
+
+
+class _Joined(NamedTuple):
+    """The links as they are stored, and the symbols at their ends. ``of`` is the graph's list of links, which they were when this was made.
+    What was added since stands in it behind them; after any other change the graph has another list."""
+
+    of: list[Edge]
+    links: dict[Pair, Edge]
+    ends: set[str]
+
+
+def one_for_each_pair(
+    edges: Iterable[Edge],
+    node_ids: Container[str],
+    opened: Mapping[Pair, Edge] = _NO_LINKS,
+    beside: Mapping[Pair, Edge] = _NO_LINKS,
+) -> tuple[dict[Pair, Edge], int, int]:
     """The links that are stored, by source, target and type, and how many had an end that is no symbol or stood beside
     another one. Of several the one that :func:`outranks` stays, with the places of all of them as ``places``, and with what each of them said
-    as ``calls`` (:func:`each_call`)."""
-    best: dict[tuple[str, str, EdgeType], Edge] = {}
-    several: dict[tuple[str, str, EdgeType], list[Edge]] = {}
+    as ``calls`` (:func:`each_call`). ``opened``: the stored links that some of them were opened from. One whose calls
+    say the same as before stays, also where a stage has followed them again: who changes what this gives adds a marker
+    (``pipeline/graph_changes``), or an update keeps the old. ``beside``: what this gave for the links before these."""
+    best: dict[Pair, Edge] = {**beside}
+    several: dict[Pair, list[Edge]] = {}
     dangling = duplicates = 0
     for edge in edges:
         if edge.source_id not in node_ids or edge.target_id not in node_ids:
@@ -129,6 +155,9 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
             duplicates += 1
             several.setdefault(key, [first]).append(edge)
     for key, links in several.items():
+        if (stored := opened.get(key)) is not None and _said_by_each(stored) == [(link.confidence, link.metadata) for link in links]:
+            best[key] = stored
+            continue
         joined = sorted((call for link in links for call in each_call(link)), key=_by_place)
         kept = functools.reduce(lambda kept, edge: edge if outranks(edge, kept) else kept, sorted(joined, key=_by_pass))
         each = joined_places((at for e in joined for at in sure_places(e.confidence, places_of(e.metadata))), below=kept.confidence)
@@ -167,17 +196,22 @@ def _each_call(kept: Edge, joined: list[Edge]) -> list[list[Any]]:
     return out
 
 
+def _said_by_each(edge: Edge) -> list[tuple[float, dict[str, Any]]]:
+    """The confidence and the metadata of each of the calls that *edge*, which has ``calls``, stands for."""
+    said = {key: value for key, value in edge.metadata.items() if key not in _OF_ALL}
+    return [
+        (confidence, {key: value for key, value in said.items() if key not in lacks} | own)
+        for confidence, own, *more in edge.metadata["calls"]
+        for lacks in [more[0] if more else ()]
+    ]
+
+
 def each_call(edge: Edge) -> list[Edge]:
     """The calls that a stored link stands for, as they were before :func:`one_for_each_pair` joined them: for who asks what one of
     them says. Any other link is itself."""
-    if (calls := edge.metadata.get("calls")) is None:
+    if edge.metadata.get("calls") is None:
         return [edge]
-    said = {key: value for key, value in edge.metadata.items() if key not in _OF_ALL}
-    return [
-        replace(edge, confidence=confidence, metadata={key: value for key, value in said.items() if key not in lacks} | own)
-        for confidence, own, *more in calls
-        for lacks in [more[0] if more else ()]
-    ]
+    return [Edge(edge.source_id, edge.target_id, edge.type, confidence, said) for confidence, said in _said_by_each(edge)]
 
 
 def _record(table: dict[str, frozenset[str]], file_path: str, sources: Iterable[str]) -> None:
@@ -224,11 +258,15 @@ class KnowledgeGraph:
     _unanswered: frozenset[str] = frozenset()
     # Language id -> what its phases want to find again at the next update: text, numbers, lists and mappings by text, theirs to choose.
     kept: dict[str, Any] = field(default_factory=dict)
-    # The links by kind, for ``get_edges``: of which list, how many of it are sorted in, and they. It is no field: those are all stored.
+    # No fields, for those are all stored. The links by kind, for ``get_edges``: of which list, how many of it are sorted in, and they.
     _by_kind = None
+    # The stored links that stand for several calls, which :meth:`open_links` took apart.
+    _opened = _NO_LINKS
+    # What :meth:`normalize_for_storage` made of the links.
+    _joined = None
 
     def __getstate__(self) -> dict[str, object]:
-        return {name: held for name, held in vars(self).items() if name != "_by_kind"}
+        return {name: held for name, held in vars(self).items() if name not in ("_by_kind", "_opened", "_joined")}
 
     def kept_for_updates(self) -> dict[str, Any]:
         """All that this object holds beside its symbols and links, as values that JSON knows, by the field's name."""
@@ -294,7 +332,7 @@ class KnowledgeGraph:
 
     def _order(self, key: Callable[[Edge], Any]) -> None:
         self._edges.sort(key=key)
-        self._by_kind = None
+        self._by_kind = self._joined = None
 
     def iter_nodes(self) -> Iterable[Node]:
         """Iterate nodes without copying. Use in read-only loops."""
@@ -487,8 +525,9 @@ class KnowledgeGraph:
         self._nodes = dict(sorted(self._nodes.items()))
         if normalize:
             self.normalize_for_storage()
+            joined = self._stored()
             # Storage keeps one edge per triple. Confidence and metadata cannot break any more ties.
-            self._order(lambda e: (e.source_id, e.target_id, e.type))
+            self._keep(dict(sorted(joined.links.items(), key=operator.itemgetter(0))), joined.ends)
             return
         self._order(lambda e: (
             e.source_id, e.target_id, e.type.value, -float(e.confidence),
@@ -529,16 +568,39 @@ class KnowledgeGraph:
         Returns:
             (dangling edges removed, duplicate edges removed, unreferenced externals removed)
         """
-        kept, dangling, duplicates = one_for_each_pair(self._edges, self._nodes)
-        self._edges = list(kept.values())
-        touched = {end for source, target, _ in kept for end in (source, target)}
-        externals = [nid for nid, n in self._nodes.items() if n.kind == NodeKind.EXTERNAL_MODULE and nid not in touched]
+        done: _Joined | None = self._joined
+        if done is None or done.of is not self._edges or not done.ends <= self._nodes.keys():
+            done = _Joined([], {}, set())
+        kept, dangling, duplicates = one_for_each_pair(islice(self._edges, len(done.links), None), self._nodes, self._opened, done.links)
+        ends = done.ends.union(end for source, target, _ in islice(kept, len(done.links), None) for end in (source, target))
+        self._keep(kept, ends)
+        self._opened = _NO_LINKS
+        externals = [nid for nid, n in self._nodes.items() if n.kind == NodeKind.EXTERNAL_MODULE and nid not in ends]
         for nid in externals:
             del self._nodes[nid]
         return dangling, duplicates, len(externals)
 
+    def _keep(self, links: dict[Pair, Edge], ends: set[str]) -> None:
+        self._edges = list(links.values())
+        self._joined = _Joined(self._edges, links, ends)
+
+    def _stored(self) -> _Joined:
+        """What :meth:`normalize_for_storage` made, or the same made now where a stage has added or taken away since."""
+        done: _Joined | None = self._joined
+        if done is None or done.of is not self._edges or len(done.links) != len(self._edges) or not done.ends <= self._nodes.keys():
+            links, dangling, _ = one_for_each_pair(self._edges, self._nodes)
+            if dangling:
+                logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
+            return _Joined(self._edges, links, set())
+        return done
+
+    def stored_links(self) -> dict[Pair, Edge]:
+        """The links that are stored, by source, target and type: both ends are there, and one for each (:func:`one_for_each_pair`)."""
+        return self._stored().links
+
     def open_links(self) -> None:
-        """Each call has a link of its own again, as before :meth:`normalize_for_storage`."""
+        """Each call has a link of its own again, as before :meth:`normalize_for_storage`, which joins only those that are other ones by then."""
+        self._opened = {(link.source_id, link.target_id, link.type): link for link in self._edges if "calls" in link.metadata}
         self._edges = [call for link in self._edges for call in each_call(link)]
 
     def remove_edges_of_type(self, edge_type: EdgeType) -> int:
