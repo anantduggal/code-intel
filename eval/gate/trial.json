@@ -1,0 +1,22 @@
+{
+ "at_once": 3,
+ "pairs": [
+  {
+   "base": "13490a698c0986e6e367213a85cb73061b23d049",
+   "new": "64b600230a61f88a00c2a38340a4e9ddee3bdd38",
+   "shown": "slow in Go",
+   "projects": [
+    "golang-sys"
+   ]
+  },
+  {
+   "base": "13490a698c0986e6e367213a85cb73061b23d049",
+   "new": "13490a698c0986e6e367213a85cb73061b23d049",
+   "shown": "two real commits",
+   "projects": [
+    "marshmallow",
+    "pydantic"
+   ]
+  }
+ ]
+}
