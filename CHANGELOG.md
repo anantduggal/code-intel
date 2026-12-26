@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A test of what Codex can learn about your files no longer fails with codex 0.180.** It knew a refusal by one word, which that version says in others. It asks now what a script has said of its
+  answers, and a second script shows that this can be read. Nothing changes in how code-intel behaves.
 - **`diff-impact`, `pr` and `review` name the Python code that still uses a constant or a variable you take away.** Rename `LIMIT` in `shop/rates.py`, and
   `from shop.rates import LIMIT` in another file fails when it is loaded. For a function that was said; for a value the answer was only "code outside
   every function and class changed; what reads it is not followed". Now each place is named, also where the package or a star import gives the name on.
