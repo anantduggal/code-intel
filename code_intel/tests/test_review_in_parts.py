@@ -92,6 +92,13 @@ def test_each_part_reads_all_that_people_changed_where_that_is_short_and_only_it
         assert f"\n## The diff\n{by_people}\n" in text and "+two" not in text and "- uv.lock (no person wrote it)\n" in text
         assert set(re.findall(r"\n## (\S+), whole, after the change\n", text)) == {*own} & asked.shown
         assert "2 readers look at this change at the same time, each at the whole diff above and at some of its files." in text
+        yours = text.rpartition("\n## Your part\n")[
+            2
+        ]  # the worst point of the change belongs to nobody alone: each looks for it, and then at its own files
+        assert (
+            "First answer one question on the whole diff above, whatever files are yours: what is the worst that" in yours
+            and "Then walk the changed functions of THESE files" in yours
+        )
         assert "\n## From other files of this change\n" not in text
     monkeypatch.setattr(alone, "FOR_ALL", len(by_people) - 1)
     assert not any(by_people in text for text in _asked(shop)[0].texts)
@@ -118,6 +125,7 @@ def test_of_a_long_diff_each_part_has_that_of_its_own_files_and_the_names_of_the
         assert "report at most three, the worst, marked the same, and only serious ones: " in text and SMALL_OLD_ONES in text
         yours = text.rpartition("\n## Your part\n")[2]
         assert "2 readers look at this change at the same time" in yours and ONE_POINT in yours
+        assert "First answer one question" not in text and "Walk the changed functions of THESE files" in yours  # it has not the whole diff
     assert "+two" in asked.in_one[0] and ONE_POINT not in asked.in_one[0]
 
 

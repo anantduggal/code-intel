@@ -177,6 +177,12 @@ def _named(piece: Piece) -> str:
     return f"{_where(piece)}: {', '.join(piece.functions)}" if piece.functions else _where(piece)
 
 
+#: What each part that has the whole diff is asked before it goes to its own files. A fault between two files belongs to no part alone, and of fifteen serious points two were
+#: said by more than one part: so each of them looks for the worst one.
+WORST = """First answer one question on the whole diff above, whatever files are yours: what is the worst that this change does to somebody who updates to it, or who uses \
+it, and through which line? That is the first issue of your list, also where all of it lies in the files of others; where the change harms nobody, there is none. Then """
+
+
 def _yours(part: Share, many: int, is_for_all: bool) -> str:
     """What a part is asked to do, behind all that it is to read."""
     whole = [piece.path for piece in part.pieces if piece.code and not piece.of]
@@ -198,7 +204,8 @@ def _yours(part: Share, many: int, is_for_all: bool) -> str:
     return (
         f"## Your part\n{many} readers look at this change at the same time, each at {each}. Yours are {mine}. "
         + (f"The changed functions in them: {'; '.join(functions)}. " if functions else "")
-        + "Walk the changed functions of THESE files, each of them, and report the problems whose cause or whose harm lies in them. One cause that shows at several places is one point: name the places in its sentence. "
+        + (f"{WORST}walk" if is_for_all else "Walk")
+        + " the changed functions of THESE files, each of them, and report the problems whose cause or whose harm lies in them. One cause that shows at several places is one point: name the places in its sentence. "
         f"{rest}; what lies in those files alone is for the other readers. Answer with the one JSON object."
     )
 
