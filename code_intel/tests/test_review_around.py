@@ -10,6 +10,7 @@ import os
 import shlex
 import sys
 import time
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -430,32 +431,30 @@ def test_an_issue_that_cannot_be_read_takes_no_other_with_it(shop, codex, graph)
 
 
 def test_a_program_that_still_says_something_is_waited_for(monkeypatch, tmp_path):
-    """By a clock that goes on by two thirds of the time it may be silent with each step it says: three steps are twice that time. The first
-    look at the clock starts the steps, and it ends only when it was still waited for after the last."""
-    begin, steps, end, after = tmp_path / "begin", tmp_path / "steps", tmp_path / "end", []
-    program = f"""
+    """By a clock that goes on by two thirds of the time it may be silent with each step it says: three steps are twice that time. It says one
+    step at each look at the clock, which waits for it: so none is missed, and none comes between the look and what is made of it."""
+    program = """
 import pathlib, sys, time
-begin, steps, end = map(pathlib.Path, {[str(begin), str(steps), str(end)]!r})
-def until(there):
-    while not there.exists():
+def at_look(n):
+    while not pathlib.Path(sys.argv[1], f"look {n}").exists():
         time.sleep(0.01)
-until(begin)
 for n in range(1, 4):
-    print("a step", file=sys.stderr, flush=True)
-    steps.write_text("x" * n)
-    time.sleep(0.15)
-until(end)
+    at_look(n)
+    print(sys.argv[2], file=sys.stderr, flush=True)
+    pathlib.Path(sys.argv[1], f"said {n}").touch()
+at_look(7)  # three looks with nothing new: it is waited for all the same
 print("all")
 """
-    second = around.Around([sys.executable, "-c", program], "a model")
+    command = [sys.executable, "-c", program, str(tmp_path), around.THERE]  # so the time for the graph, by the real clock, has no say
+    second, looks = around.Around(command, "a model"), count()
 
     def clock() -> float:
-        begin.touch()
-        said = len(steps.read_text()) if steps.exists() else 0
-        after.extend([said] if said == 3 else [])
-        if len(after) > 3:
-            end.touch()
-        return said * around.SILENT * 2 / 3
+        look = next(looks)  # the first one is before the program is waited for
+        (tmp_path / f"look {look}").touch()
+        while look in (1, 2, 3) and not (tmp_path / f"said {look}").exists():
+            assert second._watch.is_alive()  # one that broke off says no more
+            time.sleep(0.01)
+        return min(look, 3) * around.SILENT * 2 / 3
 
     monkeypatch.setattr(around, "time", SimpleNamespace(monotonic=clock))
     second._wait()
