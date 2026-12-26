@@ -1,0 +1,1 @@
+Rust: `b"GET"` has the type `&[u8; 3]` and `c"GET"` is a `&CStr`, so that `Method::from(b"GET")` leads to the impl for bytes; `list[1..]` is a part of the list and none of its elements.
