@@ -98,6 +98,65 @@ class Declared:
         return run
 
 
+class Branches:
+    if wrap:  # wrap
+        steps = [ready]  # ready
+
+        def ready(server=None):
+            return "Branches.ready"
+
+        after = [ready]  # Branches.ready
+    else:
+        other = [ready]  # ready
+    either = [ready]  # Branches.ready
+
+
+class Tried:
+    try:
+
+        def ready(server=None):
+            return "Tried.ready"
+
+    except ValueError:
+        ready = None
+    steps = [ready]  # Tried.ready
+
+
+class Passed:
+    ready = ready  # ready
+    steps = [ready]  # ready
+
+    def go(self, run=ready):  # ready
+        return run
+
+
+class Given:
+    ready: object = ready  # ready
+    ready, limit = ready, 1  # ready
+    ready = staticmethod(ready)  # ready
+    if limit:
+        ready = wrap(f=ready)  # ready wrap
+    steps = [ready]  # ready
+
+
+class Another:
+    ready = ready()  # ready
+    steps = [ready]
+
+
+class Sum:
+    ready = ready + ready  # ready
+    steps = [ready]
+
+
+class Named:
+    def ready(server=None):
+        return "Named.ready"
+
+    other = ready  # Named.ready
+    steps = [other]  # Named.ready
+
+
 class Child(Handed):
     steps = [ready]  # ready
 

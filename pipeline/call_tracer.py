@@ -1667,10 +1667,8 @@ def _extract_from_children(
     file_reads: _FileReads | None = None,
     own: _ClassBody | None = None,
 ) -> None:
-    """Walk top-level children to find function/class definitions and extract calls. ``own``: the class body, where these are a part of it."""
-    own = own or _ClassBody()
+    """Walk top-level children to find function/class definitions and extract calls. ``own``: what names mean in the class body that these stand in."""
     for child in children:
-        first, inner = len(out), len(out.comps)
         actual = child
         decorator_nodes: list[Any] = []
 
@@ -1713,12 +1711,9 @@ def _extract_from_children(
             dec_owner = (_existing(graph, class_node_id) if class_name else None) or file_node_id
             header = len(out)
             _walk_header(actual, out, dec_owner, file_path, None, {}, caller_id)
-            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(own.defs), reads=file_reads))
+            _apply_closure(out[header:], _Closure(module_hints or {}, own.names_at(child.start_point) if own is not None and len(out) > header else frozenset(), reads=file_reads))
             for dec_node in decorator_nodes:
                 _extract_decorator_calls(dec_node, out, dec_owner, file_path, None, caller_id)
-            if class_name:
-                own.seen_by(out, header, inner)
-                own.bind(func_name, _existing(graph, f"{file_path}:{class_name}.{func_name}:{NodeKind.METHOD}"))
 
         elif actual.type == "class_definition":
             name_node = actual.child_by_field_name("name")
@@ -1736,14 +1731,12 @@ def _extract_from_children(
             # Calls in the header (``class A(make_base(X)):``)
             header = len(out)
             _walk_header(actual, out, dec_owner, file_path, None, {}, _existing(graph, cls_node_id))
-            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(own.defs), reads=file_reads))
-            if class_name:
-                own.seen_by(out, first, inner)
-                own.bind(cls_name, None)
+            _apply_closure(out[header:], _Closure(module_hints or {}, own.names_at(child.start_point) if own is not None and len(out) > header else frozenset(), reads=file_reads))
 
             # Recurse into class body for methods
             body = actual.child_by_field_name("body")
             if body:
+                start, inner, names = len(out), len(out.comps), _ClassBody(body, _methods_of(graph, file_path, full_cls_name))
                 _extract_from_children(
                     body.children,
                     out,
@@ -1754,7 +1747,9 @@ def _extract_from_children(
                     class_node_id=cls_node_id,
                     module_hints=module_hints,
                     file_reads=file_reads,
+                    own=names,
                 )
+                names.give_to(out, start, inner)
 
         else:
             # Module-level or class-body statement (assignments, ``if __name__ ==
@@ -1763,44 +1758,182 @@ def _extract_from_children(
             _walk_scope_statement(
                 child, out, file_path, file_node_id, graph, class_name, class_node_id, own,
             )
-            if class_name:
-                own.seen_by(out, first, inner)
-                own.after(child)
 
 
-@dataclass
+def _methods_of(graph: KnowledgeGraph, file_path: str, qual: str) -> Callable[[Any], str | None]:
+    """The node of a function that the body of the class ``qual`` defines."""
+    return lambda defn: _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
+
+
+_Point = tuple[int, int]
+
+
+class _Unbound(enum.Enum):
+    """What a name of a class body has when the body has not bound it, or has deleted it: then it means what the module says."""
+
+    THE_MODULES = 0
+
+
+_Meaning = str | _Unbound | None  # the node of a function; None: another value
+
+
 class _ClassBody:
-    """What a bare name means in the statements of a class body, line by line: first what the body itself has bound above, then the module's
-    (Python reference, 4.2.2). Kept are its functions, and None for a name that has another value: a class inside is found by its name
-    (``_resolve_tier1``)."""
+    """What a bare name means at each place of a class body, where that is no name of the module: what the body has bound there by then (Python
+    reference, 4.2.2). A class inside is found by its name (``_resolve_tier1``). In a function, a lambda, a comprehension and a class inside, the names of the
+    body are not seen.
 
-    defs: dict[str, str | None] = field(default_factory=dict)
+    The body is walked once, and of each name is kept from which point on it means what."""
 
-    def bind(self, name: str, function: str | None) -> None:
-        self.defs.pop(name, None)
-        if function is not None:
-            self.defs[name] = function
+    def __init__(self, body: Any, function_of: Callable[[Any], str | None]) -> None:
+        self._function_of = function_of
+        self._from = defaultdict[str, list[tuple[_Point, _Meaning]]](list)
+        self._now: dict[str, _Meaning] = {}
+        self._was: list[tuple[str, _Meaning]] = []  # what each step took the place of, so that a clause can be taken back
+        self._inside: list[tuple[_Point, _Point]] = []  # the bodies of its functions and classes
+        self._block(body)
 
-    def after(self, statement: Any) -> None:
-        """After ``ready = 1`` the name is no function any more, after ``del ready`` it is the module's again. Under an ``if`` the first
-        may not run: then a name that the body had not bound can still be the module's."""
+    def meaning(self, name: str, at: _Point) -> _Meaning:
+        if name not in self._from:
+            return _Unbound.THE_MODULES
+        inside = bisect.bisect_right(self._inside, at, key=lambda body: body[0])
+        if inside and at < self._inside[inside - 1][1]:
+            return _Unbound.THE_MODULES
+        n = bisect.bisect_right(self._from[name], at, key=lambda one: one[0])
+        return self._from[name][n - 1][1] if n else _Unbound.THE_MODULES
+
+    def names_at(self, at: _Point) -> frozenset[str]:
+        return frozenset(name for name in self._from if self.meaning(name, at) is not _Unbound.THE_MODULES)
+
+    def give_to(self, out: _Found, start: int, inner: int) -> None:
+        """Say it of the calls from ``out[start]`` on, which are of this body; ``inner``: its comprehensions and lambdas are ``out.comps[inner:]``."""
+        scopes = out.comps[inner:] if self._from else []
+        for at, raw in enumerate(out[start:], start) if self._from else ():
+            if raw.call_type != "simple" or raw.at is None:
+                continue
+            means = self.meaning(raw.call_name, (raw.at[0] - 1, raw.at[1]))
+            if not isinstance(means, _Unbound) and all(_is_read_outside(scope, raw) for scope, first, end in scopes if first <= at < end):
+                raw.local_defs = {**(raw.local_defs or {}), raw.call_name: means}
+
+    def _set(self, name: str, means: _Meaning, at: _Point) -> None:
+        if (was := self._now.get(name, _Unbound.THE_MODULES)) != means:
+            self._was.append((name, was))
+            self._now[name] = means
+            self._from[name].append((at, means))
+
+    def _block(self, block: Any) -> None:
+        for statement in block.named_children:
+            self._statement(statement)
+
+    def _statement(self, statement: Any) -> None:
+        inner = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+        if inner is not None and inner.type in _DEFINITIONS:
+            if (body := inner.child_by_field_name("body")) is not None:
+                self._inside.append((body.start_point, body.end_point))
+            means = self._function_of(inner) if inner.type == "function_definition" else _Unbound.THE_MODULES
+            self._set(name_text(inner.child_by_field_name("name")), means, statement.end_point)
+        elif clauses := _clauses(statement):
+            self._one_of(statement, clauses)
+        else:
+            self._after(statement, statement.end_point, sure=statement.type == "expression_statement")
+
+    def _one_of(self, statement: Any, clauses: list[tuple[Any, Any]]) -> None:
+        """The clauses of an ``if``, a loop, a ``try``: none sees what another one binds, but for the ``else`` of a ``try``; what is last runs always."""
+        outs, always, before = list[dict[str, _Meaning]](), None, dict[str, _Meaning]()
+        for clause, block in clauses:
+            if clause.type == "finally_clause":
+                always = block
+                continue
+            begun = len(self._was)
+            if clause.type == "else_clause" and statement.type == "try_statement" and outs:
+                for name, means in outs[0].items():
+                    self._set(name, means, clause.start_point)
+            for part in clause.named_children:
+                if part.type != "block" and not _clauses(part):
+                    self._after(part, block.start_point, sure=True)
+            for name in _names_bound_by(clause) if clause.type == "for_statement" else ():
+                self._set(name, None, block.start_point)
+            self._block(block)
+            steps = self._was[begun:]
+            outs.append({name: self._now[name] for name, _ in steps})
+            for name, was in reversed(steps):
+                before[name] = was  # the first step says what it was before the clause
+            for name in outs[-1]:
+                self._set(name, before[name], block.end_point)
+        is_one = statement.type in ("with_statement", "try_statement") or (
+            statement.type == "if_statement" and any(clause.type == "else_clause" for clause, _ in clauses)
+        )
+        at = always.start_point if always is not None else statement.end_point
+        for name, was in before.items():
+            self._set(name, _of_one_clause(was, [out.get(name, was) for out in outs] + ([] if is_one else [was])), at)
+        if always is not None:
+            self._block(always)
+
+    def _after(self, statement: Any, at: _Point, *, sure: bool) -> None:
+        """After ``ready = 1`` a name is no function any more, after ``del ready`` it is the module's again. *sure*: it is said of a name that the body had
+        not bound, too."""
         for node in [*([statement] if statement.type in _LOCAL_BINDING_TYPES else ()), *_binding_nodes(statement, None)]:
             if node.type in _DEFINITIONS or (node.type == "assignment" and node.child_by_field_name("right") is None):
                 continue
+            given = _given_values(node)
             for name in _names_bound_by(node):
+                was = self._now.get(name, _Unbound.THE_MODULES)
                 if node.type in ("delete_statement", *_IMPORTS, *_DECLARATIONS):
-                    self.defs.pop(name, None)
-                elif name in self.defs or statement.type == "expression_statement":
-                    self.defs[name] = None
+                    self._set(name, _Unbound.THE_MODULES, at)
+                elif (value := given.get(name)) is not None and _stands_for(value, name):
+                    self._set(name, was, at)
+                elif value is not None and value.type == "identifier" and isinstance(means := self._now.get(name_text(value)), str):
+                    self._set(name, means, at)
+                elif sure or was is not _Unbound.THE_MODULES:
+                    self._set(name, None, at)
 
-    def seen_by(self, out: _Found, first: int, inner: int, end: int | None = None) -> None:
-        """The calls ``out[first:end]`` stand in one statement; ``inner``: its comprehensions and lambdas are ``out.comps[inner:]``. What runs in
-        the scope of one of these, or in a function, has no view of the body's names."""
-        for at, raw in enumerate(out[first:end], first) if self.defs else ():
-            read_in = raw.read_in or raw.caller_node_id
-            if raw.call_type == "simple" and raw.call_name in self.defs and not read_in.endswith((f":{NodeKind.METHOD}", f":{NodeKind.FUNCTION}")):
-                if all(_is_read_outside(scope, raw) for scope, start, end in out.comps[inner:] if start <= at < end):
-                    raw.local_defs = {**(raw.local_defs or {}), raw.call_name: self.defs[raw.call_name]}
+
+def _given_values(node: Any) -> dict[str, Any]:
+    """Of an assignment, what each name gets: the right side, or its part at the same place (``ready, n = ready, 1``)."""
+    left, right = node.child_by_field_name("left") or node.child_by_field_name("name"), node.child_by_field_name("right") or node.child_by_field_name("value")
+    while right is not None and right.type in ("assignment", "parenthesized_expression"):  # ``a = b = ready``
+        right = right.child_by_field_name("right") if right.type == "assignment" else right.named_children[0] if right.named_children else None
+    if node.type not in ("assignment", "named_expression") or left is None or right is None:
+        return {}
+    if left.type == "identifier":
+        return {name_text(left): right}
+    if left.type in _TARGET_GROUPS and right.type in ("expression_list", "tuple", "list") and len(left.named_children) == len(right.named_children):
+        return {name_text(to): value for to, value in zip(left.named_children, right.named_children, strict=True) if to.type == "identifier"}
+    return {}
+
+
+def _stands_for(value: Any, name: str) -> bool:
+    """Whether a value is still what the name had: the name itself, or what a call makes of it that gets it (``staticmethod(ready)``, as a decorator does).
+    What the name gives when it is called (``registry()``), a part of it or a sum with it is something else."""
+    if value.type == "identifier":
+        return name_text(value) == name
+    given = value.child_by_field_name("arguments") if value.type == "call" else None
+    if given is None or name_text(value.child_by_field_name("function")) == name:
+        return False
+    parts = (part.child_by_field_name("value") if part.type == "keyword_argument" else part for part in given.named_children)
+    return any(part is not None and part.type == "identifier" and name_text(part) == name for part in parts)
+
+
+def _of_one_clause(was: _Meaning, each: list[_Meaning]) -> _Meaning:
+    """What a name means behind clauses of which one has run: the function that one of them has bound, for it can be that one; no function where one gave it
+    another value; else as before. One that the body had not bound can still be the module's, unless each of them binds it."""
+    if bound := [means for means in each if isinstance(means, str) and means != was]:
+        return bound[-1]
+    if None in each and (was is not _Unbound.THE_MODULES or all(means is None for means in each)):
+        return None
+    return _Unbound.THE_MODULES if all(means is _Unbound.THE_MODULES for means in each) else was
+
+
+def _clauses(statement: Any) -> list[tuple[Any, Any]]:
+    """The parts of a statement that have a block of their own, each with it."""
+    found = list[tuple[Any, Any]]()
+    for child in statement.named_children:
+        if child.type == "block" and any(case.type == "case_clause" for case in child.named_children):
+            found += [(case, block) for case in child.named_children for block in case.named_children if block.type == "block"]
+        elif child.type == "block":
+            found.append((statement, child))
+        elif child.type not in _SCOPE_NODES:
+            found += [(child, block) for block in child.named_children if block.type == "block"]
+    return found
 
 
 def _is_read_outside(scope: Any, raw: RawCall) -> bool:
@@ -1969,26 +2102,20 @@ def _trace_class_scope(
     as ``self``. All of them see the def's names through ``closure``: Python gives a method no view of its class
     body's names.
     """
-    start = len(out)
+    start, inner = len(out), len(out.comps)
     members: list[tuple[Any, list[Any]]] = []
     body = cls_ts.child_by_field_name("body")
     aliases = _aliases_in_class(body, closure.aliases)
-    qual, own, seen = cls_id.rsplit(":", 2)[1], _ClassBody(), list[tuple[int, int, int, _ClassBody]]()
     for child in body.children if body is not None else ():
-        first, inner = len(out), len(out.comps)
-        if _collect_nested_def(child, members):
-            defn, decorators = members[-1]
-            own_id = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
-            _walk_nested_header(defn, decorators, out, cls_id, file_path, None, aliases, own_id)
-            seen.append((first, len(out), inner, _ClassBody(dict(own.defs))))
-            own.bind(name_text(defn.child_by_field_name("name")), own_id if defn.type == "function_definition" else None)
-        else:
+        if not _collect_nested_def(child, members):
             _walk_for_calls(child, out, cls_id, file_path, None, aliases)
-            seen.append((first, len(out), inner, _ClassBody(dict(own.defs))))
-            own.after(child)
+    qual = cls_id.rsplit(":", 2)[1]
+    for defn, decorators in members:
+        own_id = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
+        _walk_nested_header(defn, decorators, out, cls_id, file_path, None, aliases, own_id)
     _apply_closure(out[start:], closure)
-    for first, end, inner, there in seen:
-        there.seen_by(out, first, inner, end)
+    if body is not None:
+        _ClassBody(body, _methods_of(graph, file_path, qual)).give_to(out, start, inner)
     for defn, _ in members:
         nid = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
         _trace_nested(defn, nid, out, cls_id, file_path, cls_id, graph, closure)
