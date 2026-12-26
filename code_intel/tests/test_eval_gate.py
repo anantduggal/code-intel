@@ -756,6 +756,64 @@ def test_what_one_commit_costs_begins_with_the_graph_of_the_one_before_and_no_ot
     assert out["texts"][f"{commit[:12]}:shop.py:1"] == "price = 2"
 
 
+def test_both_versions_are_asked_where_the_links_moved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python: 459 tests of a function that a class holds in a field became one. No link was lost that was not another one now, and a draw from all
+    symbols of the project had asked for the tests of none of the four."""
+    others = {f"CALLS\ta.py:f{n}:Function\ta.py:g{n}:Function": [1.0, [n], "a"] for n in range(500)}
+    holder, held, field = "f.py:DateTime:Class", "u.py:from_time:Function", "f.py:DateTime.FUNCS:Field"
+    was = {"links": others | {f"REFERENCES\t{holder}\t{held}": [1.0, [7], "a"]}, "nodes": {}, "nowhere": []}
+    now = {"links": others | {f"REFERENCES\t{field}\t{held}": [1.0, [7], "a"]}, "nodes": {}, "nowhere": []}
+    present = tmp_path / "present"
+    test = {"id": "t.py:test_it:Function", "file_path": "t.py", "line": 3, "reason": "calls", "may": False}
+
+    def told(tests_now: list[dict[str, Any]], fails: str = "") -> tuple[dict[str, Any], list[str], set[tuple[str, str]]]:
+        with tempfile.TemporaryDirectory(dir=tmp_path) as work:
+            one = side.Side({"name": "shop", "language": "python"}, tmp_path, {"graph": was}, present, Path(work))
+            steps = []
+
+            def run(name: str, *args: str, tree: Path | None = None) -> str | None:
+                steps.append(name)
+                one.ran[name] = {"end": "crash" if name == fails else "ok", "wall": 1.0, "cpu": 1.0, "mib": 9, "why": "it fails"}
+                if name == fails:
+                    return None
+                if args[0].endswith("ask.py"):
+                    tests = [test] if tree == present else tests_now
+                    Path(args[3]).write_text(
+                        json.dumps({" ".join(each): {"tests": tests} for each in json.loads(Path(args[5]).read_text())})
+                    )
+                return json.dumps({"mode": "full"})
+
+            monkeypatch.setattr(one, "run", run)
+            out: dict[str, Any] = {"graph": now, "answers": {}, "texts": {}, "updates": {}}
+            one.where_it_moved(out)
+            asked_well = {judge.QUESTIONS: {"end": "ok", "wall": 1.0, "cpu": 1.0, "mib": 9}}
+            base = {"ran": asked_well, "graph": was, "answers": {}, "updates": {}}
+            faults = judge.judged(base, out | {"ran": asked_well | one.ran})[0]
+            return (
+                out,
+                steps,
+                {(f.what, f.where) for f in faults if "tests-for" in f.where or (f.what == "ended" and side.MOVED in f.where)},
+            )
+
+    out, steps, faults = told([])
+    asked = out["moved"]["new"].keys()
+    assert {each.partition(" ")[2] for each in asked if each.startswith("tests-for")} == {
+        holder,
+        held,
+        field,
+    }  # and none of the thousand others
+    assert {"where DateTime", "where Date", "where from_time", "where from"} <= asked
+    assert ("answer", f"tests-for {held}: {test['id']}") in faults
+    assert told([test])[2] == set()
+    assert told([test | {"may": True}])[2] == {("said otherwise", f"tests-for {each}: {test['id']}") for each in (holder, held, field)}
+    assert not any(spread.kind(step) for step in steps)  # the present version builds there, and that is no build of the new one
+    assert told([test], steps[2])[2] == {("ended", steps[2])}
+    for step in steps[:2]:  # what the present version cannot do is not held against the new one
+        assert told([test], step)[2] == set()
+    now = was
+    assert told([])[1] == []
+
+
 def test_what_a_command_costs_is_told_in_whole_builds() -> None:
     steps = {"build": 10.0, "a, one of the last: build": 14.0, "a, one of the last: pr": 24.0, f"{judge.ONE}: before": 12.0}
     steps |= {

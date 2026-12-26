@@ -198,7 +198,7 @@ def _questions(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Itera
         longer.append((after, f"{name} | {said}"))
         if after > before * A_QUESTION * max(growth, 1.0):  # it may take its time for what it did not find before
             who = re.sub(r"^(mcp )?[\w-]+ ", "", name)
-            about = _name(who) if who in symbols else re.split(r"[:./]", who)[-1].partition("#")[0]
+            about = name_of(who) if who in symbols else re.split(r"[:./]", who)[-1].partition("#")[0]
             slow[about].append((after - before, Fault("a slow question", name, said)))
     for found in slow.values():
         yield from (fault for more, fault in found if len(found) > 1 or more > SECONDS)
@@ -235,7 +235,7 @@ def _drawn(found: list[Any], many: int = 10) -> list[Any]:
     return random.Random(0).sample(found, min(many, len(found)))
 
 
-def _name(symbol: str) -> str:
+def name_of(symbol: str) -> str:
     """``price`` of ``shop.py:Cart.price:Method``, and of the second function in it that has no name."""
     return symbol.rpartition(":")[0].rpartition(":")[2].rpartition(".")[2].partition("#")[0]
 
@@ -286,7 +286,7 @@ def links(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[F
         """The new symbol by which *start* leads to *target* still, "" where it does so by itself, None where it does not."""
         if isinstance(start, tuple) and leads[start].get(target, 0.0) >= sure:
             return ""
-        if isinstance(start, tuple) and _stands_in(_name(target), texts.get(f"{start[0]}:{start[1]}", "")):
+        if isinstance(start, tuple) and _stands_in(name_of(target), texts.get(f"{start[0]}:{start[1]}", "")):
             return None
         ways = _new_ones(leads[start], leads, is_new, sure)
         return next((first for first, symbol in ways if leads[symbol].get(target, 0.0) >= sure), None)
@@ -472,6 +472,8 @@ def _is_acted_on(heading: str, field: str, before: str, after: str, tier: str | 
         return before in ('"alive"', "alive", "null") and after not in ('"alive"', "alive", "null")
     if heading == "tiers":
         return field in ("why", "unread") and tier in SAID_TO_BREAK
+    if heading == "tests":  # it runs this for certain, and now it may, or is only named like it
+        return (field, after) in (("may", "true"), ("reason", '"name"'))
     return ("findings" in heading or heading == "flags") and field in OF_A_FINDING
 
 
@@ -498,16 +500,17 @@ def _pushed_out(before: dict[str, Any], after: dict[str, Any], old: Told, young:
     """The names whose lines an answer does not look for any more because others are nearer now: it looks for those of so many names and lists the rest.
     With as many names in it as before, it has to look for as many."""
     was, now = ({*(side.get("not_looked_at") or ())} for side in (before, after))
-    names, names_now = (len({_name(who) for who in side.tiers}) for side in (old, young))
+    names, names_now = (len({name_of(who) for who in side.tiers}) for side in (old, young))
     return now - was if len(now) - len(was) <= names_now - names else set()
 
 
 def answers(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator[Fault]:
-    def each(side: dict[str, Any]) -> dict[str, Any]:
+    def each(side: dict[str, Any], word: str) -> dict[str, Any]:
         whole = side["answers"].get("the whole project") or {}
-        return whole | {name: said for name, said in side["answers"].items() if name != "the whole project"}
+        of_a_commit = {name: said for name, said in side["answers"].items() if name != "the whole project"}
+        return whole | (new.get("moved") or {}).get(word, {}) | of_a_commit  # the new side has asked both where the links moved
 
-    was, now = each(base), each(new)
+    was, now = each(base, "base"), each(new, "new")
     leads = _leads(new["graph"])
     is_new = new["graph"]["nodes"].keys() - (base["graph"] or {"nodes": {}})["nodes"].keys()
 
@@ -516,8 +519,8 @@ def answers(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator
         made ``<Bar/>`` a use of that constant, and who asks for ``Bar`` itself did not see the line any more."""
         file, _, line = place.rpartition(":")
         ahead = leads.get((file, int(line)), {}) if line.isdigit() else {}
-        found = {*ahead}.union(*(leads.get(symbol, {}) for _, symbol in _new_ones(ahead, leads, is_new, 0.0) if _name(symbol) == name))
-        return any(_name(symbol) == name and symbol not in is_new for symbol in found)
+        found = {*ahead}.union(*(leads.get(symbol, {}) for _, symbol in _new_ones(ahead, leads, is_new, 0.0) if name_of(symbol) == name))
+        return any(name_of(symbol) == name and symbol not in is_new for symbol in found)
 
     let_go: dict[str, set[str]] = defaultdict(set)
     for name in sorted({**was, **now}, key=lambda name: name.startswith("mcp ")):  # the same in words comes after

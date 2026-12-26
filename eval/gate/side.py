@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +44,8 @@ OF_WHAT_IS_MADE = 120
 OVER = "over the graph of the present version"
 #: What one ordinary commit costs who has the graph of the commit before it: an update, a review, a ``pr``
 ONE = judge.ONE
+#: What both versions are asked about the symbols whose links differ between their graphs; the new side alone knows them, and asks both
+MOVED, SYMBOLS = "where the links moved", 20
 #: Its mode where the present version makes no graph that could be updated
 NONE = "the present version makes no graph"
 #: An update that crashes is caught, and a whole build made in its place, which ends well
@@ -58,6 +64,44 @@ def _word(name: str) -> str:
     return re.sub(r"\W+", "-", name)
 
 
+def _in_turn(lists: Iterable[Iterable[str]]) -> list[str]:
+    """The first of each, then the second of each; every one once."""
+    return list(dict.fromkeys(each for row in zip_longest(*lists) for each in row if each is not None))
+
+
+def moved(was: dict[str, Any], now: dict[str, Any], many: int = SYMBOLS) -> list[str]:
+    """Symbols at the ends of the links that differ between two graphs: of those that are gone, less sure, new and otherwise another in turn, and of each
+    such lot the kinds of link and of symbol in turn, the most frequent first. Of all symbols a change touches a handful, and a draw from all of them
+    met none: ``tests-for`` lost the tests of each function that a class holds in a field, and nobody was asked about one."""
+    found: dict[str, dict[tuple[str, str, str], set[str]]] = {how: defaultdict(set) for how in ("gone", "less sure", "new", "another")}
+    a, b = was["links"], now["links"]
+    for link in a.keys() | b.keys():
+        before, after = ((side["links"].get(link), side.get("less_sure", {}).get(link)) for side in (was, now))
+        if before == after:
+            continue
+        how = "gone" if link not in b else "new" if link not in a else "less sure" if b[link][0] < a[link][0] else "another"
+        kind, user, target = link.split("\t")
+        for end, symbol in (("user", user), ("target", target)):
+            found[how][kind, end, symbol.rpartition(":")[2]].add(symbol)
+    lots = []
+    for of in found.values():
+        kinds = sorted(of.items(), key=lambda each: (-len(each[1]), each[0]))
+        lots.append(_in_turn(sorted(ids, key=lambda each: hashlib.sha256(each.encode()).hexdigest()) for _, ids in kinds))
+    return _in_turn(lots)[:many]
+
+
+def questions(symbols: list[str]) -> list[list[str]]:
+    """What is asked about each: who uses it, its tests, and where something of its name is, and of the beginning of its name. A part of a name is looked
+    for only where nothing has it as a whole: with one new constant ``AlertDialog`` nobody was led to ``AlertDialogContent`` any more."""
+    out = []
+    for each in symbols:
+        out += [[command, each] for command in ("impact", "callers", "tests-for")]
+        name = judge.name_of(each)
+        begins = re.sub(r"(?:_+[^_]+|(?<=[a-z0-9])[A-Z]+[^A-Z_]*)$", "", name)
+        out += [["where", word] for word in (name, begins) if len(word) > 2]
+    return [list(each) for each in dict.fromkeys(map(tuple, out))]
+
+
 class Side:
     def __init__(
         self, project: dict[str, Any], tree: Path, than: dict[str, Any], after: Path | None, work: Path, only: set[str] | None = None
@@ -66,6 +110,7 @@ class Side:
         self.repo = work / "repo"
         self.than = than.get("ran", {})
         self.updated = than.get("updates", {})
+        self.present = than.get("graph")
         whole = than.get("answers", {}).get("the whole project") or {}
         self.asked = list(
             dict.fromkeys(name.partition(" ")[2] for name in whole if name.startswith("impact ") and not name.endswith(", for a person"))
@@ -200,10 +245,10 @@ class Side:
         said = self.cli(name, repo, "build", "--json", "--db", self.graph(into), *more, tree=tree)
         return None if said is None else json.loads(said[said.index("{") :])["mode"]
 
-    def read(self, name: str, repo: Path, graph: str, *more: str) -> Any | None:
+    def read(self, name: str, repo: Path, graph: str, *more: str, tree: Path | None = None) -> Any | None:
         """What :mod:`ask` reads out of a graph, by the version that made it."""
         out = self.work / f"{_word(name)}.json"
-        said = self.run(name, str(HERE / "ask.py"), self.graph(graph), str(repo), str(out), *more)
+        said = self.run(name, str(HERE / "ask.py"), self.graph(graph), str(repo), str(out), *more, tree=tree)
         return json.loads(out.read_text()) if said is not None else None
 
     def whole(self, out: dict[str, Any]) -> None:
@@ -227,6 +272,30 @@ class Side:
         }
         for said in [*(out["answers"]["the whole project"] or {}).values(), out["answers"]["dead"] or {}]:
             places |= {what for _, what in judge.Told(said).named}
+        out["texts"].update(self.texts(self.repo, places))
+
+    def where_it_moved(self, out: dict[str, Any]) -> None:
+        """The graph of the pinned commit that the present version makes, once more, and the same questions to both. Nothing moved, nothing to ask."""
+        if self.after is None or self.present is None or not (symbols := moved(self.present, out["graph"])):
+            return
+        build, ask = (
+            f"{MOVED}: the present version",
+            f"{MOVED}: the present version is asked",
+        )  # neither is a build of this side, see spread.py
+        said = None
+        if self.build(build, self.repo, MOVED, tree=self.after) is not None:
+            (these := self.work / "questions").write_text(json.dumps(questions(symbols)))
+            said = self.read(ask, self.repo, MOVED, "these", str(these), tree=self.after)
+        if said is None:  # that is told on its own side, or it is a question that the present version cannot be asked
+            for name in (build, ask):
+                if self.ran.get(name, {}).get("end", "ok") != "ok":
+                    self.say(f"not asked   {MOVED}: {self.ran.pop(name)['why'][-300:]}")
+            return
+        now = self.read(f"{MOVED}: asked", self.repo, "whole", "these", str(these))
+        if now is None:  # how it ended is told, once
+            return
+        out["moved"] = {"base": said, "new": now}
+        places = {what for answers in (said, now) for answer in answers.values() for _, what in judge.Told(answer).named}
         out["texts"].update(self.texts(self.repo, places))
 
     def texts(self, repo: Path, places: set[str]) -> dict[str, str]:
@@ -399,6 +468,8 @@ class Side:
             if not self.project.get("made"):
                 steps += [pool.submit(small, out, commit) for commit, _ in commits[:1] for small in (self.one_update, self.one_review)]
             steps.append(pool.submit(self.whole, out))
+            if out["graph"] is not None:
+                steps.append(pool.submit(self.where_it_moved, out))
             steps += [pool.submit(self.commit, out, nth, *each) for nth, each in enumerate(commits[1:], 1)]
             for step in steps:
                 step.result()

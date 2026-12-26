@@ -3,6 +3,7 @@
     python -P eval/gate/ask.py GRAPH.db REPO OUT.json graph                 every symbol, and every link with its places
     python -P eval/gate/ask.py GRAPH.db REPO OUT.json names 6 ASKED.json    what is said of six symbols of each kind, by the
                                                                             commands ``impact`` and ``callers`` and by the tools of the MCP server
+    python -P eval/gate/ask.py GRAPH.db REPO OUT.json these THESE.json      what is said to these questions: [["where", "price"], ..]
 
 *ASKED.json*: the names that the other version was asked, which this one is asked as well."""
 
@@ -113,6 +114,28 @@ def drawn(db: Path, many: int) -> list[str]:
 
 
 TOOLS = ("callers", "impact", "context")
+#: What follows from the tests or the definitions that stand beside it in the answer, and moves with each of them
+FOLLOWS = {"tests-for": ("commands", "closest_commands", "notes", "error", "diff_ref"), "where": ("match", "total")}
+
+
+def answer(db: Path, repo: Path, command: str, about: str) -> dict[str, Any]:
+    """What a command says as JSON; ``none`` where it says that it has nothing, ``crash`` where it does not end."""
+    all_of_them = [] if command == "tests-for" else ["--limit", "100000"]  # it lists each
+    said = CliRunner().invoke(cli, [command, about, "--json", *all_of_them, "--repo", str(repo), "--db", str(db)])
+    text = said.stdout  # Python warns of the code of a project on the other one
+    if said.exit_code == 0 and "{" in text:
+        return json.loads(text[text.index("{") :])
+    if said.exception is None or isinstance(said.exception, SystemExit):  # it says so: no such symbol
+        return {"none": said.output[-300:]}
+    return {"crash": "".join(traceback.format_exception(said.exception))[-600:]}
+
+
+def these(db: Path, repo: Path, asked: list[list[str]]) -> dict[str, Any]:
+    out = {}
+    for command, about in asked:
+        said = answer(db, repo, command, about)
+        out[f"{command} {about}"] = {word: each for word, each in said.items() if word not in FOLLOWS.get(command, ())}
+    return out
 
 
 def names(db: Path, repo: Path, many: int, asked: list[str]) -> dict[str, Any]:
@@ -135,14 +158,7 @@ def names(db: Path, repo: Path, many: int, asked: list[str]) -> dict[str, Any]:
             except Exception:  # noqa: BLE001 - whatever it is, it is the answer
                 is_said(f"mcp {tool} {each}", {"crash": traceback.format_exc()[-600:]})
         for command in ("impact", "callers"):
-            said = CliRunner().invoke(cli, [command, each, "--json", "--limit", "100000", "--repo", str(repo), "--db", str(db)])
-            text = said.stdout  # Python warns of the code of a project on the other one
-            if said.exit_code == 0 and "{" in text:
-                is_said(f"{command} {each}", json.loads(text[text.index("{") :]))
-            elif said.exception is None or isinstance(said.exception, SystemExit):  # it says so: no such symbol
-                is_said(f"{command} {each}", {"none": said.output[-300:]})
-            else:
-                is_said(f"{command} {each}", {"crash": "".join(traceback.format_exception(said.exception))[-600:]})
+            is_said(f"{command} {each}", answer(db, repo, command, each))
             if each in for_a_person:  # other code writes the text
                 said = CliRunner().invoke(cli, [command, each, "--repo", str(repo), "--db", str(db)])
                 if said.exception is not None and not isinstance(said.exception, SystemExit):
@@ -155,6 +171,8 @@ if __name__ == "__main__":
     stored_at, checkout, into, what = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
     if what == "graph":
         said_of_it = graph(stored_at)
+    elif what == "these":
+        said_of_it = these(stored_at, checkout, json.loads(Path(sys.argv[5]).read_text()))
     else:
         said_of_it = names(stored_at, checkout, int(sys.argv[5]), json.loads(Path(sys.argv[6]).read_text()))
     into.write_text(json.dumps(said_of_it))
