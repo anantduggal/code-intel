@@ -1,0 +1,2 @@
+`append(all, more...)` in Go has no link to the methods of an interface that the elements are, nor one that says that the list lacks them; and a type that
+has a method without export from an interface of another package does not lack it where it has a field or a method of that name itself.
