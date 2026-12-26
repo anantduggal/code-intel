@@ -474,11 +474,12 @@ class Side:
             if not self.project.get("made"):
                 steps += [pool.submit(small, out, commit) for commit, _ in commits[:1] for small in (self.one_update, self.one_review)]
             steps.append(pool.submit(self.whole, out))
-            if out["graph"] is not None:
-                steps.append(pool.submit(self.where_it_moved, out))
             steps += [pool.submit(self.commit, out, nth, *each) for nth, each in enumerate(commits[1:], 1)]
             for step in steps:
                 step.result()
+        # Alone: the other side has no such step, and beside the others it took from the seconds by which this side is judged
+        if out["graph"] is not None:
+            self.where_it_moved(out)
         return out | {"ran": dict(sorted(self.ran.items()))}
 
 

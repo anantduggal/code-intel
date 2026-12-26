@@ -828,6 +828,21 @@ def test_both_versions_are_asked_where_the_links_moved(tmp_path: Path, monkeypat
     assert told([test], [], now=was) == ([], set(), set())
 
 
+def test_the_questions_that_one_side_alone_is_asked_run_beside_nothing_that_is_timed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The present version has no such step: beside the others it made the new one look slower wherever links had moved."""
+    one = side.Side({"name": "shop", "language": "python", "repos": []}, tmp_path, {}, None, tmp_path)
+    is_asked, seen = threading.Event(), []
+    monkeypatch.setattr(one, "fetch", lambda: None)
+    monkeypatch.setattr(one, "build", lambda *args: "full")
+    monkeypatch.setattr(one, "read", lambda *args: {"links": {}, "nodes": {}})
+    monkeypatch.setattr(one, "whole", lambda out: seen.append(is_asked.wait(0.2)))
+    monkeypatch.setattr(one, "where_it_moved", lambda out: is_asked.set())
+    one.all()
+    assert (seen, is_asked.is_set()) == ([False], True)
+
+
 @pytest.mark.parametrize(
     ("step", "complained", "is_told"),
     [
