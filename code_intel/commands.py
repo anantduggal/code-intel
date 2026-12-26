@@ -7,10 +7,12 @@ A command's module is imported when the command is looked up, so ``code-intel ca
 
 from __future__ import annotations
 
+import gc
 import pkgutil
 from collections.abc import Callable, Iterable, Iterator, MutableMapping
 from dataclasses import dataclass
 from functools import wraps
+from typing import Any
 
 import click
 
@@ -224,6 +226,18 @@ class _Commands(MutableMapping[str, click.Command]):
 
 
 class _Group(click.Group):
+    is_the_program = False
+
+    def __call__(self, *args: Any, **given: Any) -> Any:
+        """The program: the process ends with it. A host or a test, which goes on, calls :meth:`main`. At its end Python looks for objects that
+        hold each other, all over what a command has loaded, though the memory goes with the process: they are set aside, so that it does not."""
+        self.is_the_program = True
+        try:
+            return super().__call__(*args, **given)
+        finally:
+            self.is_the_program = False
+            gc.freeze()
+
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """The list in ``--help``, as click writes it, from the summaries: no command is imported for it."""
         click.Group(commands=[click.Command(row.name, help=row.summary) for row in _ROWS]).format_commands(ctx, formatter)
@@ -232,6 +246,11 @@ class _Group(click.Group):
         name, command, rest = super().resolve_command(ctx, args)
         ctx.meta[ANY_GRAPH] = any(row.name == name and row.any_graph for row in _ROWS)
         return name, command, rest
+
+
+def ends_with(ctx: click.Context) -> bool:
+    """Whether the process ends with this command: the program was started for it, and nobody calls it from a process that goes on."""
+    return ctx.parent is not None and getattr(ctx.find_root().command, "is_the_program", False)
 
 
 def _called_as_meant(run: Callable[..., object]) -> Callable[..., object]:
