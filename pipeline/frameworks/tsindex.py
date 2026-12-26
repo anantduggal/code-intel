@@ -9,22 +9,48 @@ from __future__ import annotations
 import functools
 import weakref
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterator, Set
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from typing import Any, NamedTuple
 
+from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.frameworks import tsast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.route_match import ANY
 from pipeline.languages.ts_changed import Changes
+from pipeline.own_clients import extending, reached
 from pipeline.ts_parser import unwrap_expression
-from pipeline.ts_scopes import DECLARATIONS, binder, names_bound_by, pattern_names
+from pipeline.ts_scopes import CLASSES, DECLARATIONS, FUNCTIONS, binder, names_bound_by, pattern_names
 from pipeline.ts_texts import NAMES, Beyond, Declared, constants, is_text, member, text_of
 
 LANG = "typescript"
 _IN_PLACE = ("arrow_function", "function_expression", "generator_function", "method_definition")
 _SETS = frozenset({"assignment_expression", "augmented_assignment_expression", "update_expression", "for_in_statement"})
 _MAX_HOPS = 8  # names and files gone through from one to the next
+_GIVES_TO = {
+    "variable_declarator": "name",
+    "assignment_expression": "left",
+    "public_field_definition": "name",
+    "required_parameter": "pattern",
+}
+_GIVES = frozenset(_GIVES_TO)
+
+_KINDS = frozenset({"static", "get", "set"})  # of a method
+_DECLARES = DECLARATIONS | {"variable_declarator", "method_definition"}
+_CALLED = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
+_EITHER = {"ternary_expression": ("consequence", "alternative"), "binary_expression": ("left", "right")}
+
+Place = tuple[str, str, int]  # (file, name, the function or block that binds it, the class of a field, or 0 for the file)
+
+
+class Instance(NamedTuple):
+    """An object of a class of the project: ``this``, or what ``new`` makes."""
+
+    file: str
+    of: Any  # the class
+    made_in: str = ""
+    made_by: Any | None = None  # the ``new``, in the file *made_in*; None for ``this``
+    is_known: bool = True  # not so where a function gives it back: it may be another one each time
 
 
 class TsIndex:
@@ -34,6 +60,14 @@ class TsIndex:
         self._exports: dict[tuple[str, str], tuple[str, str] | None] = {}
         self._values: dict[str, dict[str, Any]] = {}
         self._again: dict[str, Set[str]] = {}
+        self._given: dict[str, dict[tuple[str, int], list[Any]]] = {}
+        self._own_names: dict[str, Set[str]] = {}
+        self._definitions: dict[int, dict[str, Any]] = {}  # a file or a block -> what is declared directly in it
+        self._places: dict[int, Place | None] = {}
+        self._instances: dict[Place, Instance | None] = {}
+        self._methods: dict[int, dict[tuple[str, str], Any]] = {}  # a class -> its own methods
+        self._cut = False  # whether a question was left open since, for it was asked already
+        self._asking: set[int] = set()  # expressions that ``instance_of`` is asked for now: one may be made of itself
         self._binds: dict[str, Callable[[Any], Set[str]]] = {}
         self.changes: Changes[str] = Changes(weakref.proxy(self))  # the two would hold each other
         self._goes_on = False  # whether an object that was read since goes on to a function that may write into it
@@ -169,6 +203,280 @@ class TsIndex:
         found = self.export(file_path, exported)
         return found[0] if found is not None and found[1] == "*" else None
 
+    def definition(self, file_path: str, node: Any, hops: int = 0) -> tuple[str, Any] | None:
+        """(file, function or class) that an expression is, or that it names where it stands: one of a block around it, of the file or of
+        another file, ``require("./routes")`` among them, or a method of an object."""
+        node = unwrap_expression(node)
+        if node is None or hops > _MAX_HOPS:
+            return None
+        if node.type in FUNCTIONS or node.type in CLASSES:
+            return (file_path, node)
+        required = tsast._require_of(node)
+        if required is not None:
+            return self._defined_by(self.ctx.ts_module_file(required, file_path), "default", hops + 1)
+        if node.type in NAMES:
+            around = binder(node, tsast.txt(node), self.binds(file_path))
+            if around is None:
+                return self._defined(file_path, tsast.txt(node), hops + 1)
+            return self.definition(file_path, self._defined_in(around, tsast.txt(node)), hops + 1)
+        holder = unwrap_expression(node.child_by_field_name("object")) if node.type == "member_expression" else None
+        if holder is None:
+            return None
+        module, name = self._whole_module(file_path, holder), tsast.txt(node.child_by_field_name("property"))
+        if module is not None:
+            return self._defined_by(module, name, hops + 1)
+        return self._method(file_path, holder, name, hops=hops + 1)
+
+    def run_for(self, file_path: str, node: Any) -> tuple[str, Any, Any | None] | None:
+        """(file, function, what it is asked of) of the function of the project that a call runs, or that runs where a member is read like a field."""
+        call = node.child_by_field_name("function") if node.type == "call_expression" else None
+        callee = unwrap_expression(call) if call is not None else node
+        holder = unwrap_expression(callee.child_by_field_name("object")) if callee.type == "member_expression" else None
+        if call is not None:
+            found = self.definition(file_path, callee)
+        elif holder is not None and self.place_of(file_path, node) is None and self._whole_module(file_path, holder) is None:
+            found = self._method(file_path, holder, tsast.txt(node.child_by_field_name("property")), "get")
+        else:
+            return None
+        return (*found, holder) if found is not None and found[1].type in FUNCTIONS else None
+
+    def may_be_ours(self, file_path: str, callee: Any) -> bool:
+        """Whether a function or a class of the project may be called so, by its name alone, or by a module that it is taken of, for one may have no
+        name there: ``exports.attach = (app) => ..``. A quick no for most calls: ``expect(app)``."""
+        name = tsast.txt(callee.child_by_field_name("property") if callee.type == "member_expression" else callee)
+        if callee.type not in (*NAMES, "member_expression") or name in self._called_so or name in self._declared_in(file_path):
+            return True
+        root = callee
+        while root is not None and root.type == "member_expression":
+            root = unwrap_expression(root.child_by_field_name("object"))
+        binding = self.module(file_path).bindings.get(tsast.txt(root)) if root is not None and root.type in NAMES else None
+        required = tsast._require_of(root) if binding is None else binding.module
+        return required is not None and self.ctx.ts_module_file(required, file_path) is not None
+
+    @functools.cached_property
+    def _called_so(self) -> frozenset[str]:
+        return frozenset(node.name.rsplit(".", 1)[-1] for node in self.ctx.graph.iter_nodes() if node.kind in _CALLED)
+
+    def _declared_in(self, file_path: str) -> Set[str]:
+        """The names that a file gives a variable, a function, a class or a method, wherever they stand: not each is a symbol of its own."""
+        if file_path not in self._own_names:
+            found = self.find(file_path, _DECLARES)
+            self._own_names[file_path] = {tsast.txt(node.child_by_field_name("name")) for node in found}
+        return self._own_names[file_path]
+
+    def _method(self, file_path: str, holder: Any, name: str, kind: str = "", hops: int = 0) -> tuple[str, Any] | None:
+        """(file, method) that a member is of the object or the class that *holder* is, or of what this extends; with "get" as *kind* one that is
+        read like a field: ``get app() { return this._app }``."""
+        one = self.instance_of(file_path, holder) if holder.type != "this" or not _is_of_the_class(holder) else None
+        if one is None:
+            of = (file_path, class_around(holder)) if holder.type == "this" else self.definition(file_path, holder, hops)
+            if of is None or of[1] is None or of[1].type not in CLASSES:
+                return None
+            one, kind = Instance(*of), f"static {kind}".strip()
+        of_each = ((file, self._methods_of(each).get((name, kind))) for file, each in self._extended(one.file, one.of))
+        return next(((file, method) for file, method in of_each if method is not None), None)
+
+    def _methods_of(self, of: Any) -> dict[tuple[str, str], Any]:
+        """Those in the code of a class, by their name and what stands before it: "static", "get", "static get", "set", or nothing."""
+        if of.id not in self._methods:
+            body = of.child_by_field_name("body")
+            own = [c for c in body.named_children if c.type == "method_definition"] if body is not None else []
+            self._methods[of.id] = {
+                (tsast.txt(method.child_by_field_name("name")), " ".join(c.type for c in method.children if c.type in _KINDS)): method
+                for method in reversed(own)
+            }
+        return self._methods[of.id]
+
+    def _defined(self, file_path: str, name: str, hops: int) -> tuple[str, Any] | None:
+        own = self._defined_in(self.tree(file_path), name)
+        if own is not None:
+            return self.definition(file_path, own, hops + 1)
+        binding = self.module(file_path).bindings.get(name)
+        return (
+            self._defined_by(self.ctx.ts_module_file(binding.module, file_path), binding.imported, hops + 1)
+            if binding is not None
+            else None
+        )
+
+    def _defined_in(self, block: Any, name: str) -> Any | None:
+        if block is not None and block.id not in self._definitions:
+            self._definitions[block.id] = _definitions(block)
+        return self._definitions[block.id].get(name) if block is not None else None
+
+    def _defined_by(self, file_path: str | None, exported: str, hops: int) -> tuple[str, Any] | None:
+        if file_path is None or hops > _MAX_HOPS:
+            return None
+        found = self.export(file_path, exported)
+        if found is not None:
+            return self._defined(*found, hops + 1) if found[1] != "*" else None
+        return self.definition(file_path, self._exported_node(file_path, exported), hops + 1)
+
+    def _exported_node(self, file_path: str, exported: str) -> Any | None:
+        """The expression that a file exports without a name of its own: ``module.exports = { API: "/api" }``, ``exports.API = "/api"``."""
+        info = self.module(file_path)
+        return info.default_node if exported == "default" else info.named_nodes.get(exported) or member(info.default_node, exported)
+
+    def place_of(self, file_path: str, node: Any) -> Place | None:
+        """Where it is noted what a name, or a field of a class, is given (``given``): in this file or in the one that it is imported from."""
+        if node.id not in self._places:
+            was_cut, self._cut = self._cut, False
+            place = self._place_of(file_path, node)
+            if not self._cut:
+                self._places[node.id] = place
+            self._cut |= was_cut
+            return place
+        return self._places[node.id]
+
+    def _place_of(self, file_path: str, node: Any) -> Place | None:
+        name = tsast.txt(node)
+        if node.type in NAMES:
+            around = binder(node, name, self.binds(file_path))
+            if around is not None or (name, 0) in self._given_in(file_path):
+                return file_path, name, around.id if around is not None else 0
+            binding = self.module(file_path).bindings.get(name)
+            module, name = (self.ctx.ts_module_file(binding.module, file_path), binding.imported) if binding is not None else (None, name)
+        elif node.type == "member_expression":
+            holder, name = unwrap_expression(node.child_by_field_name("object")), tsast.txt(node.child_by_field_name("property"))
+            module = self._whole_module(file_path, holder)
+            one = self.instance_of(file_path, holder) if module is None else None
+            if one is not None:
+                in_one = ((file, name, each.id) for file, each in self._extended(one.file, one.of))
+                return next((place for place in in_one if place[1:] in self._given_in(place[0])), None)
+        else:
+            return None
+        found = self.export(module, name) if module is not None else None
+        return (*found, 0) if found is not None and found[1] != "*" else None
+
+    def made_of(self, file_path: str, node: Any) -> list[tuple[str, Any]]:
+        """(file, expression) of each value that an expression may have, one step nearer to where it is made: what a name is given, here or in
+        the file it is imported from, a member of a module, of an object, of ``this`` or of an instance, and what a function of the project gives
+        back. A parameter of a constructor that is a field, too, is its own name. Nothing where that is not known."""
+        node = unwrap_expression(node)
+        place = self.place_of(file_path, node) if node is not None else None
+        if node is None or place is not None:
+            return [(place[0], value) for value in self._given_in(place[0]).get(place[1:], ())] if place is not None else []
+        if node.type == "await_expression":  # of a function of the project; what ``await app.register(cors)`` gives is no app
+            node = unwrap_expression(next(iter(node.named_children), None))
+            if node is None or node.type != "call_expression":
+                return []
+        if node.type in _EITHER:  # ``app || express()``; of ``a && b`` the first is no object
+            sides = _EITHER[node.type][tsast.txt(node.child_by_field_name("operator")) not in ("", "||", "??") :]
+            return [(file_path, side) for part in sides if (side := node.child_by_field_name(part)) is not None]
+        required, module, name = tsast._require_of(node), None, "default"
+        if required is not None:
+            module = self.ctx.ts_module_file(required, file_path)
+            found = self.export(module, name) if module is not None else None
+            if found is not None:
+                return [(found[0], value) for value in self._given_in(found[0]).get((found[1], 0), ())]
+        elif node.type == "call_expression":
+            made_by = self.definition(file_path, node.child_by_field_name("function"))
+            return [(made_by[0], value) for value in _given_back_by(made_by[1])] if made_by is not None else []
+        elif node.type in NAMES:  # ``module.exports = { app: express() }``
+            binding = self.module(file_path).bindings.get(tsast.txt(node))
+            module, name = (self.ctx.ts_module_file(binding.module, file_path), binding.imported) if binding is not None else (None, name)
+        elif node.type == "member_expression":
+            holder, name = unwrap_expression(node.child_by_field_name("object")), tsast.txt(node.child_by_field_name("property"))
+            module = self._whole_module(file_path, holder)
+            held = self.value(file_path, holder) if module is None else None
+            value = member(held[1], name) if held is not None else None
+            if held is not None and value is not None:
+                return [(held[0], value)]
+            read = self._method(file_path, holder, name, "get") if module is None and holder is not None else None
+            if read is not None:
+                return [(read[0], value) for value in _given_back_by(read[1])]
+        value = self._exported_node(module, name) if module is not None else None
+        return [(module, value)] if module is not None and value is not None else []
+
+    def instance_of(self, file_path: str, node: Any) -> Instance | None:
+        """The object of a class of the project that ``this`` is, or that a value is which ``new`` makes."""
+        if node is None or node.type == "this":
+            around = class_around(node) if node is not None else None
+            return Instance(file_path, around) if around is not None else None
+        if node.id in self._asking or len(self._asking) > _MAX_HOPS:
+            self._cut = True
+            return None
+        place = self.place_of(file_path, node)
+        if place in self._instances:
+            return self._instances[place]
+        was_cut, self._cut = self._cut, False
+        self._asking.add(node.id)
+        ways, seen, found = [(file_path, node, True)], set[int](), None
+        while ways:
+            at, value, is_known = ways.pop()
+            value = unwrap_expression(value)
+            if value is None or value.id in seen or len(seen) > _MAX_HOPS:
+                continue
+            seen.add(value.id)
+            if value.type == "new_expression":
+                made = self.definition(at, value.child_by_field_name("constructor"))
+                found = Instance(*made, at, value, is_known) if made is not None and made[1].type in CLASSES else None
+                break
+            is_known = is_known and self.run_for(at, value) is None
+            ways += [(*way, is_known) for way in self.made_of(at, value)]
+        self._asking.discard(node.id)
+        if place is not None and not self._cut:  # else it hangs on what was asked first
+            self._instances[place] = found
+        self._cut |= was_cut
+        return found
+
+    def may_be_anothers(self, file_path: str, node: Any) -> bool:
+        """Whether ``this.app`` in the code of a class is another one for some of its objects: ``class Admin extends Shop { app = Router() }``."""
+        holder = unwrap_expression(node.child_by_field_name("object")) if node.type == "member_expression" else None
+        around = class_around(holder) if holder is not None and holder.type == "this" else None
+        of = self.symbol(file_path, tsast.txt(around.child_by_field_name("name"))) if around is not None else None
+        name = tsast.txt(node.child_by_field_name("property")) if of is not None else ""
+        for below in reached(of.id, self._extending) if of is not None else ():
+            one = self.ctx.graph.get_node(below)
+            its = self._defined_in(self.tree(one.file_path), one.name) if one is not None else None
+            if one is not None and its is not None and (name, its.id) in self._given_in(one.file_path):
+                return True
+        return False
+
+    @functools.cached_property
+    def _extending(self) -> Mapping[str, list[str]]:
+        return extending(self.ctx.graph).below
+
+    def _extended(self, file_path: str, of: Any) -> Iterator[tuple[str, Any]]:
+        """(file, class) of a class, and of each that it extends, one after the other."""
+        found: tuple[str, Any] | None = (file_path, of)
+        for _ in range(_MAX_HOPS):
+            if found is None or found[1].type not in CLASSES:
+                break
+            yield found
+            clauses = [c for part in found[1].named_children if part.type == "class_heritage" for c in part.named_children]
+            base = next((c.child_by_field_name("value") for c in clauses if c.type == "extends_clause"), None)
+            found = self.definition(found[0], base)
+
+    def _given_in(self, file_path: str) -> Mapping[tuple[str, int], list[Any]]:
+        """What each name of a file is given: (name, the block or function that binds it, or 0 for the file) -> the expressions; and each field:
+        (name, the class) -> those, and a parameter that is one: ``constructor(private app: Express)``."""
+        if file_path not in self._given:
+            binds, out = self.binds(file_path), defaultdict[tuple[str, int], list[Any]](list)
+            for node in self.find(file_path, _GIVES):
+                target, value = (
+                    node.child_by_field_name(_GIVES_TO[node.type]),
+                    node.child_by_field_name("right") or node.child_by_field_name("value"),
+                )
+                while value is not None and value.type == "assignment_expression":  # var app = module.exports = express()
+                    value = value.child_by_field_name("right")
+                if node.type == "required_parameter":
+                    is_field = any(c.type in ("accessibility_modifier", "readonly") for c in node.children)
+                    around, value = class_around(node) if is_field else None, target
+                elif node.type == "public_field_definition":
+                    around = class_around(node)
+                elif target is not None and target.type == "member_expression" and target.child_by_field_name("object").type == "this":
+                    around, target = class_around(target), target.child_by_field_name("property")
+                elif target is not None and target.type == "identifier" and value is not None:
+                    around = binder(target, tsast.txt(target), binds)
+                    out[tsast.txt(target), around.id if around is not None else 0].append(value)
+                    continue
+                else:
+                    continue
+                if around is not None and value is not None:
+                    out[tsast.txt(target), around.id].append(value)
+            self._given[file_path] = dict(out)
+        return self._given[file_path]
+
     def _set_again(self, file_path: str) -> Set[str]:
         """The names at the top of a file that stand for more than the value they are declared with: one that is set later, or declared twice. An
         object that is written into is a matter of its keys (``changes``)."""
@@ -185,7 +493,9 @@ class TsIndex:
 
     def binds(self, file_path: str) -> Callable[[Any], Set[str]]:
         """The names that a block or a function of a file binds, each looked up once."""
-        return self._binds.setdefault(file_path, functools.cache(names_bound_by))
+        if file_path not in self._binds:
+            self._binds[file_path] = functools.cache(names_bound_by)
+        return self._binds[file_path]
 
     def values(self, file_path: str) -> dict[str, Any]:
         if file_path not in self._values:
@@ -205,10 +515,10 @@ class TsIndex:
         return self.binds(at)(scope)
 
     def is_known(self, at: str, name: str) -> bool:
-        return name in self.module(at).bindings or name in self.values(at) or _defined_in(self.tree(at), name) is not None
+        return name in self.module(at).bindings or name in self.values(at) or self._defined_in(self.tree(at), name) is not None
 
     def function_named(self, at: str, name: str, block: Any = None) -> tuple[str, Any] | None:
-        found = _defined_in(block if block is not None else self.tree(at), name)
+        found = self._defined_in(block if block is not None else self.tree(at), name)
         return (at, found) if found is not None else None
 
     def package_of(self, at: str, name: str) -> str | None:
@@ -221,7 +531,8 @@ class TsIndex:
         return holder is not None and self._whole_module(at, holder) is not None
 
     def field(self, at: str, member: Any) -> tuple[str, Any] | None:
-        return None
+        given = self.made_of(at, member)
+        return given[0] if len(given) == 1 else None
 
     @property
     def sees_writes_alone(self) -> bool:
@@ -237,7 +548,7 @@ class TsIndex:
         names = [name for name in ("default", *info.named_exports, *info.named_nodes, *keys) if self._held(at, name) == wanted]
         todo, seen = [at] if names else [], {at}
         while todo:
-            for file in self._importing.get(todo.pop(), ()):
+            for file in self.importing.get(todo.pop(), ()):
                 if file in seen or (self.ctx.loaded_by_tests(file) and not self.ctx.loaded_by_tests(at)):
                     continue
                 seen.add(file)
@@ -266,8 +577,17 @@ class TsIndex:
         self._goes_on = goes_on  # it is asked which object an export is, and nothing is read from it
         return found
 
+    def that_see(self, files: Iterable[str]) -> set[str]:
+        """These files, and those that import them, over any others between."""
+        todo, seen = [*files], set[str]()
+        while todo:
+            if (file := todo.pop()) not in seen:
+                seen.add(file)
+                todo += self.importing.get(file, ())
+        return seen
+
     @functools.cached_property
-    def _importing(self) -> dict[str, list[str]]:
+    def importing(self) -> dict[str, list[str]]:
         """A file -> those that import it, or hand on what it exports."""
         out: dict[str, dict[str, None]] = defaultdict(dict)
         for file in self.ctx.files(LANG):
@@ -381,13 +701,57 @@ class TsIndex:
         return True
 
 
-def _defined_in(block: Any, name: str) -> Any | None:
-    """The function or the class that is declared directly in a file or a block."""
-    for node in block.named_children if block is not None else ():
+def _definitions(block: Any) -> dict[str, Any]:
+    """The functions and the classes, and what each ``const name =`` holds, that are declared directly in a file or a block."""
+    out: dict[str, Any] = {}
+    for node in block.named_children:
         decl = node.child_by_field_name("declaration") if node.type == "export_statement" else node
-        if decl is not None and decl.type in DECLARATIONS and tsast.txt(decl.child_by_field_name("name")) == name:
-            return decl
-    return None
+        if decl is not None and decl.type in DECLARATIONS:
+            out.setdefault(tsast.txt(decl.child_by_field_name("name")), decl)
+        for each in decl.named_children if decl is not None and decl.type in ("lexical_declaration", "variable_declaration") else ():
+            if each.type == "variable_declarator" and (value := each.child_by_field_name("value")) is not None:
+                out.setdefault(tsast.txt(each.child_by_field_name("name")), value)
+    return out
+
+
+def _given_back_by(function: Any) -> list[Any]:
+    """What a function gives back: each ``return`` of its own, or the expression that an arrow function is."""
+    body = function.child_by_field_name("body") if function.type in FUNCTIONS else None
+    if body is None or body.type != "statement_block":
+        return [body] if body is not None else []
+    out, todo = [], [body]
+    while todo:
+        node = todo.pop()
+        if node.type == "return_statement":
+            out += [c for c in node.named_children if c.type != "comment"][:1]
+        elif node.type not in FUNCTIONS and node.type not in CLASSES:
+            todo += reversed(node.named_children)
+    return out
+
+
+def class_around(node: Any) -> Any | None:
+    """The class whose object ``this`` is at a place."""
+    around = node.parent
+    while around is not None and around.type not in CLASSES:
+        of_its_own = around.type in FUNCTIONS and around.type not in ("arrow_function", "method_definition")
+        if of_its_own or (around.type == "method_definition" and around.parent.type != "class_body"):
+            return None
+        around = around.parent
+    return around
+
+
+def is_of_an_object(node: Any) -> bool:
+    """Whether an expression is a member of ``this`` where that is an object, and not the class itself."""
+    holder = node.child_by_field_name("object") if node.type == "member_expression" else None
+    return holder is not None and holder.type == "this" and not _is_of_the_class(holder)
+
+
+def _is_of_the_class(this: Any) -> bool:
+    """Whether ``this`` is the class itself: ``static start() { this.create() }``."""
+    around = this
+    while around is not None and (around.parent is None or around.parent.type != "class_body"):
+        around = around.parent
+    return around is not None and any(c.type == "static" for c in around.children)
 
 
 def _is_at_the_top(statement: Any) -> bool:
