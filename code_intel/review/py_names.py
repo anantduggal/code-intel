@@ -252,25 +252,6 @@ class Module:
         return False
 
     @cached_property
-    def handed_over(self) -> list[tuple[ast.expr, Place, frozenset[str]]]:
-        """What is called with the module's own name, each with the texts in the lists and dicts that it gets beside that:
-        ``recreate_module(__name__, by_module={"celery.app": ["Celery"]})``. A text alone is none, ``Blueprint("login", __name__)``."""
-        out = []
-        for node, at in self._nodes:
-            given = [*node.args, *(k.value for k in node.keywords)] if isinstance(node, ast.Call) else []
-            if isinstance(node, ast.Call) and any(isinstance(x, ast.Name) and x.id == "__name__" for x in given):
-                many = [x for one in given for x in ast.walk(one) if isinstance(x, (ast.Dict, ast.List, ast.Set, ast.Tuple))]
-                texts = (x.value for one in many for x in ast.walk(one) if isinstance(x, ast.Constant) and isinstance(x.value, str))
-                out.append((node.func, at, frozenset(texts)))
-        return out
-
-    @cached_property
-    def finds_modules(self) -> bool:
-        """It can get a module by its name, and so change one that hands its own over."""
-        ways = ("sys.modules", "importlib.import_module", "builtins.__import__")
-        return any(self.origin(n, at) in ways for n, at in self._nodes if isinstance(n, (ast.Name, ast.Attribute)))
-
-    @cached_property
     def reaches_itself(self) -> bool:
         """It uses ``sys.modules`` in a way that can be about itself, so it can become another module as it runs: any use but by a key that
         is proven to be another module's, or in a question that has only yes or no for an answer."""
