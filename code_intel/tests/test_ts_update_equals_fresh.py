@@ -786,69 +786,6 @@ def test_a_name_gets_another_class(tmp_path: Path) -> None:
         assert to == ({holds} if holds else set())
 
 
-def test_a_component_that_is_loaded_when_it_is_shown_changes(tmp_path: Path) -> None:
-    """The tag, the constant and its loader, and the component stand in three files. An edit of each one moves the link."""
-    load = "export async function load() {\n  const all = await import('./editor')\n  return { default: all.%s }\n}\n"
-    editor = "export function One() { return <b /> }\n\nexport function Two() { return <i /> }\n"
-    files = {
-        "src/editor.tsx": editor,
-        "src/load.ts": load % "One",
-        "src/late.ts": "import { lazy } from 'react'\n\nimport { load } from './load'\n\nexport const Late = lazy(load)\n",
-        "src/form.tsx": "import { Late } from './late'\n\nexport function Form() { return <Late /> }\n",
-    }
-    picked = """import loadable from '@loadable/component'
-
-export const Late = loadable(() => import('./editor'), { resolveComponent: (all) => all.One })
-"""
-    chunk = """import { lazy } from 'react'
-
-export const Late = lazy(() => import(/* webpackChunkName: "editor" */ './editor').then((all) => ({ default: all.One })))
-"""
-    steps: list[tuple[Callable[[Repo], object], str | None]] = [
-        (lambda web: web.write("src/load.ts", load % "Two"), "Two"),
-        (lambda web: web.write("src/editor.tsx", editor.replace("Two", "Three")), None),
-        (lambda web: web.write("src/editor.tsx", editor + "\nexport const more = 1\n"), "Two"),
-        (lambda web: web.write("src/late.ts", picked), "One"),
-        (lambda web: web.write("src/late.ts", picked.replace("One", "More")), None),
-        (lambda web: web.write("src/late.ts", files["src/late.ts"] + "\nexport const more = 1\n"), "Two"),
-        (lambda web: web.write("src/late.ts", chunk), "One"),
-        (lambda web: web.write("src/editor.tsx", editor.replace("One", "Four")), None),
-        (lambda web: web.write("src/editor.tsx", editor), "One"),
-        (lambda web: web.write("src/form.tsx", files["src/form.tsx"].replace("<Late />", "<b />")), None),
-    ]
-    results = _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps])
-    for (_, updated, fresh), (_, shown) in zip(results, steps, strict=True):
-        assert updated == fresh
-        links = [row for row in fresh if "loaded_when_shown" in row]
-        assert len(links) == (shown is not None) and all(f"src/editor.tsx:{shown}:Component" in row for row in links)
-
-
-def test_a_body_that_a_loader_reads_behind_a_written_type(tmp_path: Path) -> None:
-    """Only the body changes, and the type that is written over it says nothing of that: who shows the component is linked to the other one."""
-    load = "export async function load(): Promise<any> {\n  const all = await import('./%s')\n  return all\n}\n"
-    pick = "export function pick(all: any): any {\n  return all.%s\n}\n"
-    late = "import { lazy } from 'react'\n\nimport { load } from './load'\nimport { pick } from './pick'\n\n"
-    late += "export const Late = lazy(load)\n\nexport const Picked = lazy(() => import('./one').then(pick))\n"
-    files = {
-        "src/one.tsx": "export default function One() { return <b /> }\n\nexport function Other() { return <i /> }\n\nexport function More() { return <p /> }\n",
-        "src/two.tsx": "export default function Two() { return <i /> }\n",
-        "src/load.ts": load % "one",
-        "src/pick.ts": pick % "Other",
-        "src/late.ts": late,
-        "src/page.tsx": "import { Late, Picked } from './late'\n\nexport function Page() { return <Late a={<Picked />} /> }\n",
-    }
-    steps: list[tuple[Callable[[Repo], object], set[str]]] = [
-        (lambda web: web.write("src/load.ts", load % "two"), {"Two", "Other"}),
-        (lambda web: web.write("src/pick.ts", pick % "More"), {"Two", "More"}),
-    ]
-    for (_, updated, fresh), (_, shown) in zip(
-        _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps]), steps, strict=True
-    ):
-        assert updated == fresh
-        links = [row for row in fresh if "loaded_when_shown" in row]
-        assert {name for name in ("One", "Two", "Other", "More") if any(f":{name}:Component" in row for row in links)} == shown
-
-
 @pytest.mark.parametrize("wrapped", ["connect('s')(memo(Panel))", "connect('s')(Panel)"])
 def test_a_wrapped_component_that_shows_nothing_yet(tmp_path: Path, wrapped: str) -> None:
     """``return null`` becomes a tag and goes back: the file that imports it under another name is linked to it all the time."""

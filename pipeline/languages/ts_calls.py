@@ -53,7 +53,6 @@ from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_give
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
-from pipeline.languages.ts_loaded import LoadedWhenShown
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.languages.ts_sends import Sends
@@ -374,7 +373,6 @@ class TsCallTracer:
         self.stats: Counter = Counter()
         self.requests = Requests(self)
         self.loads = Loads(self)
-        self.loaded = LoadedWhenShown(self)
         self.given = Given(self)
         self.sends = Sends(self)
         self._asked: dict[str, dict[tuple[str, str], bool | list[str]]] = {}  # file -> what ASKED_OF_SETTINGS says of it
@@ -529,9 +527,6 @@ class TsCallTracer:
                 value = next((c for c in stmt.named_children if c.type not in ("comment", "decorator")), None)
             value = _unwrap(value)
             is_made = value is not None and value.type == "call_expression"
-            if value is not None and is_made and b"import(" in value.text:  # export default lazy(() => import("./editor"))
-                m.variables["default"] = (None, value)
-                m.exports["default"] = ("local", "default")
             if value is not None and is_made:  # export default memo(Comp)
                 value = _unwrap(next(iter(_arguments(value)), None))
                 inner = value
@@ -3216,7 +3211,10 @@ class _Walker:
     def run(self) -> None:
         for name, body in self.m.types.items():
             if body is not None and body.parent.type == "interface_declaration":
-                self.link_bases(body.parent, None, self.m.type_decls.get(name))
+                # ``interface Add extends Node`` beside ``const Add = freeze({ ... })`` is one name: who uses the constant depends on Node, too
+                for node_id in dict.fromkeys((self.m.type_decls.get(name), self.m.decls.get(name))):
+                    if node_id not in self.tr.only_names:
+                        self.link_bases(body.parent, None, node_id)
         for child in self.m.tree.root_node.children:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
@@ -4708,7 +4706,6 @@ class _Walker:
             self.tr.sends.inside(self, node, target)
             if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
                 self.tr.requests.call(self, node, _arguments(node))
-                self.shows_first(node, fn, _arguments(node))
             return
         self.tr.stats["unresolved"] += 1
         if (taken := _taken(fn)) is not None:  # ``this.onSave()`` runs what the field holds
@@ -4717,7 +4714,6 @@ class _Walker:
         self.tr.requests.call(self, node, arguments)
         self.tr.loads.call(self, node, arguments)
         self.tr.given.outside(self, node, arguments)
-        self.shows_first(node, fn, arguments)
         found: list[str | None] = []
         options = _options(self.infer(called)) if taken is None or called != fn else []
         if any(option[0] == "held" for option in options):
@@ -4802,21 +4798,6 @@ class _Walker:
         target, tier = self._resolved(name) if name.type in ("identifier", "member_expression") else (None, "")
         if target is not None:
             self.edge(node, name, target, tier, "jsx", EdgeType.RENDERS)
-        self.shows_loaded(node, name)
-
-    def shows_first(self, node: Any, fn: Any, arguments: list[Any]) -> None:
-        """``createElement(Editor)`` shows what it is given first, as a tag does."""
-        if arguments and arguments[0].type in ("identifier", "member_expression") and self.tr.loaded.shows_its_first_argument(self, node, fn):
-            self.shows_loaded(node, arguments[0])
-
-    def shows_loaded(self, node: Any, name: Any) -> None:
-        """The component that such a name loads when it is shown stands beside the constant that the name is."""
-        for component, sure in self.tr.loaded.by(self, name).items() if name.type in ("identifier", "member_expression") else ():
-            place = self.place(node, name)
-            if (caller := self.owner(place["call_line"])) != component:
-                self.tr.called[caller, component] += places_of(place)
-                metadata = {"resolution_tier": "loaded_when_shown", **place, "call_kind": "jsx", "language": "typescript"}
-                self.edges.append(Edge(caller, component, EdgeType.RENDERS, confidence=sure, metadata=metadata))
 
 
 def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None) -> dict:

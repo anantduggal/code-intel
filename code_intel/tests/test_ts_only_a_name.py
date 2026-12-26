@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from code_intel.advanced.trace import _expand
+from code_intel.cli import cli
 from code_intel.db import GraphStore
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _batch_bfs
@@ -137,3 +139,45 @@ def test_a_constant_with_the_word_of_the_mark_in_its_value_is_no_name(tmp_path: 
             assert {"run", "use"} <= {row["name"] for rows in _batch_bfs(store, start).values() for row in rows}
         ways = _expand(adapter, {start}, False, ("CALLS", "REFERENCES", "READS"), {})
         assert {source.split(":")[1]: info.from_a_name for source, _, info in ways}["run"] is False
+
+
+@pytest.mark.parametrize("made", ["export const Add = Object.freeze({", "export class Add { static made = ({"])
+def test_who_uses_the_constant_of_a_type_depends_on_what_the_type_extends(tmp_path: Path, made: str) -> None:
+    """As kysely writes its nodes: the interface and the constant, or the class, are one name, and most code uses only that one."""
+    end = "}) }" if "class" in made else "})"
+    files = {
+        "src/node.ts": "export interface Node { id: string }\n",
+        "src/add.ts": "import type { Node } from './node'\n\nexport interface Add extends Node { column: string }\n"
+        f"{made} create(column: string): Add {{ return {{ id: 'a', column }} }} {end}\n",
+        "src/use.ts": "import { Add } from './add'\n\nexport function build() { return Add }\n",
+    }
+    build_graph(tmp_path, files)
+    with GraphStore(tmp_path / "out" / "graph.db") as store:
+        store.init_db(read_only=True)
+        rows = {row["id"]: row for found in _batch_bfs(ServingGraph(store), "src/node.ts:Node:Interface").values() for row in found}
+    assert rows["src/use.ts:build:Function"]["depth"] == 2 and rows["src/use.ts:build:Function"]["path_confidence"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["lazy(() => import('./bar'))", "lazy(load)", "all.bar"],
+    ids=["a loader", "a loader by name", "a member of what a file gives out"],
+)
+@pytest.mark.parametrize("given_out", ["", "\nexport { Bar }\n"])
+def test_a_constant_hides_no_line_of_what_it_may_hold(tmp_path: Path, value: str, given_out: str) -> None:
+    """``Bar`` is a constant here and a component in the other file. Nobody follows what ``lazy`` loads, so ``callers`` of the component leaves
+    the tag to be read; and where a member is followed there is a link."""
+    files = {
+        "package.json": '{"name": "a", "dependencies": {"react": "18"}}',
+        "src/bar.tsx": "export default function Bar() {\n  return <b />\n}\n",
+        "src/load.ts": "export const load = () => import('./bar')\n",
+        "src/all.ts": "import Bar from './bar'\n\nexport const bar = Bar\n",
+        "src/head.tsx": "import { lazy } from 'react'\nimport { load } from './load'\nimport * as all from './all'\n\n"
+        f"const Bar = {value}\n\nexport function Head() {{\n  return <Bar />\n}}\n{given_out}",
+    }
+    build_graph(tmp_path, files)
+    where = ["--repo", str(tmp_path / "repo"), "--db", str(tmp_path / "out" / "graph.db")]
+    said = CliRunner().invoke(cli, ["callers", "src/bar.tsx:Bar:Component", *where], env={"COLUMNS": "150"})
+    assert said.exit_code == 0 and (
+        "src/head.tsx:8 in Head | return <Bar />" in said.output or "Head" in said.output.split("no link says")[0]
+    )

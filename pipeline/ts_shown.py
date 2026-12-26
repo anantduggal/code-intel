@@ -33,7 +33,7 @@ from tree_sitter import Language, Node, Query, QueryCursor, Tree
 from pipeline.languages.ts_builtins import ARRAY_ADDS, WRITES_FIRST_ARGUMENT
 from pipeline.shown import came_or_went
 from pipeline.ts_recover import GAP
-from pipeline.ts_scopes import CLASSES, FUNCTIONS, parameters
+from pipeline.ts_scopes import CLASSES, FUNCTIONS
 
 #: Stands for whoever imports the file, directly or through others.
 EVERYBODY = "*"
@@ -47,10 +47,6 @@ _COMMONJS = frozenset({"module", "exports"})
 _WORD = re.compile(r"[^\W\d][\w$]*|\$[\w$]*")
 _LOADS = re.compile(rb"\b(?:require|import)" + GAP + rb"\(" + GAP + rb"['\"`]([^'\"`]+)['\"`]")  # ``import(/* the till's */ "./shop")``
 _CASTS = frozenset({"as_expression", "satisfies_expression", "type_assertion", "non_null_expression"})
-_IMPORTS = re.compile(rb"\bimport" + GAP + rb"\(")
-_PARTS = frozenset(
-    {"identifier", "member_expression", "object", "ternary_expression", "await_expression", "parenthesized_expression", *_CASTS}
-)
 _NAMED = (
     FUNCTIONS | CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration", "function_signature", "internal_module"}
 )
@@ -82,34 +78,19 @@ def returned_by(function: Node) -> list[Node]:
 def shows_its_body(function: Node) -> bool:
     """Whether its callers learn from a function's body what they get: it has no written return type, and it returns something that can have
     one, ``new Cart()``, ``load()`` or an object whose members are functions of the body. A text, a number and markup have none."""
-    return function.child_by_field_name("return_type") is None and any(map(may_have_a_type, returned_by(function)))
+    return function.child_by_field_name("return_type") is None and any(map(_may_have_a_type, returned_by(function)))
 
 
-def shows_what_it_loads(function: Node) -> bool:
-    """Whether others see what a function gives to who shows a component that it loads (pipeline/languages/ts_loaded.py). A result type says
-    nothing of that: ``import("./shop")`` shows all the same, and so does a part of what the function is given, ``all.Editor``, also as
-    ``{ default: all.Editor }``."""
-    body = function.child_by_field_name("body")
-    if body is None or body.type != "statement_block":
-        return True
-    if function.child_by_field_name("return_type") is None:
-        return shows_its_body(function)
-    if (gives := returned_by(function)) and _IMPORTS.search(body.text or b"") is not None:
-        return True
-    taken = {name for given in parameters(function)[:1] for name in _identifiers(given.child_by_field_name("pattern") or given)}
-    return any(value.type in _PARTS and not taken.isdisjoint(_identifiers(value)) for value in gives)
-
-
-def may_have_a_type(value: Node | None) -> bool:
+def _may_have_a_type(value: Node | None) -> bool:
     if value is None or value.type in _WITHOUT_A_TYPE or value.text == b"undefined":
         return False
     if value.type in ("parenthesized_expression", "non_null_expression", "await_expression"):
-        return any(may_have_a_type(c) for c in value.named_children if c.type != "comment")
+        return any(_may_have_a_type(c) for c in value.named_children if c.type != "comment")
     if value.type == "ternary_expression":
-        return any(may_have_a_type(value.child_by_field_name(end)) for end in ("consequence", "alternative"))
+        return any(_may_have_a_type(value.child_by_field_name(end)) for end in ("consequence", "alternative"))
     if value.type == "binary_expression":
         chooses = any(c.type in ("??", "||", "&&") for c in value.children)
-        return chooses and any(may_have_a_type(value.child_by_field_name(side)) for side in ("left", "right"))
+        return chooses and any(_may_have_a_type(value.child_by_field_name(side)) for side in ("left", "right"))
     return True
 
 
@@ -313,7 +294,7 @@ def _hidden(root: Node, in_it: _Found) -> list[tuple[int, int, bytes]]:
         if name is not None and name.text == b"constructor":  # it gives the fields
             continue
         inside = writes[bisect.bisect(places, start) : bisect.bisect_left(places, end)]
-        gives = [r.start_byte for r in returned_by(function)] if shows_what_it_loads(function) else []
+        gives = [r.start_byte for r in returned_by(function)] if shows_its_body(function) else []
         # one in another function may give a value to a name of that one, which returns it
         gives += [write.at for write in inside if write.outside or (is_inside and write.names)]
         gives += built[bisect.bisect(built, start) : bisect.bisect_left(built, end)]
@@ -529,8 +510,7 @@ def _known_by(node: Node) -> tuple[frozenset[str], frozenset[str]]:
 def _made_by(node: Node) -> str:
     """Of ``export const cart = z.object(…)`` the first name of what is called, ``z``. "" where the text says what it is, ``const cart: Cart
     = make()``, ``make<Cart>()``; and where it is no symbol that stands for itself, so that who uses it is linked to what it is made with:
-    ``const { a } = make(…)`` and ``memo(…)``; or where it can load a component with what it is given, for who shows it is linked to that one:
-    ``lazy(load)``. One that is exported by a statement of its own is not looked at."""
+    ``const { a } = make(…)``, one that is exported by a statement of its own, and ``memo(…)``."""
     declared = node.child_by_field_name("declaration") if node.type == "export_statement" else None
     parts = declared.named_children if declared is not None and declared.type == "lexical_declaration" else []
     parts = [part for part in parts if part.type == "variable_declarator"]
@@ -541,32 +521,13 @@ def _made_by(node: Node) -> str:
         return ""
     function = called.child_by_field_name("function")
     last = function.child_by_field_name("property") if function is not None and function.type == "member_expression" else function
-    if (last is not None and _text(last) in WRAPPERS) or _is_given_a_loader(called):
+    if last is not None and _text(last) in WRAPPERS:
         return ""
     while called is not None and called.type in ("call_expression", "member_expression"):
         if called.child_by_field_name("type_arguments") is not None:
             return ""
         called = called.child_by_field_name("function" if called.type == "call_expression" else "object")
     return _text(called) if called is not None and called.type == "identifier" else ""
-
-
-def _is_given_a_loader(value: Node | None) -> bool:
-    """Whether a call, or one that its result goes through, is given what pipeline/languages/ts_loaded.py looks into: a function that does
-    ``import(…)``, as ``{ loader: … }`` too, one that hands a function on, ``() => retry(load)``, or the name of one."""
-    while value is not None and value.type in ("call_expression", "member_expression", "await_expression", "parenthesized_expression"):
-        arguments = value.child_by_field_name("arguments")
-        left = list(arguments.named_children) if arguments is not None else []
-        while left:
-            given = left.pop()
-            if given.type in ("identifier", "member_expression", "shorthand_property_identifier"):
-                return True
-            if given.type in FUNCTIONS and (b"import(" in (given.text or b"") or any(map(_is_given_a_loader, returned_by(given)))):
-                return True
-            for part in given.named_children if given.type == "object" else ():
-                if _text(part.child_by_field_name("key") or part.child_by_field_name("name") or part) == "loader":
-                    left.append(part.child_by_field_name("value") or part)
-        value = value.child_by_field_name("function") or value.child_by_field_name("object") or next(iter(value.named_children), None)
-    return False
 
 
 def _one_by_one(node: Node, begins: bytes, source: bytes) -> Iterator[Statement]:
