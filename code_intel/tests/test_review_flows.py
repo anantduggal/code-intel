@@ -6,6 +6,7 @@ import gc
 import json
 import re
 import threading
+import time
 import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
@@ -783,6 +784,20 @@ def test_what_the_program_noticed_is_an_issue_only_when_a_line_confirms_it(unfit
     ]
     assert [row["in"] for row in said["leads"]] == ["pay", "pay", "", "", "", ""] and all("symbol" in row for row in said["leads"])
     assert [(issue["what"], issue["by"]) for issue in said["dropped"]] == [("lead 1", "code-intel")]
+
+
+def test_a_question_that_gets_its_answer_while_the_review_ends_is_none_of_those_it_tells_of(change, monkeypatch, capsys, tmp_path):
+    repo, _report = change
+    close = flows.GraphTools.__exit__
+
+    def one_more(tools: flows.GraphTools, *how: object) -> None:  # it was still being answered when the model had ended
+        late = {"tool": "callers", "args": {"symbol": "total"}, "chars": 1, "first": "", "in_time": False, "used_up": "its 1 seconds"}
+        tools.keep(1, time.monotonic(), late)
+        close(tools, *how)
+
+    monkeypatch.setattr(flows.GraphTools, "__exit__", one_more)
+    said = _run(repo, monkeypatch, capsys, _model(EMPTY, [("callers", {"symbol": "total"})])[0], "--out", str(tmp_path))
+    assert said["calls"] == len(json.loads((tmp_path / "calls.json").read_text())) == 1 and said["left"] == ""
 
 
 def test_a_folder_below_the_top_is_the_whole_repository(change, monkeypatch, capsys):
