@@ -7,6 +7,7 @@ import gzip
 import importlib.util
 import json
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -595,21 +596,26 @@ def test_one_commit_that_needs_a_whole_build_on_both_sides_is_no_fault() -> None
 def test_what_one_commit_costs_begins_with_the_graph_of_the_one_before_and_no_other(
     git_repo: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """A review and a ``pr`` keep the graphs of both sides: the next one would find its answer ready, and look as if it cost nothing."""
+    """A review and a ``pr`` keep the graphs of both sides: the next one would find its answer ready, and look as if it cost nothing. The update, these
+    two and the review with nothing run side by side: one after the other, the largest projects took longer than a job may."""
     made = git_repo("shop")
-    shas = [(made.write("shop.py", f"price = {n}\n"), made.commit(f"price {n}"))[1] for n in (1, 2, 3)]
-    before, commit, pinned = shas
+    files = [("shop.py", "price = 1\n"), ("shop.py", "price = 2\n"), ("notes.txt", "no code\n")]
+    before, commit, pinned = [(made.write(*file), made.commit(f"commit {n}"))[1] for n, file in enumerate(files)]
     one = side.Side({"name": "shop", "language": "python", "sha": pinned}, tmp_path, {}, None, tmp_path)
     one.repo = made.path
-    seen, without_a_graph = [], set()
+    seen, without_a_graph, finds_it = [], set(), set()
+    warm, cold = f"{commit[:12]}, {judge.ONE}", f"{commit[:12]}, one of the last"
+    side_by_side, meets = {f"{judge.ONE}: before", f"{warm}: build", f"{cold}: review"}, threading.Barrier(3)
 
     def graph_of(sha: str) -> dict[str, Any]:
         return {"links": {f"CALLS\tshop.py\t{sha}": [0.9, [1], "a"]}, "nodes": {}}
 
     def run(name: str, *args: str, tree: Path | None = None) -> str:
         if args[0].endswith("ask.py"):
-            Path(args[3]).write_text(json.dumps(graph_of(Path(args[1]).read_text())))
+            Path(args[3]).write_text(json.dumps(graph_of(Path(args[1]).read_text()) if args[4] == "graph" else {}))
             return ""
+        if name in side_by_side:
+            meets.wait(10)
         repo = Path(args[args.index("--repo") + 1])
         state, now = repo / ".code-intel", one.git("rev-parse", "HEAD", at=repo).strip()
         seen.append((name, now, sorted(path.name for path in state.iterdir()) if state.exists() else []))
@@ -619,23 +625,27 @@ def test_what_one_commit_costs_begins_with_the_graph_of_the_one_before_and_no_ot
             graph.write_text(now)
             return json.dumps({"mode": mode if "--incremental" in args else "full"})
         without_a_graph.update({name} if "--no-cache" in args else ())
+        finds_it.update({name} if str(state / "graph.db") in args else ())
         state.mkdir(exist_ok=True)
         (state / f"by {args[2]}").touch()
         return json.dumps({"findings": [{"rule": "broken-call", "symbol": "pay", "severity": "error", "path": "shop.py", "line": 1}]})
 
     monkeypatch.setattr(one, "run", run)
-    out: dict[str, Any] = {"project": "shop", "graph": graph_of(pinned), "updates": {}, "answers": {}, "texts": {}}
-    one.commit(out, 0, commit, "one of the last")
-    warm, cold = f"{commit[:12]}, {judge.ONE}", f"{commit[:12]}, one of the last"
-    assert [step for step in seen if judge.ONE in step[0]] == [
+    monkeypatch.setattr(one, "fetch", lambda: None)
+    out = one.all()
+    assert [step for step in seen if step[0].startswith(judge.ONE)] == [
+        (f"{judge.ONE}, whole: build", commit, []),
         (f"{judge.ONE}: before", before, []),
         (f"{judge.ONE}: update", commit, []),
+    ]
+    assert [step for step in seen if step[0].startswith(warm)] == [
         (f"{warm}: build", before, []),
         (f"{warm}: review", commit, ["graph.db"]),
         (f"{warm}: pr", commit, ["graph.db"]),
     ]
     assert without_a_graph == {f"{cold}: review", f"{cold}: review, for a person"}
-    assert out["updates"] == {judge.ONE: {"mode": mode, "gone": [], "new": [], "says something else": [], "symbols": []}}
+    assert finds_it == {f"{warm}: pr"}  # it looks below the folder it is started in, and that is another one
+    assert out["updates"][judge.ONE] == {"mode": mode, "gone": [], "new": [], "says something else": [], "symbols": []}
     # merged code compiles, so an error that a warm answer tells is false, too
     told = {fault.where.rpartition(": ")[0] for fault in judge.certain({"answers": {}}, out, set(), judge.Notes())}
     assert told == {f"{warm}: review", f"{warm}: pr", *(f"{cold}: {command}" for command in ("diff-impact", "pr", "review"))}

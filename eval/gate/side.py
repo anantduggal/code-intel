@@ -288,8 +288,6 @@ class Side:
             self.said(out, f"{name}: {command}", repo, commit, command, *args, *as_json)
             if nth == 0:  # other code writes the text
                 self.cli(f"{name}: {command}, for a person", repo, command, *args)
-        if nth == 0 and not self.project.get("made"):
-            self.small(out, commit, out["graph"] if graph == "whole" else self.read(f"{name}: read", repo, graph, "graph"))
 
     def said(self, out: dict[str, Any], name: str, repo: Path, commit: str, *args: str) -> None:
         """What a command answers about a commit, and the lines that it names."""
@@ -297,11 +295,19 @@ class Side:
         named = {what for _, what in judge.Told(answer or {}).named}
         out["texts"].update({f"{commit[:12]}:{place}": text for place, text in self.texts(repo, named).items()})
 
-    def small(self, out: dict[str, Any], commit: str, whole: dict[str, Any] | None) -> None:
-        """One commit for who has built the one before it: an update, and a review and a ``pr`` that find that graph where a build puts it. They keep
-        their own graphs beside it, so each of the two begins with what lay there before, in a checkout that nothing else works in."""
+    def one_update(self, out: dict[str, Any], commit: str) -> None:
+        """One commit for who has built the one before it, beside a whole build of that commit."""
+        whole = out["graph"]
+        if commit != self.project["sha"]:
+            name = f"{ONE}, whole"
+            repo = self.checkout(name, commit)
+            whole = None if self.build(f"{name}: build", repo, name) is None else self.read(f"{name}: read", repo, name, "graph")
         if whole is not None:
             out["updates"][ONE] = self.update(ONE, f"{commit}^", whole, to=commit)
+
+    def one_review(self, out: dict[str, Any], commit: str) -> None:
+        """A review and a ``pr`` for who has built the commit before, where a build puts it. They keep their own graphs beside it, so each of the two
+        begins with what lay there before, in a checkout that nothing else works in."""
         name = f"{commit[:12]}, {ONE}"  # as every answer about a commit: what it says for certain is held against merged code
         repo = self.checkout(name, f"{commit}^")
         state, kept = repo / ".code-intel", self.work / "kept-state"
@@ -333,14 +339,17 @@ class Side:
         if self.build("build", self.repo, "whole") is not None:
             out["graph"] = self.read("read", self.repo, "whole", "graph")
         with ThreadPoolExecutor(int(os.environ.get("GATE_AT_ONCE", "3"))) as pool:
-            steps = [pool.submit(self.whole, out)]
-            if "repos" not in self.project:
-                commits = self.commits()
-                if out["graph"] is not None:
-                    steps.append(pool.submit(self.updates, out))
-                else:  # nothing to hold an update beside; the other commits are told by themselves
-                    commits = [each for each in commits if each[0] != self.project["sha"]]
-                steps += [pool.submit(self.commit, out, nth, *each) for nth, each in enumerate(commits)]
+            commits = self.commits() if "repos" not in self.project else []
+            if out["graph"] is None:  # nothing to hold an update beside; the other commits are told by themselves
+                commits = [each for each in commits if each[0] != self.project["sha"]]
+            # the longest first, each in a lane of its own: one after the other they are longer than a job may be
+            steps = [pool.submit(self.commit, out, 0, *each) for each in commits[:1]]
+            if "repos" not in self.project and out["graph"] is not None:
+                steps.append(pool.submit(self.updates, out))
+            if not self.project.get("made"):
+                steps += [pool.submit(small, out, commit) for commit, _ in commits[:1] for small in (self.one_update, self.one_review)]
+            steps.append(pool.submit(self.whole, out))
+            steps += [pool.submit(self.commit, out, nth, *each) for nth, each in enumerate(commits[1:], 1)]
             for step in steps:
                 step.result()
         return out | {"ran": dict(sorted(self.ran.items()))}
