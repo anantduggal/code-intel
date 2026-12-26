@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact` and the pull-request comment are faster where a class lost one of its bases.** What that base had brought was read from the
+  file again for each caller of the class. It is read once.
 - Keep Python source warnings, such as invalid escape sequences, off stderr when answering graph queries or reviewing a change. Project syntax errors still reach the code that handles them.
 - **TypeScript: who reads a field is known also where its type is a part of another one.** With `type Text = Base & Readonly<{ kind: "text" }>` and
   `type Label = { box: string } & Text`, `label.kind` had no link to the field, nor had `item.id` of `type Ordered<T> = T & { index: string }`, `item: Ordered<Item>`.
