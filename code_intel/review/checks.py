@@ -1230,6 +1230,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         may_be: list[Evidence] = []
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
+        sites += _unless_from_outside(ctx, bn, left.get(sid, []))
         sites += _handed_on(ctx, bn, left.get(sid, [])) if default else []
         seen_sites = {(s.path, s.line or 0) for s in sites}
         for e in [*ctx.bix.incoming.get(sid, []), *_calls_of_itself(ctx, bn)]:
@@ -1297,6 +1298,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         if lost_where and "" not in lost_where:
             what = f"removed{min(lost_where)}"
         title = f"`{qual_of(sid)}` was {what} but " + (f"{len(sites)} reference(s) still use `{bn.name}`" if sites else can)
+        unless = "" if graph_sites else _breaks_unless(qual_of(sid), bn, sites)
         anchor_path, anchor_line, side = bn.file_path, bn.start_line, "LEFT"
         if new_id:
             hn = ctx.hix.symbols[new_id]
@@ -1305,10 +1307,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             rule="removed-still-referenced",
             severity="error" if graph_sites else "warning",
             confidence=conf,
-            title=title,
+            title=unless or title,
             message=(f"{len(sites)} site(s) still use `{bn.name}`"
                      + (f", {len(outside)} of them in files this change does not touch" if outside else "")
-                     + ". They will fail at import or call time." + (f" {can}: {', '.join(where_it_can[:5])}." if may_be else "")
+                     + (". They will fail at import or call time." if not unless else ". Nothing in the project gives it any more.")
+                     + (f" {can}: {', '.join(where_it_can[:5])}." if may_be else "")
                      if sites else f"{can}: the code does not say what object it is read from there."),
             path=anchor_path, line=anchor_line, side=side, symbol=sid,
             evidence=(sites or may_be)[:20],
@@ -1333,10 +1336,30 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         at = sorted(at - lines if _is_a_default(gone) else at)
         builds = {(u.path, u.line): u.where for u in uses}
         sites = [_broken_use(ctx, gone, path, line, builds[path, line]) for path, line in at] + (_handed_on(ctx, gone, uses) if _is_a_default(gone) else [])
+        sites += _unless_from_outside(ctx, gone, uses)
         if sites:
             left = {builds[path, line] for path, line in at} or {""}
             findings.append(_passed_on_no_more(ctx, gone, sites, left.pop() if len(left) == 1 else " in some builds"))
     return findings
+
+
+_FROM_OUTSIDE = "text: no file of the project has this module now"
+
+
+def _unless_from_outside(ctx: Context, gone: Node, uses: Iterable[Use]) -> list[Evidence]:
+    """The lines that take the definition from a file that is gone, by a name that only something outside of the project can give now. Nobody can tell
+    from the project that nothing does, so it is no error."""
+    lines = sorted({(u.path, u.line, u.where) for u in uses if u.verdict == "unclear" and u.where and ctx.head.is_python(u.path)})
+    return [
+        Evidence(path, line, f"breaks{where}", ctx.head.line(path, line).strip()[:160], "RIGHT", _FROM_OUTSIDE, ctx.in_diff(path, line))
+        for path, line, where in lines
+    ]
+
+
+def _breaks_unless(name: str, gone: Node, sites: list[Evidence]) -> str:
+    """The finding in a sentence that names the first of these lines: in a review with a model it is all that is told of it."""
+    first = next((s for s in sites if s.fact == _FROM_OUTSIDE), None)
+    return f"`{name}` went with {gone.file_path}: {first.path}:{first.line} {first.note}" if first is not None else ""
 
 
 def _handed_on(ctx: Context, gone: Node, uses: Iterable[Use]) -> list[Evidence]:
@@ -1363,18 +1386,19 @@ def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence], where: s
     in_vain = default and ctx.names.ts.gives_a_default(ctx.names.moved.get(gone.file_path, gone.file_path))
     now, still = ("gives nothing that can be called as its default", "call it") if in_vain else ("has no default export any more", "still use it")
     sure = any(not s.fact.startswith("text") for s in sites)
-    still = still if sure else "can still take it"
+    still, unless = still if sure else "can still take it", "" if sure else _breaks_unless(gone.name, gone, sites)
     return Finding(
         rule="removed-still-referenced",
         severity="error" if sure else "warning",
         confidence=0.95 if sure else 0.55,
-        title=f"{gone.file_path} {now} but {len(sites)} reference(s) {still}"
-        if default
+        title=unless
+        or f"{gone.file_path} {now} but {len(sites)} reference(s) {still}"
+        if default or unless
         else f"{gone.file_path} does not give `{gone.name}` any more{where} but {len(sites)} reference(s) still take it from there",
         message=(
             (f"{len(sites)} site(s) {'can still take' if not sure else 'call' if in_vain else 'still import or use'} its default" if default else f"`{gone.name}` was {was}. {len(sites)} site(s) still use it")
             + (f", {outside} of them in files this change does not touch" if outside else "")
-            + (f". {fails}" if sure else ": they hand the whole module on, and what takes it finds no default there.")
+            + (f". {fails}" if sure else ". Nothing in the project gives it any more." if unless else ": they hand the whole module on, and what takes it finds no default there.")
         ),
         path=gone.file_path,
         line=gone.start_line,
