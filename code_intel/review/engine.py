@@ -160,11 +160,13 @@ def review(
     graphs: bool = True,
     suggest_repeats: bool = False,
     note: Callable[[str], None] = lambda _m: None,
+    ready: str | Path | None = None,
 ) -> Report:
     """Review the change *spec* (or *base* → *head*, called *compared*; with neither, :func:`own_work` against *target*) of
     the git repository at *repo*. ``graphs=False`` stops after the diff: no graph, no checks (the plain-model control of an
     evaluation). *note* hears, before any graph is built, what a review without a range compares, and each changed file
-    the graphs will lack (:func:`code_intel.review.coverage.before_build`)."""
+    the graphs will lack (:func:`code_intel.review.coverage.before_build`). *ready*: the database of a graph that the
+    caller has, which may be that of the head."""
     repo = repo.resolve()
     t0 = time.perf_counter()
     if base is None or head is None:
@@ -174,7 +176,7 @@ def review(
     base_sha = resolve_ref(repo, base)
     head_sha = WORKTREE if head == WORKTREE else resolve_ref(repo, head)
     timings: dict[str, float] = {}
-    with SnapshotBuilder(repo, cache_dir=cache_dir, log=log) as sb:
+    with SnapshotBuilder(repo, cache_dir=cache_dir, log=log, ready=Path(ready) if ready is not None else None) as sb:
         t = time.perf_counter()
         diff: Diff = git_diff(repo, base_sha, head_sha)
         timings["diff_s"] = round(time.perf_counter() - t, 3)
