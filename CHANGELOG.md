@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Rust: `b"GET"` is read as the bytes that it is, and no more as a text. `Method::from(b"GET")` was linked, for certain, to `From<&str>` where the
+  type also has a `From<&[u8; N]>`. In the same way `c"GET"` is a `&CStr`, and `list[1..]` is a part of the list and none of its elements.
 - **An update follows a module that is loaded behind a comment.** `export const load = () => import(/* webpackChunkName: "till" */ "./shop")` in one
   file, `(await load()).open()` in another: when `open` was taken out of `shop.ts` and came back, or was new there, an update of the graph did not link
   the call again; a whole build did. The same held for `require` and for a comment on a line of its own.
