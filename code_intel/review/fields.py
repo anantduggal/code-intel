@@ -73,7 +73,6 @@ _BASES = {
 _INHERITED = frozenset(_BASES.values())
 # attrs' old style declares a field by assignment: ``x = attr.ib()``.
 _ATTRS_FIELD_CALLS = frozenset({"attr.ib", "attr.attrib", "attrib", "attrs.field"})
-_MAX_SITES = 20
 # Bases followed from a class to the one that makes it a data model; deeper chains are not followed.
 _MAX_BASE_DEPTH = 8
 
@@ -677,7 +676,7 @@ def _finding(ctx: Context, changes: list[tuple[FieldChange, list[Read]]]) -> Fin
         line=line,
         side=side,
         symbol=first.model.id,
-        evidence=[_evidence(ctx, c, r) for c, r in sites[:_MAX_SITES]],
+        evidence=[_evidence(ctx, c, r) for c, r in sites],
         facts=_facts(changes),
         suggestion=suggestion,
     )

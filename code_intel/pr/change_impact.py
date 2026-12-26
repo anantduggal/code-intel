@@ -36,6 +36,7 @@ from code_intel.pr.diff import DiffError, touched_in_graph
 from code_intel.pr.fields import changed_fields, members_apart
 from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.pr.verdict import USES_IT, Judge, Verdict
+from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import Constructors, changed_constructors
 from code_intel.review.removed_uses import runs_unnamed, unnoticed
 from code_intel.review.sources import WORKTREE
@@ -80,6 +81,11 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
         diff = range_diff(root, spec)
     except ValueError as exc:
         raise DiffError(str(exc)) from exc
+    return change_of(adapter, root, diff)
+
+
+def change_of(adapter: Any, root: Path, diff: Diff) -> Change:
+    """The same of a diff that is read already."""
     touched = touched_symbols(root, diff)
     symbols = members_apart(adapter, touched.symbols)
     changed = touched_in_graph(adapter, symbols)
@@ -94,7 +100,7 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
     made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None
     bases = Bases(adapter, root, diff, touched.removed)
     lost = lost_by_bases(bases, symbols)
-    removed = removed_impact(adapter, repo, diff, touched.removed, lost)
+    removed = removed_impact(adapter, str(root), diff, touched.removed, lost)
     judge = Judge(adapter, {t.node.id: t for t in symbols}, root, diff, bases, touched.sides, touched.go)
     # The graph has no link from who takes the type of a constant (``typeof LIMIT`` in TypeScript): who is known to read one is not all.
     of_file = [f for f in fields if not f["class"]]

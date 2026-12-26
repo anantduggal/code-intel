@@ -20,6 +20,7 @@ from code_intel.constants import NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import qual_of
 from pipeline.languages.of_file import as_text_says, suffix
+from pipeline.languages.ts_builtins import SAME_MEMBERS
 from pipeline.ts_components import COMPONENT_EXTENSIONS
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_modules import relative_import
@@ -36,6 +37,18 @@ _DECLARES = frozenset({
     "interface_declaration", "type_alias_declaration", "enum_declaration", "variable_declarator", "function_signature",
     "internal_module", "function_expression", "class", "type_parameter",
 })  # fmt: skip
+#: What declares something with members, and where that says what it is made of
+_TYPES = frozenset(
+    {"interface_declaration", "type_alias_declaration", "class_declaration", "abstract_class_declaration", "enum_declaration"}
+)
+_OF_WHAT = frozenset({"interface_body", "class_body", "enum_body", "extends_type_clause", "class_heritage"})
+_MADE_OF = frozenset(
+    {"union_type", "intersection_type", "parenthesized_type", "readonly_type", "extends_type_clause", "class_heritage", "extends_clause"}
+)
+#: What declares a type and no value
+_ONLY_TYPES = frozenset({"interface_declaration", "type_alias_declaration"})
+#: Where a name is written as a value is and is none: handed on as whatever it is, and the word before a part of a tuple, ``[Cart: number]``
+_NO_VALUE = frozenset({"export_statement", "export_specifier", "tuple_parameter", "optional_tuple_parameter"})
 #: Values that no call can be made of.
 _NO_FUNCTION = frozenset({"number", "string", "template_string", "null", "undefined", "true", "false", "array", "object", "regex"})
 #: What stands around a value and changes nothing of it.
@@ -77,6 +90,9 @@ class _File:
     )  # (line, specifier, under a key) of ``lazy(() => import("./run"))``
     set_to: dict[str, Any] = field(default_factory=dict)  # exported name -> the value in ``exports.f = ...``
     used: dict[str, list[tuple[Any, str | None]]] = field(default_factory=lambda: defaultdict(list))  # name -> (where, object)
+    asked: dict[str, list[int]] = field(
+        default_factory=lambda: defaultdict(list)
+    )  # name -> the lines that ask an object for it by a text: ``"rate" in shop``, ``shop.hasOwnProperty("rate")``
     says_all: bool = False  # it has an ``export`` or ``import`` statement: then those say all that others can take (ECMAScript modules)
     sets_more: bool = False  # ... but for ``module.exports``, ``exports.price`` and ``export = run``
 
@@ -241,9 +257,97 @@ class TsFiles:
                 out[line] = either(out.get(line, False), can_be)
         return out
 
-    def _is_ours(self, specifier: str) -> bool:
-        """Whether it can name a file of the repository."""
-        return bool(specifier) and (specifier.startswith(".") or not self._outside(specifier))
+    def meant(self, path: str, gone: Node, home: str) -> dict[int, bool | None]:
+        """The lines whose code has the name of *gone*, and whether it is that one, by the file as it is now. False: a declaration around it or an
+        import gives the name, and that one is there. True: what gave it is gone. None: a member of an object that nobody typed."""
+        name, file, out = gone.name, self._file(path), dict[int, bool | None]()
+        is_member = "." in qual_of(gone.id)
+
+        def lost(specifier: str, there: str) -> bool:
+            return not is_member and there == name and self._lost(path, specifier, name, home)
+
+        def add(line: int, says: bool | None) -> None:
+            out[line] = either(out.get(line, False), says)
+
+        for line, there, specifier in file.named:
+            if there == name:
+                add(line, lost(specifier, there))
+        of_the_file = {local for local in file.declared if any(not is_rebound(at) for at in file.declared[local])}
+        for local in {name} | {local for local, (specifier, there) in file.imports.items() if lost(specifier, there)}:
+            for at, on in (*file.used.get(local, ()), *file.taken.get(local, ())):
+                line = at.start_point[0] + 1
+                if on is None and (is_rebound(at) or (local in of_the_file and local not in file.required)):
+                    add(line, False)
+                elif on is None and local in file.imports:
+                    add(line, lost(*file.imports[local]))
+                elif on is None:
+                    source = _brought_by(file, local, at, imports=False)
+                    # nothing in the file gives it: a name of the whole project, or the file cannot be read as far as that
+                    add(line, lost(source, local) if source else False if is_member else path == home or None)
+                elif local == name:
+                    source = _brought_by(file, on, at, imports=True) if on else ""
+                    says = (
+                        lost(source, name)
+                        if source and not is_member
+                        else None
+                        if is_member and (not source or self._is_ours(source))
+                        else False
+                    )
+                    add(line, True if says is None and is_member and _asks_by_a_pattern(file, at) else says)
+        if is_member and name in file.asked:  # an untyped object that is read beside such a question is one of those that had it
+            out |= {line: True for line, says in out.items() if says is None}
+            out |= dict.fromkeys(file.asked[name], True)
+        return out
+
+    def can_have(self, path: str, of: str, member: str, seen: frozenset[tuple[str, str]] = frozenset()) -> bool:
+        """Whether the type *of* can have a *member*: it says so, or it takes any key, or it is made of something that is not read here: a type of a
+        package, ``z.infer<typeof shop>``, one of its parameters."""
+        if (path, of) in seen:
+            return False
+        if not (found := [n.parent for n in self.declared(path, of) if n.parent is not None and n.parent.type in _TYPES]):
+            specifier, there = self.imported(path, of)
+            home = self.home_of(path, specifier, there) if specifier else ("", "")
+            return home[0] not in self.files or self.can_have(*home, member, seen | {(path, of)})
+        todo = [part for each in found for part in each.named_children if part.type in _OF_WHAT] + [
+            value for each in found if (value := each.child_by_field_name("value")) is not None
+        ]
+        while todo:
+            part = todo.pop()
+            if part.type in ("interface_body", "object_type", "class_body", "enum_body"):
+                names = [n.child_by_field_name("name") for n in part.named_children]
+                if any(n.type == "index_signature" for n in part.named_children) or member in {_text(n).strip("'\"") for n in names}:
+                    return True
+            elif part.type in _MADE_OF:
+                todo += part.named_children
+            elif part.type in ("type_identifier", "identifier"):
+                if self.can_have(path, _text(part), member, seen | {(path, of)}):
+                    return True
+            elif part.type == "generic_type" and _text(part.child_by_field_name("name")) in SAME_MEMBERS:
+                todo += part.child_by_field_name("type_arguments").named_children[:1]
+            elif part.type == "generic_type":
+                todo.append(part.child_by_field_name("name"))
+            elif part.type not in ("literal_type", "type_arguments", "comment", "implements_clause"):
+                return True
+        return False
+
+    def is_only_a_type(self, path: str, name: str) -> bool:
+        """Whether a file declares the name, and no value by it: ``interface Cart`` can stand beside ``const Cart``."""
+        return bool(at := self.at_the_top(path, name)) and all(one.parent.type in _ONLY_TYPES for one in at)
+
+    def as_a_value(self, path: str, name: str, home: str) -> set[int]:
+        """The lines where a file uses as a value what *home* declares as *name*. As a type, ``x: Cart`` or ``implements Cart``, it is another kind of
+        word to the grammar; an export hands on both."""
+        file = self._file(path)
+        brought = {local: self.home_of(path, said, name if there == "*" else there) for local, (said, there) in file.imports.items()}
+        locals_ = (
+            {name} if path == home else {local for local, of in brought.items() if of == (home, name) and file.imports[local][1] != "*"}
+        )
+        modules = {local for local, of in brought.items() if of == (home, name) and file.imports[local][1] == "*"}
+        found = [at for local in locals_ for at, on in file.used.get(local, ()) if on is None and at.type != "type_identifier"]
+        found = [at for at in found if at.parent.type not in _NO_VALUE and not is_rebound(at)]
+        members = [at for at, on in file.used.get(name, ()) if on in modules and at.type == "property_identifier"]
+        found += [at for at in members if not is_rebound(at.parent.child_by_field_name("object"))]
+        return {at.start_point[0] + 1 for at in found}
 
     def taken_by_a_pattern(self, path: str, gone: Node) -> dict[int, set[int]]:
         """Where a pattern takes the member out of an object, and the lines that use what it gives under its name there: not one that something further
@@ -262,6 +366,10 @@ class TsFiles:
                 }
                 out[part.start_point[0] + 1] |= uses - {part.start_point[0] + 1}
         return out
+
+    def _is_ours(self, specifier: str) -> bool:
+        """Whether it can name a file of the repository."""
+        return bool(specifier) and (specifier.startswith(".") or not self._outside(specifier))
 
     @staticmethod
     def _answer(line: int, found: Found | None, *, called: bool = False) -> Iterator[tuple[int, Answer]]:
@@ -616,6 +724,8 @@ def _read_file(path: str, source: bytes) -> _File:
             out.taken[_text(node.child_by_field_name("index")).strip("'\"`")].append((node, _text(node.child_by_field_name("object"))))
         elif kind in _NAMES:
             out.used[_text(node)].append((node, None))
+        elif kind == "string" and _asks_for_a_member(node):
+            out.asked[_text(node).strip("'\"")].append(node.start_point[0] + 1)
         for i, child in enumerate(node.children):
             if (child == name and child.type in _NAMES) or (kind == "export_statement" and child.type == "export_clause"):
                 continue
@@ -630,6 +740,16 @@ def _read_file(path: str, source: bytes) -> _File:
         out.given.add(DEFAULT)
         out.default = None
     return out
+
+
+def _asks_for_a_member(text: Any) -> bool:
+    """``"rate" in shop``, ``shop.hasOwnProperty("rate")``, ``Object.hasOwn(shop, "rate")``: the three ways of the language to ask whether an object has
+    a member."""
+    at = text.parent
+    if at.type == "binary_expression":
+        return _text(at.child_by_field_name("operator")) == "in" and at.child_by_field_name("left") == text
+    called = at.parent.child_by_field_name("function") if at.type == "arguments" else None
+    return called is not None and _text(called.child_by_field_name("property")) in ("hasOwnProperty", "hasOwn")
 
 
 def _is_at_the_top(name: Any) -> bool:
@@ -650,6 +770,29 @@ def _taken_from(part: Any) -> str:
         )
     value = part.child_by_field_name("value") if part is not None else None
     return _text(value) if value is not None and value.type == "identifier" else ""
+
+
+def _asks_by_a_pattern(file: _File, part: Any) -> bool:
+    """Whether a pattern takes the member out of an object whose type nobody wrote: ``({ state }) => ...``, ``const { state } = ctx``. That asks the
+    object for it by its name, as ``"state" in ctx`` does."""
+    if part.type not in ("shorthand_property_identifier_pattern", "pair_pattern"):
+        return False
+    while part.type in (
+        "shorthand_property_identifier_pattern",
+        "object_assignment_pattern",
+        "assignment_pattern",
+        "pair_pattern",
+        "object_pattern",
+    ):
+        part = part.parent
+    if part.child_by_field_name("type") is not None:
+        return False
+    if part.type != "variable_declarator":
+        return part.type in ("formal_parameters", "required_parameter", "optional_parameter")
+    value = part.child_by_field_name("value")
+    if value is None or value.type != "identifier":  # what a call gives has the type that the function says
+        return False
+    return not any(at.parent.child_by_field_name("type") is not None for at in file.declared.get(_text(value), ()))
 
 
 def _brought(node: Any) -> Iterator[tuple[Any, str, str]]:

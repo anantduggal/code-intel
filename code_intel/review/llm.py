@@ -21,7 +21,7 @@ import os
 import posixpath
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -283,16 +283,26 @@ def _ask(
 
 
 def _say_unread(report: Report, whole: Whole, answers: list[list[str | Exception]]) -> None:
-    """What of the change no model has read stands in the review: a part that nobody answered for makes it incomplete."""
+    """What of the change no model has read stands in the review."""
+    problems, notes = unread_in(whole, answers)
+    report.problems += problems
+    report.notes += notes
+
+
+def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tuple[list[str], list[str]]:
+    """What of the change no model has read: a problem for each part that nobody answered for, which makes the review incomplete, and a note that names
+    the files which no part holds."""
+    problems, notes = list[str](), list[str]()
     for n, paths in enumerate(whole.paths):
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
             names = [f"{path} lines {lines_in(whole.parts[n], path)}" if path in cut else path for path in paths]
-            report.problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
+            problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
     if whole.unread:
         names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
-        report.notes.append(f"Not read, or not to the end: {names}")
+        notes.append(f"Not read, or not to the end: {names}")
+    return problems, notes
 
 
 @dataclass
@@ -353,6 +363,11 @@ REVIEW_MODEL = "claude-opus-5-5"
 #: misses the second. The answer lists the worst first.
 FILL_TO = 5
 
+#: What no issue is, for every reader of a change: in the same words, or one is asked for what the other must not say.
+NOT_REPORTED = """Do not report: style, naming, formatting, docstrings, comments, type hints, missing tests, unused imports, logging, \
+"consider adding validation / error handling" without a concrete failing input, performance without a measurable hot \
+path, or anything a linter or type checker catches."""
+
 ISSUES = """You are reviewing a code change before it merges{intro} Find the bugs this change introduces: code that \
 will fail, or behaviour that is now wrong for some input, caller or state.
 
@@ -372,9 +387,7 @@ an exception) is reported, naming the caller or user that sees the difference, u
 that difference is intended.
 4. The author would fix it if told.
 
-Do not report: style, naming, formatting, docstrings, comments, type hints, missing tests, unused imports, logging, \
-"consider adding validation / error handling" without a concrete failing input, performance without a measurable hot \
-path, or anything a linter or type checker catches. Do not stop at the first problem: report every one that passes \
+{not_reported} Do not stop at the first problem: report every one that passes \
 the bar, each separately (one defect per issue). Then, if you have fewer than {fill}, add the next most likely \
 problems in this change until you have {fill}, each with its honest confidence (it may be below 5). Report fewer \
 than {fill} only if the change cannot fail in more ways.{graph}
@@ -490,7 +503,7 @@ def issues_prompt(
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     parts = _WITH[facts] | _FORMS[form] | (asked if design else _NO_DESIGN)
     parts |= {"severity_key": severity.KEY, "severity_ask": severity.ask(max_issues)}
-    text = ISSUES.format(fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, **parts)
+    text = ISSUES.format(fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, not_reported=NOT_REPORTED, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text
@@ -509,6 +522,18 @@ def anchoring() -> bool:
     (``CODE_INTEL_REVIEW_ANCHOR=1``). Off by default until measured. Moving an issue placed off the change is
     :mod:`code_intel.review.anchor`, a step on the final issues after grounding and the merge of draws, not on drafts."""
     return os.environ.get("CODE_INTEL_REVIEW_ANCHOR") == "1"
+
+
+def in_parts(whole: Whole, model: str) -> list[str]:
+    """What the user is told of a change that no question holds: in how many parts it is read, and which file alone fills several."""
+    if len(whole.parts) < 2:
+        return []
+    out = [f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself"]
+    for path in dict.fromkeys(path for paths in whole.paths for path in paths):
+        if (held := sum(path in paths for paths in whole.paths)) > 1:
+            mark = f"`{path} linguist-generated` in .gitattributes leaves it out"
+            out.append(f"{path} alone is in {held} of them; if no person wrote it, {mark}")
+    return out
 
 
 @dataclass
@@ -731,12 +756,8 @@ def issues_pass(
     if not whole.parts:
         _say_unread(report, whole, [])
         return Drafts(asked=False)
-    if len(whole.parts) > 1:
-        say(f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself")
-        for path in dict.fromkeys(path for paths in whole.paths for path in paths):
-            if (held := sum(path in paths for paths in whole.paths)) > 1:
-                mark = f"`{path} linguist-generated` in .gitattributes leaves it out"
-                say(f"{path} alone is in {held} of them; if no person wrote it, {mark}")
+    for line in in_parts(whole, model):
+        say(line)
     # code-intel's review_context answer, in every prompt with code-intel (the plain control gets none)
     flags, flag_count = review_context_block(report) if facts else ("", 0)
     # the changed files the graph lacks, whole: what the model reviews them from (the plain control: the diff alone)

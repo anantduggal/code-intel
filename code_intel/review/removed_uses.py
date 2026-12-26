@@ -34,14 +34,14 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import LINKS
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from code_intel.review.bound_again import lines_bound_again
+from code_intel.review.bound_again import can_be_none, comes_straight, given_for_none, lines_bound_again
 from code_intel.review.checks import Index, class_id_of, code_uses, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.go_uses import GoJudge
 from code_intel.review.judges import Judge, SideFiles
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import FUNCTIONS, Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
+from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_names import DEFAULT, TsFiles, either
@@ -103,6 +103,7 @@ class Use:
     )
     is_import: bool = False  # it only takes the name from another file, or gives it on from there
     where: str = ""  # in words, the builds in which it is so: " on windows"; "" for all
+    by_type: bool = False  # unclear, and broken by the type that the code gives the object: only one of a class below that has it still
 
 
 class Queryable(Protocol):
@@ -244,12 +245,8 @@ class _InMemory:
         return self.head.snap.repo or self.head.snap.home
 
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-        snap = self.head.snap
-        return (
-            lines_naming(snap.repo, snap.sha, names)
-            if snap.repo is not None
-            else lines_naming(snap.home, snap.sha if snap.sha == WORKTREE else None, names)
-        )
+        folder, at = self.head.snap.where_git_looks
+        return lines_naming(folder, at, names)
 
     def leads(self, path: str, specifier: str) -> str | None:
         links = self.head.outgoing.get(f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}", ())
@@ -328,7 +325,7 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     gone = [n for path in paths for n in head.passed_on(path) if (n.name, suffix(as_written(n))) not in told]
     gone = [n for n in gone if n.name != DEFAULT or n.file_path not in defaults]
     hits = head.lines_with(
-        {n.name for n in gone if n.name != DEFAULT}.union(*(_written_as(n.file_path) for n in gone if n.file_path.endswith(".py")))
+        {n.name for n in gone if n.name != DEFAULT}.union(*(written_as(n.file_path) for n in gone if n.file_path.endswith(".py")))
     )
     there = {n.id: head.importers(n.file_path) if n.name == DEFAULT else hits.get(n.name, {}) for n in gone}
     found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(there[n.id], n, head.text)))) for n in gone]
@@ -351,7 +348,7 @@ def _who_can_take(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> d
     while todo:
         seen |= todo
         packages = [PurePosixPath(p).parent for p in todo if p.endswith("__init__.py")]
-        words = set[str]().union(*map(_written_as, todo))
+        words = set[str]().union(*map(written_as, todo))
         modules = words - {"import"}
         beside: defaultdict[str, list[str]] = defaultdict(list)  # the lines that name the module; in its package every import, too
         for word, by_path in head.lines_with(words).items():
@@ -359,7 +356,7 @@ def _who_can_take(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> d
                 if word in modules or any(PurePosixPath(path).is_relative_to(one) for one in packages):
                     beside[path] += by_path[path].values()
         everything = {p for p, lines in beside.items() if _takes_everything(modules, lines)}  # it passes on what it does not even write
-        new = {p for p in beside.keys() & hits.keys() if p in everything or _can_take(gone.name, modules, hits[p].values())}
+        new = {p for p in beside.keys() & hits.keys() if p in everything or can_take(gone.name, modules, hits[p].values())}
         out |= {p: hits[p] for p in sorted(new)}
         todo = everything | {p for p in new if (m := head.module(p)) is not None and _passes_on(m, gone.name, modules)}
     return out
@@ -371,7 +368,7 @@ def _passes_on(file: Module, name: str, modules: set[str]) -> bool:
     return any(by is not None and _names_one(by.module, modules) for by in file.bound_in(file.tree).get(name, ()))
 
 
-def _written_as(path: str) -> set[str]:
+def written_as(path: str) -> set[str]:
     """The words of an import that leads to this file. In its own package a package is a dot, so there it is every import."""
     file = PurePosixPath(path)
     return {file.parent.name, "import"} - {""} if file.name == "__init__.py" else {file.stem}
@@ -391,7 +388,7 @@ def _names_one(module: str, modules: set[str]) -> bool:
     return module.rpartition(".")[2] in modules or not module.strip(".")
 
 
-def _can_take(name: str, modules: set[str], lines: Iterable[str]) -> bool:
+def can_take(name: str, modules: set[str], lines: Iterable[str]) -> bool:
     """Whether the *lines* of a file that have *name* can take it from one of the *modules*: by ``from shop.api import rate`` on one line or
     more, or read off something: ``api.rate``, ``getattr(api, "rate")``."""
     read_off = re.compile(rf"""\.\s*{re.escape(name)}(?!\w)|(['"]){re.escape(name)}\1""")
@@ -451,10 +448,10 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
             out |= {Use(path, line, Verdict.FOUND) for line in module.given_by_an_import(now.name)}
     head.find_setters(sorted({n for module, refs in read for ref in refs for n in module.variables_in(ref.on, ref.at)}))
     for module, refs in read:
-        out |= {
-            Use(module.path, ref.line, _verdict(head, module, ref, now) or Verdict.UNSEEN, ref.at.owners, ref.imported is not None)
-            for ref in refs
-        }
+        for ref in refs:
+            verdict = _verdict(head, module, ref, now) or Verdict.UNSEEN
+            by_type = verdict is Verdict.UNCLEAR and head.went_by_its_type(module, ref, now)
+            out.add(Use(module.path, ref.line, verdict, ref.at.owners, ref.imported is not None, by_type=by_type))
     if any(v.verdict is Verdict.BROKEN for v in out) and any(head.may_set(m, now) for m, _ in read):
         out = {replace(u, verdict=Verdict.UNCLEAR) if u.verdict is Verdict.BROKEN else u for u in out}
     return sorted(out, key=lambda u: (u.path, u.line))
@@ -535,13 +532,20 @@ def _member_verdict(head: _Head, module: Module, ref: Ref, name: str, owner: str
         return None
     if ref.on is None:
         return _in_class_body(module, ref, name, owner)
+    if head.one_below_has(owner, name):
+        # ``c: Paper = Big()`` is a ``Big``, whatever type is written on it; and ``Paper.total(c)`` asks ``Paper`` itself
+        itself = head.class_itself(module, ref.on, ref.at) or head.made_here(module, ref.on, ref.at)
+        if itself is not None:
+            return head.lookup(itself, name, owner, below=False)
+        for_none = head.made_for_none(module, ref.on, ref.at)
+        if for_none is not None and head.lookup(for_none, name, owner, below=False) is Verdict.BROKEN:
+            return Verdict.BROKEN
     thing = head.type_of(module, ref.on, ref.at)
     if thing is None or (thing.id == _OPTIONS and head.extends(owner, _OPTIONS)):
         return Verdict.UNCLEAR
     if thing.what not in ("class", "instance", "super"):
         return None
-    made = head.made_here(module, ref.on, ref.at)  # ``c: Paper = Big()`` is a ``Big``, whatever type is written on it
-    return head.lookup(made or thing.id, name, owner, above=thing.what == "super", below=made is None)
+    return head.lookup(thing.id, name, owner, above=thing.what == "super")
 
 
 def _in_class_body(module: Module, ref: Ref, name: str, owner: str) -> Verdict | None:
@@ -623,6 +627,8 @@ class _Head:
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
     _open: set[tuple[str, str] | tuple[str, str, int]] = field(default_factory=set)  # the names being worked out: a circle of them ends
     _judges: dict[str, Judge | None] = field(default_factory=dict)  # by ending, see judge
+    _had_below: dict[tuple[str, str], bool] = field(default_factory=dict)  # see one_below_has
+    _making: set[tuple[str, int]] = field(default_factory=set)  # the expressions of which it is being worked out what makes them
 
     @cached_property
     def files(self) -> set[str]:
@@ -1306,17 +1312,141 @@ class _Head:
         thing = self.type_of(module, stands_for, at) if stands_for is not None else None
         return _Thing("super", cid, of_class=thing is not None and thing.what == "class")
 
+    def one_below_has(self, cid: str, name: str) -> bool:
+        """Whether a class below has the member itself: only then it matters whether an object can be of such a one."""
+        if (cid, name) not in self._had_below:
+            self._had_below[cid, name] = any(self._has(below, name) for below in self._below(cid))
+        return self._had_below[cid, name]
+
     def made_here(self, module: Module, node: ast.expr, at: Place) -> str | None:
-        """The class of what a call of it by its name makes, on the spot or in a variable of a function that holds only that: ``Cart()`` is a
-        ``Cart`` and nothing below it, where a parameter ``c: Cart`` may be more. None where the class says itself what a call gives."""
-        if isinstance(node, ast.Name):
-            found, held = module.binding(node.id, at), _values(module, node, at)
-            if found is None or not isinstance(found[1].scopes[-1], FUNCTIONS) or len(held) != 1:
-                return None
-            node, at = held[0]
-        cid = self._class_by_name(module, node.func, at) if isinstance(node, ast.Call) else None
-        said = [self._statement(c) for c in self._line(cid)] if cid is not None else [None]
+        """The class that an object is of, and of none below it: the one that a call of it by its name makes, ``Cart()``, also where a variable, a field of
+        the object itself or a plain function gives nothing but that. A parameter ``c: Cart`` may be of a class below."""
+        if (here := (module.path, id(node))) in self._making:
+            return None  # it leads back to itself
+        self._making.add(here)
+        try:
+            if isinstance(node, ast.Call):
+                return self._made_by_a_call(module, node, at)
+            cls = module.owner_of(node.value.id, at) if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else None
+            if isinstance(node, ast.Attribute) and cls is not None:
+                held = self._only_value_of_a_field(module, cls, node.attr)
+            else:
+                held = self._only_value_of_a_name(module, node, at)
+            return self.made_here(*held) if held is not None else None
+        finally:
+            self._making.discard(here)
+
+    def _made_by_a_call(self, module: Module, call: ast.Call, at: Place) -> str | None:
+        cid = self._class_by_name(module, call.func, at)
+        if cid is None:
+            return self._always_given(module, call.func, at)
+        said = [self._statement(c) for c in self._line(cid)]  # a class can say itself what a call gives
         return cid if all(s is not None and "__new__" not in s[0].bound_in(s[1]) for s in said) else None
+
+    def _only_value_of_a_name(self, module: Module, node: ast.expr, at: Place) -> tuple[Module, ast.expr, Place] | None:
+        """What a variable holds, and where that is written, where nothing else gives it anything. A constant is left out, as in :func:`_values`."""
+        home = self.home_of(module, node, at)
+        if home is None or isinstance(scope := home.inside.scopes[-1], ast.ClassDef):
+            return None
+        there, name = home.module, home.name
+        values = [value for _, value in _given_to(scope, name)]
+        held = [value for value in values if value is not None and not isinstance(value, ast.Constant)]
+        if len(held) != 1 or len(values) != len(there.bound_in(scope)[name]):
+            return None
+        return None if isinstance(scope, ast.Module) and self._set_elsewhere(there.path, name) else (there, held[0], home.inside)
+
+    def made_for_none(self, module: Module, node: ast.expr, at: Place) -> str | None:
+        """The class of a parameter for whoever gives none: ``cart = cart or Cart()``, or ``if cart is None: cart = Cart()``, and the *node* reads it behind
+        that on the straight way. Any other condition can know which of them it is."""
+        scope = at.scopes[-1]
+        if not isinstance(node, ast.Name) or not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) or module.tested(node.id, at):
+            return None
+        given, found = _given_to(scope, node.id), module.binding(node.id, at)
+        if found is None or found[1].scopes[-1] is not scope or len(found[0]) != 2 or len(given) != 1 or not can_be_none(scope, node.id):
+            return None  # what else gives it something is the parameter
+        statement, _ = given[0]
+        value = given_for_none(scope, statement, node.id)
+        cid = self.made_here(module, value, found[1]) if value is not None else None
+        return cid if cid is not None and comes_straight(statement, node, scope) else None
+
+    def _always_given(self, module: Module, name: ast.expr, at: Place) -> str | None:
+        """The class of what a plain function gives, ``def make(): return Cart()``, whatever way it ends. A method can be another one below."""
+        home = self.home_of(module, name, at)
+        if home is None or isinstance(scope := home.inside.scopes[-1], ast.ClassDef) or len(home.module.bound_in(scope)[home.name]) != 1:
+            return None
+        function = next((n for n in own_nodes(scope) if isinstance(n, ast.FunctionDef) and n.name == home.name), None)
+        if (
+            function is None
+            or function.decorator_list
+            or (isinstance(scope, ast.Module) and self._set_elsewhere(home.module.path, home.name))
+        ):
+            return None
+        inside, own = Place((*home.inside.scopes, function)), list(own_nodes(function))
+        given = [n.value for n in own if isinstance(n, ast.Return) and n.value is not None]
+        if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in own):
+            return None
+        made = {self.made_here(home.module, value, inside) for value in given}
+        return made.pop() if len(made) == 1 else None
+
+    def went_by_its_type(self, module: Module, ref: Ref, gone: Node) -> bool:
+        """Whether the type that the code gives the object, ``cart: Cart``, has the member no more, and a class below that one has it."""
+        owner = class_id_of(gone)
+        said = self.can_be(module, ref.on, ref.at) - _NOT_SAID if ref.on is not None and owner is not None else frozenset[_Thing | None]()
+        thing = _one(said)
+        if thing is None or owner is None or thing.what not in ("class", "instance") or not self.one_below_has(thing.id, gone.name):
+            return False
+        return self.lookup(thing.id, gone.name, owner, below=False) is Verdict.BROKEN
+
+    def class_itself(self, module: Module, node: ast.expr, at: Place) -> str | None:
+        """The class that a name says, ``Cart`` of ``Cart.pay(cart)``, and no variable that can hold one below it: ``cls``, ``kind: type[Cart]``."""
+        named = isinstance(node, ast.Name) or (
+            isinstance(node, ast.Attribute) and (on := self.type_of(module, node.value, at)) is not None and on.what == "module"
+        )
+        cid = self._class_by_name(module, node, at) if named else None
+        return cid if cid is not None and self.type_of(module, node, at) == _Thing("class", cid) else None
+
+    def _only_value_of_a_field(self, module: Module, cls: ast.ClassDef, name: str) -> tuple[Module, ast.expr, Place] | None:
+        """What a field of the object itself holds, and where that is written: ``self.cart = Cart()``, or ``cart = Cart()`` in the body of its class. None where
+        a class above or below sets it as well, or other code does, ``desk.cart = other``. A constant is left out, as in :func:`_values`."""
+        cid = self._class_id(module, Place((*module.place[id(cls)].scopes, cls)))
+        line = {*self._line(cid), *self._below(cid)}
+        held: list[tuple[Module, ast.expr | None, Place]] = []
+        for said in map(self._statement, line):
+            own = said[0].own.get(id(said[1])) if said is not None else None
+            if said is None or (own is not None and own.sets_any):
+                return None
+            there, statement = said
+            if name in there.bound_in(statement):
+                inside = Place((*there.place[id(statement)].scopes, statement))
+                if any(
+                    isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name for n in own_nodes(statement)
+                ):
+                    return None  # of a dataclass or a model: whoever makes the object gives it
+                values = _values(there, asked := ast.Name(name, ast.Load()), inside)
+                if any(value is asked or self._is_asked_itself(there, value, place) for value, place in values):
+                    return None
+                held += [(there, value, place) for value, place in values]
+            if own is not None and name in own.set:
+                if (given := there.given_to_itself(statement, name)) is None:
+                    return None
+                held += [(there, value, place) for value, place in given]
+        found = [(there, value, place) for there, value, place in held if value is not None and not isinstance(value, ast.Constant)]
+        if len(found) != 1:
+            return None
+        for path in self.lines_with({name})[name]:
+            other = self.module(path) if is_python_text(path, self.text(path)) else None
+            if other is None:
+                continue
+            for on, place in other.set_from_outside(name):
+                if (thing := self.type_of(other, on, place)) is None or thing.id in line:
+                    return None
+        return found[0]
+
+    def _is_asked_itself(self, module: Module, value: ast.expr, at: Place) -> bool:
+        """An object in the body of a class that says what is read there (``__get__``): that is not the object."""
+        cid = self.made_here(module, value, at)
+        said = [self._statement(c) for c in self._line(cid)] if cid is not None else []
+        return any(one is None or "__get__" in one[0].bound_in(one[1]) for one in said)
 
     def _class_by_name(self, module: Module, name: ast.expr, at: Place) -> str | None:
         """The class of the project whose statement a name leads to, through imports and variables that are set once; None for one that
@@ -1707,6 +1837,14 @@ def _one(things: _Things) -> _Thing | None:
 
 def _of_each(things: _Things, of: Callable[[_Thing], _Things]) -> _Things:
     return frozenset().union(*(of(t) if t is not None else _NOT_SAID for t in things))
+
+
+def _given_to(scope: ast.AST, name: str) -> list[tuple[ast.Assign | ast.AnnAssign, ast.expr | None]]:
+    """The plain assignments to a variable in the *scope*, each with its value."""
+    rows = [
+        (n, n.targets if isinstance(n, ast.Assign) else [n.target]) for n in own_nodes(scope) if isinstance(n, (ast.Assign, ast.AnnAssign))
+    ]
+    return [(n, n.value) for n, targets in rows for t in targets if isinstance(t, ast.Name) and t.id == name]
 
 
 def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, Place]]:

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -38,6 +38,7 @@ from code_intel.review.verify import Verifier, claim_of
 
 if TYPE_CHECKING:
     from code_intel.review.accepted import Accepted
+    from code_intel.review.already_there import Candidate
     from code_intel.review.checks import Context
     from code_intel.review.crosscheck import Checked
     from code_intel.review.design import DesignNote
@@ -119,6 +120,8 @@ class Issue:
         for name in ("fix_at", "also", "how"):
             if not row[name]:
                 row.pop(name)
+        if self.older:
+            row["older"] = True
         return row
 
 
@@ -138,10 +141,14 @@ class Answer:
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
     repeats: int = 0  # claims that report the failure of another one, as the checker says: shown as one, with the words of both
     pre_existing: list[Issue] = field(default_factory=list)  # BUGS ALREADY THERE: real, not from this change
+    among_issues: bool = False  # the JSON has these behind the issues, as a review by Codex always gave them, each with ``older``
+    too_large: list[str] = field(default_factory=list)  # which of the report's problems are that the change is too large for one review
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
+    repeated_code: list[Candidate] = field(default_factory=list)
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
     accepted: list[Accepted] = field(default_factory=list)  # left out: the author names and accepts it (code_intel.review.accepted)
+    meant: list[tuple[Issue, str]] = field(default_factory=list)  # told to nobody, and where the change says so: --fail-on counts it
     pull_request: int = 0  # whose text said so, when it was read by itself: then what is left out still counts for --fail-on
     read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 
@@ -199,6 +206,8 @@ class Answer:
         self.graph_flags = flags[keep:] + self.graph_flags
 
     def to_dict(self) -> dict[str, Any]:
+        if self.among_issues:
+            return replace(self, issues=[*self.issues, *self.pre_existing], pre_existing=[], among_issues=False).to_dict()
         return {
             "verdict": self.verdict(),
             "headline": self.headline(),
@@ -220,6 +229,7 @@ class Answer:
             "graph_flags": [i.to_dict() for i in self.graph_flags],
             "accepted": [a.to_dict() for a in self.accepted],
             "pull_request": self.pull_request or None,
+            **({"repeated_code": [pair.to_dict() for pair in self.repeated_code]} if self.repeated_code else {}),
         }
 
 
@@ -358,7 +368,7 @@ def _text_only(report: Report) -> list[str]:
     return []
 
 
-def from_graph(report: Report, *, with_model: bool) -> tuple[list[Issue], list[str]]:
+def from_graph(report: Report, *, with_model: bool, every_place: bool = False) -> tuple[list[Issue], list[str]]:
     """The graph findings as issues (errors; warnings too without a model) and the rest as notes: one for each, and one for all where
     the same is said of many names, with the options that show each."""
     issues, rest = [], []
@@ -367,7 +377,7 @@ def from_graph(report: Report, *, with_model: bool) -> tuple[list[Issue], list[s
         if f.source != "graph":
             continue
         if f.severity == "error" or (f.severity == "warning" and not with_model):
-            issues.append(_graph_issue(f))
+            issues.append(_graph_issue(f, None if every_place else 4))
         else:
             rest.append(f)
     alike: dict[str, list[Finding]] = defaultdict(list)
@@ -407,10 +417,11 @@ def check_issues(report: Report) -> list[Issue]:
     return [_graph_issue(f) for f in on_changed_lines(report.context, report.findings)]
 
 
-def _graph_issue(f: Finding) -> Issue:
+def _graph_issue(f: Finding, most: int | None = 4) -> Issue:
+    """*most*: so many of its places are cited, all of them with None."""
     new_test = bool(f.facts.get("new_test"))  # it never ran at the base, so its failure is no proof of a regression
     proof = None if new_test else PROVEN_RULES.get(f.rule)
-    cites = [Cite("check", e.note, e.path, e.line, fact=e.fact or f.rule) for e in f.evidence[:4]]
+    cites = [Cite("check", e.note, e.path, e.line, fact=e.fact or f.rule) for e in f.evidence[:most]]
     why = (
         f"proved by code-intel: {proof}"
         if proof
@@ -496,7 +507,7 @@ def ground(
             str(raw.get("what", "")),
             [facts.cite(e) for e in raw.get("evidence") or [] if isinstance(e, dict)],
             str(raw.get("fix", "")),
-            str(raw.get("symbol", "")),
+            str(raw.get("symbol") or ""),
             confidence=confidence_of(raw),
             input_claim=raw.get("input_claim"),
             side=verdict.get("side", ""),
@@ -538,7 +549,7 @@ class Facts:
         self.in_change = ctx.diff.changed_paths()
 
     def cite(self, e: dict[str, Any]) -> Cite:
-        kind, symbol = str(e.get("kind", "diff")), _short(str(e.get("symbol", "")))
+        kind, symbol = str(e.get("kind", "diff")), _short(str(e.get("symbol") or ""))
         line = e.get("line") if isinstance(e.get("line"), int) else None
         c = Cite(kind, str(e.get("text", ""))[:300], str(e.get("path", "")), line, symbol)
         known = self.by_id.get(str(e.get("fact", "")).strip("[]")) or self.by_place.get((c.path, line))
@@ -642,7 +653,7 @@ def _plain(raw: dict[str, Any]) -> Issue:
             str(e.get("text", ""))[:300],
             str(e.get("path", "")),
             e.get("line") if isinstance(e.get("line"), int) else None,
-            str(e.get("symbol", "")),
+            str(e.get("symbol") or ""),
             side="LEFT" if e.get("side") == "LEFT" else "",
         )
         for e in raw.get("evidence") or []
@@ -655,7 +666,7 @@ def _plain(raw: dict[str, Any]) -> Issue:
         str(raw.get("what", "")),
         cites,
         str(raw.get("fix", "")),
-        str(raw.get("symbol", "")),
+        str(raw.get("symbol") or ""),
         why="plain-model control: no code-intel",
         side="LEFT" if raw.get("side") == "LEFT" else "",
         severity=said(raw.get("severity")),
@@ -668,7 +679,7 @@ def confidence_of(raw: dict[str, Any]) -> int | None:
     v = raw.get("confidence")
     try:
         return max(0, min(10, round(float(v)))) if v is not None and not isinstance(v, bool) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # JSON has numbers without an end, 1e999
         return None
 
 

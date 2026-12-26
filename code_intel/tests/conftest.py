@@ -135,6 +135,13 @@ def _no_real_login(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_graph_in_the_question(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A review by Codex looks around the change in a process of its own, which builds a graph and asks a model: nothing that a test of the
+    first half looks at. The tests of it (test_review_around.py) have a fixture of this name that does nothing."""
+    monkeypatch.setattr("code_intel.review.around.Around.sees", lambda *_: False)
+
+
+@pytest.fixture(autouse=True)
 def _no_forgotten_scratch_folder(request: pytest.FixtureRequest) -> Iterator[None]:
     """A test must close every review it starts (``with SnapshotBuilder(...)``).
 

@@ -1,0 +1,306 @@
+"""A review by Codex with the code graph: the pull request is read alone, then with the graph what lies around it.
+
+:mod:`code_intel.review.flows` does it, in a process of its own that ends with the review. Here it is started and waited for. The first step is asked at
+once, and what it finds is there before the second one: so a graph that cannot be built, or takes too long, costs what it would have added and nothing
+else, and that is said. Where the program cannot even ask, nothing was sent, and the pull request is asked about as in a review without a graph."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import fields
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, NamedTuple
+
+from code_intel.review.after import one_row
+from code_intel.review.issues import SAME_PLACE, SEVERITIES, UNGRADED, UNRANKED, Cite, Issue, as_one
+from code_intel.review.price import Use
+from pipeline.frameworks.context import language_for_path
+
+if TYPE_CHECKING:
+    from code_intel.review.already_there import Candidate
+    from code_intel.review.model import Report
+
+GRAPH_SECONDS = 120  # that the review waits for the graph: a large project takes so long the first time
+_QUIET = 3  # of them, before it says what it waits for
+ASKS = "asks the model"  # what the program says on its standard error right before it does
+TELLS = "for the user: "  # before a line that is shown as it is
+THERE = "the graph of the head is there"  # and when both graphs are built
+BY_THE_AUTHOR = "the author"  # who took a point out, where the change or its description says that it is meant
+#: Of a review that names nothing outside of the changed files. What it says was done, and claims no more than that.
+NOTHING = "No issue found in the code checked around this pull request."
+#: Seconds without a word, after which nobody waits any more. It says each step on its standard error and ends by itself after a quarter of an hour, so
+#: this is for one that cannot even do that.
+SILENT = 960
+GRACE = 5  # seconds that it gets to end, when nobody waits for it any more
+
+
+def not_checked(why: object) -> str:
+    return f"The code around this pull request was not checked: {why}"
+
+
+class Unasked(Exception):
+    """The model was not asked, and why."""
+
+
+class Unanswered(Exception):
+    """The model was asked and gave no answer: why, and a note for each thing that the program noticed, which nobody checked."""
+
+    def __init__(self, why: object, noticed: list[str]) -> None:
+        super().__init__(str(why))
+        self.noticed = noticed
+
+
+class Found(NamedTuple):
+    """What the review with the graph gave."""
+
+    issues: list[Issue]
+    certain: list[Issue]  # what the graph itself is certain of
+    short: list[str]  # a line for each reason why there can be more
+    around: str  # what was done around the change, for a review that names nothing there
+    first: list[str]  # what stands above everything: that the change is too large for one review, and what was not read
+    problems: list[str]  # a part of the change that nobody answered for
+    notes: list[str]  # which files no question held
+    repeated_code: tuple[Candidate, ...] = ()
+    meant: tuple[tuple[Issue, str], ...] = ()  # what the author did on purpose, and where they say so: told to nobody, but a gate counts it
+
+
+class Around:
+    """One review with the graph, at work from now on."""
+
+    @classmethod
+    def sees(cls, report: Report) -> bool:
+        """Whether a file of the change is in a language that the graph has."""
+        return any(language_for_path(path) for f in report.files for path in (f["path"], f["old_path"]) if path)
+
+    @classmethod
+    def of(cls, repo: Path, report: Report, model: str, cache: Path | None, says: str) -> Around:
+        """*says*: what the author writes about the change."""
+        words = tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="replace", suffix=".md")
+        words.write(says)
+        words.flush()
+        return cls(_command(repo, report, model, cache, Path(words.name)), model, words)
+
+    def __init__(self, command: list[str], model: str, words: IO[str] | None = None) -> None:
+        self._model, self._words, self._began, self._late = model, words, time.monotonic(), ""
+        here = str(Path(__file__).resolve().parents[2])  # this code-intel, first on its path
+        env = os.environ | {"PYTHONPATH": os.pathsep.join(filter(None, [here, os.environ.get("PYTHONPATH", "")]))}
+        self._errors, self._said = tempfile.TemporaryFile(), list[bytes]()  # each line has all that was found by then
+        # It ends when its input does: that is so however the review ends, also when it is killed. A group of its own, since a terminal sends
+        # Ctrl-C to all of a group, and a second stop would come while it removes its folders.
+        self._process = subprocess.Popen(
+            command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._errors, process_group=0
+        )
+        self._watch = threading.Thread(target=self._read, daemon=True)
+        self._watch.start()
+
+    def until_it_asks(self) -> None:
+        """Wait until the model is asked. :class:`Unasked` when it is not: the program could not begin, or a change that is too large for one review waits
+        for a graph that is not there in time. It is ended then, so it cannot ask any more. Where the first step is there and nobody was asked, no file of
+        the change can be read, and nobody waits for a graph."""
+        asks = ASKS.encode()
+        while (
+            asks not in self._steps()
+            and not self._asks_nobody()
+            and self._watch.is_alive()
+            and time.monotonic() - self._began < GRAPH_SECONDS
+        ):
+            self._watch.join(0.05)
+        if asks in self._steps():
+            return
+        if self._asks_nobody():
+            self._late = "nobody was asked"
+            self._stop()
+            return
+        late = self._watch.is_alive()
+        self._stop()
+        if asks not in self._steps() and (late or self._process.returncode):
+            raise Unasked(_not_ready() if late else self._reason() or "the code graph could not be built")
+
+    def found(self, calls: list[Use], say: Callable[[], None] = lambda: None) -> Found:
+        """What was found. What it took goes to *calls*. :class:`Unanswered` where nobody read the pull request. *say* what is waited for, when the graph
+        takes long."""
+        self._wait(say)
+        try:
+            said = self._answer()
+            (issues, unread), (sure, more) = _issues(said["issues"]), _issues(said.get("certain") or [])
+            unread += more
+            calls.extend(Use(**use) for use in said["uses"])
+        except Exception as exc:
+            calls.append(Use(self._model))  # it may have been billed, and nobody knows for how much
+            raise Unanswered(exc, self._noticed()) from exc
+        left, why = said.get("left"), [*filter(None, [self._late]), *(said.get("open") or [])]
+        short = [f"The review was cut short, so there can be more: {left}"] if left else []
+        short += [f"{unread} of the issues could not be read, so there are more"] if unread else []
+        self.stats = {key: said.get(key) for key in ("seconds", "graph_seconds", "calls", "looked", "open", "unread", "steps")}
+        around = NOTHING if said.get("looked") else not_checked(why[0] if why else "the code graph knows none that this change touches")
+        repeated = ()
+        if rows := said.get("repeated_code"):
+            from code_intel.review.already_there import Candidate
+
+            repeated = tuple(Candidate.from_dict(row) for row in rows)
+        by_the_author = [row for row in said.get("dropped") or [] if row.get("by") == BY_THE_AUTHOR]
+        meant = tuple((issue, row["at"]) for row in by_the_author for issue in _issues([row])[0])
+        return Found(
+            issues, sure, short, around, said.get("first") or [], said.get("problems") or [], said.get("notes") or [], repeated, meant
+        )
+
+    def _asks_nobody(self) -> bool:
+        """Whether the first step is there and says so itself. One that failed says something as well."""
+        return bool(self._said) and b'"steps": 0' in self._said[0]  # as it is written: a program that dies can leave half a line
+
+    def told(self) -> list[str]:
+        """What the user is to know before the answer is there: in how many parts a long change is read."""
+        lines = self._steps().decode(errors="replace").splitlines()
+        return [line.removeprefix(TELLS) for line in lines if line.startswith(TELLS)]
+
+    def end(self) -> None:
+        """Nobody waits for it any more."""
+        self._stop()
+        self._errors.close()
+        if self._words is not None:
+            self._words.close()
+
+    def _stop(self) -> None:
+        assert self._process.stdin is not None
+        with contextlib.suppress(BrokenPipeError):
+            self._process.stdin.close()  # which ends it, once it has removed its own folders
+        try:
+            self._process.wait(GRACE)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self._process.pid, signal.SIGKILL)  # and the model's program, which it cannot end any more
+            self._process.wait()
+        self._watch.join()
+
+    def _steps(self) -> bytes:
+        """What it has said on its standard error, read without moving the place where it writes."""
+        return os.pread(self._errors.fileno(), os.fstat(self._errors.fileno()).st_size, 0)
+
+    def _reason(self) -> str:
+        """The last line that it said, where that is one: that it asks is none."""
+        last = self._steps().decode(errors="replace").strip().rpartition("\n")[2]
+        return "" if last == ASKS else last
+
+    def _wait(self, say: Callable[[], None] = lambda: None) -> None:
+        """Until it ends, or has said nothing for too long; or until it is ended, because the graph is not there in time and the first step is."""
+        said, since, told = -1, time.monotonic(), False
+        while self._watch.is_alive() and (now := time.monotonic()) - since < SILENT:
+            if (size := os.fstat(self._errors.fileno()).st_size) != said:
+                said, since = size, now
+            if THERE.encode() not in self._steps():
+                if not told and now - self._began >= _QUIET:
+                    told = True
+                    say()
+                if self._said and now - self._began >= GRAPH_SECONDS:
+                    self._late = _not_ready()
+                    self._stop()
+                    return
+            self._watch.join(0.1)
+
+    def _read(self) -> None:
+        assert self._process.stdout is not None
+        with self._process.stdout as out:
+            for line in out:
+                self._said.append(line)
+
+    def _noticed(self) -> list[str]:
+        """What the program noticed by itself, from one that failed: it writes that all the same."""
+        with contextlib.suppress(Exception):
+            return [str(note) for note in json.loads(self._said[-1])["notes"]]
+        return []
+
+    def _answer(self) -> dict[str, Any]:
+        if self._watch.is_alive():
+            raise TimeoutError(f"the search said nothing for {SILENT} seconds")
+        failed, last = self._process.wait(), self._said[-1] if self._said else b""
+        if failed and last and not self._late and (said := json.loads(last)).get("uses"):  # it broke off after the first step, which stands
+            self._late = self._reason() or f"it ended with {failed}"
+            return said
+        if failed and not self._late:
+            raise RuntimeError(self._reason() or f"it ended with {failed}")
+        return json.loads(last)
+
+
+def _not_ready() -> str:
+    return f"the code graph was not ready after {GRAPH_SECONDS} seconds"
+
+
+def _command(repo: Path, report: Report, model: str, cache: Path | None, says: Path) -> list[str]:
+    # -P: modules come from the installation, never from the folder it starts in, which may be the one under review
+    asked = ["--repo", str(repo), "--base", report.base_sha, "--head", report.head_sha, "--model", model, "--says", str(says), "--early"]
+    return [sys.executable, "-P", "-m", "code_intel.review.flows", *asked, *(["--cache", str(cache)] if cache else [])]
+
+
+def _issues(rows: list[Any]) -> tuple[list[Issue], int]:
+    """The issues that :meth:`Issue.to_dict` wrote, and how many rows are none: one that cannot be read takes no other with it."""
+    issues, unread = [], 0
+    for row in rows:
+        try:
+            issues.append(_issue(row))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            unread += 1
+    return issues, unread
+
+
+def _issue(raw: dict[str, Any]) -> Issue:
+    """Nobody but the model that found it has looked at how well it is proven."""
+    cites = {f.name for f in fields(Cite)} - {"line"}
+    evidence = [Cite(line=_line(cite), **{k: v for k, v in cite.items() if k in cites}) for cite in raw.get("evidence") or ()]
+    issue = Issue(UNRANKED, _text(raw, "path"), _line(raw), _text(raw, "what"), evidence, _text(raw, "fix"), _text(raw, "symbol"))
+    if not issue.what:
+        raise ValueError("an issue without a sentence")
+    issue.source, issue.why, issue.side = _text(raw, "source") or issue.source, _text(raw, "why"), _text(raw, "side")
+    issue.severity = severity if (severity := _text(raw, "severity")) in SEVERITIES else UNGRADED
+    issue.severity_why, issue.how = _text(raw, "severity_why"), _text(raw, "how")
+    issue.also = [str(said) for said in raw.get("also") or ()]
+    issue.confidence = raw["confidence"] if isinstance(raw.get("confidence"), int) else None
+    return issue
+
+
+def _text(raw: dict[str, Any], key: str) -> str:
+    said = raw.get(key) or ""
+    if not isinstance(said, str):
+        raise ValueError(f"{key} is no text")
+    return said
+
+
+def _line(raw: dict[str, Any]) -> int | None:
+    return None if raw.get("line") is None else int(raw["line"])
+
+
+def one_list(sure: list[Issue], said: list[Issue], *, beside: int = SAME_PLACE) -> list[Issue]:
+    """What the graph is certain of and what the model *said*: a row for each, and one for both where they name the same failure, at most so many lines *beside*
+    each other."""
+    of: dict[int, Issue] = {}
+    new = []
+    for issue in said:
+        # Two of the model's are two. And each row is compared as the graph wrote it: one that took another in cites its places.
+        n = next((n for n, row in enumerate(sure) if n not in of and _is_the_same(row, issue, beside)), None)
+        if n is None:
+            new.append(issue)
+        else:
+            of[n] = issue
+    return [as_one(row, of[n]) if n in of else row for n, row in enumerate(sure)] + new
+
+
+def _is_the_same(row: Issue, issue: Issue, beside: int) -> bool:
+    if not one_row(row, issue):
+        return False
+    broken = (issue.path, issue.line)
+    if row.side == issue.side and _near((row.path, row.line), broken, beside):
+        return True
+    cause = any(c.kind == "diff" and _near((c.path, c.line), (row.path, row.line)) for c in issue.evidence)
+    return cause and any(_near((c.path, c.line), broken) for c in row.evidence)
+
+
+def _near(one: tuple[str, int | None], other: tuple[str, int | None], lines: int = SAME_PLACE) -> bool:
+    return one[0] == other[0] and one[1] is not None and other[1] is not None and abs(one[1] - other[1]) <= lines

@@ -51,7 +51,6 @@ _FIELD_CALLS = frozenset({"field", "dataclasses.field", "attr.ib", "attr.attrib"
 _DEFAULT_KEYWORDS = frozenset({"default", "default_factory", "factory"})
 # attrs' classic decorator collects only ``attr.ib()`` assignments, unless ``auto_attribs=True``
 _ATTRS_CLASSIC = frozenset({"attr.s", "attr.attrs"})
-_MAX_SITES = 20
 _MAX_SUBCLASS_DEPTH = 4
 
 
@@ -309,7 +308,7 @@ def _finding(ctx: Context, change: RequiredChange, sites: list[Site]) -> Finding
         line=first.line,
         side="RIGHT",
         symbol=change.model.id,
-        evidence=[_evidence(ctx, s) for s in sites[:_MAX_SITES]],
+        evidence=[_evidence(ctx, s) for s in sites],
         facts=_facts(change, sites),
         suggestion="Pass the new field at each of these calls, or give it a default.",
     )

@@ -21,6 +21,7 @@ SAID = "## Nothing below is part of the change"
 GIT = "what git prints: names, dates and shas"
 #: File -> how often it calls ``str.splitlines``, and why no number of a line hangs on that.
 CUTS = {
+    "around.py": (1, "what the second step says of its own progress"),
     "backend.py": (2, "what codex prints"),
     "context_sections.py": (2, GIT),
     "describe.py": (5, "the text of a pull request, and what git prints"),

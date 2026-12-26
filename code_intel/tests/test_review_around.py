@@ -1,0 +1,556 @@
+"""A review by Codex reads the pull request alone and then, with the code graph, what lies around it.
+
+The command is the real one. Stand-ins answer for codex (where the pull request alone is asked) and for the program that builds the graph and
+asks (code_intel/review/flows.py), a process as the real one."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.intent.pull_requests import PullRequest
+from code_intel.review import around
+from code_intel.review.backend import EXEC_ENV
+from code_intel.review.issues import OLDER
+from code_intel.review.pull_request import PushedChange
+from code_intel.tests.test_review_quick import EMPTY, Codex, codex, shop  # noqa: F401 -- fixtures
+
+LONG = 60  # seconds after which a test gives up; none waits so long when it is green
+CODEX = ("--backend", "codex")
+CHANGED = {"kind": "diff", "text": "return None", "path": "shop/cart.py", "line": 3}
+INSIDE = {"path": "shop/cart.py", "line": 4, "what": "The sum is not rounded.", "severity": "medium", "evidence": []}
+OUTSIDE = {
+    "path": "shop/report.py",
+    "line": 9,
+    "what": "The monthly report stops at the first empty cart.",
+    "severity": "high",
+    "how": "total() gives None for an empty cart -> the report adds it to a number -> TypeError.",
+    "fix": "Give 0 for an empty cart in total().",
+    "evidence": [CHANGED, {"kind": "caller", "text": "sum += total(cart)", "path": "shop/report.py", "line": 9}],
+}
+SURE = {"path": "shop/cart.py", "line": 3, "what": "`total` gives None now, and 1 caller adds to it", "severity": "low", "source": "graph"}
+SURE["evidence"] = [{"kind": "check", "text": "adds 1 to it", "path": "shop/api.py", "line": 5}]
+USES = [{"model": "gpt-6.2-sol", "input": 1000, "cached": 0, "output": 10}]
+NOTHING = "No issue found in the code checked around this pull request."
+UNCHECKED = "The code around this pull request was not checked: "
+
+
+@pytest.fixture(autouse=True)
+def _no_graph_in_the_question() -> None:
+    """Here it is there (code_intel/tests/conftest.py)."""
+
+
+@pytest.fixture
+def graph(monkeypatch):
+    """What the program with the graph does: say that it asks and print *found*, or run *instead*."""
+
+    def says(found: list[Any] | None = None, instead: list[str] | None = None, **more: Any) -> None:
+        said = json.dumps({"issues": found or [], "certain": [], "uses": USES, "seconds": 1, "calls": 2, "left": "", "steps": 2} | more)
+        command = instead or [sys.executable, "-c", f"import sys; print('asks the model', file=sys.stderr, flush=True); print({said!r})"]
+        monkeypatch.setattr(around, "_command", lambda *_: command)
+
+    return says
+
+
+def _review(shop, *args: str, code: int = 0):  # noqa: F811
+    done = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), *CODEX, *args])
+    assert done.exit_code == code, done.output + str(done.exception)
+    return done
+
+
+def test_one_question_and_one_list_with_what_breaks_in_the_pull_request_and_outside(shop, codex, graph):  # noqa: F811
+    graph([INSIDE, OUTSIDE])
+    done = _review(shop)
+    assert (
+        "2 issues: 1 high, 1 medium, 0 low" in done.stdout
+        and "gpt-6.2-sol via codex + code-intel" in done.stdout
+        and "one model, asked twice: " in done.stdout
+    ), done.stdout
+    assert done.stdout.index(OUTSIDE["what"]) < done.stdout.index(INSIDE["what"]) and OUTSIDE["fix"] in done.stdout, done.stdout
+    assert (
+        codex.asked == []
+        and "gpt-6.2-sol reads this change with the code graph, at OpenAI, through your codex; without the graph gpt-6.3-astra reads it."
+        in done.stderr
+    )
+    data = json.loads(_review(shop, "--fail-on", "high", "--format", "json", code=1).stdout)
+    assert [c["input"] for c in data["stats"]["model_calls"]] == [1000]
+
+
+@pytest.mark.parametrize(
+    "own", ["", 'openai_base_url = "https://models.example"\n'], ids=["not in its list", "a service of the user's own"]
+)
+def test_an_account_without_the_cheaper_model_is_reviewed_by_the_one_that_it_has(shop, codex, graph, tmp_path, monkeypatch, own):  # noqa: F811
+    codex.models = codex.models if own else ["gpt-6.3-astra"]
+    (tmp_path / "config.toml").write_text(own)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    graph([OUTSIDE])
+    done = _review(shop)
+    assert "gpt-6.3-astra reads this change with the code graph" in done.stderr and "gpt-6.3-astra via codex + code-intel" in done.stdout, (
+        done.output
+    )
+    assert "gpt-6.2-sol" not in done.output and "gpt-6.1-sol via codex" in _review(shop, "--model", "gpt-6.1-sol").stdout
+
+
+def test_an_older_issue_stands_behind_the_new_ones_and_closes_no_gate(shop, codex, graph):  # noqa: F811
+    graph([OUTSIDE | {"why": OLDER}, INSIDE])
+    data = json.loads(_review(shop, "--format", "json", "--fail-on", "high").stdout)
+    assert [(i["what"], i.get("older", False)) for i in data["issues"]] == [(INSIDE["what"], False), (OUTSIDE["what"], True)]
+
+
+@pytest.mark.parametrize("way", ["a comment", "the text of the pull request", "a text that is given"])
+def test_what_the_change_says_itself_opens_no_gate_and_nobody_is_told_where_there_is_none(shop, codex, graph, monkeypatch, tmp_path, way):  # noqa: F811
+    """Else whoever opens a pull request could also open the gate that it has to pass. The text that `--description` names comes from who sets the gate."""
+    pushed = PushedChange(
+        shop.git("rev-parse", "HEAD~1"), shop.head(), "pull request #7", PullRequest(7, "Totals", "It is meant.", shop.head())
+    )
+    monkeypatch.setattr("code_intel.review.pull_request.pull_request", lambda *_a: pushed)
+    (tmp_path / "pr.md").write_text("It is meant.\n")
+    at = "shop/cart.py:2" if way == "a comment" else "description"
+    graph(
+        [], dropped=[INSIDE | {"by": "the author", "at": at, "why": "It is meant."}, INSIDE | {"by": "first reader", "at": "shop/api.py:1"}]
+    )
+    change = ["HEAD~1..HEAD", "--description", str(tmp_path / "pr.md")] if way == "a text that is given" else ["--pr", "7"]
+
+    def ends(*gate: str) -> tuple[int, str]:
+        done = CliRunner().invoke(cli, ["review", *change, "--repo", str(shop.path), *CODEX, *gate])
+        assert "No issues found" in done.stdout and INSIDE["what"] not in done.output, done.output
+        return done.exit_code, done.stderr
+
+    shut = way != "a text that is given"
+    code, said = ends("--fail-on", "medium")
+    assert (code, "shop/cart.py:4 (by " in said and "still counts here" in said) == (int(shut), shut), said
+    for gate in ((), ("--fail-on", "high")):
+        code, said = ends(*gate)
+        assert (code, "still counts" in said) == (0, False), said
+
+
+def test_a_change_that_is_too_large_is_reviewed_and_opens_no_gate(shop, codex, graph):  # noqa: F811
+    large = "3,600 changed lines, more than one review can judge well: split it. Not read by the model: shop/late.py (600 changed lines)"
+    graph([OUTSIDE], first=[large])
+    assert f"INCOMPLETE REVIEW: {large}" in _review(shop).stdout
+    assert "does not pass" not in _review(shop, "--fail-on", "high", code=1).stderr  # it is shut by what was found
+    graph([INSIDE], first=[large])
+    assert "`[review] most_lines` in .code-intel.toml" in _review(shop, "--fail-on", "high", code=2).stderr
+
+
+def test_what_the_graph_is_certain_of_stands_there_whatever_the_model_says(shop, codex, graph):  # noqa: F811
+    graph([], certain=[SURE])
+    assert "1 issue: 0 high, 0 medium, 1 low" in (said := _review(shop).stdout) and SURE["what"] in said, said
+    both = OUTSIDE | {"path": "shop/api.py", "line": 5, "what": "checkout() fails for an empty cart."}
+    graph([both, OUTSIDE], certain=[SURE])  # the model names the same failure where it is seen, with a worse grade; and another one
+    data = json.loads(_review(shop, "--format", "json").stdout)
+    assert [(i["path"], i["severity"], len(i.get("also", []))) for i in data["issues"]] == [
+        ("shop/api.py", "high", 1),
+        ("shop/report.py", "high", 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "instead, why",
+    [
+        ([sys.executable, "-c", "raise SystemExit('no room on the disk')"], "no room on the disk"),
+        (["/no/such/program"], "No such file"),
+        (["sleep", str(LONG)], "the code graph was not ready after 0.2 seconds"),
+    ],
+    ids=["it fails", "it cannot start", "it takes too long"],
+)
+def test_without_the_graph_the_pull_request_alone_is_asked_and_that_is_said(shop, codex, graph, monkeypatch, instead, why):  # noqa: F811
+    graph(instead=instead)
+    monkeypatch.setattr(around, "GRAPH_SECONDS", 0.2 if "sleep" in instead else LONG)
+    monkeypatch.setattr(around, "GRACE", 0.1)
+    said = _review(shop).stdout
+    assert EMPTY["what"] in said and "gpt-6.3-astra via codex" in said and len(codex.asked) == 1, said
+    assert said.count(UNCHECKED) == 1 and why in said and NOTHING not in said, said
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_a_model_that_was_asked_is_not_asked_again_and_what_nobody_checked_is_a_note(shop, codex, graph, fmt):  # noqa: F811
+    asks = "import sys; print('asks the model', file=sys.stderr, flush=True)"
+    noticed = f"noticed by the graph, not checked: shop/cart.py:3 {SURE['what']}"
+    for ends in (
+        f"print({json.dumps({'certain': [], 'notes': [noticed]})!r}); raise SystemExit('the service is down')",
+        "print('no answer')",
+    ):
+        graph(instead=[sys.executable, "-c", f"{asks}; {ends}"])
+        done = _review(shop, "--format", fmt, code=2)
+        assert "the model review failed" in done.stderr and codex.asked == [] and "the model gave no answer" in done.stdout, done.output
+        assert (noticed in done.stdout) == ("SystemExit" in ends) and NOTHING not in done.stdout and "ISSUES" not in done.stdout, (
+            done.output
+        )
+        assert fmt == "text" or ((data := json.loads(done.stdout))["verdict"], data["issues"]) == ("incomplete", []), done.output
+
+
+def test_a_model_that_is_asked_while_the_wait_ends_is_not_asked_again(shop, codex, graph, monkeypatch):  # noqa: F811
+    """It says so after the last look, while it is being ended."""
+    graph(instead=[sys.executable, "-c", "import sys; sys.stdin.read(); print('asks the model', file=sys.stderr); sys.exit(143)"])
+    monkeypatch.setattr(around, "GRAPH_SECONDS", 0.2)
+    done = _review(shop, code=2)
+    assert codex.asked == [] and "the model gave no answer (it ended with 143)" in done.stdout, done.output
+
+
+def test_why_there_was_no_graph_is_said_also_when_the_other_way_fails(shop, codex, graph, monkeypatch):  # noqa: F811
+    graph(instead=["/no/such/program"])
+    monkeypatch.setattr("code_intel.review.cli._answer", lambda *_a, **_k: sys.exit(2))
+    assert UNCHECKED in _review(shop, code=2).stderr
+
+
+def test_a_limit_leaves_out_the_least_of_the_model_s_and_says_so(shop, codex, graph):  # noqa: F811
+    graph([INSIDE, OUTSIDE], certain=[SURE])
+    done = _review(shop, "--max-issues", "1", "--model", "gpt-mine")
+    assert OUTSIDE["what"] in done.stdout and SURE["what"] in done.stdout and INSIDE["what"] not in done.stdout, done.stdout
+    assert "--max-issues 1: 1 more of the model's is not shown" in done.stdout, done.stdout
+    assert "gpt-mine reads this change with the code graph, at OpenAI, through your codex." in done.stderr, done.stderr
+
+
+def test_what_was_wrong_before_stands_apart_behind_what_the_change_brings(shop, codex, graph):  # noqa: F811
+    old = OUTSIDE | {"what": "An old one.", "severity": "high", "why": "It was so before this change."}
+    graph([old, INSIDE | {"severity": "low"}])
+    done = _review(shop, "--fail-on", "high")  # an old one is told and stops nobody
+    assert done.stdout.index(INSIDE["what"]) < done.stdout.index("BUGS ALREADY THERE") < done.stdout.index("An old one."), done.stdout
+    data = json.loads(_review(shop, "--max-issues", "1", "--format", "json").stdout)
+    assert [i["what"] for i in data["issues"]] == [INSIDE["what"]] and data["pre_existing"] == []
+
+
+EARLY = """import json, sys, time
+print('asks the model', file=sys.stderr, flush=True)
+print(json.dumps({early}), flush=True)
+"""
+
+
+def _first(issue: dict[str, Any]) -> str:
+    return EARLY.format(early={"issues": [issue], "certain": [], "uses": USES, "looked": 0, "open": ["not looked at yet"]})
+
+
+def test_what_the_first_step_found_stands_when_the_graph_takes_too_long_or_breaks_off(shop, codex, graph, monkeypatch):  # noqa: F811
+    """The pull request was read by then: nobody asks again, and the graph costs what it would have added and nothing else."""
+    monkeypatch.setattr(around, "GRAPH_SECONDS", 1)
+    monkeypatch.setattr(around, "GRACE", 0.1)
+    for then, why in (
+        (f"time.sleep({LONG})", "the code graph was not ready after 1 seconds"),
+        ("sys.exit('no memory is left')", "no memory is left"),
+    ):
+        graph(instead=[sys.executable, "-c", _first(INSIDE) + then])
+        data = json.loads(_review(shop, "--format", "json").stdout)
+        assert [i["what"] for i in data["issues"]] == [INSIDE["what"]] and codex.asked == [] and data["verdict"] != "incomplete", data
+        assert data["notes"] == [UNCHECKED + why] and [c["input"] for c in data["stats"]["model_calls"]] == [1000], data["notes"]
+
+
+def test_a_graph_that_is_there_in_time_is_waited_for_and_the_last_line_counts(shop, codex, graph, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(around, "GRAPH_SECONDS", 1)
+    last = json.dumps({"issues": [OUTSIDE], "certain": [], "uses": USES * 2, "looked": 3})
+    then = f"print('{around.THERE}', file=sys.stderr, flush=True); time.sleep(1.5); print({last!r})"
+    graph(instead=[sys.executable, "-c", _first(INSIDE) + then])
+    data = json.loads(_review(shop, "--format", "json").stdout)
+    assert [i["what"] for i in data["issues"]] == [OUTSIDE["what"]] and data["notes"] == [], data
+
+
+def test_who_waits_for_the_graph_is_told_once(shop, codex, graph, monkeypatch):  # noqa: F811
+    graph()
+    assert "building the code graph" not in _review(shop).output
+    graph(instead=[sys.executable, "-c", _first(INSIDE) + "time.sleep(1)"])
+    monkeypatch.setattr(around, "_QUIET", 0)
+    done = _review(shop)
+    assert done.stderr.count("building the code graph of both sides, kept for the next time") == 1, done.output
+    assert "kept for" not in _review(shop, "--no-cache").output
+
+
+def test_nobody_waits_for_a_graph_where_no_file_of_the_change_can_be_read(shop, codex, graph):  # noqa: F811
+    """One generated file: the review said nothing for a minute and a half, until a graph was there that nobody asked."""
+    note = "Not read, or not to the end: shop/client.py (marked as generated)"
+    first = {"issues": [], "certain": [], "uses": [], "looked": 0, "open": [], "notes": [note], "steps": 0}
+    graph(instead=[sys.executable, "-c", f"import time; print({json.dumps(first)!r}, flush=True); time.sleep({LONG})"])
+    began = time.monotonic()
+    data = json.loads(_review(shop, "--format", "json").stdout)
+    assert time.monotonic() - began < LONG / 2 and codex.asked == [] and data["verdict"] == "not-reviewed", data
+    assert data["notes"] == [note, UNCHECKED + "nobody was asked"], data["notes"]
+    failed = f"import sys; print({json.dumps(first | {'steps': 1, 'left': 'it broke'})!r}, flush=True); sys.exit('it broke')"
+    half = """import sys; sys.stdout.write('{"issues": [{"pa'); sys.exit('it broke')"""
+    for broken in (failed, half):  # it says something, too, and that is no review
+        graph(instead=[sys.executable, "-c", broken])
+        codex.asked.clear()
+        data = json.loads(_review(shop, "--format", "json").stdout)
+        assert codex.asked and data["issues"] and UNCHECKED + "it broke" in data["notes"], data
+
+
+def test_in_how_many_parts_a_long_change_is_read_is_said_before_the_answer(shop, codex, graph):  # noqa: F811
+    parts = "this change is long: gpt-6.3-astra reads it in 2 parts, each asked by itself"
+    said = json.dumps({"issues": [INSIDE], "certain": [], "uses": USES, "looked": 3, "steps": 2})
+    script = f"import sys; print({around.TELLS + parts!r}, file=sys.stderr); print({around.ASKS!r}, file=sys.stderr, flush=True); print({said!r})"
+    graph(instead=[sys.executable, "-c", script])
+    done = _review(shop)
+    assert f"Note: {parts}\n" in done.stderr and "one model, asked twice" in done.stdout, done.output
+    graph([INSIDE], looked=3, steps=1)
+    assert "one model, asked once" in _review(shop).stdout
+
+
+def test_what_was_done_around_the_change_is_said_where_nothing_was_found_there(shop, codex, graph):  # noqa: F811
+    """And no more than that: which places were not looked at is in the JSON."""
+    app, late = "who relies on app.yaml is not in the graph", "its time was over"
+    for found, more, said in (
+        ([], {"looked": 3, "open": [app]}, [NOTHING]),
+        ([INSIDE], {"looked": 1}, [NOTHING]),
+        ([INSIDE | {"path": "", "line": None}], {"looked": 1}, [NOTHING]),  # a point without a file is none around the change
+        ([OUTSIDE], {"looked": 3}, []),
+        ([INSIDE | {"also": ["It shows here. (shop/report.py:8)"]}], {"looked": 3}, []),
+        ([], {"looked": 3, "certain": [OUTSIDE]}, []),
+        ([], {"looked": 0, "open": [app]}, [UNCHECKED + app]),
+        ([], {"looked": 0, "open": []}, [UNCHECKED + "the code graph knows none that this change touches"]),
+        ([], {"looked": 3, "left": late}, [f"The review was cut short, so there can be more: {late}", NOTHING]),
+        ([None], {"looked": 3, "certain": [None]}, ["2 of the issues could not be read, so there are more", NOTHING]),
+    ):
+        graph(found, **more)
+        data = json.loads(_review(shop, "--format", "json").stdout)
+        assert data["notes"] == said and data["stats"]["with_graph"]["open"] == more.get("open"), (more, data["notes"])
+
+
+@pytest.mark.parametrize(
+    ("found", "more", "code", "verdict"),
+    [
+        ([INSIDE], {"notes": ["Not read, or not to the end: package-lock.json (a lock file)"]}, 0, "changes-requested"),
+        ([], {"notes": ["Not read, or not to the end: shop/client.py (marked as generated)"], "uses": []}, 0, "not-reviewed"),
+        ([INSIDE], {"problems": ["not read: shop/w5.py (the model could not answer for this part: its time was over)"]}, 2, "incomplete"),
+    ],
+    ids=["a file beside others", "the only file", "a part without an answer"],
+)
+def test_what_nobody_read_is_named_and_what_was_found_beside_it_stands(shop, codex, graph, found, more, code, verdict):  # noqa: F811
+    """A lock file without room was named in the JSON alone, a large generated file ended the review with 2, and so did a part without an answer, which
+    took what was found in the others with it."""
+    graph(found, looked=3, **more)
+    out = _review(shop, code=code).stdout
+    assert all(line in out for line in (*more.get("notes", []), *more.get("problems", []), *(issue["what"] for issue in found))), out
+    assert json.loads(_review(shop, "--format", "json", code=code).stdout)["verdict"] == verdict
+
+
+def test_quick_a_model_that_runs_commands_and_a_change_without_code_ask_as_before(shop, codex, graph, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setattr(around, "_command", lambda *_: pytest.fail("a graph was built"))
+    _review(shop, "--quick")
+    (tmp_path / "python").touch(0o755)
+    with monkeypatch.context() as told:
+        told.setenv(EXEC_ENV, str(tmp_path))  # a model that is to run commands
+        _review(shop)
+    shop.write("README.md", "A shop.\n")
+    shop.commit("what it is")
+    assert "code graph" not in _review(shop).output
+    (tmp_path / "pr.md").write_text("The monthly report stops at the first empty cart from now on, which the shop wants.\n")
+    codex.accepts = {EMPTY["what"]: "The monthly report stops at the first empty cart from now on"}
+    data = json.loads(_review(shop, "--description", str(tmp_path / "pr.md"), "--format", "json").stdout)
+    assert [row["what"] for row in data["accepted"]] == [EMPTY["what"]]
+
+
+@pytest.mark.parametrize("with_graph", [True, False], ids=["with the graph", "without"])
+def test_what_the_author_accepts_is_named_with_the_graph_and_left_out_without(shop, codex, graph, tmp_path, with_graph):  # noqa: F811
+    text = tmp_path / "pr.md"
+    text.write_text("The monthly report stops at the first empty cart from now on, which the shop wants.\n")
+    codex.accepts = dict.fromkeys((OUTSIDE["what"], EMPTY["what"]), "The monthly report stops at the first empty cart from now on")
+    graph([OUTSIDE], instead=None if with_graph else ["/no/such/program"])
+    done = _review(shop, "--description", str(text), "--format", "json")
+    data = json.loads(done.stdout)
+    left_out = [row["what"] for row in data["accepted"]]
+    if with_graph:
+        assert OUTSIDE["what"] in [i["what"] for i in data["issues"]] and left_out == [] and codex.asked == [], done.output
+    else:  # the review as it is without a graph, whole
+        assert left_out == [EMPTY["what"]] and EMPTY["what"] not in [i["what"] for i in data["issues"]], done.output
+
+
+@pytest.mark.parametrize("why", ["the graph cannot be asked", "it is asked for by its number", "no code is changed", ""])
+def test_the_open_pull_request_is_looked_up_once_by_each_review(shop, codex, graph, monkeypatch, why):  # noqa: F811
+    """With the graph its text is read with the change. Where the graph cannot be asked, the review without it takes the text that was found."""
+    accepts, looked = "An empty cart has no total from now on", []
+
+    class Looks:
+        def __init__(self, repo: Path) -> None:
+            looked.append(repo)
+
+        def __call__(self) -> PullRequest:
+            return PullRequest(42, "Easier totals", accepts, shop.head())
+
+        def end(self) -> None: ...
+
+    monkeypatch.setattr("code_intel.intent.pull_requests.OpenPullRequest", Looks)
+    pushed = PushedChange(shop.git("rev-parse", "HEAD~1"), shop.head(), "pull request #7", PullRequest(7, "Totals", accepts, shop.head()))
+    monkeypatch.setattr("code_intel.review.pull_request.pull_request", lambda *_a: pushed)
+    codex.accepts = {EMPTY["what"]: accepts}
+    graph([OUTSIDE], instead=["/no/such/program"] if why else None)
+    if why == "no code is changed":
+        shop.write("notes.txt", "Nobody pays for an empty cart.\n")
+        shop.commit("a note")
+        codex.finds = [[EMPTY | {"path": "notes.txt", "line": 1}]]
+    change = ["--pr", "7"] if "number" in why else ["HEAD~1..HEAD"]
+    done = CliRunner().invoke(cli, ["review", *change, "--repo", str(shop.path), *CODEX, "--format", "json"])
+    data = json.loads(done.stdout)
+    assert (data["pull_request"], len(looked)) == ((7, 0) if "number" in why else (42, 1)), done.output
+    assert [row["what"] for row in data["accepted"]] == ([EMPTY["what"]] if why else []), done.output
+
+
+@pytest.mark.parametrize("which", ["the one under review", "another commit", "left alone", "by its number"])
+def test_the_review_with_the_graph_gets_the_text_of_the_pull_request_that_it_is_about(shop, codex, graph, monkeypatch, which):  # noqa: F811
+    """Nobody has to give it. What the text says is meant still counts for a gate: whoever stands before it wrote that."""
+    wanted, given = "The monthly report stops at the first empty cart from now on.", list[str]()
+    head = shop.git("rev-parse", "HEAD~1") if which == "another commit" else shop.head()
+    pull = PullRequest(42, "Easier totals", wanted, head)
+    looks = type("Looks", (), {"__init__": lambda *_: None, "__call__": lambda _: pull, "end": lambda _: None})
+    monkeypatch.setattr("code_intel.intent.pull_requests.OpenPullRequest", looks)
+    pushed = PushedChange(shop.git("rev-parse", "HEAD~1"), shop.head(), "pull request #42", pull)
+    monkeypatch.setattr("code_intel.review.pull_request.pull_request", lambda *_a: pushed)
+    graph([INSIDE], dropped=[OUTSIDE | {"by": "the author", "at": "description", "why": wanted}])
+    command = around._command
+    monkeypatch.setattr(around, "_command", lambda *args: given.append(args[-1].read_text()) or command(*args))
+    change = ["--pr", "42"] if which == "by its number" else ["HEAD~1..HEAD"]
+    more = ["--no-description"] if which == "left alone" else []
+    done = CliRunner().invoke(cli, ["review", *change, "--repo", str(shop.path), *CODEX, *more, "--fail-on", "high", "--format", "json"])
+    is_read = which in ("the one under review", "by its number")
+    assert (given, json.loads(done.stdout)["pull_request"]) == (([pull.text], 42) if is_read else ([""], None)), done.output
+    assert ("reads the text of #42, too" in done.stderr) == (which == "the one under review")
+    assert done.exit_code == 1 and "is left out, since the change itself says that it is meant, and still counts here" in done.stderr
+
+
+def test_an_issue_that_cannot_be_read_takes_no_other_with_it(shop, codex, graph):  # noqa: F811
+    odd = [OUTSIDE | {"severity": "critical", "line": 30}, None, {"path": "shop/x.py"}, OUTSIDE | {"what": 5}, OUTSIDE | {"how": ["a"]}]
+    near = OUTSIDE | {
+        "path": "shop/cart.py",
+        "line": "3",
+        "also": None,
+        "what": "It stops there.",
+    }  # a number as text, compared with SURE's
+    nowhere = {"path": "", "line": None, "what": "It has no place.", "severity": "high"}
+    graph([*odd, near, nowhere, OUTSIDE | {"evidence": None, "line": None}], certain=[SURE])
+    out = _review(shop).stdout
+    assert "NOT GRADED shop/report.py:30" in out and "It stops there." in out and "It has no place." in out and "4 issues" in out, out
+    assert "4 of the issues could not be read, so there are more" in out, out
+
+
+def test_a_program_that_still_says_something_is_waited_for(monkeypatch, tmp_path):
+    """By a clock that goes on by two thirds of the time it may be silent with each step it says: three steps are twice that time. The first
+    look at the clock starts the steps, and it ends only when it was still waited for after the last."""
+    begin, steps, end, after = tmp_path / "begin", tmp_path / "steps", tmp_path / "end", []
+    program = f"""
+import pathlib, sys, time
+begin, steps, end = map(pathlib.Path, {[str(begin), str(steps), str(end)]!r})
+def until(there):
+    while not there.exists():
+        time.sleep(0.01)
+until(begin)
+for n in range(1, 4):
+    print("a step", file=sys.stderr, flush=True)
+    steps.write_text("x" * n)
+    time.sleep(0.15)
+until(end)
+print("all")
+"""
+    second = around.Around([sys.executable, "-c", program], "a model")
+
+    def clock() -> float:
+        begin.touch()
+        said = len(steps.read_text()) if steps.exists() else 0
+        after.extend([said] if said == 3 else [])
+        if len(after) > 3:
+            end.touch()
+        return said * around.SILENT * 2 / 3
+
+    monkeypatch.setattr(around, "time", SimpleNamespace(monotonic=clock))
+    second._wait()
+    waited = not second._watch.is_alive()
+    second.end()
+    assert waited and second._said == [b"all\n"]
+
+
+def test_ctrl_c_ends_the_program_too(shop, codex, graph, monkeypatch, tmp_path):  # noqa: F811
+    pid = tmp_path / "pid"
+    graph(instead=["/bin/sh", "-c", f"echo $$ > {shlex.quote(str(pid))}; exec cat > /dev/null"])
+
+    def stopped(*_: object) -> None:
+        assert os.getpgid(int(_is_there(pid))) != os.getpgid(0)  # a Ctrl-C in the terminal reaches the review alone, which ends the other
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(around.Around, "until_it_asks", stopped)
+    _review(shop, code=1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+
+
+def _is_there(file: Path) -> str:
+    while not (file.exists() and file.read_text().strip()):
+        time.sleep(0.01)
+    return file.read_text()
+
+
+#: Plays codex: asked with the graph's tools it is the second half, which looks up who calls the changed function and names one of them.
+PLAYED = r"""
+import json, os, subprocess, sys, tomllib
+
+if sys.argv[1:3] == ["features", "list"]:
+    print("shell_tool  stable  false\nview_image  stable  false")
+    sys.exit()
+question, out = sys.stdin.read(), sys.argv[sys.argv.index("-o") + 1]
+given = [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == "-c" and value.startswith("mcp_servers.")]
+if given:
+    [server] = tomllib.loads("\n".join(given))["mcp_servers"].values()
+    tools = subprocess.Popen([server["command"], *server["args"]], env=os.environ | server["env"], stdin=-1, stdout=-1, text=True)
+
+    def ask(method, number=None, **params):
+        said = {"jsonrpc": "2.0", "method": method, "params": params} | ({"id": number} if number else {})
+        print(json.dumps(said), file=tools.stdin, flush=True)
+        return json.loads(tools.stdout.readline())["result"] if number else None
+
+    ask("initialize", 1, protocolVersion="2025-06-18", capabilities={}, clientInfo={"name": "codex", "version": "0"})
+    ask("notifications/initialized")
+    text = ask("tools/call", 2, name="callers", arguments={"symbol": "total"})["content"][0]["text"]
+    tools.stdin.close()
+    tools.wait()
+    place = "5 |     return total(items) + 1"
+    found = place in text and place in question
+    issue = {"path": "shop/api.py", "line": 5, "what": "checkout() fails for an empty cart.", "severity": "high", "confidence": 9}
+    issue |= {"chain": "None now -> it adds 1 -> TypeError", "from": "shop/cart.py:3", "evidence": ["caller shop/api.py:5 checkout"]}
+    answer = {"alters": [], "looked": [], "issues": [issue] if found else []}
+else:
+    answer = {"issues": []}
+with open(out, "w") as file:
+    json.dump(answer, file)
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 10}}))
+"""
+
+
+def _plays_codex(program: str, monkeypatch, tmp_path) -> None:
+    path = tmp_path / "bin" / "codex"
+    path.parent.mkdir()
+    path.write_text(f"#!{sys.executable}\n{program}")
+    path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{path.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_API_KEY", "made-up")
+
+
+def test_the_whole_way_with_the_real_program_and_its_tools(shop, monkeypatch, tmp_path):  # noqa: F811
+    """Only codex is played: the second half builds the graph, serves its tools, is told how long it may look, and its issue is printed."""
+    _plays_codex(PLAYED, monkeypatch, tmp_path)
+    done = _review(shop, "--format", "json")
+    data = json.loads(done.stdout)
+    assert [(i["path"], i["line"], i["how"]) for i in data["issues"]] == [("shop/api.py", 5, "None now -> it adds 1 -> TypeError")], (
+        done.output
+    )
+    # the pull request alone, the question with the graph, and what the program noticed once more, for the played answer has no word on it
+    assert data["stats"]["with_graph"]["calls"] == 2 and [c["input"] for c in data["stats"]["model_calls"]] == [1000] * 3
+    assert not any("outside" in note for note in data["notes"]), data["notes"]
+
+
+def test_the_whole_way_when_codex_fails(shop, monkeypatch, tmp_path):  # noqa: F811
+    """Codex is started once, and what the graph noticed reaches the user without its answer, as a note: nobody checked it."""
+    shop.write("shop/cart.py", "def total(items, currency):\n    return 1\n")
+    shop.commit("a currency")
+    asked = tmp_path / "asked"
+    fails = f"import sys\nif 'exec' in sys.argv: open({str(asked)!r}, 'a').write('x'); sys.exit('the service is down')\n{PLAYED}"
+    _plays_codex(fails, monkeypatch, tmp_path)
+    done = _review(shop, "--format", "json", code=2)
+    data = json.loads(done.stdout)
+    assert (data["verdict"], data["issues"], asked.read_text()) == ("incomplete", [], "x"), done.output
+    assert any(note.startswith("noticed by the graph, not checked: shop/cart.py:") for note in data["notes"]), done.output

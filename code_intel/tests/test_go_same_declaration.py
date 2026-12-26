@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from code_intel.pr.report import build_report
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
@@ -114,3 +116,36 @@ def test_who_uses_it_is_told_where_the_type_or_the_place_is_another_one_and_not_
     assert told["OneTakesThePlace"][1] == "`Sends`: `to` stands in another place now: the compiler does not see it"
     changed = {f"{f['class']}.{f['name']}": (f["change"], [at["file_path"] for at in f["set_at"]]) for f in report["fields"]}
     assert changed == {"Config.From": ("moved", ["pay/pay.go"]), "Pair.Key": ("moved", ["pay/pay.go"])}
+
+
+GOOD, LEFT = "type Good struct{}\nfunc (Good) Load() int { return 0 }\n", "type Left interface { Load() int }\n"
+WEAK = "type Weak struct{}\nfunc both() (Good, Weak) { return Good{}, Weak{} }\ntype Right interface { Load() string }\n"
+
+
+@pytest.mark.parametrize(
+    "good, left, use, breaks",
+    [
+        (True, True, f"{WEAK}func use() (Left, Right) {{ return both() }}", False),
+        (True, False, "func use() Left { return Good{} }", True),
+        (False, True, "func use() Left { return Good{} }", True),
+        (True, True, "func use() Left { return Good{} }", False),
+    ],
+    ids=[
+        "another value at the same place lacks another method",
+        "the type changed alone",
+        "the interface changed alone",
+        "both changed together",
+    ],
+)
+def test_a_value_that_is_handed_over_breaks_by_its_own_interface(tmp_path: Path, good: bool, left: bool, use: str, breaks: bool) -> None:
+    """One place can hand several values over, each as an interface of its own: what one of them lacks says nothing of the others."""
+
+    def now(said: str, is_changed: bool) -> str:
+        return said.replace("Load() int", "Load(n int) int") if is_changed else said
+
+    before = {"go.mod": "module shop\n\ngo 1.24\n", "a.go": f"package shop\n{GOOD}{LEFT}", "use.go": f"package shop\n{use}\n"}
+    write_repo(tmp_path / "repo", before)
+    git(tmp_path / "repo", "commit", "-q", "-m", "base")
+    after = {"a.go": f"package shop\n{now(GOOD, good)}{now(LEFT, left)}"}
+    report = build_report(_built(tmp_path, after), str(tmp_path / "repo"), SPEC)
+    assert ("use" in {row["name"] for row in report["tiers"]["will_break"]}) == breaks

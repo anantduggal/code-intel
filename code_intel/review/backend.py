@@ -27,6 +27,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -38,7 +39,7 @@ from urllib.parse import quote, urlsplit
 from code_intel.extras import EXTRA_PACKAGES, how_to_add
 from code_intel.review import folder_tools
 from code_intel.review.price import Reply, Use, counted
-from code_intel.review.scratch import ScratchDir
+from code_intel.review.scratch import ScratchDir, stop_waits
 
 if TYPE_CHECKING:
     from code_intel.review.graph_tools import GraphTools
@@ -128,12 +129,16 @@ def _keeps_its_shell() -> bool | None:
         return None
 
 
-def who_reads(backend: str, model: str, checker: str, also: str = "", *, codex_first: bool = False) -> str:
+def who_reads(backend: str, model: str, checker: str, also: str = "", *, codex_first: bool = False, with_graph: str = "") -> str:
     """Which models get the change and at which company, in one line for the user, before anything is sent. *checker*: as in
     :func:`checking`; *also*: the model of ``--llm``, at the Anthropic API; *codex_first*: codex would have read it with a login that
-    works, so where another one does, the line says why."""
+    works, so where another one does, the line says why; *with_graph*: the model that reads the
+    change with the code graph, by the same service, in place of *model*, which reads it where there is no graph."""
     who = [(model, _company(backend))]
     said = [f"{model} reads this change, at {who[0][1]}"]
+    if with_graph:
+        instead = f"; without the graph {model} reads it" if with_graph != model else ""
+        said = [f"{with_graph} reads this change with the code graph, at {who[0][1]}{instead}"]
     other, same = _checkers(checker, "codex" if backend == "codex" else "claude") if checker != "none" else (None, None)
     if other is not None and other[0] == "codex" and _keeps_its_shell():  # one that does is not asked
         other = None
@@ -344,6 +349,8 @@ def _claude_use(usage: dict[str, object], model: str, dollars: float | None = No
 # -- stage 4: the other model family checks the candidates (code_intel.review.crosscheck) ------------------------------
 
 CODEX_MODEL = "gpt-6.3-astra"
+#: The model of a review with the code graph: a cheaper one, since the graph puts in front of it what decides.
+GRAPH_MODEL = "gpt-6.2-sol"
 #: How hard it thinks, said by name. Left to codex it is what the service's list of models says, and "low" where codex has no
 #: such list: with an API key it never asks for one, and with a login it waits five seconds (seen on codex 0.179).
 CODEX_EFFORT = "medium"
@@ -488,7 +495,7 @@ def _without_a_shell(
     prompt: str,
     model: str,
     *,
-    timeout: int,
+    timeout: int | Callable[[], float],
     head: folder_tools.Head | None = None,
     mcp: list[str] | None = None,
     events: Path | None = None,
@@ -496,12 +503,40 @@ def _without_a_shell(
     """One answer from ``codex exec`` in an empty folder, by a model that runs no command and opens no file. *head*: what it
     reads through :mod:`code_intel.review.folder_tools`."""
     with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, head=head) as env:
-        if left := _hands_left(env, work):
+        if left := _hands_left(env, work, timeout) if callable(timeout) else _hands_left(env, work):
             raise NoBackend(
                 f"this codex cannot switch off its {' and '.join(left)}, so it could read your files and was not asked: "
                 "update codex to 0.147 or newer"
             )
         return _codex_exec(model, prompt, cwd=work, out=work, env=env, timeout=timeout, mcp=mcp, events=events)
+
+
+ENDS_WITHIN = 2  # seconds that codex gets to end by itself
+
+
+def _run_while(
+    argv: list[str], prompt: str, cwd: str | Path, env: dict[str, str], left: Callable[[], float], events: Path
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` for a program that gets more time while it works: *left* says how many seconds it has from now on. What it says goes
+    into *events* as it comes: so it is there however the program ends."""
+    given: str | None = prompt
+    pipe = subprocess.PIPE
+    with events.open("w") as said, subprocess.Popen(argv, stdin=pipe, stdout=said, stderr=pipe, cwd=cwd, env=env, text=True) as proc:
+        try:
+            while (seconds := left()) > 0:
+                try:
+                    _, err = proc.communicate(given, timeout=min(seconds, 2.0))
+                    return subprocess.CompletedProcess(argv, proc.returncode, events.read_text(errors="replace"), err)
+                except subprocess.TimeoutExpired:
+                    given = None  # it has its input
+            raise subprocess.TimeoutExpired(argv[:2], 0)
+        except BaseException:
+            with stop_waits():
+                proc.terminate()  # the codex of npm can be a program that runs another one, and hands this on to it
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(ENDS_WITHIN)
+                proc.kill()
+            raise
 
 
 def _codex_exec(
@@ -511,20 +546,25 @@ def _codex_exec(
     cwd: str | Path,
     out: str,
     env: dict[str, str],
-    timeout: int,
+    timeout: int | Callable[[], float],
     mcp: list[str] | None = None,
     events: Path | None = None,
     execute: bool = False,
 ) -> str:
     """Run :func:`codex_review_argv` and return the answer, which codex writes under *out*. *events*: the file that keeps
-    its event stream."""
+    its event stream, also of a run that was ended. *timeout*: seconds, or what says how many are left while it runs."""
     answer = os.path.join(out, "answer.txt")
     argv = codex_review_argv(model, answer, mcp, execute=execute)
-    proc = subprocess.run(argv, input=prompt, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
-    text = open(answer).read() if os.path.exists(answer) else ""
+
     if events is not None:
         events.parent.mkdir(parents=True, exist_ok=True)
-        events.write_text(proc.stdout or "")
+    if callable(timeout):
+        proc = _run_while(argv, prompt, cwd, env, timeout, events or Path(out, "events.jsonl"))
+    else:
+        proc = subprocess.run(argv, input=prompt, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+        if events is not None:
+            events.write_text(proc.stdout or "")
+    text = open(answer).read() if os.path.exists(answer) else ""
     if not text and proc.returncode == 0:
         # a sandbox that hides the answer file's folder: the final message is on stdout (the last one)
         text = last_agent_message(proc.stdout)
@@ -678,16 +718,36 @@ def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None) -> I
         scratch.remove()
 
 
-def _hands_left(env: dict[str, str], cwd: str) -> list[str]:
+def _hands_left(env: dict[str, str], cwd: str, left: Callable[[], float] | None = None) -> list[str]:
     """Which of :data:`CODEX_HANDS` a call in *env* would still have, by what codex itself says. A codex that does not
-    know a name passes over its setting without a word, and the model keeps the tool. Raises when codex cannot say it."""
+    know a name passes over its setting without a word, and the model keeps the tool. Raises when codex cannot say it. *left*: how many seconds whoever asks
+    still waits; it is asked again and again, so a review that is ended does not wait for this."""
     argv = ["codex", "features", "list"]  # a line each: the name, its stage, whether it is on
-    said = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+    if left is None:
+        said = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+    else:
+        until = time.monotonic() + 60
+        said = _run_while(argv, "", cwd, env, lambda: min(until - time.monotonic(), left()), Path(cwd, "features.txt"))
     if said.returncode:  # such as a provider of the user's that this codex does not take
         raise NoBackend("codex could not say which tools it has, so it was not asked: run `codex features list` to see why")
     rows = [line.split() for line in said.stdout.splitlines()]
     off = {row[0] for row in rows if len(row) > 2 and row[-1] == "false" and "removed" not in row}
     return [hand for hand in CODEX_HANDS if hand not in off]
+
+
+def graph_model() -> str:
+    """The model of a review with the code graph where the user names none: the cheaper one if codex lists it for this account, else the one that a review
+    without the graph has. Of a service of the user's own codex has no list."""
+    if _own_service():
+        return CODEX_MODEL
+    try:  # it asks no model, and takes a tenth of a second; a codex that does not know the question knows no such model
+        said = subprocess.run(
+            ["codex", "debug", "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=True
+        )
+        listed = {row.get("slug") for row in json.loads(said.stdout)["models"]}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return CODEX_MODEL
+    return GRAPH_MODEL if GRAPH_MODEL in listed else CODEX_MODEL
 
 
 def _codex_home() -> Path:

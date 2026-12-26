@@ -501,6 +501,7 @@ class SnapshotBuilder:
         self.cache_dir = cache_dir
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
         self._used: set[str] = set()  # graphs in the cache
+        self._open: tuple[list[str], frozenset[str], Path] | None = None  # the open files, their hidden ones and the folder they lie in
         self._version = _code_version()
 
     def close(self) -> None:
@@ -514,25 +515,35 @@ class SnapshotBuilder:
 
     def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
         if ref == WORKTREE:
-            files = sorted(set(tracked_worktree(self.repo)))
-            hidden = hidden_files(self.repo)
-            root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
+            files, hidden, root = self._open or self._open_files()
             # what differs is asked last: what somebody saves meanwhile differs, too
-            starts = _starts(self._start(seed, WORKTREE), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
-                             _notes_for(self.repo, self.cache_dir), _refusing(self.log))
+            kept = root if self._open else None
+            starts = _starts(self._start(seed, WORKTREE, kept), self.repo, WORKTREE, self.cache_dir, self._version, root, files,
+                             _notes_for(self.repo, self.cache_dir), _refusing(self.log), kept)
             graph, asked = _derive(self.repo, WORKTREE, root, files, starts, self.log)
-            return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden, asked=asked)
+            if self._open:  # the copy has of each file what is to be read, also of those that the user hides
+                return Snapshot(ref, WORKTREE, root, graph, files, asked=asked, kept=True)
+            return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if root != self.repo else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
         side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, self._start(seed, sha))
         self._end_old_graphs(side)
         return self._snapshot(ref, sha, side)
 
-    def _start(self, seed: Snapshot | None, sha: str) -> _Seed | None:
-        """The graph of another side, for that of *sha* to start from; none of open files, which change."""
+    def keep_open_files(self) -> None:
+        """Take the open files as they are now: what is edited from here on is no part of the graph, whenever that is built."""
+        self._open = self._open_files(copy=True)
+
+    def _open_files(self, copy: bool = False) -> tuple[list[str], frozenset[str], Path]:
+        files, hidden = sorted(set(tracked_worktree(self.repo))), hidden_files(self.repo)
+        # the parsers read the folder, so what the user hides from git takes a copy too
+        return files, hidden, lay_out(self.repo, self._scratch.path / "working-files") if hidden or copy else self.repo
+
+    def _start(self, seed: Snapshot | None, sha: str, kept: Path | None = None) -> _Seed | None:
+        """The graph of another side, for that of *sha* to start from; none of open files, which change. *kept*: see :func:`differing`."""
         if seed is None or seed.sha == WORKTREE:
             return None
-        return _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, sha))
+        return _Seed(seed.sha[:12], seed.graph, seed.asked, differing(self.repo, seed.sha, sha, kept))
 
     def _end_old_graphs(self, *sides: Side) -> None:
         self._used |= {side.kept_as for side in sides}
@@ -672,12 +683,15 @@ def _load(path: Path, repo: Path, notes: MadeHere | None = None, refuse: Callabl
     return None
 
 
-def differing(repo: Path, before: str, after: str) -> set[str]:
-    """The files that differ between two commits or trees, or a commit and the open files. Both sides of a rename matter."""
+def differing(repo: Path, before: str, after: str, kept: Path | None = None) -> set[str]:
+    """The files that differ between two commits or trees, or a commit and the open files, those of the copy under *kept* if there is one:
+    an edit that somebody has taken back since is in it. Both sides of a rename matter."""
     # never run Git under the exported scratch tree
     args = ("--name-only", "--no-renames", "-z", before)
-    names = diff_of_open_files(repo, *args, "--") if after == WORKTREE else str(git(repo, "diff", *args, after, "--"))
-    new = str(git(repo, "ls-files", "--others", "--exclude-standard", "-z")) if after == WORKTREE else ""
+    if after != WORKTREE:
+        return set(str(git(repo, "diff", *args, after, "--")).split("\0")) - {""}
+    with without_writing(repo, kept) as env:
+        names, new = (str(git(repo, *ask, env=env)) for ask in (("diff", *args, "--"), ("ls-files", "--others", "--exclude-standard", "-z")))
     return {*names.split("\0"), *new.split("\0")} - {""}
 
 
@@ -688,16 +702,16 @@ def _last_used(graph: Path) -> float:
 
 
 def _starts(seed: _Seed | None, repo: Path, sha: str, cache: Path | None, version: str, root: Path, files: list[str],
-            notes: MadeHere | None, refuse: Callable[[str], None]) -> Iterator[_Seed]:
+            notes: MadeHere | None, refuse: Callable[[str], None], kept: Path | None = None) -> Iterator[_Seed]:
     """What the graph can start from: the other side of the review, and where no update leads from that, the nearest that is kept."""
     if seed is not None:
         yield seed
-    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files, notes, refuse)) is not None:
+    if cache is not None and (near := _nearest(repo, sha, cache, version, root, files, notes, refuse, kept)) is not None:
         yield near
 
 
 def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files: list[str], notes: MadeHere | None,
-             refuse: Callable[[str], None]) -> _Seed | None:
+             refuse: Callable[[str], None], kept: Path | None) -> _Seed | None:
     """Of all graphs kept for this repository, of reviews and of builds, the one from which the fewest files differ, whatever commit it is
     of: an update goes in any direction."""
     from code_intel.review.built import kept_builds
@@ -706,7 +720,7 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str, root: Path, files:
     for path in sorted(cache.glob(f"*-{version}.pickle"), key=_last_used, reverse=True):  # of two that are as near, the one used last
         tree = path.name.split("-", 1)[0]
         with contextlib.suppress(RuntimeError, subprocess.CalledProcessError):  # git holds that commit no more
-            found.append((f"tree {tree[:12]}", differing(repo, tree, sha), functools.partial(_loaded, path, repo, notes, refuse), True))
+            found.append((f"tree {tree[:12]}", differing(repo, tree, sha, kept), functools.partial(_loaded, path, repo, notes, refuse), True))
     if notes is not None and _has_a_limit(repo, cache):
         found += ((*each, False) for each in kept_builds(cache.parent, root, files, notes, refuse))
     for name, differ, load, judged in sorted(found, key=lambda each: len(each[1])):

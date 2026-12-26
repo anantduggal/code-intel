@@ -235,7 +235,7 @@ def _returns_none(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, off: 
     if none and valued:
         return f"returns None at line {none[0].lineno + off} (and a value elsewhere)"
     note = ast.unparse(fn.returns) if fn.returns is not None else ""
-    return f"annotated `-> {note}`" if valued and _admits_none(note) else ""
+    return f"annotated `-> {note}`" if valued and admits_none(note) else ""
 
 
 def _none_line(body: _Body, off: int) -> int:
@@ -249,7 +249,8 @@ def _split_returns(body: _Body) -> tuple[list[ast.Return], list[ast.Return]]:
     return none, [r for r in body.returns if r not in none]
 
 
-def _admits_none(annotation: str) -> bool:
+def admits_none(annotation: str) -> bool:
+    """Public: what a function gave back before a change is asked the same (contract_changes)."""
     return "Optional" in annotation or "None" in annotation
 
 

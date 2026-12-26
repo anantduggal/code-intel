@@ -11,17 +11,17 @@ import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
-from pathlib import Path
+from functools import cache
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType
 from code_intel.graph import places_of
 from code_intel.models import Node
 from code_intel.review.checks import Index, is_test_path, own_span, qual_of, span
+from code_intel.review.cited import RUN
 from code_intel.review.drift import words
 from code_intel.review.graph_tools import ROOM_TOKENS, beside, capped, linked, resolve, where
 from code_intel.review.reach import Reached, walk
-from code_intel.review.sources import WORKTREE
 from code_intel.review.word_search import files_meant, lines_with, places_matching
 
 OWN_TOKENS = 4_000  # of the code of the symbol itself, which is shown whole where it is no longer than that
@@ -115,9 +115,10 @@ def _inside(ix: Index, path: str, line: int) -> str:
 _PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
 
 
-def callers(ix: Index, symbol: str, *, of: int = 1) -> str:
+def callers(ix: Index, symbol: str, *, of: int = 1, left: list[tuple[str, int]] | None = None) -> str:
     """Who uses *symbol*, each with its file and the text of each place: who calls it, then every other kind of use, and says which; those that
-    only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer."""
+    only may call it; and the lines that have its name and no link in the graph. *of*: so many names share the room of one answer. *left* gets the
+    places (path, line) that had no room."""
     sid, why = resolve(ix, symbol)
     if sid is None:
         return why
@@ -141,10 +142,13 @@ def callers(ix: Index, symbol: str, *, of: int = 1) -> str:
     )
     first, last = span(node)
     shown = {(ix.file_of(who), line) for found in (uses, may) for who, at in found.items() for line in at} | imports
-    left = [
+    unlinked = [
         (p, n, s) for p, n, s in named if (p, n) not in shown and not (p == node.file_path and first <= n <= last) and not _IMPORT.match(s)
     ]
-    return "\n".join([head, *_as_many(ix, rows, of), *_without_a_link(ix, left, node.name)]) + beside(why)
+    shown_rows, fitted = _as_many(ix, rows, of)
+    if left is not None:
+        left += [(ix.file_of(who), line) for who, _ in rows[fitted:] for line in {*uses.get(who, ()), *may.get(who, ())} if line]
+    return "\n".join([head, *shown_rows, *_without_a_link(ix, unlinked, node.name)]) + beside(why)
 
 
 def _uses(
@@ -184,16 +188,16 @@ _MOST_USERS, _MOST_CHARS = 80, 12_000
 _MOST_NAMED = 20  # lines that have a name and no link
 
 
-def _as_many(ix: Index, rows: list[tuple[str, list[str]]], of: int) -> list[str]:
-    """The *rows* that fit; of the rest, how many there are in which file."""
+def _as_many(ix: Index, rows: list[tuple[str, list[str]]], of: int) -> tuple[list[str], int]:
+    """The *rows* that fit, and how many these are; of the rest, how many there are in which file."""
     out: list[str] = []
     for n, (_, lines) in enumerate(rows):
         if n >= _MOST_USERS // of or sum(map(len, out)) + sum(map(len, lines)) > _MOST_CHARS // of:
             left = Counter(ix.file_of(who) for who, _ in rows[n:]).most_common()
             files = ", ".join(f"{path} ({k})" for path, k in left[:20]) + (f" and {len(left) - 20} more files" if left[20:] else "")
-            return [*out, f"... {len(rows) - n} more, by file: {files}. search(the name, that file) gives their lines"]
+            return [*out, f"... {len(rows) - n} more, by file: {files}. search(the name, that file) gives their lines"], n
         out += lines
-    return out
+    return out, len(rows)
 
 
 def _without_a_link(ix: Index, found: list[tuple[str, int, str]], name: str) -> list[str]:
@@ -209,16 +213,9 @@ def _without_a_link(ix: Index, found: list[tuple[str, int, str]], name: str) -> 
 _IMPORT = re.compile(r"\s*(?:(?:from|import|use|pub use)\b|export\s+(?:type\s+)?[{*])")
 
 
-def _where_git_looks(ix: Index) -> tuple[Path, str | None]:
-    snap = ix.snap
-    if snap.repo is not None:
-        return snap.repo, snap.sha
-    return snap.home, snap.sha if snap.sha == WORKTREE else None  # the copy that was built from can be gone, the folder itself stays
-
-
 def _lines_with(ix: Index, name: str) -> list[tuple[str, int, str]]:
     """Each line of this side that has the *name* as a word; tests last."""
-    folder, at = _where_git_looks(ix)
+    folder, at = ix.snap.where_git_looks
     found = lines_with(folder, at, [name]) if re.fullmatch(r"[\w$-]+", name) else []
     return sorted(found, key=lambda row: (is_test_path(row[0]), row[0], row[1]))
 
@@ -226,8 +223,9 @@ def _lines_with(ix: Index, name: str) -> list[tuple[str, int, str]]:
 _MOST_MATCHES = 20_000  # lines: of more only the files are told
 
 
-def search(ix: Index, pattern: str, path: str = "") -> str:
-    """Each line of the project that matches a regular expression, with the function around it; code before tests."""
+def search(ix: Index, pattern: str, path: str = "", left: list[tuple[str, int]] | None = None) -> str:
+    """Each line of the project that matches a regular expression, with the function around it; code before tests. *left* gets the places
+    (path, line) that had no room."""
     if not pattern:
         return "Give a pattern: something that stands in the line."
     if path.startswith((":", "/")) or ".." in path.split("/"):
@@ -240,18 +238,20 @@ def search(ix: Index, pattern: str, path: str = "") -> str:
         return f"No file of the project is at {path!r}."
     try:
         named = meant if len(meant) < len(ix.snap.files) else ()
-        counts, found = places_matching(*_where_git_looks(ix), pattern, named, most=_MOST_MATCHES)
+        counts, found = places_matching(*ix.snap.where_git_looks, pattern, named, most=_MOST_MATCHES)
     except (RuntimeError, ValueError) as exc:
         return f"git cannot look for that: {exc}"
     if not counts:
         return f"Nothing matches in {path}." if path else "Nothing matches."
     if not found:
+        if left is not None:
+            left += [(name, 0) for name in counts]
         files = [f"{name} ({many})" for name, many in sorted(counts.items(), key=lambda row: (is_test_path(row[0]), -row[1], row[0]))]
         return f"{sum(counts.values())} lines match, in {len(files)} files: too many to show, narrow the pattern: {', '.join(files[:40])}{' ...' if files[40:] else ''}"
     begins = {(name, line): first for name, line, first, _ in found}
     rows = [(name, line, text) for name, line, _, text in found]
     head = f"{len(rows)} lines match"
-    return "\n".join(_spread(ix, rows, head, begins.get, most=60, chars=8_000, narrow="name a folder, or narrow the pattern"))
+    return "\n".join(_spread(ix, rows, head, begins.get, most=60, chars=8_000, narrow="name a folder, or narrow the pattern", left=left))
 
 
 def _spread(
@@ -263,10 +263,12 @@ def _spread(
     most: int,
     chars: int,
     narrow: str,
+    left: list[tuple[str, int]] | None = None,
 ) -> list[str]:
     """Which files the lines stand in and how many in each (the first 40), then lines of as many files as there is room for, as many of each: of a
     pattern that one file has eighty times a reader needs the other files. Code before tests. *head*: what the lines have in common. *begins*: at
-    which character of a line that is, to show it where the line is cut."""
+    which character of a line that is, to show it where the line is cut. *left* gets the places (path, line)
+    that had no room."""
     is_test = {path: is_test_path(path) for path in {row[0] for row in found}}
     by_file: defaultdict[str, list[tuple[int, str]]] = defaultdict(list)
     for path, line, text in sorted(found, key=lambda row: (is_test[row[0]], row[0], row[1])):
@@ -276,8 +278,10 @@ def _spread(
     each = most if len(found) <= most else max(1, most // len(by_file))
     size = count = 0
     for path, rows in by_file.items():
-        for line, text in rows[:each]:
-            if count >= most or size > chars:
+        for n, (line, text) in enumerate(rows):
+            if n >= each or count >= most or size > chars:
+                if left is not None:
+                    left += [(path, line) for line, _ in rows[n:]]
                 break
             piece = _piece(text, begins((path, line)) or 0)
             out.append(f"  ({path}:{line})  {piece}{_inside(ix, path, line)}")  # looked up for a line that is shown alone
@@ -390,47 +394,81 @@ def users(ix: Index, sid: str) -> set[str]:
 def _by_words(ix: Index, said: str, of: int) -> str:
     """The functions and classes whose name and file have most of the words, the rare words first, and the code of the first."""
     asked = [word for word in words(said) if len(word) > 2]
-    has = {n.id: (set(words(qual_of(n.id))), set(words(n.file_path))) for n in ix.symbols.values() if not ix.is_test(n)}
-    common = Counter(word for word in asked for name, path in has.values() if _is_among(word, name | path))
+
+    @cache
+    def like(other: str) -> frozenset[str]:
+        return frozenset(word for word in asked if _is_like(word, other))
+
+    @cache  # the symbols of one file share its path, and a project says the same words again and again
+    def asked_in(text: str) -> frozenset[str]:
+        return frozenset().union(*map(like, words(text)))
+
+    has = {n.id: (asked_in(qual_of(n.id)), asked_in(n.file_path)) for n in ix.symbols.values() if not ix.is_test(n)}
+    common = Counter(word for name, path in has.values() for word in asked if word in name or word in path)
     score = {
-        sid: sum(
-            (2 if _is_among(word, name) else 1) * math.log(1 + len(has) / common[word]) for word in asked if _is_among(word, name | path)
-        )
+        sid: sum((2 if word in name else 1) * math.log(1 + len(has) / common[word]) for word in asked if word in name or word in path)
         for sid, (name, path) in has.items()
+        if name or path
     }
-    best = sorted((sid for sid in score if score[sid] > 0), key=lambda sid: (-score[sid], sid))[:8]
+    best = sorted(score, key=lambda sid: (-score[sid], sid))[:8]
     if not best:
         return f"No function or class has a word of `{said}` in its name or path."
     named = "\n".join(f"  {where(ix, sid)}" for sid in best)
     return f"The names nearest to `{said}`; ask context for another one by its id:\n{named}\n\nThe first of them:\n{_of(ix, best[0], of)}"
 
 
-def _is_among(word: str, others: set[str]) -> bool:
-    """``event`` is among ``events``: one begins with the other, four letters at least."""
-    return word in others or any(min(len(word), len(o)) >= 4 and (word.startswith(o) or o.startswith(word)) for o in others)
+def _is_like(word: str, other: str) -> bool:
+    """``event`` is like ``events``: one begins with the other, four letters at least."""
+    return word == other or (min(len(word), len(other)) >= 4 and (word.startswith(other) or other.startswith(word)))
 
 
 def _place(ix: Index, path: str, first: int, last: int, of: int) -> str:
-    """The lines of a file, or without any what is in it."""
+    """The lines of a file, with where that is defined which they use; or without any what is in it."""
     if not first:
         rows = [
             f"  {n.name} ({n.kind})  ({path}:{n.start_line}-{n.end_line})"
             for n in sorted(ix.by_file.get(path, []), key=lambda n: n.start_line or 0)
         ]
         return capped(rows, f"{path}, {len(ix.snap.lines(path))} lines, holds:", most=120, chars=8_000)
-    rows = _as_far(_numbered(ix, path, first, last), _room(of))
+    around = [(*own_span(n, ix.snap), n) for n in ix.by_file.get(path, []) if n.kind in RUN and n.start_line]
+    around = [one for one in around if one[0] <= min(last, len(ix.snap.lines(path))) < one[1]]  # a function that goes on behind them
+    begins, ends, node = min(around, key=lambda one: one[1] - one[0], default=(0, 0, None))
+    rows = _as_far(_numbered(ix, path, first, max(last, ends)), _room(of))  # to its end, where there is room: what decides can stand there
     if not rows:
         return f"{path} has {len(ix.snap.lines(path))} lines."
     end = first + len(rows) - 1
-    more = f'\n      … ask context("{path}:{end + 1}-{last}")' if end < min(last, len(ix.snap.lines(path))) else ""
-    return f"The lines at {path}:{first}-{end}\n" + "\n".join(rows) + more
+    whole = f", of {qual_of(node.id)}, lines {begins}-{ends} in all" if node is not None else ""
+    last = min(max(last, ends), len(ix.snap.lines(path)))
+    more = f'\n      … ask context("{path}:{end + 1}-{last}")' if end < last else ""
+    out = "\n".join([f"The lines at {path}:{first}-{end}{whole}", *rows]) + more
+    used, most = _used_on(ix, path, first, end), MOST_AROUND if of == 1 else MOST_AROUND // 3
+    return f"{out}\n\n{capped(used, 'WHERE WHAT THEY USE IS DEFINED, by the graph:', most=most)}" if used else out
+
+
+def _used_on(ix: Index, path: str, first: int, last: int) -> list[str]:
+    """What of the project these lines use that is defined elsewhere: by file, its name with the line that defines it and the first one here that uses it."""
+    at: dict[str, int] = {}
+    for node in ix.by_file.get(path, ()):
+        for link in ix.outgoing.get(node.id, ()) if span(node)[0] <= last and first <= span(node)[1] else ():
+            there = ix.nodes.get(link.target_id)
+            if str(link.type) not in USES or there is None or not there.start_line:
+                continue
+            if there.file_path == path and first <= there.start_line <= last:
+                continue
+            for line in (place[0] for place in places_of(link.metadata) if first <= place[0] <= last):
+                at[there.id] = min(line, at.get(there.id, line))
+    files: defaultdict[str, list[str]] = defaultdict(list)
+    for sid, line in sorted(at.items(), key=lambda row: (row[1], row[0])):
+        files[ix.nodes[sid].file_path].append(f"{qual_of(sid)} :{ix.nodes[sid].start_line} (line {line})")
+    return [f"  {name}  {', '.join(rows)}" for name, rows in files.items()]
 
 
 def _as_far(rows: list[str], tokens: int) -> list[str]:
-    """As many of the first *rows* as fit."""
-    used = 0
+    """As many of the first *rows* as fit; all of them, where the rest is short."""
+    used, fit = 0, 0
     for n, row in enumerate(rows):
         used += estimate_tokens(row + "\n")
-        if n and used > tokens:
-            return rows[:n]
+        fit = n if n and used > tokens and not fit else fit
+        if fit and used > tokens * 5 // 4:
+            return rows[:fit]
     return rows

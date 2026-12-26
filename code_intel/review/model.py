@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from code_intel.review.already_there import Candidate
     from code_intel.review.folder_tools import Head
 
 SCHEMA = "code-intel.review/1"
@@ -144,6 +145,7 @@ class Report:
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
     tree: Head | None = field(default=None, repr=False, compare=False)  # of changes that are not committed: the files as the model reads them
     change: str = field(default="", repr=False, compare=False)  # the diff that the model was asked about
+    repeated_code: list[Candidate] = field(default_factory=list, repr=False, compare=False)
 
     def ranked(self) -> list[Finding]:
         order = list(RULES)

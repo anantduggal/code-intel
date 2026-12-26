@@ -104,6 +104,7 @@ class Snapshot:
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
     copied: Path | None = None  # for WORKTREE: the repository, where the root is a copy, since the user hides changes from git
     hidden: frozenset[str] = frozenset()  # ... in these files
+    kept: bool = False  # for WORKTREE: the root is a copy that stays as long as it is asked, and what is edited meanwhile is not in it
     asked: RepoReads = field(default_factory=RepoReads, repr=False)  # the files besides its source that decided links
     languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
     refused: tuple[str, ...] = ()  # files that are not in it, for the disk cannot hold their names
@@ -128,6 +129,14 @@ class Snapshot:
     def home(self) -> Path:
         """The folder of a working tree itself."""
         return self.copied or self.root
+
+    @property
+    def where_git_looks(self) -> tuple[Path, str | None]:
+        """For ``git grep`` (:mod:`code_intel.review.word_search`): the folder and what to look through in it. The copy that a graph was built from
+        can be gone, the folder of the user stays; a kept copy is no repository."""
+        if self.repo is not None:
+            return self.repo, self.sha
+        return (self.root, None) if self.kept else (self.home, self.sha if self.sha == WORKTREE else None)
 
     def source(self, rel_path: str) -> bytes:
         """A file of this side as it is stored (nothing when it is absent or unreadable)."""

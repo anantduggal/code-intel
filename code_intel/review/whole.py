@@ -105,7 +105,7 @@ def split(repo: Path, head_sha: str, diff: str, size: int, opens_files: bool = F
     for file in files:
         if file.path in tools:
             continue
-        for text in _pieces(file.text, size):
+        for text in cut_file(file.text, size):
             if len(text) > size:  # one line is longer than all that a question holds
                 text = text[: size - 80] + "\n\\ this line goes on, and is not shown here to its end\n"
                 out.unread[file.path] = "a line of it is longer than a question holds: only its beginning was read"
@@ -138,7 +138,7 @@ def about(diff: str, paths: set[str], size: int) -> str:
         return diff
     out, held, missing = [], 0, []
     for file in sorted(patches(diff), key=lambda f: (f.path not in paths, len(f.text))):
-        for text in _pieces(file.text, size) if file.path in paths else [file.text]:
+        for text in cut_file(file.text, size) if file.path in paths else [file.text]:
             if held + len(text) <= size:
                 out.append(text)
                 held += len(text)
@@ -183,7 +183,7 @@ def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, ope
     return "\n".join(lines)
 
 
-def _pieces(text: str, size: int) -> list[str]:
+def cut_file(text: str, size: int) -> list[str]:
     """One file's diff in pieces of at most *size* characters, each with the file's head: whole hunks, and a hunk that is longer than
     a piece cut before a definition."""
     if len(text) <= size:

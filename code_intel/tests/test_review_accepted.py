@@ -1,4 +1,7 @@
-"""What the author names and accepts is left out after the search, and neither the search nor the check sees a word of it."""
+"""What the author names and accepts is left out after the search, and neither the search nor the check sees a word of it.
+
+The review by Codex with the graph reads the author's text with the change and takes out itself what is meant (test_review_on_purpose.py, test_review_around.py); its
+short one is in test_review_quick.py."""
 
 from __future__ import annotations
 
@@ -30,7 +33,6 @@ SAYS = (
 ACCEPTS = "An empty cart gives `None` from now on"
 ONCE = ["--draws", "1", "--checker", "none"]
 WAYS = {
-    "codex": ["--backend", "codex"],
     "codex with the graph": ["--backend", "codex", "--reach"],
     "claude": ["--backend", "claude", *ONCE],
     "claude, checked by codex": ["--backend", "claude", "--draws", "1", "--checker", "codex"],
@@ -97,7 +99,13 @@ def _of_the_author(question: str) -> bool:
     return question.startswith(accepted.QUESTION.splitlines()[0])
 
 
+def _way(more: tuple[str, ...]) -> tuple[str, ...]:
+    """By Claude without the graph, where a test names no other."""
+    return more if {"--backend", "--no-model", "--dump-units"} & {*more} else (*WAYS["claude without the graph"], *more)
+
+
 def _review(shop, *more: str, stdin: str | None = None, code: int = 0) -> str:
+    more = _way(more)
     shop.asked.clear()
     result = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", *more], input=stdin)
     assert result.exit_code == code, result.output
@@ -134,7 +142,7 @@ def test_what_is_left_out_is_told_with_its_place_and_the_author_s_words(shop):
     assert f"- HIGH `shop/cart.py:2` None | for an empty cart The author: “{ACCEPTS}”" in markdown
 
 
-@pytest.mark.parametrize("way", ["codex", "claude"])
+@pytest.mark.parametrize("way", ["codex with the graph", "claude"])
 def test_a_call_that_fails_leaves_every_issue_in_and_the_review_says_so(shop, way):
     shop.fails = True
     out = json.loads(_review(shop, *WAYS[way], "--description", shop.says, "--format", "json"))
@@ -261,6 +269,7 @@ def pull_request(shop):
 
 
 def _ran(shop, *more: str, change: str = "HEAD~1..HEAD") -> tuple[int, dict, str]:
+    more = _way(more)
     shop.asked.clear()
     result = CliRunner().invoke(cli, ["review", *change.split(), "--repo", str(shop.path), "--no-cache", "--format", "json", *more])
     return result.exit_code, json.loads(result.stdout), result.stderr
@@ -386,7 +395,7 @@ def test_a_review_that_does_not_need_the_answer_does_not_wait_for_it(shop, pull_
     shop.problems = []
     assert _ran(shop)[1]["issues"] == []
     monkeypatch.setattr(review_cli, "_answer", _raises(SystemExit(3)))
-    result = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache"])
+    result = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", *_way(())])
     assert result.exit_code == 3 and time.monotonic() - began < 50
     assert len(shop.gh_asked) == 2 and all(asked.poll() is not None for asked in shop.gh_asked)
 
