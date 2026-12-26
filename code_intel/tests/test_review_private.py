@@ -244,6 +244,12 @@ def test_no_model_reviews_when_its_tools_do_not_start(catcher, folder, monkeypat
     assert not catcher.bodies
 
 
+def _told_apart(scripted: str) -> bool:
+    """Whether a script has said that it got more than one answer. However codex says that it runs none, there is no number in it."""
+    count = re.search(r'"text": "(\d+)"', scripted)
+    return count is not None and count[1] != "1"
+
+
 @needs_codex
 def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp_path):
     """codex's patch tool answers in other words when a file is there, and when a line stands in it."""
@@ -261,7 +267,8 @@ def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp
     ]
     for call in (backend.codex_complete, backend.codex_review_complete(_head(folder))):
         scripted, *said = catcher.outputs(call, asks)
-        assert ('"text": "1"' in scripted or "unsupported" in scripted) and len(said) == len(patches) and len(set(said)) == 1
+        assert not _told_apart(scripted) and len(said) == len(patches) and len(set(said)) == 1
+    assert _told_apart('[{"text": "2"}]')  # seen when there
 
 
 @needs_codex
