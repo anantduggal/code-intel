@@ -185,6 +185,25 @@ def test_pr_json_and_local_base_head_without_an_event(shop, monkeypatch):
     assert {c["name"] for c in report["changed"]} == {"price_of", "legacy_discount"}
 
 
+@pytest.mark.parametrize("command", [("pr", "--head", "feature"), ("prepush", "--committed")], ids=["pr", "prepush"])
+def test_a_failed_check_is_not_an_empty_findings_section(shop, monkeypatch, command):
+    def broken_checks(*args, **kwargs):
+        raise RuntimeError("checks failed in fixture")
+
+    monkeypatch.setattr("code_intel.review.engine.review", broken_checks)
+    root, db = shop
+    args = [*command, "--base", "main", "--db", str(db), "--repo", str(root), "--json"]
+    result = CliRunner().invoke(cli, args, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert "findings" not in report
+    assert report["checks"]["error"] == "RuntimeError: checks failed in fixture"
+    assert {item["name"] for item in report["changed"]} == {"price_of", "legacy_discount"}
+    guarded = CliRunner().invoke(cli, [*args, "--fail-on", "error"], catch_exceptions=False)
+    assert guarded.exit_code == 1
+    assert "graph checks did not run: RuntimeError: checks failed in fixture" in guarded.stderr
+
+
 def test_prepush_compares_the_branch_with_main(shop):
     root, db = shop
     res = CliRunner().invoke(cli, ["prepush", "--db", str(db), "--repo", str(root), "--json"], catch_exceptions=False)
