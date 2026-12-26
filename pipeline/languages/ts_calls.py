@@ -305,7 +305,6 @@ class Module:
     required: set[str] = field(default_factory=set)  # the names in ``imports`` that a ``require`` gives
     own_require: bool = False  # its ``require`` is a declaration of the file, not the module loader
     decls: dict[str, str] = field(default_factory=dict)  # top-level name -> graph node id
-    type_decls: dict[str, str] = field(default_factory=dict)  # where the name is one of a type, ``interface X`` beside ``const X``, the id of that
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     class_infos: dict[int, ClassInfo | None] = field(default_factory=dict)  # byte where a class begins -> what ``class_info`` made of it
     variables: dict[str, tuple[Any, Any]] = field(default_factory=dict)  # top-level name -> (annotation, value)
@@ -462,8 +461,6 @@ class TsCallTracer:
                 m.component = n.id
             elif n.kind in _DECL_RANK:
                 r = _DECL_RANK[n.kind]
-                if n.kind in _ONLY_TYPES:
-                    m.type_decls.setdefault(n.name, n.id)
                 if n.name not in ranked or r < ranked[n.name][0]:
                     ranked[n.name] = (r, n.id)
         for _number, cls, shared, member in sorted(numbered):  # a stored graph can have ``size#2`` before ``size``
@@ -780,6 +777,10 @@ class TsCallTracer:
                 info.entries = member  # it has any name; of what type is not read, for there can be two
         return objects
 
+    def type_beside(self, own: str | None) -> str | None:
+        """Whose the members and the bases of a type are: its own where the name is that of a constant too, see ``type_of``."""
+        return self.type_of.get(own, own) if own is not None else None
+
     def _symbols_of(self, m: Module, decl: Any, name: str) -> tuple[str | None, dict[str, str]]:
         """The symbol that the graph has of a class, and those of its methods."""
         if decl.type == "class":
@@ -787,7 +788,7 @@ class TsCallTracer:
             return node_id, m.methods.get(node_id[len(m.path) + 1 :].rsplit(":", 1)[0], {}) if node_id is not None else {}
         around, own = decl.parent, m.decls.get(name)
         if decl.type in ("interface_declaration", "type_alias_declaration"):
-            own = m.type_decls.get(name, own)
+            own = self.type_beside(own)
         if around.type == "export_statement":
             around = around.parent
             if around != m.tree.root_node:  # in a namespace: the methods of that name are those of the file's own class
@@ -2409,7 +2410,7 @@ class TsCallTracer:
             if m is None:
                 continue
             for info in (side for c in m.classes.values() for side in (c, c.itself) if side is not None):
-                owner_id = m.type_decls.get(info.name, m.decls.get(info.name)) if info.shape else info.node_id
+                owner_id = self.type_beside(m.decls.get(info.name)) if info.shape else info.node_id
                 owner = self.graph.get_node(owner_id) if owner_id and info.typed else None
                 if owner is None:
                     continue
@@ -3715,7 +3716,8 @@ class _Walker:
         for name, body in self.m.types.items():
             if body is not None and body.parent.type == "interface_declaration":
                 # ``interface Add extends Node`` beside ``const Add = freeze({ ... })`` is one name: who uses the constant depends on Node, too
-                for node_id in dict.fromkeys((self.m.type_decls.get(name), self.m.decls.get(name))):
+                own = self.m.decls.get(name)
+                for node_id in dict.fromkeys((own, self.tr.type_beside(own))):
                     self.link_bases(body.parent, None, node_id)
         for child in self.m.tree.root_node.children:
             if child.type not in ("ERROR", "import_statement"):
@@ -3761,9 +3763,8 @@ class _Walker:
                     held = self.tr.held_by(b) if b is not None else None
                     c = held[1].classes.get(held[2]) if held is not None else None
                     target = held[1].decls.get(held[2]) if held is not None else None
-                    if held is not None and target in self.tr.constants:  # a head names a type, or a class that the constant holds
-                        target = held[1].type_decls.get(held[2], target)
-                    is_open = target is None or target in self.tr.constants
+                    target = self.tr.type_beside(target)  # a head names a type, or a class that the constant holds
+                    is_open = target is None or target in self.tr.only_names
                     if c is None and is_open and kind == EdgeType.EXTENDS and (c := self.class_value(name)) is not None:
                         target = c.node_id  # ``extends walks(Animal)``, and a constant that holds a class
                 used = self.tr.graph.get_node(target) if target not in (None, node_id) else None

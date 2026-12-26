@@ -15,7 +15,7 @@ from code_intel.cli_graph.resolve import resolve as by_graph
 from code_intel.db import GraphStore
 from code_intel.mcp.resolve import resolve_symbol
 from code_intel.mcp.serving import ServingGraph
-from code_intel.mcp.tools.impact import _batch_bfs
+from code_intel.mcp.tools.impact import _batch_bfs, who_reaches
 from code_intel.pr.report import build_report
 from code_intel.tests.graph_fixture import build_graph, write_repo
 from code_intel.tests.review_fixture import git
@@ -70,6 +70,17 @@ def test_a_constant_takes_nothing_from_a_type_of_its_name(tmp_path: Path, kind: 
     assert {(*user, one) for user in users for one in (named, "Constant")} <= to
 
 
+def test_a_constant_exported_where_it_is_made_keeps_its_links(tmp_path: Path) -> None:
+    """It was a symbol before. Who changes the type is told the whole file that imports the name: ``calls`` has no link to the type itself."""
+    shop = "import { make } from 'pkg'\n\nexport interface Shop {\n  open(x: number): any\n  (x: number): any\n}\nexport const Shop: Shop = make(1)\n"
+    use = "import { Shop } from './shop'\n\nexport function opens() {\n  return Shop.open(1)\n}\nexport function calls() {\n  return Shop(1)\n}\n"
+    build_graph(tmp_path, {"src/shop.ts": shop, "src/use.ts": use})
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        rows, _ = who_reaches("src/shop.ts:Shop:Interface", adapter)
+    assert "src/use.ts:use.ts:File" in {row["id"] for row in rows}
+
+
 def test_who_uses_a_name_is_told_once_and_as_near_as_without_it(tmp_path: Path) -> None:
     """``diff-impact`` and ``pr`` go three steps: the test on the last one is named, and nobody has two rows."""
     plugin = "import wrap from 'fastify-plugin'\n\nfunction connect(app: any) {\n  return app.db(1)\n}\n\nconst plugin: any = wrap(async (app: any) => {\n  await connect(app)\n})\n\nexport default plugin\n"
@@ -112,6 +123,26 @@ def test_who_is_linked_to_the_name_alone_is_found_by_way_of_it(tmp_path: Path, b
             told = {row["name"]: row["depth"] for rows in _batch_bfs(store, start).values() for row in rows}
             assert told == {"Head": 1, "page": page, "index.ts": 2}
         assert dependents(adapter, {start}, 3)["src/page.ts:page:Function"][0] == page
+
+
+def test_a_file_that_runs_something_itself_is_found_by_that_and_not_by_its_import(tmp_path: Path) -> None:
+    """``app.js`` imports the constant and calls ``far``: the import is nearer, and says nothing of what the file does."""
+    app = "import { shop } from './lib'\n\nfunction go() { return shop(1) }\nfunction far() { return go() }\nfar()\n"
+    lib = "import { wrap } from 'pkg'\n\nfunction inner(x) { return x }\nconst shop = wrap(inner)\n\nexport { shop }\n"
+    build_graph(tmp_path, {"src/lib.js": lib, "src/app.js": app})
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        for store in (adapter, ServingGraph(adapter)):
+            rows = {row["name"]: (row["depth"], row["via"]) for row in who_reaches("src/lib.js:inner:Function", store)[0]}
+            assert rows["app.js"] == (3, "CALLS") and rows["far"][0] == 2
+
+
+def test_module_exports_makes_no_symbol_of_a_constant(tmp_path: Path) -> None:
+    """Who requires the file calls it ``User``, and has no link to ``UserModel``: with a symbol the answer was that nobody uses it."""
+    model = "const mongoose = require('mongoose')\nconst UserModel = mongoose.model('User')\nmodule.exports = UserModel\n"
+    use = "const User = require('./user')\nfunction list() { return User.find({}) }\nmodule.exports = { list }\n"
+    found = build_graph(tmp_path, {"src/user.js": model, "src/use.js": use})
+    assert [n.id for n in found.iter_nodes() if n.name == "UserModel"] == []
 
 
 def test_a_constant_that_is_given_out_where_it_is_made_keeps_its_users(tmp_path: Path) -> None:

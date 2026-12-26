@@ -89,7 +89,8 @@ _INDEXES = (
 #: Every link ``r`` with the symbols at its two ends: ``a`` where it starts, ``b`` where it leads. For ``FROM``.
 LINKS = "Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target"
 #: Whether ``a`` is a constant that is only a name. The key with its colon: the value of a constant is stored beside it, and can be the same word.
-ONLY_A_NAME = f"a.kind = '{NodeKind.CONSTANT}' AND instr(a.metadata, '\"{IS_A_NAME}\": ') > 0"
+#: The kind is asked first, in a CASE: with an AND the database reads the metadata of every symbol, the last column behind its whole source.
+ONLY_A_NAME = f"CASE WHEN a.kind = '{NodeKind.CONSTANT}' THEN instr(a.metadata, '\"{IS_A_NAME}\": ') > 0 ELSE 0 END"
 
 _INSERT_NODE = f"INSERT INTO CodeNode VALUES ({', '.join('?' * (len(_COLUMNS) + 1))})"
 _UPDATE_NODE = f"UPDATE CodeNode SET {', '.join(f'{name} = ?' for name in _COLUMNS)} WHERE num = ?"

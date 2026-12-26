@@ -157,7 +157,7 @@ def _match(adapter: GraphStore, where: str, params: dict[str, Any]) -> list[tupl
         f"SELECT {ONLY_A_NAME}, {_NODE_COLUMNS} FROM CodeNode a WHERE ({where}) AND kind {among('kinds')}",
         {**params, "kinds": list(SYMBOL_KINDS)},
     )
-    return [row for is_a_name, *row in rows if not is_a_name] or [row for _, *row in rows]
+    return [row[1:] for row in rows if not row[0]] or [row[1:] for row in rows]
 
 
 def resolve(adapter: GraphStore, query: str) -> Resolution:

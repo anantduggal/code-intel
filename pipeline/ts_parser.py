@@ -388,8 +388,10 @@ def _extract_ts_symbols(
     file_node_id = f"{file_path}:{file_name}:File"
     found = found or found_in(tree)
     named = _exported_by_name(tree.root_node)
-    defaults = {_node_text(one) for one in map(_default_of, tree.root_node.children) if one is not None and one.type == "identifier"}
+    defaults = _default_names(tree.root_node.children)
     called = {_node_text(name) for name in found.get("called", ())}
+    # ``module.exports = User`` makes no symbol of a constant: who requires the file under another name has no link to it.
+    exported_later = named | _default_names(_export_statements(tree.root_node))
 
     for child in tree.root_node.children:
         if child.type == "ERROR":
@@ -455,7 +457,7 @@ def _extract_ts_symbols(
             if not is_const:
                 continue
             lexical_nodes, lexical_edges = _handle_lexical_declaration(
-                actual, source, file_path, file_node_id, meta_base, named | defaults, called
+                actual, source, file_path, file_node_id, meta_base, exported_later, called
             )
             nodes.extend(lexical_nodes)
             edges.extend(lexical_edges)
@@ -470,9 +472,18 @@ def _extract_ts_symbols(
     return nodes, edges
 
 
+def _default_names(statements: Iterable[Any]) -> set[str]:
+    return {_node_text(one) for one in map(_default_of, statements) if one is not None and one.type == "identifier"}
+
+
+def _export_statements(root: Any) -> list[Any]:
+    """Those that give out what is in the file, and not what is in another one."""
+    return [child for child in root.children if child.type == "export_statement" and child.child_by_field_name("source") is None]
+
+
 def _exported_by_name(root: Any) -> set[str]:
     """The names of the file in its lines ``export { quote, total as sum }``; what one gives as the default is told by `_default_of`."""
-    lines = (child for child in root.children if child.type == "export_statement" and child.child_by_field_name("source") is None)
+    lines = _export_statements(root)
     clauses = (clause for line in lines for clause in line.named_children if clause.type == "export_clause")
     specs = (spec for clause in clauses for spec in clause.named_children if spec.type == "export_specifier")
     return {_node_text(s.child_by_field_name("name")) for s in specs if (a := s.child_by_field_name("alias")) is None or a.text != b"default"}

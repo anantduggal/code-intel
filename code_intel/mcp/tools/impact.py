@@ -914,22 +914,24 @@ def _traverse(
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
     needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest.
     ``last``: links of files that say nothing of what the code of the file does. Where no other link leads to the file, it has a row of those that
-    are True, which is ``apart``. Who is found already gets no nearer and no surer by way of a constant that is only a name (``IS_A_NAME``)."""
+    are True, which is ``apart``. Who is found already gets no nearer and no surer by way of a constant that is only a name (``IS_A_NAME``), and a file that
+    imports the constant is found by that import where no other link leads to it."""
     uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
     found: dict[str, dict[str, Any]] = {}
     confidence: dict[str, float] = dict.fromkeys(seeds, 1.0)
-    waiting: dict[int, list[Dependent]] = {}  # depth -> the links in ``last``
+    waiting: dict[int, list[Dependent]] = {}  # depth -> the links in ``last``, and the imports of a constant that is only a name
     only_names: set[str] = set()
 
-    def step(callers: Iterable[Dependent], depth: int, last: Mapping[Link, bool] = last or {}) -> set[str]:
+    def step(callers: Iterable[Dependent], depth: int, last: Mapping[Link, bool] = last or {}, is_last: bool = False) -> set[str]:
         """Takes these links in, and gives who is to be asked next."""
         surest: dict[str, tuple[float, Dependent]] = {}  # caller -> its surest path of this step, and the last edge of it
         for caller in sorted(callers, key=_edge_order):
-            if caller["target_id"] in only_names and caller["id"] in confidence:
+            if (by_name := caller["target_id"] in only_names) and caller["id"] in confidence:
                 continue
-            if (apart := last.get(link_of(caller))) is not None:
-                if apart:
+            waits = last.get(link_of(caller), True if by_name and caller["via"] == EdgeType.IMPORTS and not is_last else None)
+            if waits is not None:
+                if waits:
                     waiting.setdefault(depth, []).append(caller)
                 continue
             sure = confidence[caller["target_id"]] * caller["confidence"]
@@ -969,8 +971,8 @@ def _traverse(
     if waiting:
         used = {*found}
         for depth, links in waiting.items():
-            step((link for link in links if link["id"] not in used), depth, {})
-        for file in found.keys() - used:
+            step((link for link in links if link["id"] not in used), depth, {}, is_last=True)
+        for file in found.keys() - used if last else ():
             found[file]["apart"] = True
     return _label(found.values(), uses, linked)
 

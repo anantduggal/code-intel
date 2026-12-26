@@ -161,7 +161,8 @@ def _exported(tracer: TsCallTracer, paths: list[str]) -> set[str]:
                 todo.append((binding[1], False))
             elif binding is not None and binding[0] == "local":
                 for _, module, name in {binding, tracer.held_by(binding)}:  # ``export const add = insert``
-                    given.update(node_id for node_id in (module.decls.get(name), module.type_decls.get(name)) if node_id is not None)
+                    own = module.decls.get(name)
+                    given.update(node_id for node_id in (own, tracer.type_beside(own)) if node_id is not None)
     return given
 
 

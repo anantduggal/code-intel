@@ -1,4 +1,4 @@
 In TypeScript and JavaScript, a constant that an `export` statement of its file names is a symbol, and so is one that a call or a member of something made
 (`cva(..)`, `Primitive.Root`), where the file calls it, makes something with `new` or uses it as a tag. Calls of it are linked. Who uses it is linked to what
-its value is made with, too, as before it was a symbol, and who calls or shows it to a type of its name in that file. A class or interface whose head names a
-constant is linked to the type of that name, or to the class that the constant holds.
+its value is made with, too, as before it was a symbol, and who calls or shows it to a type of its name in that file. A class or interface whose head names
+such a constant is linked to the type of that name, or to the class that the constant holds.
