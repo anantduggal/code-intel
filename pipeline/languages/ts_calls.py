@@ -388,7 +388,7 @@ class TsCallTracer:
         self._added: dict[tuple, list[Any]] = {}  # (path, scope, name of a list) -> the types of what is put into it
         self._filled: dict[tuple, tuple[Any, Any]] = {}  # the same key -> the type of the list alone, and with what is put into it
         self._class_nodes: dict[str, dict[str, Any]] = {}  # path -> node id -> the class, or its place inside a function
-        self._function_types: dict[tuple, list[tuple[Module, Any]]] = {}
+        self._function_types: dict[tuple, list[tuple[Module, Node | None]]] = {}
         self._shapes: dict[tuple[Any, ...], ClassInfo] = {}
         self._with_defaults: dict[ClassInfo, ClassInfo] = {}
         self.constants = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT}
@@ -1346,11 +1346,11 @@ class TsCallTracer:
         written = function.child_by_field_name("return_type")
         return self.ty_from_annotation(m, written) if written is not None or function.child_by_field_name("body") is None else self.inferred(m, function)
 
-    def functions_of(self, types: list[tuple[Module, Any]], depth: int = 0) -> list[tuple[Module, Any]]:
+    def functions_of(self, types: list[tuple[Module, Any]], depth: int = 0) -> list[tuple[Module, Node | None]]:
         """Every function type the given types can be: through aliases, unions, intersections, interfaces with call
         signatures and the constraint of a signature's own type parameter. ``(module, None)`` stands for a type that may
         be a function and cannot be read here, so whoever asks for agreement gets none."""
-        found: list[tuple[Module, Any]] = []
+        found: list[tuple[Module, Node | None]] = []
         for m, ann in types:
             if ann is None or depth > _MAX_CHAIN:
                 found.append((m, None))
@@ -1362,7 +1362,7 @@ class TsCallTracer:
             found += self._function_types[key]
         return found
 
-    def _functions_of(self, m: Module, ann: Any, depth: int) -> list[tuple[Module, Any]]:
+    def _functions_of(self, m: Module, ann: Any, depth: int) -> list[tuple[Module, Node | None]]:
         t = ann.type
         if t in ("function_type", "function_signature") or t in _METHOD_SIGNATURES:
             return [(m, ann)]
@@ -1458,7 +1458,7 @@ class TsCallTracer:
             node = node.parent
         return False
 
-    def functions_named(self, b: tuple | None, depth: int = 0) -> list[tuple[Module, Any]]:
+    def functions_named(self, b: tuple | None, depth: int = 0) -> list[tuple[Module, Node | None]]:
         """The declarations of a module-level function, or of what a variable holds."""
         if b is None or b[0] != "local" or depth > 8:
             return []
@@ -1924,7 +1924,7 @@ class TsCallTracer:
         return None
 
     def returned(
-        self, functions: list[tuple[Module, Any]], args: list[Any], on: _On | None = None, read: _InCall | None = None
+        self, functions: list[tuple[Module, Node | None]], args: list[Any], on: _On | None = None, read: _InCall | None = None
     ) -> Any:
         """What a call with these arguments returns: the type all overloads that can take them agree on. They are tried in the
         order in which they are written, and the first that surely takes the arguments is the last to be looked at. *on*: for a method,
@@ -2312,7 +2312,7 @@ class TsCallTracer:
         decl = self._decl_node(m, name)
         return self.inferred(m, decl) if decl is not None else None
 
-    def set_to(self, m: Module, name: str, held: Held) -> list[tuple[Module, Any]]:
+    def set_to(self, m: Module, name: str, held: Held) -> list[tuple[Module, Node | None]]:
         """The functions that a name of a file can stand for by one of its values: ``open = () => new Box()``, ``open = other``."""
         if held.how == "nothing":
             return []
@@ -4320,7 +4320,7 @@ class _Walker:
     def parameter_scope(self, node: Any) -> dict[str, Any]:
         """The names a function binds, with the types of its parameters: written, given by the call around it, or expected of it."""
         scope: dict[str, Any] = {}
-        expected: list[tuple[Module, Any]] | None = None
+        expected: list[tuple[Module, Node | None]] | None = None
         hinted = self.pending.get((node.start_byte, node.end_byte), [])
         for i, p in enumerate(_parameters(node)):
             names: set[str] = set()
@@ -4626,24 +4626,24 @@ class _Walker:
     def callee(self, call: Any) -> Any:
         return _called(call) if self.m.prefixed else call.child_by_field_name("function")
 
-    def callee_functions(self, call: Any) -> list[tuple[Module, Any]]:
+    def callee_functions(self, call: Any) -> list[tuple[Module, Node | None]]:
         """The declarations of what a call or ``new`` calls: overloads when there are any, else the function itself."""
         if call.type == "new_expression":
             c = self.class_value(_unwrap(call.child_by_field_name("constructor")))
             return _overloads(c.module, c.functions.get("constructor", [])) if c is not None else []
         return self.functions_behind(_unwrap(self.callee(call)))
 
-    def functions_behind(self, fn: Any) -> list[tuple[Module, Any]]:
+    def functions_behind(self, fn: Any) -> list[tuple[Module, Node | None]]:
         """The declarations of the function that an expression stands for: the callee of a call, or the name of a tag."""
         if fn is None:
             return []
         return self.functions_at_name(fn)
 
-    def given_functions(self, value: Any) -> list[tuple[Module, Any]]:
+    def given_functions(self, value: Any) -> list[tuple[Module, Node | None]]:
         """The declarations of the function that an argument is, by what is written there or by its name."""
         return [(self.m, value)] if value.type in _FUNCTIONS else self.standing_at(value, lambda: self.functions_at_name(value))
 
-    def functions_at_name(self, fn: Any) -> list[tuple[Module, Any]]:
+    def functions_at_name(self, fn: Any) -> list[tuple[Module, Node | None]]:
         """The declarations of the function that ``f`` or ``a.f`` names."""
         if fn.type == "identifier":
             local = self.here(fn)
