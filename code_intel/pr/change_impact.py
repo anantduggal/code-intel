@@ -100,7 +100,8 @@ def change_of(adapter: Any, root: Path, diff: Diff) -> Change:
     made = changed_constructors(adapter, root, diff, with_fields) if with_fields else None
     bases = Bases(adapter, root, diff, touched.removed)
     lost = lost_by_bases(bases, symbols)
-    removed = removed_impact(adapter, str(root), diff, touched.removed, lost)
+    go = touched.go
+    removed = removed_impact(adapter, str(root), diff, touched.removed, lost, (lambda: go.sides) if go is not None else None)
     judge = Judge(adapter, {t.node.id: t for t in symbols}, root, diff, bases, touched.sides, touched.go)
     # The graph has no link from who takes the type of a constant (``typeof LIMIT`` in TypeScript): who is known to read one is not all.
     of_file = [f for f in fields if not f["class"]]

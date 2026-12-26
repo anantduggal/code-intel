@@ -13,6 +13,7 @@ from code_intel.models import Node
 from code_intel.pr.bases import NOTHING_LOST, Lost
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.checks import qual_of
+from code_intel.review.go_uses import ReadOfGo
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Use, Verdict, passed_on_uses, removed_uses, runs_unnamed
 
@@ -29,17 +30,19 @@ class RemovedImpact:
     nodes: dict[str, Node] = field(default_factory=dict)
 
 
-def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node], lost: Lost = NOTHING_LOST) -> RemovedImpact:
+def removed_impact(
+    adapter: Any, repo: str, diff: Diff, removed: list[Node], lost: Lost = NOTHING_LOST, go: ReadOfGo | None = None
+) -> RemovedImpact:
     """The *removed* definitions that the graph no longer has anywhere or that something still uses, most used first:
     ``referenced_by`` is where the code breaks, ``unclear`` where the code does not settle it, ``rebound`` where another
     definition of the name (a base class's, a builtin) answers now. With them the names that a file only passed on, by an import, and that
     somebody still takes from there. *lost*: what a class had from a base that is none of it any more, each as a member of that class: told only
-    where something uses it.
+    where something uses it. *go*: what is read of Go for the same diff.
     """
-    passed = passed_on_uses(adapter, Path(repo), diff, removed)
+    passed = passed_on_uses(adapter, Path(repo), diff, removed, go)
     if not removed and not passed and not lost.nodes:
         return RemovedImpact([], {}, {}, {})
-    uses = removed_uses(adapter, Path(repo), diff, [*removed, *lost.nodes]) | {n.id: found for n, found in passed}
+    uses = removed_uses(adapter, Path(repo), diff, [*removed, *lost.nodes], go) | {n.id: found for n, found in passed}
     gone = _defined_nowhere(adapter, sorted({n.name for n in removed}))
     removed = [*removed, *(n for n, _ in passed), *lost.nodes]
     listed = []

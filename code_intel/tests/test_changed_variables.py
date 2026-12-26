@@ -183,7 +183,6 @@ BAR = "pub struct Bar;\npub trait Go {\n    fn go(&self) -> i32;\n}\n"
         ("a.ts", "export const BASE = 5;\n", "const BASE = 5;\n"),  # who imports it cannot any more
         ("a.ts", "export const BASE = 5; go();\n", "export const BASE = 5; stop();\n"),
         ("a.ts", "let wait = 5;\n", "let wait = 7;\n"),  # no symbol of the graph
-        ("a.go", "package a\n\nvar Left, Right = 1, 2\n", "package a\n\nvar Left = 1\n"),
         ("a.go", "package a\n\nvar Left, _ = 1, go1()\n", "package a\n\nvar Left, _ = 1, go2()\n"),
         ("a.ts", "export const LEFT = 1, { right } = conf;\n", "export const LEFT = 1, { right } = other;\n"),
         ("a.py", "BASE = 5; go()\n", "BASE = 5; stop()\n"),

@@ -138,6 +138,11 @@ def _new_form(old: str) -> str:
     return " || ".join(" && ".join(map(term, either.split(","))) for either in old.split()) or "ignore"
 
 
+def is_read(path: str) -> bool:
+    """Whether Go reads a file with the others of its folder: names that begin with "." or "_" are ignored (`go help packages`)."""
+    return path.endswith(".go") and not path.rpartition("/")[2].startswith((".", "_"))
+
+
 def build_condition(path: str, head: str, cgo: bool = False) -> str:
     """When Go compiles a file, by its name and what `head_of` says of it, as one build constraint; empty for always."""
     conditions = [*_constraints(head), *(["cgo"] if cgo else [])]
