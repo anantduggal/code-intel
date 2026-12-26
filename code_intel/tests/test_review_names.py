@@ -79,7 +79,9 @@ def test_a_file_that_does_not_define_the_name_is_told_with_the_file_that_does(ix
 
 def test_the_lines_of_a_file_are_read_before_a_name(ix):
     assert code_of.context(ix, "shop/cart.py:6-7") == "The lines at shop/cart.py:6-7\n    6 | def tax(price):\n    7 |     return price"
-    assert code_of.context(ix, "order.py:1") == "The lines at shop/order.py:1-1\n    1 | def total(order):"
+    assert code_of.context(ix, "order.py:1") == (
+        "The lines at shop/order.py:1-2, of total, lines 1-2 in all\n    1 | def total(order):\n    2 |     return order"
+    )
 
 
 def test_no_name_is_said_to_stand_nowhere_that_a_search_finds(ix):

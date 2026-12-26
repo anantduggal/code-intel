@@ -142,6 +142,8 @@ def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
         ("type Conn interface{ Read(b []byte) (int, error); Close() error }\nfunc f(c *net.TCPConn) Conn { return c }", {}),
         ("type Box[T any] interface{ Get() T }\ntype held struct{}\nfunc (held) Get() string { return \"\" }\nfunc f() Box[string] { return held{} }", {}),
         ("func f[T Store](t T) Store { return t }", {}),
+        ("type Maker[T any] interface{ Make(t T) *T }\ntype List[T any, M Maker[T]] struct{ made M }\ntype ints struct{}\nfunc (ints) Make(n int) *int { return &n }\ntype Some = List[int, ints]", {}),
+        ("type Maker[T any] interface{ Make(t T) *T }\ntype List[T any, M Maker[T]] struct{ made M }\ntype ints struct{}\nfunc (ints) Make(n int) *int { return &n }\ntype Some = List[string, ints]", {"Maker.Make": "ints"}),
         ("type mine struct{}\nfunc (mine) node() {}\nfunc f() box.Node { return mine{} }", {"Node.node": "mine"}),
         ("type own struct{ box.Node; node int }\nfunc f() box.Node { return own{} }", {}),
         ("type own struct{ *in }\ntype in struct{ box.Node }\nfunc (own) node(n int) {}\nfunc f() box.Node { return own{} }", {}),
@@ -157,7 +159,8 @@ def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
     ids=[
         "none of that name", "another signature", "several on one line", "at the top of a file", "the interface is in it", "by a type in it",
         "a type of another module is in it", "a type of another module", "a type that no file declares", "the standard library has it",
-        "it has it with another signature", "it does not have it", "by a type without export", "with a type argument", "a type parameter",
+        "it has it with another signature", "it does not have it", "by a type without export", "with a type argument", "a type parameter", "a constraint with another argument in it",
+        "one that does not hold for it",
         "a method without export of another package", "a field of that name before it", "a method of that name before it", "a field of that name alone",
         "a type of that package hides it further in", "in one package its own method hides it", "in one package a field hides it", "and that of the interface itself",
         "a method hides it one deeper", "the nearer one counts", "two at one depth are none",

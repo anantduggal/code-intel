@@ -21,7 +21,8 @@ builds whole, once. A CI job that carries `.code-intel/` from run to run carries
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 
 By default a model reviews the change: a Claude model over those facts, and code-intel checks every issue it raises, or,
-where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI. `main...HEAD` is
+where you are logged in to Codex, a Codex model that gets the change and, from the graph, the places that it can break
+([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI. `main...HEAD` is
 what the PR shows; `A..B`, `A` (against the working tree) and no range at all work, too:
 
 ```
@@ -50,8 +51,8 @@ with each default branch that this branch has another number of commits against,
 `--base` that takes it. Where git knows no such branch, that line says so, and the uncommitted work alone is reviewed.
 
 **`code-intel review --pr 123` reviews a pull request on GitHub**, yours or somebody else's, as it was last pushed. It is
-read through the `gh` CLI. What its title and text name and accept is left out and still counts for `--fail-on`
-([below](#the-model-review-the-default)), and a review with the graph also checks them against the change. Commits that
+read through the `gh` CLI. A review by Claude, or with an option that needs the graph's facts, leaves out what its title and text
+name and accept, which still counts for `--fail-on` ([below](#the-model-review-the-default)), and checks them against the change. Commits that
 your clone does not hold are fetched from the remote it belongs to; your branch, your files and what is not committed stay
 as they are and are not part of the review.
 
@@ -68,9 +69,12 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 
 ## The model review (the default)
 
-**What you did on purpose.** An issue that the title and text of your pull request name and accept is left out. If the branch has an open
-pull request, the review reads them by itself, from the event of the GitHub run or through `gh` where you are logged in, and says so. It
-does that where the pull request's last commit is part of what is reviewed, as it is with plain `code-intel review` on the branch: there is
+**What you did on purpose.** If the branch has an open pull request, the review reads its title and text by itself, from the event of the GitHub run or
+through `gh` where you are logged in, and says so. The review by Codex with the graph reads them as a reviewer does, with the change. What this text, or a
+comment that the change adds, says you did on purpose is not told ([Choosing the model](#choosing-the-model) has the rule).
+
+Every other review (by Claude, `--quick`, of a change without code, Codex with an option such as `--reach` or `--draws 2` or with `CODE_INTEL_CODEX_EXEC`, and Codex where the graph cannot be asked) leaves out an issue that the title and
+text of your pull request name and accept. The text is read by itself where the pull request's last commit is part of what is reviewed, as it is with plain `code-intel review` on the branch: there is
 nothing to type. A review of your open edits alone (`code-intel review HEAD`) does not ask: they are not in the pull request yet.
 `--no-description` leaves the text alone. You can also give the text, from a file or, with `-`, from standard input:
 
@@ -78,7 +82,7 @@ nothing to type. A review of your open edits alone (`code-intel review HEAD`) do
 code-intel review --description pr.md
 ```
 
-The search never sees the text, so it finds the same with and without it (only a prompt of your own shows it, if it has `{description}` in
+In these reviews the search never sees the text, so it finds the same with and without it (only a prompt of your own shows it, if it has `{description}` in
 it). Once the search is done, the model that reviewed gets the list of issues and the text, and is asked for each issue: do the author's
 words name this very consequence, and accept it? "An empty cart gives `None` from now on, which the shop wants" does. "`total` is easier
 to read now" does not, and neither does "all of this is on purpose". A yes counts only with words that stand in the text. What is left out
@@ -88,10 +92,11 @@ description.
 
 `--fail-on blocker`, `major` or `minor` does not count what is left out for a text that you gave with `--description`. What is left out
 for a text that the review found by itself still counts, and a line says so: else whoever opens a pull request could also open the gate it
-has to pass. `error` and `warning` go by the findings of the checks, which no text takes away.
+has to pass. In the review by Codex with the graph the same holds for what the change says itself, in a comment or in the docs, whatever text you
+give. `error` and `warning` go by the findings of the checks, which no text takes away.
 
-With no flag, a model reviews the change. Where you are logged in to Codex it is a Codex model, which reads the files
-itself and is asked once ([`--backend codex`](#choosing-the-model)). Otherwise it is a Claude model: code-intel gives it the
+With no flag, a model reviews the change. Where you are logged in to Codex it is a Codex model, which is asked
+twice, the second time with the code graph in the question ([`--backend codex`](#choosing-the-model)). Otherwise it is a Claude model: code-intel gives it the
 evidence and checks what it says, as the steps below describe. Before anything is sent, a line on stderr says which models
 get the change and at which company, the ones that check the issues too. For Claude, ISSUES come first, then NOTES and a SUMMARY:
 
@@ -218,17 +223,63 @@ issues only.
   change's head. It works in an export of that commit, with read-only tools (Read, Grep, Glob) and up to 40 turns.
   It is slower and costs more. It is meant for following callers and callees the prompt does not show.
 - `--backend codex` sends the review to the `codex` CLI (`codex exec`). It has no shell: it runs no command and opens
-  no file by itself. It reads the change's head from git, with three read-only tools of code-intel's own: `search`, `read`
-  and `files`. No copy of the project is written, so a large one does not wait for it. The tools see what git holds in that
+  no file by itself. What it reads beside the question comes from read-only tools of code-intel's own: with the graph `context`,
+  `callers`, `search` and `impact`, without it `search`, `read` and `files`. No copy of the project is written, so a large one does not wait for it. The tools see what git holds in that
   commit and nothing else: a link only where it leads to another file there, a file in Git LFS as its pointer. Of changes
-  that are not committed they see the files as they stand, new ones too, none that git ignores; nothing is written into your
-  repository. When the tools do not start, no model is asked and the review ends with the reason. Each call runs in a new home folder, as the check above, so it has your
+  that are not committed they see the files as they stand, new ones too, none that git ignores; nothing but the kept graphs (`.code-intel`, which git leaves out) is written into your
+  repository. When the tools do not start, a review without the graph asks no model and ends with the reason; with it the first step, which needs no tools, stands. Each call runs in a new home folder, as the check above, so it has your
   login and the model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. It starts in
   an empty folder, so the reviewed repository's own rules and skills do not steer it either. Web search, apps, plugins,
   the browser, computer use, image generation, hooks, memories, project docs, the saved session and analytics are all
-  off. Like the check, it needs codex 0.147 or newer. It is one model, asked once.
+  off. Like the check, it needs codex 0.147 or newer. It is one model.
 
-  Codex opens the files itself, so it gets the question without code-intel's facts, and no graph is built. It walks the
+  It reads your change in two steps, and code-intel makes one list of both:
+
+  1. **The pull request alone.** The model gets what the author writes, the diff, and the changed files whole; nothing of code-intel is in this
+     question. It is asked at once, while the graph is built. What it finds is in the review also when the graph cannot be built; the second step can leave a point out only by a line of the project that disproves it.
+  2. **The code around it.** A second question has the change, what the graph knows of it, the code of the places nearest to it, and the points of the
+     first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at
+     most eight rounds. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
+     worse. Such an issue names the line that goes wrong and the way that leads there. An old problem that your change makes worse is one of this review;
+     any other that it comes across is listed apart.
+
+  The second step also names, for a point of the first one, the lines outside of your change that bring its harm about or show it. And it can drop a point
+  that does not hold, by a line of code that shows it. code-intel checks that such a line is there, and that it is no test's; without one the point stays.
+  What was dropped stands in the notes, with that line. Where several points of the first step are one defect that one correction at one line cures, they are one issue,
+  with the words of each. The second step says so, and names that line; it is not guessed from the place.
+
+  What you did on purpose is not told. When all points are found and graded, the model is asked once more: which of them does your pull request say
+  itself, and in which words? That can be its description, or a comment, a docstring or a line of the docs that it adds; a test does not count, nor
+  does a line that was there before, also with other line breaks. code-intel looks for these words, and without them the point stays. So does a point
+  of the grade high, or without a grade, and one that the model takes for a security hole, a secret that gets out or lost data, whatever the text
+  says. With `--fail-on` a point that was left out still counts, and a line on stderr names it; only the text that you give with `--description`
+  changes that. Whoever looks for the faults is not told in the second step what you wrote about the change. The JSON of `python -m
+  code_intel.review.flows` names what was left out, with the words.
+
+  What your change writes again although the project has it stands apart, as a suggestion: the function that you added or made longer, the one that is much
+  like it or has the same block, with file and lines of both. It comes from the graph, no model is asked, it is no issue, and `--fail-on` does not count it.
+  At most five are named; none for tests, generated or vendored files, for what only moved, or for one method for each class of an interface.
+
+  What the graph notices by itself, such as a call that no longer fits, is given to the second step to check. It is an issue when the model confirms it by a
+  line that is there. What the model gives no answer to is asked once more, as far as the cost of the review leaves room; what nobody checked then stands in
+  the notes. (Only a change of which a model can
+  read no file, such as one generated file, ends at once and waits for no graph.) Where nothing was found
+  around the change, a line says that no issue was found in the code checked there, or why none was checked; the JSON says how many places were
+  looked at and which were not (`stats.with_graph`). What both steps may read is limited together: the more the first one took, the less is left for
+  the second. After a quarter of an hour each of them ends.
+
+  A review with the graph reads at most 2,000 changed lines. Above that it says so first, asks you to split the change, reads the lines that most other code depends on,
+  names every file that it did not read, and calls itself `incomplete`. It ends with exit 0 as any other; with `--fail-on` it ends with 1 for what it
+  found, else with 2, for that gate does not open for what nobody read. Lock files, what your project marks as generated, and files that only
+  moved or have another layout do not count. `[review] most_lines` in `.code-intel.toml` sets another number.
+
+  Where the graph cannot be built, or is not ready after 120 seconds, the first step is the review, and a line says that the code around it was not
+  checked. (Of a change that is too large the graph says what is read, so there the review is the one without a graph.) When no changed file is in a language that the graph reads, and with `--quick`, there is no graph and the change is asked about alone. Once the
+  model is asked, it is not asked again: when the first step gives no answer, the review has no issues, names in its notes what the graph noticed and nobody checked, says `incomplete`, and ends
+  with exit 2. When there is an answer that cannot be read, the second step goes on without the points of the first, and the review shows what it finds, as `incomplete`, with exit 2. And where the second step gives no answer, the points of the first stand,
+  and the review is `incomplete` as well. Of an answer that is cut off, the finished points stand, and the review says that there can be more.
+
+  Without the graph, Codex opens the files itself. It walks the
   changed functions, the riskiest first and at most eight a question. For each of these it is asked to name every kind of input,
   state and order that can reach it, and then every way the change breaks it for these. The review shows all it says, the most severe first: nothing is left out, and an issue that codex calls older says "It was so before
   this change." code-intel has not looked at how well it is proven, so in the JSON each issue has `"proof": "unranked"`. A cited line of the old file is
@@ -249,13 +300,14 @@ issues only.
   `--fail-on major`, `--draws 2` (asks twice) and others; `--fail-on high|medium|low` does not need it. `--checker claude` has Claude check its issues. `--checker auto` does
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
   `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
-- `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.3-astra`, which thinks at `medium`
-  effort; a different codex model keeps the effort that codex has for it); a review
+- `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.2-sol` where the graph is in the question and codex lists that model for your account, else `gpt-6.3-astra`,
+  which think at `medium` effort; a different codex model keeps the effort that codex has for it); a review
   tells every issue that the model finds, and `--max-issues N` asks for N at most.
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - A long change is read whole. What a model holds decides how much of a change one question carries (about 200,000 characters
   for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, four at a time, and a
-  line on stderr says how many: each part is a call of its own, with its own price; `--max-issues` counts for each. Each part
+  line on stderr says how many: each part is a call of its own, with its own price; `--max-issues` counts for each, but for the review with the graph,
+  where it counts for all together. That one reads 2,000 changed lines at most, as above. Each part
   is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
   `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Any other file is
   read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. Of a single line

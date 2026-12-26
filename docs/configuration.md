@@ -22,6 +22,8 @@ patterns = ["src/**", "tests/**"]
 disabled = ["go"]      # or: enabled = ["python"]
 ```
 
+- `[review] most_lines` (default 2,000): how many changed lines one review by Codex reads; above that it says what it did not read
+  ([review](review.md)).
 - `[exclude]` / `[include]` patterns: gitignore-style. `dir/` matches a folder, `**` matches any depth, and a
   bare glob matches file names. A repository's own `exclude` / `include` in `[[repos]]` add to the global ones.
 - Files that git ignores are not read, also when a symbolic link leads to one, and neither is anything outside the

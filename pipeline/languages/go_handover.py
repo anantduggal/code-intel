@@ -29,6 +29,7 @@ from pipeline.languages.go_types import (
     StructOf,
     TypeRef,
     in_each_build,
+    substitute,
 )
 
 if TYPE_CHECKING:
@@ -158,8 +159,9 @@ class Handover:
     def _instance(self, n, user: str) -> None:
         """`Cache[*Disk]`: each type argument satisfies its constraint."""
         t = self.w.type_of(n)
-        for given, bound in zip(t.args, self.p.bounds(t), strict=False) if isinstance(t, TypeRef) else ():
-            self.give(given, bound, user, n)
+        if isinstance(t, TypeRef):
+            for given, bound in zip(t.args, self.p.bounds(t), strict=False):
+                self.give(given, substitute(bound, t.args, t.keys), user, n)  # `[T any, M Maker[T]]`: a maker of this T
 
     def _send(self, n, user: str) -> None:
         channel = self.p.underlying(self.w.infer(n.child_by_field_name("channel")))

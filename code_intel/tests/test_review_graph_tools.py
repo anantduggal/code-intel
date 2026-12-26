@@ -9,6 +9,7 @@ import io
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -192,7 +193,7 @@ def test_a_question_that_ends_with_an_error_of_ours_does_not_say_that_there_is_n
 
 
 def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_review_context_is_above():
-    assert set(gt.DESCRIPTIONS) == set(gt.TOOLS)
+    assert set(gt.DESCRIPTIONS) == {*gt.TOOLS, gt.FOUND}
     assert all("call it" in gt.DESCRIPTIONS[t].lower() for t in gt.TOOLS)
     assert "Worked example" in gt.INSTRUCTIONS and 'callers("total")' in gt.INSTRUCTIONS
     # its answer is in the prompt: no text still tells the model to fetch it first
@@ -221,7 +222,7 @@ def test_every_relay_tool_is_marked_read_only(tmp_path):
 
     server = gt.relay(str(tmp_path / "s"), str(tmp_path / "calls.log"), 1)
     listed = asyncio.run(server.list_tools())
-    assert sorted(t.name for t in listed) == sorted(gt.TOOLS)
+    assert sorted(t.name for t in listed) == sorted([*gt.TOOLS, gt.FOUND])  # which of them codex offers, its settings say
     for tool in listed:
         hints = tool.annotations
         assert hints is not None and hints.readOnlyHint and not hints.destructiveHint and not hints.openWorldHint, tool.name
@@ -252,7 +253,7 @@ def test_the_relay_offers_only_the_allowed_tools_and_logs_its_start_and_each_tim
     tools.folder = tmp_path  # no socket behind it: the relay itself, end to end
     calls = [("callers", {"symbol": "total"}), ("impact", {"symbol": "x", "direction": "callees"})]
     instructions, listed, replies = asyncio.run(_relay_session(str(tools.socket), str(tools.log), 4, calls))
-    assert listed == sorted(gt.TOOLS) and "Worked example" in (instructions or "")
+    assert listed == sorted([*gt.TOOLS, gt.FOUND]) and "Worked example" in (instructions or "")
     assert all(r.startswith("The graph is not reachable") for r in replies)
     asyncio.run(_relay_session(str(tools.socket), str(tools.log), 5, [("context", {"symbol": "helper"})]))
     four, five = tools.draw(4), tools.draw(5)
@@ -374,6 +375,32 @@ def test_a_jail_folder_too_long_for_a_socket_is_refused_not_left(change, tmp_pat
     assert list(deep.iterdir()) == []  # nothing left behind, and no folder made outside the jail's
 
 
+def test_a_jail_folder_is_measured_as_the_system_does_in_bytes(change, monkeypatch):
+    """45 letters of two bytes each: short enough by its characters, and the socket could not be made."""
+    repo, report = change
+    with tempfile.TemporaryDirectory(prefix="gt", dir="/tmp") as short:
+        jail = Path(short) / ("ü" * 45)
+        jail.mkdir()
+        monkeypatch.setenv(gt.DIR_ENV, str(jail))
+        with pytest.raises(ValueError, match=gt.DIR_ENV):
+            gt.GraphTools(report, repo.path).__enter__()
+        assert list(jail.iterdir()) == []
+
+
+def test_where_the_socket_cannot_be_made_no_folder_is_left(change, tmp_path, monkeypatch):
+    repo, report = change
+
+    def refused(*_args: object) -> None:
+        raise OSError("no socket here")
+
+    made = tmp_path / "made"
+    monkeypatch.setattr(gt.tempfile, "mkdtemp", lambda **_: made.mkdir() or str(made))
+    monkeypatch.setattr(gt.socketserver, "ThreadingUnixStreamServer", refused)
+    with pytest.raises(OSError, match="no socket here"):
+        gt.GraphTools(report, repo.path).__enter__()
+    assert not made.exists()
+
+
 def test_a_relay_whose_review_has_gone_says_the_graph_is_unreachable(tmp_path):
     assert "The graph is not reachable" in gt._ask(str(tmp_path / "gone"), 1, "callers", {"symbol": "total"})
 
@@ -474,6 +501,34 @@ def test_when_the_time_for_calls_is_over_the_model_is_told_to_decide(change, mon
         assert all(": 3 callers" in ask(first) for _ in range(60))  # however many
         now[0] += gt.ASKING_SECONDS + 1
         assert ask(first) == gt.NO_MORE and ": 3 callers" in ask(other)  # the time of another draw begins with its own first call
+
+
+def test_a_budget_of_turns_and_text_is_told_with_each_answer_and_kept(change, monkeypatch):
+    """What a review costs is what it reads, and how often all of that is sent again."""
+    repo, report = change
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000)) as tools:
+        draw = tools.next_draw()
+
+        def ask(**args: str) -> str:
+            return gt._ask(str(tools.socket), draw, "callers", {"symbol": "total"} | args)
+
+        first, beside = ask(), ask()  # one turn: nothing lies between them
+        said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
+        left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
+        assert said in first and said in beside and left[1] < left[0]
+        assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
+        now[0] += gt.A_TURN
+        assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
+        now[0] += gt.A_TURN
+        assert ask() == gt.NO_MORE
+
+    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20)) as tools:
+        draw = tools.next_draw()
+        short = ask()
+        assert "[cut here: there is no room for more]" in short and short.endswith("[This was the last round: write your answer now.]")
+        assert gt.estimate_tokens(tools.answers[draw][0]) <= 20 + 12 and ask() == gt.NO_MORE
 
 
 def test_one_call_answers_several_names(change):

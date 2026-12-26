@@ -38,14 +38,21 @@ def without_filters(folder: Path) -> dict[str, str]:
 
 
 @contextmanager
-def without_writing(folder: str | Path) -> Iterator[dict[str, str]]:
+def without_writing(folder: str | Path, kept: Path | None = None) -> Iterator[dict[str, str]]:
     """The environment for a ``git diff`` of the open files, which stores the index again whatever it is told about locks, and then runs a
     hook: it works on a copy of the index, which goes when this ends. A filter (git-lfs) runs all the same, for only it can say whether a
-    file that was touched is another one."""
-    said = subprocess.run(["git", "rev-parse", "--git-path", "index"], cwd=folder, capture_output=True, check=False).stdout
-    ours = _more({"core.hooksPath": os.devnull, "core.splitIndex": "false"})
+    file that was touched is another one. With *kept*, a copy of them, git takes the open files as they are there."""
+
+    def said(*what: str) -> str:
+        return os.fsdecode(subprocess.run(["git", "rev-parse", *what], cwd=folder, capture_output=True, check=False).stdout).removesuffix(
+            "\n"
+        )
+
+    ours = _more({"core.hooksPath": os.devnull, "core.splitIndex": "false"} | ({"core.fileMode": "false"} if kept else {}))
+    if kept:
+        ours |= {"GIT_DIR": said("--absolute-git-dir"), "GIT_WORK_TREE": str(kept)}
     with tempfile.TemporaryDirectory(prefix="code-intel-index-") as temp:
-        index = Path(folder, os.fsdecode(said).removesuffix("\n"))
+        index = Path(folder, said("--git-path", "index"))
         if index.is_file():
             ours["GIT_INDEX_FILE"] = str(shutil.copy2(index, temp))  # with its time: git reads a file again that changed in that moment
         yield {**os.environ, **ours}

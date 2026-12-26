@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from code_intel.review import code_of, word_search
+from code_intel.review import code_of, unread, word_search
 from code_intel.review.engine import review
 from code_intel.review.graph_tools import impact
 from code_intel.review.snapshot import tracked_at
@@ -71,6 +71,24 @@ def test_an_id_with_a_space_in_its_path_is_an_id(index):
     for asked in ("My App/cart.py:total:Function", "My App/cart.py:total", "total of the cart"):
         assert "    2 |     return sum(items)" in code_of.context(ix, asked), asked
     assert code_of.context(ix, "My App/cart.py:2") == "The lines at My App/cart.py:2-2\n    2 |     return sum(items)"
+    said = code_of.context(ix, "My App/cart.py:1-1")  # the function goes on behind them, and the rest is short
+    assert (
+        said == "The lines at My App/cart.py:1-2, of total, lines 1-2 in all\n    1 | def total(items):\n    2 |     return sum(items)"
+    ), said
+
+
+def test_lines_that_are_asked_for_say_where_what_they_use_is_defined(index):
+    """A model was given such lines bare, took a function for the one that is written with another capital, and called the change broken."""
+    files = {
+        "models/access.py": "def level(user):\n    return 1\n",
+        "models/rights.py": "from models.access import level\n\n\ndef Level(user):\n    return level(user)\n",
+        "web.py": "from models import rights\n\n\ndef show(user):\n    return rights.Level(user) and rights.Level(user)\n\n\ndef page(user):\n    return show(user)\n",
+    }
+    ix = index(files)
+    said = code_of.context(ix, "web.py:5-5")
+    assert said.split("\n\n")[1] == "WHERE WHAT THEY USE IS DEFINED, by the graph:\n  models/rights.py  Level :4 (line 5)"
+    assert unread.opened(said, set(files)) == {"web.py": {5}}  # a place that is only named was not seen
+    assert "DEFINED" not in code_of.context(ix, "web.py:1") and "show" not in code_of.context(ix, "web.py:4-9").split("\n\n")[-1]
 
 
 def test_a_line_that_has_a_link_is_not_said_to_have_none(index):
@@ -165,6 +183,20 @@ def test_only_the_lines_that_are_shown_are_looked_up_in_the_graph(index, monkeyp
         "more lines in these files: search(the name, a file) shows them"
     )
     assert len(looked) == 19
+
+
+def test_a_question_in_plain_words_reads_each_path_once(index, monkeypatch):
+    """A file can hold hundreds of functions, and a project thousands of files."""
+    ix = index(
+        {"shop/orders.py": "".join(f"def step_{n}():\n    return {n}\n\n\n" for n in range(200)) + "def cancel_order():\n    return 0\n"}
+    )
+    read: list[str] = []
+    real = code_of.words
+    monkeypatch.setattr(code_of, "words", lambda text: read.append(text) or real(text))
+    text = code_of.context(ix, "where is an order cancelled")
+    first = text.split("\n")[1]
+    assert first.startswith("  shop/orders.py:cancel_order:Function"), text[:300]
+    assert read.count("shop/orders.py") == 1
 
 
 def test_the_relay_that_codex_starts_loads_no_graph():
@@ -385,6 +417,11 @@ def test_a_value_in_a_file_that_nothing_but_the_search_can_read_is_named_with_it
     ix.snap.sha = subprocess.run(["git", "write-tree"], cwd=folder, capture_output=True, text=True, check=True).stdout.strip()
     text = code_of.context(ix, "LIMIT_OF_ALL")
     assert "(caf\ufffd.toml:1)  LIMIT_OF_ALL = 1" in text and "It is given its value" not in text, text
+
+
+def test_a_value_in_a_file_that_the_releases_leave_out_is_shown(index):
+    ix = index({".gitattributes": "tools export-ignore\n", "tools/limits.toml": "LIMIT_OF_ALL = 5\n", "pay.py": "x = 1\n"})
+    assert "It is given its value at tools/limits.toml:1-1\n    1 | LIMIT_OF_ALL = 5" in code_of.context(ix, "LIMIT_OF_ALL")
 
 
 def test_braces_that_stand_for_too_many_paths_are_said_to_be_ours(index):

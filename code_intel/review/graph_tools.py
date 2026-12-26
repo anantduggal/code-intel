@@ -38,10 +38,13 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS
 
 if TYPE_CHECKING:
@@ -55,6 +58,8 @@ DIR_ENV = "CODE_INTEL_GRAPH_TOOLS_DIR"
 MAX_SOCKET_PATH = 100
 #: The allowed tools, in the order the model sees them. Nothing else is served: no writes, no build, no network.
 TOOLS = ("review_context", "context", "callers", "search", "impact", "coupling", "why")
+#: Only for who is asked for it: the reader hands in an issue the moment it is proven, so a stop does not take it away.
+FOUND = "found"
 REACHES = (
     "CALLS",
     "IMPORTS",
@@ -68,10 +73,11 @@ HANDED_OVER = "REFERENCES"  # as a value: in a list of steps, a table of handler
 #: How long the calls of one draw get an answer, from the first one on: a reader that goes on asking ends without an answer of its own. No
 #: number of calls says that: with a project open to it a model looks up 48 things in the middle, many at once.
 ASKING_SECONDS = 300
-NO_MORE = (
-    "No more calls: the time for them is over. Decide now with what you have; where the code that decides is still missing, say which."
-)
-SOON_OVER = 45  # seconds before that, each answer says so: a model has no clock
+NO_MORE = "No more calls: what there was for them is used up. Decide now with what you have; where the code that decides is still missing, say which."
+A_TURN = 1.0  # seconds without a question: the next one comes from another turn of the model, those of one turn follow each other at once
+ROOM = "what it may read"
+_TOO_LITTLE = 2_000  # tokens: with less room no answer worth a turn fits
+SOON_OVER = 60  # seconds before that, each answer says so: a model has no clock
 #: What one call can ask at once, and the room that the code of all of them has together.
 MOST_AT_ONCE = 8
 ROOM_TOKENS = 12_000
@@ -98,7 +104,7 @@ DESCRIPTIONS = {
     "call it again for a flag's next page (flag=<id>, page=2) or a flag that did not fit.",
     "context": "Give me the code of X: all of it, with line numbers; then a line for each thing that it uses and for each that uses it, "
     "nearest first. X is a function, method or class; a field, key, column or constant (then the lines "
-    'where it stands); a file (then what is in it); a place such as "shop/cart.py:120-180"; or, where you do not know the name, what it '
+    'where it stands); a file (then what is in it); a place such as "shop/cart.py:120-180" (then also where that is defined which these lines use); or, where you do not know the name, what it '
     'does, in a few words ("handler of domain events"). Call it for each piece of code that '
     "a claim hangs on and that you have not seen, before you say that you cannot tell. Ask for all that you need at once, as a list of up to "
     f"{MOST_AT_ONCE}: one call answers them together.",
@@ -114,6 +120,8 @@ DESCRIPTIONS = {
     'code; "both". Call it to judge how far a change spreads, up and down.',
     "coupling": "Files that changed in the same commits as this file, up to the change's base. Call it to find a "
     "sibling file the change should also have touched.",
+    FOUND: "Hand in one issue, as soon as it is proven, beside your next questions: then it counts, also if your time ends before you have "
+    "written the answer. Call it once for each issue, with the fields of the answer (new: false for one that the base already had); your answer names only those that you have not handed in.",
     "why": "The commits that shaped X's lines, up to the change's base, newest first. Call it before calling a "
     "change a regression, to see why the code was as it was.",
 }
@@ -151,16 +159,20 @@ MAX_REVIEW_CONTEXT_TOKENS = 24_000
 # -- the answers (in the review process) ------------------------------------------------------------------------------
 
 
-def capped(lines: list[str], head: str = "", *, most: int = MAX_LINES, chars: int = MAX_CHARS) -> str:
-    """*head* and as many of *lines* as fit *most* and *chars*, then how many were left out."""
+def capped(lines: list[str], head: str = "", *, most: int = MAX_LINES, chars: int = MAX_CHARS, there: int | None = None) -> str:
+    """*head* and as many of *lines* as fit *most* and *chars*, then how many were left out. *there*: how many there are, where *lines*
+    are only the first ones."""
+    there = len(lines) if there is None else there
     out: list[str] = [head] if head else []
     size = len(head)
     for n, line in enumerate(lines):
         if n >= most or size + len(line) + 1 > chars:
-            out.append(f"... {len(lines) - n} more")
+            out.append(f"... {there - n} more")
             break
         out.append(line)
         size += len(line) + 1
+    else:
+        out += [f"... {there - len(lines)} more"] if there > len(lines) else []
     return "\n".join(out)
 
 
@@ -300,9 +312,9 @@ def why(base_ix: Index | None, repo: Path, base: str, symbol: str, max_commits: 
     return capped(lines, head) if lines else f"No history for `{sid}` up to the change's base."
 
 
-def answer(report: Report, repo: Path, tool: str, args: dict[str, Any]) -> str:
+def answer(report: Report, repo: Path, tool: str, args: dict[str, Any], left: list[tuple[str, int]] | None = None) -> str:
     """One tool call, by name, as the relay forwards it. An unknown tool or a bad argument is an answer, not an error:
-    the model reads it and asks again."""
+    the model reads it and asks again. *left* gets the lines that callers and search found and had no room for."""
     from code_intel.review.code_of import callers, context, search  # not at the top: the relay loads this file and answers nothing itself
 
     ctx = report.context
@@ -312,8 +324,8 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any]) -> str:
     calls: dict[str, Callable[..., str]] = {
         "review_context": lambda tokens=12000, flag=None, page=1: _review_context(report, tokens, flag, page),
         "context": lambda symbol, include=None: _each(symbol, lambda one, of: context(ix, one, include, of=of)),
-        "callers": lambda symbol: _each(symbol, lambda one, of: callers(ix, one, of=of)),
-        "search": lambda pattern, path="": search(ix, pattern, path),
+        "callers": lambda symbol: _each(symbol, lambda one, of: callers(ix, one, of=of, left=left)),
+        "search": lambda pattern, path="": search(ix, pattern, path, left),
         "impact": lambda symbol, max_depth=3, direction="callers", include=None: impact(ix, symbol, max_depth, direction),
         "coupling": lambda file_path, scope=None, include_hints=True: coupling(repo, base, file_path),
         "why": lambda symbol, max_commits=8, history=True, token_budget=None: why(ctx.bix, repo, base, symbol, max_commits),
@@ -322,7 +334,7 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any]) -> str:
         return f"No tool `{tool}`. The tools: {', '.join(TOOLS)}."
     try:
         return calls[tool](**args)
-    except Exception as exc:  # noqa: BLE001 -- the relay would say that there is no graph, and the model would ask nothing more
+    except Exception as exc:  # noqa: BLE001 -- the relay would say that there is no graph; so the model asks on, and the review tells that one failed
         return f"{tool} could not answer: {type(exc).__name__}: {exc}"
 
 
@@ -360,12 +372,41 @@ def serve_one(tools: GraphTools, rfile: Any, wfile: Any) -> None:
     sites it showed under the call's draw."""
     request = json.loads(rfile.readline())
     draw, args = int(request.get("draw") or 0), request.get("args") or {}
-    in_time = tools.may_ask(draw)
-    text = answer(tools.report, tools.repo, request["tool"], args) if in_time else NO_MORE
-    if in_time and (left := tools.left(draw)) < SOON_OVER:
-        text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then write your answer.]"
-    tools.saw(draw, sites(text))
+    with tools.a_call(draw):
+        text = _served(tools, draw, request["tool"], args)
     wfile.write((json.dumps({"text": text}) + "\n").encode())
+
+
+def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> str:
+    begun = time.monotonic()
+    if tool == FOUND:
+        text = tools.hand_in(draw, args)
+        tools.keep(draw, begun, {"tool": FOUND, "args": args, "chars": len(text), "first": text, "in_time": False})
+        return text
+    left_out: list[tuple[str, int]] = []
+    if not (gone := tools.used_up(draw)):
+        text = tools.gave(draw, answer(tools.report, tools.repo, tool, args, left_out), left_out)
+        if (left := tools.left(draw)) is not None and left < SOON_OVER:
+            text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then write your answer.]"
+    else:
+        text = NO_MORE
+    tools.saw(draw, sites(text))
+    said = {"tool": tool, "args": args, "chars": len(text), "first": text.split("\n", 1)[0][:200], "in_time": not gone}
+    said |= {"used_up": gone} if gone else {}
+    tools.keep(draw, begun, said)
+    return text
+
+
+@dataclass
+class Clock:
+    """How long the calls of one draw get an answer, from the first one on; and, where they are given, in how many turns and with how much text. Each
+    turn sends all that was read before once more, so these two are what a review costs."""
+
+    seconds: float = ASKING_SECONDS
+    turns: int | None = None
+    tokens: int | None = None  # of all that is read: the question and the answers
+    question: int = 0  # of these the question's
+    again: float = 0.0  # what a token costs that is sent once more, where a new one costs 1: each turn takes so much of all before it
 
 
 class GraphTools:
@@ -374,15 +415,27 @@ class GraphTools:
     ``with GraphTools(report, repo) as tools:`` then, per codex run, ``draw = tools.next_draw()``,
     ``tools.overrides(draw)`` for its ``-c`` arguments and, after it, ``tools.record(draw, ...)``."""
 
-    def __init__(self, report: Report, repo: Path):
-        self.report, self.repo = report, Path(repo)
+    def __init__(self, report: Report, repo: Path, offered: Collection[str] = TOOLS, clock: Clock | None = None):
+        """*offered*: the tools that the model sees. *clock*: how long they answer; it can be set while they do."""
+        self.clock = clock or Clock()
+        self.report, self.repo, self.offered = report, Path(repo), [tool for tool in (*TOOLS, FOUND) if tool in offered]
         self.folder: Path | None = None
         self._server: socketserver.ThreadingUnixStreamServer | None = None
         self._lock = threading.Lock()
         self._draws = 0
         self._sites: dict[int, set[str]] = {}
         self._since: dict[int, float] = {}  # draw -> when it asked first
+        self._open: Counter[int] = Counter()  # draw -> its calls that wait for their answer
+        self._quiet: dict[int, float] = {}  # draw -> when it got the last one
+        self._turns: Counter[int] = Counter()
+        self._given: Counter[int] = Counter()  # draw -> the tokens of its answers
+        self._again: dict[int, float] = {}  # draw -> what its turns took by sending all once more, in tokens
         self.records: list[dict[str, Any]] = []
+        self.asked: dict[int, list[dict[str, Any]]] = {}  # draw -> its calls, in order
+        self.issues: dict[int, list[dict[str, Any]]] = {}  # draw -> what it handed in
+        self.answers: dict[int, list[str]] = {}  # draw -> what it was told
+        self.left_out: dict[int, set[tuple[str, int]]] = {}  # draw -> the lines (path, line) that answers found and had no room for
+        self.on_call: Callable[[], None] = lambda: None  # hears of each call that was answered
 
     @property
     def socket(self) -> Path:
@@ -398,7 +451,7 @@ class GraphTools:
         # CODE_INTEL_GRAPH_TOOLS_DIR: where the private folder goes, for a jail that must expose it to codex's relay
         chosen = os.environ.get(DIR_ENV) or None
         self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir=chosen))
-        if len(str(self.socket)) > MAX_SOCKET_PATH:
+        if len(os.fsencode(self.socket)) > MAX_SOCKET_PATH:  # a letter can take several bytes
             shutil.rmtree(self.folder)
             self.folder = None
             if chosen:  # never move out of the folder a jail exposes: the relay could not reach the socket
@@ -413,7 +466,11 @@ class GraphTools:
             def handle(self) -> None:
                 serve_one(tools, self.rfile, self.wfile)
 
-        self._server = socketserver.ThreadingUnixStreamServer(str(self.socket), Handler)
+        try:
+            self._server = socketserver.ThreadingUnixStreamServer(str(self.socket), Handler)
+        except OSError:
+            self.__exit__()  # nobody else does it for what did not begin
+            raise
         self._server.daemon_threads = True
         threading.Thread(target=self._server.serve_forever, daemon=True, name="graph-tools").start()
         return self
@@ -431,20 +488,77 @@ class GraphTools:
             self._draws += 1
             return self._draws
 
-    def may_ask(self, draw: int) -> bool:
-        """Whether this call of *draw* still gets an answer."""
+    @contextmanager
+    def a_call(self, draw: int) -> Iterator[None]:
+        """While a call of *draw* is answered. It belongs to the same turn as the last one, or begins the next."""
         with self._lock:
-            now = time.monotonic()
-            return now - self._since.setdefault(draw, now) <= ASKING_SECONDS
+            if not self._open[draw] and time.monotonic() - self._quiet.get(draw, -A_TURN) >= A_TURN:
+                self._turns[draw] += 1
+                self._again[draw] = self._again.get(draw, 0.0) + self.clock.again * (self.clock.question + self._given[draw])
+            self._open[draw] += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._open[draw], self._quiet[draw] = self._open[draw] - 1, time.monotonic()
 
-    def left(self, draw: int) -> float:
-        """The seconds in which calls of *draw* still get an answer."""
+    def _room(self, draw: int, tokens: int) -> int:
+        """Of *tokens*, how many the next answers may have."""
+        return int(tokens - self.clock.question - self._given[draw] - self._again.get(draw, 0.0))
+
+    def used_up(self, draw: int) -> str:
+        """What there is no more of for this call of *draw*, "" where it still gets an answer."""
         with self._lock:
-            return ASKING_SECONDS - (time.monotonic() - self._since.get(draw, time.monotonic()))
+            now, most = time.monotonic(), self.clock
+            if now - self._since.setdefault(draw, now) > most.seconds:
+                return f"its {most.seconds:.0f} seconds"
+            if most.turns is not None and self._turns[draw] > most.turns:
+                return f"its {most.turns} rounds of questions"
+            return ROOM if most.tokens is not None and self._room(draw, most.tokens) <= 0 else ""
+
+    def left(self, draw: int) -> float | None:
+        """The seconds in which calls of *draw* still get an answer; None before the first one."""
+        with self._lock:
+            since = self._since.get(draw)
+            return None if since is None else self.clock.seconds - (time.monotonic() - since)
+
+    def hand_in(self, draw: int, issue: dict[str, Any]) -> str:
+        with self._lock:
+            self.issues.setdefault(draw, []).append(issue)
+            return f"Noted, {len(self.issues[draw])} in all."
+
+    def gave(self, draw: int, text: str, left: list[tuple[str, int]]) -> str:
+        """The answer as it goes out: no longer than there is room for, and with what is left for others."""
+        with self._lock:
+            most, said = self.clock, ""
+            if most.tokens is not None:
+                room = max(
+                    self._room(draw, most.tokens), 0
+                )  # it can be gone since this one was let in: others of the same turn were answered first
+                if estimate_tokens(text) > room:
+                    text = f"{text[: max(text.rfind(chr(10), 0, room * 4), 0)]}\n[cut here: there is no room for more]"
+                self._given[draw] += estimate_tokens(text)
+                turns = f"Rounds of questions left: {most.turns - self._turns[draw]}. " if most.turns is not None else ""
+                room = max(self._room(draw, most.tokens), 0)
+                last = room < _TOO_LITTLE or (most.turns is not None and self._turns[draw] >= most.turns)
+                one_more = room < most.tokens // 6 or (most.turns is not None and self._turns[draw] == most.turns - 1)
+                said = "This was the last round: write your answer now." if last else f"{turns}Tokens of answers left: {room:,}."
+                if one_more and not last:  # said before it, for afterwards nothing can be asked any more
+                    said += " The next round of questions is the last one: ask all that is still open, and then write your answer."
+            self.answers.setdefault(draw, []).append(text)
+            self.left_out.setdefault(draw, set()).update(left)
+            return f"{text}\n\n[{said}]" if said else text
 
     def saw(self, draw: int, found: set[str]) -> None:
         with self._lock:
             self._sites.setdefault(draw, set()).update(found)
+
+    def keep(self, draw: int, begun: float, said: dict[str, Any]) -> None:
+        """Note one call: when it came, in seconds from the first one of its draw, how long its answer took, and what was asked."""
+        with self._lock:
+            since = begun - self._since.get(draw, begun)
+            self.asked.setdefault(draw, []).append({"at": round(since, 2), "took": round(time.monotonic() - begun, 3), **said})
+        self.on_call()
 
     def overrides(self, draw: int) -> list[str]:
         """The ``codex exec -c`` values that give one run the relay as its only MCP server, with the allowed tools."""
@@ -456,7 +570,7 @@ class GraphTools:
             f"{key}.command={json.dumps(sys.executable)}",
             f"{key}.args={json.dumps(args)}",
             f"{key}.env={{PYTHONPATH={json.dumps(package_root)}}}",
-            f"{key}.enabled_tools={json.dumps(list(TOOLS))}",
+            f"{key}.enabled_tools={json.dumps(self.offered)}",
             f"{key}.default_tools_approval_mode={json.dumps(APPROVAL)}",
             f"{key}.required=true",  # else codex asks the model before the relay is up, and also when it never comes up
             f"{key}.startup_timeout_sec={STARTUP_TIMEOUT_S}",
@@ -572,6 +686,32 @@ def relay(sock: str, log: str, draw: int) -> Any:
     @mcp.tool(description=DESCRIPTIONS["why"], annotations=read_only)
     def why(symbol: str, max_commits: int = 8) -> str:
         return forward("why", symbol=symbol, max_commits=max_commits)
+
+    @mcp.tool(name=FOUND, description=DESCRIPTIONS[FOUND], annotations=read_only)
+    def hand_in(
+        path: str,
+        line: int,
+        what: str,
+        severity: str,
+        confidence: int,
+        chain: str,
+        comes_from: str = "",
+        evidence: list[str] | None = None,
+        fix: str = "",
+        worst: str = "",
+        new: bool = True,
+    ) -> str:
+        said = {
+            "path": path,
+            "line": line,
+            "what": what,
+            "worst": worst,
+            "severity": severity,
+            "confidence": confidence,
+            "chain": chain,
+            "new": new,
+        }
+        return forward(FOUND, **said, **{"from": comes_from, "evidence": evidence or [], "fix": fix})
 
     note("started")
     return mcp

@@ -44,7 +44,7 @@ def test_the_worker_that_builds_one_side_is_code_intels_own(repo):
 
 def test_the_relay_that_codex_starts_is_code_intels_own(repo, monkeypatch):
     tools = object.__new__(graph_tools.GraphTools)
-    tools.folder = repo.path
+    tools.folder, tools.offered = repo.path, [*graph_tools.TOOLS]
     said = dict(line.split("=", 1) for line in tools.overrides(1))
     command, args = (json.loads(said[f"mcp_servers.{graph_tools.SERVER}.{key}"]) for key in ("command", "args"))
     monkeypatch.setenv("PYTHONPATH", str(Path(graph_tools.__file__).resolve().parents[2]))  # as the overrides set it

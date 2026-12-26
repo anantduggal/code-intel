@@ -14,6 +14,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from typing import TypeGuard
 
 from code_intel.review.listed import DEFS
 
@@ -338,6 +339,24 @@ class Module:
                 else:
                     out[id(cls)].reads_any = True
         return dict(out)
+
+    def given_to_itself(self, cls: ast.ClassDef, name: str) -> list[tuple[ast.expr | None, Place]] | None:
+        """What the methods of a class give the field *name* of their own object, ``self.name = value``, and where; None where one sets it in another
+        way: in a loop, as a part of something, ``self.name += 1``, ``setattr(self, "name", value)``."""
+        values, places = [], 0
+        for node, at in self._nodes:
+            if self._is_own(node, name, cls, at) and not isinstance(node.ctx, ast.Load):
+                places += 1
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                values += [(node.value, at) for target in targets if self._is_own(target, name, cls, at)]
+            elif isinstance(node, ast.Call) and _names(node, 1, name) and self.origin(node.func, at) == "builtins.setattr":
+                return None
+        return values if len(values) == places else None
+
+    def _is_own(self, node: ast.AST, name: str, cls: ast.ClassDef, at: Place) -> TypeGuard[ast.Attribute]:
+        on = node.value if isinstance(node, ast.Attribute) and node.attr == name else None
+        return isinstance(on, ast.Name) and self.owner_of(on.id, at) is cls
 
     def set_from_outside(self, name: str) -> Iterator[tuple[ast.expr, Place]]:
         """What the file sets *name* on (``rule.name = f``), other than a method's own object."""

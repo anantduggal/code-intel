@@ -21,7 +21,7 @@ import os
 import posixpath
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +34,7 @@ from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
-from code_intel.review.replies import object_of, plain_escapes
+from code_intel.review.replies import closes_a_row, object_of, plain_escapes, repaired
 from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import as_lines, read_listed, read_text
 from code_intel.review.whole import Whole, fence_for, lines_in, room, split
@@ -283,16 +283,38 @@ def _ask(
 
 
 def _say_unread(report: Report, whole: Whole, answers: list[list[str | Exception]]) -> None:
-    """What of the change no model has read stands in the review: a part that nobody answered for makes it incomplete."""
+    """What of the change no model has read stands in the review."""
+    problems, notes = unread_in(whole, answers)
+    report.problems += problems + cut_in(whole, answers)
+    report.notes += notes
+
+
+def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tuple[list[str], list[str]]:
+    """What of the change no model has read: a problem for each part that nobody answered for, which makes the review incomplete, and a note that names
+    the files which no part holds."""
+    problems, notes = list[str](), list[str]()
     for n, paths in enumerate(whole.paths):
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
             names = [f"{path} lines {lines_in(whole.parts[n], path)}" if path in cut else path for path in paths]
-            report.problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
+            problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
     if whole.unread:
         names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
-        report.notes.append(f"Not read, or not to the end: {names}")
+        notes.append(f"Not read, or not to the end: {names}")
+    return problems, notes
+
+
+def cut_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> list[str]:
+    """What the user is told of each part whose every answer is cut off: its finished points stand, and nobody knows how many it lacks."""
+    out = list[str]()
+    for n, paths in enumerate(whole.paths):
+        said = [one for draw in answers if isinstance(one := draw[n], str)]
+        if said and all(_read_rows(one)[1] for one in said):
+            many, of = max(len(_answer_rows(one) or ()) for one in said), f" on {', '.join(paths)}" if len(whole.paths) > 1 else ""
+            points = "one point is finished and stands" if many == 1 else f"{many} points are finished and stand"
+            out.append(f"the model's answer{of} is cut off or broken: {points} here, there can be more")
+    return out
 
 
 @dataclass
@@ -353,6 +375,11 @@ REVIEW_MODEL = "claude-opus-5-5"
 #: misses the second. The answer lists the worst first.
 FILL_TO = 5
 
+#: What no issue is, for every reader of a change: in the same words, or one is asked for what the other must not say.
+NOT_REPORTED = """Do not report: style, naming, formatting, docstrings, comments, type hints, missing tests, unused imports, logging, \
+"consider adding validation / error handling" without a concrete failing input, performance without a measurable hot \
+path, or anything a linter or type checker catches."""
+
 ISSUES = """You are reviewing a code change before it merges{intro} Find the bugs this change introduces: code that \
 will fail, or behaviour that is now wrong for some input, caller or state.
 
@@ -372,9 +399,7 @@ an exception) is reported, naming the caller or user that sees the difference, u
 that difference is intended.
 4. The author would fix it if told.
 
-Do not report: style, naming, formatting, docstrings, comments, type hints, missing tests, unused imports, logging, \
-"consider adding validation / error handling" without a concrete failing input, performance without a measurable hot \
-path, or anything a linter or type checker catches. Do not stop at the first problem: report every one that passes \
+{not_reported} Do not stop at the first problem: report every one that passes \
 the bar, each separately (one defect per issue). Then, if you have fewer than {fill}, add the next most likely \
 problems in this change until you have {fill}, each with its honest confidence (it may be below 5). Report fewer \
 than {fill} only if the change cannot fail in more ways.{graph}
@@ -490,7 +515,7 @@ def issues_prompt(
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     parts = _WITH[facts] | _FORMS[form] | (asked if design else _NO_DESIGN)
     parts |= {"severity_key": severity.KEY, "severity_ask": severity.ask(max_issues)}
-    text = ISSUES.format(fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, **parts)
+    text = ISSUES.format(fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, not_reported=NOT_REPORTED, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text
@@ -511,6 +536,18 @@ def anchoring() -> bool:
     return os.environ.get("CODE_INTEL_REVIEW_ANCHOR") == "1"
 
 
+def in_parts(whole: Whole, model: str) -> list[str]:
+    """What the user is told of a change that no question holds: in how many parts it is read, and which file alone fills several."""
+    if len(whole.parts) < 2:
+        return []
+    out = [f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself"]
+    for path in dict.fromkeys(path for paths in whole.paths for path in paths):
+        if (held := sum(path in paths for paths in whole.paths)) > 1:
+            mark = f"`{path} linguist-generated` in .gitattributes leaves it out"
+            out.append(f"{path} alone is in {held} of them; if no person wrote it, {mark}")
+    return out
+
+
 @dataclass
 class Drafts:
     """What the model answered, before grounding: its issues, the walk of the changed functions it wrote first (every
@@ -527,6 +564,11 @@ _ANSWER_KEYS = frozenset({"verdict", "issues", "findings", "comments", "bugs", "
 
 
 _OLD_LINE = re.compile(r'((?<!\\)"line"\s*:\s*)(b\d+)\b')
+
+
+def as_json(text: str) -> str:
+    """The *text* of an answer without what JSON refuses in it: an escape, and a bare ``b12``."""
+    return _OLD_LINE.sub(r'\1"\2"', plain_escapes(text))
 
 
 def _answer_object(text: str) -> dict[str, Any]:
@@ -573,6 +615,22 @@ def parse_issues(text: str) -> list[dict[str, Any]]:
 
 
 def _answer_rows(text: str) -> list[dict[str, object]] | None:
+    """The first list of problems in an answer, of one that is cut off those that are finished. None where there is no list, and where none of them is finished: then nobody
+    knows what the model found."""
+    return _read_rows(text)[0]
+
+
+def _read_rows(text: str) -> tuple[list[dict[str, object]] | None, bool]:
+    """:func:`_answer_rows`, and whether there can be more in the answer."""
+    rows, said = _listed(text), as_json(text)
+    if rows is not None and not closes_a_row(said):
+        return rows, False
+    said, is_all = repaired(said)
+    rows = _listed(said)
+    return (rows, not is_all) if rows or (is_all and rows is not None) else (None, False)
+
+
+def _listed(text: str) -> list[dict[str, object]] | None:
     """The first list of problems in an answer, read by :func:`_objects`."""
     text = plain_escapes(text)
     answers: list[object] = [_answer_object(text)]
@@ -731,12 +789,8 @@ def issues_pass(
     if not whole.parts:
         _say_unread(report, whole, [])
         return Drafts(asked=False)
-    if len(whole.parts) > 1:
-        say(f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself")
-        for path in dict.fromkeys(path for paths in whole.paths for path in paths):
-            if (held := sum(path in paths for paths in whole.paths)) > 1:
-                mark = f"`{path} linguist-generated` in .gitattributes leaves it out"
-                say(f"{path} alone is in {held} of them; if no person wrote it, {mark}")
+    for line in in_parts(whole, model):
+        say(line)
     # code-intel's review_context answer, in every prompt with code-intel (the plain control gets none)
     flags, flag_count = review_context_block(report) if facts else ("", 0)
     # the changed files the graph lacks, whole: what the model reviews them from (the plain control: the diff alone)

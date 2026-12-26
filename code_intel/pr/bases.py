@@ -22,13 +22,13 @@ from code_intel.review.heads import DECORATORS, _declaration, bases_of
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import TAKES_NOTHING, brings_nothing, made_for
 from code_intel.review.parameters import JS, TS
-from code_intel.review.sources import WORKTREE, read_blob
+from code_intel.review.snapshot import working_files
+from code_intel.review.sources import WORKTREE, read_blob, read_listed
 from code_intel.review.touched import TouchedSymbol
 from pipeline.call_tracer import _merged
 from pipeline.languages import runs_through_its_class
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import as_text_says, as_written, is_python, suffix
-from pipeline.scan import read_file
 
 _TYPES = (NodeKind.CLASS, NodeKind.INTERFACE)
 _MEMBERS = (NodeKind.METHOD, NodeKind.FIELD, NodeKind.CLASS)
@@ -154,7 +154,11 @@ class Bases:
         return node is not None and not node.decorators and {*self._said_by(type_)} - {"object"} <= there
 
     def read(self, path: str) -> bytes:
-        return (read_file(self.repo, path) if self.diff.head == WORKTREE else read_blob(self.repo, self.diff.head, path)) or b""
+        return (
+            read_listed(self.repo, path, working_files(self.repo))
+            if self.diff.head == WORKTREE
+            else read_blob(self.repo, self.diff.head, path)
+        ) or b""
 
     def as_written(self, path: str, *, before: bool = False) -> str:
         """The path with the ending of its language: a program has none of its own (``bin/ship``)."""

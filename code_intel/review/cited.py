@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_intel.constants import NodeKind
 from code_intel.review.linemap import parse_unified
 from code_intel.review.snapshot import WORKTREE, working_files
 from code_intel.review.sources import as_lines, read_blob, read_listed
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from code_intel.review.model import Report
 
 KINDS = ("caller", "callee", "test", "diff")
+RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONENT, NodeKind.HOOK})
 #: One place in the question's form of an answer.
 PLACE = '"<caller|callee|test|diff> <file>:<line> <function>"'
 #: What the question says about it. A line of the old file is marked, since both sides have a line 12.
@@ -36,7 +38,7 @@ HOW_ONE = (
     "itself shows it. Write a line of the old file as b12."
 )
 _PLACE = re.compile(
-    rf"^(?:(?P<kind>{'|'.join(KINDS)})\s+)?(?P<path>\S.*?):(?P<base>b?)(?P<line>\d+)(?:[\s,:]+(?P<symbol>\S+))?.*$", re.DOTALL
+    rf"^(?:(?P<kind>{'|'.join(KINDS)})\s+)?(?P<path>\S.*?):(?P<base>b?)(?P<line>\d{{1,9}})(?!\d)(?:[\s,:]+(?P<symbol>\S+))?.*$", re.DOTALL
 )
 
 
@@ -56,33 +58,57 @@ def named(repo: Path, report: Report, claims: list[dict[str, Any]]) -> list[dict
     reads has none."""
     from code_intel.review.touched import symbols_in
 
-    files = parse_unified(report.change).files
-    of = {str(f.new_path or f.old_path): f for f in files}
-    gone = {f.old_path for f in files if f.status == "renamed"} - of.keys()
-    sides = [("LEFT", True) if (path := str(c.get("path") or "")) in gone else _side(of.get(path), c) for c in claims]
+    where = Where(report.change)
+    sides = [where.side(c) for c in claims]
     at = report.tree
     read = functools.partial(symbols_in, repo)
     head = functools.partial(read, at.tree, read=at.read) if at is not None else functools.partial(read, report.head_sha)
-    old_of = {path: f.old_path or path for path, f in of.items()}
     now = head({str(c["path"]) for c, (side, _) in zip(claims, sides, strict=True) if c.get("path") and side == ""})
     before = symbols_in(
         repo,
         report.base_sha,
-        {old_of.get(p, p) for c, (side, sure) in zip(claims, sides, strict=True) if (p := str(c.get("path") or "")) and (side or not sure)},
+        {where.old(p) for c, (side, sure) in zip(claims, sides, strict=True) if (p := str(c.get("path") or "")) and (side or not sure)},
     )
     out = []
-    for c, (side, sure) in zip(claims, sides, strict=True):
-        path, line = str(c.get("path") or ""), c.get("line")
-        names = {_innermost(before.get(old_of.get(path, path), []), line)} if side or not sure else set()
-        names |= {_innermost(now.get(path, []), line)} if not side else set()
-        name = names.pop() if len(names) == 1 else ""
+    for c, (side, _) in zip(claims, sides, strict=True):
+        name = where.name(c, lambda path: before.get(path, []), lambda path: now.get(path, []))
         out.append(c | ({"side": side} if side else {}) | ({"symbol": name} if name and not c.get("symbol") else {}))
     return out
+
+
+class Where:
+    """Which file the places of a *change* are of, the new or the old one, and what stands around them."""
+
+    def __init__(self, change: str) -> None:
+        files = parse_unified(change).files
+        self._of = {str(f.new_path or f.old_path): f for f in files}
+        self._gone = {f.old_path for f in files if f.status == "renamed"} - self._of.keys()
+
+    def side(self, claim: dict[str, Any]) -> tuple[str, bool]:
+        path = str(claim.get("path") or "")
+        return ("LEFT", True) if path in self._gone else _side(self._of.get(path), claim)
+
+    def old(self, path: str) -> str:
+        return (f.old_path if (f := self._of.get(path)) is not None else None) or path
+
+    def name(self, claim: dict[str, Any], before: Callable[[str], Iterable[Node]], now: Callable[[str], Iterable[Node]]) -> str:
+        """What the line of *claim* stands in: *before* and *now* give the definitions of a file on each side. "" where the number can be of
+        both and they do not say the same: no name is better than a wrong one."""
+        names = set(self.both(claim, before, now))
+        return names.pop() if len(names) == 1 else ""
+
+    def both(self, claim: dict[str, Any], before: Callable[[str], Iterable[Node]], now: Callable[[str], Iterable[Node]]) -> list[str]:
+        """The same by each file that the line can be of: the old one's name, the new one's, or one of them where it is sure."""
+        (side, sure), path, line = self.side(claim), str(claim.get("path") or ""), claim.get("line")
+        names = [innermost(before(self.old(path)), line)] if side or not sure else []
+        return names + ([innermost(now(path), line)] if not side else [])
 
 
 def _side(f: FileDiff | None, claim: dict[str, Any]) -> tuple[str, bool]:
     """Which file the line of *claim* is of, "LEFT" for the old one, and whether that is sure. *f*: what the change did to it."""
     line = claim.get("line")
+    if claim.get("side") == "RIGHT":
+        return "", True
     if claim.get("side") == "LEFT" or (f is not None and f.new_path is None):
         return "LEFT", True
     if f is None or line not in f.removed_lines:
@@ -90,10 +116,12 @@ def _side(f: FileDiff | None, claim: dict[str, Any]) -> tuple[str, bool]:
     return ("", False) if any(h.new_start <= line < h.new_start + h.new_len for h in f.hunks) else ("LEFT", True)
 
 
-def _innermost(nodes: Iterable[Node], line: object) -> str:
+def innermost(nodes: Iterable[Node], line: object) -> str:
+    """The function or method around the *line*; where there is none, the class, the constant or the field."""
     from code_intel.review.checks import qual_of  # not at the top: it loads the graph's code
 
     around = [n for n in nodes if isinstance(line, int) and n.start_line and n.start_line <= line <= (n.end_line or 0)]
+    around = [n for n in around if n.kind in RUN] or around  # ``self.sum = 1`` is a line of ``__init__``, and defines a field as well
     inner = min(around, key=lambda n: (n.end_line or 0) - (n.start_line or 0), default=None)
     return qual_of(inner.id) if inner is not None else ""
 

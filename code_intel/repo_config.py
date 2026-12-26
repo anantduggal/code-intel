@@ -47,6 +47,7 @@ _SECTION_KEYS: dict[str, frozenset[str]] = {
     "entry_points": frozenset({"metadata_decorators", "decorators"}),
     "mcp": frozenset({"tools"}),  # opt-in MCP tools by name or group (code_intel/advanced/mcp.py)
     "frameworks": frozenset({"enabled", "disabled"}),
+    "review": frozenset({"most_lines"}),  # changed lines that one review reads (code_intel/review/too_large.py MOST_LINES)
 }
 _REPO_KEYS = frozenset({"name", "path", "mount", "languages", "role", "display_name", "include", "exclude"})
 
