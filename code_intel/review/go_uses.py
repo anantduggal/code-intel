@@ -7,12 +7,15 @@ use is a name in the syntax that is bound to the definition (Go spec, "Declarati
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, TypeAlias
 
+from code_intel.constants import NodeKind
+from code_intel.models import Node
 from code_intel.review.go_breaks import sides, where_taken
 from pipeline.languages.engine import text
 from pipeline.languages.go_build import Taken, build_condition, head_of, replaced, taken_away
@@ -37,9 +40,10 @@ from pipeline.languages.go_types import GO_BASIC_TYPES
 if TYPE_CHECKING:
     from tree_sitter import Node as Tree
 
-    from code_intel.models import Edge, Node
+    from code_intel.models import Edge
     from code_intel.review.checks import Context
     from code_intel.review.judges import SideFiles
+    from code_intel.review.sources import Snapshot
     from pipeline.languages.go_surface import Package, Surface
 
 
@@ -69,8 +73,8 @@ class _NoLinks:
 class TwoSides:
     """What the questions here need of a change where no review of it runs."""
 
-    base: SideFiles
-    head: SideFiles
+    base: SideFiles | Snapshot
+    head: SideFiles | Snapshot
     go_sides: tuple[Surface, Surface] | None = None
     go_uses: GoUses | None = None
     hix: _NoLinks = field(default_factory=_NoLinks)
@@ -79,13 +83,28 @@ class TwoSides:
 class GoJudge:
     """:class:`~code_intel.review.judges.Judge` for Go."""
 
-    def __init__(self, base: SideFiles, head: SideFiles) -> None:
+    def __init__(self, base: SideFiles | Snapshot, head: SideFiles | Snapshot) -> None:
         self._change = TwoSides(base, head)
+        self._told: set[tuple[str, str, str]] = set()  # folder, package and name of the values that are gone
 
     def settles(self, gone: Node) -> bool:
         """A name of a package. A method is known here by its name alone, and one of another type can have that; what a function declares inside is
         used in it alone."""
         return not {".", "#"} & set(_name(gone))
+
+    def values_gone(self, path: str, home: str) -> Iterator[Node]:
+        """Another file of the package can have the name now, for all builds or for some. One that is another value there is no less there. Each name of
+        a package once, whichever of its files had it."""
+        change, file = self._change, Node(f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}", "", NodeKind.FILE, path)
+        kept(change).moved[path] = home
+        before = sides(change)[0].seen_from(_folder(path), _called(change, file), path)
+        now = _package(change, file, path)
+        for name in (name for name, files in before.values.items() if path in files and name != "_"):
+            here = [place.line for place in before.builds[name].values() if place.path == path]
+            stays = name in now.values and before.builds[name].keys() <= now.builds[name].keys()
+            if here and not stays and name not in now.unreadable and (_folder(path), before.name, name) not in self._told:
+                self._told.add((_folder(path), before.name, name))
+                yield Node(f"{path}:{name}:{NodeKind.VARIABLE}", name, NodeKind.VARIABLE, path, min(here))
 
     def lines(self, gone: Node, home: str, path: str) -> dict[int, str | None]:
         """A name belongs to its folder: which file of that has it now does not matter."""
@@ -146,6 +165,9 @@ def lost_to(
         # the language's own takes the place, as `min` since Go 1.21, where the call is one of that as well
         own = "." not in name and name in _built_in(head.oldest_go(after.at))
         return None if own and not any(calls.is_no_call_of_the_language(use, name) for use in uses) else ""
+    if name in before.values and all(meaning.kind == "type" for _home, meaning in has.values()):
+        if any(calls.asks_for_a_value(use, after) for use in uses):
+            return ""  # a type is no value (Go spec, "Operands")
     # what it took and gave is read as its names mean now: who writes `Order` has the type that the alias stands for
     was = [head.spelled(after if home is before else head.at(home.at) or home, meaning) for home, meaning in had.values()]
     now = [head.spelled(home, meaning) for home, meaning in has.values()]
@@ -308,6 +330,7 @@ def _names(ctx: Context | TwoSides, gone: Node, path: str, sure: bool) -> Iterat
             may = at in maybe or (no_module and "." in at.partition("/")[0] and f"/{at}".endswith(f"/{folder}" if folder else ""))
             if at in surely if sure else may and at not in surely:
                 imported |= {alias} if alias else {called, _called(ctx, gone)}
+    bare = (inside or "." in imported) and not of and not _is_anothers(ctx, gone, path, file, inside=inside)
     todo = [file.root]
     while todo:
         node = todo.pop()
@@ -321,10 +344,11 @@ def _names(ctx: Context | TwoSides, gone: Node, path: str, sure: bool) -> Iterat
             found = behind.start_byte in file.bound and file.bound[behind.start_byte] is None and text(behind, file.source) in imported
         else:
             found = (
-                (inside or "." in imported)
+                bare
                 and node.start_byte in file.bound
                 and file.bound[node.start_byte] is None
-                and not _is_field(node)
+                and not _is_declared_there(node)
+                and not _calls_in(ctx, path).is_field(node)
             )
         if found:
             yield node
@@ -339,15 +363,30 @@ def _behind(name: Tree) -> Tree | None:
     return before if before is not None and before.start_byte != name.start_byte else None
 
 
-def _is_field(name: Tree) -> bool:
-    """Whether a name is the key of a field: `row{price: 1}`. Where the type has a name, the text does not say that it is no map."""
-    element = name.parent
-    pair = element.parent if element is not None and element.type == "literal_element" else None
-    if pair is None or pair.type != "keyed_element" or pair.named_children[0] != element:
-        return False
-    literal = pair.parent.parent if pair.parent is not None else None
-    kind = literal.child_by_field_name("type") if literal is not None and literal.type == "composite_literal" else None
-    return kind is None or kind.type not in ("map_type", "slice_type", "array_type", "implicit_length_array_type")
+def _is_declared_there(name: Tree) -> bool:
+    """Whether a name stands for itself alone: the package's, a type's where that is declared, and a parameter's where the function has no body:
+    `List(limit int)` in an interface, `func(limit int)`."""
+    around = name.parent
+    is_one = around is not None and around.type in ("parameter_declaration", "variadic_parameter_declaration", "type_spec", "type_alias")
+    return name.type == "package_identifier" or (is_one and around is not None and name in around.children_by_field_name("name"))
+
+
+def _is_anothers(ctx: Context | TwoSides, gone: Node, path: str, file: Syntax, *, inside: bool) -> bool:
+    """Whether the bare name of the definition leads elsewhere in this file: an import has that name now, or brings it (`import . "shop/tax"`), or
+    the file's own package declares it. No file could have both (Go spec, "Declarations and scope")."""
+    head, name, home = sides(ctx)[1], _name(gone), _package(ctx, gone, path)
+    for alias, at in imports_of(file.root, file.source):
+        package = head.imported(at)
+        if alias == ".":  # it brings what the package exports
+            found = package is not None and package.at != home.at and name[:1].isupper() and name in package.means
+        elif alias or (package is not None and package.name):
+            found = name == (alias or (package.name if package is not None else ""))
+        else:  # its own source says what it is called, and mostly it is a part of the path: `gopkg.in/yaml.v3`, `example.com/golang-lru/v2`
+            found = name in re.split(r"[\W_]", "/".join(at.split("/")[-2:]))
+        if found:
+            return True
+    called = head_of(file.source.decode(errors="replace"))[1]
+    return not inside and name in head.seen_from(_folder(path), called, path).means
 
 
 _INTERFACES = frozenset({"error", "any", "comparable"})
@@ -493,6 +532,49 @@ class _Calls:
             return len({is_text for _each_one, is_text in constants}) > 1
         named = {kind for kind in types if len(kind) == 1 and kind[0][0] in (BASIC, NAMED)}
         return len(named) > 1 or any(self._does_not_fit(each, (), types[0], ()) for each, _is_text in constants)
+
+    def asks_for_a_value(self, use: Tree, home: Package) -> bool:
+        """Whether only a value can stand where a name does that is a type of *home* now, and it is not called: `x + Limit`. The type itself is meant in
+        `var m Limit`, in `(*Limit)(nil)` and before a method, `Limit.String` (Go spec, "Conversions", "Method expressions")."""
+        around = _with_brackets(use)[0].parent
+        if around is None or _is_surely_a_type(use) or self._call(use) is not None:
+            return False
+        if around.type == "selector_expression":
+            member = f"{text(use, self.file.source)}.{text(part(around, 'field'), self.file.source)}"
+            return all(meaning.kind != "function" for _home, meaning in self.head.meanings(home, member).values())
+        return not (around.type == "unary_expression" and part(around, "operator").type == "*" and _is_in_parentheses(around))
+
+    def is_field(self, name: Tree) -> bool:
+        """Whether a name is the key of a field, `row{price: 1}`, and not one of a map or the place in a list. Where nobody here knows the type, it is one."""
+        element = name.parent
+        pair = element.parent if element is not None and element.type == "literal_element" else None
+        if pair is None or pair.type != "keyed_element" or pair.named_children[0] != element:
+            return False
+        return self._underlying(self._type_of_literal(pair.parent))[:1] not in (((SIGN, "map"),), ((SIGN, "["),))
+
+    def _made_of(self, kind: Tree) -> Written:
+        """A type that is written in the file, as far as it is known: a map stays one where nobody here knows what it holds, and how long an array is
+        does not matter."""
+        if kind.type == "map_type":
+            return ((SIGN, "map"), (SIGN, "["), *self._made_of(part(kind, "key")), (SIGN, "]"), *self._made_of(part(kind, "value")))
+        if kind.type in ("array_type", "implicit_length_array_type", "slice_type"):
+            return (*_LIST, *self._made_of(part(kind, "element")))
+        if kind.type == "pointer_type":
+            return ((SIGN, "*"), *self._made_of(kind.named_children[0]))
+        return self._written(kind)
+
+    def _type_of_literal(self, literal: Tree | None) -> Written:
+        """The type of what stands in `{...}`: as it is written before that, or as the literal around it says (Go spec, "Composite literals")."""
+        around = literal.parent if literal is not None else None
+        if around is None or around.type not in ("composite_literal", "literal_element"):
+            return ()
+        if around.type == "composite_literal":
+            return self._made_of(part(around, "type"))
+        pair = around.parent
+        is_pair = pair is not None and pair.type == "keyed_element"
+        key, value = self._held(self._type_of_literal(pair.parent if is_pair and pair is not None else pair))
+        kind = key if is_pair and pair is not None and pair.named_children[0] == around else value
+        return kind[1:] if kind[:1] == ((SIGN, "*"),) else kind  # `[]*Row{{price: 1}}`
 
     def refuses(self, use: Tree, now: Spelled, was: Spelled | None = None) -> bool | None:
         """Whether Go refuses a use as it stands, with what the name is now; None where the text does not say. ``was``: what fitted so far."""
@@ -1061,6 +1143,10 @@ def _with_brackets(use: Tree) -> tuple[Tree, list[Tree]]:
             break
         at = around
     return at, types
+
+
+def _is_in_parentheses(given: Tree) -> bool:
+    return given.parent is not None and given.parent.type == "parenthesized_expression"
 
 
 def _is_surely_a_type(use: Tree) -> bool:

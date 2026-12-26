@@ -23,6 +23,7 @@ from code_intel.pr.removed import removed_impact
 from code_intel.review import removed_uses as removed_uses_module
 from code_intel.review.engine import review
 from code_intel.review.findings import _mark_covered
+from code_intel.review.issues import from_graph
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Verdict, lines_naming, named_in_code, removed_uses
 from code_intel.review.touched import range_diff, touched_symbols
@@ -929,6 +930,50 @@ def test_a_file_that_is_deleted_leaves_its_name_to_a_library_where_nothing_else_
     report = _impact(tmp_path, base, {file: None})
     assert _said_of(report, file, user, 1) == ("broken" if stays is not None else "unclear")
     assert _is_reviewed(tmp_path, user, 1) == (stays is not None or "/" not in file)
+
+
+RUNS_UTIL = "from util import fetch_rate\n\n\ndef run():\n    return fetch_rate(1)\n"
+LOOKS_IN = (
+    "import sys\nfrom pathlib import Path\n\nsys.path.insert(0, str(Path(__file__).parents[1] / '{}'))\n\nfrom util import fetch_rate\n"
+)
+MORE = LIB.replace("def keep", "def more")
+#: A helper that is deleted: what was there, what the change does, and the lines that break unless something outside gives the module, by its name.
+HELPERS = {
+    "beside a script": ({"jobs/util.py": LIB, "jobs/run.py": RUNS_UTIL}, {}, {"jobs/run.py": (1, 5)}, "util"),
+    "at the top": ({"util.py": LIB, "run.py": RUNS_UTIL}, {}, {"run.py": (1, 5)}, "util"),
+    "by its module": ({"jobs/util.py": LIB, "jobs/run.py": "import util\n\nutil.fetch_rate(1)\n"}, {}, {"jobs/run.py": (3,)}, "util"),
+    "another folder has one of its own": (
+        {"jobs/util.py": LIB, "jobs/run.py": RUNS_UTIL, "desk/util.py": MORE, "desk/run.py": "from util import more\n"}, {}, {"jobs/run.py": (1, 5)}, "util"
+    ),
+    "a test looks in its folder": ({"jobs/util.py": LIB, "tests/test_util.py": LOOKS_IN.format("jobs")}, {}, {"tests/test_util.py": (6,)}, "util"),
+    "a folder goes whole": (
+        {"api/kit/util.py": LIB, "api/kit/__init__.py": "", "api/run.py": RUNS_UTIL.replace("util", "kit.util")}, {"api/kit/__init__.py": None}, {"api/run.py": (1, 5)}, "kit.util"
+    ),
+    "the script looks where another one is": ({"jobs/util.py": LIB, "jobs/run.py": LOOKS_IN.format("vendor"), "vendor/util.py": LIB}, {}, {}, ""),
+    "a package takes its place": (
+        {"jobs/util.py": LIB, "jobs/run.py": RUNS_UTIL}, {"jobs/util/__init__.py": "from .core import *\n", "jobs/util/core.py": LIB}, {}, ""
+    ),
+    "a module that is built takes its place": ({"jobs/util.py": LIB, "jobs/run.py": RUNS_UTIL}, {"jobs/util.pyx": LIB}, {}, ""),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(("before", "change", "lines", "module"), HELPERS.values(), ids=HELPERS)
+def test_who_imports_a_helper_that_is_deleted_is_told_what_it_hangs_on(tmp_path, before, change, lines, module):
+    """Python can find an installed package of that name now, and nothing in a project says that there is none: a warning with the line, and no error."""
+    file = next(iter(before))
+    report = _impact(tmp_path, before, {file: None, **change})
+    unless = f", unless something outside the repository gives `{module}`"
+    unclear = [
+        ref for x in report["removed"] if x["file_path"] == file and x["name"] == "fetch_rate" for ref in x["unclear"] if "where" in ref
+    ]
+    assert {ref["file_path"]: tuple(ref["lines"]) for ref in unclear} == lines and {ref["where"] for ref in unclear} <= {unless}
+    found = review(tmp_path / "repo", "HEAD~1..HEAD")
+    told = [f for f in found.findings if f.rule == "removed-still-referenced" and any(e.path in ("run.py", *before) for e in f.evidence)]
+    assert {f.severity for f in told} == ({"warning"} if lines else set()), [f.title for f in told]
+    for path, (first, *_) in lines.items():
+        says = f"`fetch_rate` went with {file}: {path}:{first} breaks{unless}"
+        assert says in [f.title for f in told] and any(says in note for note in from_graph(found, with_model=True)[1])
+        assert f"{path}:" in render_markdown(report) and unless in render_markdown(report)
 
 
 def _said_of(report: dict, file: str, user: str, line: int) -> str | None:

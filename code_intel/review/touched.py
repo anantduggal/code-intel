@@ -29,9 +29,9 @@ from code_intel.review.file_values import VALUE_KINDS, file_values
 from code_intel.review.go_types_same import GoTypes
 from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, TYPE_PARAMETERS, Differs, Head, differs, exported_apart, head_of, is_asked_for
 from code_intel.review.linemap import Diff, LineIndex, git_diff
-from code_intel.review.own_code import Definition, dropped_attributes, module_level_lines, python_code, quiet_lines
+from code_intel.review.own_code import Definition, comments_between, dropped_attributes, module_level_lines, python_code, quiet_lines
 from code_intel.review.parameters import TS
-from code_intel.review.removed_uses import runs_unnamed
+from code_intel.review.removed_uses import asks_who_uses, runs_unnamed
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
@@ -115,11 +115,14 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
             if f.new_path not in unread.unread_head and f.hunks:
                 was, now = _File(base, f.old_path, f.removed_lines, had), _File(head, f.new_path, f.added_lines, has)
                 _compare(was, now, sides, go, f.old_path in unread.unread_base, out, came, went)
-                gone |= {(name, value.code) for name, value in was.values.items() if name not in {*now.values, *now.variables}}
+                lost = {name: value for name, value in was.values.items() if name not in {*now.values, *now.variables}}
+                gone |= {(name, value.code) for name, value in lost.items()}
                 fresh += [(now.variables[name], now.values[name].code) for name in now.only(was)]
                 # Who imports a constant that is exported no more is not found by who reads its value.
                 told = {name for name in now.with_value(was) if was.values[name].is_told_by(now.values[name])}
-                if was.outside_symbols(told) or now.outside_symbols({*told, *now.only(was)}):
+                # each of them by ``removed_uses.passed_on``, but for one that is a function or a type now: of that not every use is told
+                looked_up = lost.keys() - {n.name for n in now.symbols} if asks_who_uses(was.path) else set[str]()
+                if was.outside_symbols({*told, *looked_up}) or now.outside_symbols({*told, *now.only(was)}):
                     out.loose.append(f.new_path or f.old_path or "")
             elif f.hunks:
                 was = _File(base, f.old_path, {line for h in f.hunks for line in range(h.old_start, h.old_start + h.old_len)})
@@ -379,7 +382,7 @@ class _File:
             return (self.changed - (lines_told - not_told)) & module_level_lines(source)
         own = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)}
         lines = as_lines(source.decode("utf-8", "replace"))
-        quiet = quiet_lines(self.path, source)
+        quiet = quiet_lines(self.path, source) | comments_between(self.path, source)
         return {ln for ln in self.changed - own - quiet - (lines_told - not_told) if ln <= len(lines) and lines[ln - 1].strip()}
 
     @cached_property

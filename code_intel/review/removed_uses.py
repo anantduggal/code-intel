@@ -43,7 +43,7 @@ from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import FUNCTIONS, Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
-from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blob, read_listed
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_names import DEFAULT, TsFiles, either
 from code_intel.review.word_search import lines_naming
 from pipeline.import_resolver import ModuleFiles
@@ -51,6 +51,7 @@ from pipeline.languages import code_that_can_use, load_plugins, runs_through_its
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import lines_with_name
 from pipeline.languages.of_file import LANGUAGE, as_text_says, as_written, is_python, is_python_text, suffix, with_ending
+from pipeline.package_names import names_declared
 from pipeline.py_imports import PyImport, records
 from pipeline.source import parse_python
 
@@ -65,7 +66,7 @@ _IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_ge
 
 
 #: The languages in which a judge of their own says what a definition took with it, by the ending of its file.
-_JUDGES: dict[str, Callable[[SideFiles, SideFiles], Judge]] = {".go": GoJudge}
+_JUDGES: dict[str, Callable[[SideFiles | Snapshot, SideFiles | Snapshot], Judge]] = {".go": GoJudge}
 
 
 _FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
@@ -73,6 +74,10 @@ _FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
 _BRINGS = re.compile(r"""(?:\bfrom|\bimport|\brequire)\b.*['"]""")
 #: A line of a longer import or export: ``rate,``, ``LIMIT as MOST, Base)``.
 _ONLY_NAMES = re.compile(r"(?!\s*import\b)[\s\w,(){}]*(?:[#\\].*)?")
+
+
+#: In the metadata of a name that a file gave and gives no more: the file defined it.
+_DEFINED = "defined_there"
 
 
 class Verdict(StrEnum):
@@ -102,7 +107,7 @@ class Use:
         None  # the first lines of the definitions around it, outermost first; None where nobody said (Python does)
     )
     is_import: bool = False  # it only takes the name from another file, or gives it on from there
-    where: str = ""  # in words, the builds in which it is so: " on windows"; "" for all
+    where: str = ""  # in words, the builds in which it is so: " on windows"; or what it hangs on: ", unless .."; "" for always
 
 
 class Queryable(Protocol):
@@ -260,7 +265,10 @@ class _InMemory:
         return {self.base.file_of(e.source_id) for e in links if e.type == EdgeType.IMPORTS}
 
     def judge(self, ending: str) -> Judge | None:
-        """A review asks the judge of a language itself, with its graph (:func:`~code_intel.review.go_uses.lost_to`)."""
+        """For the constants and variables that are gone. Of all else a review asks the judge of a language itself, with its graph
+        (:func:`~code_intel.review.go_uses.lost_to`)."""
+        made = _JUDGES.get(ending)
+        return made(self.base.snap, self.head.snap) if made is not None else None
 
 
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
@@ -319,13 +327,14 @@ def _function_at(at: Place, depth: int) -> str:
 
 
 def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
-    """The names that a changed file only passed on (an import of Python, a re-export) and gives no more, each like a definition that was
-    removed there, with who still takes it from there. The graph has no node for such a name, so nothing else says that it went. One that
-    a *removed* definition of its language had is told with that one (:meth:`_Head._was`)."""
+    """The names that a changed file gave and gives no more, but for the functions and classes that are *removed*, each like a definition that
+    was removed there, with who still takes it from there: what it only passed on (an import of Python, a re-export), and in a language with a
+    judge its constants and variables. A name that was passed on and that a *removed* definition of its language had is told with that one
+    (:meth:`_Head._was`)."""
     told = {(n.name, ending) for n in removed if class_id_of(n) is None for ending in code_that_can_use(as_written(n))}
-    paths = sorted(f.old_path for f in head.diff.files if f.old_path and _may_lose_an_import(f))
+    paths = sorted(f.old_path for f in head.diff.files if f.old_path and (_may_lose_an_import(f) or asks_who_uses(f.old_path)))
     defaults = {n.file_path for n in removed if head.was_the_default(n)}  # told with that definition
-    gone = [n for path in paths for n in head.passed_on(path) if (n.name, suffix(as_written(n))) not in told]
+    gone = [n for path in paths for n in head.passed_on(path) if was_defined_there(n) or (n.name, suffix(as_written(n))) not in told]
     gone = [n for n in gone if n.name != DEFAULT or n.file_path not in defaults]
     hits = head.lines_with(
         {n.name for n in gone if n.name != DEFAULT}.union(*(_written_as(n.file_path) for n in gone if n.file_path.endswith(".py")))
@@ -334,6 +343,16 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(there[n.id], n, head.text)))) for n in gone]
     left = [(n, [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)]) for n, uses in found]
     return [(n, uses) for n, uses in left if uses]
+
+
+def was_defined_there(gone: Node) -> bool:
+    """One of :func:`passed_on` that its file defined itself, a constant say, and did not only pass on."""
+    return bool((gone.metadata or {}).get(_DEFINED))
+
+
+def asks_who_uses(path: str) -> bool:
+    """Whether :func:`passed_on` looks for who uses a constant or a variable that this file has no more."""
+    return suffix(path) in _JUDGES
 
 
 def _may_lose_an_import(file: FileDiff) -> bool:
@@ -451,13 +470,25 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
             out |= {Use(path, line, Verdict.FOUND) for line in module.given_by_an_import(now.name)}
     head.find_setters(sorted({n for module, refs in read for ref in refs for n in module.variables_in(ref.on, ref.at)}))
     for module, refs in read:
-        out |= {
-            Use(module.path, ref.line, _verdict(head, module, ref, now) or Verdict.UNSEEN, ref.at.owners, ref.imported is not None)
-            for ref in refs
-        }
+        word = head.only_from_outside(module.path, gone.file_path)
+        for ref in refs:
+            verdict = _verdict(head, module, ref, now) or Verdict.UNSEEN
+            unless = f", unless something outside the repository gives `{word}`" if word and word in _taken_from(module, ref) else ""
+            is_import, where = ref.imported is not None, unless if verdict is Verdict.UNCLEAR else ""
+            out.add(Use(module.path, ref.line, verdict, ref.at.owners, is_import, where))
     if any(v.verdict is Verdict.BROKEN for v in out) and any(head.may_set(m, now) for m, _ in read):
         out = {replace(u, verdict=Verdict.UNCLEAR) if u.verdict is Verdict.BROKEN else u for u in out}
     return sorted(out, key=lambda u: (u.path, u.line))
+
+
+def _taken_from(module: Module, ref: Ref) -> set[str]:
+    """The modules that a use takes the name from, as its file imports them: ``util`` for ``rate`` after ``from util import rate``, and for ``util.rate``."""
+    on = ref.on
+    while isinstance(on, ast.Attribute):
+        on = on.value
+    bound = module.binding(on.id if isinstance(on, ast.Name) else ref.bare, ref.at) if ref.imported is None else ([ref.imported], ref.at)
+    by = [one for one in (bound[0] if bound is not None else module.stars) if one is not None]
+    return {way for one in by for way in (one.module, f"{one.module}.{one.name}")}
 
 
 def _where_it_was(head: _Head, gone: Node) -> Node:
@@ -669,11 +700,13 @@ class _Head:
 
     def judge(self, gone: Node) -> Judge | None:
         """Who settles the uses of a definition, where its language has a judge that can."""
-        ending = suffix(as_written(gone))
+        judge = self._judge_of(suffix(as_written(gone)))
+        return judge if judge is not None and judge.settles(gone) else None
+
+    def _judge_of(self, ending: str) -> Judge | None:
         if ending not in self._judges:
             self._judges[ending] = self.side.judge(ending)
-        judge = self._judges[ending]
-        return judge if judge is not None and judge.settles(gone) else None
+        return self._judges[ending]
 
     def lines_with(self, names: set[str]) -> dict[str, dict[str, dict[int, str]]]:
         """Those of the side; each name is searched for once."""
@@ -842,7 +875,10 @@ class _Head:
         return suffix(path if suffix(path) else as_text_says(path, self.side.before(path) or "")) in self.ts.extensions
 
     def passed_on(self, path: str) -> Iterator[Node]:
-        """The names that the file with this old path gave without defining them, and does not give now."""
+        """The names that the file with this old path gave without a definition that is asked for by itself, and does not give now."""
+        if asks_who_uses(path) and (judge := self._judge_of(suffix(path))) is not None:
+            yield from (replace(n, metadata={_DEFINED: True}) for n in judge.values_gone(path, self.moved.get(path, path)))
+            return
         if self._was_typescript(path):
             before, language = self.side.before(path), {} if suffix(path) else {LANGUAGE: "typescript"}
             for name, line in self.ts.exported_no_more(self.moved.get(path, path), path, before or ""):
@@ -935,10 +971,8 @@ class _Head:
             return self._file_beside(there, module)
         if not certain and len(own := [file for file in found if _is_around(file, module, path)]) == 1:
             return own
-        by_python = (
-            not dots and module.partition(".")[0] in sys.stdlib_module_names and not all(self._has_the_name(at, module) for at in found)
-        )
-        return found if (certain and not by_python) or not found else [*found, ""]
+        from_outside = not dots and any(self._leaves_the_name(at, module) for at in found)
+        return found if (certain and not from_outside) or not found else [*found, ""]
 
     def _file_beside(self, there: str, module: str) -> list[str]:
         """What an import of the absolute *module* means in the folder of the file *there*, which has the name. Python looks first in the
@@ -952,6 +986,44 @@ class _Head:
             return []
         first = self._starts_in(folder) or not self._modules_by_name.is_a_package(folder.replace("/", "."))
         return [there] if first and self._has_the_name(there, module) else [there, ""]  # what the file gave can come from a library now
+
+    def _leaves_the_name(self, file: str, module: str) -> bool:
+        """The *file* is gone, and nothing here has the first word of the *module* any more: from now on an installed package can give it, and nothing in a
+        project says that none does. Not so where the project is itself what is installed under that name, and one that only went elsewhere in the
+        project was not given up for a package. What Python has itself is there in any case."""
+        top = module.partition(".")[0]
+        ours = top in self._own_names or file in self.moved or file in self._came_from.values()
+        return not self._has_the_name(file, module) and (not ours or top in sys.stdlib_module_names)
+
+    @cached_property
+    def _own_names(self) -> frozenset[str]:
+        """The names under which the projects that lost a file say that they are imported."""
+        return names_declared(self.text, self._deleted)
+
+    def only_from_outside(self, path: str, file: str) -> str:
+        """The module that *path* imports by a bare name and that was this *file*, which is gone, where nothing in the project gives it now; else ""."""
+        for rec in self._modules_by_name.imports_of.get(path, ()) if file in self._deleted else ():
+            written = rec.get("module_path", "") if not rec.get("dot_count") else ""
+            for module in (written, *(f"{written}.{n[0]}" for n in rec.get("names", ()))) if written else ():
+                if file not in self._files_by(self._modules_by_name, path, module):
+                    continue
+                here = any(self._files_by(self._modules_now, path, module)) and self._looks_elsewhere(path)
+                pythons = module.partition(".")[0] in sys.stdlib_module_names
+                return "" if here or pythons or self._is_built_now(file) or self._has_the_name(file, module) else module
+        return ""
+
+    def _looks_elsewhere(self, path: str) -> bool:
+        """The file changes where Python looks for its imports: by ``sys.path``."""
+        module = self.module(path)
+        refs = module.references("path") if module is not None else ()
+        return module is not None and any(
+            ref.imported.module == "sys" if ref.imported is not None else module.origin(ref.on, ref.at) == "sys" for ref in refs
+        )
+
+    def _is_built_now(self, file: str) -> bool:
+        """The same change brings a file of that name with another ending: ``rates.pyx`` for ``rates.py``."""
+        new = (PurePosixPath(f.new_path) for f in self.diff.files if f.new_path and f.old_path != f.new_path)
+        return any(one.with_suffix("") == PurePosixPath(file).with_suffix("") for one in new)
 
     def _has_the_name(self, file: str, module: str) -> bool:
         """The first word of the *module*, whose *file* this is or was, still means something there: the file, or others in its folder."""

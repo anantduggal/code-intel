@@ -187,6 +187,7 @@ class Package:
     unreadable: dict[str, Place] = field(default_factory=dict)  # each word in what a syntax error spoils
     means: dict[str, dict[str, Meaning]] = field(default_factory=dict)  # `Open`, `File.Close` -> what it is, by the build_condition
     interfaces: set[str] = field(default_factory=set)
+    values: dict[str, set[str]] = field(default_factory=dict)  # each name that a `const` or a `var` declares -> the files in which one does
 
 
 _ERRORS = Package("", members={"error": {name: Member(Place("", 0, 0), ("", "error")) for name in ERROR_METHODS}})
@@ -279,6 +280,7 @@ class _File:
                     values = spec.child_by_field_name("value")
                     for i, name in enumerate(names):
                         self._declare(name, decl)
+                        self.package.values.setdefault(text(name, self.source), set()).add(self.path)
                         value = values.named_children[i] if values is not None and len(values.named_children) == len(names) else None
                         self._means(text(name, self.source), self._value(written, value, constant=spec.type == "const_spec"))
                         kind = written or _made_by(value)

@@ -12,11 +12,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.review.wording import PlainStrings
+from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.source import parse_python
 from pipeline.ts_components import markup_lines
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_parser import parse_file
+from pipeline.ts_recover import lines_of_modules
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -124,16 +126,34 @@ def module_level_lines(source: bytes) -> set[int]:
     return out
 
 
+#: Comments that the tools of Go obey (https://pkg.go.dev/cmd/compile#hdr-Compiler_Directives, https://pkg.go.dev/cmd/go#hdr-Build_constraints,
+#: https://pkg.go.dev/cmd/cgo#hdr-C_references_to_Go).
+_FOR_GO = (b"//go:", b"// +build", b"//line ", b"//export ")
+
+
 def quiet_lines(path: str, source: bytes) -> set[int]:
     """The lines of a TS/JS file that hold no code: comments alone, or nothing. Empty for any other file."""
     if suffix(as_text_says(path, source)) not in _TS_EXTENSIONS:
         return set()
     parsed = parse_file(path, source)
     code = markup_lines(source, parsed.source) if parsed.code is not None else set[int]()
-    stack: list[Any] = [parsed.tree.root_node]
+    code.update(lines_of_modules(parsed.tree, parsed.source))
+    return _without_code(parsed.tree.root_node, source, code)
+
+
+def comments_between(path: str, source: bytes) -> set[int]:
+    """The same of a Go file, for what stands between its functions and types. What a tool of Go obeys is code: ``//go:embed``. Empty for any
+    other file."""
+    tree = syntax_tree(path, source) if suffix(path) == ".go" else None
+    return _without_code(tree.root_node, source, set(), _FOR_GO) if tree is not None else set()
+
+
+def _without_code(root: Any, source: bytes, code: set[int], obeyed: tuple[bytes, ...] = ()) -> set[int]:
+    """*code*: lines that hold some for another reason. *obeyed*: how a comment begins that is code."""
+    stack: list[Any] = [root]
     while stack:
         node = stack.pop()
-        if node.type == "comment":
+        if node.type == "comment" and not (obeyed and (node.text or b"").startswith(obeyed)):
             continue
         if node.child_count == 0 or "string" in node.type:  # a string whole: its text can look like a comment
             code.update(range(node.start_point[0] + 1, node.end_point[0] + 2))

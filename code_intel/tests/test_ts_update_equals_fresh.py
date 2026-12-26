@@ -752,6 +752,29 @@ def test_the_first_override_of_a_method_comes_and_goes_in_another_file(tmp_path:
     assert marks == [True, False]
 
 
+def test_a_type_that_is_named_with_its_module_changes(tmp_path: Path) -> None:
+    """Nothing but ``import("./shop").Shop[]`` leads from one file to the other, also where a file between them names the type for a third."""
+    files = {
+        "src/shop.ts": "export class Shop { open() { return 1 } }\n",
+        "src/use.ts": "export function use(shops: import('./shop').Shop[]) { return shops[0].open() }\n",
+        "src/held.ts": "export interface Held { shops: import('./shop').Shop[] }\n",
+        "src/far.ts": "import type { Held } from './held'\n\nexport function far(held: Held) { return held.shops[0].open() }\n",
+    }
+    steps = [
+        lambda web: web.write("src/shop.ts", files["src/shop.ts"].replace("open()", "close()")),
+        lambda web: web.write("src/shop.ts", "// again\n" + files["src/shop.ts"]),
+        lambda web: web.write("src/use.ts", files["src/use.ts"].replace("[]", " | null").replace("[0]", "?")),
+    ]
+    called = []
+    for _, updated, fresh in _kept_and_fresh(tmp_path, "its own", files, steps):
+        assert updated == fresh
+        opens = "target_id='src/shop.ts:Shop.open:Method'"
+        called.append(
+            [any(row.startswith(f"Edge(source_id='src/{user}.ts:{user}:Function', {opens}") for row in fresh) for user in ("use", "far")]
+        )
+    assert called == [[False, False], [True, True], [True, True]]
+
+
 def test_what_a_mixin_is_given_changes(tmp_path: Path) -> None:
     """The function that makes the class, the calls of it and the base stand in four files. What one of them says is a link of another's."""
     mix = "export function mix(Base: any): any {\n  return class extends %s { open() { return 2 } }\n}\n"
