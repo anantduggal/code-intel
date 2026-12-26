@@ -58,7 +58,9 @@ class Whole:
     paths: list[list[str]] = field(default_factory=list)  # the files of each part
     others: list[str] = field(default_factory=list)  # "" when there is only one part
     unread: dict[str, str] = field(default_factory=dict)  # also those of which only the beginning is in a part
-    lines: dict[tuple[int, str], str] = field(default_factory=dict)  # of a file whose text is cut: which of its lines a part has
+    lines: dict[tuple[int, str], str] = field(
+        default_factory=dict
+    )  # of a file whose text is cut: which of its altered stretches a part has
 
 
 def room(model: str) -> int:

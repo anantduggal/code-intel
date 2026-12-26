@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code_intel.review import cited
+from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.issues import Issue, _once, as_said
 from code_intel.review.linemap import parse_unified
-from code_intel.review.llm import OF_A_CHANGE, Asks, _answer_rows, _ask, _issue_row, _readable, issues_prompt
-from code_intel.review.shares import ROOM, File, Piece, Share, numbered, shares
+from code_intel.review.llm import AT_ONCE, OF_A_CHANGE, Asks, _answer_rows, _ask, _issue_row, _readable, issues_prompt
+from code_intel.review.shares import MOST_PARTS, ROOM, File, Piece, Share, Shared, numbered, shares
 from code_intel.review.whole import Whole, patches, room, split, written_by_tools
 
 if TYPE_CHECKING:
@@ -40,44 +41,49 @@ class Questions:
 
 def questions(repo: Path, report: Report, change: str, says: str, model: str) -> Questions:
     """*change*: the text of the diff. *says*: what its author writes about it. The changed files stand below the diff, the shortest first, as many as
-    there is room for. Where they are more than one reader goes through well, each part has the diff and the text of its own files."""
+    there is room for. Where they are more than one reader goes through well, each part has the diff and the text of its own files; CODEX_MODEL gets one question."""
     whole, lines_of = split(repo, report.head_sha, change, room(model)), cited.sides(report, repo)
     out = Questions([], Whole(unread=whole.unread))
+    most = MOST_PARTS // max(len(whole.parts), 1)  # a change that no question holds is several already: they share the number
     tools = written_by_tools(repo, report.head_sha, [path for paths in whole.paths for path in paths])
     for diff, paths, others in zip(whole.parts, whole.paths, whole.others, strict=True):
         said = [_asks(says, OF_A_CHANGE), f"## The diff\n{diff}", *([others] if others else []), ""]
         lines = {path: found for path in paths if path not in tools and _is_text(found := lines_of("head", path))}
         files, shown = {path: numbered(found) for path, found in lines.items()}, dict[str, str]()
-        left = room(model) - len(diff)
+        left = has_room = room(model) - len(diff)
         for path, code in sorted(files.items(), key=lambda one: len(one[1])):
             if len(code) <= left:
                 left -= len(code)
                 shown[path] = code
         out.in_one.append("\n".join(said) + _whole(shown))
-        parts = list[Share]()
-        if sum(map(len, files.values())) > ROOM:
+        shared = Shared([], [])
+        # CODEX_MODEL is four times as dear, and nobody has measured it in parts
+        if model != CODEX_MODEL and most > 1 and sum(map(len, files.values())) > ROOM:
             of = dict.fromkeys(paths, "")
             for patch in patches(diff):
                 of[patch.path] += patch.text
             old = {f.new_path: f.old_path for f in parse_unified(diff).files if f.new_path and f.old_path}
             before = {path: lines_of("base", path) or lines_of("base", old.get(path, path)) for path in paths if path not in tools}
             was = {path: found for path, found in before.items() if _is_text(found)}
-            parts = shares([File(path, lines.get(path, []), was.get(path, []), of[path], path in shown) for path in paths], tools, ROOM)
+            shared = shares([File(path, lines.get(path, []), was.get(path, []), of[path]) for path in paths], tools, ROOM, has_room, most)
+        parts = shared.parts
         if len(parts) < 2:
-            if parts:  # tests and prose for which there is no room are read by the diff
-                shown = {path: code for path, code in shown.items() if any(piece.path == path and piece.code for piece in parts[0].pieces)}
+            if parts and not any(piece.of for piece in parts[0].pieces):  # tests and prose for which there is no room are read by the diff
+                own = [(piece.path, piece.code) for piece in parts[0].pieces if piece.code]
+                shown = dict(sorted(own, key=lambda one: len(one[1])))
             _add(out, "\n".join(said) + _whole(shown), diff, paths, others)
             out.shown |= shown.keys()
             continue
         for n, part in enumerate(parts):
-            out.whole.lines |= {(len(out.texts), piece.path): piece.lines for piece in part.pieces if piece.lines}
-            out.shown |= {piece.path for piece in part.pieces if piece.code and not piece.lines}
+            changed = {path: list(pieces) for path, pieces in groupby((p for p in part.pieces if p.diff), key=lambda piece: piece.path)}
+            out.whole.lines |= {(len(out.texts), path): _lines(pieces) for path, pieces in changed.items() if pieces[0].of}
+            out.shown |= {piece.path for piece in part.pieces if piece.code and not piece.of}
             own = "".join(piece.diff for piece in part.pieces)
-            said = [_asks(says, A_PART), f"## The diff\n{own or NOTHING}", *([others] if others else []), ""]
+            said = [_asks(says, A_PART), f"## The diff\n{own}", *([others] if others else []), ""]
             code = "".join(_shown(_which(piece), piece.code) for piece in part.pieces if piece.code)
-            around = [_to_compare(part), _what_else(parts, n, paths), _yours(part, len(parts))]
+            around = [_to_compare(part), _what_else(shared, n, paths), _yours(part, len(parts))]
             text = "\n".join(said) + code + "".join(f"\n{one}\n" for one in around if one)
-            _add(out, text, own, [piece.path for piece in part.pieces], others)
+            _add(out, text, own, list(changed), others)
     return out
 
 
@@ -86,10 +92,6 @@ def _add(out: Questions, text: str, diff: str, paths: list[str], others: str) ->
     out.whole.parts.append(diff)
     out.whole.paths.append(paths)
     out.whole.others.append(others)
-
-
-#: The diff of a part of a long file in which nothing is changed.
-NOTHING = "(The change alters none of your lines. Report what goes wrong in them by what it alters elsewhere, and nothing else; no issue is a good answer.)"
 
 
 def _asks(says: str, asks: Asks) -> str:
@@ -111,29 +113,40 @@ def _to_compare(part: Share) -> str:
     return "\n".join(["## From other files of this change", why, *rows]).rstrip("\n") if rows else ""
 
 
-def _what_else(parts: Sequence[Share], n: int, paths: Sequence[str]) -> str:
-    """The names of all that part *n* does not have: the files of the others with their changed functions, and those that no person wrote."""
-    owned = {piece.path for part in parts for piece in part.pieces}
-    rows = [f"- {_named(piece)}" for k, part in enumerate(parts) if k != n for piece in part.pieces if piece.diff]
-    rows += [f"- {path} (no person wrote it)" for path in paths if path not in owned]
+def _what_else(shared: Shared, n: int, paths: Sequence[str]) -> str:
+    """The names of all that part *n* does not have: the files of the others with their changed functions, those that no person wrote, and what stays as it was of a
+    file that is cut."""
+    others = [piece for k, part in enumerate(shared.parts) if k != n for piece in part.pieces]
+    rows = [f"- {_named(piece)}" for piece in others if piece.diff]
+    rows += [f"- {path} (no person wrote it)" for path in paths if not any(p.path == path for part in shared.parts for p in part.pieces)]
+    still = sorted((piece for piece in [*others, *shared.unchanged] if not piece.diff), key=lambda piece: (piece.path, piece.first))
+    rows += [f"- {path}, lines {_lines(list(p))}: not changed" for path, p in groupby(still, key=lambda piece: piece.path)]
     return "\n".join(["## What else this change alters", *rows]) if rows else ""
 
 
+def _lines(pieces: Sequence[Piece]) -> str:
+    """Which lines these *pieces* of one file are: ``1-420, 900-1100 of 2100``."""
+    return f"{', '.join(f'{piece.first}-{piece.last}' for piece in pieces)} of {pieces[0].of}"
+
+
+def _where(piece: Piece) -> str:
+    return f"{piece.path}, lines {_lines([piece])}" if piece.of else piece.path
+
+
 def _which(piece: Piece) -> str:
-    return f"{piece.path}, lines {piece.lines}" if piece.lines else f"{piece.path}, whole"
+    return _where(piece) if piece.of else f"{piece.path}, whole"
 
 
 def _named(piece: Piece) -> str:
     """The file of a *piece*, and the functions in it that the change alters."""
-    where = f"{piece.path}, lines {piece.lines}" if piece.lines else piece.path
-    return f"{where}: {', '.join(piece.functions)}" if piece.functions else where
+    return f"{_where(piece)}: {', '.join(piece.functions)}" if piece.functions else _where(piece)
 
 
 def _yours(part: Share, many: int) -> str:
     """What a part is asked to do, behind all that it is to read."""
-    whole = [piece.path for piece in part.pieces if piece.code and not piece.lines]
-    cut = [_which(piece) for piece in part.pieces if piece.lines]
-    only = [piece.path for piece in part.pieces if not piece.code]
+    whole = [piece.path for piece in part.pieces if piece.code and not piece.of]
+    cut = [_where(piece) + ("" if piece.diff else " (not changed)") for piece in part.pieces if piece.code and piece.of]
+    only = [_where(piece) for piece in part.pieces if not piece.code]
     has = [
         ("the files that stand here whole", whole),
         ("of a longer file these lines", cut),
@@ -154,11 +167,12 @@ def _is_text(lines: list[str]) -> bool:
 
 
 def answers(asked: Questions, model: str, complete: Callable[[str, str], str]) -> list[str | Exception]:
-    """An answer to each question, all asked at the same time, or why it has none that can be read: none is asked twice. Where none has one, the first error ends
+    """An answer to each question, asked side by side, or why it has none that can be read: none is asked twice. Where none has one, the first error ends
     the review."""
     if not asked.texts:
         return []  # nobody could read a file of it (Questions.whole.unread)
-    [said], _ = _ask(_readable(complete, _rows), asked.texts, model, 1, at_once=len(asked.texts))
+    many = len(asked.texts)  # more than MOST_PARTS there are only of a change that no question holds, and these run as they did before
+    [said], _ = _ask(_readable(complete, _rows), asked.texts, model, 1, at_once=many if many <= MOST_PARTS else AT_ONCE)
     return said
 
 

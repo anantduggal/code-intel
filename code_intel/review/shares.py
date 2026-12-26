@@ -6,7 +6,10 @@ side, and each reader has the diff and the text of its own files alone. What bel
 - **By names.** A function, a class, a method or a constant that one file defines and another one uses links the two, the rarer the name, the more. The two parts
   with the strongest link become one while they fit, then those with files of one folder, then the smallest.
 - **Tests and prose** open no part: each goes to the code that it belongs to. Where there is no room for it whole, its diff belongs to that part.
-- **A file longer than a part** is cut between its functions, never in one.
+- **A file longer than a part** is cut between its functions, never in one. A stretch without a change opens no part: it stands beside another one of its file, or
+  beside what is tied to it, where there is room.
+- **At most** :data:`MOST_PARTS`: where there would be more, each part gets more room.
+- **Whole**, in all parts together, stands as much as in one question to the model: code before tests and prose, the files with the most altered lines first.
 - **What no person wrote** belongs to nobody.
 - **To compare.** The hunks of other parts that change what this one uses, or that use what this one changes, stand there as well, as far as there is room.
 
@@ -36,6 +39,9 @@ if TYPE_CHECKING:
 
 #: Characters of the changed files, with their line numbers, that one reader gets. A change that has no more is read by one alone.
 ROOM = 50_000
+MOST_PARTS = (
+    7  # of one review, for each of them costs an answer; where that is too few, each gets more room, and nothing is left out for it
+)
 TO_COMPARE = 5  # one part in how many of that is, at most, for the hunks of others
 _PROSE = re.compile(r"\.(?:mdx?|rst|txt|adoc)$", re.I)
 _HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)")
@@ -46,6 +52,7 @@ _DEFINES = re.compile(
 _DEFINES_NOT = re.compile(r"import|extern|package|parameter|field|property")
 _WORDS = ("identifier", "constant", "name")  # how the types of the leaves end that are names
 _ABOVE = re.compile(r"comment|^(?:attribute_item|decorator)$")  # what stands above a function and belongs to it
+_STRONG = 1.0  # a tie of a stretch without a change to a part: one name that nobody else has, or several that few have
 _COMMON = 400  # links that one name makes: with more of them it says nothing of any two files
 
 
@@ -57,7 +64,6 @@ class File:
     lines: Sequence[str]  # none of a file that is gone, or that is no text
     was: Sequence[str]  # before the change
     diff: str
-    is_shown: bool  # whether there is room for it whole; else its diff has to do
 
 
 @dataclass(frozen=True)
@@ -75,7 +81,10 @@ class Piece:
     path: str
     diff: str  # what the change does to it; "" where it does nothing to these lines
     code: str = ""  # its lines with their numbers; "" where the diff alone is there
-    lines: str = ""  # which ones, of a file that is cut: "1-420 of 2100"
+    first: int = 1
+    last: int = 0
+    of: int = 0  # how many lines the file has, where it is cut
+    altered: int = 0  # how many the change writes or takes away in the whole file
     functions: tuple[str, ...] = ()  # those that the change alters, and those that it takes away
     hunks: tuple[Hunk, ...] = ()
     defines: frozenset[str] = frozenset()
@@ -96,36 +105,77 @@ class Share:
     beside: list[Hunk]  # those of others, to compare
 
 
+@dataclass(frozen=True)
+class Shared:
+    parts: list[Share]
+    unchanged: list[Piece]  # stretches of long files that are in none of them, for the change leaves them as they are
+
+
 def numbered(lines: Sequence[str], first: int = 1) -> str:
     return "\n".join(f"{n} | {line}" for n, line in enumerate(lines, first))
 
 
-def shares(files: Sequence[File], tools: Collection[str] = (), room: int = ROOM) -> list[Share]:
-    """The parts, in the order of *files*; none where no code is changed. *tools*: the files that no person wrote. Each line of every other file is in one part."""
-    written = [file for file in files if not _is_nobodys(file.path, tools)]
-    pieces = [piece for file in written if not _is_beside(file.path) for piece in _pieces(file, room)]
-    many = len(pieces)
-    if not many:
-        return []
-    pieces += sorted((piece for file in written if _is_beside(file.path) for piece in _pieces(file)), key=lambda piece: len(piece.code))
-    links = _links(pieces)
-    parts = _joined(pieces[:many], links, room)
+def shares(
+    files: Sequence[File], tools: Collection[str] = (), room: int = ROOM, in_all: int | None = None, most: int = MOST_PARTS
+) -> Shared:
+    """At most so many parts, in the order of *files*; none where no code is changed. *tools*: the files that no person wrote. Each altered line of every other
+    file is in one part. *in_all*: how many characters of their text stand in all the parts together; what has no room is there by its diff."""
+    written = [(file, _both(file)) for file in files if not _is_nobodys(file.path, tools)]
+    to_compare = room // TO_COMPARE
+    while len((shared := _shared(written, room, in_all, to_compare)).parts) > most:
+        room += max(room // 10, 1)
+    return shared
+
+
+def _shared(written: Sequence[tuple[File, tuple[_Code, _Code]]], room: int, in_all: int | None, to_compare: int) -> Shared:
+    """The same with parts of so much *room*, however many they are."""
+    code = [piece for file, says in written if not _is_beside(file.path) for piece in _pieces(file, says, room)]
+    changed = sorted((piece for piece in code if piece.diff), key=lambda piece: -piece.altered)
+    if not changed:
+        return Shared([], [])
+    beside = sorted(
+        (piece for file, says in written if _is_beside(file.path) for piece in _pieces(file, says)), key=lambda piece: len(piece.code)
+    )
+    pieces = _with_room([*changed, *beside, *(piece for piece in code if not piece.diff)], in_all)
+    links, many = _links(pieces), len(changed) + len(beside)
+    parts = _joined(pieces[: len(changed)], links, room)
     full = [sum(len(pieces[n].code) for n in part) for part in parts]
-    for n in range(many, len(pieces)):
+    for n in range(len(changed), many):
         k = _home(n, pieces, parts, full, links, room)
         if full[k] + len(pieces[n].code) > room:
             pieces[n] = replace(pieces[n], code="")
         parts[k].add(n)
         full[k] += len(pieces[n].code)
-    place = {file.path: n for n, file in enumerate(files)}
-    rows = sorted(
-        (sorted(part, key=lambda n: (place[pieces[n].path], n)) for part in parts), key=lambda row: (place[pieces[row[0]].path], row)
+    unchanged = list[Piece]()
+    for n in range(many, len(pieces)):
+        tied = {k: sum(links.get(n, {}).get(one, 0.0) for one in part) for k, part in enumerate(parts)}
+        fits = [k for k in tied if pieces[n].code and full[k] + len(pieces[n].code) <= room]
+        fits = [k for k in fits if tied[k] >= _STRONG or any(pieces[one].path == pieces[n].path for one in parts[k])]
+        if not fits:
+            unchanged.append(pieces[n])
+            continue
+        k = max(fits, key=lambda k: (tied[k], -full[k]))
+        parts[k].add(n)
+        full[k] += len(pieces[n].code)
+    place = {file.path: n for n, (file, _says) in enumerate(written)}
+    own = sorted(
+        (sorted((pieces[n] for n in part), key=lambda piece: (place[piece.path], piece.first)) for part in parts),
+        key=lambda part: (place[part[0].path], part[0].first),
     )
-    own = [[pieces[n] for n in row] for row in rows]
     users = Counter(name for piece in pieces for name in piece.uses)
-    return [
-        Share(part, _to_compare(part, [p for other in own if other is not part for p in other], users, room // TO_COMPARE)) for part in own
-    ]
+    others = [[piece for other in own if other is not part for piece in other] for part in own]
+    return Shared([Share(part, _to_compare(part, rest, users, to_compare)) for part, rest in zip(own, others, strict=True)], unchanged)
+
+
+def _with_room(pieces: Sequence[Piece], in_all: int | None) -> list[Piece]:
+    """The *pieces*, the first ones with their text as long as there is room for it, and each later one that still fits."""
+    out, left = list[Piece](), in_all
+    for piece in pieces:
+        if left is not None and len(piece.code) > left:
+            piece = replace(piece, code="")
+        left = left - len(piece.code) if left is not None else None
+        out.append(piece)
+    return out
 
 
 def _is_nobodys(path: str, tools: Collection[str]) -> bool:
@@ -149,18 +199,19 @@ class _Code:
     used: list[tuple[str, int]] = field(default_factory=list)
 
 
-def _pieces(file: File, room: int | None = None) -> Iterator[Piece]:
-    """The *file* in one piece, or, where it is longer than *room*, in as few as its functions allow."""
-    code, whole = _read(file.path, file.lines), numbered(file.lines) if file.is_shown else ""
+def _both(file: File) -> tuple[_Code, _Code]:
+    """What a *file* says now, and what it said before, where the change takes a line of it away."""
+    return _read(file.path, file.lines), _read(file.path, file.was) if changed_in(file.diff)[1] else _Code()
+
+
+def _pieces(file: File, says: tuple[_Code, _Code], room: int | None = None) -> Iterator[Piece]:
+    """The *file* in one piece, or, where it is longer than *room*, in as few as its functions allow; one that only got another name is there by its diff then."""
+    (code, before), whole = says, numbered(file.lines)
     rows = [row for row in re.split(r"(?m)^(?=diff --git |@@ )", file.diff) if row]  # the head of the file, and each hunk
     head, hunks = "".join(row for row in rows if not row.startswith("@@ ")), [_hunk(row) for row in rows if row.startswith("@@ ")]
-    if any(hunk.removed for hunk in hunks):
-        there, before = {name for name, _line in code.defined}, _read(file.path, file.was)
-        still = {name for _first, _last, name in code.functions}
-        gone = [(name, line) for name, line in before.defined if name not in there]
-        gone_functions = [(first, last, name) for first, last, name in before.functions if name not in still]
-    else:
-        gone, gone_functions = [], []
+    there, still = {name for name, _line in code.defined}, {name for _first, _last, name in code.functions}
+    gone = [(name, line) for name, line in before.defined if name not in there]
+    gone_functions = [(first, last, name) for first, last, name in before.functions if name not in still]
 
     def altered_in(hunk: _Rows) -> tuple[list[str], set[str]]:
         """The functions that a hunk alters or takes away, and the names of all that it does so to."""
@@ -170,25 +221,29 @@ def _pieces(file: File, room: int | None = None) -> Iterator[Piece]:
         names |= {name for name, line in code.defined if line in hunk.altered} | {name for name, line in gone if line in hunk.removed}
         return functions, set(filter(_says_much, names))
 
-    spans = _cut(file.lines, code.functions, room) if room is not None and len(whole) > room else [(1, len(file.lines))]
+    is_long = room is not None and len(whole) > room
+    spans = _cut(file.lines, code.functions, room) if room is not None and is_long and hunks else [(1, len(file.lines))]
     told = set[str]()
     for first, last in spans:
         held, is_all = range(first, last + 1), len(spans) == 1
         own = [hunk for hunk in hunks if is_all or any(min(max(n, 1), len(file.lines)) in held for n in hunk.altered)]
-        says = [altered_in(hunk) for hunk in own]
-        functions = [name for names, _all in says for name in names]
+        altered = [altered_in(hunk) for hunk in own]
+        functions = [name for names, _all in altered for name in names]
         theirs = {name for a, _b, name in code.functions if a not in held} - {name for a, _b, name in code.functions if a in held}
         functions = [name for name in dict.fromkeys(functions) if name not in theirs | told]  # each is told once, where it stands
         told |= set(functions)
         yield Piece(
             file.path,
-            head + "".join(hunk.text for hunk in own) if own or is_all or (first == 1 and not hunks) else "",
-            whole if is_all else numbered(file.lines[first - 1 : last], first),
-            "" if is_all else f"{first}-{last} of {len(file.lines)}",
+            head + "".join(hunk.text for hunk in own) if own or is_all else "",
+            ("" if is_long and not hunks else whole) if is_all else numbered(file.lines[first - 1 : last], first),
+            first,
+            last,
+            0 if is_all else len(file.lines),
+            sum(map(len, changed_in(file.diff))),
             tuple(functions),
             tuple(
                 Hunk(file.path, hunk.text, frozenset(names), frozenset(re.findall(r"\w+", hunk.text)))
-                for hunk, (_functions, names) in zip(own, says, strict=True)
+                for hunk, (_functions, names) in zip(own, altered, strict=True)
             ),
             frozenset(name for name, line in code.defined if line in held),
             frozenset(name for name, line in code.used if line in held),

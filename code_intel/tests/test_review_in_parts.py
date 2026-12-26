@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from dataclasses import replace
 
 import pytest
 
 from code_intel.review import alone, flows
 from code_intel.review import shares as share_out
+from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.engine import review
 from code_intel.review.llm import diff_text, issues_prompt, unread_in
 from code_intel.review.price import Use
@@ -48,9 +50,9 @@ def shop(git_repo):
     return repo
 
 
-def _asked(repo, says: str = "One more."):
+def _asked(repo, model: str = "gpt-6.2-sol"):
     report, change = review(repo.path, "HEAD~1..HEAD", graphs=False), diff_text(repo.path, "HEAD~1", "HEAD")
-    return alone.questions(repo.path, report, change, says, "gpt-6.2-sol"), report, change
+    return alone.questions(repo.path, report, change, "One more.", model), report, change
 
 
 def _part_with(asked: alone.Questions, path: str) -> str:
@@ -94,6 +96,13 @@ def test_each_part_has_the_diff_and_the_text_of_its_own_files_and_the_names_of_t
         yours = text.rpartition("\n## Your part\n")[2]
         assert "2 readers look at this change at the same time" in yours and ONE_POINT in yours
     assert "+two" in asked.in_one[0] and ONE_POINT not in asked.in_one[0]
+
+
+def test_the_dearer_model_gets_a_large_change_in_one_question_as_before(shop, monkeypatch):
+    small, _report, _change = _asked(shop, CODEX_MODEL)
+    monkeypatch.setattr(alone, "ROOM", 1_400)
+    asked, _report, _change = _asked(shop, CODEX_MODEL)
+    assert asked.texts == asked.in_one == small.texts and len(_asked(shop)[0].texts) == 2
 
 
 def test_the_changed_functions_are_named_each_in_one_part(shop, monkeypatch):
@@ -156,7 +165,7 @@ def test_who_defines_a_name_and_who_uses_it_stand_in_one_part_before_what_only_s
         f"web/page.{ending}": shows,
     }
     files = [_file(path, text) for path, text in texts.items()]
-    parts = [[piece.path for piece in part.pieces] for part in shares(files, room=len(says) + len(shows) + 60)]
+    parts = [[piece.path for piece in part.pieces] for part in shares(files, room=len(says) + len(shows) + 60).parts]
     assert [f"core/price.{ending}", f"web/page.{ending}"] in parts, parts
 
 
@@ -169,14 +178,14 @@ def test_a_rare_name_links_two_files_more_than_one_that_many_use():
         "a/one.py": asks.format("web.log", "log_it", "one") + "# long\n" * 9,
         "b/two.py": asks.format("web.log", "log_it", "two") + "# long\n" * 9,
     }
-    parts = [[piece.path for piece in part.pieces] for part in shares([_file(path, text) for path, text in texts.items()], room=280)]
+    parts = [[piece.path for piece in part.pieces] for part in shares([_file(path, text) for path, text in texts.items()], room=280).parts]
     assert ["web/page.py", "core/price.py"] in parts, parts  # not with the file of its own folder, which everybody asks
 
 
-def _file(path: str, text: str, altered: int = 1, *, is_shown: bool = True) -> File:
+def _file(path: str, text: str, altered: int = 1) -> File:
     lines = text.split("\n")[:-1]
     row = lines[altered - 1] if lines else ""
-    return File(path, lines, lines, f"diff --git a/{path} b/{path}\n@@ -{altered} +{altered} @@\n-{row}\n+{row}\n", is_shown)
+    return File(path, lines, lines, f"diff --git a/{path} b/{path}\n@@ -{altered} +{altered} @@\n-{row}\n+{row}\n")
 
 
 def test_a_file_longer_than_a_part_is_cut_between_its_functions_only():
@@ -185,16 +194,14 @@ def test_a_file_longer_than_a_part_is_cut_between_its_functions_only():
     text = f"import os\n\n\n{small}class Shop:\n    def open(self):\n        return 1\n\n    # it is late\n    def close(self):\n        return 2\n\n\n{giant}LAST = 1\n"
     file, late = _file("shop.py", text, altered=5), text.split("\n").index("        return 2") + 1
     file = replace(file, diff=f"{file.diff}@@ -{late} +{late} @@\n-        return 3\n+        return 2\n")
-    parts = shares([file], room=1_000)
-    pieces = sorted((piece for part in parts for piece in part.pieces), key=lambda piece: int(piece.lines.partition("-")[0]))
+    shared = shares([file], room=1_000)
+    pieces = sorted([*(piece for part in shared.parts for piece in part.pieces), *shared.unchanged], key=lambda piece: piece.first)
     rows = [row for piece in pieces for row in piece.code.split("\n")]
     assert rows == [f"{n} | {line}" for n, line in enumerate(text.split("\n")[:-1], 1)]  # each line once, with its own number
-    assert len(pieces) > 5 and all(
-        sum(map(len, (p.code for p in part.pieces))) <= 1_000 or "def giant" in part.pieces[0].code for part in parts
-    )
+    assert len(pieces) > 5 and all(len(piece.code) <= 1_000 or "def giant" in piece.code for piece in pieces)
     for piece in pieces:
-        first, last, _of, many = re.split(r"-| ", piece.lines)
-        assert piece.code.startswith(f"{first} | ") and piece.code.rpartition("\n")[2].startswith(f"{last} | ") and int(many) == len(rows)
+        assert piece.code.startswith(f"{piece.first} | ") and piece.code.rpartition("\n")[2].startswith(f"{piece.last} | ")
+        assert piece.of == len(rows)
     texts = ["\n".join(row.partition(" | ")[2] for row in piece.code.split("\n")) for piece in pieces]
     functions = [
         one.rstrip("\n")
@@ -206,6 +213,22 @@ def test_a_file_longer_than_a_part_is_cut_between_its_functions_only():
     first, second = (piece for piece in pieces if piece.diff)
     assert first.functions == ("small_0",) and "small_0" in first.code and "return 3" not in first.diff
     assert second.functions == ("Shop.close",) and "def close" in second.code and "@@ -5 " not in second.diff
+
+
+def test_a_stretch_without_a_change_opens_no_part_and_stands_only_beside_what_it_is_tied_to():
+    first = "".join(f"def part_{n}(a):\n    return a + {n}\n\n\n" for n in range(12))
+    long = _file("core/long.py", first + "def rare_one(a):\n    return a\n" + "# long\n" * 40)
+    user = _file("web/page.py", "from core.long import rare_one\n\n\ndef page(a):\n    return rare_one(a)\n", altered=5)
+    other = _file("x/y.py", "y = 1\n" * 5)
+
+    def names(*files: File) -> tuple[list[list[str]], list[str]]:
+        shared = shares(files, room=650)
+        shown = [[f"{piece.path}:{piece.first}" if piece.of else piece.path for piece in part.pieces] for part in shared.parts]
+        return shown, [f"{piece.path}:{piece.first}" for piece in shared.unchanged]
+
+    assert names(long) == ([["core/long.py:1"]], ["core/long.py:49"])  # a small fix in a long file is one part
+    assert names(long, other) == ([["core/long.py:1"], ["x/y.py"]], ["core/long.py:49"])  # room alone is no reason
+    assert names(long, user) == ([["core/long.py:1"], ["core/long.py:49", "web/page.py"]], [])
 
 
 def test_tests_and_prose_go_to_the_code_that_they_belong_to_and_open_no_part():
@@ -221,39 +244,32 @@ def test_tests_and_prose_go_to_the_code_that_they_belong_to_and_open_no_part():
         _file("poetry.lock", "x\n"),
         _file("made.py", "x = 1\n"),
     ]
-    parts = {part.pieces[0].path: part.pieces for part in shares(files, {"made.py": "generated"}, room=320)}
+    parts = {part.pieces[0].path: part.pieces for part in shares(files, {"made.py": "generated"}, room=320).parts}
     assert {first: [piece.path for piece in pieces] for first, pieces in parts.items()} == {
         "a/one.py": ["a/one.py", "a/README.md"],
         "core/price.py": ["core/price.py", "tests/test_price.py", "tests/test_long.py"],
     }
     long = parts["core/price.py"][-1]  # there is no room for it whole, and it has an owner
     assert long.code == "" and long.diff and long.functions == ("test_it",)
-    assert shares(files[2:6]) == []  # no code is changed: nothing is shared out
-    assert [len(part.pieces) for part in shares([_file("docs/build.py", shows), _file("docs/shop.html", "x\n")])] == [
+    assert shares(files[2:6]).parts == []  # no code is changed: nothing is shared out
+    assert [len(part.pieces) for part in shares([_file("docs/build.py", shows), _file("docs/shop.html", "x\n")]).parts] == [
         2
     ]  # code, wherever it stands
 
 
 def test_a_file_that_is_too_large_to_be_shown_has_an_owner_and_so_has_one_that_is_gone():
     says, shows = LANGUAGES["py"]
-    gone = File(
-        "core/price.py",
-        [],
-        says.split("\n"),
-        f"diff --git a/core/price.py b/core/price.py\n@@ -1,2 +0,0 @@\n-{says[:-1]}\n".replace("\n    ", "\n-    "),
-        True,
-    )
-    files = [
-        _file("web/large.py", shows + "# long\n" * 900, altered=5, is_shown=False),
-        gone,
-        _file("web/page.py", shows, altered=5),
-        _file("x/y.py", "y = 1\n" * 40),
+    diff = f"diff --git a/core/price.py b/core/price.py\n@@ -1,2 +0,0 @@\n-{says[:-1]}\n".replace("\n    ", "\n-    ")
+    gone = File("core/price.py", [], says.split("\n"), diff)
+    large = "from core.price import price_of\n\n\ndef page(item):\n" + "    item = item + 1\n" * 900 + "    return price_of(item)\n"
+    files = [_file("web/large.py", large, altered=5), gone, _file("web/page.py", shows, altered=5), _file("x/y.py", "y = 1\n" * 40)]
+    parts = [
+        [(piece.path, bool(piece.code), piece.functions) for piece in part.pieces] for part in shares(files, room=500, in_all=1_000).parts
     ]
-    parts = [[(piece.path, bool(piece.code), piece.functions) for piece in part.pieces] for part in shares(files, room=500)]
     [large] = [part for part in parts if ("web/large.py", False, ("page",)) in part]
     assert ("core/price.py", False, ("price_of",)) in large and ("web/page.py", True, ("page",)) in large  # who still asks for what is gone
     moved = [gone, _file("x/costs.py", says + "# long\n" * 20), _file("core/stock.py", "y = 1\n" * 10), _file("x/z.py", "z = 1\n" * 40)]
-    assert ["core/price.py", "x/costs.py"] in [[piece.path for piece in part.pieces] for part in shares(moved, room=470)]
+    assert ["core/price.py", "x/costs.py"] in [[piece.path for piece in part.pieces] for part in shares(moved, room=470).parts]
 
 
 def test_all_parts_are_asked_at_once_each_once_and_one_without_an_answer_leaves_the_others(shop, monkeypatch):
@@ -279,25 +295,118 @@ def test_all_parts_are_asked_at_once_each_once_and_one_without_an_answer_leaves_
     assert sorted(one.path for one in found) == sorted(paths[0] for paths in asked.whole.paths if paths != unread)
 
 
-def test_what_of_a_cut_file_nobody_read_is_told_by_its_lines(git_repo, monkeypatch):
+def _long(git_repo, *altered: int):
+    """A file of sixty functions, and a commit that alters some of them."""
     repo = git_repo("shop")
-    text = "".join(f"def part_{n}(a):\n    return a + {n}\n\n\n" for n in range(40))
+    text = "".join(f"def part_{n}(a):\n    return a + {n}\n\n\n" for n in range(60))
     repo.write("long.py", text)
     repo.commit("a shop")
-    repo.write("long.py", text.replace("return a + 1\n", "return a - 1\n"))
+    for n in altered:
+        text = text.replace(f"return a + {n}\n", f"return a - {n}\n")
+    repo.write("long.py", text)
     repo.commit("less")
+    return repo
+
+
+def test_what_of_a_cut_file_nobody_read_is_told_by_its_lines(git_repo, monkeypatch):
+    repo = _long(git_repo, 1, 59)
     monkeypatch.setattr(alone, "ROOM", 1_500)
     asked, _report, _change = _asked(repo)
-    first, *others = asked.texts
+    first, last = asked.texts  # and the lines between them, which are as they were, open no part
+    here, there = (re.fullmatch(r"(\d+)-(\d+) of 240", asked.whole.lines[n, "long.py"]) for n in (0, 1))
+    assert here is not None and there is not None and here[1] == "1" and there[2] == "240" and int(here[2]) + 1 < int(there[1])
+    between = f"\n- long.py, lines {int(here[2]) + 1}-{int(there[1]) - 1} of 240: not changed\n"
+    assert "+    return a - 1\n" in first and f"\n## long.py, lines {here[0]}, after the change\n1 | def part_0(a):\n" in first
+    assert "return a - 59" not in first and between in first and between in last
+    assert f"\n- long.py, lines {there[0]}: part_59\n" in first and "@@" not in first.partition("\n## long.py")[2]
+    problems, _notes = unread_in(asked.whole, [["{}", ValueError("no")]])
+    assert [one.partition(" (the model")[0] for one in problems] == [f"not read: long.py lines {there[0]}"]
+
+
+def test_a_small_fix_in_a_long_file_is_one_question_with_the_whole_file_as_before(git_repo, monkeypatch):
+    repo = _long(git_repo, 30)
+    monkeypatch.setattr(alone, "ROOM", 1_500)
+    asked, _report, _change = _asked(repo)
+    assert asked.texts == asked.in_one and asked.shown == {"long.py"} and "\n240 | \n" in asked.texts[0] and asked.whole.lines == {}
+
+
+def test_the_code_that_is_altered_most_stands_whole_first(git_repo, monkeypatch):
+    """One question has the shortest files first: of a large change the longest one, its heart, was there by its diff alone."""
+    repo = git_repo("shop")
+    heart = "".join(f"def heart_{n}(a):\n    return a + {n}\n\n\n" for n in range(20))
+    little = dict.fromkeys(("a/one.py", "b/two.py", "tests/test_it.py"), f"def f(a):\n    return a\n{FILLER}")
+    for path, text in {"core/heart.py": heart, **little}.items():
+        repo.write(path, text)
+    repo.commit("a shop")
+    repo.write("core/heart.py", heart.replace("a + ", "a - "))
+    for path, text in little.items():
+        repo.write(path, text.replace("return a", "return -a"))
+    repo.commit("less")
+    says, has = len(diff_text(repo.path, "HEAD~1", "HEAD")), {path: len(_numbered(repo, path)) for path in ("core/heart.py", *little)}
+    monkeypatch.setattr(alone, "ROOM", 1_300)
+    monkeypatch.setattr(
+        alone, "room", lambda _model: says + has["core/heart.py"] + has["a/one.py"] + 20
+    )  # as much as before, for all parts together
+    asked, _report, _change = _asked(repo)
     assert (
-        "+    return a - 1\n" in first
-        and f"\n## long.py, lines {asked.whole.lines[0, 'long.py']}, after the change\n1 | def part_0(a):\n" in first
+        has["core/heart.py"] > has["a/one.py"] and "\n## core/heart.py" not in asked.in_one[0] and "\n## b/two.py, whole" in asked.in_one[0]
     )
-    assert "## What else" not in first  # the rest of the file is as it was
-    assert others and all(alone.NOTHING in text and "\n- long.py, lines 1-" in text for text in others)
-    problems, _notes = unread_in(asked.whole, [["{}", *(ValueError("no") for _ in others)]])
-    told = [re.match(r"not read: long\.py lines (\d+)-(\d+) of 160 ", one) for one in problems]
-    assert len(told) == len(others) and all(told) and told[-1] is not None and told[-1][2] == "160"
+    assert asked.shown == {"core/heart.py", "a/one.py"} and len(asked.texts) == 2
+    alone_by_diff = [text.partition("these, of which the diff alone is here: ")[2] for text in asked.texts]
+    assert all(any(path in said for said in alone_by_diff) for path in ("b/two.py", "tests/test_it.py"))
+
+
+def test_a_change_has_seven_parts_at_most_and_every_altered_line_is_in_one_of_them():
+    """Where there would be more, each gets more room: nothing is left out for it."""
+    texts = {f"f{n}/a.py": f"def only_{n}(a):\n    return a\n" + "# long\n" * 60 for n in range(12)}
+    texts["core/long.py"] = "".join(f"def part_{n}(a):\n    return a + {n}\n\n\n" for n in range(60))
+    files = [_file(path, text, altered=2) for path, text in texts.items()]
+    late = 4 * 59 + 2
+    files[-1] = replace(files[-1], diff=f"{files[-1].diff}@@ -{late} +{late} @@\n-    return a\n+    return a + 59\n")
+    assert len(shares(files, room=900, most=100).parts) > 12
+    pieces = [[piece for piece in part.pieces if piece.diff] for part in shares(files, room=900).parts]
+    assert 1 < len(pieces) <= 7
+    altered = {(piece.path, row) for part in pieces for piece in part for row in re.findall(r"@@ -(\d+)", piece.diff)}
+    assert len(altered) == 14 == sum(piece.diff.count("\n@@ ") for part in pieces for piece in part)
+    assert all(f"\n{row} | " in piece.code for part in pieces for piece in part for row in re.findall(r"@@ -(\d+)", piece.diff))
+
+
+def test_the_questions_of_a_change_that_no_question_holds_share_the_seven(git_repo, monkeypatch):
+    repo = git_repo("shop")
+    for state in ("return 1\n", "return 2\n"):
+        for n in range(12):
+            repo.write(f"f{n:02}/a.py", f"def only_{n}():\n    {state}{FILLER}")
+        repo.commit(state)
+    change = diff_text(repo.path, "HEAD~1", "HEAD")
+    monkeypatch.setattr(alone, "ROOM", 600)
+    for files, texts, most in ((12, 1, 7), (6, 2, 6), (4, 3, 6), (3, 4, 4), (1, 12, 12)):
+        size = 20_000 if texts == 1 else int(len(change) / 12 * (files + 0.5))  # so many files fit in one question
+        monkeypatch.setattr(alone, "room", lambda _model, size=size: size)
+        asked, _report, _change = _asked(repo)
+        assert len(asked.in_one) == texts < len(asked.texts) <= most if texts < 4 else asked.texts == asked.in_one, (
+            texts,
+            len(asked.texts),
+        )
+
+
+@pytest.mark.parametrize(("many", "at_once"), [(7, 7), (30, 4)])
+def test_seven_questions_run_at_the_same_time_and_of_more_four_as_before(many, at_once):
+    lock, now, most = threading.Lock(), [0], [0]
+    together = threading.Barrier(at_once)
+
+    def complete(prompt: str, _model: str) -> str:
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        if int(prompt) < at_once:
+            together.wait(30)
+        time.sleep(0.02)
+        with lock:
+            now[0] -= 1
+        return json.dumps({"issues": [{"what": prompt}]})
+
+    said = alone.answers(alone.Questions([str(n) for n in range(many)]), "m", complete)
+    assert [json.loads(str(one))["issues"][0]["what"] for one in said] == [str(n) for n in range(many)] and most[0] == at_once
 
 
 def test_the_same_fault_of_two_parts_is_one_and_two_faults_two_lines_apart_are_two(shop, monkeypatch):

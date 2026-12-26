@@ -237,7 +237,7 @@ issues only.
 
   1. **The pull request alone.** The model gets what the author writes, the diff, and the changed files whole; nothing of code-intel is in this
      question. It is asked at once, while the graph is built. What it finds is in the review also when the graph cannot be built; the second step can leave a point out only by a line of the project that disproves it.
-     A large pull request, with more than 50,000 characters in its changed files, is read in parts side by side: each has files that belong together, whole and with
+     A large pull request, with more than 50,000 characters in its changed files, is read in parts side by side, at most seven (`gpt-6.3-astra` reads it in one): each has files that belong together, whole and with
      their diff, the hunks of other parts that they depend on, and the names of all else that changes. A part that gets no answer is not asked again: the review names its files and calls itself `incomplete`.
   2. **The code around it.** A second question has the change, what the graph knows of it, the code of the places nearest to it, and the points of the
      first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at

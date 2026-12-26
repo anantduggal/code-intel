@@ -297,7 +297,8 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
-            held = {path: whole.lines.get((n, path)) or lines_in(whole.parts[n], path) for path in paths if path in cut}
+            held = {path: lines_in(whole.parts[n], path) for path in paths if path in cut}
+            held |= {path: lines for (part, path), lines in whole.lines.items() if part == n}
             names = [f"{path} lines {held[path]}" if path in held else path for path in paths]
             problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
     if whole.unread:
