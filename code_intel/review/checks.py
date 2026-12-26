@@ -13,7 +13,7 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
@@ -864,6 +864,8 @@ def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
     lines = ctx.base.lines(src.file_path)
     a, b = (1, len(lines)) if src.kind == NodeKind.FILE else span(src)
     rx = _word(name)
+    if (own := next((at[0] for at in places_of(e.metadata) if 0 < at[0] <= len(lines) and rx.search(lines[at[0] - 1])), None)) is not None:
+        return own  # another use of the name can stand above it
     for i in range(max(a, 1), min(b, len(lines)) + 1):
         if rx.search(_without_a_path(lines[i - 1])):
             return i
@@ -893,6 +895,51 @@ def _around(ctx: Context, now: str, line: int) -> str:
     if node.kind == NodeKind.FILE or node in inside or not inside:
         return now
     return max(inside, key=lambda n: (span(n)[0], -span(n)[1])).id
+
+
+def _means_it(ctx: Context, e: Edge, bn: Node, path: str, line: int) -> bool:
+    """Whether the line where :func:`_still_written` finds the name means what is gone: it is the line that had the link, it is what the change put in
+    the place of that one, or it reads the name as that one did, alone or from the same object. On any other line of the function the same word can
+    stand for another thing."""
+    was, before = ctx.bix.file_of(e.source_id), _base_ref_line(ctx, e, bn.name)
+    is_member = class_id_of(bn) is not None
+    if is_member and _a_class_below_has_it(ctx, bn):
+        return False
+    old, now = ctx.base.line(was, before or 0), ctx.head.line(path, line)
+    if ctx.diff.map_line(was, before or 0) == (path, line) or old.strip() == now.strip():
+        return True
+    file = ctx.diff.by_old().get(was)
+    hunk = file.hunk_for_old(before or 0) if file is not None and file.new_path == path else None
+    if hunk is not None and line in hunk.added:
+        return not is_member or any(_stands_whole(now, *m.span()) for m in _word(bn.name).finditer(now))
+    read, there = (_read_from(bn.name, text, in_texts=not is_member) for text in (old, now))
+    return bool(read & there) or ("" in there and any(re.search(rf"(?<![\w$]){re.escape(of)}(?![\w$])", now) for of in read if of))
+
+
+def _a_class_below_has_it(ctx: Context, gone: Node) -> bool:
+    """In Python an object with the type of a class can be one of a class below it, which can have the member that this class lost."""
+    owner = class_id_of(gone)
+    now = ctx.moved.get(owner or "") or ctx.renamed.get(owner or "") or owner
+    others = ctx.hix.by_name.get(gone.name, ()) if is_python(gone) else ()
+    return any((below := class_id_of(n)) is not None and now in ctx.hix.ancestors(below) for n in others)
+
+
+def _read_from(name: str, text: str, *, in_texts: bool) -> set[str]:
+    """What a text reads the name from, ``shop.desk`` of ``shop.desk.name`` and ``kit`` of ``kit::Name``: "" where it stands alone, or in quotes. Not where
+    that is what a call gives, ``desk().name``, which says nothing of the object. ``in_texts``: also in a part of a text, ``"list[Rate]"``."""
+    found = set[str]()
+    for m in re.finditer(rf"([\w$]+(?:(?:[?!]?\.|::|->)[\w$]+)*)(?:[?!]?\.|::|->){re.escape(name)}(?![\w$])|(?<![\w$]){re.escape(name)}(?![\w$])", text):
+        if m[1] is not None:
+            found.add(m[1])
+        elif not text[: m.start()].rstrip().endswith((".", "::", "->")) and (in_texts or _stands_whole(text, *m.span())):
+            found.add("")
+    return found
+
+
+def _stands_whole(text: str, start: int, end: int) -> bool:
+    """Whether a word is one of the code or all that its quotes hold, and no part of a longer text, ``"/path/to"``."""
+    quote = next((q for q in "\"'`" if text.count(q, 0, start) % 2), "")
+    return not quote or (text[start - 1] == quote and text[end : end + 1] == quote)
 
 
 def _still_written(ctx: Context, e: Edge, bn: Node, now: str, names_it: _Names) -> tuple[str, int, float] | None:
@@ -1115,9 +1162,9 @@ def _plain_member_value(ctx: Context, field: Node, owner: Node, parsed: dict[str
 
 def _value_findings(
     ctx: Context, was: Node, field: Node, owner: Node, uses: list[Evidence], has_error: bool,
-    parsed: dict[str, tuple[Tree | None, list[bytes]]],
+    parsed: dict[str, tuple[Tree | None, list[bytes]]], may_be: Sequence[Evidence] = (),
 ) -> Iterator[Finding]:
-    """Keep only errors the existing removal check found. A warning carries the remaining sites for review."""
+    """Keep only errors the existing removal check found. A warning carries the remaining sites for review, and those that only may use it."""
     from code_intel.review.call_fits import calls_at  # call_fits reaches checks through ts_names
 
     prop = is_property(was.decorators) or bool((was.metadata or {}).get("accessor"))
@@ -1139,6 +1186,7 @@ def _value_findings(
                               facts={"member": was.id})
                 continue
         remaining.append(replace(site, note=f"uses `{was.name}`", fact="remaining use found by the review"))
+    remaining += [replace(site, note=f"may use `{was.name}`", fact="the name stands here, and the code does not say of what") for site in may_be]
     if remaining:
         yield Finding("member-became-value", "warning", 0.95, f"`{qual_of(was.id)}` is a value now",
                       "Check the remaining uses of this member.", field.file_path, field.start_line, symbol=field.id, evidence=remaining)
@@ -1147,7 +1195,8 @@ def _value_findings(
 def check_removed_references(ctx: Context) -> list[Finding]:
     """What the head still names although it is gone. A name is looked up where it is used, in Python, TypeScript and JavaScript: one
     that an import, a re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know
-    their line and not which use on it is theirs (:func:`_led_elsewhere`)."""
+    their line and not which use on it is theirs (:func:`_led_elsewhere`). Where the code does not say
+    that a line means what is gone, the line may use it, and is no error (:func:`_means_it`)."""
     from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
 
     findings: list[Finding] = []
@@ -1176,6 +1225,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and (default or ctx.head.is_python(at[0]))}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
         names_it = _Names(ctx, bn, said if sid in left else None)
+        of_a_member = class_id_of(bn) is not None
+        may_be: list[Evidence] = []
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
         sites += _handed_on(ctx, bn, left.get(sid, [])) if default else []
@@ -1215,28 +1266,36 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             if key in seen_sites:
                 continue
             seen_sites.add(key)
-            site_conf.append(conf)
             imported = _FROM_IMPORT.match(text) if e.type == EdgeType.IMPORTS else None
             note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
-            sites.append(Evidence(hpath, hline, note, text.strip()[:160], "RIGHT",
-                                  f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline)))
+            site = Evidence(hpath, hline, note, text.strip()[:160], "RIGHT", f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline))
+            if _function_around(ctx.bix, bn) is not None or _means_it(ctx, e, bn, hpath, hline):
+                sites.append(site)
+                site_conf.append(conf)
+            else:
+                may_be.append(site)
+        # what a pattern takes out of the object there fails where it is used
+        taken = [(s.path, s.line) for s in sites if of_a_member and s.line is not None and ctx.names.ts.reads(s.path)]
+        with_it = {(path, n) for path, line in taken for n in ctx.names.ts.taken_by_a_pattern(path, bn).get(line, set())}
         for site in (s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found and names_it.at(s.path, s.line or 0)):
             where = "" if not in_go else lost_to(ctx, bn, site.path, site.line) if site.line is not None else None
             if where is not None:
-                sites.append(site)
+                (sites if not of_a_member or (site.path, site.line) in with_it else may_be).append(site)
                 lost_where.update([where] if in_go else [])
-        if not sites:
+        if not sites and not may_be:
             continue
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         if value is not None:
-            findings.extend(_value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed))
+            findings.extend(_value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed, may_be))
             continue
-        conf = max(site_conf) if site_conf else 0.55
+        conf = max(site_conf) if site_conf else 0.55 if sites else 0.5
+        can = f"{len(may_be)} line(s) may still use `{bn.name}`"
+        where_it_can = [f"{s.path}:{s.line}" for s in may_be[:20]]
         outside = [s for s in sites if not ctx.changed_file(s.path)]
         what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
         if lost_where and "" not in lost_where:
             what = f"removed{min(lost_where)}"
-        title = f"`{qual_of(sid)}` was {what} but {len(sites)} reference(s) still use `{bn.name}`"
+        title = f"`{qual_of(sid)}` was {what} but " + (f"{len(sites)} reference(s) still use `{bn.name}`" if sites else can)
         anchor_path, anchor_line, side = bn.file_path, bn.start_line, "LEFT"
         if new_id:
             hn = ctx.hix.symbols[new_id]
@@ -1248,11 +1307,12 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             title=title,
             message=(f"{len(sites)} site(s) still use `{bn.name}`"
                      + (f", {len(outside)} of them in files this change does not touch" if outside else "")
-                     + ". They will fail at import or call time."),
+                     + ". They will fail at import or call time." + (f" {can}: {', '.join(where_it_can[:5])}." if may_be else "")
+                     if sites else f"{can}: the code does not say what object it is read from there."),
             path=anchor_path, line=anchor_line, side=side, symbol=sid,
-            evidence=sites[:20],
+            evidence=(sites or may_be)[:20],
             facts={"callers": ctx.bix.fan_in(sid), "sites": len(sites), "sites_outside_diff": len(outside),
-                   "change": what, **({"new_symbol": new_id} if new_id else {})},
+                   "change": what, **({"may_be": where_it_can} if may_be else {}), **({"new_symbol": new_id} if new_id else {})},
             suggestion=(f"Update the remaining references to `{new_name}`, or keep `{bn.name} = {new_name}` as an alias."
                         if sid in ctx.renamed else
                         f"Update the remaining references, or keep `{bn.name}` (a deprecated alias) until they move."),
