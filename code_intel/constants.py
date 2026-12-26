@@ -69,6 +69,10 @@ TYPING_ONLY = "typing_only"
 #: ``resolution_tier`` of the CALLS edge from a class to each method that building it runs.
 CONSTRUCTOR_INIT = "constructor_init"
 
+#: In the metadata of a constant of TypeScript that is only a name for what it holds, ``const plugin = wrap(connect)`` with ``export default plugin``:
+#: who uses it is linked to it and to what its value is made with, each as surely as that is so. So nobody is found by way of the name: it ends a walk.
+IS_A_NAME = "is_a_name"
+
 #: In a File node's metadata, package -> calls: packages the file gives an address that are not known as HTTP clients
 UNLISTED_CLIENTS = "unlisted_clients"
 #: The clients whose base address the file sets after they were made. A client is a package (``axios``) or what the package

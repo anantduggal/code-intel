@@ -18,7 +18,7 @@ from tree_sitter import Language, Parser, Query, QueryCursor, Tree
 from tree_sitter import Node as SyntaxNode
 from tree_sitter_typescript import language_tsx, language_typescript
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import IS_A_NAME, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import ts_shown
@@ -1391,6 +1391,8 @@ def _handle_lexical_declaration(
             qname = f"{file_path}:{name}"
 
             metadata = dict(meta_base)
+            if not (_CONSTANT_RE.match(name) or meta_base.get("exported")):
+                metadata[IS_A_NAME] = True
 
             const_node = Node(
                 id=f"{file_path}:{name}:{NodeKind.CONSTANT}",

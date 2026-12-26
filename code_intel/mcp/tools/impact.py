@@ -21,7 +21,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, MAY_RUN, RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, IS_A_NAME, MAY_RUN, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -355,7 +355,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
     rows = adapter.query(
         "SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, b.id, r.type, a.is_test, "
-        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0 "
+        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0, a.kind = 'Constant' AND instr(a.metadata, '{IS_A_NAME}') > 0 "
         f"FROM {LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
         {"target_ids": target_ids, "types": [*weights]},
     )
@@ -372,6 +372,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
             "via": r[7],
             "is_test": bool(r[8]),
             "constructs": bool(r[9]),
+            "only_a_name": bool(r[10]),
         }
         for r in rows
     ]
@@ -880,7 +881,7 @@ def batch_bfs_each(
             known.read(sorted(built), fits_of(adapter), partial(_links_into, adapter))
             users += known.into(built, once=True)
         of_files += (c for c in users if c["kind"] == "File")
-        level = {c["id"] for c in users if c["kind"] != "File" and c["id"] not in known}
+        level = {c["id"] for c in users if not _is_an_end(c) and c["id"] not in known}
         if not level:
             break
     last = no_use(of_files) if no_use is not None and of_files else {}
@@ -890,6 +891,12 @@ def batch_bfs_each(
         return _traverse(own, max_depth, partial(known.into, once=True), unsure, last=last)
 
     return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
+
+
+def _is_an_end(user: Dependent) -> bool:
+    """Whether nobody is found by way of this one: a file, an importer or the code outside of its functions; and a constant that is only a name,
+    for who uses it is linked to what it holds."""
+    return user["kind"] == "File" or user["only_a_name"]
 
 
 def _interface_of(symbol_id: str) -> str:
@@ -946,7 +953,7 @@ def _traverse(
                 found[caller_id]["path_confidence"] = sure
             else:
                 found[caller_id] = _affected_symbol(caller, depth, sure)
-            if caller["kind"] != "File":  # an importer or module-scope caller: nothing depends on a file's code
+            if not _is_an_end(caller):
                 level.add(caller_id)
         return level
 

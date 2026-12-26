@@ -234,7 +234,7 @@ def test_of_equally_sure_edges_a_call_is_named_before_a_type_use(kinds):
     from code_intel.mcp.tools.impact import _traverse
 
     user = {"id": "shop/users.py:use:Function", "name": "use", "kind": "Function", "file_path": "shop/users.py", "start_line": 3,
-            "confidence": 0.8, "is_test": False, "constructs": False}
+            "confidence": 0.8, "is_test": False, "constructs": False, "only_a_name": False}
     edges = [{**user, "via": kind, "target_id": f"shop/pricing.py:{kind}:Method"} for kind in kinds]
     tiers = _traverse({e["target_id"] for e in edges}, 1, lambda ids: edges)
     assert [s["via"] for rows in tiers.values() for s in rows] == ["CALLS"]

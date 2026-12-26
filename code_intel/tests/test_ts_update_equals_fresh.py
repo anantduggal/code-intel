@@ -765,6 +765,27 @@ export function run(glob: string): number { new Umzug({ migrations: { glob } });
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
 
 
+def test_a_name_gets_another_class(tmp_path: Path) -> None:
+    """The constant alone is edited: who extends it, builds it or names it leads to the other class, and to none when it holds a text."""
+    shop = "class One {}\nclass Two {}\nconst Shop = %s\n\nexport { Shop }\nexport const all = [One, Two]\n"
+    files = {
+        "src/shop.ts": shop % "One as { new (): One }",
+        "src/use.ts": "import { Shop } from './shop'\n\nexport class Mine extends Shop {}\nexport function make() { return new Shop() }\n",
+    }
+    steps: list[tuple[str, str | None]] = [("Two as { new (): Two }", "Two"), ("One", "One"), ("'none'", None)]
+    results = _kept_and_fresh(
+        tmp_path, "its own", files, [lambda web, value=value: web.write("src/shop.ts", shop % value) for value, _ in steps]
+    )
+    for (_, updated, fresh), (_, holds) in zip(results, steps, strict=True):
+        assert updated == fresh
+        to = {
+            name
+            for name in ("One", "Two")
+            if any("src/use.ts:make:Function" in row and f"src/shop.ts:{name}:Class" in row for row in fresh)
+        }
+        assert to == ({holds} if holds else set())
+
+
 def test_a_component_that_is_loaded_when_it_is_shown_changes(tmp_path: Path) -> None:
     """The tag, the constant and its loader, and the component stand in three files. An edit of each one moves the link."""
     load = "export async function load() {\n  const all = await import('./editor')\n  return { default: all.%s }\n}\n"

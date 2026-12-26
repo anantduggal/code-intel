@@ -327,7 +327,7 @@ LEADS: dict[str, tuple[dict[str, str], str, str, str, set[str]]] = {
     ),
     "what a function of a package is given, for a name that is exported later": (
         {"a.ts": "export function open() { return 1 }\n",
-         "made.ts": 'import { make } from "shop"\nimport { open } from "./a"\n\nlet till = make(open)\n\nexport { till }\n',
+         "made.ts": 'import { make } from "shop"\nimport { open } from "./a"\n\nconst till = make(open)\n\nexport { till }\n',
          "far.ts": 'import { till } from "./made"\n\nexport function use() { return till.total() }\n'},
         "a.ts", "function open()", "function unlock()", {"made.ts", "far.ts"},
     ),

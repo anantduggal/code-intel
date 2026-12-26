@@ -31,6 +31,7 @@ from code_intel.advanced.trace import (
     _call_via,
     through_interfaces,
 )
+from code_intel.constants import IS_A_NAME
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import HeldFits, groups_through
 from code_intel.graph import places_at
@@ -402,7 +403,8 @@ class MemoryView:
         for e in self._into.get(dst, ()):
             if (etype := _value(e.type)) in types:
                 conf = 1.0 if e.confidence is None else float(e.confidence)
-                yield e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, places_at(conf, e.metadata))
+                from_a_name = IS_A_NAME in (self._nodes[e.source_id].metadata or {})
+                yield e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, places_at(conf, e.metadata), from_a_name=from_a_name)
 
     def _overrides_into(self, m2: str) -> Iterator[_Link]:
         """trace's dispatch hop, reversed: a call to a base method may run an override of it in a subclass."""

@@ -1476,8 +1476,8 @@ export function d(x = passed) { return x }
 """,
     }
     taken = {("make.ts", "make.set", False), ("make.ts", "make.reset", False)}  # the file takes both out of what ``make`` gives
-    exported = {(user, "passed", False) for user in ("make.ts", "c", "d")}  # it is a symbol, and depends on ``make`` itself
-    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "passed")} | exported | taken | _GIVEN_BACK
+    exported = {(user, "passed", False) for user in ("make.ts", "c", "d")} | {("passed", "make", True)}  # it is a symbol beside ``make``
+    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")} | exported | taken | _GIVEN_BACK
 
 
 def test_members_of_joined_types_and_of_several_bases(tmp_path: Path) -> None:

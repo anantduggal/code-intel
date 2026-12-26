@@ -19,7 +19,7 @@ import logging
 from collections import defaultdict, deque
 from pathlib import Path
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import IS_A_NAME, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -218,10 +218,13 @@ def detect_processes(
 
 
 def _build_calls_index(graph: KnowledgeGraph) -> dict[str, list[tuple[str, float]]]:
-    """Build outgoing CALLS index: source_id -> list of (target_id, confidence)."""
+    """Build outgoing CALLS index: source_id -> list of (target_id, confidence). A constant that is only a name, ``const log = debug("shop")``, is
+    no step of a flow: in the room that a flow has it would stand for one that is."""
+    names = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and IS_A_NAME in (n.metadata or {})}
     calls_from: dict[str, list[tuple[str, float]]] = defaultdict(list)
     for edge in graph.get_edges(edge_type=EdgeType.CALLS):
-        calls_from[edge.source_id].append((edge.target_id, edge.confidence))
+        if edge.target_id not in names:
+            calls_from[edge.source_id].append((edge.target_id, edge.confidence))
     return calls_from
 
 

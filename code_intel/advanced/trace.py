@@ -32,7 +32,7 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
-from code_intel.constants import ASIDE_EDGES, MAY_RUN
+from code_intel.constants import ASIDE_EDGES, IS_A_NAME, MAY_RUN
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, groups_through, may_run
 from code_intel.graph import Place, joined_places, places_at, sure_places
@@ -82,6 +82,7 @@ class EdgeInfo:
     confidence: float
     called_at: list[Place] | None = field(hash=False)  # the places of its calls, in the file of the one who calls
     through: str | None = None  # the interface method called, when the link enters that one
+    from_a_name: bool = False  # from a constant that is only a name (``IS_A_NAME``): who uses that is linked to the other end, too
 
     @property
     def call_line(self) -> int | None:
@@ -175,15 +176,15 @@ def _expand(
         return []
     near, far = ("a", "b") if forward else ("b", "a")
     rows = adapter.query(
-        f"SELECT a.id, b.id, r.type, r.confidence, r.metadata, {far}.kind FROM {LINKS} "
+        f"SELECT a.id, b.id, r.type, r.confidence, r.metadata, {far}.kind, a.kind = 'Constant' AND instr(a.metadata, '{IS_A_NAME}') > 0 FROM {LINKS} "
         f"WHERE {near}.id {among('ids')} AND r.type {among('types')}",
         {"ids": list(ids), "types": list(edge_types)},
     )
     out: list[tuple[str, str, EdgeInfo]] = []
-    for src, dst, etype, conf, meta, far_kind in rows:
+    for src, dst, etype, conf, meta, far_kind, from_a_name in rows:
         kinds[dst if forward else src] = far_kind or ""
         via = _call_via(etype, meta)
-        out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), places_at(conf, meta))))
+        out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), places_at(conf, meta), from_a_name=bool(from_a_name))))
 
     # A method reaches the same-named methods of its class's direct subclasses (dynamic dispatch).
     if "CALLS" in edge_types:

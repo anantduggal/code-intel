@@ -138,3 +138,20 @@ def test_one_file_loads_it_and_another_imports_it(tmp_path: Path) -> None:
         if e.type == EdgeType.RENDERS and e.target_id.startswith("src/editor.tsx:Editor:")
     }
     assert shows == {("Late", SURE), ("Now", SURE)}
+
+
+@pytest.mark.parametrize(
+    "wrapped", ["connect(state)(translated()(Panel))", "memo(connect(state)(Panel))", "connect(state)(translated()(Panel as any))"]
+)
+def test_a_component_in_several_wrappers(tmp_path: Path, wrapped: str) -> None:
+    """``export default connect(state)(translated()(Panel))``, imported and loaded when it is shown."""
+    panel = "import { connect, memo, translated } from 'pkg'\nconst state = {}\nexport function Panel() { return <p /> }\n"
+    late = LOADABLE + "const Late = loadable(() => import('./panel'))\nexport function Page() { return <Late /> }\n"
+    now = "import Now from './panel'\nexport function Home() { return <Now /> }\n"
+    files = {"package.json": PACKAGES, "src/panel.tsx": f"{panel}export default {wrapped}\n", "src/page.tsx": late, "src/home.tsx": now}
+    shows = {
+        e.source_id.split(":")[1]
+        for e in build_graph(tmp_path, files).iter_edges()
+        if e.type == EdgeType.RENDERS and ":Panel:" in e.target_id
+    }
+    assert shows == {"Page", "Home"}

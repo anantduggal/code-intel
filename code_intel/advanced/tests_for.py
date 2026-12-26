@@ -780,8 +780,8 @@ def _relax(
                 continue  # one INSTANCE hop per path
             state = (src, flag or info.type == INSTANCE)
             conf = start[(dst, flag)] * info.confidence * DEPENDENT_EDGE_WEIGHTS.get(info.type, 1.0)
-            if _offer(best, state, (depth, conf, info.type)) and kinds.get(src) != "File":
-                reached.add(state)  # nothing depends on a file's code through the file
+            if _offer(best, state, (depth, conf, info.type)) and kinds.get(src) != "File" and not info.from_a_name:
+                reached.add(state)  # nothing depends on a file's code through the file, nor by way of a name
     return reached
 
 

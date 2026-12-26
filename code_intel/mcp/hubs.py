@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from pathlib import Path
 
-from code_intel.constants import CONSTRUCTOR_INIT, EdgeType, NodeKind
+from code_intel.constants import CONSTRUCTOR_INIT, IS_A_NAME, EdgeType, NodeKind
 from code_intel.dispatch import Dependent, Dependents, HeldFits
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import _traverse, dependent_weight, is_dependent_edge
@@ -15,8 +15,8 @@ _FILE = "hot_graph.json"
 # 2: only a direct use is in the first tier (the tiers are stored); 3: a constructor is known by its edge; 4: a function given
 # as a value counts; 5: of equally sure edges a call is named before a type use; 6: the walk goes to the end; 7: a call through
 # an interface counts for each method that it may run; 8: a direct use names what its links go to; 9: a class is no step to its constructor;
-# 10: a direct use is in USE IT DIRECTLY
-_VERSION = 10
+# 10: a direct use is in USE IT DIRECTLY; 11: a constant that is only a name ends the walk
+_VERSION = 11
 _LIMIT = 8
 _MAX_ROWS = 8192
 
@@ -42,6 +42,7 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
                 constructs.add((e.source_id, e.target_id))
 
     fits = HeldFits.of(graph)
+    only_names = {n.id for n in graph.iter_nodes() if IS_A_NAME in (n.metadata or {})}
 
     def links_into(ids: list[str]) -> Iterator[Dependent]:
         for target in ids:
@@ -52,7 +53,7 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
                     "file_path": node.file_path, "start_line": node.start_line,
                     "confidence": confidence * dependent_weight(kind),
                     "target_id": target, "via": kind, "is_test": bool(node.is_test),
-                    "constructs": (source, target) in constructs,
+                    "constructs": (source, target) in constructs, "only_a_name": source in only_names,
                 }
 
     def callers_for(ids):

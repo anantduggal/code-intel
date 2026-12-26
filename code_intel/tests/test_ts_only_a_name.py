@@ -1,0 +1,124 @@
+"""A constant that a file gives out in another statement is a symbol, and a name for what it holds: who uses it has a link to both (``IS_A_NAME``)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from code_intel.db import GraphStore
+from code_intel.mcp.serving import ServingGraph
+from code_intel.mcp.tools.impact import _batch_bfs
+from code_intel.pr.report import build_report
+from code_intel.tests.graph_fixture import build_graph, write_repo
+from code_intel.tests.review_fixture import git
+
+USES = """import { Shop } from './shop'
+
+export class Mine extends Shop {}
+export function make() { return new Shop() }
+export function is(it: any) { return it instanceof Shop }
+"""
+
+
+def _links(tmp_path: Path, files: dict[str, str], user: str) -> set[tuple[str, str, str]]:
+    found = build_graph(tmp_path, files).iter_edges()
+    ends = [(e.source_id, e.type.value, e.target_id) for e in found if e.source_id.startswith(user) and e.target_id.startswith("src/")]
+    return {(a.split(":")[1], kind, b.split(":")[1]) for a, kind, b in ends}
+
+
+@pytest.mark.parametrize("value", ["Shop as typeof Shop", "all.Shop", "quick ? Shop : Shop", "Shop"])
+def test_who_uses_a_name_of_a_class_is_linked_to_the_class(tmp_path: Path, value: str) -> None:
+    shop = f"class Shop {{}}\nconst all = {{ Shop }}\ndeclare const quick: boolean\nconst Named = {value}\n\nexport {{ Named as Shop }}\n"
+    found = _links(tmp_path, {"src/shop.ts": shop, "src/use.ts": USES}, "src/use.ts")
+    assert {("make", kind) for user, kind, to in found if user == "make" and to == "Shop"}
+    assert ("Mine", "EXTENDS", "Shop") in found and ("is", "REFERENCES", "Shop") in found
+    assert {user for user, _, to in found if to == "Named"} == {"Mine", "make", "is"}
+
+
+def test_a_cast_to_what_makes_it_leads_to_the_class_and_to_the_interface_of_that_name(tmp_path: Path) -> None:
+    """As the ``ai`` package writes its agent: the interface and the constant are one name, and it is given out under that of the class."""
+    named = "interface Named extends Shop {}\nconst Named = Shop as { new (): Shop }\n\nexport { Named as Shop }\n"
+    found = build_graph(tmp_path, {"src/shop.ts": "class Shop {}\n" + named, "src/use.ts": USES}).iter_edges()
+    ends = {(e.source_id.split(":", 1)[-1], e.type.value, e.target_id.split(":", 1)[-1]) for e in found}
+    assert ("Mine:Class", "EXTENDS", "Named:Interface") in ends and ("Named:Interface", "EXTENDS", "Shop:Class") in ends
+    assert {to for user, _, to in ends if user == "make:Function" and to.startswith(("Shop:", "Named:"))} == {
+        "Named:Constant",
+        "Shop:Class",
+    }
+
+
+@pytest.mark.parametrize("kind", ["interface Shop { id: number }", "type Shop = { id: number }"])
+def test_a_constant_takes_nothing_from_a_type_of_its_name(tmp_path: Path, kind: str) -> None:
+    use = "import { Shop } from './shop'\n\nexport class Does implements Shop { id = 1 }\nexport interface More extends Shop { tax: number }\n"
+    shop = f"import {{ make }} from 'pkg'\n\n{kind}\nconst Shop = make({{ id: 1 }})\n\nexport {{ Shop }}\n"
+    found = build_graph(tmp_path, {"src/shop.ts": shop, "src/use.ts": use}).iter_edges()
+    to_the_type = {(e.source_id.split(":")[1], e.type.value) for e in found if e.target_id.endswith((":Shop:Interface", ":Shop:TypeAlias"))}
+    assert {("Does", "IMPLEMENTS"), ("More", "EXTENDS")} <= to_the_type
+
+
+def test_who_uses_a_name_is_told_once_and_as_near_as_without_it(tmp_path: Path) -> None:
+    """``diff-impact`` and ``pr`` go three steps: the test on the last one is named, and nobody has two rows."""
+    plugin = "import wrap from 'fastify-plugin'\n\nfunction connect(app: any) {\n  return app.db(1)\n}\n\nconst plugin: any = wrap(async (app: any) => {\n  await connect(app)\n})\n\nexport default plugin\n"
+    files = {
+        "src/plugin.ts": plugin,
+        "src/use1.ts": "import plugin from './plugin'\n\nexport function use1(app: any) { return app.on(plugin) }\n",
+    }
+    for n, name in ((2, "use2"), (3, "use3.test")):
+        files[f"src/{name}.ts"] = (
+            f"import {{ use{n - 1} }} from './use{n - 1}'\n\nexport function use{n}(app: any) {{ return use{n - 1}(app) }}\n"
+        )
+    repo = write_repo(tmp_path / "repo", files)
+    git(repo, "commit", "-q", "-m", "one")
+    build_graph(tmp_path, {"src/plugin.ts": plugin.replace("app.db(1)", "app.db(2)")})
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        report = build_report(adapter, str(repo), "HEAD~1", depth=3)
+    told = [(row["name"], row["depth"]) for rows in report["tiers"].values() for row in rows if row["kind"] != "File"]
+    assert sorted(told) == [("plugin", 1), ("use1", 1), ("use2", 2), ("use3", 3)]
+
+
+def test_a_constant_that_is_given_out_where_it_is_made_keeps_its_users(tmp_path: Path) -> None:
+    files = {
+        "src/log.ts": "export function make() { return { say() {} } }\nexport const log = make()\n",
+        "src/use.ts": "import { log } from './log'\n\nexport function go() { return [log] }\n",
+    }
+    assert {to for user, _, to in _links(tmp_path, files, "src/use.ts") if user == "go"} == {"log"}
+
+
+def test_a_name_takes_no_room_in_a_flow(tmp_path: Path) -> None:
+    """A flow follows eight calls of a function at most. ``log`` is one of nine here."""
+    steps = "\n".join(f"export function step{n}() {{ return {n} }}" for n in range(8))
+    route = f"import debug from 'debug'\nimport {{ {', '.join(f'step{n}' for n in range(8))} }} from '../../../lib/steps'\n\nconst log = debug('shop')\n\n"
+    route += (
+        "export async function GET() {\n  log('go')\n" + "".join(f"  step{n}()\n" for n in range(8)) + "  return Response.json({})\n}\n"
+    )
+    package = '{"name": "shop", "dependencies": {"next": "14", "debug": "4"}}'
+    found = build_graph(
+        tmp_path, {"package.json": package, "src/lib/steps.ts": steps + "\n", "src/app/api/cart/route.ts": route}
+    ).iter_edges()
+    in_flow = {e.source_id.split(":")[1] for e in found if e.type.value == "STEP_IN_PROCESS"}
+    assert in_flow == {"GET", *(f"step{n}" for n in range(8))}
+
+
+@pytest.mark.parametrize("value", ["process.env.X ? inner : other", "globalThis.X ?? inner", "globalThis.X || inner"])
+def test_one_of_several_is_no_surer_by_way_of_the_name(tmp_path: Path, value: str) -> None:
+    """Who calls the constant may run ``inner``: ``diff-impact`` says so and no more, also of who stands behind it. The constant itself names it."""
+    shop = "import { other } from './other'\n\nfunction inner(a) { return 1 }\n"
+    shop += f"const outer = {value}\n\nexport {{ outer }}\n"
+    files = {
+        "src/other.js": "export function other(a) { return 2 }\n",
+        "src/shop.js": shop,
+        "src/use.js": "import { outer } from './shop'\n\nexport function calls() { return outer(1) }\nexport function far() { return calls() }\n",
+    }
+    repo = write_repo(tmp_path / "repo", files)
+    git(repo, "commit", "-q", "-m", "one")
+    build_graph(tmp_path, {"src/shop.js": shop.replace("inner(a)", "inner(a, b)")})
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        found = _batch_bfs(ServingGraph(adapter), "src/shop.js:inner:Function")
+        tiers = build_report(adapter, str(repo), "HEAD~1", depth=3)["tiers"]
+    served = {row["name"]: row["path_confidence"] for rows in found.values() for row in rows}
+    told = {row["name"]: (tier, row["depth"], row["confidence"]) for tier, rows in tiers.items() for row in rows if row["kind"] != "File"}
+    assert told["outer"] == ("may_not_fit", 1, 1.0)
+    assert (told["calls"][1:], told["far"][1:]) == ((1, 0.6), (2, 0.6)) and (served["calls"], served["far"]) == (0.6, 0.6)

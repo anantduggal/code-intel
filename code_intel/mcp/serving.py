@@ -14,7 +14,7 @@ import math
 from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, GIVES_OUT
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, GIVES_OUT, IS_A_NAME
 from code_intel.db import GraphStore
 from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
 from code_intel.graph import places_at
@@ -122,6 +122,9 @@ class ServingGraph:
             f"WHERE a.kind = 'Class' AND r.type = 'CALLS' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0"
         )
         self.constructs = {(a, b) for a, b in built}
+        self.only_names = {
+            i for (i,) in db.query(f"SELECT id FROM CodeNode WHERE kind = 'Constant' AND instr(metadata, '{IS_A_NAME}') > 0")
+        }
         fits = (kinds == self.types.index("IMPLEMENTS")).nonzero()[0] if "IMPLEMENTS" in self.types else ()
         links = [(self.ids[starts[i]], self.ids[ends[i]], None if math.isnan(confidence[i]) else float(confidence[i])) for i in fits]
         methods = sorted({i for link in links for i in link[:2]})
@@ -310,6 +313,7 @@ class ServingGraph:
                 "is_test": bool(n.is_test),
                 "confidence": (1.0 if conf is None else conf) * weights[kind],
                 "constructs": (n.id, sid) in self.constructs,
+                "only_a_name": n.id in self.only_names,
             }
             for sid in targets
             for n, kind, conf, _ in self._edges(sid, self.incoming, weights, project=self._impact_symbol)
