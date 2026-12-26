@@ -126,8 +126,10 @@ _OLD_PLACE = re.compile(r"([^:]+):b(\d+)(?:-b?(\d+))?")
 
 
 def _is_path(ix: Index, said: str) -> bool:
-    """Whether it is written as the path of a file: with a folder, and with an ending that files of the project have."""
-    return "/" in said and PurePosixPath(said).suffix in {PurePosixPath(path).suffix for path in ix.snap.files} - {""}
+    """Whether it is written as the path of a file: with a folder, and with an ending that files of the project have, or that is the name of nothing in it, as
+    ``Rate`` is in ``shop/cart.Rate``."""
+    ending = PurePosixPath(said).suffix
+    return "/" in said and ending != "" and (any(path.endswith(ending) for path in ix.snap.files) or not ix.names.defined(ending[1:]))
 
 
 def named_place(ix: Index, name: str, *, is_old: bool = False) -> tuple[str, int, int] | None:

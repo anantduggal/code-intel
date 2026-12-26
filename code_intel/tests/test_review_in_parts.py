@@ -377,7 +377,9 @@ def test_what_of_a_cut_file_nobody_read_is_told_by_its_lines(git_repo, monkeypat
     # each file has a reader of its own beside the one with the whole diff: without that one the review is not incomplete, and it is told
     problems, notes = unread_in(asked.whole, [["{}", "{}", ValueError("no")]])
     assert problems == [] and notes == ["Nobody looked at the change as a whole: that reader gave no answer (ValueError: no)"]
-    assert in_parts(asked.whole, "m")[0].endswith("m reads it in 2 parts, each asked by itself, and one more reader has its whole diff")
+    assert in_parts(asked.whole, "m")[0].endswith(
+        "m reads it in 2 parts, each asked by itself, and one more reader has the diff of all their code"
+    )
 
 
 def test_a_small_fix_in_a_long_file_is_one_question_with_the_whole_file_as_before(git_repo, monkeypatch):

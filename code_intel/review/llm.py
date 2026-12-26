@@ -571,7 +571,7 @@ def in_parts(whole: Whole, model: str) -> list[str]:
     if len(whole.parts) < 2:
         return []
     parts = sum(map(bool, whole.paths))
-    beside = ", and one more reader has its whole diff" if parts < len(whole.paths) else ""
+    beside = ", and one more reader has the diff of all their code" if parts < len(whole.paths) else ""
     out = [f"this change is long: {model} reads it in {parts} parts, each asked by itself{beside}"]
     for path in dict.fromkeys(path for paths in whole.paths for path in paths):
         if (held := sum(path in paths for paths in whole.paths)) > 1:

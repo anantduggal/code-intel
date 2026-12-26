@@ -127,7 +127,7 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str, un
             rest = [f"- {path}" for path in paths if all(path != patch.path for patch in code)]
             said = [
                 _asks(says, OF_THE_WHOLE),
-                f"## The diff of its code\n{of_code}",
+                f"## The diff of the code\n{of_code}",
                 *(["## What else this change alters", *rest] if rest else []),
             ]
             _add(out, "\n".join(said) + f"\n{missing}\n{THE_WORST.format(many=len(parts))}", of_code, [], others)
@@ -207,8 +207,8 @@ it, and through which line? That is the first issue of your list, also where all
 
 #: The same where the diff is too long for each part: one more reader has it, and no file. Six copies of it would cost more than all the files.
 THE_WORST = """## Your question
-{many} other readers go through the functions of this change at the same time, each through those of its own files. You have the diff of all its \
-code, for what none of them can see. Answer one question: what is the worst that this change does to somebody who updates to it, or who uses it, and through which line? Put \
+{many} other readers go through the functions of this change at the same time, each through those of its own files. You have the diff of all \
+their code together, for what none of them can see. Answer one question: what is the worst that this change does to somebody who updates to it, or who uses it, and through which line? Put \
 together what it does in one file and what it does in another. That is the first issue of your list. The next worst can follow, three in all, each of them high by the rule of \
 severity; where the change harms nobody, there is none. The line of an issue is the one that goes wrong, and its evidence the changed line that leads there. Of a file you see only what changed: what only a line that is not here could settle is no issue of yours. Answer with \
 the one JSON object."""

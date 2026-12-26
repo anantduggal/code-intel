@@ -417,12 +417,15 @@ def test_a_line_of_the_docs_disproves_a_point_about_the_docs_and_no_other(change
     """A model said that a file which the docs include is missing. The line that names it was found, and did not count, for it is no code."""
     repo, _report = change
     repo.write("docs/pay.md", "# Pay\n\nThe cart gives a total.\n")
+    repo.write("tests/test_pay.py", "# the docs say all\nX = 1\n")
     repo.commit("the docs")
     shows = {"at": "docs/pay.md:3", "code": "The cart gives a total.", "why": "It is there."}
+    of_a_test = {"at": "tests/test_pay.py:1", "code": "# the docs say all", "why": "A test says so."}
     points = [ALONE | {"path": "docs/pay.md", "line": 1, "what": "The docs say nothing."}, ALONE | {"what": "The cart is wrong."}]
-    answer = json.dumps({"dropped": [{"n": 1} | shows, {"n": 2} | shows], "issues": []})
+    points += [ALONE | {"path": "docs/pay.md", "line": 3, "what": "The docs are wrong."}]
+    answer = json.dumps({"dropped": [{"n": 1} | shows, {"n": 2} | shows, {"n": 3} | of_a_test], "issues": []})
     said = _run(repo, monkeypatch, capsys, _model(answer, alone=json.dumps({"issues": points}))[0])
-    assert [issue["what"] for issue in said["issues"]] == ["The cart is wrong."]
+    assert {issue["what"] for issue in said["issues"]} == {"The cart is wrong.", "The docs are wrong."}
     assert [(gone["what"], gone["at"]) for gone in said["dropped"]] == [("The docs say nothing.", "docs/pay.md:3")]
 
 

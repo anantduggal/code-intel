@@ -217,7 +217,7 @@ letter>", "why": "<one sentence>"}}], "points": [{{"n": <the number of a point>,
 letter by letter>", "why": "<one sentence>"}}], "same": [{{"points": [<the numbers of the points that it cures>], "at": "<file>:<the line to correct>", \
 "code": "<that line, letter by letter>", "fix": "<the correction, in a few words>"}}], "withdrawn": ["<file>:<line of an issue that you handed in and that did not hold>"], {form}"""
 #: What it is told besides where several readers gave the points.
-READERS = """ Here the points come from {many} readers, each with other files of the change or with its whole diff, and none knew what the others say. So one cause can stand among them \
+READERS = """ Here the points come from {many} readers, each with other files of the change or with the diff of all their code, and none knew what the others say. So one cause can stand among them \
 several times, once for each place where it shows. That is one defect, too, though the same correction has to be made at each of the places: name all of these points \
 in one group, with the first line to correct in "at"."""
 #: What a reader gets whose only task is what the one before left without an answer.
@@ -673,7 +673,8 @@ def _dropped(said: object, points: Sequence[Issue], ctx: Context) -> dict[int, t
 
     def shows(point: Issue, path: str, line: int) -> bool:
         is_of_a_test = on_purpose.is_test(ctx, point.path, None if point.side else point.line)
-        return on_purpose.is_docs(point.path) or on_purpose.is_code(ctx, path, line, of_a_test=is_of_a_test)
+        is_of_the_docs = on_purpose.is_docs(point.path) and on_purpose.is_docs(path)
+        return is_of_the_docs or on_purpose.is_code(ctx, path, line, of_a_test=is_of_a_test)
 
     rows = _rows_of(said, len(points), ctx)
     return {
