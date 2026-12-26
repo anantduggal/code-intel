@@ -1,0 +1,2 @@
+In TypeScript, an interface that extends one generic interface, `Base<string>`, `ns.Base<string>` or a part of one, `Omit<Base<string>, "id">`, has its members;
+calls of them and uses of its fields are linked.
