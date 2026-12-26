@@ -192,10 +192,10 @@ def _code(ix: Index, node_id: str, n: int = CODE_LINES) -> list[str]:
     return [f"    | {line.rstrip()}" for line in lines]
 
 
-def resolve(ix: Index, symbol: str, side: str = "head") -> tuple[str | None, str]:
+def resolve(ix: Index, symbol: str, side: str = "head", apart: Collection[tuple[str, int]] = ()) -> tuple[str | None, str]:
     """The node id of the definition that *symbol* names, by the server's rules (:mod:`code_intel.review.names`), and what is to be said
     beside the answer; or None and what to say in its place, with the candidates when there are several. *side* names the graph in the reply
-    (head or base)."""
+    (head or base). *apart*: the lines that are told already."""
     from code_intel.review.code_of import no_symbol  # neither at the top: the relay loads this file and answers nothing itself
 
     found, said = ix.names.find(symbol.strip())
@@ -208,7 +208,7 @@ def resolve(ix: Index, symbol: str, side: str = "head") -> tuple[str | None, str
             None,
             f"`{symbol}` is a file, and no function or class: ask for something in it. context shows what that is: {', '.join(files[:20])}",
         )
-    return None, said or no_symbol(ix, symbol, side)
+    return None, said or no_symbol(ix, symbol, side, apart)
 
 
 def beside(said: str) -> str:
@@ -324,7 +324,7 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any], left: li
     calls: dict[str, Callable[..., str]] = {
         "review_context": lambda tokens=12000, flag=None, page=1: _review_context(report, tokens, flag, page),
         "context": lambda symbol, include=None: _each(symbol, lambda one, of: context(ix, one, include, of=of)),
-        "callers": lambda symbol: _each(symbol, lambda one, of: callers(ix, one, of=of, left=left)),
+        "callers": lambda symbol: _each(symbol, lambda one, of: callers(ix, one, of=of, left=left, told=ctx.told)),
         "search": lambda pattern, path="": search(ix, pattern, path, left),
         "impact": lambda symbol, max_depth=3, direction="callers", include=None: impact(ix, symbol, max_depth, direction),
         "coupling": lambda file_path, scope=None, include_hints=True: coupling(repo, base, file_path),

@@ -503,6 +503,7 @@ class Context:
     go_uses: GoUses | None = None  # see go_uses.kept
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
     parsed: Coverage = field(default_factory=lambda: Coverage(set(), set(), [], []))  # the changed files that a side's graph lacks
+    told: dict[str, dict[str, list[tuple[str, int]]]] = field(default_factory=dict)  # name -> id of what is gone -> each place found that uses it, or may
     _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
 
     def ancestry(self, repo: str | Path) -> Ancestry:
@@ -1373,6 +1374,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 lost_where.update([where] if in_go else [])
         if not sites and not may_be:
             continue
+        ctx.told.setdefault(bn.name, {}).setdefault(sid, []).extend((s.path, s.line) for s in (*sites, *may_be) if s.line is not None)
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         if value is not None:
             of_a_value = _value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed, may_be)
@@ -1416,6 +1418,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
              and _is_a_default(ctx.bix.symbols[f.symbol]) and f.symbol not in stays}
     # of a definition that is gone, the look-up is asked above for Python alone: elsewhere its links have told who calls it
     for gone, uses in passed_on(ctx.names, [n for sid in sorted(ctx.removed_ids - ctx.member_values.keys()) if is_python(n := ctx.bix.symbols[sid])]):
+        ctx.told.setdefault(gone.name, {}).setdefault(gone.id, []).extend((u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN)
         if _is_a_default(gone) and gone.file_path in files:
             continue  # told with the definition that was it
         at = {(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}
