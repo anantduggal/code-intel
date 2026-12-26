@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: `diff-impact` no longer says "will break" of two places that go on compiling when an interface gets a method.** `append(all, more...)` hands over a list, and none of its
+  elements, also where the list has a type with a name (`type shelf []Store`). And a type that embeds the interface has its methods without export, whatever field or method
+  of that name it has itself, as `tracer` in opentelemetry-go: names without export of two packages are two names.
 - **`impact` and `callers` name each line that hands a function on, whatever other lines there are.** After `const up = new Upload()`, the line
   `up.pipe(res)` was left out as soon as another file had a line such as `{ upload: Upload }`. And a project's own function called `isinstance`,
   `issubclass` or `callable` is no longer taken for Python's.
