@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from mcp.types import TextContent
 from code_intel.cli import cli
 from code_intel.constants import ASIDE_EDGES
 from code_intel.explorer.app import create_mcp_server
+from code_intel.freshness.revisions import resolve_graph
 from code_intel.mcp.tools.callers import _DOES
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from code_intel.tests.differential import Repo, build
@@ -76,6 +78,39 @@ def _tool(shop: Path, symbol: str) -> str:
     asked = asyncio.run(server.call_tool("callers", {"symbol": symbol}))
     blocks = asked[0] if isinstance(asked, tuple) else asked
     return "".join(block.text for block in blocks if isinstance(block, TextContent))
+
+
+def test_the_tool_recovers_locations_for_an_import_link_without_them(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("lib.py", "def price():\n    return 3\n")
+    repo.write("use.py", "# prices\nfrom lib import price\n\nfrom lib import price as other\n")
+    repo.commit("imports")
+    db = repo.path / ".code-intel" / "graph.db"
+    build(repo.path, db, incremental=False)
+    with sqlite3.connect(resolve_graph(db)) as graph:
+        changed = graph.execute(
+            """UPDATE Link SET metadata = json_remove(metadata, '$.call_at', '$.places')
+               WHERE type = 'IMPORTS' AND source = (SELECT num FROM CodeNode WHERE id = 'use.py:use.py:File')
+               AND target = (SELECT num FROM CodeNode WHERE id = 'lib.py:price:Function')"""
+        )
+        assert changed.rowcount == 1
+
+    said = _tool(repo.path, "price").splitlines()
+    assert [line for line in said if "from lib import price" in line] == [
+        "   2 | from lib import price",
+        "   4 | from lib import price as other",
+    ]
+
+
+def test_the_tool_answers_for_a_file_loaded_by_path(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("loader.py", 'import runpy\n\ndef load():\n    return runpy.run_path("ledger.py")\n')
+    repo.write("ledger.py", "def price():\n    return 3\n")
+    repo.commit("load a file by its path")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+
+    said = _tool(repo.path, "ledger.py:ledger.py:File")
+    assert "loader.py" in said and "imports it" in said
 
 
 def test_a_class_with_what_calls_its_methods_and_who_names_it(shop: Path) -> None:

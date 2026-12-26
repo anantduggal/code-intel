@@ -337,7 +337,7 @@ def _place_imports(others: list[Rows], text: _InText) -> None:
     for rows in others:
         for row in rows:
             if row["via"] == "IMPORTS" and not row["places"]:
-                row["places"] = [[line] for line in text.imports.get(row["file_path"], ())]
+                row["places"] = [[line] for line in sorted(text.imports.get(row["file_path"], ()))]
 
 
 def _take_moved(running: list[Rows], others: list[Rows], text: _InText, code: Mapping[str, list[str]], source: Source) -> list[Place]:
@@ -436,6 +436,7 @@ class _InText:
 
     name: str = ""  # its own; "" where it has none that can be searched for
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives it there
+    imports: dict[str, set[int]] = field(default_factory=dict)  # import locations from all scans, for rows without a graph location
     code: dict[Place, tuple[str, str]] = field(default_factory=dict)  # a use as code: the function around it, and the line
     other: dict[Place, str] = field(default_factory=dict)  # a link says that this is another symbol of the name: which
     no_use: dict[Place, str] = field(default_factory=dict)  # what else such a line is
@@ -510,6 +511,8 @@ class _InText:
         self.in_settings |= named
         self.only_the_word |= others - named
         self._sort_imports(set(ids), {mounts.to_graph(path): to for path, to in sites.leads.items()}, imports)
+        for path, lines in imports.items():
+            self.imports.setdefault(path, set()).update(lines)
 
     def _sort_imports(self, ids: set[str], leads: Mapping[str, set[str]], imports: Mapping[str, set[int]]) -> None:
         """An import is of the symbol to which the links of its file lead, where they lead to one of the name."""
