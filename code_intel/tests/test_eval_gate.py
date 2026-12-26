@@ -6,6 +6,7 @@ import copy
 import gzip
 import importlib.util
 import json
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -698,6 +699,30 @@ def test_a_command_is_measured_alone(tmp_path: Path, monkeypatch: pytest.MonkeyP
     said = one.run("a command", "-c", does)
     took = one.ran["a command"]
     assert (took["end"], said) == (ends, "said\n" if ends == "ok" else None) and took["mib"] < 100 and took["wall"] < 20
+
+
+@pytest.mark.parametrize("back", [0, 5], ids=["the pinned commit", "one before it"])
+def test_a_commit_that_is_named_leaves_the_history_of_the_pinned_one_whole(tmp_path: Path, back: int) -> None:
+    """It was fetched last, with its parent alone: git took the history to end there, and the update over 20 commits went over 5."""
+    there, work = tmp_path / "there", tmp_path / "work"
+    work.mkdir()
+    made = "".join(
+        f"commit refs/heads/main\ncommitter a <a@example.com> {n} +0000\ndata 0\nM 644 inline a.py\ndata 2\n{n % 10}\n\n"
+        for n in range(1, 31)
+    )
+    subprocess.run(["git", "init", "-q", "--bare", str(there)], check=True)
+    subprocess.run(["git", "-C", str(there), "fast-import", "--quiet"], input=made, text=True, check=True)
+    of = subprocess.run(["git", "-C", str(there), "rev-list", "main"], capture_output=True, text=True, check=True).stdout.split()
+    project = {
+        "name": "shop",
+        "language": "python",
+        "url": f"file://{there}",
+        "sha": of[0],
+        "commits": [{"sha": of[back], "why": "it is named"}],
+    }
+    one = side.Side(project, tmp_path, {}, None, work)
+    one.fetch()
+    assert one.git("rev-list", "HEAD").split() == of
 
 
 def test_each_kind_of_code_arrives_and_changes_in_a_project_of_its_own(tmp_path: Path) -> None:

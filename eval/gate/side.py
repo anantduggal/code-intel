@@ -104,9 +104,10 @@ class Side:
             (self.repo / ".code-intel.toml").write_text("\n".join(said))
             return
         self.git("init", "-q")
-        self.git("fetch", "-q", "--no-tags", f"--depth={self.project.get('history', 60)}", self.project["url"], self.project["sha"])
+        # The named ones first: a fetch with a depth ends the history at that place, also one that is there already.
         for named in self.project.get("commits", ()):
             self.git("fetch", "-q", "--no-tags", "--depth=2", self.project["url"], named["sha"])
+        self.git("fetch", "-q", "--no-tags", f"--depth={self.project.get('history', 60)}", self.project["url"], self.project["sha"])
         self.git("checkout", "-q", "--detach", self.project["sha"])
         if self.project.get("made"):
             self.make()
