@@ -301,11 +301,12 @@ class Side:
         """One commit for who has built the one before it: an update, and a review and a ``pr`` that find that graph where a build puts it. They keep
         their own graphs beside it, so each of the two begins with what lay there before, in a checkout that nothing else works in."""
         if whole is not None:
-            out["updates"][ONE] = self.update(ONE, f"{commit}^", whole, to=commit, is_tried=True)
-        repo = self.checkout(f"{ONE}, reviewed", f"{commit}^")
+            out["updates"][ONE] = self.update(ONE, f"{commit}^", whole, to=commit)
+        name = f"{commit[:12]}, {ONE}"  # as every answer about a commit: what it says for certain is held against merged code
+        repo = self.checkout(name, f"{commit}^")
         state, kept = repo / ".code-intel", self.work / "kept-state"
         db = ("--db", str(state / "graph.db"))  # said, for a command looks for it below the folder that it is started in
-        if self.cli(f"{ONE}: build", repo, "build", *db) is None:
+        if self.cli(f"{name}: build", repo, "build", *db) is None:
             return
         self.git("checkout", "-q", "-f", "--detach", commit, at=repo)
         shutil.copytree(state, kept, symlinks=True)
@@ -315,7 +316,7 @@ class Side:
         ):
             shutil.rmtree(state)
             shutil.copytree(kept, state, symlinks=True)
-            self.said(out, f"{ONE}: {command}", repo, commit, command, *args)
+            self.said(out, f"{name}: {command}", repo, commit, command, *args)
 
     def commits(self) -> list[tuple[str, str]]:
         """The commits that are asked about, each with its name: those that are named, and the last ordinary ones before the pinned one."""

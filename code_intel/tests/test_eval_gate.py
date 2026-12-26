@@ -591,46 +591,68 @@ def test_one_commit_that_needs_a_whole_build_on_both_sides_is_no_fault() -> None
     assert judge.judged(both, copy.deepcopy(both))[0] == []
 
 
-def test_a_review_and_a_pr_of_one_commit_find_the_graph_of_the_one_before_and_no_other(
-    git_repo: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", ["incremental", "full"])
+def test_what_one_commit_costs_begins_with_the_graph_of_the_one_before_and_no_other(
+    git_repo: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """Each keeps the graphs of both sides: the next one would find its answer ready, and look as if it cost nothing."""
+    """A review and a ``pr`` keep the graphs of both sides: the next one would find its answer ready, and look as if it cost nothing."""
     made = git_repo("shop")
-    made.write("shop.py", "price = 1\n")
-    before = made.commit("one")
-    made.write("shop.py", "price = 2\n")
-    after = made.commit("two")
-    one = side.Side({"name": "shop", "language": "python", "sha": after}, tmp_path, {}, None, tmp_path)
+    shas = [(made.write("shop.py", f"price = {n}\n"), made.commit(f"price {n}"))[1] for n in (1, 2, 3)]
+    before, commit, pinned = shas
+    one = side.Side({"name": "shop", "language": "python", "sha": pinned}, tmp_path, {}, None, tmp_path)
     one.repo = made.path
-    seen = []
+    seen, without_a_graph = [], set()
+
+    def graph_of(sha: str) -> dict[str, Any]:
+        return {"links": {f"CALLS\tshop.py\t{sha}": [0.9, [1], "a"]}, "nodes": {}}
 
     def run(name: str, *args: str, tree: Path | None = None) -> str:
+        if args[0].endswith("ask.py"):
+            Path(args[3]).write_text(json.dumps(graph_of(Path(args[1]).read_text())))
+            return ""
         repo = Path(args[args.index("--repo") + 1])
         state, now = repo / ".code-intel", one.git("rev-parse", "HEAD", at=repo).strip()
-        if "build" in args:
-            Path(args[args.index("--db") + 1]).parent.mkdir()
-        seen.append((name, now, sorted(path.name for path in state.iterdir())))
+        seen.append((name, now, sorted(path.name for path in state.iterdir()) if state.exists() else []))
+        if args[2] == "build":
+            graph = Path(args[args.index("--db") + 1])
+            graph.parent.mkdir(exist_ok=True)
+            graph.write_text(now)
+            return json.dumps({"mode": mode if "--incremental" in args else "full"})
+        without_a_graph.update({name} if "--no-cache" in args else ())
+        state.mkdir(exist_ok=True)
         (state / f"by {args[2]}").touch()
-        return "{}"
+        return json.dumps({"findings": [{"rule": "broken-call", "symbol": "pay", "severity": "error", "path": "shop.py", "line": 1}]})
 
     monkeypatch.setattr(one, "run", run)
-    out: dict[str, Any] = {"updates": {}, "answers": {}, "texts": {}}
-    one.small(out, after, None)
-    steps = {f"{judge.ONE}: build": (before, []), f"{judge.ONE}: review": (after, ["by build"]), f"{judge.ONE}: pr": (after, ["by build"])}
-    assert seen == [(name, *how) for name, how in steps.items()] and list(out["answers"]) == list(steps)[1:]
+    out: dict[str, Any] = {"project": "shop", "graph": graph_of(pinned), "updates": {}, "answers": {}, "texts": {}}
+    one.commit(out, 0, commit, "one of the last")
+    warm, cold = f"{commit[:12]}, {judge.ONE}", f"{commit[:12]}, one of the last"
+    assert [step for step in seen if judge.ONE in step[0]] == [
+        (f"{judge.ONE}: before", before, []),
+        (f"{judge.ONE}: update", commit, []),
+        (f"{warm}: build", before, []),
+        (f"{warm}: review", commit, ["graph.db"]),
+        (f"{warm}: pr", commit, ["graph.db"]),
+    ]
+    assert without_a_graph == {f"{cold}: review", f"{cold}: review, for a person"}
+    assert out["updates"] == {judge.ONE: {"mode": mode, "gone": [], "new": [], "says something else": [], "symbols": []}}
+    # merged code compiles, so an error that a warm answer tells is false, too
+    told = {fault.where.rpartition(": ")[0] for fault in judge.certain({"answers": {}}, out, set(), judge.Notes())}
+    assert told == {f"{warm}: review", f"{warm}: pr", *(f"{cold}: {command}" for command in ("diff-impact", "pr", "review"))}
+    assert out["texts"][f"{commit[:12]}:shop.py:1"] == "price = 2"
 
 
 def test_what_a_command_costs_is_told_in_whole_builds() -> None:
     steps = {"build": 10.0, "a, one of the last: build": 14.0, "a, one of the last: pr": 24.0, f"{judge.ONE}: before": 12.0}
     steps |= {
         f"{judge.ONE}: update": 6.0,
-        f"{judge.ONE}: review": 3.0,
-        f"{judge.ONE}: pr": 4.2,
+        f"a, {judge.ONE}: review": 3.0,
+        f"a, {judge.ONE}: pr": 4.2,
     }
     record = {"ran": {step: {"end": "ok", "cpu": cpu} for step, cpu in steps.items()}}
     quick = copy.deepcopy(record)
     quick["ran"][f"{judge.ONE}: update"]["cpu"] = 1.2
-    quick["ran"][f"{judge.ONE}: pr"]["end"] = "crash"
+    quick["ran"][f"a, {judge.ONE}: pr"]["end"] = "crash"
     builds = [spread.in_builds(record), spread.in_builds(quick)]
     assert spread.costs([{"language": "go", "builds": builds}, {"language": "go", "builds": []}])[1:] == [
         "go, present (1) | 0.50 | - | - | 0.25 | - | 0.35 | 2.00",

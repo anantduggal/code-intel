@@ -48,15 +48,16 @@ def of(project: str, base: dict[str, Any], new: dict[str, Any]) -> dict[str, flo
     return {what: median(each) for what, each in times.items()}
 
 
-#: What a command costs, by its step. "base there": the graph of the commit before is kept, and that of the commit itself is not
+#: What a command costs, by its step. "base there": the graph of the commit before is kept, and that of the commit itself is not. "its graph there": the
+#: other way round. The review with nothing builds both
 COSTS = {
     "update, 1 commit": lambda step: step == f"{ONE}: update",
     "update, 20": lambda step: step == "the last 20 commits: update",
     "diff-impact": lambda step: step.endswith(": diff-impact"),
-    "review, base there": lambda step: step == f"{ONE}: review",
-    "review, nothing there": lambda step: step.endswith(": review") and not step.startswith(ONE),
-    "pr, base there": lambda step: step == f"{ONE}: pr",
-    "pr, nothing there": lambda step: step.endswith(": pr") and not step.startswith(ONE),
+    "review, base there": lambda step: step.endswith(f", {ONE}: review"),
+    "review, nothing there": lambda step: step.endswith(": review") and not step.endswith(f", {ONE}: review"),
+    "pr, base there": lambda step: step.endswith(f", {ONE}: pr"),
+    "pr, its graph there": lambda step: step.endswith(": pr") and not step.endswith(f", {ONE}: pr"),
 }
 
 
