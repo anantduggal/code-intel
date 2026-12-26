@@ -37,7 +37,7 @@ from code_intel.review.call_fits import READ, Declared, Given, calls_at, declare
 from code_intel.review.checks import Context, Index
 from code_intel.review.go_types_same import GoTypes
 from code_intel.review.go_uses import new_signature, refuses, signature
-from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, RENAMED, SIGNATURES, WITHIN
+from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSIDE, SIGNATURES, TYPE_PARAMETERS, WITHIN
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import given_to_post_init
 from code_intel.review.parameters import JS, TS
@@ -356,10 +356,7 @@ class Judge:
     def _of_heir(self, one: TouchedSymbol, row: Mapping[str, Any], path: str) -> Verdict:
         """A type, or a method of it, that has to be as the changed one is. The names of its parameters are its own."""
         assert one.differs is not None
-        rest = [what for what in one.differs.what if what != RENAMED]
-        if row["id"] in self.touched or not rest:
-            return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if rest else USES_IT
-        if self._ending(path) in _STRICT and not one.differs.is_of_names:
+        if row["id"] not in self.touched and self._ending(path) in _STRICT and not one.differs.is_of_names:
             return Verdict(_TIER_WILL_BREAK, "its parameters changed, and this one has the old ones")
         return Verdict(_TIER_MAY_NOT_FIT, _in_words(one.differs.what))
 
@@ -465,24 +462,29 @@ class Judge:
     def _of_runs(self, one: TouchedSymbol, row: Mapping[str, Any]) -> Verdict:
         """Go, TypeScript/JavaScript, Rust, Java: the worst of what its calls come to. Any other language is not read."""
         assert one.differs is not None
-        what = one.differs.what
+        what = one.differs.what if row["via"] in _INHERITS else tuple(w for w in one.differs.what if w not in one.differs.unseen)
         ending = self._ending(one.node.file_path)
         calls, names = self._places(row, EdgeType.CALLS), self._places(row, EdgeType.REFERENCES)
+        is_typed = ending in TS and TYPE_PARAMETERS in one.differs.what
+        if not what:  # a call that writes its type arguments can have too many or too few
+            counted = calls if is_typed else []
+            said = [each for place in counted for each in self._of_count(one, row["file_path"], place)]
+            return next((each for each in said if each.tier == _TIER_WILL_BREAK), USES_IT)
         if ending in READ and "`get` is new" in what and any(self._calls(one, row["file_path"], calls)):
             return Verdict(_TIER_WILL_BREAK, "it is a property now, and this calls what it gives")
         if ending in READ and "`get` is gone" in what and None in self._calls(one, row["file_path"], [*calls, *names]):
             return Verdict(_TIER_WILL_BREAK, "it is no property any more, and this reads it as one")
-        takes_other = one.differs.parameters
+        takes_other = one.differs.parameters and not {"parameters", SIGNATURES, one.differs.moved}.isdisjoint(what)
         gives_other = ending == ".go" and "return type" in what  # how many results a place takes stands beside the call
         if row["via"] == EdgeType.RENDERS:
             return Verdict(_TIER_MAY_NOT_FIT, _in_words(what) + ": look at this call", not one.differs.is_of_names)
-        if not (takes_other or gives_other) or row["via"] not in (*_CALLED, EdgeType.REFERENCES):
+        if not (takes_other or gives_other or is_typed) or row["via"] not in (*_CALLED, EdgeType.REFERENCES):
             return Verdict(_TIER_MAY_NOT_FIT, _in_words(what))
         if (by_request := self._without_its_name(one, row)) is not None:
             # a framework gives the function its parameters; the request does in Java, and where one says so: ``@Query("n") n: number``
             says = any("@" in (n.parameters or "") for n in (one.before, one.node) if n is not None)
             asks = by_request and (ending in java.SPEC.extensions or says)
-            left = what if asks else tuple(part for part in what if part not in ("parameters", RENAMED, one.differs.moved))
+            left = what if asks else tuple(part for part in what if part not in ("parameters", one.differs.moved))
             return Verdict(_TIER_MAY_NOT_FIT, _in_words(left), asks and takes_other and not one.differs.is_of_names) if left else USES_IT
         if "through" in row:
             return Verdict(
@@ -498,10 +500,11 @@ class Judge:
         else:
             found = [said for place in (*calls, *names) for said in self._of_count(one, row["file_path"], place)]
         worst = _worst(found or [Verdict(_TIER_MAY_NOT_FIT, _in_words(what))])
-        if not one.differs.is_of_names:
+        if (takes_other or gives_other) and not one.differs.is_of_names:
             worst = _unless_known(worst)
-        rest = [part for part in what if part not in ("parameters", RENAMED, SIGNATURES)]
-        return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if worst.tier == _TIER_USES_IT and rest else worst
+        rest = [part for part in what if part not in ("parameters", SIGNATURES, one.differs.moved)]
+        is_told = worst.tier == _TIER_WILL_BREAK or ((takes_other or gives_other) and worst.tier != _TIER_USES_IT)
+        return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if rest and not is_told else worst
 
     def _of_count(self, one: TouchedSymbol, path: str, place: Place) -> list[Verdict]:
         if one.node.id not in self._declared:
@@ -518,7 +521,8 @@ class Judge:
             return [Verdict(_TIER_MAY_NOT_FIT, "its parameters changed", True)]
         runs_anyway = not {self._ending(p) for p in (path, one.node.file_path)}.isdisjoint(JS)
         if one.node.id not in self._types:
-            self._types[one.node.id] = Types(self._sides, (one.before or one.node).file_path, one.node.file_path)
+            had, has = old.function if old is not None else None, new.function
+            self._types[one.node.id] = Types(self._sides, (one.before or one.node).file_path, one.node.file_path, had, has, for_a_call=True)
         types = self._types[one.node.id]
         found = []
         for call in self._calls(one, path, [place]):
@@ -850,7 +854,6 @@ def _in_words(what: Collection[str]) -> str:
     parts = [one for one in what if one in named or one == "type of a parameter"]
     said = [f"its {' and '.join(parts)} changed"] if parts else []
     others = {
-        RENAMED: "its parameters have other names now",
         **dict.fromkeys((DECLARES, OUTSIDE, WITHIN), "something that it declares changed"),
     }
     return ", ".join(dict.fromkeys([*said, *(others.get(one, one) for one in what if one not in parts)]))

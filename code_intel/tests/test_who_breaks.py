@@ -243,17 +243,11 @@ CALLS = [
     ("rs", "(&self, n: i32)", "(self, n: i32)", "c.fill(1)", "may_not_fit", "how it takes `self` changed"),
     ("rs", "(&self, n: i32)", "(&mut self, n: i32)", "c.fill(1)", "may_not_fit", "how it takes `self` changed"),
     ("rs", "(self, n: i32)", "(mut self, n: i32)", "c.fill(1)", "uses_it", ""),
-    (
-        "rs",
-        "(self: Box<Self>, n: i32)",
-        "(self: Box<Self>, count: i32)",
-        "Box::new(c).fill(1)",
-        "may_not_fit",
-        "for `n` goes to `count` now",
-    ),
+    ("rs", "(self: Box<Self>, n: i32)", "(self: Box<Self>, count: i32)", "Box::new(c).fill(1)", "uses_it", ""),
     ("rs", "(self: Box<Self>, n: i32)", "(self: Box<Self>, n: i32, m: i32)", "Box::new(c).fill(1)", "will_break", "this gives 1"),
     ("rs", "(&self, n: i32)", "(&self, n: i64)", "c.fill(1)", "may_not_fit", "the type of `n` changed"),
     ("java", "(int n, String... more)", "(int n)", "Shop.price(1)", "uses_it", ""),
+    ("java", "(int n)", "(int count)", "Shop.price(1)", "uses_it", ""),
     ("java", "(int n)", "(int n, String... more)", "Shop.price(1)", "uses_it", ""),
     ("java", "(int n)", "(int n, String more)", "Shop.price(1)", "will_break", "it takes 2 arguments now, and this gives 1"),
     (
@@ -1602,6 +1596,19 @@ WHOLE: dict[str, tuple[dict[str, str], str, tuple[str, str], str, str, str, bool
         "",
         False,
     ),
+    "go, other names for what it takes": (
+        {
+            **GO_MOD,
+            "box/box.go": "package box\n\nfunc Price(n int) int { return 1 }\n",
+            "use.go": 'package shop\n\nimport "shop/box"\n\nfunc use() int { return box.Price(1) }\n',
+        },
+        "box/box.go",
+        ("(n int)", "(count int)"),
+        "use",
+        "uses_it",
+        "",
+        False,
+    ),
     "go, another number of results": (
         {
             **GO_MOD,
@@ -2018,8 +2025,8 @@ WHOLE: dict[str, tuple[dict[str, str], str, tuple[str, str], str, str, str, bool
         "price.tsx",
         ("(props: { n: number }) {\n  return <b>{props.n}</b>", "(all: { n: number }) {\n  return <b>{all.n}</b>"),
         "Pay",
-        "may_not_fit",
-        "other names",
+        "uses_it",
+        "",
         False,
     ),
     "rust, a pub that is gone, used within the module": (
