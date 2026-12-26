@@ -9,9 +9,10 @@ call site, so there it says only what nothing in it could mend.
 from __future__ import annotations
 
 import ast
-import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
+
+from pipeline.source import parse_python
 
 # Decorators that keep the wrapped function's call signature. Any other decorator may change it (a CLI command
 # decorator turns a function into an object called with no arguments), so binding is not checked.
@@ -44,9 +45,7 @@ class Signature:
         if not t.startswith("("):
             t = f"({t})"
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)  # of an invalid escape in a default
-                mod = ast.parse(f"def _f{t}: pass")
+            mod = parse_python(f"def _f{t}: pass")
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
         fn = mod.body[0]
@@ -214,7 +213,7 @@ def index_calls(source: str) -> _FileCalls:
     """Every call expression of a Python file, by the line it starts on."""
     out = _FileCalls()
     try:
-        tree = ast.parse(source)
+        tree = parse_python(source)
     except (SyntaxError, ValueError):
         out.ok = False
         return out

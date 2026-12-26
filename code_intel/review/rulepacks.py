@@ -18,6 +18,7 @@ from code_intel.review.checks import Context, is_test_path
 from code_intel.review.contracts import dotted, file_imports, resolve
 from code_intel.review.libraries import RULE_PACKS, RulePack
 from code_intel.review.model import Evidence, Finding
+from pipeline.source import parse_python
 
 # where a repository declares its dependencies, root first
 _DEP_FILES = (
@@ -72,7 +73,7 @@ def _changed_files(ctx: Context) -> Iterator[_File]:
             continue
         lines = ctx.head.lines(path)
         try:
-            tree = ast.parse("\n".join(lines))
+            tree = parse_python("\n".join(lines))
         except (SyntaxError, ValueError):
             continue
         yield _File(path, tree, file_imports(lines), added)

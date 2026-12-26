@@ -52,6 +52,7 @@ from pipeline.languages import go, java, rust
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import is_python, suffix
 from pipeline.scan import read_file
+from pipeline.source import parse_python
 
 #: Languages in which a type that lacks a method of an interface, or has it with other parameters, does not compile. TypeScript takes one with
 #: fewer parameters.
@@ -748,7 +749,7 @@ class Judge:
     def _python(self, path: str) -> ast.Module:
         if path not in self._modules:
             try:
-                self._modules[path] = ast.parse(self._read(path))
+                self._modules[path] = parse_python(self._read(path))
             except (SyntaxError, ValueError):
                 self._modules[path] = ast.Module([], [])
         return self._modules[path]

@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
 from pipeline import repo_files
+from pipeline.source import parse_python
 
 #: Between the values of a list in setup.cfg
 _SEPARATORS = re.compile("[,\n]")
@@ -294,7 +295,7 @@ def _words(text: str) -> list[str]:
 def _setup_folders(text: str) -> list[tuple[str, str]]:
     """(package, folder) that ``setup(...)`` is given: its ``package_dir``, and the folder that ``find_packages`` looks in."""
     try:
-        tree = ast.parse(text)
+        tree = parse_python(text)
     except (SyntaxError, ValueError, RecursionError):
         return []
     consts = _module_strings(tree)
@@ -352,7 +353,7 @@ def _tops(name: str) -> Iterator[str]:
 
 def _setup_py(text: str) -> set[str]:
     try:
-        tree = ast.parse(text) if text else None
+        tree = parse_python(text) if text else None
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return set()
     if tree is None:

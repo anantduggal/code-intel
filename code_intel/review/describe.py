@@ -46,6 +46,7 @@ from code_intel.review.own_code import drop_docstring
 from code_intel.review.py_names import Place
 from code_intel.review.snapshot import git
 from code_intel.review.sources import read_blob
+from pipeline.source import parse_python
 
 logger = logging.getLogger(__name__)
 
@@ -554,7 +555,7 @@ def _ast_changed(ctx, path: str) -> bool:
         for snap in (ctx.base, ctx.head):
             src = "\n".join(snap.lines(path))
             try:
-                tree = ast.parse(src)
+                tree = parse_python(src)
             except SyntaxError:
                 return True
             for n in ast.walk(tree):

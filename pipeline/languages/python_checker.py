@@ -7,7 +7,6 @@ the project's: those can name an interpreter, which it would start.
 
 from __future__ import annotations
 
-import ast
 import glob
 import hashlib
 import json
@@ -31,7 +30,7 @@ from pipeline.checker import Answers, Declaration, Span, native_program
 from pipeline.languages.of_file import is_python
 from pipeline.parse_cache import cached_parse
 from pipeline.repo_files import noted
-from pipeline.source import read_source
+from pipeline.source import python_literal, read_source
 
 logger = logging.getLogger(__name__)
 
@@ -547,7 +546,7 @@ def _names_written(source: bytes, place: str) -> tuple[str, ...]:
         node = node.parent
     right = node.child_by_field_name("right") if node is not None else None
     try:
-        found = ast.literal_eval((right.text or b"").decode()) if right is not None else ()
+        found = python_literal((right.text or b"").decode()) if right is not None else ()
     except (ValueError, SyntaxError):
         return ()
     return tuple(name for name in found if isinstance(name, str)) if isinstance(found, tuple) else ()
