@@ -7,6 +7,7 @@ function, is read from the syntax tree.
 from __future__ import annotations
 
 import functools
+from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
@@ -20,7 +21,18 @@ from pipeline.call_tracer import PY_LANGUAGE, class_resolver
 from pipeline.checker import Declaration, Span
 from pipeline.languages.python_checker import PythonAnswers
 from pipeline.parse_cache import cached_parse
-from pipeline.py_field_links import Declared, FieldLinks, Fields, given_to_fields, one_line, use_of, user_of, where, written_type
+from pipeline.py_field_links import (
+    Declared,
+    FieldLinks,
+    Fields,
+    declared_in,
+    given_to_fields,
+    one_line,
+    use_of,
+    user_of,
+    where,
+    written_type,
+)
 from pipeline.source import Places, read_source
 
 
@@ -30,12 +42,28 @@ def add_fields(graph: KnowledgeGraph, root: Path, answers: PythonAnswers, files:
     trees = {path: cached_parse(Parser(PY_LANGUAGE), read_source(root / path)).root_node for path in sorted(asked)}
     classes = class_resolver(graph, root)
     by_place = {(d.file, d.line, d.column): _declaration(graph, trees[d.file], d) for d in answers.variables if d.file in trees}
-    declared = [each for each in by_place.values() if each is not None]
-    by_line = {(n.file_path, n.start_line): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CLASS}
+    owners: dict[str, dict[int, str]] = defaultdict(dict)
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.CLASS and node.start_line is not None:
+            owners[node.file_path][node.start_line] = node.id
+
+    # The index can name an assignment that a def replaces, or the def that an assignment replaces.
+    body = {
+        (each.owner, each.name): each
+        for path in sorted(trees.keys() & owners.keys())
+        for each in declared_in(path, owners[path], classes._defs(path), body_only=True)
+        if classes.lookup(each.owner, each.name) is not None
+    }
+    for place, each in by_place.items():
+        if each is not None and each.in_body and classes.lookup(each.owner, each.name) is not None:
+            by_place[place] = body.get((each.owner, each.name))
+    for each in body.values():
+        by_place[(each.file, each.line, each.column)] = each
+    declared = list(dict.fromkeys(each for each in by_place.values() if each is not None))
 
     def class_id(found: Declaration) -> str:
         """By its full name, or by its place: the calls report gives no other for a class in a function."""
-        return f"{found.file}:{found.qualified}:{NodeKind.CLASS}" if found.qualified else by_line.get((found.file, found.line), "")
+        return f"{found.file}:{found.qualified}:{NodeKind.CLASS}" if found.qualified else owners.get(found.file, {}).get(found.line, "")
 
     links, fields = FieldLinks(), Fields(graph, classes._lineage, asked)
     places = functools.cache(lambda path: Places(read_source(root / path)))
