@@ -432,6 +432,45 @@ def test_a_file_that_sets_the_name_on_one_of_two_modules_makes_it_unclear(tmp_pa
     assert not told["referenced_by"] and {"file_path": "one/main.py", "lines": [1, 3]} in told["unclear"]
 
 
+HAD, OWN = "from shop.tax import rate\n\n", "def rate():\n    return 1\n\n\n"
+#: What stands in the package before and after; how it had the name; what is told of who takes it from there. Python says so of all but "a library's"
+GIVEN = {
+    "a call of the project": (
+        "from shop.lazy import attach\n\nattach(__name__, {'shop.tax': ['rate']})\n",
+        HAD,
+        None,
+    ),  # as celery ceb5f9655
+    "that, where it was defined": ("from shop.lazy import attach\n\nattach(__name__, {'shop.tax': ['rate']})\n", OWN, "unclear"),
+    "a library's": ("import lazy_loader\n\nlazy_loader.attach(__name__, submod_attrs={'tax': ['rate']})\n", HAD, None),
+    "it gives other names": ("from shop.lazy import attach\n\nattach(__name__, {'shop.tax': ['tax']})\n", HAD, "referenced_by"),
+    "that function gets no module": ("from shop.notes import note\n\nnote(__name__, ['rate'])\n", HAD, "referenced_by"),
+    "one of Python's own": ("print(__name__, ['rate'])\n", HAD, "referenced_by"),
+    "a name for itself": ("from flask import Blueprint\n\nbp = Blueprint('rate', __name__, url_prefix='/rate')\n", HAD, "referenced_by"),
+    "that name, where it was defined": (
+        "from flask import Blueprint\n\nbp = Blueprint('rate', __name__, url_prefix='/rate')\n",
+        OWN,
+        "referenced_by",
+    ),
+}
+LAZY = "import sys\n\n\ndef attach(name, names):\n    sys.modules[name].rate = print\n"
+
+
+@pytest.mark.parametrize(("stays", "had", "told"), GIVEN.values(), ids=GIVEN)
+def test_a_module_that_a_call_gives_its_names(tmp_path, stays, had, told):
+    base = {
+        "shop/__init__.py": had + stays,
+        "shop/tax.py": "def rate():\n    return 1\n",
+        "shop/lazy.py": LAZY,
+        "shop/notes.py": "def note(name, names): ...\n",
+        "use.py": "from shop import rate\n\nk = rate()\n",
+    }
+    removed = _report(tmp_path, base, {**base, "shop/__init__.py": base["shop/__init__.py"].removeprefix(had)})["removed"]
+    said = {kind for one in removed for kind in ("referenced_by", "unclear") if any(ref["file_path"] == "use.py" for ref in one[kind])}
+    assert said == ({told} if told else set())
+    if told != "unclear":  # a review names who uses a definition that is gone from such a module, too
+        assert _is_reviewed(tmp_path, "use.py", 3) == (told is not None)
+
+
 def test_the_repository_is_searched_once_for_all_variables_that_may_be_set(tmp_path, monkeypatch):
     """One search for each file's variable made the report slower with each file."""
     searches: dict[int, int] = {}

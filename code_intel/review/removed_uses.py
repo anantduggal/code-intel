@@ -1051,7 +1051,17 @@ class _Head:
 
     def _can_set(self, module: Module, gone: Node) -> bool:
         """The module can give itself the name as it runs; one that was only passed on, by any use of its own module object, too."""
-        return module.dynamic or (gone.id not in self.gone and module.reaches_itself)
+        return module.dynamic or self._is_given(module, gone.name) or (gone.id not in self.gone and module.reaches_itself)
+
+    def _is_given(self, module: Module, name: str) -> bool:
+        """A call may put *name* into the module: it gets the module's own name, and *name* in a list or a dict. None of Python's own functions does
+        that, nor one of the repository whose file gets no module by its name; of a library's nobody here knows it."""
+        for called, at, texts in module.handed_over:
+            if name in texts and (module.origin(called, at) or "").partition(".")[0] not in {"builtins", *sys.stdlib_module_names}:
+                home = self.home_of(module, called, at)
+                if home is None or home.module.finds_modules:
+                    return True
+        return False
 
     def _through_star(self, path: str, star: Import, name: str, gone: Node) -> _Found | None:
         """None: the star import is of a library, which may have the name."""
