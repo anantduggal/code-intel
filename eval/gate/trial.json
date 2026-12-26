@@ -1,0 +1,32 @@
+{
+ "at_once": 6,
+ "pairs": [
+  {
+   "base": "050a9c168d38180caac178c7dac63919dbd07835",
+   "new": "94af596c0b507ba2b6f107c695ab019bab5cabba",
+   "shown": "the two that land",
+   "projects": [
+    "sympy-2014",
+    "open-webui",
+    "excalidraw",
+    "lemmy"
+   ]
+  },
+  {
+   "base": "6f72b594432c5f08eb5e6000dee059615660867c",
+   "new": "614b892692ab3cc93ac4f23d6a3ebe275adfa4f5",
+   "shown": "1036 alone",
+   "projects": [
+    "sympy-2014"
+   ]
+  },
+  {
+   "base": "ee90a2c2762936d7ac33a295e5a6a43be37c7946",
+   "new": "01471b0996afb2d2c3160d68f300a1eddd9977b2",
+   "shown": "1037 alone",
+   "projects": [
+    "sympy-2014"
+   ]
+  }
+ ]
+}
