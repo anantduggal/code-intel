@@ -15,7 +15,7 @@ from code_intel.review import alone, flows
 from code_intel.review import shares as share_out
 from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.engine import review
-from code_intel.review.llm import diff_text, issues_prompt, unread_in
+from code_intel.review.llm import diff_text, in_parts, issues_prompt, unread_in
 from code_intel.review.price import Use
 from code_intel.review.shares import File, is_nobodys, shares
 from code_intel.review.too_large import Read
@@ -108,18 +108,24 @@ def test_of_a_long_diff_each_part_has_that_of_its_own_files_and_the_names_of_the
     monkeypatch.setattr(alone, "ROOM", 1_400)
     monkeypatch.setattr(alone, "FOR_ALL", 0)
     asked, _report, change = _asked(shop)
-    assert len(asked.texts) == 2
+    *parts, of_all = asked.texts
+    assert len(parts) == 2 and asked.whole.paths[2] == []
     owned = [path for paths in asked.whole.paths for path in paths]
     assert sorted(owned) == sorted(FILES.keys() - {"uv.lock"})  # each file in one part, and what no person wrote in none
     for path in owned:
         text = _part_with(asked, path)
         [hunk] = re.findall(rf"^diff --git a/{re.escape(path)} (?:.*\n)+?(?=diff --git |\Z)", change, re.M)
-        assert hunk in text and all(f"diff --git a/{path} " not in other for other in asked.texts if other is not text)
+        assert hunk in text and all(f"diff --git a/{path} " not in other for other in parts if other is not text)
         assert (f"\n## {path}, whole, after the change\n{_numbered(shop, path)}\n" in text) == (path in asked.shown)
-        for other in (one for one in asked.texts if one is not text):  # what else changed is named, with its functions
+        for other in (one for one in parts if one is not text):  # what else changed is named, with its functions
             name = re.search(r"def (\w+)", FILES[path])
             assert f"\n- {path}{f': {name[1]}' if name else ''}\n" in other.partition("\n## What else this change alters")[2]
-    for text in asked.texts:
+    # and one more reader has the diff of all the code, for what no part can see, and no file
+    code = {"core/price.py", "core/stock.py", "web/mail.py", "web/page.py"}
+    assert set(re.findall(r"^diff --git a/(\S+)", of_all, re.M)) == code and ", whole, after the change" not in of_all
+    assert "\n## What else this change alters\n- README.md\n- tests/test_price.py\n- uv.lock\n" in of_all
+    assert "2 other readers go through" in of_all and "what is the worst that this change does" in of_all and "three in all" in of_all
+    for text in parts:
         assert "- uv.lock (no person wrote it)\n" in text and "+two" not in text
         assert "the riskiest first, each of them:" in text and "at most 8" not in text and text.count("fewer than 2") == 2
         assert (
@@ -359,15 +365,19 @@ def test_what_of_a_cut_file_nobody_read_is_told_by_its_lines(git_repo, monkeypat
     monkeypatch.setattr(alone, "FOR_ALL", 0)
     monkeypatch.setattr(alone, "ROOM", 1_500)
     asked, _report, _change = _asked(repo)
-    first, last = asked.texts  # and the lines between them, which are as they were, open no part
+    first, last, _of_all = asked.texts  # and the lines between them, which are as they were, open no part
     here, there = (re.fullmatch(r"(\d+)-(\d+) of 240", asked.whole.lines[n, "long.py"]) for n in (0, 1))
     assert here is not None and there is not None and here[1] == "1" and there[2] == "240" and int(here[2]) + 1 < int(there[1])
     between = f"\n- long.py, lines {int(here[2]) + 1}-{int(there[1]) - 1} of 240: not changed\n"
     assert "+    return a - 1\n" in first and f"\n## long.py, lines {here[0]}, after the change\n1 | def part_0(a):\n" in first
     assert "return a - 59" not in first and between in first and between in last
     assert f"\n- long.py, lines {there[0]}: part_59\n" in first and "@@" not in first.partition("\n## long.py")[2]
-    problems, _notes = unread_in(asked.whole, [["{}", ValueError("no")]])
-    assert [one.partition(" (the model")[0] for one in problems] == [f"not read: long.py lines {there[0]}"]
+    problems, notes = unread_in(asked.whole, [["{}", ValueError("no"), "{}"]])
+    assert [one.partition(" (the model")[0] for one in problems] == [f"not read: long.py lines {there[0]}"] and notes == []
+    # each file has a reader of its own beside the one with the whole diff: without that one the review is not incomplete, and it is told
+    problems, notes = unread_in(asked.whole, [["{}", "{}", ValueError("no")]])
+    assert problems == [] and notes == ["Nobody looked at the change as a whole, each of its files was read by itself (ValueError: no)"]
+    assert in_parts(asked.whole, "m")[0].endswith("m reads it in 2 parts, each asked by itself, and one more reader has its whole diff")
 
 
 def test_a_small_fix_in_a_long_file_is_one_question_with_the_whole_file_as_before(git_repo, monkeypatch):
@@ -466,7 +476,7 @@ def test_the_questions_of_a_change_that_no_question_holds_share_the_six(git_repo
         )
 
 
-@pytest.mark.parametrize(("many", "at_once"), [(6, 6), (30, 4)])
+@pytest.mark.parametrize(("many", "at_once"), [(6, 6), (7, 7), (30, 4)])
 def test_six_questions_run_at_the_same_time_and_of_more_four_as_before(many, at_once):
     lock, now, most = threading.Lock(), [0], [0]
     together = threading.Barrier(at_once)

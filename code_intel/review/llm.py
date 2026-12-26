@@ -296,6 +296,9 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
     for n, paths in enumerate(whole.paths):
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
+            if not paths:  # the reader of the whole diff, beside those who read the files of it
+                notes.append(f"Nobody looked at the change as a whole, each of its files was read by itself ({type(why).__name__}: {why})")
+                continue
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
             held = {path: lines_in(whole.parts[n], path) for path in paths if path in cut}
             held |= {path: lines for (part, path), lines in whole.lines.items() if part == n}
@@ -313,7 +316,10 @@ def cut_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> list[s
     for n, paths in enumerate(whole.paths):
         said = [one for draw in answers if isinstance(one := draw[n], str)]
         if said and all(_read_rows(one)[1] for one in said):
-            many, of = max(len(_answer_rows(one) or ()) for one in said), f" on {', '.join(paths)}" if len(whole.paths) > 1 else ""
+            many, of = (
+                max(len(_answer_rows(one) or ()) for one in said),
+                f" on {', '.join(paths) or 'the change as a whole'}" if len(whole.paths) > 1 else "",
+            )
             points = "one point is finished and stands" if many == 1 else f"{many} points are finished and stand"
             out.append(f"the model's answer{of} is cut off or broken: {points} here, there can be more")
     return out
@@ -564,7 +570,9 @@ def in_parts(whole: Whole, model: str) -> list[str]:
     """What the user is told of a change that no question holds: in how many parts it is read, and which file alone fills several."""
     if len(whole.parts) < 2:
         return []
-    out = [f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself"]
+    parts = sum(map(bool, whole.paths))
+    beside = ", and one more reader has its whole diff" if parts < len(whole.paths) else ""
+    out = [f"this change is long: {model} reads it in {parts} parts, each asked by itself{beside}"]
     for path in dict.fromkeys(path for paths in whole.paths for path in paths):
         if (held := sum(path in paths for paths in whole.paths)) > 1:
             mark = f"`{path} linguist-generated` in .gitattributes leaves it out"
