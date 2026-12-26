@@ -179,6 +179,7 @@ _TYPE_DECLARATIONS = _CLASSES | {"interface_declaration", "type_alias_declaratio
 _LITERAL_TYPES = {"string": "string", "template_string": "string", "number": "number", "true": "boolean", "false": "boolean"}
 _MAX_DEPTH = 400
 _MAX_CHAIN = 12
+_COPIES = builtin.SAME_MEMBERS - {"NonNullable"}  # they make a type anew
 _MAX_KEPT = 50_000  # answers about a place in the code that are kept while a graph is made
 _MAX_AGAIN = 3  # how often a type that holds itself, ``type Tree = Leaf | Tree[]``, is opened
 _MAX_ROUNDS = 6  # how often the types of values that need one another are found again
@@ -225,10 +226,10 @@ class ClassInfo:
     functions: dict[str, list[Any]] = field(default_factory=dict)  # method name -> its definitions and overloads
     typed: dict[str, Any] = field(default_factory=dict)  # field with a type and no function -> its declaration
     signatures: dict[str, tuple[Module, list[Any]] | None] = field(default_factory=dict)  # what such a field returns
-    heritage: Any = None  # the `extends` value expression
+    heritage: Any = None  # of a class: the `extends` value expression
     above: ClassInfo | None = None  # what it extends where a function was given that: ``(Base) => class extends Base {}``
     shape: bool = False  # an interface / object type: fields only
-    parts: list[Node] = field(default_factory=list)  # the types an interface with several bases or an ``A & B`` is made of
+    parts: list[Node] = field(default_factory=list)  # the types that an interface extends, or an ``A & B`` is made of
     entries: Any = None  # the type of each member without a name of its own: ``[key: string]: T``, ``[K in Names]: T``
     joined: bool = False  # ``A & B``: a member can come from any part, not from the first that has it
     body: Any = None  # a class's
@@ -241,6 +242,9 @@ class ClassInfo:
     declared: dict[tuple[str, bool], str | None] = field(default_factory=dict)  # see `FieldUses._declared`
 
     def declares(self, name: str) -> bool:
+        """Whether it has a member itself. The one without a name, "", is what an index signature gives all the others: ``[id: string]: Dog``."""
+        if not name:
+            return self.entries is not None
         return any(name in names for names in (self.methods, self.fields, self.returns, self.functions, self.typed))
 
     def stands_in(self, ann: Any) -> dict[str, Any]:
@@ -285,8 +289,8 @@ class ClassInfo:
             self.functions.setdefault(name, []).extend(functions)
         self.entries = self.entries or other.entries
         self.itself = self.itself or other.itself
-        if self.shape and (bases := [b for b in (self.heritage, *self.parts, other.heritage, *other.parts) if b is not None]):
-            self.heritage, self.parts = (bases[0], []) if len(bases) == 1 else (None, bases)
+        if self.shape:
+            self.parts = [*self.parts, *other.parts]
 
 
 @dataclass(eq=False)
@@ -661,8 +665,7 @@ class TsCallTracer:
         self._read_shape(info, body)
         for h in decl.named_children:
             if h.type == "extends_type_clause":
-                bases = [b for b in h.named_children if b.type != "comment"]
-                info.heritage, info.parts = (bases[0], []) if len(bases) == 1 else (None, bases)
+                info.parts = [b for b in h.named_children if b.type != "comment"]
         return info
 
     def shape_in_place(self, m: Module, body: Any, given: _Given | None = None) -> ClassInfo:
@@ -1154,11 +1157,15 @@ class TsCallTracer:
         if how == "map":
             return at, inner
         ty = self._end_ty(at, end) if not how else None
-        line = [*self._chain(ty[1], name)] if ty and ty[0] == "class" else []
-        for c in line:
+        if ty is None or ty[0] != "class":
+            return None
+        for c in self._chain(ty[1], name):
             if (member := c.typed.get(name)) is not None:
                 return c.module, member if member.type in _METHOD_SIGNATURES else member.child_by_field_name("type")
-        return next(((c.module, c.entries) for c in line if c.entries is not None), None)
+        ways = self._ways(ty[1], name) if name else []  # ``table[key]`` has no name
+        if ways or (ways is None and ty[1].joined):  # several parts of ``A & B`` have it, or one may; what an interface has fits its index signature
+            return None
+        return next(((c.module, c.entries) for c in self._chain(ty[1], "") if c.entries is not None), None)
 
     def entry_ty(self, ty: Any) -> Any:
         """The type of ``table[name]``: that of the elements or values, or the one that an object type gives all its members."""
@@ -1841,12 +1848,11 @@ class TsCallTracer:
         in_brackets = any(key.startswith("[") and not key.startswith("[Symbol.") for key in (*c.fields, *c.functions))
         if c.entries is not None or in_brackets:  # ``[id: string]: Till`` names all of them, ``[K in Names]: Till`` some, ``[KEY]: Till`` one
             return None
-        parts = c.parts or ([c.heritage] if c.shape and c.heritage is not None else [])
-        if not parts:
+        if not c.parts:
             base = self.base_of(c)
             return self.has_member(base, name) if base is not None else None if c.heritage is not None else False
         answers = set[bool | None]()
-        for part in parts:
+        for part in c.parts:
             each = list[tuple[bool | None, bool]]()
             for without, types, is_open in self._ends_of_part(c, part):
                 is_out = self._is_left_out(without, name)
@@ -2047,13 +2053,25 @@ class TsCallTracer:
         return self._checks[m.path]
 
     def is_one(self, c: ClassInfo, cls: ClassInfo) -> bool:
-        """Whether a class is another one or built on it."""
-        at: ClassInfo | None = c
-        for _ in range(_MAX_CHAIN):
-            if at is None or at is cls or (at.node_id is not None and at.node_id == cls.node_id):
-                return at is not None
-            at = self.base_of(at)
+        """Whether a type is a class or built on it: a class by what it extends, an interface by any of its bases, ``A & B`` by any of its parts."""
+        if c is cls or (c.node_id is not None and c.node_id == cls.node_id):
+            return True
+        return self.worked_out((c, cls, "is one"), lambda: self._is_built_on(c, cls)) is True
+
+    def _is_built_on(self, c: ClassInfo, cls: ClassInfo) -> bool:
+        if (base := self.base_of(c)) is not None and self.is_one(base, cls):
+            return True
+        for part in c.parts:  # of what stands for a T nobody can say here whether it is a copy
+            ends = _Ends(self, [(c.module, part, None)], left=_COPIES).found
+            types = [option for end in ends for option in _options(None if self._is_copy(end) else self._ty_of([end]))]
+            if types and all(ty[0] == "class" and self.is_one(ty[1], cls) for ty in types):  # of a part that can be several types each has to be one
+                return True
         return False
+
+    def _is_copy(self, end: _Type) -> bool:
+        """Whether a type has the members of another one and is not built on it: ``Partial<Dog>``."""
+        m, node, _ = end
+        return node is not None and node.type == "generic_type" and self.library_type(m, node)[0] in _COPIES
 
     def leaves_room(self, option: Any, cls: ClassInfo) -> bool:
         """Whether a value of a type can be any instance of a class: nobody could read the type, or the class is built on it. Of a type from
@@ -2227,11 +2245,12 @@ class TsCallTracer:
 
     def as_written(self, ty: Any, declared: Any) -> Any:
         """The type of a value in a variable with a written type: it has to fit that, so what nobody knows of it is one of those written. The same
-        for ``A & B`` that is none of them: what ``make(): Box & { made: true }`` gives is a Box or a Cup for ``let box: Box | Cup``."""
+        for ``A & B`` that is none of them: what ``make(): Box & { made: true }`` gives is a Box or a Cup for ``let box: Box | Cup``. And for an
+        interface with several bases: the first that has a member need not be the one that is written."""
         if ty is None or declared is None:
             return ty or declared
         written = _options(declared)
-        known = [o for o in _options(ty) if o[0] != "unknown" and (o in written or o[0] != "class" or not (o[1].joined or o[1].parts))]
+        known = [o for o in _options(ty) if o[0] != "unknown" and (o in written or o[0] != "class" or not (o[1].joined or len(o[1].parts) > 1))]
         return ty if len(known) == len(_options(ty)) else _agreed([*known, declared])
 
     def variable_ty(self, m: Module, name: str) -> Any:
@@ -2821,11 +2840,12 @@ class _Ends:
     one is told of each type that comes later. So a type that names itself in thirty branches costs thirty steps, not all the ways
     through them, and what it adds to itself is nothing new."""
 
-    def __init__(self, tracer: TsCallTracer, types: list[_Type], *, apart: bool = False, names: bool = False) -> None:
-        """*apart*: ``Omit<A, K>`` and ``Pick<A, K>`` are ends, not the ``A`` in them, and so is ``undefined``. *names*: ``X extends Y ? A : B`` is one, and
-        an alias is entered for each place that names it: ``Keys<A> | Keys<B>`` are the names of A and those of B, not those of ``A | B``."""
+    def __init__(self, tracer: TsCallTracer, types: list[_Type], *, apart: bool = False, names: bool = False, left: frozenset[str] = frozenset()) -> None:
+        """*apart*: ``Omit<A, K>`` and ``Pick<A, K>`` are ends, not the ``A`` in them, and so is ``undefined``. *left*: more aliases of the library that are
+        ends. *names*: ``X extends Y ? A : B`` is one, and an alias is entered for each place that names it: ``Keys<A> | Keys<B>`` are the names of A and
+        those of B, not those of ``A | B``."""
         self.tracer = tracer
-        self.apart, self.names = apart, names
+        self.apart, self.names, self.left = apart, names, left | {"Omit", "Pick"} if apart else left
         self.found: list[_Type] = []
         self.is_open: list[bool] = []  # of each: only one end of a condition, or of a type parameter what it extends
         self._open_now, self._there_now = False, False
@@ -2867,7 +2887,7 @@ class _Ends:
             return []
         if node.type == "generic_type":
             name, args = self.tracer.library_type(m, node)
-            return args[:1] if args and name in builtin.SAME_MEMBERS and not (self.apart and name in ("Omit", "Pick")) else None
+            return args[:1] if args and name in builtin.SAME_MEMBERS and name not in self.left else None
         return None
 
     def named(self, m: Module, node: Any, given: _Given | None) -> bool:
