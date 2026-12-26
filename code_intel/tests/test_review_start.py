@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.advanced.budget import estimate_tokens
-from code_intel.review import flows
+from code_intel.review import code_of, flows, graph_tools, unread
 from code_intel.review.code_view import View, in_the_change
 from code_intel.review.start import start
 
@@ -544,6 +544,156 @@ def test_a_name_that_all_the_project_uses_is_told_in_part_and_counted(git_repo):
     rows = _listed(repo)
     [row] = [row for row in rows if "`price`" in row and "pay_0.py" in row]
     assert re.search(r"and 50 more in \d files: callers\(name\) has them", row) and "test_pay" not in row and row.count(".py:") < 12, row
+
+
+CORE, COST = "def price(a):\n    return a\n\n\n", "def cost(b):\n    return -b\n"
+
+
+@pytest.mark.parametrize(
+    ("given_by", "beside", "after"),
+    [
+        ("shop.core", [], {"shop/core.py": COST}),
+        ("shop.core", ["other/tax.py"], {"shop/core.py": CORE.replace("price", "amount") + COST}),
+        ("shop.core", ["other/tax.py", "other/vat.py"], {"shop/core.py": COST}),
+        ("shop", [], {"shop/__init__.py": ""}),
+    ],
+    ids=["gone", "renamed, and another of that name", "gone, and two more of that name", "handed on no more"],
+)
+def test_who_asks_for_the_rest_of_a_long_lead_gets_each_place_of_a_name_that_is_gone(git_repo, given_by, beside, after):
+    """No graph has a link to it any more, and a search for the word stops long before. What the lead only speaks of is not gone."""
+    repo = git_repo("shop")
+    users = {f"shop/pay_{n}.py": f"from {given_by} import price\n\n\ndef pay(x):\n" + "    price(x)\n" * 20 for n in range(9)}
+    for path, text in {
+        "shop/__init__.py": "from shop.core import price\n" if given_by == "shop" else "",
+        "shop/core.py": CORE + COST,
+        "notes.txt": "The price is net.\n",
+        **users,
+        **dict.fromkeys(beside, "def price():\n    return 1\n"),
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    for path, text in after.items():
+        repo.write(path, text)
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        assert "callers(name) has them" in flows.question(report, change, sure=flows.certain(report.context)).text
+        for asked in ("price", "shop.core.price", "shop/core.py:price:Function"):
+            said = graph_tools.answer(report, repo.path, "callers", {"symbol": asked})
+            seen = unread.opened(said, users)
+            assert all(set(range(5, 25)) <= seen[path] for path in users), said
+            # of a bare name that two others have it asks which is meant, as it does without the places
+            rest = "ask again with one id" if beside[1:] and asked == "price" else "The price is net."
+            assert rest in said and all(path in said for path in beside), said
+        assert "gone from" not in graph_tools.answer(report, repo.path, "callers", {"symbol": "amount"})
+
+
+def test_no_place_of_what_is_gone_lies_where_no_line_is_any_more(git_repo):
+    """One file that used it goes, another keeps two of its forty lines, and a third gets another path: the places are those of the code as it is now."""
+    repo = git_repo("shop")
+    use = "from shop.core import price\n\n\ndef pay(x):\n" + "    price(x)\n" * 36
+    for path, text in {
+        "shop/__init__.py": "",
+        "shop/core.py": CORE + COST,
+        "shop/gone.py": use,
+        "shop/short.py": use,
+        "shop/was.py": use + "    x()\n",
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("shop/core.py", COST)
+    repo.write("shop/short.py", "from shop.core import price\nk = price(1)\n")
+    repo.remove("shop/gone.py")
+    repo.remove("shop/was.py")
+    repo.write("shop/now.py", use + "    x()\n")
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        flows.question(report, change, sure=flows.certain(report.context))
+        said = graph_tools.answer(report, repo.path, "callers", {"symbol": "price"})
+        lines = {"shop/short.py": {1, 2}, "shop/now.py": {1, *range(5, 41)}}
+        seen = unread.opened(said, [*lines, "shop/gone.py", "shop/was.py"])
+        assert {path: at for path, at in seen.items() if at} == lines, said
+
+
+def test_who_asks_for_the_rest_of_a_lead_on_a_constant_gets_it_too(git_repo):
+    """In TypeScript and Rust a constant is no symbol of the graph, and what uses it is found by the word."""
+    repo = git_repo("shop")
+    repo.write("core.ts", "export const LIMIT = 5;\nexport const OTHER = 6;\n")
+    for n in range(9):
+        repo.write(
+            f"pay_{n}.ts",
+            'import { LIMIT } from "./core";\n\nexport function pay(x: number) {\n' + "  x += LIMIT;\n" * 20 + "  return x;\n}\n",
+        )
+    repo.commit("before")
+    repo.write("core.ts", "export const OTHER = 6;\n")
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        assert "callers(name) has them" in flows.question(report, change, sure=flows.certain(report.context)).text
+        assert graph_tools.answer(report, repo.path, "callers", {"symbol": "LIMIT"}).count("x += LIMIT;") == 180
+
+
+def test_a_name_with_a_dollar_that_is_gone_has_its_own_places(git_repo):
+    """``users$`` is a name of JavaScript (ECMAScript, "Names and Keywords"), and another one than ``users``."""
+    repo = git_repo("shop")
+    repo.write("core.ts", "export const LIMIT = 5;\nexport const LIMIT$ = 6;\nexport const OTHER = 7;\n")
+    for n in range(9):
+        lines = "  x += LIMIT;\n" * 20 + "  x -= LIMIT$;\n" * 20
+        repo.write(
+            f"pay_{n}.ts", f'import {{ LIMIT, LIMIT$ }} from "./core";\n\nexport function pay(x: number) {{\n{lines}  return x;\n}}\n'
+        )
+    repo.commit("before")
+    repo.write("core.ts", "export const OTHER = 7;\n")
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        flows.question(report, change, sure=flows.certain(report.context))
+        for asked, use in {
+            "LIMIT": "x += LIMIT;",
+            "LIMIT$": "x -= LIMIT$;",
+            "core.ts:LIMIT$": "x -= LIMIT$;",
+            "core.ts:LIMIT$:Constant": "x -= LIMIT$;",
+        }.items():
+            assert graph_tools.answer(report, repo.path, "callers", {"symbol": asked}).count(use) == 180, asked
+
+
+def test_each_file_that_uses_what_is_gone_is_named(git_repo):
+    """Nobody can ask for the lines of a file that is not named. Where there are too many, for a folder of them."""
+    repo = git_repo("shop")
+    repo.write("core.py", CORE + COST)
+    users = [f"{'part_a' if n % 2 else 'part_b'}/pay_{n:03}.py" for n in range(240)]
+    for path in users:
+        repo.write(path, "from core import price\n\n\ndef pay(x):\n    return price(x)\n")
+    repo.commit("before")
+    repo.write("core.py", COST)
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        flows.question(report, change, sure=flows.certain(report.context))
+        said = graph_tools.answer(report, repo.path, "callers", {"symbol": "price"})
+        assert all(path.rpartition("/")[2] in said for path in users) and len(said) < 30_000, said[:9_000]
+    many = code_of._by_folder({f"{top}/{n}/a_file_with_a_long_name_{n}.py": [0] for top in ("lib", "app") for n in range(400)})
+    assert len(many) < 9_000 and re.search(r"\d+ more files in lib/; 400 more files in app/$", many), many[-200:]
+
+
+def test_what_callers_says_beside_the_places_of_what_is_gone(git_repo):
+    """All that it says without them stays: what the owner is, that the name is a file's. And several names asked at once have room for theirs."""
+    repo = git_repo("shop")
+    names = ("price", "json", "tax", "fee")
+    methods = "".join(f"    def {name}(self):\n        return 1\n\n" for name in names)
+    uses = "".join(f"    cart.{name}()\n" * 45 for name in names)
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/core.py", f"class Order:\n    pass\n\n\nclass Cart:\n{methods}    def cost(self):\n        return 2\n")
+    repo.write("shop/pay.py", f"from shop.core import Cart\n\n\ndef pay(cart: Cart):\n{uses}")
+    repo.write("package.json", "{}\n")
+    repo.commit("before")
+    repo.write("shop/core.py", "class Order:\n    pass\n\n\nclass Cart:\n    def cost(self):\n        return 2\n")
+    repo.commit("after")
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, change):
+        flows.question(report, change, sure=flows.certain(report.context))
+
+        def said(symbol):
+            return graph_tools.answer(report, repo.path, "callers", {"symbol": symbol})
+
+        assert said("package.json") == code_of.callers(report.context.hix, "package.json")
+        assert "it defines no symbol named `price`" in said("Order.price") and "`Cart.price`, gone from shop/core.py" in said("Order.price")
+        assert set(range(5, 185)) <= unread.opened(said(list(names)), ["shop/pay.py"])["shop/pay.py"], said(list(names))
 
 
 def test_a_name_that_the_language_reads_is_not_said_to_have_no_reader(start_of):

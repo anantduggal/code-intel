@@ -43,7 +43,7 @@ from code_intel.review.already_there import Candidate, candidates
 from code_intel.review.around import ASKS, BY_THE_AUTHOR, TELLS, one_list
 from code_intel.review.backend import CODEX_MODEL, CODEX_REVIEW_OFF, UnreadAnswer, _without_a_shell, codex_review_argv, head_of
 from code_intel.review.certain import certain
-from code_intel.review.checks import Context, build_context, is_test_path, span
+from code_intel.review.checks import Context, build_context, is_test_path, qual_of, span
 from code_intel.review.code_view import in_the_change
 from code_intel.review.coverage import coverage
 from code_intel.review.graph_tools import ROOM, Clock, GraphTools
@@ -294,6 +294,9 @@ def question(
     say("what the change touches, by the graph")
     first = tried(failed, lambda: start(ctx, in_the_change(text), room, of=links, sure=leads), Start("", [], {}, leads=leads))
     before[3] = _listed(ctx, first.leads)
+    for lead in first.leads:
+        if lead.of and lead.of not in ctx.hix.nodes:  # it is about what is gone
+            ctx.told.setdefault(qual_of(lead.of).rpartition(".")[2], {}).setdefault(lead.of, []).extend(lead.places)
     first.failed += failed
     for one in first.failed:
         say(one)
