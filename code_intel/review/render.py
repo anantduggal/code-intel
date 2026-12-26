@@ -118,6 +118,7 @@ def _issue_text(n: int, issue: Issue) -> list[str]:
     out = ["", f"{n}  {grade}{_at(issue)}" + _sym(issue.symbol), f"   {_flat(issue.what)}"]
     out += _also(issue, f"   {'also':10} ")
     out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
+    out += [f"   {'history':10} {_flat(issue.written_by)}"] if issue.written_by else []
     out += [f"   {'how':10} {_flat(issue.how)}"] if issue.how else []
     out += [f"   fix        {_inert(issue.fix)}"] if issue.fix else []
     out += [f"   {'severity':10} {_flat(issue.severity_why)}"] if issue.severity_why else []
@@ -185,6 +186,7 @@ def issue_comment(issue: Issue) -> str:
     lines = [f"**{issue.severity.upper()}** · {what}", *_also(issue, "\nAlso: ", md=True)]
     if issue.evidence:
         lines += ["", "Evidence" if issue.proof == UNRANKED else "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
+    lines += [f"\n**History:** {_shown(_flat(issue.written_by))}"] if issue.written_by else []
     lines += [f"\n**How it comes about:** {how}"] if how else []
     lines += [f"\n**Fix:** {fix}"] if fix else []
     said = [f"Severity: {bad}." if bad else "", "" if not (proof := _shown(_proof(issue))) else f"Proof: {proof}."]

@@ -96,6 +96,7 @@ class Issue:
     severity: str = UNGRADED
     severity_why: str = ""  # half a sentence: what a person sees, and who brings it about
     how: str = ""  # how it comes about, from the input to the wrong result: asked for after the search (code_intel.review.after)
+    written_by: str = ""  # a sentence: the commit that wrote the line that goes, where that was a fix (code_intel.qa.history)
     also: list[str] = field(default_factory=list)  # what another answer says of the same failure, with its place and its grade
     asking: int = field(default=0, repr=False, compare=False)  # which of several answers named it
 
@@ -116,7 +117,7 @@ class Issue:
         for cite in row["evidence"]:
             if not cite["side"]:
                 cite.pop("side")
-        for name in ("fix_at", "also", "how"):
+        for name in ("fix_at", "also", "how", "written_by"):
             if not row[name]:
                 row.pop(name)
         return row
@@ -309,6 +310,7 @@ def as_one(first: Issue, other: Issue) -> Issue:
     if _shown_by(aside) < _shown_by(shown):
         shown.proof, shown.why = aside.proof, aside.why
     shown.fix, shown.how = shown.fix or aside.fix, shown.how or aside.how
+    shown.written_by = shown.written_by or aside.written_by
     shown.source = shown.source if shown.source == aside.source else "model+graph"
     return shown
 
@@ -422,6 +424,7 @@ def _graph_issue(f: Finding) -> Issue:
         "blocker" if proof else "major", f.path, f.line, f.title, cites, f.suggestion, qual_of(f.symbol) if f.symbol else "", "graph", why
     )
     issue.severity, issue.severity_why = of_rule(f.rule)
+    issue.written_by = f.facts.get("written_by", "")
     issue.fix_at = [f"{e.path}:{e.line}" for e in f.evidence if e.line and not e.in_diff and e.note.startswith("ImportError")]
     issue.side = "LEFT" if f.side == "LEFT" else ""  # a finding on removed code keeps its base line as a base line
     return issue

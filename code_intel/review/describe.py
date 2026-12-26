@@ -14,8 +14,8 @@ diff and both graphs:
 - ``description-claim-unmet``: "rename A to B" / "remove X" where the diff does not do it.
 - ``description-tests``: "adds tests" with no test file in the diff; a named test that does not exist, or that
   reaches none of the changed code.
-- ``description-why``: lines this change removes or rewrites were added by a commit that gave a reason (a fix, a
-  workaround, an issue number) that the description does not address (Chesterton's fence). The reason comes from
+- ``description-why``: lines this change removes or rewrites were added by a commit that gave a reason (a
+  workaround, an issue number; a fix is not asked for, it mostly stays in effect) that the description does not address (Chesterton's fence). The reason comes from
   ``git blame`` on the base; :func:`why_of_lines` is the one place a richer why layer plugs in.
 
 Claims are extracted with patterns, not a model, so every finding quotes the sentence it comes from and a reader can
@@ -299,6 +299,7 @@ class Commit(NamedTuple):
     body: str
     time: float
     day: str  # YYYY-MM-DD
+    written: str  # the day that `git blame` shows: a commit can be made anew long after
 
 
 class Ancestry:
@@ -317,9 +318,9 @@ class Ancestry:
         """Those of these commits that git can show, by their full sha. One without a date is as old as can be."""
         with self._asking:
             if asked := sorted(set(shas) - self._commits.keys()):
-                said = iter(_git_out(self.repo, "show", "-s", "--ignore-missing", "--format=%H%x00%ct%x00%cs%x00%s%x00%b%x00", *asked).split("\0"))
-                for sha, seconds, day, subject, body in zip(said, said, said, said, said, strict=False):
-                    self._commits[sha.strip()] = Commit(subject.strip(), body, float(seconds or 0), day)
+                said = iter(_git_out(self.repo, "show", "-s", "--ignore-missing", "--format=%H%x00%ct%x00%cs%x00%as%x00%s%x00%b%x00", *asked).split("\0"))
+                for sha, seconds, day, written, subject, body in zip(*[said] * 6, strict=False):
+                    self._commits[sha.strip()] = Commit(subject.strip(), body, float(seconds or 0), day, written)
                 for sha in asked:
                     self._commits.setdefault(sha, None)
             return {sha: said for sha in shas if (said := self._commits[sha]) is not None}
@@ -375,6 +376,14 @@ def _ignore_revs_file(repo: str | Path, sha: str) -> set[str]:
     return {p[0] for ln in have.splitlines() if len(p := ln.split()) == 3 and p[1] == "commit"}  # "<sha> commit <size>"
 
 
+_FIX = re.compile(r"\b(fix(e[sd])?|bug(fix)?|crash(es|ed)?|regression|broken|incorrect(ly)?|wrong(ly)?)\b", re.IGNORECASE)
+_NOT_CODE = re.compile(  # fixes to docs, tests, CI, lint or type annotations: none changes what the code does
+    r"\b(typos?|docs?|docstrings?|documentation|changelog|readme|ci|tests?|spelling|grammar|examples?"
+    r"|lint|flake8|ruff|black|isort|E\d{3}|line-too-long|mypy|pyright|typing|annotations?|type hints?|variance)\b",
+    re.IGNORECASE,
+)
+
+
 @dataclass
 class Reason:
     sha: str
@@ -386,6 +395,7 @@ class Reason:
     past: list[str] = field(default_factory=list)  # formatting commits blame looked past to reach this one
     time: float = 0.0  # of the commit, in seconds
     day: str = ""  # YYYY-MM-DD
+    written: str = ""  # the day that `git blame` shows
 
     @property
     def blame_fact(self) -> str:
@@ -398,16 +408,20 @@ class Reason:
         """The commit says why: an issue it cites, a sentence that states a reason, or a fix-style subject."""
         return not self.mechanical and bool(self.refs or self.stated or _REASON.search(self.subject))
 
+    @property
+    def is_code_fix(self) -> bool:
+        """The commit says that it fixes code, not docs, tests, CI, lint or typing, and it is no reformat."""
+        return not self.mechanical and bool(_FIX.search(self.subject)) and not _NOT_CODE.search(self.subject)
 
-def why_of_lines(ancestry: Ancestry, path: str, lines: list[int], look_past_formatting: bool = True,
-                 unknown: set[tuple[str, int]] | None = None) -> list[Reason]:
+
+def why_of_lines(ancestry: Ancestry, path: str, lines: list[int], look_past_formatting: bool = True, blocks: int = 0) -> list[Reason]:
     """Which commits added these lines of *path* at the commit of *ancestry*, with their subjects and the issues they cite.
 
     ``git blame`` on the base side. With *look_past_formatting*, blame skips the shas in ``.git-blame-ignore-revs``
     and looks again past each commit that only reformats, so a line reaches the commit that wrote it. Each commit's
     message is read with the why layer's readers (:mod:`code_intel.advanced.why`), the ones ``code-intel why``
-    uses: issue references, the sentences that state a reason, and whether the commit only reformats. (*path*, line) of
-    those older than a shallow clone's history, which have no known commit, go into *unknown*."""
+    uses: issue references, the sentences that state a reason, and whether the commit only reformats. A line older than a
+    shallow clone's history has no known commit and is left out; so are those behind the first *blocks* runs of lines, 20 unless it is given."""
     if not lines:
         return []
     # The why layer's own readers: ticket styles beyond "#N" (gh-N, "Fixed #N --", issue URLs), the sentences that
@@ -415,20 +429,18 @@ def why_of_lines(ancestry: Ancestry, path: str, lines: list[int], look_past_form
     # does not load it.
     from code_intel.advanced.why import is_mechanical, parse_refs, reasons
 
-    blame = _LineOwners(ancestry, path, is_mechanical)
+    blame = _LineOwners(ancestry, path, is_mechanical, blocks or _MAX_BLOCKS)
     out = []
     owners = blame.of(lines, look_past_formatting)
     said = ancestry.commits(owners)
     for c, lns in owners.items():
         if c not in said:
             continue  # git could not show the commit: there is no message to read a reason from
-        subject, body, seconds, day = said[c]
+        subject, body, seconds, day, written = said[c]
         text = subject + "\n" + body
         refs = set(_REF.findall(text)) | {m.group(1) for r in parse_refs(text) if (m := re.search(r"(\d+)$", r))}
         out.append(Reason(c, subject, sorted(refs), sorted(lns), stated=reasons(subject, body),
-                          mechanical=is_mechanical(subject), past=sorted(blame.past.get(c, ())), time=seconds, day=day))
-    if unknown is not None:
-        unknown |= {(path, line) for line in blame.unknown}
+                          mechanical=is_mechanical(subject), past=sorted(blame.past.get(c, ())), time=seconds, day=day, written=written))
     return out
 
 
@@ -449,6 +461,7 @@ class _LineOwners:
     ancestry: Ancestry
     path: str
     is_mechanical: Callable[[str], bool]
+    most: int = _MAX_BLOCKS
     past: dict[str, set[str]] = field(default_factory=dict)  # commit -> the formatting commits looked past
     unknown: set[int] = field(default_factory=set)  # lines older than a shallow clone's history
 
@@ -487,7 +500,7 @@ class _LineOwners:
     def _blame(self, lines: list[int], ignored: set[str]) -> dict[str, set[int]]:
         """{commit: lines it wrote}, skipping the *ignored* commits."""
         owners: dict[str, set[int]] = {}
-        for commit, line in self.ancestry.blame(self.path, _blocks(lines)[:_MAX_BLOCKS], ignored):
+        for commit, line in self.ancestry.blame(self.path, _blocks(lines)[: self.most], ignored):
             if commit in self.ancestry.cut:
                 self.unknown.add(line)
             else:
@@ -745,13 +758,13 @@ def check_description(report: Report, d: Description, repo: str | Path | None = 
 
 
 def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
-    """``description-why``: lines this change removes were added for a reason the description does not address."""
+    """``description-why``: lines this change removes were added for a reason the description does not address. A fix that is touched is none:
+    it mostly stays in effect (:mod:`code_intel.qa.history`)."""
     out: list[Finding] = []
-    # a fix that undoes-recent-fix already reports is one comment, not two
-    seen: set[str] = {f.facts["commit"] for f in report.findings if f.rule == "undoes-recent-fix"}
+    seen: set[str] = set()
     for sid, node, lines in _removed_lines(report):
         for r in why_of_lines(report.context.ancestry(repo), node.file_path, lines):
-            if r.sha in seen or not r.gives_a_reason:
+            if r.sha in seen or r.is_code_fix or not r.gives_a_reason:
                 continue  # a reformat says nothing about why; a commit with no reason has none to defend
             seen.add(r.sha)
             if set(r.refs) & d.refs or r.sha[:7] in d.text:

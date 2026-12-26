@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Collection
-from dataclasses import replace
 from pathlib import Path
 
 from code_intel.gitref import default_branches, target_branch
-from code_intel.qa.history import attach_fix_tests, check_undoes_recent_fix, cut_history_note, recent_fix_findings
+from code_intel.qa.history import name_the_fix
 from code_intel.review.checks import (
     ALL_CHECKS,
     Context,
@@ -30,8 +29,6 @@ from code_intel.review.drift import check_design_drift
 from code_intel.review.exception_flow import check_exception_flow
 from code_intel.review.facts import changed_symbol_facts, in_symbol
 from code_intel.review.fields import check_field_contracts
-from code_intel.review.fix_history import check_readds_fixed_code
-from code_intel.review.latency import together
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
 from code_intel.review.read_write_race import check_read_write_race
@@ -50,7 +47,6 @@ from code_intel.review.sources import read_blob, read_listed
 from pipeline.scan import LINKED, leads_out, some
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
-HISTORY_CHECKS = (check_undoes_recent_fix, check_readds_fixed_code)
 DEFAULT_CHECKS = (
     *ALL_CHECKS,
     check_contracts,
@@ -61,7 +57,6 @@ DEFAULT_CHECKS = (
     check_design_drift,  # design notes: the practice a changed function's siblings share
     check_unchecked_none,
     check_framework_rules,
-    *HISTORY_CHECKS,
     check_config_keys,  # Also reads config files and documentation in the head tree.
 )
 
@@ -231,8 +226,8 @@ def review_snapshots(
     parsed = coverage(diff, bix, hix)
     ctx = build_context(bix, hix, diff, parsed)
     report.context = ctx
-    findings = _default_findings(ctx) if checks is DEFAULT_CHECKS and bsnap.repo is not None else run_checks(ctx, checks)
-    report.findings = _merge(findings)
+    report.findings = _merge(run_checks(ctx, checks))
+    name_the_fix(ctx, report.findings)
     report.changed = changed_symbols(ctx)
     selected = _tests_to_run(ctx, report.changed)
     report.tests_to_run = selected[:40]
@@ -247,32 +242,12 @@ def review_snapshots(
     report.stats["not_in_graph"] = parsed.files
     report.not_in_graph += parsed.not_in_graph
     report.notes += parsed.notes
-    if check_undoes_recent_fix in checks and (note := cut_history_note(ctx)):
-        report.notes.append(note)
     if note := missing_tags_note(ctx):
         report.notes.append(note)
     if _has_non_python_code(report, bsnap, hsnap):
         report.notes.append("signature checks cover Python and Go; removed-symbol and dead-code checks cover every "
                             "indexed language")
     return report
-
-
-def _default_findings(ctx: Context) -> list[Finding]:
-    """Overlap git reads with independent checks. Reassemble by rule order before deduplication."""
-    # The history worker reads the base through its own line cache. Graph indexes remain shared.
-    reader = replace(ctx, base=replace(ctx.base, _lines=ctx.base._lines.copy()))
-
-    def history() -> dict[int, list[Finding]]:
-        return {i: recent_fix_findings(reader) if check is check_undoes_recent_fix else check(reader)
-                for i, check in enumerate(DEFAULT_CHECKS) if check in HISTORY_CHECKS}
-
-    def local() -> dict[int, list[Finding]]:
-        return {i: check(ctx) for i, check in enumerate(DEFAULT_CHECKS) if check not in HISTORY_CHECKS}
-
-    findings, past = together(local, history)
-    findings.update(past)
-    attach_fix_tests(ctx, findings[DEFAULT_CHECKS.index(check_undoes_recent_fix)])
-    return [finding for i in range(len(DEFAULT_CHECKS)) for finding in findings[i]]
 
 
 def _tests_to_run(ctx: Context, changed: list[ChangedSymbol]) -> list[str]:
