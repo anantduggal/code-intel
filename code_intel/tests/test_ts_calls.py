@@ -2809,6 +2809,263 @@ export function circle() { let a: typeof b; let b: typeof a; a.go() }
     }
 
 
+def test_an_interface_has_the_methods_of_a_generic_one_that_it_extends(tmp_path: Path) -> None:
+    files = {
+        "base.ts": """export interface Base<T> { run(x: string): T; "~run"(x: string): T }
+export interface Plain { run(x: string): void }
+export interface Other { stop(): void }
+""",
+        "a.ts": """import type { Base, Other } from "./base"
+interface Near<T> { go(x: string): T }
+interface Loose extends Base<string> {}
+interface Mid<T> extends Base<T> {}
+interface Low extends Mid<string> {}
+interface Own extends Base<string> { run(x: string): string }
+interface Here extends Near<string> {}
+interface Part extends Omit<Base<string>, "run"> {}
+interface Picked extends Pick<Base<string>, "run"> {}
+interface Half extends Partial<Base<string>> {}
+interface Fixed extends Readonly<Base<string>> {}
+interface Twice extends Omit<Base<string>, "~run"> {}
+interface Twice extends Other {}
+interface Again extends Other {}
+interface Again extends Partial<Base<string>> {}
+export function far(s: Loose) { s.run("x") }
+export function quoted(s: Loose) { s["~run"]("x") }
+export function through(s: Low) { s.run("x") }
+export function own(s: Own) { s.run("x") }
+export function here(s: Here) { s.go("x") }
+export function part(s: Part) { s.run("x") }
+export function kept(s: Part) { s["~run"]("x") }
+export function picked(s: Picked) { s.run("x") }
+export function unpicked(s: Picked) { s["~run"]("x") }
+export function half(s: Half) { s.run?.("x") }
+export function fixed(s: Fixed) { s.run("x") }
+export function twice(s: Twice) { s.run("x"); s.stop() }
+export function again(s: Again) { s.stop(); s.run?.("x") }
+""",
+        "b.ts": """import type * as ns from "./base"
+interface Base<T> { run(x: string): T }
+interface Plain { run(x: string): void }
+interface Spaced extends ns.Base<string> {}
+interface Simple extends ns.Plain {}
+export function spaced(s: Spaced) { s.run("x") }
+export function simple(s: Simple) { s.run("x") }
+""",
+    }
+    sure = {of: _calls(tmp_path / of, files, of) for of in files}
+    assert sure == {
+        "base.ts": {
+            **{name: {"Base.run"} for name in ("far", "through", "spaced", "picked", "half", "fixed")},
+            **{name: {"Base.~run"} for name in ("quoted", "kept")},
+            **{name: {"Base.run", "Other.stop"} for name in ("twice", "again")},  # declared twice, over a part of Base and over Other
+            "simple": {"Plain.run"},
+        },
+        "a.ts": {"own": {"Own.run"}, "here": {"Near.go"}},
+        "b.ts": {},
+    }
+    assert [_calls(tmp_path / f"possible-{of}", files, of, sure=False) for of in files] == [{}, {}, {}]
+
+
+@pytest.mark.parametrize("bases", ["Other", "Other, Far", "Named<Dog>", "Partial<Named<Dog>>", 'Omit<Named<Dog>, "kind">', "Missing<Dog>", "Short", "Named<Dog>, Other"])
+def test_an_index_signature_counts_whatever_the_interface_extends(tmp_path: Path, bases: str) -> None:
+    files = {
+        "dog.ts": """export class Dog { bark() {} }
+export class Cat { bark() {} }
+export interface Named<T> { first: T; kind: string }
+export interface Other { stop(): void }
+export interface Far { near: string }
+export type Short = Partial<Named<Dog>>
+""",
+        "a.ts": f"""import {{ Dog, Cat }} from "./dog"
+import type {{ Named, Other, Far, Short }} from "./dog"
+import type {{ Missing }} from "elsewhere"
+interface Dogs extends {bases} {{ [id: string]: Dog }}
+interface HasPet {{ pet: Cat }}
+interface Heard extends {bases} {{ [id: string]: (dog: Dog) => void }}
+export function by_key(dogs: Dogs, id: string) {{ dogs[id].bark() }}
+export function by_name(dogs: Dogs) {{ dogs.rex.bark() }}
+export function either(dogs: Dogs | HasPet) {{ dogs.pet.bark() }}
+export const heard: Heard = {{ rex: (dog) => {{ dog.bark() }} }}
+""",
+    }
+    assert _calls(tmp_path / "sure", files, "dog.ts") == {name: {"Dog.bark"} for name in ("by_key", "by_name", "heard.rex")}
+    assert _calls(tmp_path / "possible", files, "dog.ts", sure=False) == {"either": {"Cat.bark"}}  # for a Dogs it is a Dog
+
+
+@pytest.mark.parametrize(
+    "without_run",
+    [
+        'Omit<Shop<string>, "run">',
+        'Partial<Omit<Shop<string>, "run">>',
+        'Omit<Readonly<Shop<string>>, "run">',
+        'Readonly<Pick<Shop<string>, "load">>',
+        "Rest",
+        "Partial<Rest>",
+        'Without<Shop<string>, "run">',
+        "Without<Shop<string>>",
+        "Omit<Shop<string>, Keys>",
+        "Partial<Omit<Shop<string>, keyof Runner>>",
+    ],
+)
+def test_a_member_that_a_type_leaves_out_is_not_that_of_its_base(tmp_path: Path, without_run: str) -> None:
+    files = {
+        "shop.ts": """export interface Shop<T> { run(): T; load(): T }
+export interface Runner { run(): void }
+export type Keys = "run" | "walk"
+export type Rest = Omit<Shop<string>, "run">
+export type Without<T, K = "run"> = Omit<T, K>
+""",
+        "a.ts": f"""import type {{ Shop, Runner, Keys, Rest, Without }} from "./shop"
+interface Till extends {without_run} {{}}
+export class Mine implements Till {{ run() {{}} load() {{ return "" }} }}
+export function load(till: Till) {{ till.load() }}
+""",
+    }
+    graph = build_graph(tmp_path, files)
+    places = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.get_edges() if e.type == EdgeType.IMPLEMENTS}
+    assert places == {("Mine", "Till"), ("Mine.load", "Shop.load")}
+    calls = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.get_edges() if e.type == EdgeType.CALLS}
+    assert calls == {("load", "Shop.load")}
+
+
+@pytest.mark.parametrize(
+    ("code", "called"),
+    [
+        ("(x: Loud) { if (x instanceof Dog) x.loud() }", {"Loud.loud"}),
+        ("(x: Loud | Cat) { if (x instanceof Dog) x.loud(); else x.purr() }", {"Loud.loud", "Cat.purr"}),
+        ("(x: Loud | Cat) { return x instanceof Dog ? x.loud() : x.purr() }", {"Loud.loud", "Cat.purr"}),
+        ("(x: Loud | Cat) { if (!(x instanceof Dog)) return x.purr(); x.loud(); x.bark() }", {"Loud.loud", "Cat.purr", "Dog.bark"}),
+        ("(x: Louder | Cat) { if (x instanceof Dog) { x.louder(); x.loud(); x.bark() } }", {"Louder.louder", "Loud.loud", "Dog.bark"}),
+        ("(x: Two | Cat) { if (x instanceof Dog) x.two(); else x.purr() }", {"Two.two", "Cat.purr"}),  # the second of two bases
+        ("(x: Told | Cat) { if (x instanceof Kennel) x.told(); else x.purr() }", {"Told.told", "Cat.purr"}),  # a generic one
+        ("(x: Both | Cat) { if (x instanceof Dog) x.name(); else x.purr() }", {"Named.name", "Cat.purr"}),  # a part of ``A & B``
+        ("(x: Either | Cat) { if (x instanceof Dog) x.name(); else x.purr() }", {"Named.name", "Cat.purr"}),  # each end of a part is one
+        ("(x: Named | Loud) { if (x instanceof Dog) x.loud(); else x.name() }", {"Loud.loud", "Named.name"}),
+        ("(x: Loud) { if (x instanceof Pup) x.yap() }", {"Pup.yap"}),
+        ('(x: Some | Cat) { if (x instanceof Dog) return; if ("some" in x) x.some() }', {"Some.some"}),  # ``Partial<Dog>`` is no Dog
+        ('(x: Fixed | Cat) { if (x instanceof Dog) return; if ("fixed" in x) x.fixed() }', {"Fixed.fixed"}),
+        ('(x: Made<Partial<Dog>> | Cat) { if (x instanceof Dog) return; if ("more" in x) x.more() }', {"More.more"}),
+        ("(x: Real | Cat) { if (x instanceof Dog) x.real(); else x.purr() }", {"Real.real", "Cat.purr"}),
+        ("(x: Round) { if (x instanceof Dog) x.bark() }", {"Dog.bark"}),  # it stands on itself, which is no program, and the search ends
+    ],
+)
+def test_an_interface_over_a_class_is_one_of_it(tmp_path: Path, code: str, called: set[str]) -> None:
+    """What ``instanceof`` leaves of a type asks every base of an interface, and every part of ``A & B``."""
+    files = {
+        "dog.ts": """export class Dog { bark() {} }
+export class Pup extends Dog { yap() {} }
+export class Cat { purr() {} }
+export class Kennel<T> { first?: T }
+export interface Named { name(): void }
+export interface Loud extends Dog { loud(): void }
+export interface Louder extends Loud { louder(): void }
+export interface Two extends Named, Dog { two(): void }
+export interface Told extends Kennel<Dog> { told(): void }
+export type Both = Named & Dog
+export type Either = Named & (Dog | Pup)
+export interface Some extends Partial<Dog> { some(): void }
+type Still<T> = Readonly<T>
+export interface More { more(): void }
+export type Made<T> = T & More
+export interface Fixed extends Still<Dog> { fixed(): void }
+export interface Real extends NonNullable<Dog> { real(): void }
+export interface Round extends Turn { round(): void }
+export interface Turn extends Round { turn(): void }
+""",
+        "a.ts": f"""import {{ Dog, Pup, Cat, Kennel }} from "./dog"
+import type {{ Named, Loud, Louder, Two, Told, Both, Either, Some, Fixed, Made, Real, Round }} from "./dog"
+export function f{code}
+""",
+    }
+    assert _calls(tmp_path, files, "dog.ts") == {"f": called}
+
+
+@pytest.mark.parametrize(
+    ("value", "called"),
+    [
+        ("Disc", {"Circle.draw"}),
+        ("OwnDisc", {"OwnDisc.draw"}),  # what is called is that of the value, as with a class
+        ("Two", set()),  # the first of several bases that has it need not be the one that is written
+        ("OfGen", {"Gen.draw"}),
+        ("Disc | null", {"Circle.draw"}),
+        ("Disc | Square", set()),  # it can be both
+    ],
+)
+def test_an_interface_in_a_variable_of_several_types_stays_what_it_is(tmp_path: Path, value: str, called: set[str]) -> None:
+    files = {
+        "a.ts": f"""interface Circle {{ draw(): void; r: number }}
+interface Square {{ draw(): void; s: number }}
+interface Disc extends Circle {{ flat(): void }}
+interface OwnDisc extends Circle {{ draw(): void; flat(): void }}
+interface Two extends Other, Circle {{ flat(): void }}
+interface Other {{ draw(): void }}
+interface Gen<T> {{ draw(): void; g: T }}
+interface OfGen extends Gen<string> {{ flat(): void }}
+type Written = Circle | Square | Gen<string> | null
+declare function isFlat(x: any): x is {{ flat(): void }}
+export function made(v: {value}) {{ const x: Written = v; x!.draw() }}
+export function put(v: {value}) {{ let x: Written; x = v; x!.draw() }}
+export function asked(v: {value}) {{ const x: Written = v; if (isFlat(x)) x.flat() }}
+""",
+    }
+    drawn = {"made": called, "put": called} if called else {}
+    own = {"asked": {f"{value.partition(' ')[0]}.flat"}} if value != "Two" else {}  # what it has itself is not forgotten
+    assert _calls(tmp_path, files, "a.ts") == {**drawn, **own}
+
+
+@pytest.mark.parametrize(
+    ("holds", "called"),
+    [
+        ("A & { [id: string]: (d: Dog) => void }", {"Cat.bark"}),
+        ("A & B & { [id: string]: (d: Dog) => void }", None),  # both say what ``on`` is, and that is not the index signature
+        ("{ [id: string]: (d: Dog) => void } & B & A", None),
+        ("C & { [id: string]: (d: Dog) => void }", {"Dog.bark"}),
+        ("C & D & { [id: string]: (d: Dog) => void }", {"Dog.bark"}),
+        ("Away & { [id: string]: (d: Dog) => void }", None),  # nobody can say whether a type from outside has an ``on``
+    ],
+)
+def test_an_index_signature_is_for_names_that_no_part_has(tmp_path: Path, holds: str, called: set[str] | None) -> None:
+    files = {
+        "a.ts": f"""import type {{ Away }} from "away"
+class Dog {{ bark() {{}} }}
+class Cat {{ bark() {{}} }}
+interface A {{ on: (c: Cat) => void }}
+interface B {{ on: (c: Cat) => void }}
+interface C {{ off: (c: Cat) => void }}
+interface D {{ off: (c: Cat) => void }}
+type Heard = {holds}
+export const heard: Heard = {{ on: (d) => {{ d.bark() }} }}
+export const deep: {{ pet: Heard }} = {{ pet: {{ on(d) {{ d.bark() }} }} }}
+""",
+    }
+    assert set().union(*_calls(tmp_path, files, "a.ts").values()) == (called or set())
+
+
+@pytest.mark.parametrize("table", ["Plain", "Below", "Of<Dog>", "A & B & Plain", "{ [id: string]: (d: Dog) => void }"])
+def test_what_is_put_into_a_table_by_a_key_has_the_type_of_its_entries(tmp_path: Path, table: str) -> None:
+    """``table[key] = ..`` asks for an entry without a name, which no part has."""
+    code = f"""class Dog {{ bark() {{}} }}
+interface A {{ on: () => void }}
+interface B {{ on: () => void }}
+interface Plain {{ [id: string]: (d: Dog) => void }}
+interface Below extends Plain {{}}
+interface Of<T> extends A {{ [id: string]: (d: Dog) => void }}
+export function put(table: {table}, key: string) {{ table[key] = (d) => {{ d.bark() }} }}
+"""
+    assert set().union(*_calls(tmp_path, {"a.ts": code}, "a.ts").values()) == {"Dog.bark"}
+
+
+def test_an_interface_that_leaves_out_its_own_names_ends(tmp_path: Path) -> None:
+    code = """interface Shop<T> { run(): T }
+interface Till extends Omit<Shop<string>, keyof Till> { go(): void }
+type Round<T> = Partial<Round<T>>
+interface Loop extends Round<string> { go(): void }
+export function go(till: Till, loop: Loop) { till.go(); loop.go(); till.run(); loop.run() }
+"""
+    assert _calls(tmp_path, {"a.ts": code}, "a.ts")["go"] >= {"Till.go", "Loop.go"}
+
+
 def test_a_link_is_certain_only_where_no_other_one_can_be_meant(tmp_path: Path) -> None:
     files = {
         "a.ts": """import type { Away } from "elsewhere"
