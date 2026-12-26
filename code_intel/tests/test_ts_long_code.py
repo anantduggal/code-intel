@@ -129,7 +129,15 @@ def test_a_search_keeps_no_match_open_for_each_line(kind: str) -> None:
     """A pattern whose end is told by what stands behind a long list, ``export { a, b, ... } from``, keeps one match open for each of its names,
     and goes through all of them at each step."""
     root = Parser(TSX_LANGUAGE).parse(SEARCHED[kind].encode()).root_node
-    for query in (ts_parser._file_query, ts_shown._query, ts_fields._query, ts_recover._marked_query, ts_recover._first_names_query):
+    queries = (
+        ts_parser._file_query,
+        ts_shown._query,
+        ts_shown._called_query,
+        ts_fields._query,
+        ts_recover._marked_query,
+        ts_recover._first_names_query,
+    )
+    for query in queries:
         cursor = QueryCursor(query(TSX_LANGUAGE), match_limit=200)
         cursor.captures(root)
         assert not cursor.did_exceed_match_limit, query.__module__

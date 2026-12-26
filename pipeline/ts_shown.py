@@ -220,7 +220,7 @@ def _kind(root: Node) -> str:
 def statements(tree: Tree, source: bytes, *, component: bool = False) -> list[Statement]:
     """The statements of a file, without the comments between them. What stands on one line with what is kept, for by its line and
     column a function in it is known."""
-    in_it = _found_in(tree)
+    in_it, called = _found_in(tree), _called_constants(tree)
     writes, own, hidden = in_it.writes, in_it.own, _hidden(tree.root_node, in_it)
     script = _kind(tree.root_node) == "-"
     found, at, seen, end, declared = list[Statement](), 0, 0, 0, frozenset(own)
@@ -248,9 +248,23 @@ def statements(tree: Tree, source: bytes, *, component: bool = False) -> list[St
         offers |= names if script else frozenset()
         modules, place = _modules(node, source), (node.start_byte, end)
         takes, made_by = (_ALL, "") if modules else (frozenset[str](), _made_by(node))
-        found.append(Statement(names - _COMMONJS, offers - _COMMONJS, text, text, modules, takes, place, made_by))
+        is_symbol = b" ".join((b"", *sorted(called.get(node.start_byte, ()))))
+        found.append(Statement(names - _COMMONJS, offers - _COMMONJS, text, text + is_symbol, modules, takes, place, made_by))
     # the words of ``describe("a cart", ...)`` that the file does not know as names are nothing to anybody
     return found if script else [replace(each, names=each.names & (own | each.offers)) for each in found]
+
+
+def _called_constants(tree: Tree) -> dict[int, set[bytes]]:
+    """The byte where a ``const`` begins, and those of its names that the file calls, functions left out: ``const menu = cva(...)`` is a symbol
+    for that alone, and then a call from another file leads to it. The call can stand in a body that others do not see."""
+    made: dict[int, set[bytes]] = {}
+    for node in tree.root_node.named_children:
+        for part in node.named_children if node.type == "lexical_declaration" else ():
+            name, value = part.child_by_field_name("name"), part.child_by_field_name("value")
+            if name is not None and name.text and value is not None and value.type not in FUNCTIONS and value.type not in _WITHOUT_A_TYPE:
+                made.setdefault(node.start_byte, set()).add(name.text)
+    called = {name.text for name in QueryCursor(_called_query(tree.language)).captures(tree.root_node).get("called", ())} if made else set()
+    return {start: names & called for start, names in made.items()}
 
 
 def _hidden(root: Node, in_it: _Found) -> list[tuple[int, int, bytes]]:
@@ -495,7 +509,7 @@ def _known_by(node: Node) -> tuple[frozenset[str], frozenset[str]]:
 def _made_by(node: Node) -> str:
     """Of ``export const cart = z.object(…)`` the first name of what is called, ``z``. "" where the text says what it is, ``const cart: Cart
     = make()``, ``make<Cart>()``; and where it is no symbol that stands for itself, so that who uses it is linked to what it is made with:
-    ``const { a } = make(…)``, one that is exported by a statement of its own, and ``memo(…)``."""
+    ``const { a } = make(…)`` and ``memo(…)``. One that is exported by a statement of its own is not looked at."""
     declared = node.child_by_field_name("declaration") if node.type == "export_statement" else None
     parts = declared.named_children if declared is not None and declared.type == "lexical_declaration" else []
     parts = [part for part in parts if part.type == "variable_declarator"]
@@ -562,6 +576,18 @@ def _identifiers(node: Node) -> Iterator[str]:
 
 def _text(node: Node) -> str:
     return (node.text or b"").decode("utf-8", "replace")
+
+
+def called_names(language: Language) -> str:
+    """What finds the names that a file calls, makes with ``new`` or uses as a tag, as ``called``."""
+    has_tags = language.id_for_node_kind("jsx_opening_element", True) is not None  # the grammar for ``.ts`` has none
+    tags = "(jsx_opening_element name: (identifier) @called) (jsx_self_closing_element name: (identifier) @called)"
+    return f"(call_expression function: (identifier) @called) (new_expression constructor: (identifier) @called) {tags if has_tags else ''}"
+
+
+@functools.cache
+def _called_query(language: Language) -> Query:
+    return Query(language, called_names(language))
 
 
 @functools.cache

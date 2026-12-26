@@ -525,7 +525,8 @@ def test_who_has_a_function_without_a_name_written_in_it_fits_whatever_that_one_
 
 
 def test_who_has_a_value_that_is_made_with_it_sees_nothing_of_its_parameters(tmp_path: Path) -> None:
-    """``log("x")`` is no call of ``createLogger``. That one stands at the top of the file, which uses it, and only it can break."""
+    """``log("x")`` is no call of ``createLogger``. Only the constant is made with it, so it is told by its name, and it alone can break; who
+    has the value stands behind it."""
     lib = "export function createLogger(name: string) {\n  return (text: string) => console.log(name, text);\n}\n"
     use = (
         'import { createLogger } from "./log";\n\nconst log = createLogger("a");\n\nexport function tells() {\n  log("x");\n}\n\n'
@@ -538,7 +539,10 @@ def test_who_has_a_value_that_is_made_with_it_sees_nothing_of_its_parameters(tmp
         git(root, "commit", "-q", "-m", "base")
         now = {"log.ts": lib.replace("(name: string)", "(name: string, level: number)"), "use.ts": use.replace('("a")', call)}
         report = build_report(_built(tmp_path / name, now), str(root), SPEC)
-        assert _users(report) == {**dict.fromkeys(("tells", "shout", "said"), ("uses_it", "")), "use.ts": told}, name
+        assert _users(report) == {"log": told}, name
+        assert {row["name"] for tier, rows in report["tiers"].items() if tier != told[0] for row in rows} >= {"tells", "shout", "said"}, (
+            name
+        )
         assert len(_red(report)) == (told == broken), name
 
 
