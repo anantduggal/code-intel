@@ -5,7 +5,6 @@ the same file: git has it, or the build before kept it beside its graph."""
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import functools
 import hashlib
@@ -35,7 +34,7 @@ from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.of_file import language_of, language_of_text, suffix
 from pipeline.repo_files import RepoReads, noted
 from pipeline.scan import Scanner
-from pipeline.source import leave, read_instead, read_source
+from pipeline.source import leave, parse_python, read_instead, read_source
 
 TEXTS = "texts"  # in the folder of a graph: files as they were read, by digest, where git may not hold them so
 
@@ -48,7 +47,7 @@ def syntax_error(path: Path) -> int | None:
         source = path.read_bytes()
         if skip_reason(path.name, parse_tree(source)) != UNPARSABLE:
             return None
-        ast.parse(source)
+        parse_python(source)
     except OSError:
         return None
     except SyntaxError as exc:

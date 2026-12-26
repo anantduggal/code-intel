@@ -8,7 +8,6 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 
 from __future__ import annotations
 
-import ast
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -43,6 +42,7 @@ from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.parse_cache import with_parse_session
 from pipeline.scan import leads_out, read_file
+from pipeline.source import parse_python
 
 _RUNS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONENT, NodeKind.HOOK})  # what has code, not fields
 
@@ -422,7 +422,7 @@ class _File:
     @cached_property
     def _names(self) -> dict[str, str]:
         try:
-            return _module_names(ast.parse((self.snap.root / self.path).read_bytes()))
+            return _module_names(parse_python((self.snap.root / self.path).read_bytes()))
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return {}
 

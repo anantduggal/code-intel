@@ -33,6 +33,7 @@ from code_intel.constants import DEFINITION_KINDS, MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import as_written, is_python_text
+from pipeline.source import parse_python
 from search.text_repr import resolve_source_path
 
 MANIFEST_NAME = "docs.json"
@@ -282,7 +283,7 @@ class _Sources:
                 text = ""
             if rel.endswith(".pyi") or is_python_text(rel, text):
                 try:
-                    doc = ast.get_docstring(ast.parse(text)) or ""
+                    doc = ast.get_docstring(parse_python(text)) or ""
                 except (SyntaxError, ValueError):
                     doc = ""
             elif rel.endswith(".go"):

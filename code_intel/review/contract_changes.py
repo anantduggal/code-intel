@@ -32,6 +32,7 @@ from code_intel.constants import PYTHON_EXTENSIONS, NodeKind
 from code_intel.review.checks import by_name_alone, class_bases, qual_of, span
 from code_intel.review.model import Evidence, Finding
 from pipeline.languages.of_file import is_written_in
+from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -149,7 +150,7 @@ def _function(snap: Snapshot, n: Node) -> ast.FunctionDef | ast.AsyncFunctionDef
     if not is_written_in(n, "python", PYTHON_EXTENSIONS):
         return None
     try:
-        tree = ast.parse("\n".join(snap.lines(n.file_path)))
+        tree = parse_python("\n".join(snap.lines(n.file_path)))
     except (SyntaxError, ValueError):
         return None
     defs = [d for d in ast.walk(tree) if isinstance(d, ast.FunctionDef | ast.AsyncFunctionDef) and d.name == n.name]

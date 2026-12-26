@@ -57,6 +57,7 @@ from typing import TypeVar, cast
 
 from code_intel.review.own_code import drop_docstring
 from code_intel.review.sources import as_lines
+from pipeline.source import parse_python
 
 KINDS = (
     "guard_removed",
@@ -155,7 +156,7 @@ def body_facts(path: str, base: str | None, head: str | None) -> list[BodyFact]:
     if not head:
         return []  # a deleted (or empty) file: nothing to read
     try:
-        b_tree, h_tree = ast.parse(base or ""), ast.parse(head)  # no base: a new file, all of it new code
+        b_tree, h_tree = parse_python(base or ""), parse_python(head)  # no base: a new file, all of it new code
     except (SyntaxError, ValueError, RecursionError):
         return []
     b_funcs, names = _paired_defs(b_tree), _file_names(h_tree)

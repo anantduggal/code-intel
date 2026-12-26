@@ -37,6 +37,7 @@ from code_intel.review.contracts import contract_of, dotted, file_imports, resol
 from code_intel.review.model import Report
 from code_intel.review.snapshot import NamedFiles, tracked_at
 from code_intel.review.sources import as_lines
+from pipeline.source import parse_python
 
 SITE_ENV = "CODE_INTEL_SITE_PACKAGES"
 VENVS = (".venv", "venv", "env")
@@ -111,7 +112,7 @@ def called(lines: list[str], added: Iterable[int], local: frozenset[str] = froze
     """The dotted names the *added* lines of a file call, through its absolute imports, each once with the line of its
     first call, in line order; one whose top module is the repository's own (*local*) is left out."""
     try:
-        tree = ast.parse("\n".join(lines))
+        tree = parse_python("\n".join(lines))
     except (SyntaxError, ValueError):
         return []
     imports, wanted = file_imports(lines), set(added)
@@ -234,7 +235,7 @@ def _read(path: Path, files: NamedFiles) -> tuple[list[str], ast.Module] | None:
         if path.stat().st_size > MAX_BYTES:
             return None
         text = (files.read(path) or b"").decode(errors="replace")
-        return as_lines(text), ast.parse(text)
+        return as_lines(text), parse_python(text)
     except (OSError, SyntaxError, ValueError):
         return None
 

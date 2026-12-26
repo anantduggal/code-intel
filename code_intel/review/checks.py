@@ -45,6 +45,7 @@ from code_intel.review.signatures import (
 from code_intel.review.snapshot import Snapshot
 from code_intel.review.written import ONLY_BEHIND, Does, _grammar, declared, does, language_of
 from pipeline.languages.of_file import as_text_says, as_written, is_python
+from pipeline.source import parse_python, python_literal
 from pipeline.ts_fields import _of_a_body
 
 if TYPE_CHECKING:
@@ -346,7 +347,7 @@ def class_bases(node: Node) -> list[str]:
     if not header:
         return []
     try:
-        cls = ast.parse(header.strip().rstrip(":") + ": pass").body[0]
+        cls = parse_python(header.strip().rstrip(":") + ": pass").body[0]
     except (SyntaxError, IndexError):
         return ["?"]
     out = []
@@ -1136,7 +1137,7 @@ def _plain_member_value(ctx: Context, field: Node, owner: Node, parsed: dict[str
         ):
             return False
         try:
-            return isinstance(ast.literal_eval(value), (int, float, complex, str, bytes, list, dict, tuple))
+            return isinstance(python_literal(value), (int, float, complex, str, bytes, list, dict, tuple))
         except (ValueError, SyntaxError, RecursionError):
             return False
     from code_intel.review.call_fits import named_at  # this module is imported by ts_names

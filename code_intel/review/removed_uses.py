@@ -52,6 +52,7 @@ from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import lines_with_name
 from pipeline.languages.of_file import LANGUAGE, as_text_says, as_written, is_python, is_python_text, suffix, with_ending
 from pipeline.py_imports import PyImport, records
+from pipeline.source import parse_python
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -1558,7 +1559,7 @@ class _Head:
         """An object of the one class an annotation names: ``C``, ``"C"``, ``Optional[C]``, ``C | None``; for ``type[C]`` the class."""
         if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
             try:
-                annotation = ast.parse(annotation.value, mode="eval").body
+                annotation = parse_python(annotation.value, mode="eval").body
             except SyntaxError:
                 return None
         if isinstance(annotation, ast.BinOp):
@@ -1726,7 +1727,7 @@ def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, P
 
 def _parsed(path: str, source: str, *, lazy: bool = False) -> Module | None:
     try:
-        return Module(path, ast.parse(source), lazy=lazy)
+        return Module(path, parse_python(source), lazy=lazy)
     except (SyntaxError, ValueError, RecursionError):
         return None
 

@@ -24,7 +24,6 @@ import inspect
 import json
 import sys
 import types
-import warnings
 from collections.abc import Container, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +38,7 @@ from code_intel.review.signatures import CallSite, Param, Signature, bind
 from pipeline.languages.of_file import is_python
 from pipeline.overrides import types_of_module
 from pipeline.py_imports import records
+from pipeline.source import parse_python
 
 if TYPE_CHECKING:  # the call tracer asks this module
     from pipeline.call_tracer import RawCall, _ClassResolver
@@ -295,9 +295,7 @@ def _parameters(written: str, bound: bool) -> Mapping[str, bool]:
 
 def _arguments(written: str) -> ast.arguments | None:
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)  # of an invalid escape in a default
-            function = ast.parse(f"def f{written}: ...").body[0]
+        function = parse_python(f"def f{written}: ...").body[0]
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
     return function.args if isinstance(function, ast.FunctionDef) else None

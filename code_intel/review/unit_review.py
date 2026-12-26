@@ -59,6 +59,7 @@ from code_intel.review.model import Report
 from code_intel.review.package_contracts import Packages, called
 from code_intel.review.py_names import defers_annotations
 from pipeline.languages.of_file import is_python_text
+from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.review.peers import Peers
@@ -281,7 +282,7 @@ def _not_reviewed(fd: FileDiff, new: Reader) -> str:
 def owners(lines: list[str]) -> list[_Owner] | None:
     """The functions, methods and class bodies of a module that own lines; None if it does not parse."""
     try:
-        tree = ast.parse("\n".join(lines))
+        tree = parse_python("\n".join(lines))
     except (SyntaxError, ValueError, RecursionError):
         return None
     out: list[_Owner] = []
@@ -502,7 +503,7 @@ class _Side:
         """The file's syntax tree; None when it does not parse."""
         if path not in self._trees:
             try:
-                self._trees[path] = ast.parse("\n".join(self.read(path)))
+                self._trees[path] = parse_python("\n".join(self.read(path)))
             except (SyntaxError, ValueError):
                 self._trees[path] = None
         return self._trees[path]
