@@ -376,7 +376,7 @@ def test_what_of_a_cut_file_nobody_read_is_told_by_its_lines(git_repo, monkeypat
     assert [one.partition(" (the model")[0] for one in problems] == [f"not read: long.py lines {there[0]}"] and notes == []
     # each file has a reader of its own beside the one with the whole diff: without that one the review is not incomplete, and it is told
     problems, notes = unread_in(asked.whole, [["{}", "{}", ValueError("no")]])
-    assert problems == [] and notes == ["Nobody looked at the change as a whole, each of its files was read by itself (ValueError: no)"]
+    assert problems == [] and notes == ["Nobody looked at the change as a whole: that reader gave no answer (ValueError: no)"]
     assert in_parts(asked.whole, "m")[0].endswith("m reads it in 2 parts, each asked by itself, and one more reader has its whole diff")
 
 

@@ -296,8 +296,8 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
     for n, paths in enumerate(whole.paths):
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
-            if not paths:  # the reader of the whole diff, beside those who read the files of it
-                notes.append(f"Nobody looked at the change as a whole, each of its files was read by itself ({type(why).__name__}: {why})")
+            if not paths:  # the reader of the whole diff: whether each of its files was read, the other parts say
+                notes.append(f"Nobody looked at the change as a whole: that reader gave no answer ({type(why).__name__}: {why})")
                 continue
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
             held = {path: lines_in(whole.parts[n], path) for path in paths if path in cut}
