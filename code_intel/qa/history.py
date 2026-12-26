@@ -19,13 +19,13 @@ from pathlib import Path
 from code_intel.advanced.why import is_mechanical
 from code_intel.models import Node, NodeKind
 from code_intel.review.checks import Context, is_test_path, qual_of, span
-from code_intel.review.describe import Reason, why_of_lines
+from code_intel.review.describe import Reason, why_of_ranges
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import git
 
 RULE = "undoes-recent-fix"
 WINDOW_DAYS = 365
-MAX_FINDINGS = 5  # one git blame per block of removed lines; five undone fixes already make the point
+MAX_FINDINGS = 5  # five undone fixes already make the point
 
 _FIX = re.compile(r"\b(fix(e[sd])?|bug(fix)?|crash(es|ed)?|regression|broken|incorrect(ly)?|wrong(ly)?)\b", re.IGNORECASE)
 _NOT_CODE = re.compile(  # fixes to docs, tests, CI, lint or type annotations: none changes what the code does
@@ -67,8 +67,10 @@ def recent_fix_findings(ctx: Context, window_days: int = WINDOW_DAYS) -> list[Fi
     now = time.time() if ctx.head.repo is None else _commit_time(repo, ctx.head.sha)
     out: list[Finding] = []
     seen: set[str] = set()
-    for sid, node, lines in rewritten_lines(ctx):
-        for r in why_of_lines(ctx.ancestry(repo), node.file_path, lines, unknown=ctx.unknown_authors):
+    rewritten = list(rewritten_lines(ctx))
+    reasons = why_of_ranges(ctx.ancestry(repo), [(node.file_path, lines) for _, node, lines in rewritten], unknown=ctx.unknown_authors)
+    for (sid, node, _), owners in zip(rewritten, reasons, strict=True):
+        for r in owners:
             if r.sha in seen or not is_code_fix(r):
                 continue
             age_days = (now - r.time) / 86400

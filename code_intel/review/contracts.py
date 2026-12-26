@@ -19,6 +19,7 @@ import ast
 import re
 import textwrap
 from collections.abc import Iterator
+from copy import copy
 from dataclasses import dataclass, field, replace
 
 from code_intel.constants import EdgeType, NodeKind
@@ -35,6 +36,7 @@ from code_intel.review.libraries import (
     own_names,
 )
 from code_intel.review.model import Evidence, Finding
+from code_intel.review.python_sites import Source, absolute_imports
 from pipeline.languages.of_file import is_python
 from pipeline.source import parse_python
 
@@ -111,20 +113,7 @@ def file_imports(lines: list[str]) -> dict[str, str]:
         tree = parse_python("\n".join(lines))
     except (SyntaxError, ValueError):
         return {}
-    out: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            out.update(_bound_by_import(node))
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            out.update({a.asname or a.name: f"{node.module}.{a.name}" for a in node.names})
-    return out
-
-
-def _bound_by_import(node: ast.Import) -> dict[str, str]:
-    """``import a.b`` binds ``a`` to ``a``; ``import a.b as c`` binds ``c`` to ``a.b``."""
-    return {a.asname: a.name for a in node.names if a.asname} | {
-        a.name.split(".")[0]: a.name.split(".")[0] for a in node.names if not a.asname
-    }
+    return absolute_imports(ast.walk(tree))
 
 
 def _own_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> _Body:
@@ -168,9 +157,7 @@ def dotted(node: ast.AST) -> str:
 
 def parse_function(lines: list[str], node: Node) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, int] | None:
     """The function a graph node spans, parsed, with the line offset of its first line; None if it does not parse."""
-    start, end = (node.start_line or 1), (node.end_line or node.start_line or 1)
-    while start > 1 and lines[start - 2].lstrip().startswith("@"):  # decorators sit above the def line
-        start -= 1
+    start, end = _function_lines(lines, node)
     try:
         tree = parse_python(textwrap.dedent("\n".join(lines[start - 1 : end])))
     except (SyntaxError, ValueError):
@@ -179,15 +166,53 @@ def parse_function(lines: list[str], node: Node) -> tuple[ast.FunctionDef | ast.
     return (fn, start - 1) if fn is not None else None
 
 
+def _function_lines(lines: list[str], node: Node) -> tuple[int, int]:
+    start, end = (node.start_line or 1), (node.end_line or node.start_line or 1)
+    while start > 1 and lines[start - 2].lstrip().startswith("@"):  # decorators sit above the def line
+        start -= 1
+    return start, end
+
+
+def _in_source(lines: list[str], node: Node, source: Source | None) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, int] | None:
+    if source is not None and (fn := source.function(node)) is not None:
+        first, last = _function_lines(lines, node)
+        if (fn.end_lineno or fn.lineno) <= last:
+            decorators = [dec for dec in fn.decorator_list if dec.lineno >= first]
+            if len(decorators) != len(fn.decorator_list):
+                fn = copy(fn)
+                fn.decorator_list = decorators
+            return fn, 0
+    return parse_function(lines, node)
+
+
 def contract_of(lines: list[str], node: Node, libraries: tuple[Library, ...] = LIBRARIES) -> Contract:
     """The contract of the function *node* spans in *lines* (the file's text at HEAD); library facts only from
     *libraries*, for names that resolve to them through the file's imports."""
     parsed = parse_function(lines, node)
     if parsed is None:
         return Contract(node.id)
+    return _contract(lines, node, libraries, parsed, file_imports(lines))
+
+
+def _contract_at(ctx: Context, node: Node, libraries: tuple[Library, ...]) -> Contract:
+    lines = ctx.head.lines(node.file_path)
+    source = ctx.python_head.get(node.file_path, python=True)
+    parsed = _in_source(lines, node, source)
+    if parsed is None:
+        return Contract(node.id)
+    return _contract(lines, node, libraries, parsed, source.imports if source is not None else {})
+
+
+def _contract(
+    lines: list[str],
+    node: Node,
+    libraries: tuple[Library, ...],
+    parsed: tuple[ast.FunctionDef | ast.AsyncFunctionDef, int],
+    imports: dict[str, str],
+) -> Contract:
     fn, off = parsed
     body = _own_body(fn)
-    scope = _Scope(file_imports(lines), frozenset(body.stored | set(_params(fn))), libraries)
+    scope = _Scope(imports, frozenset(body.stored | set(_params(fn))), libraries)
     return Contract(
         node.id,
         returns_none=_returns_none(fn, body, off),
@@ -393,7 +418,7 @@ def contract_lines(ctx: Context, sid: str) -> list[str]:
     caller = _parsed(ctx, sid)
     found = []
     for callee, line in new_callees(ctx, sid):
-        contract = _at_site(contract_of(ctx.head.lines(callee.file_path), callee, libraries), caller, callee.name, line)
+        contract = _at_site(_contract_at(ctx, callee, libraries), caller, callee.name, line)
         if contract.facts():
             found.append((_weight(contract), callee, line, contract))
     found.sort(key=lambda t: -t[0])
@@ -407,7 +432,9 @@ def contract_lines(ctx: Context, sid: str) -> list[str]:
 def _parsed(ctx: Context, sid: str) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, int] | None:
     """The changed function's own code at HEAD (its def and its line offset), or None."""
     node = ctx.hix.symbols.get(sid)
-    return parse_function(ctx.head.lines(node.file_path), node) if node is not None and is_python(node) else None
+    if node is None or not is_python(node):
+        return None
+    return _in_source(ctx.head.lines(node.file_path), node, ctx.python_head.get(node.file_path, python=True))
 
 
 def _at_site(contract: Contract, caller: tuple[ast.AST, int] | None, name: str, line: int | None) -> Contract:
@@ -473,7 +500,7 @@ def check_unchecked_none(ctx: Context) -> list[Finding]:
             continue
         for callee, line in new_callees(ctx, sid):
             if callee.id not in contracts:
-                contracts[callee.id] = contract_of(ctx.head.lines(callee.file_path), callee, consumer_libraries(ctx))
+                contracts[callee.id] = _contract_at(ctx, callee, consumer_libraries(ctx))
             found = _unchecked_use(ctx, caller, callee.name, line) if contracts[callee.id].none_line else None
             if found is not None:
                 out.append(_none_finding(ctx, caller, callee, contracts[callee.id], line, found))
@@ -482,7 +509,7 @@ def check_unchecked_none(ctx: Context) -> list[Finding]:
 
 def _unchecked_use(ctx: Context, caller: Node, name: str, call_line: int | None) -> tuple[int, str] | None:
     """(line, what) of the first use of the call's result on an added line with no None check before it."""
-    parsed = parse_function(ctx.head.lines(caller.file_path), caller) if call_line else None
+    parsed = _in_source(ctx.head.lines(caller.file_path), caller, ctx.python_head.get(caller.file_path)) if call_line else None
     if parsed is None or not call_line:
         return None
     fn, off = parsed
