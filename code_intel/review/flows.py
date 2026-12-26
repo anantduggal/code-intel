@@ -41,9 +41,18 @@ from code_intel.review import start as start_text
 from code_intel.review.after import one_row
 from code_intel.review.already_there import Candidate, candidates
 from code_intel.review.around import ASKS, BY_THE_AUTHOR, TELLS, one_list
-from code_intel.review.backend import CODEX_MODEL, CODEX_REVIEW_OFF, UnreadAnswer, _without_a_shell, codex_review_argv, head_of
+from code_intel.review.backend import (
+    CODEX_MODEL,
+    CODEX_REVIEW_OFF,
+    MOST_OF_AN_ANSWER,
+    UnreadAnswer,
+    _without_a_shell,
+    codex_review_argv,
+    head_of,
+)
 from code_intel.review.certain import certain
 from code_intel.review.checks import Context, build_context, is_test_path, qual_of, span
+from code_intel.review.code_of import lines_given, named_place
 from code_intel.review.code_view import in_the_change
 from code_intel.review.coverage import coverage
 from code_intel.review.graph_tools import ROOM, Clock, GraphTools
@@ -129,9 +138,13 @@ No file of the project is open to you. You see it through code-intel's graph; a 
 - found(..): hands in an issue that is proven, beside your next questions. It counts: your answer names only the issues that you have not handed in.
 context and callers take a LIST of up to {most} names. What the change alters and the places nearest to it stand below with their code; tests are left \
 out there, callers(name) names them. In each round ask ALL that you can side by side. All that you read may be {reads:,} tokens together, this question in it, in {turns} rounds of questions, and each round takes \
-a 25th of what was read by then: each answer says what is left.
+a 25th of what was read by then: each answer says what is left.{lines}
 
 """
+#: How lines come. It takes its place last (:func:`_asked`).
+_LINES = """ Lines asked for by number come whole, {place_lines} at once, also as they were before the change ("shop/cart.py:b120-180"). Begin a script that asks with
+// @exec: {{"max_output_tokens": {whole}}}
+or its output is cut."""
 _LEADS = """\
 What code-intel noticed by itself stands below as LEADS: each with a number, with what may be wrong, and with its places; in the code below the number stands at \
 each place. Go through all of them, at every place: what does the code there take for granted, and is it still so? Answer in "leads". One "holds" when something goes wrong now at its places: say in "why" what \
@@ -263,6 +276,15 @@ class Asked:
     text: str  # what is sent, letter for letter
     first: Start
     limits: Limits
+    counts: int  # tokens of it that are taken off what the reader may read
+
+
+def _asked(ctx: Context, parts: Sequence[str], first: Start, limits: Limits, text: str) -> Asked:
+    """The question out of its *parts*, the first of which is the plain instruction of *text*. How lines come takes its place only here, when the change and its code
+    are fitted in: they and the answers get as much room as without it."""
+    counts = estimate_tokens(on_one_line(ctx, "\n\n".join(parts) + "\n"))
+    asked = "\n\n".join([_instructions(text, limits, plain=False), *parts[1:]]) + "\n"
+    return Asked(on_one_line(ctx, asked), first, limits, counts)
 
 
 def question(
@@ -303,8 +325,7 @@ def question(
     nothing = "(the graph holds nothing of what is altered: context and callers know none of it, search reads every file)"
     if first.failed:
         nothing = "(this part could not be made: ask context, callers and search for what the change alters)"
-    asked = "\n\n".join([*before, f"## What it alters and adds, by the graph\n{first.text or nothing}"]) + "\n"
-    return Asked(on_one_line(ctx, asked), first, limits)
+    return _asked(ctx, [*before, f"## What it alters and adds, by the graph\n{first.text or nothing}"], first, limits, QUESTION)
 
 
 def _without_tests(change: str) -> tuple[str, str]:
@@ -341,8 +362,7 @@ def once_more(report: Report, change: str, leads: Sequence[Lead], issues: Sequen
     fence = fence_for(text)
     before += [f"## What the pull request changes there\n{fence}diff\n{text}\n{fence}"]
     first = start_text.once_more(ctx, leads, max(limits.opens - estimate_tokens("".join(before)), left // 2))
-    asked = "\n\n".join([*before, f"## The code of these places, as it is now\n{first.text}"]) + "\n"
-    return Asked(on_one_line(ctx, asked), first, limits)
+    return _asked(ctx, [*before, f"## The code of these places, as it is now\n{first.text}"], first, limits, ONCE_MORE)
 
 
 def _lead(issue: Issue) -> Lead:
@@ -372,10 +392,16 @@ def _listed(ctx: Context, leads: Sequence[Lead]) -> str:
     return "## LEADS\n" + ("\n".join(rows) or "(none)")
 
 
-def _instructions(text: str, limits: Limits) -> str:
+def _instructions(text: str, limits: Limits, *, plain: bool = True) -> str:
+    """*plain*: without how lines come."""
     parts = {
         "asks": _LEADS,
-        "tools": _TOOLS.format(most=graph_tools.MOST_AT_ONCE, reads=int(limits.reads * (1 - FOR_WRITING)), turns=limits.turns),
+        "tools": _TOOLS.format(
+            most=graph_tools.MOST_AT_ONCE,
+            lines="" if plain else _LINES.format(place_lines=graph_tools.MAX_PLACE_LINES, whole=MOST_OF_AN_ANSWER),
+            reads=int(limits.reads * (1 - FOR_WRITING)),
+            turns=limits.turns,
+        ),
         "leads": _LEADS_FORM.format(),
         "form": _FORM.format(
             how=cited.HOW.format(source="the code that you were shown"), severity_key=severity.KEY, severity_ask=severity.ask()
@@ -905,7 +931,7 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
     the answer as it came; and why it ended, where that was no answer."""
     begun, limits = time.perf_counter(), asked.limits
     reads = int(limits.reads * (1 - FOR_WRITING))
-    clock, keep = Clock(seconds, limits.turns, reads, estimate_tokens(asked.text), AGAIN), partial(_keep, out)
+    clock, keep = Clock(seconds, limits.turns, reads, asked.counts, AGAIN), partial(_keep, out)
 
     with GraphTools(report, repo, OFFERED, clock) as tools:
         draw = tools.next_draw()
@@ -941,12 +967,8 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
             calls = list(tools.asked.get(draw, []))
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
-    late = sum(not call["in_time"] for call in questions)
     left = "it was ended before it had written its answer, and these it had by then" if ended else CUT if is_cut else ""
-    gone = " and ".join(dict.fromkeys(call["used_up"] for call in questions if not call["in_time"]))
-    left = left or (
-        f"{gone} {'was' if gone == ROOM else 'were'} used up, with {late} question{'s' if late > 1 else ''} still open" if late else ""
-    )
+    left = left or _late_questions(questions)
     looked, open_ = _open(report, asked, tools.answers.get(draw, []), tools.left_out.get(draw, set()), questions)
     return Flows(
         issues,
@@ -963,6 +985,15 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
 
 
 CUT = "its answer is cut off or broken, and what is finished of it is here"
+
+
+def _late_questions(calls: Iterable[dict[str, Any]]) -> str:
+    late = [call["used_up"] for call in calls if not call["in_time"]]
+    if not late:
+        return ""
+    gone = " and ".join(dict.fromkeys(late))
+    count = len(late)
+    return f"{gone} {'was' if gone == ROOM else 'were'} used up, with {count} question{'s' if count > 1 else ''} still open"
 
 
 def _finished(answer: str) -> tuple[str, bool]:
@@ -985,12 +1016,15 @@ def _opened(report: Report, calls: Iterable[dict[str, Any]]) -> list[tuple[str, 
     ctx, out = report.context, dict[str, tuple[str, str, int, int]]()
     assert ctx is not None
     for call in calls:
-        said = call["args"].get("symbol") if call["tool"] == "context" and call["in_time"] else None
+        not_shown = set(call.get("not_shown", ()))
+        said = call["args"].get("symbol") if call["tool"] == "context" and (call["in_time"] or not_shown) else None
         for name in dict.fromkeys(said if isinstance(said, list) else [said] if said else []):
-            place = re.fullmatch(r"(.+?):(\d+)(?:-(\d+))?", str(name).strip())
+            if name in not_shown:
+                continue
+            place = named_place(ctx.hix, str(name))
             sid = None if place else graph_tools.resolve(ctx.hix, str(name).strip())[0]
-            if place and (path := ctx.hix.names.file(place[1])):
-                first, last = int(place[2]), int(place[3] or place[2])
+            if place and (given := lines_given(ctx.hix, *place)):
+                path, (first, last) = place[0], given
             elif sid is not None and ctx.hix.nodes[sid].start_line:
                 path, (first, last) = ctx.hix.nodes[sid].file_path, span(ctx.hix.nodes[sid])
             else:

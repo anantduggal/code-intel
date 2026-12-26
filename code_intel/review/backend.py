@@ -603,6 +603,10 @@ CODEX_REVIEW_CONFIG: dict[str, object] = {
     "web_search": "disabled",
     "skills": {"include_instructions": False, "bundled": {"enabled": False}},
 }
+#: How many tokens of one answer of a tool codex hands to the model. Of more than 10,000 it cuts the middle out by itself: of 1,600 lines that code-intel gave, 585
+#: arrived. Where all the tools are ours, they say how much comes. A script of the model that asks for several has the same limit once more, and only the model can
+#: raise that one: the question says how (:mod:`code_intel.review.flows`).
+MOST_OF_AN_ANSWER = 100_000
 #: What codex keeps a login in, the locks that keep two calls from writing it at once, and the file of variables it reads
 #: at its start, where the key of the user's own service can stand.
 CODEX_LOGIN = ("auth.json", "auth.json.lock", "auth.lock", ".env")
@@ -694,6 +698,8 @@ def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None) -> I
     off = (*CODEX_REVIEW_OFF, *(() if shell else CODEX_HANDS))
     service = _codex_service()
     config = CODEX_REVIEW_CONFIG | {"features": dict.fromkeys(off, False)} | service
+    if not shell:
+        config["tool_output_token_limit"] = MOST_OF_AN_ANSWER
     if head is not None:
         config["mcp_servers"] = {folder_tools.SERVER: folder_tools.server(head)}
     provider = _chosen_provider(service)  # it can name variables that hold a key or a header
