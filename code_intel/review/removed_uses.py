@@ -43,7 +43,7 @@ from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import FUNCTIONS, Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
-from code_intel.review.sources import WORKTREE, WorkingFiles, as_lines, read_blob, read_listed
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_names import DEFAULT, TsFiles, either
 from code_intel.review.word_search import lines_naming
 from pipeline.import_resolver import ModuleFiles
@@ -65,7 +65,7 @@ _IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_ge
 
 
 #: The languages in which a judge of their own says what a definition took with it, by the ending of its file.
-_JUDGES: dict[str, Callable[[SideFiles, SideFiles], Judge]] = {".go": GoJudge}
+_JUDGES: dict[str, Callable[[SideFiles | Snapshot, SideFiles | Snapshot], Judge]] = {".go": GoJudge}
 
 
 _FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
@@ -73,6 +73,10 @@ _FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
 _BRINGS = re.compile(r"""(?:\bfrom|\bimport|\brequire)\b.*['"]""")
 #: A line of a longer import or export: ``rate,``, ``LIMIT as MOST, Base)``.
 _ONLY_NAMES = re.compile(r"(?!\s*import\b)[\s\w,(){}]*(?:[#\\].*)?")
+
+
+#: In the metadata of a name that a file gave and gives no more: the file defined it.
+_DEFINED = "defined_there"
 
 
 class Verdict(StrEnum):
@@ -260,7 +264,10 @@ class _InMemory:
         return {self.base.file_of(e.source_id) for e in links if e.type == EdgeType.IMPORTS}
 
     def judge(self, ending: str) -> Judge | None:
-        """A review asks the judge of a language itself, with its graph (:func:`~code_intel.review.go_uses.lost_to`)."""
+        """For the constants and variables that are gone. Of all else a review asks the judge of a language itself, with its graph
+        (:func:`~code_intel.review.go_uses.lost_to`)."""
+        made = _JUDGES.get(ending)
+        return made(self.base.snap, self.head.snap) if made is not None else None
 
 
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
@@ -319,13 +326,14 @@ def _function_at(at: Place, depth: int) -> str:
 
 
 def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
-    """The names that a changed file only passed on (an import of Python, a re-export) and gives no more, each like a definition that was
-    removed there, with who still takes it from there. The graph has no node for such a name, so nothing else says that it went. One that
-    a *removed* definition of its language had is told with that one (:meth:`_Head._was`)."""
+    """The names that a changed file gave and gives no more, but for the functions and classes that are *removed*, each like a definition that
+    was removed there, with who still takes it from there: what it only passed on (an import of Python, a re-export), and in a language with a
+    judge its constants and variables. A name that was passed on and that a *removed* definition of its language had is told with that one
+    (:meth:`_Head._was`)."""
     told = {(n.name, ending) for n in removed if class_id_of(n) is None for ending in code_that_can_use(as_written(n))}
-    paths = sorted(f.old_path for f in head.diff.files if f.old_path and _may_lose_an_import(f))
+    paths = sorted(f.old_path for f in head.diff.files if f.old_path and (_may_lose_an_import(f) or asks_who_uses(f.old_path)))
     defaults = {n.file_path for n in removed if head.was_the_default(n)}  # told with that definition
-    gone = [n for path in paths for n in head.passed_on(path) if (n.name, suffix(as_written(n))) not in told]
+    gone = [n for path in paths for n in head.passed_on(path) if was_defined_there(n) or (n.name, suffix(as_written(n))) not in told]
     gone = [n for n in gone if n.name != DEFAULT or n.file_path not in defaults]
     hits = head.lines_with(
         {n.name for n in gone if n.name != DEFAULT}.union(*(_written_as(n.file_path) for n in gone if n.file_path.endswith(".py")))
@@ -334,6 +342,16 @@ def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
     found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(there[n.id], n, head.text)))) for n in gone]
     left = [(n, [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)]) for n, uses in found]
     return [(n, uses) for n, uses in left if uses]
+
+
+def was_defined_there(gone: Node) -> bool:
+    """One of :func:`passed_on` that its file defined itself, a constant say, and did not only pass on."""
+    return bool((gone.metadata or {}).get(_DEFINED))
+
+
+def asks_who_uses(path: str) -> bool:
+    """Whether :func:`passed_on` looks for who uses a constant or a variable that this file has no more."""
+    return suffix(path) in _JUDGES
 
 
 def _may_lose_an_import(file: FileDiff) -> bool:
@@ -669,11 +687,13 @@ class _Head:
 
     def judge(self, gone: Node) -> Judge | None:
         """Who settles the uses of a definition, where its language has a judge that can."""
-        ending = suffix(as_written(gone))
+        judge = self._judge_of(suffix(as_written(gone)))
+        return judge if judge is not None and judge.settles(gone) else None
+
+    def _judge_of(self, ending: str) -> Judge | None:
         if ending not in self._judges:
             self._judges[ending] = self.side.judge(ending)
-        judge = self._judges[ending]
-        return judge if judge is not None and judge.settles(gone) else None
+        return self._judges[ending]
 
     def lines_with(self, names: set[str]) -> dict[str, dict[str, dict[int, str]]]:
         """Those of the side; each name is searched for once."""
@@ -842,7 +862,10 @@ class _Head:
         return suffix(path if suffix(path) else as_text_says(path, self.side.before(path) or "")) in self.ts.extensions
 
     def passed_on(self, path: str) -> Iterator[Node]:
-        """The names that the file with this old path gave without defining them, and does not give now."""
+        """The names that the file with this old path gave without a definition that is asked for by itself, and does not give now."""
+        if asks_who_uses(path) and (judge := self._judge_of(suffix(path))) is not None:
+            yield from (replace(n, metadata={_DEFINED: True}) for n in judge.values_gone(path, self.moved.get(path, path)))
+            return
         if self._was_typescript(path):
             before, language = self.side.before(path), {} if suffix(path) else {LANGUAGE: "typescript"}
             for name, line in self.ts.exported_no_more(self.moved.get(path, path), path, before or ""):

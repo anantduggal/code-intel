@@ -44,7 +44,7 @@ from code_intel.review.signatures import (
 )
 from code_intel.review.snapshot import Snapshot
 from code_intel.review.written import ONLY_BEHIND, Does, _grammar, declared, does, language_of
-from pipeline.languages.of_file import as_text_says, as_written, is_python
+from pipeline.languages.of_file import as_text_says, as_written, is_python, suffix
 from pipeline.source import parse_python, python_literal
 from pipeline.ts_fields import _of_a_body
 
@@ -1331,9 +1331,11 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             continue  # told with the definition that was it
         at = {(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN and (gone.name, u.path, u.line) not in told}
         at = sorted(at - lines if _is_a_default(gone) else at)
-        sites = [_broken_use(ctx, gone, path, line) for path, line in at] + (_handed_on(ctx, gone, uses) if _is_a_default(gone) else [])
+        builds = {(u.path, u.line): u.where for u in uses}
+        sites = [_broken_use(ctx, gone, path, line, builds[path, line]) for path, line in at] + (_handed_on(ctx, gone, uses) if _is_a_default(gone) else [])
         if sites:
-            findings.append(_passed_on_no_more(ctx, gone, sites))
+            left = {builds[path, line] for path, line in at} or {""}
+            findings.append(_passed_on_no_more(ctx, gone, sites, left.pop() if len(left) == 1 else " in some builds"))
     return findings
 
 
@@ -1349,7 +1351,14 @@ def _is_a_default(gone: Node) -> bool:
     return bool((gone.metadata or {}).get("default_export"))
 
 
-def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Finding:
+def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence], where: str = "") -> Finding:
+    """*where*: the builds that lose it, in words; "" for all."""
+    from code_intel.review.removed_uses import was_defined_there  # here: that module reads this one
+
+    was, advice = "there by an import", f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}."
+    if was_defined_there(gone):
+        was, advice = "defined there", f"Update the remaining references, or keep `{gone.name}` in {gone.file_path} until they move."
+    fails = "They do not compile any more." if suffix(gone.file_path) == ".go" else "They will fail at import or call time."
     outside, default = sum(not ctx.changed_file(s.path) for s in sites), _is_a_default(gone)
     in_vain = default and ctx.names.ts.gives_a_default(ctx.names.moved.get(gone.file_path, gone.file_path))
     now, still = ("gives nothing that can be called as its default", "call it") if in_vain else ("has no default export any more", "still use it")
@@ -1361,28 +1370,28 @@ def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Findi
         confidence=0.95 if sure else 0.55,
         title=f"{gone.file_path} {now} but {len(sites)} reference(s) {still}"
         if default
-        else f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
+        else f"{gone.file_path} does not give `{gone.name}` any more{where} but {len(sites)} reference(s) still take it from there",
         message=(
-            (f"{len(sites)} site(s) {'can still take' if not sure else 'call' if in_vain else 'still import or use'} its default" if default else f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it")
+            (f"{len(sites)} site(s) {'can still take' if not sure else 'call' if in_vain else 'still import or use'} its default" if default else f"`{gone.name}` was {was}. {len(sites)} site(s) still use it")
             + (f", {outside} of them in files this change does not touch" if outside else "")
-            + (". They will fail at import or call time." if sure else ": they hand the whole module on, and what takes it finds no default there.")
+            + (f". {fails}" if sure else ": they hand the whole module on, and what takes it finds no default there.")
         ),
         path=gone.file_path,
         line=gone.start_line,
         side="LEFT",
-        symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
+        symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}" if default else gone.id,
         evidence=sites[:20],
         facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
         suggestion=f"{'Call it another way' if in_vain else 'Import it by its name'}, or keep the function as the `export default` of {gone.file_path}."
         if default
-        else f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
+        else advice,
     )
 
 
-def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:
+def _broken_use(ctx: Context, bn: Node, path: str, line: int, where: str = "") -> Evidence:
     text = ctx.head.line(path, line).strip()
     imported = _FROM_IMPORT.match(text)
-    note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
+    note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`{where}"
     if _is_a_default(bn):
         note = f"still uses the default of {bn.file_path}"
     return Evidence(path, line, note, text[:160], "RIGHT", f"`{bn.name}` leads to no definition there", ctx.in_diff(path, line))
