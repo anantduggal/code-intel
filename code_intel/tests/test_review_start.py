@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -544,6 +545,28 @@ def test_every_line_that_does_not_fit_any_more_is_told_with_what_is_wrong(git_re
     }.items():
         said = re.findall(r"([\w/]+\.py):(\d+(?:, \d+)*)", " ".join(row for row in rows if f"`{word}`" in row))
         assert set(at) <= {f"{path}:{line}" for path, lines in said for line in lines.split(", ")}, (word, rows)
+
+
+def test_a_line_that_a_check_is_sure_of_stands_in_no_other_lead(git_repo):
+    """A constant of Go that goes: its check is certain, and the search for the word finds the same lines, in a test, too. The model gets each of
+    them, more than a finding shows without it."""
+    repo = git_repo("shop")
+    core = "package shop\n\nconst Limit = 5\n\nvar other = 6\n"
+    for path, text in {
+        "go.mod": "module example.com/shop\n\ngo 1.24\n",
+        "core.go": core,
+        "pay.go": "package shop\n\nfunc pay() (sum int) {\n" + "\tsum += Limit\n" * 25 + "\treturn\n}\n",
+        "pay_test.go": 'package shop\n\nimport "testing"\n\nfunc TestPay(t *testing.T) {\n\tif pay() != Limit+1 {\n\t\tt.Fail()\n\t}\n}\n',
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("core.go", core.replace("const Limit = 5\n\n", ""))
+    repo.commit("after")
+    rows = _listed(repo)
+    said = Counter(
+        f"{path}:{line}" for path, lines in re.findall(r"(\w+\.go):(\d+(?:, \d+)*)", "\n".join(rows)) for line in lines.split(", ")
+    )
+    assert said == Counter([*(f"pay.go:{n}" for n in range(4, 29)), "pay_test.go:6"]) and "does not give `Limit`" in rows[0], rows
 
 
 def test_a_name_that_all_the_project_uses_is_told_in_part_and_counted(git_repo):

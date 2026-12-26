@@ -177,8 +177,10 @@ The head commit's graph has no node for a deleted function, so its callers canno
 changed files as they were to know what is gone, and reads each file that still has the name. In Python the scopes, the
 imports and the class of the object say whether the name means the deleted definition; in TypeScript and JavaScript the
 imports do. The answer is one of three: it breaks, another definition answers now, or the code does not settle it (an
-object of unknown class, a guarded import, a string, `getattr` with the name). In other languages a use is found by name
-alone and is always the third. A name put together at run time is not found.
+object of unknown class, a guarded import, a string, `getattr` with the name). In Go a function, a type, a constant or a variable of a package is
+settled by the package, its builds and the scopes: with `Limit` renamed in `money/money.go`, `money.Limit` breaks, and a `Limit` of the function's own
+does not. In other languages, and for a method of Go, a use is found by name alone and is always the third. A name put together at run time is not
+found.
 
 A name that a file had only by an import goes the same way. With `from shop.tax import rate` taken out of `shop/api.py`, or moved into a function, `rate` is
 still defined, and `api.rate()` in another file fails. So the names that a changed Python, TypeScript or JavaScript file passed on are compared, too, and those that
