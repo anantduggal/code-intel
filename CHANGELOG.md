@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: a call on a value out of a list has its link, also where a name stands in the brackets.** `grid[p.x][p.y].Draw()` and `handlers[n](c).Close()` had none, nor had what is handed to
+  such a function: the grammar takes the brackets for type arguments, as in `Box[T]`, and the type of the value was lost with all that stands behind it.
 - **A changed type of a Python parameter is told to who gives it.** `NoSuchOption(name, possibilities=None)` that takes an `Iterable[str]` where it
   took a `Sequence[str]` told every caller "its type of a parameter changed", also `NoSuchOption(name)`. Now a call is told that gives the parameter,
   by its place or by its name, or may with `*args` or `**more`; and every call, as before, where the default or the body is another one, too, since one
