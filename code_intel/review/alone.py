@@ -8,7 +8,7 @@ in parts, side by side (:mod:`code_intel.review.shares`)."""
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from itertools import groupby, zip_longest
 from pathlib import Path
@@ -58,10 +58,10 @@ class Questions:
     in_one: list[str] = field(default_factory=list)  # what would be asked if nobody shared the files out
 
 
-def questions(repo: Path, report: Report, change: str, says: str, model: str) -> Questions:
+def questions(repo: Path, report: Report, change: str, says: str, model: str, unread: Collection[str] = ()) -> Questions:
     """*change*: the text of the diff. *says*: what its author writes about it. The changed files stand below the diff, the shortest first, as many as
     there is room for. Where they are more than one reader goes through well, each part has the text of its own files, and the diff of all of them where that is not
-    long; CODEX_MODEL gets one question."""
+    long; CODEX_MODEL gets one question. *unread*: the files of the change that are not in its text, for it is too large: each question names them."""
     whole, lines_of = split(repo, report.head_sha, change, room(model)), cited.sides(report, repo)
     out = Questions([], Whole(unread=whole.unread))
     texts = max(len(whole.parts), 1)  # a change that no question holds is several already: they share the number of parts and the room
@@ -79,7 +79,8 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str) ->
             if len(code) <= left:
                 left -= len(code)
                 shown[path] = code
-        out.in_one.append("\n".join(said) + _whole(shown))
+        missing = _not_here(unread)
+        out.in_one.append("\n".join(said) + _whole(shown) + missing)
         shared = Shared([], [])
         # CODEX_MODEL is four times as dear, and nobody has measured it in parts
         if model != CODEX_MODEL and texts <= MOST_PARTS // 2 and sum(map(len, files.values())) > ROOM:
@@ -109,9 +110,16 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str) ->
                 _what_else(shared, n, paths, is_for_all),
                 _yours(part, len(parts), is_for_all),
             ]
-            text = "\n".join(said) + code + "".join(f"\n{one}\n" for one in around if one)
+            text = "\n".join(said) + code + missing + "".join(f"\n{one}\n" for one in around if one)
             _add(out, text, own, list(changed), others)
     return out
+
+
+def _not_here(unread: Collection[str]) -> str:
+    """What a reader is told of the changed files that stand in no question: one took such a file for missing."""
+    if not unread:
+        return ""
+    return f"\n## Changed files that are not here\nThe change alters these as well, and nobody reads them in this step: {', '.join(unread)}. They are there: say of none of them that it is missing, or what it lacks.\n"
 
 
 def _add(out: Questions, text: str, diff: str, paths: list[str], others: str) -> None:

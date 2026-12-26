@@ -42,8 +42,8 @@ def _functions(many: int, body: int = 1) -> list[str]:
 
 
 @pytest.mark.parametrize("graph", [True, False], ids=["with the graph", "without"])
-@pytest.mark.parametrize(("functions", "is_read"), [(300, True), (400, True), (401, False), (600, False)])
-def test_a_review_reads_two_thousand_changed_lines_and_names_what_it_does_not_read(read, functions, is_read, graph):
+@pytest.mark.parametrize(("functions", "is_read"), [(300, True), (600, True), (601, False), (900, False)])
+def test_a_review_reads_three_thousand_changed_lines_and_names_what_it_does_not_read(read, functions, is_read, graph):
     files = {f"m{k}.py": "".join(_functions(functions)[k::4]) for k in range(4)}
     used = {"use.py": "from m2 import f2\n\n\ndef use():\n    return f2(1)\n"}
     found, change = read({"readme.md": "x\n"} | used, files, graph=graph)
@@ -84,21 +84,27 @@ def test_what_nobody_wrote_does_not_count_and_an_ordinary_change_is_read_as_it_i
 
 def test_packed_code_is_no_way_around_the_bound(read):
     """A line can hold what thousands of others do: the text is counted, too."""
-    files = {f"p{n}.py": "x = [" + "1, " * 60_000 + "]\n" for n in range(4)} | {"a.py": "def a():\n    return 1\n"}
+    files = {f"p{n}.py": "x = [" + "1, " * 60_000 + "]\n" for n in range(5)} | {"a.py": "def a():\n    return 1\n"}
     found, _ = read({"b.py": "y = 1\n"}, files)
-    assert found.lines == 6 and len(found.unread) == 3 and len(found.text) <= 4 * MOST_TOKENS and "def a():" in found.text
+    assert found.lines == 7 and len(found.unread) == 3 and len(found.text) <= 4 * MOST_TOKENS and "def a():" in found.text
 
 
 @pytest.mark.parametrize("path", ["schema.sql", "conf.lua", "readme.md"])
 def test_a_line_that_looks_like_the_head_of_a_file_counts(read, path):
     """``-- a comment`` that goes stands as ``--- a comment`` in the diff, and ``++ x`` that comes as ``+++ x``."""
-    old, new = "".join(f"-- comment {n}\n" for n in range(1_500)), "".join(f"++ x{n}\n" for n in range(1_500))
+    old, new = "".join(f"-- comment {n}\n" for n in range(2_000)), "".join(f"++ x{n}\n" for n in range(2_000))
     found, change = read({path: old}, {path: new})
-    assert found.lines == 3_000 and is_too_large(change, {}, MOST_LINES) and list(found.unread) == [path]
+    assert found.lines == 4_000 and is_too_large(change, {}, MOST_LINES) and list(found.unread) == [path]
+
+
+def test_a_change_of_some_2500_lines_is_read_whole(read):
+    """Nine changed files of such a one were read by nobody, one of them with a fault, and a reader said of another that it is missing."""
+    found, change = read({"a.py": "x = 1\n"}, {f"m{n:03}.py": "".join(_functions(4)) for n in range(130)})
+    assert found.lines == 2_600 and found.unread == {} and found.text == change
 
 
 def test_every_file_that_was_not_read_is_named(read):
-    found, _ = read({"a.py": "x = 1\n"}, {f"m{n:03}.py": "".join(_functions(4)) for n in range(180)})
+    found, _ = read({"a.py": "x = 1\n"}, {f"m{n:03}.py": "".join(_functions(4)) for n in range(300)})
     assert len(found.unread) > 60 and found.said()[0].endswith(f" and {len(found.unread) - 60} more, which the JSON names")
 
 
@@ -134,6 +140,9 @@ def test_both_readers_get_what_is_read_and_the_review_says_first_that_it_is_not_
     said = json.loads(capsys.readouterr().out)
     [first] = said["first"]
     assert first.startswith("180 changed lines, more than one review can judge well: split it.") and said["open"][0] == first
+    names = ", ".join(said["unread"])
+    assert f"nobody reads them in this step: {names}. They are there" in asked[0]
+    assert not graph or f"files of the change stand in no question, context(file) shows what is in them: {names}\n" in asked[1]
     assert len(asked) == (2 if graph else 1) and all("def m0_1(x):" in one or "def m1_1(x):" in one for one in asked)
     assert 60 < len(_rows(asked[0].partition("## The diff\n")[2].partition("\n## m")[0])) <= 100
 

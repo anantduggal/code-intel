@@ -303,9 +303,10 @@ def question(
     sure: Sequence[Issue] = (),
     tools: Collection[str] = (),
     readers: int = 1,
+    unread: Collection[str] = (),
 ) -> Asked:
     """What the reader with the graph is asked. *change*: the text of what is read of it. *points*: what the first reader found, or so many *readers*. *sure*: what
-    the graph itself is certain of, which the model checks. *tools*: the files that no person wrote."""
+    the graph itself is certain of, which the model checks. *tools*: the files that no person wrote. *unread*: those that stand in no question, for the change is too large."""
     ctx, limits, failed = report.context, limits or left_of([], []), list[str]()
     assert ctx is not None
     leads = [_lead(one) for one in sure[:MOST_LEADS]]
@@ -325,6 +326,8 @@ def question(
     written, unwritten = _by_people(change, tools)
     code, tests = _without_tests(written)
     text = _fitting(code, max((left - LEAST) * 2 // 3, LEAST // 2))
+    if missing := [path for path in unread if not is_nobodys(path, tools)]:
+        text += f"\n... {len(missing)} files of the change stand in no question, context(file) shows what is in them: {', '.join(missing)}"
     fence = fence_for(text)
     before += [f"## The pull request{tests}{unwritten}\n{fence}diff\n{text}\n{fence}"]
     room = min(max(2 * LEAST, estimate_tokens(text)), max(opens - estimate_tokens("".join(before)), LEAST))
@@ -800,7 +803,7 @@ def in_one_text(
     report: Report, repo: Path, model: str, one: First, links: Front | None, sure: Sequence[Issue], seconds: float, out: Path | None
 ) -> Flows:
     """One reader gets all of it: the change, what the program noticed, and the code around, with the tools of the graph beside it."""
-    asked = question(report, one.read.text, one.issues, left_by(one), links, sure, one.read.tools, len(one.asked.texts))
+    asked = question(report, one.read.text, one.issues, left_by(one), links, sure, one.read.tools, len(one.asked.texts), one.read.unread)
     second, failed = look(report, repo, asked, model, seconds=seconds, out=out), list[str]()
     said, ours = _answer_object(second.answer), len(asked.first.leads)
     own = _own(second.opened, said.get("opened"))
@@ -1180,7 +1183,7 @@ def review(
     known: dict[str, Any] = {}
 
     def read_alone(read: Read) -> First:
-        asked, uses = alone.questions(repo, known["report"], read.text, says, model), list[Use]()
+        asked, uses = alone.questions(repo, known["report"], read.text, says, model, read.unread), list[Use]()
         until = time.monotonic() + SECONDS + WRITING
 
         def left() -> float:
@@ -1343,12 +1346,12 @@ def questions(
         read = read_of(
             change, _by_tools(repo, report, change), most_lines(repo), report.context, links.links if links is not None else None
         )
-        asked = alone.questions(repo, report, read.text, says, model)
+        asked = alone.questions(repo, report, read.text, says, model, read.unread)
         points = alone.issues([given], report, repo, model) if given is not None else []
         uses = [given.use] if given is not None else [Use(model)] * len(asked.texts)
         limits = left_by(First(read, asked, [], uses, points, [], []))
         sure = tried([], lambda: certain(report.context), [])
-        second = question(report, read.text, points, limits, links, sure, read.tools, len(asked.texts))
+        second = question(report, read.text, points, limits, links, sure, read.tools, len(asked.texts), read.unread)
         return [*(asked.texts if given is None else []), second.text]
 
 

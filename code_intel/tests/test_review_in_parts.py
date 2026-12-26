@@ -121,6 +121,15 @@ def test_of_a_long_diff_each_part_has_that_of_its_own_files_and_the_names_of_the
     assert "+two" in asked.in_one[0] and ONE_POINT not in asked.in_one[0]
 
 
+def test_each_part_is_told_which_changed_files_nobody_reads_and_that_they_are_there(shop, monkeypatch):
+    monkeypatch.setattr(alone, "ROOM", 1_400)
+    _asked_all, report, change = _asked(shop)
+    told = "nobody reads them in this step: docs/a.rst, b.py. They are there: say of none of them that it is missing"
+    asked = alone.questions(shop.path, report, change, "", "gpt-6.2-sol", ["docs/a.rst", "b.py"])
+    assert len(asked.texts) == 2 and all(told in text for text in [*asked.texts, *asked.in_one])
+    assert not any("nobody reads them" in text for text in alone.questions(shop.path, report, change, "", "gpt-6.2-sol").texts)
+
+
 def test_the_dearer_model_gets_a_large_change_in_one_question_as_before(shop, monkeypatch):
     small, _report, _change = _asked(shop, CODEX_MODEL)
     monkeypatch.setattr(alone, "ROOM", 1_400)

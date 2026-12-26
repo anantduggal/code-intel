@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from code_intel.review.ways.links import Around, Thing
 
 #: Changed lines that one review reads. A project that wants another number says it in ``.code-intel.toml``: ``[review] most_lines``.
-MOST_LINES = 2_000
+MOST_LINES = 3_000
 MOST_TOKENS = 40 * MOST_LINES  # of their text: a line of code has about ten, and one of a table or of packed code thousands
 _SMALL = 300  # characters: a file is not cut into smaller pieces
 

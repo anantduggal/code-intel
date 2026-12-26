@@ -7,7 +7,7 @@ Changed
   belong together. The first step does not wait for the graph and stands without it, also
   where the graph takes longer than 120 seconds. Both sides of the change are built as graphs and kept in `.code-intel`; `--quick` builds none.
   What was wrong before your change stands apart. What you did on purpose is left out where the pull request says so itself, in its text, a comment or
-  the docs, but no issue of the grade high, no security hole, no secret that gets out and no lost data; with `--fail-on` it still counts. At most 2,000
+  the docs, but no issue of the grade high, no security hole, no secret that gets out and no lost data; with `--fail-on` it still counts. At most 3,000
   changed lines are read (`[review] most_lines` in `.code-intel.toml`), and what was not read is named. `gpt-6.2-sol` is asked, or `gpt-6.3-astra`
   where codex does not list that model for your account. When your change writes again what the project has already, `review` suggests sharing it: that is
   no issue, and no gate counts it. And `review` and `pr` call it an error again when a class loses a method and the object is surely of that class

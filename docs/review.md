@@ -271,8 +271,8 @@ issues only.
   looked at and which were not (`stats.with_graph`). What both steps may read is limited together: the more the first one took, the less is left for
   the second. After a quarter of an hour each of them ends.
 
-  A review with the graph reads at most 2,000 changed lines. Above that it says so first, asks you to split the change, reads the lines that most other code depends on,
-  names every file that it did not read, and calls itself `incomplete`. It ends with exit 0 as any other; with `--fail-on` it ends with 1 for what it
+  A review with the graph reads at most 3,000 changed lines. Above that it says so first, asks you to split the change, reads the lines that most other code depends on,
+  names every file that it did not read, to you and to the model in each question, and calls itself `incomplete`. It ends with exit 0 as any other; with `--fail-on` it ends with 1 for what it
   found, else with 2, for that gate does not open for what nobody read. Lock files, what your project marks as generated, and files that only
   moved or have another layout do not count. `[review] most_lines` in `.code-intel.toml` sets another number.
 
@@ -310,7 +310,7 @@ issues only.
 - A long change is read whole. What a model holds decides how much of a change one question carries (about 200,000 characters
   for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, four at a time, and a
   line on stderr says how many: each part is a call of its own, with its own price; `--max-issues` counts for each, but for the review with the graph,
-  where it counts for all together. That one reads 2,000 changed lines at most, as above. Each part
+  where it counts for all together. That one reads 3,000 changed lines at most, as above. Each part
   is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
   `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Any other file is
   read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. Of a single line
