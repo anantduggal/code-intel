@@ -245,11 +245,11 @@ def _build(db: str, repo: str, target: _Target, depth: int, checks: bool) -> tup
         click.echo(f"Error: {exc}\n(fetch both commits: actions/checkout with fetch-depth: 0)", err=True)
         sys.exit(1)
     if checks:
-        _attach_checks(report, repo, target)
+        _attach_checks(report, db, repo, target)
     return report, round((time.perf_counter() - t0) * 1000)
 
 
-def _attach_checks(report: dict[str, Any], repo: str, target: _Target) -> None:
+def _attach_checks(report: dict[str, Any], db: str, repo: str, target: _Target) -> None:
     """The graph checks, told what the pull request says it does: its description, else its commit messages."""
     from code_intel.review.describe import from_commits, from_event
     from code_intel.review.findings import attach
@@ -257,7 +257,7 @@ def _attach_checks(report: dict[str, Any], repo: str, target: _Target) -> None:
     text = from_event(target.event_file) if target.event_file else ""
     source = "pull request" if text else "commit messages"
     text = text or from_commits(repo, _git(repo, "merge-base", target.base, target.head) or target.base, target.head)
-    attach(report, repo, target.spec, description=text, description_source=source)
+    attach(report, repo, target.spec, description=text, description_source=source, db=db)
 
 
 def _comment(
@@ -463,7 +463,7 @@ def prepush(
         sys.exit(1)
     report["spec"] = f"{base}...HEAD" + (" + working tree" if uncommitted else "")
     if checks:
-        _attach_local_checks(report, repo, spec, merge_base, uncommitted, description)
+        _attach_local_checks(report, db, repo, spec, merge_base, uncommitted, description)
     _print_local(report, db, repo, limit, as_json, as_markdown, checks)
     failed = failures(report, fail_on)
     if failed:
@@ -471,7 +471,9 @@ def prepush(
         sys.exit(1)
 
 
-def _attach_local_checks(report: dict[str, Any], repo: str, spec: str, merge_base: str, uncommitted: bool, description: str | None) -> None:
+def _attach_local_checks(
+    report: dict[str, Any], db: str, repo: str, spec: str, merge_base: str, uncommitted: bool, description: str | None
+) -> None:
     """The graph checks over the same range as the report. The description to check: --description, else (committed
     range only) the commit messages. Uncommitted work has no description yet, and checking it against old commit
     messages would flag every new edit."""
@@ -483,7 +485,7 @@ def _attach_local_checks(report: dict[str, Any], repo: str, spec: str, merge_bas
         text, source = click.open_file(description).read(), description
     elif not uncommitted:
         text, source = from_commits(repo, merge_base, "HEAD"), "commit messages"
-    attach(report, repo, spec, description=text, description_source=source)
+    attach(report, repo, spec, description=text, description_source=source, db=db)
 
 
 def _print_local(report: dict[str, Any], db: str, repo: str, limit: int, as_json: bool, as_markdown: bool, checks: bool) -> None:

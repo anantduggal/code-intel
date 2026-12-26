@@ -5,14 +5,14 @@ known which files differ from such a graph, whatever branch it was made on and w
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from sqlite3 import DatabaseError
 
 from code_intel.constants import EdgeType
 from code_intel.db import GraphStore, UnreadableDatabase
 from code_intel.freshness.made_here import MANIFEST, MadeHere
-from code_intel.freshness.revisions import DATABASE, RevisionStore
+from code_intel.freshness.revisions import DATABASE
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.link_order import in_order
 from pipeline import checker
@@ -25,14 +25,12 @@ from pipeline.ts_real_paths import ts_source
 Loaded = tuple[KnowledgeGraph, RepoReads]
 
 
-def kept_builds(
-    state_dir: Path, root: Path, files: list[str], made_here: MadeHere, refuse: Callable[[str], None]
+def usable(
+    builds: Iterable[Path], root: Path, files: list[str], made_here: MadeHere, refuse: Callable[[str], None]
 ) -> Iterator[tuple[str, set[str], Callable[[], Loaded | None]]]:
-    """For each graph kept in *state_dir* that was made here, and as a review makes one: its name, which *files* of the commit under *root* differ
-    from what it read, those that are gone included, and what reads it; None where it went meanwhile. ``refuse`` hears of the others that
-    were not made here."""
-    if not state_dir.is_dir():
-        return
+    """For each graph in the folders of these *builds* that was made here, and as a review makes one: its name, which *files* of the commit
+    under *root* differ from what it read, those that are gone included, and what reads it; None where it went meanwhile. ``refuse`` hears of
+    the others that were not made here."""
     from pipeline import GRAPH_FORMAT  # read at call time, as `inputs_digest` does
 
     scan = build_scan_context(root)
@@ -40,7 +38,7 @@ def kept_builds(
     plugins = load_plugins()
     off = disabled_languages(scan, {plugin.id for plugin in plugins})
     typescript = ts_source(root, None, plugins, off, scan)[0].real_paths
-    for path in RevisionStore(state_dir).reuse_order():
+    for path in builds:
         if not made_here.holds_file(path / MANIFEST):
             refuse(path.name)
             continue
