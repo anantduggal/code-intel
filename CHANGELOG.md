@@ -506,6 +506,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review can look up the places of a name that the change deletes.** Where a deleted function or constant is still used in more than 150 lines, the
+  model is told the first 150 and where to ask for the rest. It asked, and got the first 60 lines that have the word in them, for no graph has a link to
+  what is gone. Now it gets the places that the review itself had found, as many as one answer holds and the others counted by file, then the other lines
+  that have the name, and where something else of that name is still there.
 - **Pull request and prepush JSON distinguish failed checks from an empty result.** When the checks fail, `checks.error`
   explains why and `findings` is absent. A script that indexes `report["findings"]` directly gets a `KeyError` in this case.
 - **A TypeScript project is built whose request options hold an imported value of type `any`, `unknown`, `object` or of a package's type.** The build
