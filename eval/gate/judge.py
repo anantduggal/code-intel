@@ -35,7 +35,7 @@ A_QUESTION, THE_MIDDLE, SOME, MANY = 3.0, 1.15, 0.3, 10
 LARGER, MIB = 1.25, 100
 #: From here on a link is shown as certain (code_intel.graph.CONFIDENT)
 CERTAIN = 0.8
-#: An answer that names more than so many times as many symbols, and so many more: nobody reads it, whatever each of them is
+#: An answer that names more than so many times as many symbols, and so many more: it can be right, and somebody has to have read it
 WIDER, SYMBOLS = 2, 20
 #: As much of a line as is kept
 A_TEXT = 140
@@ -56,6 +56,8 @@ QUESTIONS = "impact and callers"
 NEITHER = "commands that fail on both sides, and so say nothing", "questions that crash on both sides, and so say nothing"
 #: The answer says it in another place
 STILL = ", under another heading still"
+#: The lines of an answer that name what was asked for and lead nowhere, by their name
+LEFT = "lines_without_a_link"
 #: Of those, what has to agree with the rows beside it
 COUNTED = ("counts", "count", "summary", "symbol", "test_commands")
 #: What an answer for an agent names: a line of a file, and a name in the text
@@ -533,7 +535,10 @@ def answers(base: dict[str, Any], new: dict[str, Any], notes: Notes) -> Iterator
         its_name = asked.get("name", "") if isinstance(asked, dict) else ""
         for heading, what in sorted(old.named - young.named):
             under, _, of = heading.partition(", ")
-            is_linked = under == "lines_without_a_link" and has_its_link(what, of or its_name)
+            is_linked = under == LEFT and has_its_link(what, of or its_name)
+            if under == "one_of_several" and not any(left == f"{LEFT}, {of}" for left, _ in young.named):
+                let_go[name].add(f"`{of}`")  # it is the id to ask by about a line that has only the name, and there is none
+                continue
             if of in pushed_out or is_linked or what in let_go[name.removeprefix("mcp ")]:
                 notes.many["lines and symbols that an answer has no more, for a link or for a nearer name"] += 1
                 let_go[name].add(what)

@@ -215,7 +215,8 @@ def test_questions_that_nobody_could_ask_are_no_good_word() -> None:
     ("before", "after", "is_told"), [(6, 242, True), (20, 40, False), (20, 41, True), (3, 23, False), (3, 24, True), (0, 21, True)]
 )
 def test_an_answer_that_names_far_more_than_before_has_to_be_meant(before: int, after: int, is_told: bool) -> None:
-    """``status_code = property(_get)`` was linked at its class: impact of a constant of werkzeug named 242 symbols in place of 6, each as a gain."""
+    """``status_code = property(_get)`` was linked at its class: impact of a constant of werkzeug named 242 symbols in place of 6, each as a gain. They
+    may all be true: somebody has to read them."""
 
     def side_of(many: int) -> dict[str, Any]:
         side_of_it = copy.deepcopy(SIDE)
@@ -390,6 +391,29 @@ def test_a_line_that_has_its_link_now_needs_no_mention(target: str, leads_to: st
     new["graph"]["links"][f"CALLS\t{PAY}\t{target}"] = [0.9, [3], "x"]
     new["graph"]["links"][f"CALLS\ta.py:run:Function\t{target}"] = [0.9, [3], "x"]
     assert ("a.py:3" in {fault.thing for fault in judge.judged(base, new)[0]}) == is_lost
+
+
+@pytest.mark.parametrize(
+    ("case", "told"),
+    [("no line of the name is left", set()), ("one is", {THERE, "`total`"}), ("the symbol is no caller any more", {THERE})],
+)
+def test_the_id_of_a_name_goes_with_the_last_line_of_that_name(case: str, told: set[str]) -> None:
+    """``one_of_several`` says by which id to ask about a line that only has the name."""
+    base, new = copy.deepcopy(SIDE), copy.deepcopy(SIDE)
+    for side_of_it, has_id in ((base, True), (new, False)):
+        _whole(side_of_it).update(
+            lines_without_a_link={"total": [["a.py", 3, "total()"]]}, one_of_several={"total": THERE} if has_id else {}
+        )
+        text = side_of_it["answers"]["the whole project"][f"mcp callers {PRICE}"]
+        text["text"] += "\n- `total` is one of several" if has_id else ""
+        side_of_it["answers"]["the whole project"][f"mcp callers {PRICE}"] = {"text": text["text"].replace("- `total` (", "- (")}
+        side_of_it["graph"]["nodes"][THERE] = ["Method", 8, 9, "n", None]
+    if case == "the symbol is no caller any more":
+        _whole(base)["callers"].append({"id": THERE})
+    if case != "one is":
+        _whole(new)["lines_without_a_link"] = {}
+        new["graph"]["links"][f"CALLS\ta.py:run:Function\t{THERE}"] = [0.9, [3], "x"]
+    assert {fault.thing for fault in judge.judged(base, new)[0] if fault.what == "answer"} == told
 
 
 def test_a_change_names_what_it_means_and_never_an_error() -> None:
