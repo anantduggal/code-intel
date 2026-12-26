@@ -35,7 +35,7 @@ _KEY = re.compile(r"\s*[\"']?([A-Za-z_][\w.-]*)[\"']?\s*[:=]")
 _NAME = re.compile(r"[\w.-]+")
 _AT_ONCE = 200  # names in one search of git
 _NAMED = 3  # files that the question names
-_DEEPEST = 12  # names around a setting: an alias of YAML can lead back to itself
+_DEEPEST = 100  # mappings and lists in each other: what lies deeper is data, no settings
 
 _ARGUMENTS = frozenset({"argument_list", "arguments", "value_arguments"})
 _INDEXES = frozenset({"subscript", "subscript_expression", "index_expression", "array_access"})
@@ -142,26 +142,54 @@ def _ends_alike(one: Chain, other: Chain) -> bool:
 
 
 def _settings(lines: list[str], path: str) -> set[Chain] | None:
-    """Each setting of a file, by the names around it; None for a text that is no such file, as a template."""
+    """Each setting of a file, by the names around it; None for a text that is no such file, as a template, data, or several documents in one."""
     return _in_blocks(lines) if path.endswith(_IN_BLOCKS) else _in_sections(lines, dotted=path.endswith((".toml", ".properties")))
 
 
+@dataclass
+class _Open:
+    """A mapping or a list whose end has not come yet."""
+
+    around: Chain | None  # the names around what is in it; None where it is itself a key, ``? {a: 1} : 2``, and names nothing
+    is_mapping: bool
+    anchor: str | None = None  # ``&shared``
+    since: int = 0  # how many settings were written before it
+    key: Chain | None = None  # that of the value which comes next, with the names around it
+    has_key: bool = False  # whether a value comes next, and not a key
+
+
 def _in_blocks(lines: list[str]) -> set[Chain] | None:
+    """Event by event, as the file is written, for YAML's own tree of a file can lead back into itself and be deeper than its reader has room for. An alias,
+    ``*shared``, has what is written below its anchor so far, so one inside of it adds nothing. Aliases of aliases can stand for more settings than the file has
+    letters: then it is no file of settings."""
+    text = "\n".join(lines).replace("\t", "  ")
+    out, above, shared, documents = list[Chain](), [_Open(Chain(), is_mapping=False)], dict[str, list[Chain]](), 0
     try:
-        root = yaml.compose("\n".join(lines).replace("\t", "  "), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        for event in yaml.parse(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+            documents += isinstance(event, yaml.DocumentStartEvent)
+            if documents > 1 or len(above) > _DEEPEST or len(out) > len(text):
+                return None
+            if isinstance(event, yaml.CollectionEndEvent):
+                ended = above.pop()
+                if ended.anchor is not None and ended.around is not None:
+                    shared[ended.anchor] = list(dict.fromkeys(chain[len(ended.around) :] for chain in out[ended.since :]))
+            if not isinstance(event, yaml.NodeEvent):
+                continue
+            here = above[-1]
+            within = here.key if here.is_mapping else here.around
+            if here.is_mapping and not here.has_key:
+                within = None
+                here.key = (*here.around, event.value) if isinstance(event, yaml.ScalarEvent) and here.around is not None else None
+                if here.key is not None:
+                    out.append(here.key)
+            here.has_key = not here.has_key
+            if isinstance(event, yaml.CollectionStartEvent):
+                above.append(_Open(within, isinstance(event, yaml.MappingStartEvent), event.anchor, len(out)))
+            elif isinstance(event, yaml.AliasEvent) and within is not None:
+                out += [(*within, *chain) for chain in shared.get(event.anchor, ())]
     except yaml.YAMLError:
         return None
-    out, todo = set[Chain](), [(root, Chain())]
-    while todo:
-        node, around = todo.pop()
-        if isinstance(node, yaml.SequenceNode):
-            todo += [(each, around) for each in node.value]
-        elif isinstance(node, yaml.MappingNode) and len(around) < _DEEPEST:
-            for key, value in node.value:
-                chain = (*around, str(key.value))
-                out.add(chain)
-                todo.append((value, chain))
-    return out
+    return set(out)
 
 
 def _in_sections(lines: list[str], *, dotted: bool) -> set[Chain]:

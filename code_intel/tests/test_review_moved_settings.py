@@ -79,6 +79,32 @@ def test_a_file_that_can_be_read_no_more_has_moved_nothing(leads):
     assert leads(OLD, {"app/config.yml": "{{ settings }}: {{\n" + CONFIG, "worker/package.yaml": MOVED}) == []
 
 
+#: Files whose aliases lead back into them, or to each other many times over, and one of lists in lists, for which YAML's own reader has no room.
+ALIASES = {
+    "one anchor under two sections": (
+        "worker: &w {pool_size: 4}\nscheduler: *w",
+        {("worker",), ("worker", "pool_size"), ("scheduler",), ("scheduler", "pool_size")},
+    ),
+    "a list that holds itself": ("a: &a [*a, {b: 1}]", {("a",), ("a", "b")}),
+    "a mapping that holds itself": ("a: &a {b: *a, c: 1}", {("a",), ("a", "b"), ("a", "c")}),
+    "a key that holds itself": ("a: &a {? *a : 1, c: 1}", {("a",), ("a", "c")}),
+    "lists that hold the one before ten times": (
+        "\n".join(f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 10) if i else '{b: 1}'}]" for i in range(11)),
+        {chain for i in range(11) for chain in ((f"a{i}",), (f"a{i}", "b"))},
+    ),
+    "mappings that hold the one before ten times": (
+        "\n".join(f"a{i}: &a{i} {{{', '.join(f'k{j}: *a{i - 1}' for j in range(10)) if i else 'b: 1'}}}" for i in range(11)),
+        None,
+    ),
+    "lists in lists, deeper than any settings": ("a: " + "[" * 100_000 + "]" * 100_000, None),
+}
+
+
+@pytest.mark.parametrize(("text", "settings"), ALIASES.values(), ids=ALIASES)
+def test_the_settings_of_a_file_with_aliases_have_an_end(text, settings):
+    assert moved_settings._in_blocks(text.split("\n")) == settings
+
+
 def test_other_letters_count_only_where_the_project_takes_any(leads):
     [(_, places)] = leads(OLD | {"home.py": HOME.replace("HOME_DIR", "home_dir")}, NEW)
     assert ("worker/run.py", 6) not in places and ("worker/run.py", 7) in places
