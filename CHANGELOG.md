@@ -506,6 +506,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: `Arc::new(..)` is not a call of a method that the project has for `Arc`.** Where a trait of the project gives a type of another crate a method
+  that this type has itself, Rust runs the type's own. In sccache each of 184 `Arc::new(..)` was among the callers of
+  `<Arc as CommandCreatorSync>::new`, for certain. What std's types have comes from a list that is written from the toolchain. What another crate's
+  types have is read from its source where cargo has it on this machine. Where it is not there, such a link is a possible one.
 - **`diff-impact`, `pr`, and `prepush` read diffs that contain text in other encodings.** They also keep the line numbers Git reports when a changed line contains a carriage return or a Unicode line separator.
 - **A TypeScript interface has the members of a generic one that it extends.** After `interface Loose extends Base<string> {}`, a call of a method and a read of
   a field that Base declares had no link; now "who calls `Base.run`?" and "who reads `Base.id`?" know it, also through several such interfaces, and where
