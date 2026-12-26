@@ -674,6 +674,21 @@ def test_seconds_are_compared_where_both_sides_do_the_same_work() -> None:
     assert spread.of("shop", base, new) == {"build": pytest.approx(1.2), "review": 1.2}
 
 
+def test_one_kind_of_code_alone_has_no_seconds_and_a_run_without_any_is_not_good(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record = {"project": "hard-python: names", "ran": {"build": {"end": "ok", "cpu": 9.0}}}
+    (tmp_path / "side.json.gz").write_bytes(gzip.compress(json.dumps([record]).encode()))
+    assert spread.main(["--of", record["project"], *[str(tmp_path / "side.json.gz")] * 2, "--named"]) == 0
+    said = json.loads(capsys.readouterr().out)
+    assert (said["language"], said["took"]) == ("python", {})
+    for ends in (1, 0):  # nothing there, and the record of that project
+        assert spread.main([str(tmp_path)]) == ends
+        assert capsys.readouterr().out.startswith("-- no project" if ends else "== a group: 0 against it")
+        (tmp_path / "seconds-hard-python, names-a group").mkdir(exist_ok=True)
+        (tmp_path / "seconds-hard-python, names-a group" / "seconds.json").write_text(json.dumps(said))
+
+
 def test_every_project_has_its_commit_and_a_run_has_two_full_ones() -> None:
     projects = json.loads((GATE / "projects.json").read_text())
     names = [each["name"] for each in projects]

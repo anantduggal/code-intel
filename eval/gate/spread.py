@@ -71,9 +71,11 @@ def main(asked: list[str]) -> int:
     here = Path(__file__).resolve().parent
     if asked[0] == "--of":
         project, base, new = asked[1], *(parts(Path(path)) for path in asked[2:4])
-        language = next(each["language"] for each in json.loads((here / "projects.json").read_text()) if each["name"] == project)
+        language = next(
+            each["language"] for each in json.loads((here / "projects.json").read_text()) if each["name"] == project.partition(": ")[0]
+        )
         lines = [line for path in asked[5:] for line in Path(path).read_text().splitlines() if line.startswith(f"{language} |")]
-        is_real = len(base) == len(new) == 1  # what is made is small, and each of its kinds slow in its own way
+        is_real = len(base) == len(new) == 1 and ": " not in project  # what is made is small, and each of its kinds slow in its own way
         print(
             json.dumps({"language": language, "project": project, "took": of(project, base[0], new[0]) if is_real else {}, "named": lines})
         )
@@ -81,8 +83,11 @@ def main(asked: list[str]) -> int:
     trials: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for path in sorted(Path(asked[0]).glob("*/seconds.json")):
         record = json.loads(path.read_text())
-        trials[path.parent.name.removeprefix(f"seconds-{record['project']}-")].append(record)
-    ends = 0
+        kept = record["project"].replace(":", ",")  # as runs.py writes it
+        trials[path.parent.name.removeprefix(f"seconds-{kept}-")].append(record)
+    if not trials:
+        print("-- no project has said what it took, so nothing is known of the seconds")
+    ends = int(not trials)
     for shown, records in trials.items():
         faults, said = judged(records)
         print(
