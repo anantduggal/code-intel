@@ -1,0 +1,30 @@
+{
+ "at_once": 14,
+ "pairs": [
+  {
+   "base": "851c8b96d974985ca503dbdc73af25cf3b07e6ac",
+   "new": "54b592761c9ee07a3e7abd81a638c6a6466366e4",
+   "shown": "the first group, without #991 and #1000",
+   "projects": [
+    "poetry-core-2020",
+    "sympy-2014",
+    "pylint",
+    "starlette",
+    "werkzeug-2014",
+    "moto",
+    "two-repositories",
+    "hard-python",
+    "attrs",
+    "click",
+    "httpx",
+    "networkx",
+    "flask",
+    "requests",
+    "marshmallow",
+    "kombu",
+    "scrapy",
+    "rich"
+   ]
+  }
+ ]
+}
