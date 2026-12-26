@@ -104,3 +104,35 @@ def test_the_result_of_a_promoted_method_has_a_type(tmp_path: Path) -> None:
 )
 def test_a_conversion_has_the_type_it_converts_to(tmp_path: Path, body: str, expected: list[str]) -> None:
     assert _use(tmp_path, body, 'import "shop/store"\ntype Mine store.DB\nfunc (m *Mine) Run() {}') == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a.one[d.at][d.at]",
+        "d.in.one[d.at][d.at]",
+        "one[d.at][d.at]",
+        "a.all[d.at][d.key][d.at]",
+        "a.made[d.at](1)",
+        "a.made[n](1)",
+        "made[n](1)",
+        "d.in.made[d.at](1)",
+        "a.made[d.at](n)",
+        "a.pairs[d.at](n, d.key)",
+        "tree[0]",
+    ],
+)
+def test_a_value_out_of_a_list_by_what_is_no_number(tmp_path: Path, value: str) -> None:
+    """The grammar reads `a.one[d.at][d.at]` as a type with type arguments, and `a.made[n](1)` as a conversion to one."""
+    code = f"""
+        package app
+        type Route struct{{}}
+        func (*Route) match() bool {{ return true }}
+        type D struct{{ at int; key string; in *App }}
+        type App struct{{ one [][]*Route; all []map[string][]*Route; made []func(int) *Route; pairs []func(int, string) *Route }}
+        func f(a *App, d *D, one [][]*Route, made []func(int) *Route, n int) bool {{
+            tree, ok := a.all[d.at][d.key]
+            return ok && {value}.match()
+        }}
+    """
+    assert link_module(tmp_path, {"f.go": code}).calls("f.go:f") == ["f.go:Route.match"]

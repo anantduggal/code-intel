@@ -248,6 +248,8 @@ class Handover:
                 each = [value for value in args[1:] if value.type != "variadic_argument"]  # `append(all, more...)` takes a list as it is
                 self._values(each, [first.elem if name == "append" else first.key] * len(each), user)
             return
+        if (of_list := self.w.out_of_a_list(n)) is not None:
+            return self._arguments(of_list, args, [], user)
         types = _items(written)
         called = self.p.underlying(self.w.infer(fn.child_by_field_name("operand") if fn.type == "index_expression" else fn))
         if fn.type == "index_expression":
@@ -257,6 +259,8 @@ class Handover:
 
     def _generic_call(self, n, user: str) -> None:
         """`f[T](x)`, which reads as a conversion."""
+        if (of_list := self.w.out_of_a_list(n)) is not None:
+            return self._arguments(of_list, [n.child_by_field_name("operand")], [], user)
         called, written = self.w.called_as_conversion(n), instantiated(n)
         if called is not None and written is not None:
             types = _items(written.child_by_field_name("type_arguments"))
