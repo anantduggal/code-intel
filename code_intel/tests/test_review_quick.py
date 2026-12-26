@@ -421,8 +421,9 @@ def after(items):
 
 
 @pytest.mark.parametrize("line", [15, "b15"], ids=["plain", "marked"])
-def test_a_problem_on_a_line_that_is_gone_has_the_name_and_the_code_of_the_old_file(shop, codex, line):
-    """Line 15 of the new file is in another function, and that one's name and code stood beside a guard that was taken out."""
+def test_a_problem_on_a_line_that_is_gone_has_the_code_of_the_old_file_and_its_name_where_it_is_marked(shop, codex, line):
+    """Line 15 of the new file is in another function, and that one's name and code alone stood beside a guard that was taken out. A number that is not marked can
+    mean either line: both are shown, and none is named."""
     shop.write("shop/cart.py", GUARDED)
     shop.commit("a guard")
     shop.write(
@@ -432,8 +433,10 @@ def test_a_problem_on_a_line_that_is_gone_has_the_name_and_the_code_of_the_old_f
     shop.commit("no guard, and fewer names")
     codex.finds = [[EMPTY | {"line": line, "what": "The guard is gone.", "evidence": []}]]
     data = json.loads(_run(shop, *QUICK, "--format", "json"))
-    assert [(i["symbol"], i["side"], i["line"]) for i in data["issues"]] == [("guarded", "LEFT", 15)]
-    assert ">15:     if not items:" in codex.asked[2] and "shop/cart.py:15 (before)" in _run(shop, *QUICK)
+    marked = line == "b15"
+    assert [(i["symbol"], i.get("side", ""), i["line"]) for i in data["issues"]] == [("guarded", "LEFT", 15) if marked else ("", "", 15)]
+    assert ">15:     if not items:" in codex.asked[2] and ("or, before the change:" in codex.asked[2]) is not marked
+    assert ("shop/cart.py:15 (before)" in _run(shop, *QUICK)) is marked
 
 
 def test_a_marked_line_without_quotes_does_not_cost_the_whole_answer(shop, codex):

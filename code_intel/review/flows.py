@@ -529,7 +529,7 @@ class _Around:
     def __init__(self, ctx: Context, change: str) -> None:
         self._sides, self._snaps = {"": ctx.hix, "LEFT": ctx.bix}, (ctx.head, ctx.base)
         self._of: dict[tuple[str, str], list[Node]] = {}
-        self._where = cited.Where(change)
+        self._where = cited.Where(change, ctx.head.lines)
 
     def _nodes(self, side: str, path: str) -> list[Node]:
         if (side, path) not in self._of:
