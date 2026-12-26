@@ -22,7 +22,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from typing import Any, NamedTuple, NotRequired, Protocol, TypedDict
 
 from code_intel.constants import MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
-from code_intel.db import LINKS, ONLY_A_NAME, GraphStore, among
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import KnowledgeGraph
 from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
 
@@ -31,7 +31,6 @@ OTHERS_FIT = "dispatches_open"
 #: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
 _PASSED_ON = (EdgeType.CALLS, EdgeType.REFERENCES)
 _METHOD, _PROTOCOL = f":{NodeKind.METHOD}", "Protocol"
-_CAN_BE_HELD = tuple(f":{kind}" for kind in (NodeKind.FUNCTION, NodeKind.COMPONENT, NodeKind.HOOK, NodeKind.CLASS))
 _PYTHON = frozenset(PYTHON_EXTENSIONS)
 #: The languages where a type fits another by its shape (:class:`ByShape`). Go's does, too, and its build knows every type that fits.
 _FITS_BY_SHAPE = (_PYTHON, frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"}))
@@ -250,18 +249,14 @@ class _Type(NamedTuple):
 
 class ByShape:
     """Which methods a call through another type may run though no link says so: in TypeScript, and for a ``Protocol`` of Python, a type
-    fits where it has the methods that are asked for, and nobody writes that down. And what a constant can hold that is only a name."""
+    fits where it has the methods that are asked for, and nobody writes that down."""
 
     def __init__(self, store: GraphStore) -> None:
         self._query = store.query
         self._type = functools.lru_cache(maxsize=None)(self._read)
-        self._is_a_name = functools.lru_cache(maxsize=None)(self._read_name)
 
     def may_run(self, called: str, method: str) -> bool:
-        """Whether a use of the symbol ``called`` may be one of ``method``, another one of the same name. ``const Bar = lazy(() =>
-        import("./bar"))`` is only a name (``IS_A_NAME``) for what it was made with, and that can be the ``Bar`` of the other file."""
-        if called.endswith(f":{NodeKind.CONSTANT}"):
-            return method.endswith(_CAN_BE_HELD) and self._is_a_name(called)
+        """Whether a call of the method ``called`` may run ``method``, another one of the same name."""
         if not (called.endswith(_METHOD) and method.endswith(_METHOD)):
             return False
         types = _owner(called), _owner(method)
@@ -275,9 +270,6 @@ class ByShape:
             return False  # an interface has nothing to run
         # Which of an interface's methods may be missing is not known, nor what a base brings.
         return not asked.is_class or bool(has.bases) or asked.methods <= has.methods
-
-    def _read_name(self, constant: str) -> bool:
-        return bool(self._query(f"SELECT 1 FROM CodeNode a WHERE a.id = :id AND {ONLY_A_NAME}", {"id": constant}))
 
     def _ending(self, owner: str) -> str:
         """Of a type in a program without an ending: one of the endings of its language."""

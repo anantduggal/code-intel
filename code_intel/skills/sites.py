@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
 from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, EdgeType, NodeKind
-from code_intel.db import LINKS, GraphStore, among
+from code_intel.db import LINKS, ONLY_A_NAME, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.freshness.seen import Seen
 from code_intel.graph import KnowledgeGraph, Place, places_at
@@ -577,6 +577,9 @@ class _Edges:
     into_target: dict[str, GraphOnly] = field(default_factory=dict)  # caller id -> its first edge into the target itself
     certain: set[tuple[str, int]] = field(default_factory=set)  # (file, call line) where a call surely reaches the target
     leads: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # file -> the symbols of the name that its links lead to
+    #: The constants of the name that are only names, but for those asked for: ``const Bar = lazy(() => import("./bar"))`` can be the ``Bar`` of the
+    #: other file, so no link to one and no line that declares one says that the name means something else there.
+    only_names: frozenset[str] = frozenset()
     # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
     columns: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
     receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
@@ -597,6 +600,14 @@ class _Edges:
             "AND coalesce(json_extract(r.metadata, '$.resolution_tier'), '') <> :guess ORDER BY a.id, r.type",
             {"names": list(by_name), "types": [*DEPENDENT_EDGES, *ASIDE_EDGES], "guess": USED_ON_VALUE},
         )
+        only_names = {
+            i
+            for (i,) in adapter.query(
+                f"SELECT a.id FROM CodeNode a WHERE a.name {among('names')} AND {ONLY_A_NAME}", {"names": list(by_name)}
+            )
+        }
+        for edges, _ in each:
+            edges.only_names = frozenset(only_names - edges.asked)
         asked = {one for edges, _ in each for one in edges.asked}
         typescript, properties = _in_typescript(adapter, asked), set[str]()
         has_fields, members = any(row[4] in ASIDE_EDGES for row in rows), _without_a_body(adapter, {row[5] for row in rows})
@@ -615,6 +626,8 @@ class _Edges:
             places, unnamed = places_at(confidence, said), said.get("unnamed", ())
             named = [at for at in places if at[0] not in unnamed or (len(at) > 1 and at[1] is not None)]
             for edges in by_name[name]:
+                if callee in edges.only_names:
+                    continue
                 functions = [one for one in edges.asked if can_be_run(one)] if callee not in edges.asked else []
                 if is_aside(callee) and functions:
                     can_hold_one = any(one in handed_on and one not in properties and _can_use(callee, one) for one in functions)
@@ -964,6 +977,7 @@ class _File:
         lexical = self._lexical_class(m)
         if lexical == "definition":
             enclosing = _scope_around_definition(enclosing, m.name)
+            lexical = "" if graph_def in edges.only_names else lexical
         nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
         theirs = self.theirs.get((m.line, m.col))
         use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, by_line, outer if nested else "", theirs)

@@ -168,16 +168,78 @@ def test_a_constant_hides_no_line_of_what_it_may_hold(tmp_path: Path, value: str
     """``Bar`` is a constant here and a component in the other file. Nobody follows what ``lazy`` loads, so ``callers`` of the component leaves
     the tag to be read; and where a member is followed there is a link."""
     files = {
-        "package.json": '{"name": "a", "dependencies": {"react": "18"}}',
         "src/bar.tsx": "export default function Bar() {\n  return <b />\n}\n",
         "src/load.ts": "export const load = () => import('./bar')\n",
         "src/all.ts": "import Bar from './bar'\n\nexport const bar = Bar\n",
         "src/head.tsx": "import { lazy } from 'react'\nimport { load } from './load'\nimport * as all from './all'\n\n"
         f"const Bar = {value}\n\nexport function Head() {{\n  return <Bar />\n}}\n{given_out}",
     }
-    build_graph(tmp_path, files)
+    said = _callers(tmp_path, "src/bar.tsx:Bar:Component", files)
+    assert "src/head.tsx:8 in Head | return <Bar />" in said or "Head" in said.split("no link says")[0]
+
+
+_LAZY = "import { lazy } from 'react'\n"
+_BAR = "export function Bar() {\n  return <b />\n}\nexport default Bar\n"
+_PAGE = "import { Bar } from './head'\nexport function Page() {\n  return <Bar />\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("asked", "files"),
+    [
+        (  # what is loaded is a constant itself
+            "src/bar.tsx:Bar:Constant",
+            {
+                "src/bar.tsx": "import { observer } from 'mobx-react'\nfunction Inner() {\n  return <b />\n}\nexport const Bar = observer(Inner)\n",
+                "src/head.tsx": f"{_LAZY}const Bar = lazy(() => import('./bar').then((m) => ({{ default: m.Bar }})))\nexport const head = <Bar />\n",
+            },
+        ),
+        (
+            "src/bar.tsx:Bar:Component",
+            {
+                "src/bar.tsx": _BAR,
+                "src/head.tsx": f"{_LAZY}const Bar = lazy(() => import('./bar'))\nexport {{ Bar }}\nexport const head = <Bar />\n",
+                "src/page.tsx": _PAGE,
+            },
+        ),
+    ],
+)
+def test_every_line_with_a_constant_that_may_hold_it_is_left_to_be_read(tmp_path: Path, asked: str, files: dict[str, str]) -> None:
+    """The line that loads it, too, and where another file takes the constant: none is said to be another thing."""
+    said = _callers(tmp_path, asked, files)
+    left = said.partition("no link says what is meant there:")[2].partition("Every line")[0]
+    names = [
+        f"{path}:{n}"
+        for path, text in files.items()
+        if path != "src/bar.tsx"
+        for n, line in enumerate(text.splitlines(), 1)
+        if "Bar" in line
+    ]
+    assert [name for name in names if f"- {name} " not in left] == [] and "Not it" not in said, said
+
+
+def test_a_line_that_imports_what_a_constant_holds_is_an_import_of_it(tmp_path: Path) -> None:
+    """The links of the file lead to the component and to the constant, which is a name for it."""
+    head = "import * as all from './bar'\nconst Bar = all.Bar\nexport { Bar }\nexport function Head() {\n  return <Bar />\n}\n"
+    said = _callers(tmp_path, "src/bar.tsx:Bar:Component", {"src/bar.tsx": _BAR, "src/head.tsx": head, "src/page.tsx": _PAGE})
+    assert "- src/page.tsx:1 |" in said.partition("import it:")[2] and "src/page.tsx:1" not in said.partition("no link says")[2], said
+
+
+def _callers(tmp_path: Path, asked: str, files: dict[str, str]) -> str:
+    build_graph(tmp_path, {"package.json": '{"name": "a", "dependencies": {"react": "18", "mobx-react": "9"}}', **files})
     where = ["--repo", str(tmp_path / "repo"), "--db", str(tmp_path / "out" / "graph.db")]
-    said = CliRunner().invoke(cli, ["callers", "src/bar.tsx:Bar:Component", *where], env={"COLUMNS": "150"})
-    assert said.exit_code == 0 and (
-        "src/head.tsx:8 in Head | return <Bar />" in said.output or "Head" in said.output.split("no link says")[0]
-    )
+    said = CliRunner().invoke(cli, ["callers", asked, *where], env={"COLUMNS": "150"})
+    assert said.exit_code == 0, said.output
+    return said.output
+
+
+def test_a_changed_field_names_who_calls_the_constant_that_holds_it(tmp_path: Path) -> None:
+    """``const open = shop.open`` is a name for the field, whatever is known of ``shop``: a call of it is one of the other places of its name."""
+    shop = "export interface Shop {\n  open: any\n}\n"
+    use = "declare const shop: any\nconst open = shop.open\nexport function calls() {\n  return open(1)\n}\nexport { open }\n"
+    repo = write_repo(tmp_path / "repo", {"src/shop.ts": shop, "src/use.ts": use})
+    git(repo, "commit", "-q", "-m", "one")
+    build_graph(tmp_path, {"src/shop.ts": shop.replace("any", "string")})
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        (changed,) = build_report(adapter, str(repo), "HEAD~1")["fields"]
+    assert 4 in changed["named_at"][0]["lines"], changed
