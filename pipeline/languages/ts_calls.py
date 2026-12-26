@@ -22,6 +22,7 @@ name-only fallback: a call whose target cannot be decided has possible links (0.
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
@@ -49,7 +50,7 @@ from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import ASKED_ANEW, OF_REQUESTS, place_requests, put_notes, put_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_given_bases
-from pipeline.languages.ts_field_uses import FieldUses, set_anew
+from pipeline.languages.ts_field_uses import MORE, OWN, FieldUses, set_anew
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
 from pipeline.languages.ts_loads import Loads
@@ -59,6 +60,7 @@ from pipeline.overrides import OUTSIDE_BASES
 from pipeline.source import read_source
 from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
+from pipeline.ts_fields import alias_of
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
 from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
@@ -107,7 +109,12 @@ _BINDS = {
     "catch_clause": "",
 }
 _MEMBERS = frozenset({"member_expression", "subscript_expression"})
+_HANDS_ON = frozenset(  # what an object literal can stand in, between it and the call that gets it
+    {"pair", "object", "array", "parenthesized_expression", "arguments", "ternary_expression", "binary_expression", "non_null_expression"}
+    | {"as_expression", "satisfies_expression"}
+)
 _TYPE_NAMES = frozenset({"type_identifier", "nested_type_identifier"})
+_WRITTEN_KEYS = frozenset({"pair", "shorthand_property_identifier", "method_definition"})
 _ASSIGNS = frozenset({"assignment_expression", "augmented_assignment_expression"})
 # What a pattern stands in that says what is taken apart.
 _HANDS_OVER = frozenset(
@@ -159,6 +166,8 @@ _DECL_RANK = {
 }
 _UNKNOWN: tuple[Any, ...] = ("unknown",)
 _ANYTHING = ("unknown", "anything")  # ``unknown | A`` is ``unknown``: that it can be an A says nothing
+_LEFT_OUT = ("unknown", "left out")  # of a type that says that a member is not there, ``Omit<Till, "price">``
+_NAMES_ASKED = ("unknown", "names")  # and which, for K of ``Omit<T, K>``: those of ``"size" | "id"``, and those that only a condition gives
 _FAR = ("unknown", "far")  # a type of the language or of a package: a class of the project can be built on it, ``extends Error``
 _NO_CLASS = ("unknown", "no class")  # and here nothing is lost: a text or a function is no instance of a class
 _OF_A_TYPE = frozenset({"class", "elem", "map", "promise"})  # all values of it have these members; the others stand for one thing
@@ -176,6 +185,10 @@ _MAX_ROUNDS = 6  # how often the types of values that need one another are found
 _MAX_OPEN = 60  # values that need one another, one inside the other
 _MAX_HELD = 6  # and how many names of types, each for a list, map or promise of the next one
 _MAX_ASKED = 60  # types that need one another, one inside the other
+_MAX_INSIDE_ITSELF = 20  # how often one ``Omit`` or ``Pick`` of an alias stands inside itself, ``Rest<Rest<Till>>``
+_MAX_PARTS_READ = 1000  # how many ``Omit`` and ``Pick`` are looked into for the ends of one type
+_MAX_CONDITIONS = 8  # one inside the other, that say which names a type has: each asks both of its ends
+_MAX_USES = 64  # how often one alias is read for itself in a type, with what is written for its parameters there
 
 
 def _text(node: Any) -> str:
@@ -225,6 +238,7 @@ class ClassInfo:
     stands: dict[str, tuple[Any, Any]] = field(default_factory=dict)  # of ``{ value: T }`` in a call: T, and its type there
     depth: int = 0  # how many such types stand in one another
     ways: dict[tuple[str, bool], Any] = field(default_factory=dict)  # see `_ways`
+    declared: dict[tuple[str, bool], str | None] = field(default_factory=dict)  # see `FieldUses._declared`
 
     def declares(self, name: str) -> bool:
         return any(name in names for names in (self.methods, self.fields, self.returns, self.functions, self.typed))
@@ -233,6 +247,20 @@ class ClassInfo:
         """What stands for the type parameters that an annotation in this type names, of those around it."""
         named = _type_parameters_in(ann) if self.stands else {}
         return {name: ty for name, (parameter, ty) in self.stands.items() if name in named and named[name][0] == parameter}
+
+    def hides(self, name: str) -> bool:
+        """Whether a member is ``private`` or ``protected``: only the class itself can name it."""
+        for member in self.body.named_children if self.body is not None and not self.shape else ():
+            if _is_static(member) != (self.whose is not None):
+                continue
+            named = [member]
+            if member_key(member.child_by_field_name("name")) == "constructor":  # ``constructor(private size: number)``
+                named = [p for p in _parameters(member) if _text(p.child_by_field_name("pattern") or p) == name]
+            elif member_key(member.child_by_field_name("name")) != name:
+                continue
+            if any(c.type == "accessibility_modifier" and _text(c) != "public" for one in named for c in one.children):
+                return True
+        return False
 
     def side(self, how: str) -> ClassInfo:
         """Where the members are of a value whose type is ``(how, this class)``: the class can have one of the same name as its objects."""
@@ -325,6 +353,11 @@ class TsCallTracer:
         self._targets: dict[tuple[str, str, str | None], Module | None] = {}
         self._exported: dict[tuple[str, str], tuple | None] = {}
         self._types: dict[tuple, Any] = {}  # what worked_out found
+        self._part_ends: dict[tuple[ClassInfo, int], list[tuple[_Without, list[Any], bool]]] = {}  # see `_ends_of_part`
+        self._arguments: dict[tuple[Any, ...], Any] = {}  # what `_as_argument` made of a type and of what stands for the names in it
+        self._texts: dict[tuple[Any, ...], tuple[dict[str, bool], list[tuple[_Type, bool]]]] = {}  # see `_names_of`
+        self._arguments_now: dict[tuple[Any, ...], Any] = {}  # the same by place, while the arguments of one type are being read
+        self._applied: dict[tuple[Any, ...], ClassInfo] = {}  # what `with_arguments` made at a place that names nothing of what is given
         self._in_hand: dict[tuple, int] = {}  # what is being worked out, outermost first
         self._open: dict[tuple, int] = {}  # found, but part of a circle with one that is still being worked out
         self._low = _MAX_ASKED  # the outermost of those that something asked for since
@@ -646,13 +679,15 @@ class TsCallTracer:
         key = (m.path, body.start_byte, *((name, _as_key(ty)) for name, (_, ty) in sorted(stands.items(), key=lambda each: each[0])))
         if key not in self._shapes:
             self._shapes[key] = ClassInfo(module=m, name="", node_id=None, shape=True, stands=stands, depth=depth)
-            self._read_shape(self._shapes[key], body)
+            self._read_shape(shape := self._shapes[key], body)
+            if shape.typed and (owner := m.classes.get(alias_of(next(iter(shape.typed.values()))))) is not None:
+                shape.methods = owner.methods  # ``type Store = Omit<{ get(): number }, "drop">``: symbols of the Store, which may come later
         return self._shapes[key]
 
     @staticmethod
     def _read_shape(info: ClassInfo, body: Any) -> None:
-        if body.type == "intersection_type":
-            parts = _joined_types(body)
+        if body.type in ("intersection_type", "generic_type", *_TYPE_NAMES):  # the last two for ``Omit<Box, "size">`` and a name for it
+            parts = _joined_types(body) if body.type == "intersection_type" else [body]
             written = [p for p in parts if p.type == "object_type"]
             info.joined, info.parts = True, [p for p in parts if p not in written[:1]]
             body = written[0] if written else None
@@ -662,6 +697,8 @@ class TsCallTracer:
                 if pname is not None and ann is not None:
                     info.fields[member_key(pname)] = ("ann", ann)
                     info.typed.setdefault(member_key(pname), p)
+                elif pname is not None:
+                    info.fields.setdefault(member_key(pname), ("", None))
             elif p.type == "method_signature":
                 name_node = p.child_by_field_name("name")
                 info.fields.setdefault(member_key(name_node), ("method", None))
@@ -724,6 +761,8 @@ class TsCallTracer:
                     info.returns.setdefault(mname, ret)
                 if mname == "constructor":
                     self._constructor_fields(info, member)
+            elif member.type == "index_signature" and (ann := member.child_by_field_name("type")) is not None:
+                info.entries = member  # it has any name; of what type is not read, for there can be two
         return objects
 
     def _symbols_of(self, m: Module, decl: Any, name: str) -> tuple[str | None, dict[str, str]]:
@@ -761,9 +800,9 @@ class TsCallTracer:
             if p.type in ("required_parameter", "optional_parameter") and any(
                 c.type in ("accessibility_modifier", "readonly", "override_modifier") for c in p.children
             ):
-                pat, ann = p.child_by_field_name("pattern"), p.child_by_field_name("type")
-                if pat is not None and pat.type == "identifier" and ann is not None:
-                    info.fields.setdefault(_text(pat), ("ann", ann))
+                pat, ann, value = (p.child_by_field_name(part) for part in ("pattern", "type", "value"))
+                if pat is not None and pat.type == "identifier":
+                    info.fields.setdefault(_text(pat), ("ann", ann) if ann is not None else ("expr", value) if value is not None else ("", None))
         stack = [ctor.child_by_field_name("body")]
         while stack:
             n = stack.pop()
@@ -1028,8 +1067,7 @@ class TsCallTracer:
 
     def ty_in_call(self, m: Module, ann: Any, stands: dict[str, Any]) -> Any:
         """The type of an annotation of a signature, with what a call gives its type parameters."""
-        given = _Given({name: _Stands({(name,): (m, _Known(ty), None)}) for name, ty in stands.items()})
-        return self._ty_of([(m, ann, given)])
+        return self._ty_of([(m, ann, _known(m, stands))])
 
     def _ty_of(self, types: list[_Type], around: frozenset[tuple[str, int]] = frozenset(), again: int = 0, names: int = 0) -> Any:
         """The type of a value that has one of these types. *around*: where the types are written that hold it, as the ``Tree`` of
@@ -1169,7 +1207,89 @@ class TsCallTracer:
             return None
         ref = end.child_by_field_name("name") if end.type == "generic_type" else end
         c = self.class_named(m, ref) if not self.is_shadowed(ref) else None
-        return ("class", self.with_defaults(c) if end is ref else c) if c is not None else None
+        if c is None:
+            return None
+        return ("class", self.with_defaults(c) if end is ref else self.with_arguments(c, m, end, given) if c.joined else c)
+
+    def with_arguments(self, c: ClassInfo, m: Module, end: Any, given: _Given | None) -> ClassInfo:
+        """``A & B`` by its name, with what is written there for its parameters: ``Ordered<Box>`` of ``type Ordered<T> = T & { index: string }``.
+        The same types make the same one again; of a type that is written with itself, and inside many others, nothing is known of them."""
+        declaration = c.declaration
+        declared = declaration.child_by_field_name("type_parameters") if declaration is not None else None
+        parameters = [p for p in declared.named_children if p.type != "comment"] if declared is not None else []
+        if declaration is None or not parameters:
+            return c
+        place = (m.path, end.start_byte, "with arguments")
+        is_plain = given is None or given.names.keys().isdisjoint(_names_in(end))  # it names nothing of what is given: the same type each time
+        if is_plain and place in self._applied:
+            return self._applied[place]
+        if place in self._in_hand:  # as in `worked_out`
+            self._low = min(self._low, self._in_hand[place])
+            return c
+        at, before = len(self._in_hand), self._low
+        self._in_hand[place], self._low = at, at + 1
+        is_first = not any(key[-1] == "with arguments" for key in self._in_hand if key != place)
+        inside = _Given({_text(p.child_by_field_name("name")): _Stands() for p in parameters})
+        stands: dict[str, tuple[Any, Any]] = {}
+        for parameter, ty in zip(parameters, self.arguments(m, end, given, c.module, parameters, inside), strict=True):
+            name = _text(parameter.child_by_field_name("name"))
+            inside.names[name].types[_place(ty)] = ty
+            stands[name] = parameter, self._as_argument(ty)
+        del self._in_hand[place]
+        needs_itself, self._low = self._low <= at, min(before, self._low)
+        if is_first:
+            self._arguments_now.clear()
+        if needs_itself:
+            return c
+        depth = 1 + max(_depth(ty) for _, ty in stands.values())
+        if depth > _MAX_HELD:
+            stands, depth = {name: (parameter, None) for name, (parameter, _) in stands.items()}, 1
+        key = (
+            c.module.path,
+            declaration.start_byte,
+            *((name, _as_key(ty)) for name, (_, ty) in sorted(stands.items(), key=lambda each: each[0])),
+        )
+        if key not in self._shapes:
+            self._shapes[key] = replace(c, stands=stands, depth=depth, ways={})
+        if is_plain and is_first:
+            self._applied[place] = self._shapes[key]
+        return self._shapes[key]
+
+    def _as_argument(self, ty: _Type) -> Any:
+        """The type that is written for a parameter of ``A & B``. ``Omit<Box, "size">`` stays one that leaves something out, and ``"size" | "id"`` names
+        that are asked for. Found once for each type that stands for the names in it: of ``Pair<Pair<A>>`` each level asks twice for the one below."""
+        m, node, given = ty
+        if node is None or isinstance(node, _Known):
+            return self._ty_of([ty])
+        around = given.names if given is not None else {}
+        stands = dict[str, Any]()
+        for name in _names_in(node) & around.keys():
+            place, each = next(iter(around[name].types.items()), ((), None))
+            if each is None or len(around[name].types) != 1:
+                stands[name] = None
+            elif isinstance(each[1], _Known):  # its place says the name alone, which the ``T`` of another type has, too
+                stands[name] = self._as_argument(each)
+            else:
+                if place not in self._arguments_now:
+                    self._arguments_now[place] = None  # ``<T = U, U = T>``
+                    self._arguments_now[place] = self._as_argument(each)
+                stands[name] = self._arguments_now[place]
+        key = (m.path, node.start_byte, node.end_byte, *((name, _as_key(held)) for name, held in sorted(stands.items(), key=lambda each: each[0])))
+        return self._remembered(self._arguments, key, lambda: self._read_argument((m, node, _known(m, stands) if stands else None)))
+
+    def _read_argument(self, ty: _Type) -> Any:
+        names = set[str | None]()
+        for _, end, _ in _Ends(self, [ty]).found:
+            if isinstance(end, _Known):
+                names |= {*end.ty[2], *end.ty[3]} if end.ty is not None and end.ty[:2] == _NAMES_ASKED else {None}
+            else:
+                names.add(_fixed_text(end.named_children[0]) if end is not None and end.type == "literal_type" else None)
+        if names and None not in names:
+            has = {name: self.has_key(ty, name) for name in sorted(name for name in names if name is not None)}
+            return (*_NAMES_ASKED, *(tuple(name for name, answer in has.items() if answer is asked) for asked in (True, None)))
+        if any(without for without, *_ in self._ends_apart(ty)):
+            return ("class", self.shape_in_place(*ty))
+        return self._ty_of([ty])
 
     def with_defaults(self, c: ClassInfo) -> ClassInfo:
         """A class or interface that is named without arguments: ``Read`` of ``interface Read<T = any> { data: T }`` holds ``any``."""
@@ -1177,9 +1297,9 @@ class TsCallTracer:
             self._with_defaults[c] = c  # for a default that names the type itself
             decl = c.declaration.child_by_field_name("type_parameters") if c.declaration is not None else None
             given = [(p, d) for p in (decl.named_children if decl is not None else ()) if (d := p.child_by_field_name("value")) is not None]
-            stands = {_text(p.child_by_field_name("name")): (p, self.ty_from_annotation(c.module, d.named_children[0])) for p, d in given}
+            stands = {_text(p.child_by_field_name("name")): (p, self._as_argument((c.module, d.named_children[0], None))) for p, d in given}
             if stands:
-                self._with_defaults[c] = replace(c, stands=stands, depth=1)
+                self._with_defaults[c] = replace(c, stands=stands, depth=1, ways={})
         return self._with_defaults[c]
 
     def queried_here(self, m: Module, query: Any) -> Any:
@@ -1414,7 +1534,7 @@ class TsCallTracer:
         while at is not None and at not in seen and len(seen) < _MAX_CHAIN:
             if at.joined or at.parts:
                 ways = self._ways(at, name, seen)
-                yield from ways[0] if ways and len(ways) == 1 else ()
+                yield from ways[0] if ways and _is_one(ways, name) else ()
                 return
             seen |= {at}
             yield at
@@ -1450,36 +1570,316 @@ class TsCallTracer:
     def _parts_with(self, c: ClassInfo, name: str, seen: frozenset[ClassInfo], known: bool) -> list[list[ClassInfo]] | None:
         """``_ways`` through the parts of ``A & B``, or through the first of several bases that has the member."""
         found = [[c]] if c.joined and c.declares(name) else []
-        for part in c.parts:
-            if (is_out := self.leaves_out(c.module, part, name)) is True:
-                continue
-            ways: list[list[ClassInfo]] | None = []
-            for ty in _options(self.ty_from_annotation(c.module, part)):  # several for the ends of a conditional type
+        for is_sure, options in self._parts_for(c, name):
+            ways: list[list[ClassInfo]] = []
+            for ty in (option for option in options if option != _LEFT_OUT):
                 more = self._ways(ty[1], name, seen, known) if ty[0] == "class" else [] if known else None
                 if more is None:
                     return None
                 ways += more
-            if ways and not c.joined and is_out is False:
+            if ways and not c.joined and is_sure:
                 return found + ways
             found += [way for way in ways if all(way[-1] is not other[-1] for other in found)]
         return found
 
-    def leaves_out(self, m: Module, ann: Any, name: str) -> bool | None:
-        """Whether ``Omit<Till, "price">`` or ``Pick<Till, "count">`` says that a member is not there: another part has it. None where the
-        names cannot be read."""
-        ann = _plain_type(ann)
-        library, args = self.library_type(m, ann) if ann is not None and ann.type == "generic_type" else ("", [])
-        if library not in ("Omit", "Pick") or len(args) != 2:
+    def _parts_for(self, c: ClassInfo, name: str) -> Iterator[tuple[bool, list[Any]]]:
+        """The parts of ``A & B``, or the bases of an interface, that can have a member: whether that is sure, for ``Omit<A, K>`` may leave it out,
+        and the types that the part can be, several for ``A | B``, `_LEFT_OUT` in place of one that leaves it out."""
+        for part in c.parts:
+            is_sure, options = True, list[Any]()
+            for without, types, _ in self._ends_of_part(c, part):
+                is_out = self._is_left_out(without, name)
+                is_sure &= is_out is not None
+                hidden = [self.is_hidden(ty, name) for ty in types]
+                is_sure &= without != () or not any(hidden)  # ``Partial<Shop>`` has not what is private in the Shop, and nobody but the Shop names it
+                options += [_LEFT_OUT if is_out or (without and is_private) else ty for ty, is_private in zip(types, hidden, strict=True)]
+            if any(option != _LEFT_OUT for option in options):
+                yield is_sure, options
+
+    def is_hidden(self, ty: Any, name: str) -> bool:
+        """Whether a member is a private one of a class, which ``Omit`` and ``Pick`` of it do not have."""
+        if ty[0] != "class":
             return False
-        keys = [_fixed_text(key.named_children[0]) if key.type == "literal_type" else None for key in _ends_of(args[1])]
-        return None if None in keys else (name in keys) == (library == "Omit")
+        found = lambda: bool(ways := self._ways(ty[1], name)) and all(way[-1].hides(name) for way in ways)  # noqa: E731
+        return self.worked_out((ty[1], name, "hidden"), found) is True
+
+    def parts_without(self, m: Module, ann: Any) -> list[Any] | None:
+        """The parts of ``Pick<T, K> & Till`` that do not hang on a type parameter; None where a type is nothing but one, or has its members and no
+        others, ``Partial<T>``, also by a name, ``Update<T>``."""
+        for _ in range(_MAX_CHAIN):
+            ann = _plain_type(ann)
+            if ann is None or (ann.type == "type_identifier" and _type_parameter(ann) is not None):
+                return None if ann is not None else []
+            if ann.type == "intersection_type":
+                return [self.ty_from_annotation(m, part) for part in _joined_types(ann) if not self.parameters_with_members(m, part)]
+            name, args = self.library_type(m, ann) if ann.type == "generic_type" else ("", [])
+            if args and name in builtin.SAME_MEMBERS:
+                ann = args[0]
+                continue
+            alias = self.alias(m, ann.child_by_field_name("name") or ann) if ann.type in (*_TYPE_NAMES, "generic_type") else None
+            if alias is None:
+                break
+            m, ann = alias[0], alias[1]
+        return []
+
+    def leaves_some_out(self, m: Module, value: Any) -> bool:
+        """Whether an alias stands for ``Omit<{ .. }, "price">``, or ``Pick``, which is known by the members that are written in it."""
+        value = _plain_type(value)
+        while value is not None and value.type == "generic_type":
+            library, args = self.library_type(m, value)
+            if library in ("Omit", "Pick"):
+                return True
+            value = _plain_type(args[0]) if library in builtin.SAME_MEMBERS and args else None
+        return False
+
+    def _ends_of_part(self, c: ClassInfo, part: Any) -> list[tuple[_Without, list[Any], bool]]:
+        """Each type that a part can turn out to be, what leaves members of it out, and whether it is only one end of a condition."""
+        if (c, part.id) not in self._part_ends:
+            stands = c.stands_in(part) if c.stands else {}
+            ends = self._ends_apart((c.module, part, _known(c.module, stands) if stands else None))
+            self._part_ends[c, part.id] = [
+                (without, _options(self._ty_of([end])), is_open) for without, end, is_open in ends if not _is_no_value(end[1])
+            ]
+        return self._part_ends[c, part.id]
+
+    def _ends_apart(self, ty: _Type) -> list[tuple[_Without, _Type, bool]]:
+        """The ends of a type, each with what leaves members out on the way to it: ``Omit`` and ``Pick`` with their names, and with whether it is only one
+        end of a condition. In ``T extends unknown ? Omit<T, K> : never`` and in ``Omit<A, K> | B`` that is a matter of each end. One that is written
+        with itself is not known."""
+        found: list[tuple[_Without, _Type, bool]] = []
+        todo: list[tuple[_Without, _Type, bool, tuple[tuple[str, int], ...]]] = [((), ty, False, ())]
+        read = 0
+        while todo:
+            without, one, is_one_of, around = todo.pop()
+            read += 1
+            if read > _MAX_PARTS_READ:  # ``type A = Omit<B, "x"> | Omit<B, "y">``, and so on for twenty names: a million ways
+                return [((), (one[0], None, None), False)]
+            for (m, node, given), is_open in self._ends_by_condition(one):
+                library, args = self.library_type(m, node) if node is not None and node.type == "generic_type" else ("", [])
+                is_open |= is_one_of
+                if node is None or library not in ("Omit", "Pick") or len(args) != 2:
+                    found.append((without, (m, node, given), is_open))
+                elif around.count(place := (m.path, node.start_byte)) > _MAX_INSIDE_ITSELF:  # ``Rest<Rest<Till, "price">, "count">`` comes back, too
+                    found.append((without, (m, None, None), is_open))
+                else:
+                    todo.append(((*without, (library, (m, args[1], given))), (m, args[0], given), is_open, (*around, place)))
+        return found
+
+    def _ends_by_condition(self, ty: _Type) -> Iterator[tuple[_Type, bool]]:
+        """The ends of a type, and whether each is only one of several: of ``Mode extends "edit" ? A : B`` the one that counts where the mode is known."""
+        todo, seen = [(ty, False)], set[tuple[str, int]]()
+        while todo:
+            one, is_one_of = todo.pop()
+            ends = _Ends(self, [one], apart=True, names=True)
+            for end, is_open in zip(ends.found, ends.is_open, strict=True):
+                m, node, given = end
+                if node is None or node.type != "conditional_type":
+                    yield end, is_open or is_one_of
+                elif (decided := self._decided(end)) is not None and (m.path, node.start_byte) not in seen:
+                    seen.add((m.path, node.start_byte))
+                    todo.append(((m, node.child_by_field_name("consequence" if decided else "alternative"), given), is_open or is_one_of))
+                else:
+                    yield from ((each, True) for each in _Ends(self, [end], apart=True).found)
+
+    def _decided(self, condition: _Type) -> bool | None:
+        """Which way ``X extends Y ? A : B`` goes, where X is one literal, ``true`` or ``"edit"``, and Y some of them; None where that is not known."""
+        m, node, given = condition
+        sides = (_Ends(self, [(m, node.child_by_field_name(side), given)], apart=True).found for side in ("left", "right"))
+        asked, by = ([_literal(end) for _, end, _ in found] for found in sides)
+        return asked[0] in by if len(asked) == 1 and None not in (*asked, *by) and not _inferred(node.child_by_field_name("right")) else None
+
+    def _is_left_out(self, without: _Without, name: str) -> bool | None:
+        """Whether ``Omit<Till, "price">`` or ``Pick<Till, "count">`` says that a member is not there: another part has it. None where the names
+        cannot be read."""
+        answer: bool | None = False
+        for library, names in without:
+            is_named = self.has_key(names, name)
+            if is_named is None:
+                answer = None
+            elif is_named == (library == "Omit"):
+                return True
+        return answer
+
+    def in_each(self, c: ClassInfo, name: str) -> frozenset[ClassInfo]:
+        """The types whose member of that name each value of this type has: that of ``A`` and that of ``B`` for ``A & B``, neither for ``A | B``."""
+        return self.worked_out((c, name, "in each"), lambda: self._in_each(c, name)) or frozenset()
+
+    def _in_each(self, c: ClassInfo, name: str) -> frozenset[ClassInfo]:
+        if not c.joined and c.declares(name):
+            return frozenset({c})
+        if not c.joined and not c.parts:
+            return self.in_each(base, name) if (base := self.base_of(c)) is not None else frozenset()
+        found = frozenset({c}) if c.joined and c.declares(name) else frozenset[ClassInfo]()
+        for is_sure, options in self._parts_for(c, name):
+            each = [
+                self.in_each(option[1], name) if option[0] == "class" else frozenset[ClassInfo]() for option in options
+            ]
+            of_part = frozenset.intersection(*each) if is_sure and each else frozenset[ClassInfo]()
+            if c.joined:
+                found |= of_part
+            elif any(option[0] == "class" and self._ways(option[1], name) for option in options):
+                return of_part  # the first base that has it; where that may leave it out it can be the next one
+        return found
+
+    def parameters_with_members(self, m: Module, ann: Any, around: frozenset[tuple[str, int]] = frozenset()) -> dict[int, Any]:
+        """The type parameters whose members a type has: T of ``T & { more: 1 }`` and ``Partial<T>``, also by a name, ``Update<T>``; not that of
+        ``{ items: T[] }``."""
+        found, todo = dict[int, Any](), [ann] if ann is not None else []
+        while todo:
+            node = todo.pop()
+            if node.type in _TYPE_NAMES and (parameter := _type_parameter(node)) is not None:
+                found[parameter.id] = parameter
+            elif node.type in ("type_annotation", "parenthesized_type", "readonly_type", "union_type", "intersection_type"):
+                todo += node.named_children
+            elif node.type == "generic_type":
+                name, args = self.library_type(m, node)
+                if name in builtin.SAME_MEMBERS:
+                    todo += args[:1]
+                elif not name and (alias := self.alias(m, node.child_by_field_name("name"))) is not None:
+                    at, value, parameters = alias
+                    if (place := (at.path, value.start_byte)) not in around:
+                        inner = self.parameters_with_members(at, value, around | {place})
+                        todo += [arg for arg, parameter in zip(_type_arguments(node), parameters, strict=False) if parameter.id in inner]
+        return found
+
+    def has_key(self, names: _Type, name: str, around: frozenset[tuple[str, int]] = frozenset()) -> bool | None:
+        """Whether this is one of the names in ``Omit<Till, "price" | keyof Shop>``; None where nobody can say."""
+        texts, others = self._names_of(names)
+        found = [(self._is_key(end, name, around), is_open) for end, is_open in others]
+        if name in texts:
+            found.append((True, texts[name]))
+        if (True, False) in found:
+            return True
+        return False if all(answer is False for answer, _ in found) else None  # a K that extends ``"price" | "count"`` can be one of them
+
+    def _names_of(self, names: _Type) -> tuple[dict[str, bool], list[tuple[_Type, bool]]]:
+        """The texts among the names, each with whether only a condition gives it, and all other ends. Read once: a type can have thousands."""
+        if (place := _place(names)) not in self._texts:
+            ends, texts, others = _Ends(self, [names], names=True), dict[str, bool](), list[tuple[_Type, bool]]()
+            for end, is_open in zip(ends.found, ends.is_open, strict=True):
+                text = _fixed_text(end[1].named_children[0]) if end[1] is not None and end[1].type == "literal_type" else None
+                if text is None or "\\" in text:
+                    others.append((end, is_open))
+                else:
+                    texts[text] = is_open and texts.get(text, True)
+            if len(self._texts) > _MAX_KEPT:
+                self._texts.clear()
+            self._texts[place] = texts, others
+        return self._texts[place]
+
+    def _is_key(self, end: _Type, name: str, around: frozenset[tuple[str, int]]) -> bool | None:
+        m, node, given = end
+        if isinstance(node, _Known):
+            if node.ty is None or node.ty[:2] != _NAMES_ASKED:
+                return None
+            return True if name in node.ty[2] else None if name in node.ty[3] else False
+        if node is None or (m.path, node.start_byte) in around or len(around) > _MAX_CONDITIONS:
+            return None
+        if node.type == "predefined_type" and _text(node) == "string":
+            return True
+        if node.type == "template_literal_type":
+            return _is_of_the_form(node, name)
+        around |= {(m.path, node.start_byte)}
+        if node.type == "conditional_type":
+            return self._is_key_by_condition(end, name, around)
+        if node.type == "generic_type":
+            library, args = self.library_type(m, node)
+            if library not in ("Exclude", "Extract") or len(args) != 2:
+                return None
+            of, by = (self.has_key((m, arg, given), name, around) for arg in args)
+            return False if of is False or by is (library == "Exclude") else None if None in (of, by) else True
+        if node.type != "index_type_query":
+            return None
+        of = _plain_type(next(iter(node.named_children), None))
+        is_named = of is not None and of.type in _TYPE_NAMES and given is not None and _text(of) in given.names
+        is_more = (
+            of is not None and not is_named and _type_parameter(of) is not None
+        )  # a type parameter is what it extends, or more than that
+        answers = list[tuple[bool | None, bool]]()
+        for without, one, is_open in self._ends_apart((m, of, given)):
+            if _is_no_value(one[1]):  # ``keyof (Till | undefined)`` has no name
+                answers.append((False, is_open))
+                continue
+            ty = self._ty_of([one]) if (is_out := self._is_left_out(without, name)) is not True else None
+            has = False if is_out else self.has_member(ty[1], name) if ty is not None and ty[0] == "class" else None
+            answers.append((None if is_out is None and has else has, is_open))
+        answer = _in_all(answers)
+        return None if is_more and answer is False else answer
+
+    def _is_key_by_condition(self, end: _Type, name: str, around: frozenset[tuple[str, int]]) -> bool | None:
+        """Whether ``T extends U ? never : T``, which is ``Exclude<T, U>``, has a name; and ``Mode extends "edit" ? "id" : "price"`` where the mode is
+        known. For any other condition both ends have to say the same."""
+        m, node, given = end
+        asked, by, *ends = (node.child_by_field_name(part) for part in ("left", "right", "consequence", "alternative"))
+
+        def has(part: Any) -> bool | None:
+            return self.has_key((m, part, given), name, around)
+
+        is_each = asked.type in _TYPE_NAMES and given is not None and _text(asked) in given.names  # of ``"a" | "b"`` the condition asks each
+        if is_each and all(_text(part) in (_text(asked), "never") for part in ends):
+            if not (of := has(asked)) or (is_by := has(by)) is None:
+                return of if of is not None and (not of or _text(ends[0]) == _text(ends[1]) != "never") else None
+            return _text(ends[not is_by]) != "never"
+        if is_each and any(_text(asked) in _names_in(part) and _text(part) != _text(asked) for part in ends):
+            each = _Ends(self, [(m, asked, given)], apart=True).found  # ``T extends unknown ? keyof T : never`` has the names of each part
+            if len(each) != 1 or each[0][1] is None:
+                return None
+        if _inferred(by):  # ``T extends { key: infer K } ? K : never``: no name that K cannot be, and nobody knows whether T is of the form
+            return False if all(self._is_key(one, name, around) is False for one in _Ends(self, [end]).found) else None
+        if (decided := self._decided(end)) is not None:
+            return has(ends[not decided])
+        one, other = map(has, ends)
+        return one if one is other else None
+
+    def has_member(self, c: ClassInfo, name: str) -> bool | None:
+        """Whether each value of a type has a member of that name which all can see, as ``keyof`` asks; None where nobody can say."""
+        return self.worked_out((c, name, "has"), lambda: self._has_member(c, name))  # ``interface Till extends Omit<Shop, keyof Till>``
+
+    def _has_member(self, c: ClassInfo, name: str) -> bool | None:
+        if c.declares(name):
+            return not c.hides(name)
+        in_brackets = any(key.startswith("[") and not key.startswith("[Symbol.") for key in (*c.fields, *c.functions))
+        if c.entries is not None or in_brackets:  # ``[id: string]: Till`` names all of them, ``[K in Names]: Till`` some, ``[KEY]: Till`` one
+            return None
+        parts = c.parts or ([c.heritage] if c.shape and c.heritage is not None else [])
+        if not parts:
+            base = self.base_of(c)
+            return self.has_member(base, name) if base is not None else None if c.heritage is not None else False
+        answers = set[bool | None]()
+        for part in parts:
+            each = list[tuple[bool | None, bool]]()
+            for without, types, is_open in self._ends_of_part(c, part):
+                is_out = self._is_left_out(without, name)
+                for ty in types if not is_out else ():
+                    has = self.has_member(ty[1], name) if ty is not None and ty[0] == "class" else None
+                    each.append((None if is_out is None and has else has, is_open))
+                each += [(False, is_open)] if is_out else []
+            answers.add(_in_all(each))
+        return True if True in answers else None if None in answers else False
+
+    def alias(self, m: Module, ref: Any) -> tuple[Module, Any, list[Any]] | None:
+        """What a name of the project stands for that ``type`` gives to a type: where, the type, and the parameters of the alias."""
+        b = self.bind_reference(m, ref)
+        value = b[1].types.get(b[2]) if b is not None else None
+        if b is None or value is None or value.parent.type != "type_alias_declaration":
+            return None
+        declared = value.parent.child_by_field_name("type_parameters")
+        return b[1], value, [p for p in declared.named_children if p.type != "comment"] if declared is not None else []
+
+    @staticmethod
+    def arguments(m: Module, node: Any, given: _Given | None, at: Module, parameters: list[Any], inside: _Given) -> Iterator[_Type]:
+        """What stands for each parameter of an alias where it is named, ``Rest<Till>``: the type that is written there, or the default."""
+        args = _type_arguments(node)
+        for index, parameter in enumerate(parameters):
+            default = parameter.child_by_field_name("value")
+            yield (m, args[index], given) if index < len(args) else (at, default.named_children[0] if default is not None else None, inside)
 
     def choices(self, c: ClassInfo, name: str) -> list[str]:
         """The methods called *name* where several parts of ``A & B`` have one: they are overloads, and only the type checker
         knows which one a call takes. Also the one of a known part, where another part is not known and may have one, too."""
         sure = self._ways(c, name)
         ways = self._ways(c, name, known=True) or [] if sure is None else sure
-        return [way[-1].methods[name] for way in ways if name in way[-1].methods] if sure is None or len(ways) > 1 else []
+        return [way[-1].methods[name] for way in ways if name in way[-1].methods] if sure is None or not _is_one(ways, name) else []
 
     @cached_property
     def used_uncalled(self) -> set[str]:
@@ -1825,6 +2225,15 @@ class TsCallTracer:
         self._low = min(before, low)
         return self._types[key]
 
+    def as_written(self, ty: Any, declared: Any) -> Any:
+        """The type of a value in a variable with a written type: it has to fit that, so what nobody knows of it is one of those written. The same
+        for ``A & B`` that is none of them: what ``make(): Box & { made: true }`` gives is a Box or a Cup for ``let box: Box | Cup``."""
+        if ty is None or declared is None:
+            return ty or declared
+        written = _options(declared)
+        known = [o for o in _options(ty) if o[0] != "unknown" and (o in written or o[0] != "class" or not (o[1].joined or o[1].parts))]
+        return ty if len(known) == len(_options(ty)) else _agreed([*known, declared])
+
     def variable_ty(self, m: Module, name: str) -> Any:
         return self.worked_out((m.path, name), lambda: self._variable_ty(m, name))
 
@@ -1839,7 +2248,7 @@ class TsCallTracer:
             ty = _Walker(self, m).infer(value)
             if _has_object(ty) and ann is not None:
                 ty = None  # another object may take its place
-            return _as_written(self.after_writes(m, m.tree.root_node, name, ty), declared)
+            return self.as_written(self.after_writes(m, m.tree.root_node, name, ty), declared)
         if name in m.taken:
             pattern, value = m.taken[name]
             walker = _Walker(self, m)
@@ -2300,6 +2709,55 @@ def _both_ends(node: Any) -> list[Any]:
     return [end for part in ("consequence", "alternative") for end in _both_ends(node.child_by_field_name(part))]
 
 
+def _is_one(ways: list[list[ClassInfo]], name: str) -> bool:
+    """Whether a member can only be one: there is one way to it, or each leads to the same method, as in ``Shelf<Box> & Shelf<Crate>``."""
+    methods = {way[-1].methods.get(name) for way in ways}
+    return len(ways) <= 1 or (len(methods) == 1 and None not in methods)
+
+
+def _keys_of(literal: Any) -> list[str]:
+    """The names that an object literal writes itself."""
+    keys = (p.child_by_field_name("key") or p.child_by_field_name("name") or p for p in literal.named_children if p.type in _WRITTEN_KEYS)
+    return [name for name in map(member_key, keys) if not name.startswith("[")]
+
+
+def _in_all(answers: list[tuple[bool | None, bool]]) -> bool | None:
+    """Whether each of some types has a member, where it is known of each one, and which of them are only one end of a condition: None where these do not
+    say the same."""
+    if (False, False) in answers:
+        return False
+    said = {answer for answer, _ in answers}
+    return said.pop() if len(said) == 1 else None
+
+
+def _literal(node: Any) -> str | None:
+    """What a literal type says, however a text is quoted; None for what can be written in another way, too, ``0x10`` and ``"it\\'s"``, and for a
+    type that is no literal."""
+    if node is None or node.type != "literal_type":
+        return None
+    said, text = _fixed_text(node.named_children[0]) if node.named_children else None, _text(node)
+    if said is not None:
+        return f"'{said}'" if "\\" not in text else None
+    return text if text in ("true", "false", *_NO_VALUE) or re.fullmatch(r"0|[1-9]\d{0,14}", text) else None
+
+
+def _is_no_value(node: Any) -> bool:
+    return node is not None and node.type in ("literal_type", "predefined_type") and _text(node) in _NO_VALUE
+
+
+def _is_of_the_form(template: Any, name: str) -> bool | None:
+    """Whether a name is one of ``on${string}``, or of ``on${infer Name}``; None for one with another type in it."""
+    pattern = ""
+    for part in template.named_children:
+        if part.type == "template_type" and re.fullmatch(r"\$\{\s*(?:string|infer\s+[\w$]+)\s*\}", _text(part)):
+            pattern += ".*"
+        elif part.type == "string_fragment":
+            pattern += re.escape(_text(part))
+        else:
+            return None
+    return re.fullmatch(pattern, name, re.DOTALL) is not None
+
+
 def _inferred(pattern: Any) -> list[str]:
     """The names after ``infer`` in a type."""
     found, stack = [], [pattern] if pattern is not None else []
@@ -2321,7 +2779,7 @@ class _Stands:
     """The types that stand for a type parameter, and who reads it: they are told of each one that is found later, too."""
 
     types: dict[tuple[Any, ...], _Type] = field(default_factory=dict)
-    readers: list[Callable[[_Type], None]] = field(default_factory=list)
+    readers: list[tuple[Callable[[_Type], None], bool, bool]] = field(default_factory=list)  # and how it was come to, see `_Ends.later`
 
 
 @dataclass(eq=False)
@@ -2340,7 +2798,12 @@ class _Known:
 
 
 _Type = tuple[Module, Any, _Given | None]  # a type as it is written, in which module, and what stands for the names in it
+_Without = tuple[tuple[str, _Type], ...]  # ``Omit`` or ``Pick``, and the names that it is given
 _On = tuple["ClassInfo", "ClassInfo"]  # of a method that is called: the class that has it, and the one it is called on
+
+
+def _known(m: Module, stands: dict[str, Any]) -> _Given:
+    return _Given({name: _Stands({(name,): (m, _Known(ty), None)}) for name, ty in stands.items()})
 
 
 def _place(ty: _Type) -> tuple[Any, ...]:
@@ -2358,15 +2821,25 @@ class _Ends:
     one is told of each type that comes later. So a type that names itself in thirty branches costs thirty steps, not all the ways
     through them, and what it adds to itself is nothing new."""
 
-    def __init__(self, tracer: TsCallTracer, types: list[_Type]) -> None:
+    def __init__(self, tracer: TsCallTracer, types: list[_Type], *, apart: bool = False, names: bool = False) -> None:
+        """*apart*: ``Omit<A, K>`` and ``Pick<A, K>`` are ends, not the ``A`` in them, and so is ``undefined``. *names*: ``X extends Y ? A : B`` is one, and
+        an alias is entered for each place that names it: ``Keys<A> | Keys<B>`` are the names of A and those of B, not those of ``A | B``."""
         self.tracer = tracer
+        self.apart, self.names = apart, names
         self.found: list[_Type] = []
+        self.is_open: list[bool] = []  # of each: only one end of a condition, or of a type parameter what it extends
+        self._open_now, self._there_now = False, False
         self.seen: set[tuple[Any, ...]] = set()
-        self.entered: dict[tuple[str, str], _Given] = {}
-        self.work: deque[tuple[Callable[[_Type], None], _Type]] = deque((self.follow, ty) for ty in types)
+        self.entered: dict[tuple[Any, ...], _Given] = {}
+        self.uses: Counter[tuple[str, int]] = Counter()
+        self.work: deque[tuple[Callable[[_Type], None], _Type, bool, bool]] = deque((self.follow, ty, False, False) for ty in types)
         while self.work:
-            read, ty = self.work.popleft()
+            read, ty, self._open_now, self._there_now = self.work.popleft()
             read(ty)
+
+    def later(self, read: Callable[[_Type], None], ty: _Type, *, is_open: bool = False, is_there: bool = False) -> None:
+        """*is_there*: behind ``NonNullable``, which takes ``undefined`` and ``null`` out."""
+        self.work.append((read, ty, self._open_now or is_open, self._there_now or is_there))
 
     def follow(self, ty: _Type) -> None:
         if (place := _place(ty)) in self.seen:
@@ -2374,12 +2847,15 @@ class _Ends:
         self.seen.add(place)
         m, node, given = ty
         inner = self.inside(m, node) if node is not None else None
-        if node is not None and node.type == "conditional_type":
+        if node is not None and node.type == "conditional_type" and not self.names:
             self.condition(m, node, given)
-        elif inner is not None:
-            self.work.extend((self.follow, (m, c, given)) for c in inner)
+        elif inner is not None and node is not None:
+            is_there = node.type == "generic_type" and self.tracer.library_type(m, node)[0] == "NonNullable"
+            for c in inner:
+                self.later(self.follow, (m, c, given), is_there=is_there)
         elif node is None or not (node.type in _TYPE_NAMES or node.type == "generic_type") or not self.named(m, node, given):
             self.found.append(ty)
+            self.is_open.append(self._open_now)
 
     def inside(self, m: Module, node: Any) -> list[Any] | None:
         """The types a type is one of, without a look at what its names stand for; None for one that is itself an end."""
@@ -2387,11 +2863,11 @@ class _Ends:
             return [next((c for c in node.named_children if c.type != "comment"), None)]
         if node.type == "union_type":
             return [c for c in node.named_children if c.type != "comment"]
-        if node.type in ("literal_type", "predefined_type") and _text(node) in _NO_VALUE:
+        if node.type in ("literal_type", "predefined_type") and _text(node) in (_NO_VALUE if not self.apart or self._there_now else ("never",)):
             return []
         if node.type == "generic_type":
             name, args = self.tracer.library_type(m, node)
-            return args[:1] if args and name in builtin.SAME_MEMBERS else None
+            return args[:1] if args and name in builtin.SAME_MEMBERS and not (self.apart and name in ("Omit", "Pick")) else None
         return None
 
     def named(self, m: Module, node: Any, given: _Given | None) -> bool:
@@ -2401,25 +2877,24 @@ class _Ends:
             self.read(given.names[_text(ref)], self.follow)
             return True
         if (parameter := _type_parameter(ref)) is not None:
-            self.work.append((self.follow, (m, _bound_of(parameter, ref), given)))
+            self.later(self.follow, (m, _bound_of(parameter, ref), given), is_open=True)
             return True
-        if self.tracer.is_shadowed(ref) or self.tracer.class_named(m, ref) is not None:
+        if self.tracer.is_shadowed(ref):
             return False
-        b = self.tracer.bind_reference(m, ref)
-        value = b[1].types.get(b[2]) if b is not None else None
-        if b is None or value is None or value.parent.type != "type_alias_declaration":
+        alias = self.tracer.alias(m, ref) if self.apart or self.tracer.class_named(m, ref) is None else None
+        if alias is None or (self.tracer.class_named(m, ref) is not None and not self.tracer.leaves_some_out(*alias[:2])):
             return False
-        declared = value.parent.child_by_field_name("type_parameters")
-        parameters = [p for p in declared.named_children if p.type != "comment"] if declared is not None else []
-        if (inside := self.entered.get((b[1].path, b[2]))) is None:
-            inside = _Given({_text(p.child_by_field_name("name")): _Stands() for p in parameters})
-            self.entered[b[1].path, b[2]] = inside
-            self.work.append((self.follow, (b[1], value, inside)))
-        args = _type_arguments(node)
-        for index, parameter in enumerate(parameters):
-            default = parameter.child_by_field_name("value")
-            written = (b[1], default.named_children[0] if default is not None else None, inside)
-            self.give(inside.names[_text(parameter.child_by_field_name("name"))], (m, args[index], given) if index < len(args) else written)
+        at, value, parameters = alias
+        place = (at.path, value.start_byte)
+        key = (*place, *_place((m, node, given))) if self.names and parameters else place
+        if (inside := self.entered.get(key)) is None:
+            self.uses[place] += 1
+            if self.uses[place] > _MAX_USES:
+                return False
+            inside = self.entered[key] = _Given({_text(p.child_by_field_name("name")): _Stands() for p in parameters})
+            self.later(self.follow, (at, value, inside))
+        for parameter, ty in zip(parameters, self.tracer.arguments(m, node, given, at, parameters, inside), strict=True):
+            self.give(inside.names[_text(parameter.child_by_field_name("name"))], ty)
         return True
 
     def condition(self, m: Module, node: Any, given: _Given | None) -> None:
@@ -2429,8 +2904,8 @@ class _Ends:
         if names := _inferred(pattern):
             inside = _Given({**(given.names if given is not None else {}), **{name: _Stands() for name in names}})
             self.match((m, node.child_by_field_name("left"), given), (m, pattern, inside))
-        self.work.append((self.follow, (m, node.child_by_field_name("consequence"), inside)))
-        self.work.append((self.follow, (m, node.child_by_field_name("alternative"), given)))
+        self.later(self.follow, (m, node.child_by_field_name("consequence"), inside), is_open=True)
+        self.later(self.follow, (m, node.child_by_field_name("alternative"), given), is_open=True)
 
     def match(self, ty: _Type, pattern: _Type) -> None:
         """Gives the names that a pattern infers what a type has in their place. Nobody knows it for a type of another form."""
@@ -2472,11 +2947,13 @@ class _Ends:
     def give(self, stands: _Stands, ty: _Type) -> None:
         if (place := _place(ty)) not in stands.types:
             stands.types[place] = ty
-            self.work.extend((read, ty) for read in stands.readers)
+            self.work.extend((read, ty, self._open_now or is_open, self._there_now or is_there) for read, is_open, is_there in stands.readers)
 
     def read(self, stands: _Stands, reader: Callable[[_Type], None]) -> None:
-        stands.readers.append(reader)
-        self.work.extend((reader, ty) for ty in stands.types.values())
+        is_several = self.names and len(stands.types) > 1  # it was read for several places at once: each of them has one of these
+        stands.readers.append((reader, self._open_now or is_several, self._there_now))
+        for ty in stands.types.values():
+            self.later(reader, ty, is_open=is_several)
 
 
 def _ident(b: tuple) -> tuple:
@@ -2861,13 +3338,6 @@ def _like(ty: Any) -> Any:
     return _agreed([ty, None]) if any(option[0] == "held" for option in _options(ty)) else ty
 
 
-def _as_written(ty: Any, declared: Any) -> Any:
-    """The type of a value in a variable with a written type: it has to fit that, so what nobody knows of it is one of those written."""
-    if ty is None or declared is None or all(option[0] != "unknown" for option in _options(ty)):
-        return ty or declared
-    return _agreed([*(option for option in _options(ty) if option[0] != "unknown"), declared])
-
-
 def _may_be_several(ty: Any) -> bool:
     """Whether the value of a variable says more than the type written on it."""
     return ty is None or ty[0] == "one of"
@@ -2917,6 +3387,18 @@ def _stands_in(parameter: Any, ann: Any) -> bool:
     return named is not None and named[0] == parameter
 
 
+def _says(parameter: Any, ann: Any) -> bool:
+    """Whether the argument for a type says what a type parameter in it is: not for ``keyof T`` and ``NoInfer<T>``."""
+    todo = [ann] if ann is not None else []
+    while todo:
+        node = todo.pop()
+        if node.type == "type_identifier" and _type_parameter(node) == parameter:
+            return True
+        is_silent = node.type == "index_type_query" or (node.type == "generic_type" and _text(node.child_by_field_name("name")) == "NoInfer")
+        todo += node.named_children if not is_silent else []
+    return False
+
+
 def _or_its_default(c: ClassInfo, ann: Any) -> Any:
     """The annotation of a member, or the default of the type parameter that it names where nothing else is known of that: ``any`` for ``data: T`` of
     ``interface Read<T = any>``."""
@@ -2959,6 +3441,17 @@ def _asks_for_no_more(function: Any, asked: Any) -> bool | None:
     if _takes_count(asked, len(needed)) or len(needed) <= len(_parameters(asked)):
         return True
     return False if any(p.child_by_field_name("type") is not None for p in needed) else None
+
+
+def _names_in(ann: Any) -> set[str]:
+    """The names of types in a type, those after ``infer`` too."""
+    found, todo = set[str](), [ann]
+    while todo:
+        node = todo.pop()
+        if node.type == "type_identifier":
+            found.add(_text(node))
+        todo += node.named_children
+    return found
 
 
 @lru_cache(maxsize=_MAX_KEPT)
@@ -3318,7 +3811,7 @@ class _Walker:
             if _has_object(ty) and ann is not None:
                 ty = None
             home = self.tr.scope_of(self.m, name)
-            ty = _as_written(self.tr.after_writes(self.m, _function_around(declarator), _text(name), ty, home), declared)
+            ty = self.tr.as_written(self.tr.after_writes(self.m, _function_around(declarator), _text(name), ty, home), declared)
         return {_text(name): ty} if name.type == "identifier" else self.destructured(name, ty) if ty else {}
 
     # -- variables that change -------------------------------------------------------------------------------------
@@ -3363,7 +3856,7 @@ class _Walker:
                     types.append(None)  # that one, or anything
             if ty is not None and ty[0] == "obj" and written is None and (first := self.first_type(flow)) is not None:
                 ty = (*ty[:3], first)  # ``form = { ...methods }``: what it does not show is as in the type that it has to fit
-            types.append(("held", ty[1]) if ty is not None and ty[0] == "function" else _as_written(ty, declared))
+            types.append(("held", ty[1]) if ty is not None and ty[0] == "function" else self.tr.as_written(ty, declared))
         around = flow.scope if flow.scope.type in _FUNCTIONS or flow.scope.parent is None else _function_around(flow.scope)
         home = flow.scope if flow.scope.parent is not None else None
         return self.tr.after_writes(self.m, around, flow.name, _agreed(types), home)
@@ -4374,7 +4867,53 @@ class _Walker:
 
     def said_of(self, literal: Any) -> list[Any]:
         """The types that are written for the place an object literal stands in, None for one that cannot be read."""
-        return [self.tr.ty_from_annotation(m, ann) for m, ann in self.expected(literal)]
+        found = []
+        for m, ann in self.expected(literal):
+            # In ``put(element, { x: 1 })`` of ``put<T extends Line | Arrow>(element: T, extra: Partial<T>)`` T is what the element is, and where nobody
+            # can read that it is one of these, or more than that.
+            asked = self.tr.parameters_with_members(m, ann).values()
+            told = {_text(p.child_by_field_name("name")): self.told_beside(literal, m, p) for p in asked}
+            ty = self.tr.ty_in_call(m, ann, told) if told and None not in told.values() else None
+            ways = [option[1] for option in _options(ty) if option[0] == "class"] if ty is not None else []
+            if len(ways) < len(_options(ty)) or not all(any(self.tr._ways(c, name) for c in ways) for name in _keys_of(literal)):  # a part is not known
+                ty = self.tr.ty_from_annotation(m, ann)
+                if asked and (others := self.tr.parts_without(m, ann)) is not None:  # ``T & { gone: 1 }``: a T that nobody can read may declare all of it
+                    has = lambda one, name: all(o[0] == "class" and self.tr._ways(o[1], name) for o in _options(one))  # noqa: E731
+                    sure = {name for name in _keys_of(literal) if any(one is not None and has(one, name) for one in others)}
+                    found.append((OWN, frozenset(sure), "all but these"))
+                ty = _agreed([ty, MORE]) if ty is not None and asked else ty
+            own = {name for one in told.values() if one is not None for option in _options(one) if option[0] == "obj" for name in option[2]}
+            found += [ty, (OWN, frozenset(own))] if own else [ty]  # ``const box = { ...made(), size: 1 }; put(box, { size: 2 })``: that of the box
+        return found
+
+    def told_beside(self, literal: Any, m: Module, parameter: Any) -> Any:
+        """What a type parameter stands for in the call that an object literal is written in, by the other arguments, or by the object that has the
+        method, ``new Store<Shop>().set({ .. })``. Where none of them says it, it is what it extends; None where one does that nobody can read."""
+        at = literal
+        while (at := at.parent) is not None and at.type in _HANDS_ON:
+            if at.type != "arguments":
+                continue
+            call, function = at.parent, parameter.parent.parent
+            if any(other is m and f == function for other, f in self.callee_functions(call)):
+                if call.child_by_field_name("type_arguments") is not None:  # ``put<Arrow>(...)``
+                    return self.stands_for(call, m, parameter, {}, literal)
+                said = list[Any]()
+                for index, argument in enumerate(_arguments(call)):
+                    ann = _parameter_type(function, index)
+                    if argument.start_byte <= literal.start_byte < argument.end_byte:
+                        if (asked := _plain_type(ann)) is not None and asked.type == "type_identifier" and _type_parameter(asked) == parameter:
+                            return None  # ``put({ size: 1 })`` for a ``T``: it is this very object
+                    elif _says(parameter, ann):
+                        said += self.said_by(parameter, m, ann, argument, literal)
+                said = [ty for ty in said if ty is not _TAKES_IT]
+                constraint = parameter.child_by_field_name("constraint")
+                if not said:
+                    return self.tr.ty_from_annotation(m, constraint.named_children[0]) if constraint is not None else None
+                is_read = all(ty == said[0] for ty in said) and all(option[0] in ("class", "obj") for option in _options(said[0]))
+                return said[0] if is_read else None  # which one of two TypeScript takes hangs on how each of them is asked for
+            if (around := self.stands_around(call).get(_text(parameter.child_by_field_name("name")))) is not None and around[0] == parameter:
+                return around[1]
+        return None
 
     def said_of_this(self, this: Any) -> list[Any]:
         """The same for ``this`` in a method of such a literal."""
