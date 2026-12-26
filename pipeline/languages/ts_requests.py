@@ -555,7 +555,10 @@ class _NamesOfTheTracer:
         return self.requests.declared(at, node)
 
     def function_named(self, at: Module, name: str) -> tuple[Module, Node] | None:
-        return next(iter(self.tr.functions_named(self.tr.bind_module_name(at, name))), None)
+        """None also where the name may stand for a function that cannot be read here, ``export let settings: any``: the tracer says so by a function
+        that is None. Whoever calls it then does something that nobody knows."""
+        found: tuple[Module, Node | None] | None = next(iter(self.tr.functions_named(self.tr.bind_module_name(at, name))), None)
+        return (found[0], found[1]) if found is not None and found[1] is not None else None
 
     def package_of(self, at: Module, name: str) -> str | None:
         bound = self.tr.bind_module_name(at, name)
