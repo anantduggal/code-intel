@@ -874,6 +874,10 @@ def test_a_module_that_is_loaded_behind_a_comment(tmp_path: Path) -> None:
         "apart": 'export const load = () => import /* later */ ("./shop")\n',
         "awaited": 'export const held = await import(/* later */ "./shop")\n',
         "require": 'export const held = require(/* "./other" */ "./shop")\n',
+        **{  # what ends a line, by https://tc39.es/ecma262/#sec-line-terminators
+            name: f'export const load = () => import( // later{end}"./shop")\n'
+            for name, end in {"cr": "\r", "separator": "\u2028", "paragraph": "\u2029"}.items()
+        },
     }
     shop = "export function open() { return 1 }\n\nfunction one() { return 1 }\n\nfunction two() { return 2 }\n\nexport default one\n"
     files = {"src/shop.ts": shop}
