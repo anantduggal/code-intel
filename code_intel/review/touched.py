@@ -27,7 +27,7 @@ from code_intel.review.engine import parse_range
 from code_intel.review.fields import _module_names
 from code_intel.review.file_values import VALUE_KINDS, file_values
 from code_intel.review.go_types_same import GoTypes
-from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, Differs, Head, differs, exported_apart, head_of, is_asked_for
+from code_intel.review.heads import ASKED, LESS_TO_SET, NEW, TYPE_PARAMETERS, Differs, Head, differs, exported_apart, head_of, is_asked_for
 from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, dropped_attributes, module_level_lines, python_code, quiet_lines
 from code_intel.review.parameters import TS
@@ -36,7 +36,6 @@ from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, as_lines, read_blob, read_listed
 from code_intel.review.ts_types import Sides, Types
-from code_intel.review.wording import says
 from pipeline.call_tracer import _is_property
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
@@ -216,7 +215,7 @@ def _compare(
         if modified or added or removed or implicit:
             dropped = dropped_attributes(was.defined(before), now.defined(n)) if modified and before is not None else frozenset()
             fields, only = _fields_of(was, before, removed, now, n, added) if modified and before is not None else ((), False)
-            fields_differ = _fields_differ(was, before, now, n, go, fields) if before is not None else {}
+            fields_differ = _fields_differ(was, before, now, n, sides, go, fields) if before is not None else {}
             if suffix(now.written) == ".go":  # ``Data interface{}`` that becomes ``Data any``
                 same = {f.name for f in fields if f.change == "changed" and f.name in fields_differ and not fields_differ[f.name].what}
                 fields = tuple(replace(f, change="moved") if f.name in same else f for f in fields if f.name not in same or f.has_moved)
@@ -272,8 +271,7 @@ def _differs(was: _File, before: Node, now: _File, n: Node, sides: Sides, go: Go
     is_retyped = False
     if n.kind in _RUNS and (had := was.annotated(before)) is not None and (has := now.annotated(n)) is not None:
         new, is_retyped = in_the_words_of(had, has, old, new)
-    is_go, is_one = suffix(now.written) == ".go", _says_one(was, now, sides, go)
-    found = differs(old, new, is_exported_apart=exported_apart(now.root, n.name), is_one=is_one, by_place=is_go)
+    found = _compared(was, old, now, new, sides, go, is_exported_apart=exported_apart(now.root, n.name))
     has_no_constructor = "constructor" in implicit
     more = ["a method that Python calls by itself is gone"] if implicit and not has_no_constructor else []
     if len(was.defined(before)) > len(now.defined(n)) and _is_property(n):
@@ -281,25 +279,32 @@ def _differs(was: _File, before: Node, now: _File, n: Node, sides: Sides, go: Go
     return replace(found, what=(*found.what, *more), has_no_constructor=has_no_constructor, is_retyped=is_retyped)
 
 
-def _says_one(was: _File, now: _File, sides: Sides, go: GoTypes) -> Callable[..., bool] | None:
-    """Who says in the language of a file whether two types are one. In TypeScript the same words are: what changed below them is told where it
-    changed."""
+def _compared(was: _File, old: Head, now: _File, new: Head, sides: Sides, go: GoTypes, *, is_exported_apart: bool) -> Differs:
+    """By the types where the language of the file has somebody who reads them. In TypeScript once more as who calls a function sees it."""
     if suffix(now.written) == ".go":
-        return go.same(was.path, now.path)
+        return differs(old, new, is_exported_apart=is_exported_apart, is_one=go.same(was.path, now.path))
     if suffix(now.written) not in TS:
-        return None
-    same = Types(sides, was.path, now.path).same
-    return lambda old, new, *, is_taken=False: says(old) == says(new) or same(old, new, is_taken=is_taken)
+        return differs(old, new, is_exported_apart=is_exported_apart)
+    places = sides, was.path, now.path, old.function, new.function
+    found = differs(old, new, is_exported_apart=is_exported_apart, is_one=Types(*places).says_one)
+    if not found.what or new.function is None:
+        return found
+    types = Types(*places, for_a_call=True)
+    seen = {*differs(old, new, is_exported_apart=is_exported_apart, is_one=types.says_one).what}
+    if types.asks_no_other:
+        seen.discard(TYPE_PARAMETERS)
+    return replace(found, unseen=frozenset({*found.what} - seen))
 
 
-def _fields_differ(was: _File, before: Node, now: _File, n: Node, go: GoTypes, fields: tuple[ChangedField, ...]) -> dict[str, Differs]:
+def _fields_differ(
+    was: _File, before: Node, now: _File, n: Node, sides: Sides, go: GoTypes, fields: tuple[ChangedField, ...]
+) -> dict[str, Differs]:
     out = {}
     for f in fields:
         if f.change == "added":
             out[f.name] = now.new(n, f.name)
         elif f.change == "changed" and (old := was.head(before, f.name)) is not None and (new := now.head(n, f.name)) is not None:
-            is_go = suffix(now.written) == ".go"
-            out[f.name] = differs(old, new, is_exported_apart=False, is_one=go.same(was.path, now.path) if is_go else None, by_place=is_go)
+            out[f.name] = _compared(was, old, now, new, sides, go, is_exported_apart=False)
     return out
 
 

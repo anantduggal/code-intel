@@ -44,12 +44,18 @@ failed 73 of the 127 commits in which every changed function that was compared h
 - The check fails for what will break, and wherever the parameters are different and nobody can tell that a call fits: a React component, C
   and C++, `price(*row)`, a function that is handed on, a parameter of another type. In TypeScript a type that takes all that it took
   (`number | string` for `number`) fits, and one that can no longer be left out takes no `undefined` any more: that call "may not fit"
-  unless a value is written there. The check passes who only gets another result, and a parameter that only has another name, unless the call
-  gives it by its name; the report names them.
+  unless a value is written there. The check passes who only gets another result; the report names them.
+- A parameter that only has another name is no change where a call gives by the place: TypeScript, JavaScript, Go, Rust, Java and C. Names that
+  stand in another place among the same types are told, `(from, to)` that becomes `(to, from)`, since nothing else shows that a call gives one for
+  the other. In TypeScript that holds wherever the name stands: `a is Row`, `keyof typeof row`, in a callback, for a part of a tuple. Python can
+  give by name, so the report names who calls it.
+- A type parameter of TypeScript that is new or gone is that default for who calls the function, if it has one (`<T, R = T>`). Without a default
+  it is no change either for a call that writes no types, unless a type that was there names it now. For a class that implements
+  the interface it is a change: the compiler refuses the old method (TS2416). A call that writes its type arguments breaks where the function
+  takes another number of them (TS2558).
 - An annotation that comes where Python had none says nothing new of a call (PEP 484: without one it is `Any`), and so do the arguments of a
   generic that had none. That holds without a decorator, or under one from the standard library: another one can read the annotation when it runs.
-- A Go type in other words (`any` for `interface{}`, `os.FileMode` for `fs.FileMode`) is no changed type, and another name for a parameter is no change there: no call
-  can say it. Names that stand in another place among the same types are told, since nothing else shows that a call gives one for the other.
+- A Go type in other words (`any` for `interface{}`, `os.FileMode` for `fs.FileMode`) is no changed type.
 - The types of what a call gives are asked in Go alone. A changed type is "may not fit" elsewhere, and so is a call of a name with several
   signatures in TypeScript, unless none of them takes so many arguments. A TypeScript type that only has another name (`type Id = string`; for
   a parameter also an interface with the same members) is no changed type.
