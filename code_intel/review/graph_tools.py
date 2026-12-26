@@ -42,7 +42,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS
@@ -74,12 +74,15 @@ HANDED_OVER = "REFERENCES"  # as a value: in a list of steps, a table of handler
 #: number of calls says that: with a project open to it a model looks up 48 things in the middle, many at once.
 ASKING_SECONDS = 300
 NO_MORE = "No more calls: what there was for them is used up. Decide now with what you have; where the code that decides is still missing, say which."
+_WIDE_USED = "There is no room left for a wide answer. Ask for exact file and line ranges in the rounds that are left."
 A_TURN = 1.0  # seconds without a question: the next one comes from another turn of the model, those of one turn follow each other at once
 ROOM = "what it may read"
 _TOO_LITTLE = 2_000  # tokens: with less room no answer worth a turn fits
+_CUT = "[cut here: this wide answer used its share]"
 SOON_OVER = 60  # seconds before that, each answer says so: a model has no clock
 #: What one call can ask at once, and the room that the code of all of them has together.
 MOST_AT_ONCE = 8
+MAX_PLACE_LINES = 200
 ROOM_TOKENS = 12_000
 MAX_LINES = 40
 MAX_CHARS = 4000
@@ -342,10 +345,71 @@ def _each(symbol: str | list[str], ask: Callable[[str, int], str]) -> str:
     """The answer for a name; for several, one after the other, each below its name. *ask* hears how many share the room."""
     if isinstance(symbol, str):
         return ask(symbol, 1)
-    names = list(dict.fromkeys(symbol))
-    now, later = names[:MOST_AT_ONCE], names[MOST_AT_ONCE:]
+    now, later = _names(symbol)
     more = [f"Not answered, for {MOST_AT_ONCE} fit in one call; ask again: {', '.join(later)}"] if later else []
     return "\n\n".join([*(f"=== {name}\n{ask(name, len(now))}" for name in now), *more]) or "Give a name, or a list of names."
+
+
+def _names(symbol: list[str]) -> tuple[list[str], list[str]]:
+    """The first distinct names and any that need another call."""
+    names = list(dict.fromkeys(symbol))
+    return names[:MOST_AT_ONCE], names[MOST_AT_ONCE:]
+
+
+def _within_share(text: str, tokens: int) -> str:
+    if estimate_tokens(text) <= tokens:
+        return text
+    chars = tokens * 4 - len(_CUT)
+    if chars < 0:
+        return ""
+    end = text.rfind("\n", 0, chars)
+    return f"{text[:end]}\n{_CUT}" if end > 0 else _CUT
+
+
+class _ReplyPart(NamedTuple):
+    text: str
+    wide: bool = True
+
+
+def _requested_places(report: Report, args: dict[str, Any]) -> dict[str, tuple[str, int, int]]:
+    """Recognize explicit line requests using the same name and path rules as context."""
+    from code_intel.review.code_of import named_place  # the relay does not use the graph
+
+    ctx, symbol = report.context, args.get("symbol")
+    if ctx is None or args.keys() - {"symbol", "include"}:
+        return {}
+    if isinstance(symbol, str):
+        names = [symbol]
+    elif isinstance(symbol, list) and all(isinstance(name, str) for name in symbol):
+        names, _ = _names(symbol)
+    else:
+        return {}
+    return {name: place for name in names if (place := named_place(ctx.hix, name)) is not None}
+
+
+def _with_places(
+    report: Report, repo: Path, args: dict[str, Any], places: dict[str, tuple[str, int, int]], has_room: bool
+) -> list[_ReplyPart]:
+    """A mixed context call keeps its order. Only the names without an exact range spend answer room."""
+    from code_intel.review.code_of import place_lines  # the relay does not use the graph
+
+    assert report.context is not None
+    ix, symbol = report.context.hix, args["symbol"]
+    if isinstance(symbol, str):
+        return [_ReplyPart(place_lines(ix, *places[symbol]), False)]
+    names, later = _names(symbol)
+    parts: list[_ReplyPart] = []
+    for name in names:
+        if name in places:
+            parts.append(_ReplyPart(f"=== {name}\n{place_lines(ix, *places[name])}", False))
+        elif has_room:
+            text = answer(report, repo, "context", {**args, "symbol": name})
+            parts.append(_ReplyPart(f"=== {name}\n{text}"))
+    if not has_room and len(places) < len(names):
+        parts.append(_ReplyPart(_WIDE_USED, False))
+    if later:
+        parts.append(_ReplyPart(f"{len(later)} names left out. Ask for them in groups of up to {MOST_AT_ONCE}.", False))
+    return parts
 
 
 def _review_context(report: Report, tokens: int, flag: str | None, page: int) -> str:
@@ -384,12 +448,17 @@ def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> st
         tools.keep(draw, begun, {"tool": FOUND, "args": args, "chars": len(text), "first": text, "in_time": False})
         return text
     left_out: list[tuple[str, int]] = []
-    if not (gone := tools.used_up(draw)):
-        text = tools.gave(draw, answer(tools.report, tools.repo, tool, args, left_out), left_out)
+    places = _requested_places(tools.report, args) if tool == "context" else {}
+    if not (gone := tools.used_up(draw, wide=not places)):
+        if places:
+            parts = _with_places(tools.report, tools.repo, args, places, not tools.used_up(draw))
+        else:
+            parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, left_out))]
+        text = tools.gave(draw, parts, left_out)
         if (left := tools.left(draw)) is not None and left < SOON_OVER:
             text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then write your answer.]"
     else:
-        text = NO_MORE
+        text = _WIDE_USED if gone == ROOM else NO_MORE
     tools.saw(draw, sites(text))
     said = {"tool": tool, "args": args, "chars": len(text), "first": text.split("\n", 1)[0][:200], "in_time": not gone}
     said |= {"used_up": gone} if gone else {}
@@ -404,7 +473,7 @@ class Clock:
 
     seconds: float = ASKING_SECONDS
     turns: int | None = None
-    tokens: int | None = None  # of all that is read: the question and the answers
+    tokens: int | None = None  # the question and wide answers; explicit file ranges are exempt
     question: int = 0  # of these the question's
     again: float = 0.0  # what a token costs that is sent once more, where a new one costs 1: each turn takes so much of all before it
 
@@ -503,10 +572,20 @@ class GraphTools:
                 self._open[draw], self._quiet[draw] = self._open[draw] - 1, time.monotonic()
 
     def _room(self, draw: int, tokens: int) -> int:
-        """Of *tokens*, how many the next answers may have."""
+        """Of *tokens*, how many the next wide answers may have."""
         return int(tokens - self.clock.question - self._given[draw] - self._again.get(draw, 0.0))
 
-    def used_up(self, draw: int) -> str:
+    def _share(self, draw: int, tokens: int) -> int:
+        """Room for one reply, with a share for calls already waiting and for each round still to come."""
+        clock = self.clock
+        future = max(clock.turns - self._turns[draw], 0) if clock.turns is not None else 0
+        rereads = future * clock.again
+        # Keep the future charge for what is already read, then divide the rest at the price of reading each new reply again.
+        room = self._room(draw, tokens) - rereads * (clock.question + self._given[draw])
+        calls = max(self._open[draw], 1) + future
+        return min(ROOM_TOKENS, max(int(room / ((1 + rereads) * calls)), 0))
+
+    def used_up(self, draw: int, *, wide: bool = True) -> str:
         """What there is no more of for this call of *draw*, "" where it still gets an answer."""
         with self._lock:
             now, most = time.monotonic(), self.clock
@@ -514,7 +593,7 @@ class GraphTools:
                 return f"its {most.seconds:.0f} seconds"
             if most.turns is not None and self._turns[draw] > most.turns:
                 return f"its {most.turns} rounds of questions"
-            return ROOM if most.tokens is not None and self._room(draw, most.tokens) <= 0 else ""
+            return ROOM if wide and most.tokens is not None and self._share(draw, most.tokens) <= 0 else ""
 
     def left(self, draw: int) -> float | None:
         """The seconds in which calls of *draw* still get an answer; None before the first one."""
@@ -527,24 +606,29 @@ class GraphTools:
             self.issues.setdefault(draw, []).append(issue)
             return f"Noted, {len(self.issues[draw])} in all."
 
-    def gave(self, draw: int, text: str, left: list[tuple[str, int]]) -> str:
-        """The answer as it goes out: no longer than there is room for, and with what is left for others."""
+    def gave(self, draw: int, parts: list[_ReplyPart], left: list[tuple[str, int]]) -> str:
+        """Explicit file ranges go out in full. Only the wide parts use the call's share of answer room."""
         with self._lock:
             most, said = self.clock, ""
+            body = [part.text for part in parts]
             if most.tokens is not None:
-                room = max(
-                    self._room(draw, most.tokens), 0
-                )  # it can be gone since this one was let in: others of the same turn were answered first
-                if estimate_tokens(text) > room:
-                    text = f"{text[: max(text.rfind(chr(10), 0, room * 4), 0)]}\n[cut here: there is no room for more]"
-                self._given[draw] += estimate_tokens(text)
+                share = self._share(draw, most.tokens)
+                wide = sum(part.wide for part in parts)
+                for n, part in enumerate(parts):
+                    if part.wide:
+                        text = _within_share(part.text, share // wide)
+                        spent = estimate_tokens(text)
+                        self._given[draw] += spent
+                        share, wide = share - spent, wide - 1
+                        body[n] = text
                 turns = f"Rounds of questions left: {most.turns - self._turns[draw]}. " if most.turns is not None else ""
                 room = max(self._room(draw, most.tokens), 0)
-                last = room < _TOO_LITTLE or (most.turns is not None and self._turns[draw] >= most.turns)
-                one_more = room < most.tokens // 6 or (most.turns is not None and self._turns[draw] == most.turns - 1)
+                last = room < _TOO_LITTLE if most.turns is None else self._turns[draw] >= most.turns
+                one_more = room < most.tokens // 6 if most.turns is None else self._turns[draw] == most.turns - 1
                 said = "This was the last round: write your answer now." if last else f"{turns}Tokens of answers left: {room:,}."
                 if one_more and not last:  # said before it, for afterwards nothing can be asked any more
                     said += " The next round of questions is the last one: ask all that is still open, and then write your answer."
+            text = "\n\n".join(filter(None, body))
             self.answers.setdefault(draw, []).append(text)
             self.left_out.setdefault(draw, set()).update(left)
             return f"{text}\n\n[{said}]" if said else text

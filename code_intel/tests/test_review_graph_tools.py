@@ -508,27 +508,27 @@ def test_a_budget_of_turns_and_text_is_told_with_each_answer_and_kept(change, mo
     repo, report = change
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
-    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000)) as tools:
-        draw = tools.next_draw()
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000))
+    draw = tools.next_draw()
 
-        def ask(**args: str) -> str:
-            return gt._ask(str(tools.socket), draw, "callers", {"symbol": "total"} | args)
+    def ask() -> str:
+        return _forwarded(tools, draw, "callers", "total")
 
-        first, beside = ask(), ask()  # one turn: nothing lies between them
-        said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
-        left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
-        assert said in first and said in beside and left[1] < left[0]
-        assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
-        now[0] += gt.A_TURN
-        assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
-        now[0] += gt.A_TURN
-        assert ask() == gt.NO_MORE
+    first, beside = ask(), ask()  # one turn: nothing lies between them
+    said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
+    left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
+    assert said in first and said in beside and left[1] < left[0]
+    assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
+    now[0] += gt.A_TURN
+    assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
+    now[0] += gt.A_TURN
+    assert ask() == gt.NO_MORE
 
-    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20)) as tools:
-        draw = tools.next_draw()
-        short = ask()
-        assert "[cut here: there is no room for more]" in short and short.endswith("[This was the last round: write your answer now.]")
-        assert gt.estimate_tokens(tools.answers[draw][0]) <= 20 + 12 and ask() == gt.NO_MORE
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20))
+    draw = tools.next_draw()
+    ask()
+    assert gt.estimate_tokens(tools.answers[draw][0]) <= 20 // 9
+    assert "The lines at shop/cart.py:1-2" in _forwarded(tools, draw, "context", "shop/cart.py:1-2")
 
 
 def test_one_call_answers_several_names(change):
@@ -541,6 +541,72 @@ def test_one_call_answers_several_names(change):
     assert gt.answer(report, repo.path, "callers", {"symbol": ["total", "checkout"]}).count(" callers\n") == 2
     many = gt.answer(report, repo.path, "context", {"symbol": [f"shop/web.py:{n}" for n in range(1, 12)]})
     assert many.count("=== ") == gt.MOST_AT_ONCE and many.endswith("ask again: shop/web.py:9, shop/web.py:10, shop/web.py:11")
+
+
+def test_one_long_answer_leaves_room_for_the_next_rounds(change, monkeypatch):
+    repo, report = change
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    broad = "one more caller and its source line\n" * 2500
+    exact = "The lines at shop/web.py:2-4\n    2 | \n    3 | \n    4 | def handle(request):"
+    monkeypatch.setattr(gt, "answer", lambda _report, _repo, _tool, _args, _left: broad)
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=4, tokens=16_000, question=5_000, again=0.04))
+    draw = tools.next_draw()
+
+    def ask(tool, symbol="shop/web.py:2-4"):
+        return _forwarded(tools, draw, tool, symbol)
+
+    ask("callers")
+    assert gt.estimate_tokens(tools.answers[draw][0]) <= 2276  # (10,800 tokens left - 600 prompt rereads) / (4 replies * 1.12)
+    for _ in range(3):
+        now[0] += gt.A_TURN
+        assert ask("context").startswith(exact)
+    now[0] += gt.A_TURN
+    assert ask("context") == gt.NO_MORE
+
+
+def _forwarded(tools: gt.GraphTools, draw: int, tool: str, symbol: str | list[str]) -> str:
+    request = {"draw": draw, "tool": tool, "args": {"symbol": symbol}}
+    out = io.BytesIO()
+    gt.serve_one(tools, io.BytesIO(json.dumps(request).encode()), out)
+    return json.loads(out.getvalue())["text"]
+
+
+def test_exact_places_are_whole_in_every_round_even_with_no_wide_room(git_repo, monkeypatch):
+    repo = git_repo("range-budget")
+    rows = [f"line_{n} = {n}" for n in range(1, 241)]
+    rows[205] = "ending = " + "x" * 1100
+    repo.write("range.py", "\n".join(rows) + "\n")
+    repo.commit("one long file")
+    repo.write("extra.py", "extra = 1\n")
+    repo.commit("add one file")
+    report = review(repo.path, "HEAD~1..HEAD")
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=3, tokens=100, question=100, again=0.04))
+    draw = tools.next_draw()
+
+    for _ in range(2):
+        reply = _forwarded(tools, draw, "context", "range.py:6-205")
+        assert "The lines at range.py:6-205" in reply and "  205 | line_205 = 205" in reply
+        assert reply.count(" | ") == gt.MAX_PLACE_LINES
+        now[0] += gt.A_TURN
+
+    mixed = _forwarded(tools, draw, "context", ["extra", "range.py:191-240"])
+    assert "The lines at range.py:191-240" in mixed and mixed.count(gt._WIDE_USED) == 1
+    assert "  240 | line_240 = 240" in mixed
+    second = _forwarded(tools, draw, "context", "range.py:6-240")
+    assert 'ask context("range.py:206-240")' in second
+    assert "line_205 = 205" in second and "line_206 = 206" not in second
+    clipped = _forwarded(tools, draw, "context", "range.py:206")
+    assert "  206 | ending = " in clipped and "x" * 1100 not in clipped
+    assert tools._given[draw] == 0
+    many = _forwarded(tools, draw, "context", [f"range.py:{n}" for n in range(1, 251)])
+    assert many.count("The lines at range.py:") == gt.MOST_AT_ONCE
+    assert "242 names left out. Ask for them in groups of up to 8." in many
+    assert "range.py:9" not in many
+    now[0] += gt.A_TURN
+    assert _forwarded(tools, draw, "context", "range.py:206") == gt.NO_MORE
 
 
 def test_the_relay_hands_a_list_of_names_on(change):

@@ -153,8 +153,9 @@ No file of the project is open to you. You see it through code-intel's graph; a 
 - impact(name, direction): what it reaches, by steps.
 - found(..): hands in an issue that is proven, beside your next questions. It counts: your answer names only the issues that you have not handed in.
 context and callers take a LIST of up to {most} names. What the change alters and the places nearest to it stand below with their code; tests are left \
-out there, callers(name) names them. In each round ask ALL that you can side by side. All that you read may be {reads:,} tokens together, this question in it, in {turns} rounds of questions, and each round takes \
-a 25th of what was read by then: each answer says what is left.
+out there, callers(name) names them. In each round ask ALL that you can side by side. Explicit file-and-line context requests return up to {place_lines} requested lines each. \
+They can still be asked when room for wide answers runs out. Wide answers share {reads:,} tokens, including this question, over {turns} rounds; each round charges a 25th \
+of that text again. Each answer says what is left.
 
 """
 _LEADS = """\
@@ -424,7 +425,12 @@ def _instructions(text: str, limits: Limits, readers: int = 1) -> str:
     parts = {
         "readers": READERS.format(many=readers) if readers > 1 else "",
         "asks": _LEADS,
-        "tools": _TOOLS.format(most=graph_tools.MOST_AT_ONCE, reads=int(limits.reads * (1 - FOR_WRITING)), turns=limits.turns),
+        "tools": _TOOLS.format(
+            most=graph_tools.MOST_AT_ONCE,
+            place_lines=graph_tools.MAX_PLACE_LINES,
+            reads=int(limits.reads * (1 - FOR_WRITING)),
+            turns=limits.turns,
+        ),
         "leads": _LEADS_FORM.format(),
         "form": _FORM.format(
             how=cited.HOW.format(source="the code that you were shown"), severity_key=severity.KEY, severity_ask=severity.ask()

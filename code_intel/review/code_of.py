@@ -20,7 +20,7 @@ from code_intel.models import Node
 from code_intel.review.checks import Index, is_test_path, own_span, qual_of, span
 from code_intel.review.cited import RUN
 from code_intel.review.drift import words
-from code_intel.review.graph_tools import ROOM_TOKENS, beside, capped, linked, resolve, where
+from code_intel.review.graph_tools import MAX_PLACE_LINES, ROOM_TOKENS, beside, capped, linked, resolve, where
 from code_intel.review.reach import Reached, walk
 from code_intel.review.word_search import files_meant, lines_with, places_matching
 
@@ -113,6 +113,30 @@ def _inside(ix: Index, path: str, line: int) -> str:
 
 #: ``shop/cart.py``, ``shop/cart.py:12``, ``shop/cart.py:12-40``, ``shop/cart.py:12:5`` with a column
 _PLACE = re.compile(r"([^:]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?")
+
+
+def named_place(ix: Index, name: str) -> tuple[str, int, int] | None:
+    """An exact file and line request, with an unambiguous path and a forward range."""
+    if (place := _PLACE.fullmatch(name.strip())) and place[2] and (path := ix.names.file(place[1])):
+        try:
+            first, last = int(place[2]), int(place[3] or place[2])
+        except ValueError:  # Python limits integer conversion of unusually long strings of digits
+            return None
+        if 0 < first <= last:
+            return path, first, last
+    return None
+
+
+def place_lines(ix: Index, path: str, first: int, last: int) -> str:
+    """The requested lines themselves. Long lines use the same clipping as any other code excerpt."""
+    last = min(last, len(ix.snap.lines(path)))
+    rows = _numbered(ix, path, first, min(last, first + MAX_PLACE_LINES - 1))
+    if not rows:
+        return f"{path} has {last} lines."
+    end = first + len(rows) - 1
+    if end < last:
+        rows.append(f'      … ask context("{path}:{end + 1}-{last}")')
+    return "\n".join([f"The lines at {path}:{first}-{end}", *rows])
 
 
 def callers(ix: Index, symbol: str, *, of: int = 1, left: list[tuple[str, int]] | None = None) -> str:
