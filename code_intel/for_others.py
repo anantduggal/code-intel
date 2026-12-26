@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -128,7 +129,8 @@ def for_others(
         "made for this run",
         err=True,
     )
-    scratch = ScratchDir.create()
+    # a Mac's temp folder lies behind a link, and the second folders are held against this one by their real paths
+    scratch = ScratchDir.create(Path(tempfile.gettempdir()).resolve())
     try:
         try:
             second = _Second(repo, db, mounts, scratch.path, asked, search, named)
