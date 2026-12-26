@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from pipeline.call_tracer import _scope_nodes
+from pipeline.source import python_literal
 
 
 def txt(node: Any) -> str:
@@ -28,7 +28,7 @@ def string_value(node: Any) -> str | None:
     if "f" in prefix or "b" in prefix:
         return None
     try:
-        value = ast.literal_eval(raw)
+        value = python_literal(raw)
     except (ValueError, SyntaxError):
         return None
     return value if isinstance(value, str) else None

@@ -17,6 +17,7 @@ from functools import cached_property, partial
 from code_intel.review.fields import _canonical, _with_its_module
 from code_intel.review.heads import Head
 from code_intel.review.signatures import decorator_base
+from pipeline.source import parse_python
 
 _TAKES, _GIVES = "parameters", "return type"
 
@@ -35,7 +36,7 @@ class Annotated:
         """None for what is no Python that this one reads."""
         said = parameters or ""
         try:
-            tree = ast.parse(f"def f{said if said.startswith('(') else f'({said})'}: pass").body[0]
+            tree = parse_python(f"def f{said if said.startswith('(') else f'({said})'}: pass").body[0]
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
         assert isinstance(tree, ast.FunctionDef)

@@ -24,6 +24,7 @@ from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Module, Place, own_nodes
 from code_intel.review.removed_uses import _ADDS_NO_PLAIN_NAME, _ASKED, Queryable, _Head, _parsed, _Stored
+from pipeline.source import parse_python
 
 _HINTS: dict[str | None, object] = {
     "dataclasses.KW_ONLY": KW_ONLY,
@@ -328,7 +329,7 @@ def _hint(module: Module, node: ast.expr, at: Place) -> object:
         if any(by is not None and by.module == "__future__" for by in module.bound_in(module.tree).get("annotations", ())):
             return int
         try:
-            node = ast.parse(node.value, mode="eval").body
+            node = parse_python(node.value, mode="eval").body
         except SyntaxError:
             return int
     return _HINTS.get(module.origin(node.value if isinstance(node, ast.Subscript) else node, at), int)

@@ -50,6 +50,7 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.review.checks import is_test_path
 from code_intel.review.word_search import lines_with
 from pipeline.languages.of_file import suffix
+from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -280,7 +281,7 @@ def internal_names(files: Iterable[str]) -> frozenset[str]:
 def uses_in(snap: Snapshot, path: str, internal: frozenset[str]) -> list[Use]:
     """Every use in one Python file of *snap*, in line order; [] when it does not parse."""
     try:
-        tree = ast.parse("\n".join(snap.lines(path)))
+        tree = parse_python("\n".join(snap.lines(path)))
     except (SyntaxError, ValueError, RecursionError):
         return []
     visitor = _Uses(path, _external(tree, internal))

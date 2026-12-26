@@ -36,6 +36,7 @@ from code_intel.review.libraries import (
 )
 from code_intel.review.model import Evidence, Finding
 from pipeline.languages.of_file import is_python
+from pipeline.source import parse_python
 
 _SESSION_PARAMS = frozenset({"session", "db", "conn", "connection", "cursor"})
 _WEAK_COMMENT = re.compile(r"#\s*(TODO|FIXME|XXX|HACK|BUG)\b[:\s]*(.*)", re.IGNORECASE)
@@ -107,7 +108,7 @@ def resolve(imports: dict[str, str], name: str, local: frozenset[str] = frozense
 def file_imports(lines: list[str]) -> dict[str, str]:
     """Local name -> dotted name, for every absolute import in a file (``import a.b as c``, ``from a import b``)."""
     try:
-        tree = ast.parse("\n".join(lines))
+        tree = parse_python("\n".join(lines))
     except (SyntaxError, ValueError):
         return {}
     out: dict[str, str] = {}
@@ -171,7 +172,7 @@ def parse_function(lines: list[str], node: Node) -> tuple[ast.FunctionDef | ast.
     while start > 1 and lines[start - 2].lstrip().startswith("@"):  # decorators sit above the def line
         start -= 1
     try:
-        tree = ast.parse(textwrap.dedent("\n".join(lines[start - 1 : end])))
+        tree = parse_python(textwrap.dedent("\n".join(lines[start - 1 : end])))
     except (SyntaxError, ValueError):
         return None
     fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)), None)

@@ -13,6 +13,7 @@ from typing import Any
 
 from code_intel.review.wording import PlainStrings
 from pipeline.languages.of_file import as_text_says, suffix
+from pipeline.source import parse_python
 from pipeline.ts_components import markup_lines
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_parser import parse_file
@@ -63,7 +64,7 @@ def python_code(source: bytes, symbols: set[str]) -> dict[str, list[Definition]]
     setter's and its deleter's. A definition that is not one of *symbols* is code of the one around it. None when this
     Python cannot parse the source."""
     try:
-        tree = ast.parse(source)
+        tree = parse_python(source)
         found = _Definitions(symbols)
         found.visit(tree)
     except (SyntaxError, ValueError, RecursionError):  # ValueError: a null byte
@@ -108,7 +109,7 @@ def _plain_attribute(node: ast.stmt) -> str:
 def module_level_lines(source: bytes) -> set[int]:
     """The lines of a Python file that are code outside every function, class and import."""
     try:
-        body = ast.parse(source).body
+        body = parse_python(source).body
     except (SyntaxError, ValueError, RecursionError):
         return set()
     out: set[int] = set()

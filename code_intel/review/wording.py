@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import ast
 import re
-import warnings
 from collections.abc import Collection, Iterator
 from typing import Any
+
+from pipeline.source import parse_python
 
 COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
 _INTEGERS = frozenset({"int_literal", "integer_literal", "float_literal", "imaginary_literal"})  # Go, Rust
@@ -52,9 +53,7 @@ class PlainStrings(ast.NodeTransformer):
 def python_says(statement: Any) -> tuple[str, ...]:
     """By the words where this Python cannot read it: ``python_tree`` writes the syntax of a newer one anew, without what its strings say."""
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            tree = ast.parse(statement.text)
+        tree = parse_python(statement.text)
         return (ast.dump(PlainStrings().visit(tree)),)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return says(statement)

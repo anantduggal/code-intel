@@ -33,6 +33,7 @@ from code_intel.mcp.code import _tree
 from code_intel.skills.grammar import Home, Stands, home_of, names_a_module, node_at, only_looks_at_it, stands_at, takes_the_member
 from pipeline.languages.of_file import as_file_says, as_text_says, is_python_text, suffix
 from pipeline.scan import leads_out
+from pipeline.source import parse_python, python_literal
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 if TYPE_CHECKING:
@@ -809,7 +810,7 @@ def _text_of(node: Node | None) -> str:
 def _literal(token: str) -> str:
     """The value of a one-line string token, or ``""`` when it is not a plain string literal (bytes, an f-string)."""
     try:
-        value = ast.literal_eval(token)
+        value = python_literal(token)
     except (ValueError, SyntaxError, MemoryError, RecursionError):
         return ""
     return value if isinstance(value, str) else ""
@@ -858,7 +859,7 @@ def _local_uses(statement: list[bytes], first: int, name: str) -> set[tuple[int,
     """(line, UTF-8 byte column) of every local use of ``name`` in a statement at the top of a file, whose lines these are from line
     ``first`` on: parameters, keyword labels, names a function binds for itself."""
     try:
-        parts = ast.parse(b"\n".join(statement)).body
+        parts = parse_python(b"\n".join(statement)).body
     except (SyntaxError, ValueError):
         return set()
     out: set[tuple[int, int]] = set()

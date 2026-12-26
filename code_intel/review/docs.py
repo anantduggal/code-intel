@@ -33,6 +33,7 @@ from code_intel.review.own_code import docstring
 from code_intel.review.snapshot import WORKTREE, NamedFiles, working_files
 from code_intel.review.sources import as_lines, read_listed, read_text
 from code_intel.review.word_search import lines_with
+from pipeline.source import parse_python
 
 MAX_DOCS = 10  # doc facts kept; the block shows the first few (facts.DOC_ENTRIES)
 CAP_CHARS = 6_000  # all passages together: about 1,500 tokens
@@ -140,7 +141,7 @@ def _docstrings(report: Report) -> Iterator[Ranked]:
     for path, names in by_file.items():
         lines = ctx.base.lines(path)
         try:
-            tree = ast.parse("\n".join(lines))
+            tree = parse_python("\n".join(lines))
         except (SyntaxError, ValueError):
             continue
         defs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name in names]

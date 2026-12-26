@@ -33,7 +33,7 @@ from pipeline.call_tracer import _ClassResolver, class_resolver
 from pipeline.languages.of_file import is_python
 from pipeline.launchers import launched_modules
 from pipeline.py_imports import records
-from pipeline.source import python_tree, read_source_text
+from pipeline.source import parse_python, python_tree, read_source_text
 
 _Def = ast.FunctionDef | ast.AsyncFunctionDef
 # Python's own decorators that give back the def, or something around it that is called in its place, by the Library Reference. What any other
@@ -244,7 +244,7 @@ def _may_keep(decorator: str, file_path: str, files: _Files) -> str | None:
     the repository of the plain form (`_is_plain_wrapper`) that the file names where it stands. A name that another file passes on is not
     followed there: it may be another one by then."""
     try:
-        expr = ast.parse(decorator.strip().removeprefix("@").strip(), mode="eval").body
+        expr = parse_python(decorator.strip().removeprefix("@").strip(), mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         expr = None
     called = isinstance(expr, ast.Call)

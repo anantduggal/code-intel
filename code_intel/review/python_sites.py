@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 
+from pipeline.source import parse_python
+
 if TYPE_CHECKING:
     from code_intel.models import Node
     from code_intel.review.snapshot import Snapshot
@@ -62,7 +64,7 @@ class Sources:
         if not self.head.is_python(path):
             return None
         try:
-            tree = ast.parse("\n".join(self.head.lines(path)))
+            tree = parse_python("\n".join(self.head.lines(path)))
         except (SyntaxError, ValueError, RecursionError):
             return None
         return Source(tree, {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)})

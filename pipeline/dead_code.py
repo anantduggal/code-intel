@@ -46,7 +46,7 @@ from pipeline.overrides import override_roots
 from pipeline.package_names import table, toml
 from pipeline.py_imports import imported_as, records
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.source import python_tree, read_source, read_source_text
+from pipeline.source import parse_python, python_tree, read_source, read_source_text
 from pipeline.test_paths import is_only_a_conftest, is_test_path, is_test_place
 from pipeline.ts_file_walker import is_ts
 from pipeline.ts_parser import IDLE_LINES
@@ -909,7 +909,7 @@ def _warns_that_it_goes(node: Node, imports: Sequence[Mapping[str, Any]], catego
     """Whether a def itself calls ``warnings.warn(..., DeprecationWarning)``, or ``warn(DeprecationWarning(...))``; of a class, whether what
     its users run does. Not one that catches the warning or has a def that gives it inside, and no class that is such a warning."""
     try:
-        (own,) = ast.parse(textwrap.dedent(node.source or "")).body
+        (own,) = parse_python(textwrap.dedent(node.source or "")).body
     except (SyntaxError, ValueError, RecursionError):
         return False
     parts = own.body if isinstance(own, ast.ClassDef) else [own]

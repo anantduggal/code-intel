@@ -11,7 +11,6 @@ answers to the questions are those of the tools an agent has: ``impact``, ``dead
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import hashlib
 import json
@@ -22,7 +21,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from code_intel.advanced.trace import _CONSTRUCTS, _DISPATCH, _INTERFACE, _NESTED, _OVERRIDE
 from code_intel.constants import ASIDE_EDGES, RUNS, SCOPE_KINDS, EdgeType, NodeKind
@@ -37,6 +36,7 @@ from code_intel.mcp.tools.impact import _batch_bfs, _public_api_note, name_place
 from code_intel.mcp.tools.impact_answer import UNSEEN
 from code_intel.review.linemap import WORKTREE, Diff
 from code_intel.review.touched import range_diff
+from pipeline.source import python_literal
 
 #: Rows of the first view: what stands on a window of 900 points without scrolling.
 ROOM = 17
@@ -397,7 +397,7 @@ def _group_rows(project: Project, ids: list[str], tests: dict[str, str]) -> list
             rows.append(_ungrouped(found, tests))
             continue
         said = json.loads(project.groups[group]["metadata"] or "{}").get("top_symbols") or []
-        top = ast.literal_eval(said) if isinstance(said, str) else said  # older graphs hold the text of a Python list
+        top = cast(Iterable[object], python_literal(said)) if isinstance(said, str) else said  # older graphs hold the text of a Python list
         rows.append(Row(project.groups[group]["name"], _some([str(name) for name in top], 3), {"group": group, **tests}, found))
     return rows
 

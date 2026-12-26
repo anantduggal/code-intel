@@ -91,7 +91,7 @@ from pipeline.py_imports import (
 from pipeline.py_reaching import Reach, reaching
 from pipeline.py_variables import variable_id
 from pipeline.py_wrappers import hands_on
-from pipeline.source import Places, python_tree, read_source
+from pipeline.source import Places, parse_python, python_literal, python_tree, read_source
 from pipeline.symbol_table import SymbolTable
 from pipeline.used_values import OPEN_VALUES, link_used_values, open_values
 
@@ -524,7 +524,7 @@ class _FieldUses:
             if (field := self._classes.fields.get((cid, "__match_args__"))) is not None:
                 node = self._graph.get_node(field)
                 try:
-                    names = ast.literal_eval(((node.metadata if node is not None else None) or {}).get("default") or "()")
+                    names = python_literal(((node.metadata if node is not None else None) or {}).get("default") or "()")
                 except (ValueError, SyntaxError):  # worked out as the class is made
                     return []
                 return [(name, True) for name in names if isinstance(name, str)] if isinstance(names, tuple) else []
@@ -7019,7 +7019,7 @@ class _ClassResolver:
             return None
         for written in node.decorators or ():
             try:
-                decorator = ast.parse(written.removeprefix("@").strip(), mode="eval").body
+                decorator = parse_python(written.removeprefix("@").strip(), mode="eval").body
             except SyntaxError:  # of another language, or a file that Python does not read either
                 continue
             called = decorator if isinstance(decorator, ast.Call) else None
