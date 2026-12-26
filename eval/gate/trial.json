@@ -1,0 +1,24 @@
+{
+ "at_once": 10,
+ "pairs": [
+  {
+   "base": "9868ad93de1c6b7c3c0b31389da60f93b56a875d",
+   "new": "22cd422bd26bd932287477d10e10be73b980f76c",
+   "shown": "what lands",
+   "projects": [
+    "taxonomy",
+    "kysely",
+    "hono",
+    "attrs",
+    "werkzeug-2014",
+    "marshmallow",
+    "viper",
+    "chi",
+    "teloxide",
+    "zola",
+    "hard-python",
+    "hard-typescript"
+   ]
+  }
+ ]
+}
