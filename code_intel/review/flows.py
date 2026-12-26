@@ -1080,7 +1080,10 @@ def _opened(report: Report, calls: Iterable[dict[str, Any]]) -> list[tuple[str, 
     assert ctx is not None
     for call in calls:
         said = call["args"].get("symbol") if call["tool"] == "context" and call["in_time"] else None
+        not_shown = set(call.get("not_shown", ()))
         for name in dict.fromkeys(said if isinstance(said, list) else [said] if said else []):
+            if name in not_shown:
+                continue
             place = re.fullmatch(r"(.+?):(\d+)(?:-(\d+))?", str(name).strip())
             sid = None if place else graph_tools.resolve(ctx.hix, str(name).strip())[0]
             if place and (path := ctx.hix.names.file(place[1])):
