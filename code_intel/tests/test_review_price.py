@@ -61,6 +61,26 @@ def test_the_price_is_each_kind_of_token_at_its_own_price(monkeypatch):
     assert _line(said) == "Estimated API price: 0.000 dollars (0 tokens in, 0 of them cached, 0 out)"
 
 
+def test_the_price_is_that_of_the_speed_that_was_asked_for_on_that_day(monkeypatch):
+    rates = {"fast": [{"times": 2}], "ultrafast": [{"times": 3, "until": "2027-02-28"}, {"times": 6}]}
+    price = {"input": 2, "cached_input": 0.1, "cache_write": 2.5, "output": 10, "speeds": rates}
+    monkeypatch.setattr("code_intel.review.price.load_prices", lambda: {"m": price})
+
+    def dollars(day: str, **more: str) -> list[float] | None:
+        return api_price(_calls(Use("m", 1_000_000, 500_000, 0, 100_000, **more)), day)["dollars"]  # type: ignore[arg-type]
+
+    assert dollars("2027-02-28") == [2.05, 2.05] and dollars("2027-02-28", lacks="ultrafast") == [2.05, 2.05]
+    assert dollars("2027-02-28", speed="fast") == dollars("2027-03-01", speed="fast") == [4.1, 4.1]
+    assert dollars("2027-02-28", speed="ultrafast") == [6.15, 6.15] and dollars("2027-03-01", speed="ultrafast") == [12.3, 12.3]
+    assert dollars("2027-02-28", speed="warp") is None
+    calls = _calls(Use("m", 1_000_000, written=0, speed="fast"), Use("other", 5, dollars=0.5), Use("n", 0, dollars=0.0, lacks="fast"))
+    said = "4.50 dollars, m at the fast speed, n at the standard speed, for it has no fast one here (1,000,005 tokens in, "
+    assert _line(calls).startswith(f"Estimated API price: {said}")
+    assert _line(_calls(Use("m", 5, speed="warp"))).startswith(
+        "Estimated API price: not known, no price is known for m at the warp speed (5 "
+    )
+
+
 def test_what_is_not_known_is_said_and_never_filled_in():
     calls = _calls(Use(ASTRA, 1_000, output=10), Use("a-new-model", 500))
     assert _line(calls) == "Estimated API price: not known, no price is known for a-new-model (1,500 tokens in, 0 of them cached, 10 out)"
@@ -143,6 +163,20 @@ def test_an_answer_without_its_token_counts_has_no_price(asked, monkeypatch, eve
     for who in ("codex", "claude"):
         out = asked("--backend", who, "--checker", "none", "--draws", "1")
         assert out.endswith("\n  Estimated API price: not known, 1 of 1 call(s) did not say what they took\n"), out
+
+
+def test_the_speed_is_for_a_review_that_asks_codex(asked, git_repo):
+    for more in (["--backend", "claude", "--checker", "none"], ["--backend", "codex", "--no-model"]):
+        res = CliRunner().invoke(cli, ["review", "HEAD~1...HEAD", "--repo", str(git_repo().path), "--speed", "fast", *more])
+        assert res.exit_code == 2 and "does not ask Codex" in res.output
+    assert "gpt-6.3-astra at the fast speed (141,000 tokens in" in asked("--backend", "codex", "--speed", "fast")
+    asked("--backend", "claude", "--checker", "codex", "--speed", "fast")  # Codex checks there
+    with backend.at_speed("fast"):
+        said = backend.who_reads("claude", OPUS, "codex")
+        alone = backend.gets_it("codex", ASTRA, "checks the findings"), backend.gets_it("api", OPUS)  # as --verify tells who checks
+    price = "for 2 times the standard price; --speed standard takes the standard one."
+    assert f"{ASTRA} checks what it says, at OpenAI, through your codex. {ASTRA} answers at the fast speed, {price}" in said
+    assert alone[0].endswith(f"{ASTRA} answers at the fast speed, {price}") and "speed" not in alone[1]
 
 
 def test_a_check_by_codex_and_the_api_say_what_they_took(asked, monkeypatch):

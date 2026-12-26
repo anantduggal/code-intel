@@ -42,7 +42,7 @@ tree against A), or nothing: all that a pull request of this branch would hold, 
 #: What may be said beside ``--backend codex`` and still asks for the model's review alone.
 _ASKS_NOTHING_MORE = {
     "range_spec", "target", "number", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
-    "description", "no_description", "quick",
+    "description", "no_description", "quick", "speed",
 }
 
 
@@ -189,6 +189,9 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "comparison, without one rule")
 @click.option("--quick", is_flag=True, default=False,
               help="A review by Codex in about half the time: it writes only the problems, and how each comes about and its fix come after them")
+@click.option("--speed", type=click.Choice(["standard", "fast", "ultrafast"]), default=None, show_default="the one in your Codex config",
+              help="How quickly Codex answers in this review. The quicker ones cost more: with gpt-6.2-sol 2 times the standard price for fast "
+                   "and 3 times for ultrafast (6 from 1 March 2027). The review reads as much at each, and its first line says the speed and the price")
 @click.option("--units", "units", is_flag=True, default=False,
               help="Unit review: the model reviews each changed function, method, class or module block alone, with "
                    "one generic question set; one verify call per finding (the other model family) drops what is wrong "
@@ -231,7 +234,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
                    package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False,
                    units_only: bool = False, flags_last: bool = False, number: int | None = None,
-                   quick: bool = False) -> None:
+                   quick: bool = False, speed: str | None = None) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, the most
     severe on top, each with its severity, its place, one sentence, code-intel's evidence, how well it is proven, and a fix.
@@ -242,6 +245,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         CODEX_REACH,
         EXEC_ENV,
         NoBackend,
+        at_speed,
         checking,
         first_choice,
         gets_it,
@@ -282,6 +286,11 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         raise click.BadParameter("needs --units", param_hint="--units-only")
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
+    if speed is not None:
+        checks = checker in ("auto", "codex") and shutil.which("codex") is not None
+        if no_model or dump_units or not (backend == "codex" or checks):
+            raise click.BadParameter("is how quickly Codex answers, and this review does not ask Codex", param_hint="--speed")
+        ctx.with_resource(at_speed(speed))
     if range_spec and target:
         raise click.UsageError("--base names the branch for a review without RANGE: give one of the two")
     if number and (range_spec or target):
