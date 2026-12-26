@@ -92,8 +92,6 @@ class ServingGraph:
     def __init__(self, db: GraphStore):
         import pyarrow.compute as pc
 
-        self.impact_hubs = getattr(db, "impact_hubs", None)
-        self.process_names = getattr(db, "process_names", None)
         nodes = db.symbol_table()
         offsets = nodes.column(0)
         self.columns = [_contiguous(col) for col in nodes.columns[1:]]
@@ -214,10 +212,7 @@ class ServingGraph:
         return sorted((self.ids[i], self._row(i)[_KIND]) for i in matches)
 
     def processes(self, ids):
-        """For each of ``ids`` that is a step of a process, the names of its processes: from the stored process-name map
-        when there is one, else from its STEP_IN_PROCESS edges."""
-        if self.process_names is not None:
-            return {sid: self.process_names[sid] for sid in ids if sid in self.process_names}
+        """For each of ``ids`` that is a step of a process, the names of its processes."""
         result: dict[str, list[str]] = {}
         for sid in ids:
             for node, *_ in self._edges(sid, self.outgoing, {"STEP_IN_PROCESS"}, project=self._row):

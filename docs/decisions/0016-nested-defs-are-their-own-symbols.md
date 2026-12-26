@@ -42,7 +42,7 @@ How common nested defs are, in non-test code, by a tree-sitter count:
     nested def.
 - **Liveness and dependents.**
   - Dead code counts the owner as a user of its nested defs.
-  - Impact and its precomputed hubs follow `DEFINES` from a Function or Method to a Function as a dependent edge, at
+  - Impact follows `DEFINES` from a Function or Method to a Function as a dependent edge, at
     weight 0.9.
   - `trace` steps from the owner to the nested def at the same 0.9.
 - **Not yet extracted:** a class defined inside a def. Its calls stay with the def. Since
@@ -94,7 +94,7 @@ code-intel (`python -m code_intel.graph_diff <measured graph> <main graph>`).
 - **More symbols.** There are about 4-8% more Function nodes, and search and `context` can return `outer.inner`
   symbols.
 - **Consumers must follow the new edge.** Any tool that walks dependents must follow `DEFINES` Function/Method →
-  Function as well as `CALLS`. Impact, its hubs and `trace` already do.
+  Function as well as `CALLS`. Impact and `trace` already do.
 - **Incremental builds after an upgrade.** A partial `build --incremental` after a tool upgrade still re-parses
   only the changed files, so the old and new shapes can mix until a full build. The digest bump covers only the
   no-op case.

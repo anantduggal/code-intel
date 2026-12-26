@@ -64,10 +64,7 @@ def write_search_indexes(
     The Gemini embedding index is built separately because it needs a cloud provider.  ``build_bm25`` is injectable
     so callers (and their tests) control how the keyword indexes are built.
     """
-    from code_intel.mcp.hubs import save_hubs
-
     output_dir = Path(output_dir)
-    save_hubs(graph, output_dir)
 
     def write_index(filename: str, render=None) -> None:
         if build_bm25 is not build_bm25_index:

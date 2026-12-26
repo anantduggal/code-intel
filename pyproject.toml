@@ -153,7 +153,6 @@ exclude = [
     "code_intel/graph.py",
     "code_intel/graph_diff.py",
     "code_intel/mcp/formatting.py",
-    "code_intel/mcp/hubs.py",
     "code_intel/mcp/resolve.py",
     "code_intel/mcp/resources.py",
     "code_intel/mcp/skills.py",

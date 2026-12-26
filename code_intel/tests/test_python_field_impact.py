@@ -11,7 +11,6 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import MAY_RUN
 from code_intel.db import GraphStore
-from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import batch_bfs_each, who_reaches
 from code_intel.review.checks import Index
@@ -285,19 +284,16 @@ def test_a_mapping_keeps_callable_values_on_its_field(built):
     assert len(field["called_at"]) == 2
 
 
-def test_served_and_precomputed_impact_follow_the_same_field(built, tmp_path):
-    root, graph = built
+def test_served_impact_follows_the_same_field(built):
+    root, _ = built
     target = "app.py:parse_form:Function"
-    save_hubs(graph, tmp_path)
-    hubs, _ = load_hubs(tmp_path)
-    assert target in hubs
     db = GraphStore(root / "out/graph.db")
     db.init_db(read_only=True)
     with db:
         tiers = batch_bfs_each(db, [target])[target]
         users = {row["id"] for group in tiers.values() for row in group}
         assert "app.py:handle:Function" in users
-        assert users == {row["id"] for group in hubs[target].values() for row in group}
+        assert tiers == batch_bfs_each(ServingGraph(db), [target])[target]
         asked = "app.py:contains:Function"
         assert who_reaches(asked, ServingGraph(db)) == who_reaches(asked, db)
 

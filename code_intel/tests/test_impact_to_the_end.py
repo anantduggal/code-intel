@@ -10,8 +10,6 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import GraphStore
-from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
 from code_intel.mcp.tools.impact_answer import format_impact_answer
@@ -115,15 +113,4 @@ def test_a_circle_of_calls_ends_and_all_readers_agree(tmp_path: Path) -> None:
     adapter, graph = _graph(tmp_path, [("f1", "seed", 0.9), ("side", "seed", 1.0), *ring[1:], ("f1", "f8", 1.0), ("seed", "f8", 1.0)])
     alone = _rows(_batch_bfs(adapter, "a.py:seed:Function"))
     assert {name: depth for name, (_, depth, _) in alone.items()} == {"side": 1, **{f"f{n}": n for n in range(1, 9)}}
-    save_hubs(graph, tmp_path)
-    hubs, _ = load_hubs(tmp_path)
-    assert _rows(hubs["a.py:seed:Function"]) == alone == _rows(_batch_bfs(ServingGraph(adapter), "a.py:seed:Function"))
-
-
-def test_the_shortcuts_answer_only_the_whole_search(tmp_path: Path) -> None:
-    adapter, graph = _graph(tmp_path, [("a", "seed", 1.0), ("b", "seed", 1.0), ("c", "a", 1.0), ("d", "c", 1.0), ("e", "d", 1.0)])
-    save_hubs(graph, tmp_path)
-    reader: GraphStore = adapter
-    reader.impact_hubs, reader.process_names = load_hubs(tmp_path)  # type: ignore[attr-defined]
-    assert set(_rows(_batch_bfs(reader, "a.py:seed:Function"))) == {"a", "b", "c", "d", "e"}
-    assert set(_rows(_batch_bfs(reader, "a.py:seed:Function", 3))) == {"a", "b", "c", "d"}
+    assert alone == _rows(_batch_bfs(ServingGraph(adapter), "a.py:seed:Function"))
