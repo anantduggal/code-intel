@@ -1,0 +1,22 @@
+{
+ "at_once": 3,
+ "pairs": [
+  {
+   "base": "4d570c207b97e0d63b3160524788438851758c2e",
+   "new": "c17058f6dc185b384853b2076f50337fa7412454",
+   "shown": "tests of a held function are lost",
+   "projects": [
+    "marshmallow",
+    "sympy-2014"
+   ]
+  },
+  {
+   "base": "ee90a2c2762936d7ac33a295e5a6a43be37c7946",
+   "new": "ee88bd7d95272a35282211893210334c806026f4",
+   "shown": "where leads to one constant",
+   "projects": [
+    "taxonomy"
+   ]
+  }
+ ]
+}
