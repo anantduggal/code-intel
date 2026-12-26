@@ -103,7 +103,7 @@ class FieldUses:
 
     def _of_an_enum(self, obj: Any, name: str) -> dict[str, float]:
         """``Kind.Big``."""
-        if obj is None or obj.type not in ("identifier", "member_expression") or self.walker.lookup(one_line(obj)) is not None:
+        if obj is None or obj.type not in ("identifier", "member_expression") or self.walker.lookup(member_key(obj)) is not None:
             return {}
         b = self.walker.tr.bind_reference(self.walker.m, obj)
         symbol = b[1].decls.get(b[2]) if b is not None else None
@@ -130,12 +130,12 @@ class FieldUses:
             if kind == "augmented_assignment_expression":
                 self.note(fields, node, EdgeType.READS)
             value = around if kind == "augmented_assignment_expression" else around.child_by_field_name("right")
-            self.note(fields, node, EdgeType.WRITES, one_line(value))
+            self.note(fields, node, EdgeType.WRITES, self._written(value))
         elif kind == "update_expression":
             self.note(fields, node, EdgeType.READS)
-            self.note(fields, node, EdgeType.WRITES, one_line(around))
-        elif kind == "unary_expression" and one_line(around.child_by_field_name("operator")) == "delete":
-            self.note(fields, node, EdgeType.WRITES, one_line(around))
+            self.note(fields, node, EdgeType.WRITES, self._written(around))
+        elif kind == "unary_expression" and member_key(around.child_by_field_name("operator")) == "delete":
+            self.note(fields, node, EdgeType.WRITES, self._written(around))
         elif kind in ("array_pattern", "object_pattern", "rest_pattern", "pair_pattern", "assignment_pattern") or (
             kind == "for_in_statement" and around.child_by_field_name("left") == whole
         ):  # ``[a.size] = sizes``: what it is set to stands elsewhere
@@ -159,7 +159,7 @@ class FieldUses:
                 self.of_any(types, member_key(key)),
                 key,
                 EdgeType.WRITES,
-                one_line(part.child_by_field_name("value") if part.type == "pair" else part),
+                self._written(part.child_by_field_name("value") if part.type == "pair" else part),
             )
 
     def properties(self, tag: Any, types: list[Any]) -> None:
@@ -174,7 +174,7 @@ class FieldUses:
                 if value is not None and value.type == "jsx_expression"
                 else value
             )
-            self.note(self.of_any(types, member_key(name)), name, EdgeType.WRITES, one_line(inner) if inner is not None else "true")
+            self.note(self.of_any(types, member_key(name)), name, EdgeType.WRITES, self._written(inner) if inner is not None else "true")
 
     def made(self, node: Any, info: ClassInfo | None, arguments: list[Any]) -> None:
         """``new Till(4)`` where the constructor makes a field of its parameter, ``constructor(private count: number)``."""
@@ -193,8 +193,11 @@ class FieldUses:
             if pattern is not None and any(
                 c.type in ("accessibility_modifier", "readonly", "override_modifier") for c in parameter.children
             ):
-                id_ = self._declared(at, one_line(pattern))
-                self.note({id_: 1.0} if id_ is not None else {}, argument, EdgeType.WRITES, one_line(argument), named=False)
+                id_ = self._declared(at, member_key(pattern))
+                self.note({id_: 1.0} if id_ is not None else {}, argument, EdgeType.WRITES, self._written(argument), named=False)
+
+    def _written(self, node: Any) -> str:
+        return one_line(node, self.walker.m.source)
 
     def note(self, fields: dict[str, float], place: Any, kind: EdgeType, value: str = "", *, named: bool = True) -> None:
         for id_, sure in fields.items():

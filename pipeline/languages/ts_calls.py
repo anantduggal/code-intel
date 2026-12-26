@@ -65,7 +65,7 @@ from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
 from pipeline.ts_parser import handed_back, is_hook_name, names_from_react
 from pipeline.ts_parser import unwrap_expression as _unwrap
-from pipeline.ts_recover import POSTFIX, marked, prefixed
+from pipeline.ts_recover import POSTFIX, marked, modules_in_types, prefixed
 from pipeline.ts_recover import called as _called
 from pipeline.ts_scopes import CLASSES as _CLASSES
 from pipeline.ts_scopes import DECLARATIONS as _DECLARATIONS
@@ -194,6 +194,13 @@ _MAX_USES = 64  # how often one alias is read for itself in a type, with what is
 
 def _text(node: Any) -> str:
     return node.text.decode("utf-8", errors="replace") if node is not None else ""
+
+
+def _parts(name: Any) -> list[str]:
+    """``all``, ``Shop`` of ``all.Shop``, which can go over several lines and have a comment inside."""
+    if "/" in (text := _text(name)) and name.type in ("member_expression", "nested_identifier", "nested_type_identifier"):
+        return [part for c in name.named_children if c.type != "comment" for part in _parts(c)]
+    return [part.strip() for part in text.split(".")]
 
 
 class _Place(TypedDict):
@@ -494,6 +501,7 @@ class TsCallTracer:
                 self._index_declaration(m, child)
         for name in _var_names(m.tree.root_node):  # a ``var`` in a block is a name of the whole file
             m.variables.setdefault(name, (None, None))
+        m.imports.update((_text(name), (module, "*")) for name, module, _ in modules_in_types(m.tree, m.source))
         if m.component:  # the file itself is what an import of it gives
             m.decls["default"], m.exports["default"], m.has_esm = m.component, ("local", "default"), True
 
@@ -941,7 +949,7 @@ class TsCallTracer:
         if ref.type in ("identifier", "type_identifier"):
             b = self.bind_module_name(m, _text(ref))
         elif ref.type in ("member_expression", "nested_type_identifier"):
-            parts = _text(ref).split(".")
+            parts = _parts(ref)
             b = self.bind_module_name(m, parts[0])
             for p in parts[1:]:
                 b = self.resolve_export(b[1], p) if b is not None and b[0] == "ns" else None
@@ -977,10 +985,10 @@ class TsCallTracer:
     def outside_name(self, m: Module, ref: Any, is_local: bool) -> dict[str, str]:
         """What a type or value that is none of the project's is called: its ``name``, with the ``package`` that exports it under this name,
         however the file calls it; the name alone for one of the language's own; ``unknown`` for what cannot be followed, ``mixin(Base)``."""
-        written = " ".join(_text(ref).split())
+        written = " ".join(m.source[ref.start_byte : ref.end_byte].decode("utf-8", errors="replace").split())
         if ref.type not in _NAMES or is_local:
             return {"unknown": written}
-        first, *more = written.split(".")
+        first, *more = _parts(ref)
         bound = self.bind_module_name(m, first)
         if bound is not None and bound[0] == "package":
             whole = bound[2] in ("default", "*")
@@ -1116,7 +1124,7 @@ class TsCallTracer:
         name = end.child_by_field_name("name") if end.type == "generic_type" else end if end.type in _TYPE_NAMES else None
         if name is None:
             return _UNKNOWN
-        bound = self.bind_module_name(m, _text(name).split(".")[0])
+        bound = self.bind_module_name(m, _parts(name)[0])
         is_far = bound is not None and bound[0] == "package"
         return _FAR if is_far or (end is name and self.is_builtin(m, name)) else _UNKNOWN
 
@@ -1443,7 +1451,7 @@ class TsCallTracer:
     @lru_cache(maxsize=_MAX_KEPT)
     def is_shadowed(ref: Any) -> bool:
         """Whether a type name means a class or type declared in a block around it, not one of the module."""
-        name, node = _text(ref).partition(".")[0], ref.parent
+        name, node = _parts(ref)[0], ref.parent
         while node is not None:
             if node.type in ("statement_block", "switch_body") and name in _types_declared_in(node):
                 return True

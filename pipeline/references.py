@@ -795,6 +795,8 @@ def names_read(
     module = not is_script(root)
     bound: dict[int, set[str]] = {}
     for name, found in _bare_names(root, tree.language, source, own, module).items():
+        if source[found[0].start_byte : found[0].end_byte] != found[0].text:
+            continue  # a name that stands in the tree alone (pipeline/ts_recover.py)
         declared = {node.start_byte for node in found if declares(node)}
         hidden = len(declared) > 1 and own.get(name) is False  # a variable of a function may have the name, too
         unused = set[int]()
