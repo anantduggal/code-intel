@@ -22,6 +22,7 @@ from code_intel.review.wording import COMMENTS, says
 _AROUND = frozenset({"export_statement", "lexical_declaration", "variable_declaration", "variable_declarator"})
 BASES = "base classes"
 DECORATORS = "decorators"
+TYPE_PARAMETERS = "type parameters"
 #: Its parts by the names that the grammars give them, and in words
 _PARTS = {
     "parameters": "parameters",
@@ -29,11 +30,11 @@ _PARTS = {
     "return_type": "return type",
     "result": "return type",
     "receiver": "receiver",
-    "type_parameters": "type parameters",
+    "type_parameters": TYPE_PARAMETERS,
     "superclasses": BASES,
 }
 _HERITAGE = frozenset({"class_heritage", "extends_type_clause"})  # TypeScript: what stands behind the name of a class, or of an interface
-_PARAMETERS, RENAMED, DECLARES, SIGNATURES = "parameters", "names of its parameters", "what it declares", "other signatures"
+_PARAMETERS, DECLARES, SIGNATURES = "parameters", "what it declares", "other signatures"
 _TYPE = "type"  # of a field, and what an alias stands for: told with the declaration that it is a part of
 #: Of a Rust tuple struct: what everybody sees of its parts, and what its own module sees
 OUTSIDE, WITHIN = "what it declares to others", "what it declares to its module"
@@ -64,12 +65,13 @@ class Head:
     parameters: tuple[Parameter, ...] | None  # one by one, where a call gives them by their place
     bases: tuple[str, ...]  # of a type in Python, TypeScript or JavaScript: the names of those that it takes its members from
     nodes: dict[str, list[Any]]  # where the parts stand
+    function: Any = None  # the function itself, or the type of one
 
 
 @dataclass(frozen=True)
 class Differs:
-    """``what``: in words, what is another now; nothing where only the body is. ``parameters``: these are among it. ``closed_to``: it was open
-    to others and is not any more, only to its FILE, its CLASS or its MODULE; ``is_only_closed``: and these find it as it was. ``is_new``: there was
+    """``what``: in words, what is another now; nothing where only the body is. ``unseen``: what of it makes no call another one. ``parameters``:
+    these are among it. ``closed_to``: it was open to others and is not any more, only to its FILE, its CLASS or its MODULE; ``is_only_closed``: and these find it as it was. ``is_new``: there was
     nothing of it before, and with ``is_asked`` whoever is taken for its interface has to have it now. ``has_no_constructor``: a class of TypeScript
     or JavaScript lost the one it had, which who builds one can see, and nobody else."""
 
@@ -85,11 +87,12 @@ class Differs:
     moved: str = ""  # in words, among ``what``: names of parameters that stand in another place, where the types say nothing of it
     has_no_constructor: bool = False
     is_retyped: bool = False  # Python: a parameter that it had, and has, is of another type
+    unseen: frozenset[str] = frozenset()
 
     @property
     def is_of_names(self) -> bool:
         """Whether nothing but names of parameters is another."""
-        return bool(self.what) and {*self.what} <= {RENAMED, self.moved}
+        return bool(self.moved) and self.what == (self.moved,)
 
 
 NEW = Differs((IS_NEW,), is_new=True)
@@ -155,14 +158,13 @@ def head_of(
     if beside_it := _signatures(around, node, name):
         parts[SIGNATURES], nodes[SIGNATURES] = tuple(word for one in beside_it for word in says(one)), beside_it
     has_bases = () if is_function else tuple(bases_of(holder))
-    return Head(parts, any(_yields(body) for body in _bodies(holder)), tuple(listed) if listed is not None else None, has_bases, nodes)
+    is_generator = any(_yields(body) for body in _bodies(holder))
+    return Head(parts, is_generator, tuple(listed) if listed is not None else None, has_bases, nodes, holder if is_function else None)
 
 
-def differs(
-    before: Head, after: Head, *, is_exported_apart: bool, is_one: Callable[..., bool] | None = None, by_place: bool = False
-) -> Differs:
+def differs(before: Head, after: Head, *, is_exported_apart: bool, is_one: Callable[..., bool] | None = None) -> Differs:
     """*is_exported_apart*: the file gives it to others in another line (``export { price }``). *is_one*: whether two types that are written in
-    other words are one, *is_taken* where a parameter has them. *by_place*: a call can not say the name of a parameter, and nobody else does."""
+    other words are one, *is_taken* where a parameter has them. Another name of a parameter alone is no difference where a call gives by the place."""
     if is_one is not None and (before.parts, before.parameters) != (after.parts, after.parameters):  # the same line says nothing new
         after = _in_the_words_of(before, after, is_one)
     what = [
@@ -174,11 +176,11 @@ def differs(
         what.remove(OUTSIDE)
     has_other, moved = _PARAMETERS in what or SIGNATURES in what, ""
     if before.parameters is not None and after.parameters is not None and before.parameters != after.parameters:
-        is_renamed = [(p.type, p.rest) for p in before.parameters] == [(p.type, p.rest) for p in after.parameters]
-        moved = _moved(before.parameters, after.parameters) if is_renamed and by_place else ""
-        if moved or not (is_renamed and by_place):
+        is_renamed = [replace(p, name="") for p in before.parameters] == [replace(p, name="") for p in after.parameters]
+        moved = _moved(before.parameters, after.parameters) if is_renamed else ""
+        if moved or not is_renamed:
             has_other = True
-            what.insert(0, moved or (RENAMED if is_renamed else _PARAMETERS))
+            what.insert(0, moved or _PARAMETERS)
     was, now = ((*one.parts["declaration"], *one.parts.get(_TYPE, ())) for one in (before, after))
     gone, new = [w for w in was if w not in now], [w for w in now if w not in was]
     closed_to = CLASS if _HIDES.intersection(new) else ""
@@ -217,7 +219,8 @@ def _moved(before: Sequence[Parameter], after: Sequence[Parameter]) -> str:
     listed = " and ".join(filter(None, (", ".join(f"`{name}`" for name in names[:-1]), f"`{names[-1]}`")))
     kinds = {before[at[name]].type for name in names}
     if len(names) == 2 and {at[name] for name in names} == {i for i, p in enumerate(after) if p.name in names}:
-        both = f", both are `{_text(before[at[names[0]]].kind)}`" if len(kinds) == 1 else ""
+        kind = _text(before[at[names[0]]].kind).lstrip(": ")
+        both = f", both are `{kind}`" if kind and len(kinds) == 1 else ""
         return f"{' and '.join(f'`{name}`' for name in sorted(names, key=at.__getitem__))} have changed places{both}: the compiler does not see it"
     return f"{listed} {'stands' if len(names) == 1 else 'stand'} in another place now: the compiler does not see it"
 
@@ -232,13 +235,16 @@ def _in_the_words_of(before: Head, after: Head, is_one: Callable[..., bool]) -> 
     listed = after.parameters
     if before.parameters is not None and listed is not None:
         pairs = zip_longest(before.parameters[: len(listed)], listed)
-        listed = tuple(
-            replace(now, type=_said(was.type, now.type, is_one(was.kind, now.kind, is_taken=True)))
-            if was is not None and None not in (was.kind, now.kind)
-            else now
-            for was, now in pairs
-        )
+        listed = tuple(_said_as(was, now, is_one) if was is not None else now for was, now in pairs)
     return replace(after, parts=parts, parameters=listed)
+
+
+def _said_as(was: Parameter, now: Parameter, is_one: Callable[..., bool]) -> Parameter:
+    if None not in (was.kind, now.kind):
+        now = replace(now, type=_said(was.type, now.type, is_one(was.kind, now.kind, is_taken=True)))
+    if None not in (was.given, now.given) and is_one(was.given, now.given):
+        now = replace(now, default=was.default)
+    return now
 
 
 def _said(was: tuple[str, ...], now: tuple[str, ...], is_one: bool) -> tuple[str, ...]:
