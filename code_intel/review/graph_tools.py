@@ -439,11 +439,11 @@ def _requested_places(report: Report, tool: str, args: dict[str, Any], unshown_f
 
 def _with_places(
     tools: GraphTools, tool: str, args: dict[str, Any], places: dict[str, Callable[[], str]], has_room: bool, left: list[tuple[str, int]]
-) -> tuple[list[_ReplyPart], list[str]]:
+) -> tuple[list[_ReplyPart], list[str], list[str]]:
     """Mixed replies and the names they left unanswered. Exact ranges and old-only notices do not spend wide answer room."""
     symbol = args["symbol"]
     if isinstance(symbol, str):
-        return [_ReplyPart(places[symbol](), False)], []
+        return [_ReplyPart(places[symbol](), False)], [], []
     names, later = _names(symbol)
     parts: list[_ReplyPart] = []
     no_room: list[str] = []
@@ -459,7 +459,7 @@ def _with_places(
         parts.append(_ReplyPart(f"{_WIDE_USED}\nNot shown: {', '.join(no_room)}.", False))
     if later:
         parts.append(_ReplyPart(f"{len(later)} names left out. Ask for them in groups of up to {MOST_AT_ONCE}.", False))
-    return parts, [*no_room, *later]
+    return parts, no_room, later
 
 
 def _review_context(report: Report, tokens: int, flag: str | None, page: int) -> str:
@@ -502,7 +502,11 @@ def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> st
     places = _requested_places(tools.report, tool, args, tools.unshown_files) if tool in ("context", "callers") else {}
     if not (gone := tools.used_up(draw, wide=not places)):
         if places:
-            parts, not_shown = _with_places(tools, tool, args, places, not tools.used_up(draw), left_out)
+            wide_gone = tools.used_up(draw)
+            parts, no_room, later = _with_places(tools, tool, args, places, not wide_gone, left_out)
+            not_shown = [*no_room, *later]
+            if no_room:
+                gone = wide_gone
         else:
             parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, left_out, unshown_files=tools.unshown_files))]
         text = tools.gave(draw, parts, left_out)

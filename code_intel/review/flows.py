@@ -1035,12 +1035,8 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
             calls = tools.asked.get(draw, [])
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
-    late = sum(not call["in_time"] for call in questions)
     left = "it was ended before it had written its answer, and these it had by then" if ended else CUT if is_cut else ""
-    gone = " and ".join(dict.fromkeys(call["used_up"] for call in questions if not call["in_time"]))
-    left = left or (
-        f"{gone} {'was' if gone == ROOM else 'were'} used up, with {late} question{'s' if late > 1 else ''} still open" if late else ""
-    )
+    left = left or _late_questions(questions)
     looked, open_ = _open(report, asked, tools.answers.get(draw, []), tools.left_out.get(draw, set()), questions)
     return Flows(
         issues,
@@ -1057,6 +1053,15 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
 
 
 CUT = "its answer is cut off or broken, and what is finished of it is here"
+
+
+def _late_questions(calls: Iterable[dict[str, Any]]) -> str:
+    late = [call["used_up"] for call in calls if not call["in_time"]]
+    if not late:
+        return ""
+    gone = " and ".join(dict.fromkeys(late))
+    count = len(late)
+    return f"{gone} {'was' if gone == ROOM else 'were'} used up, with {count} question{'s' if count > 1 else ''} still open"
 
 
 def _finished(answer: str) -> tuple[str, bool]:
@@ -1079,8 +1084,8 @@ def _opened(report: Report, calls: Iterable[dict[str, Any]]) -> list[tuple[str, 
     ctx, out = report.context, dict[str, tuple[str, str, int, int]]()
     assert ctx is not None
     for call in calls:
-        said = call["args"].get("symbol") if call["tool"] == "context" and call["in_time"] else None
         not_shown = set(call.get("not_shown", ()))
+        said = call["args"].get("symbol") if call["tool"] == "context" and (call["in_time"] or not_shown) else None
         for name in dict.fromkeys(said if isinstance(said, list) else [said] if said else []):
             if name in not_shown:
                 continue

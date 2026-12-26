@@ -17,7 +17,7 @@ import pytest
 from code_intel.review import code_of
 from code_intel.review import graph_tools as gt
 from code_intel.review.engine import review
-from code_intel.review.flows import _opened
+from code_intel.review.flows import _late_questions, _opened
 
 BASE_CART = "def total(items):\n    return sum(items)\n\n\ndef helper():\n    return 1\n"
 HEAD_CART = (
@@ -664,9 +664,12 @@ def test_exact_places_are_whole_in_every_round_even_with_no_wide_room(git_repo, 
     mixed = _forwarded(tools, draw, "context", ["extra", "range.py:191-240"])
     assert "The lines at range.py:191-240" in mixed and mixed.count(gt._WIDE_USED) == 1
     assert "  240 | line_240 = 240" in mixed
-    assert _opened(report, tools.asked[draw][-1:]) == [("range.py:191-240", "range.py", 191, 240)]
+    [call] = tools.asked[draw][-1:]
+    assert _opened(report, [call]) == [("range.py:191-240", "range.py", 191, 240)]
     assert "Not shown: extra." in mixed
-    assert tools.asked[draw][-1]["not_shown"] == ["extra"]
+    assert call["not_shown"] == ["extra"]
+    assert call["in_time"] is False and call["used_up"] == gt.ROOM
+    assert _late_questions([call]) == f"{gt.ROOM} was used up, with 1 question still open"
     second = _forwarded(tools, draw, "context", "range.py:6-240")
     assert 'ask context("range.py:206-240")' in second
     assert "line_205 = 205" in second and "line_206 = 206" not in second
