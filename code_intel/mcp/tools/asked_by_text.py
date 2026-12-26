@@ -66,8 +66,7 @@ class _Text(NamedTuple):
     def word(self) -> str:
         """The longest one: a line is looked at that has it. Of a text of signs alone, ``/`` or ``->``, that is the text; "" where nothing of it
         is written, and any can be meant."""
-        words = (word for part in self.fixed for word in _words(part))
-        return max(words, key=len, default=self.fixed[0] if len(self.fixed) == 1 else "")
+        return _longest(self.fixed)
 
     def __str__(self) -> str:
         text = " ".join("…".join(self.fixed).split())
@@ -268,6 +267,12 @@ def _of_a_path(path: str) -> _Text:
 
 def _apart(text: str) -> tuple[str, ...]:
     return tuple(word.lower() for word in re.findall(r"[^\W_]+", text))
+
+
+@functools.lru_cache(maxsize=4096)
+def _longest(fixed: tuple[str, ...]) -> str:
+    """`_Text.word`, which each place with the word is asked for: hundreds of thousands, of a few hundred texts."""
+    return max((word for part in fixed for word in _words(part)), key=len, default=fixed[0] if len(fixed) == 1 else "")
 
 
 def _words(text: str) -> tuple[str, ...]:
