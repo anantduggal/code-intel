@@ -23,6 +23,10 @@ from pipeline.languages.ts_builtins import WRITES_FIRST_ARGUMENT
 
 _CALL_SIGNATURE = re.compile(rb"^([ \t]*)[ \t](?=<[\s\w$])", re.MULTILINE)
 _EXPORT_TYPE_STAR = re.compile(rb"^([ \t]*export[ \t]+)type(?=[ \t]*\*)", re.MULTILINE)
+_ENDS_A_LINE = rb"\xe2\x80[\xa8\xa9]"  # U+2028 and U+2029, beside LF and CR: https://tc39.es/ecma262/#sec-line-terminators
+# A comment is read to its end in one way only: with a second one, as by ``.*?``, a few comments in brackets that do not close take hours.
+COMMENT = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//(?:[^\n\r\xe2]|(?!" + _ENDS_A_LINE + rb")\xe2)*(?=[\n\r]|" + _ENDS_A_LINE + rb"|\Z)"
+GAP = rb"(?:\s|" + _ENDS_A_LINE + rb"|" + COMMENT + rb")*"  # what may stand between two words
 
 
 def parse_ts(parser: Parser, source: bytes) -> Tree:
