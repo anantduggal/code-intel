@@ -40,7 +40,7 @@ def can_hold_together(one: Gates, other: Gates, features: Mapping[str, Mapping[s
         if not todo:
             return False
         known = todo.pop()
-        answers = [holds(known) for holds, _options in read]
+        answers = [says(known) for says, _options in read]
         if False in answers or not _is_a_build(known, features):
             continue  # whatever the options that are still open say
         if None not in answers:
@@ -48,6 +48,18 @@ def can_hold_together(one: Gates, other: Gates, features: Mapping[str, Mapping[s
         option = min(read[answers.index(None)][1] - known.keys())
         todo += ({**known, option: False}, {**known, option: True})
     return bool(todo)
+
+
+def holds(build: Mapping[tuple[str, str], bool], gate: str) -> bool | None:
+    """Whether a `cfg(..)` holds in a build of one package of which this much is known (an option by its name and its value, "" for none);
+    None where that does not say it."""
+    return _read("", gate)[0]({("", *option): is_on for option, is_on in build.items()})
+
+
+def needed_features(gates: Iterable[str]) -> frozenset[str]:
+    """The features without which something under these `cfg(..)`s is in no build."""
+    read = [_read("", gate) for gate in gates]
+    return frozenset(option[2] for says, options in read for option in options if option[1] == "feature" and says({option: False}) is False)
 
 
 def _is_a_build(build: Mapping[Option, bool], features: Mapping[str, Mapping[str, frozenset[str]]]) -> bool:
