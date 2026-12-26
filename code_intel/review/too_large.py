@@ -18,6 +18,7 @@ from code_intel.constants import NodeKind
 from code_intel.repo_config import ConfigError, load_repo_config
 from code_intel.review.checks import is_test_path
 from code_intel.review.code_view import changed_in, in_the_change
+from code_intel.review.shares import is_nobodys
 from code_intel.review.ways.links import block, has_parser
 from code_intel.review.whole import Patch, cut_file, patches
 from code_intel.review.written import said_in
@@ -80,8 +81,8 @@ def is_too_large(change: str, tools: Mapping[str, str], most: int) -> bool:
 
 
 def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | None = None, links: Around | None = None) -> Read:
-    """All of it, where that is not too much; else what most other code hangs on. Where nothing says that, code goes before the rest, in git's order, and of the
-    rest the shortest first: so a long table keeps nothing out."""
+    """All of it, where that is not too much; else what most other code hangs on. Where nothing says that, code that comes new or anew goes first,
+    in git's order; then the rest, the shortest files first; and data last: so neither a long table nor much that is deleted keeps out what somebody wrote."""
     out = dict(tools) | dict.fromkeys(_says_the_same(ctx, tools) if ctx is not None else (), "it says the same in another place or layout")
     written = [patch for patch in patches(change) if patch.path not in out]
     lines = sum(_lines(patch.text) for patch in written)
@@ -96,9 +97,14 @@ def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | Non
 
     weights = [weight(piece) for piece in pieces]
     taken, left, room = set[int](), most, MOST_TOKENS
-    is_code = [has_parser(piece.path) and not is_test_path(piece.path) for piece in pieces]
-    lengths = [_lines(piece.text) for piece in pieces]
-    for n in sorted(range(len(pieces)), key=lambda n: (-weights[n], not is_code[n], 0 if is_code[n] else lengths[n], n)):
+    lengths, of_file = [_lines(piece.text) for piece in pieces], {patch.path: _lines(patch.text) for patch in written}
+
+    def turn(n: int) -> tuple[int, bool, int, int]:
+        path = pieces[n].path
+        is_new_code = has_parser(path) and not is_test_path(path) and bool(in_the_change(pieces[n].text)[path])
+        return -weights[n], is_nobodys(path, tools), 0 if is_new_code else of_file[path], n
+
+    for n in sorted(range(len(pieces)), key=turn):
         if (many := lengths[n]) <= left and (size := estimate_tokens(pieces[n].text)) <= room:
             taken.add(n)
             left, room = left - many, room - size

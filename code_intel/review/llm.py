@@ -294,11 +294,10 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
     the files which no part holds."""
     problems, notes = list[str](), list[str]()
     for n, paths in enumerate(whole.paths):
-        if not any(isinstance(draw[n], str) for draw in answers):
+        if not paths:
+            notes += _of_the_whole([draw[n] for draw in answers])
+        elif not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
-            if not paths:  # the reader of the whole diff: whether each of its files was read, the other parts say
-                notes.append(f"Nobody looked at the change as a whole: that reader gave no answer ({type(why).__name__}: {why})")
-                continue
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
             held = {path: lines_in(whole.parts[n], path) for path in paths if path in cut}
             held |= {path: lines for (part, path), lines in whole.lines.items() if part == n}
@@ -310,15 +309,24 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
     return problems, notes
 
 
+def _of_the_whole(said: Sequence[str | Exception]) -> list[str]:
+    """What is told where the reader of all the diffs has no answer, or a broken one: a note, for whether each file was read the parts say."""
+    there, why = [one for one in said if isinstance(one, str)], next((one for one in said if isinstance(one, Exception)), None)
+    if not there:
+        return [f"Nobody looked at the change as a whole: that reader gave no answer ({type(why).__name__}: {why})"]
+    cut = "The answer of the reader who looks at the change as a whole is cut off or broken: its finished points stand here, there can be more"
+    return [cut] if all(_read_rows(one)[1] for one in there) else []
+
+
 def cut_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> list[str]:
     """What the user is told of each part whose every answer is cut off: its finished points stand, and nobody knows how many it lacks."""
     out = list[str]()
     for n, paths in enumerate(whole.paths):
-        said = [one for draw in answers if isinstance(one := draw[n], str)]
+        said = [one for draw in answers if isinstance(one := draw[n], str)] if paths else []
         if said and all(_read_rows(one)[1] for one in said):
             many, of = (
                 max(len(_answer_rows(one) or ()) for one in said),
-                f" on {', '.join(paths) or 'the change as a whole'}" if len(whole.paths) > 1 else "",
+                f" on {', '.join(paths)}" if len(whole.paths) > 1 else "",
             )
             points = "one point is finished and stands" if many == 1 else f"{many} points are finished and stand"
             out.append(f"the model's answer{of} is cut off or broken: {points} here, there can be more")

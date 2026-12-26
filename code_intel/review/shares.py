@@ -33,7 +33,7 @@ from code_intel.review import checks
 from code_intel.review.code_view import changed_in
 from code_intel.review.heads import _bodies, _is_function, _names, _text
 from code_intel.review.ways.links import has_parser
-from code_intel.review.ways.relying import NO_SETTINGS
+from code_intel.review.ways.relying import DATA, NO_SETTINGS
 from pipeline import test_paths
 from pipeline.languages.grammars import syntax_tree
 
@@ -184,8 +184,8 @@ def _with_room(pieces: Sequence[Piece], in_all: int | None) -> list[Piece]:
 
 
 def is_nobodys(path: str, tools: Collection[str]) -> bool:
-    """What no person wrote: *tools*, lock files, data and pictures. A folder ``docs`` says nothing of who wrote the code in it."""
-    return path in tools or (NO_SETTINGS.search(PurePosixPath(path).name) is not None and _PROSE.search(path) is None)
+    """What no person wrote: *tools*, lock files, data and pictures. No other name says who wrote a file: ``license-check`` is a script."""
+    return path in tools or DATA.search(path) is not None
 
 
 def is_beside(path: str) -> bool:

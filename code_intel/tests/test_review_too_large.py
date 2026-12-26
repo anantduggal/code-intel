@@ -114,6 +114,16 @@ def test_a_long_table_keeps_no_code_out_and_a_short_file_goes_before_it(read):
     }
 
 
+def test_code_that_has_no_parser_here_goes_before_a_long_table_and_new_code_before_deleted(read):
+    table = {"data/cities.csv": "".join(f"{n},city {n}\n" for n in range(MOST_LINES - 10))}
+    ruby = {f"lib/{name}.rb": "".join(f"{name}_{n} = {n}\n" for n in range(700)) for name in ("ship", "zone", "rate")}
+    found, _ = read({"a.py": "x = 1\n"}, table | ruby)
+    assert list(found.unread) == ["data/cities.csv"]
+    legacy = {f"legacy/m{k}.py": "".join(_functions(200)) for k in range(4)}
+    found, _ = read(legacy, dict.fromkeys(legacy, "") | {"src/new.py": "".join(_functions(30)).replace("def f", "def new_")}, graph=False)
+    assert found.lines > MOST_LINES and "src/new.py" not in found.unread and found.unread
+
+
 def test_a_file_of_which_a_part_is_read_is_told_apart_from_one_that_nobody_reads(read):
     files = {"long.py": "".join(_functions(300, 10)), "uv.lock": "row\n" * 20}
     found, _ = read({"a.py": "x = 1\n"}, files, most=1_000, tools={"uv.lock": "a lock file"})

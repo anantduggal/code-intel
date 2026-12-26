@@ -15,7 +15,7 @@ from code_intel.review import alone, flows
 from code_intel.review import shares as share_out
 from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.engine import review
-from code_intel.review.llm import diff_text, in_parts, issues_prompt, unread_in
+from code_intel.review.llm import cut_in, diff_text, in_parts, issues_prompt, unread_in
 from code_intel.review.price import Use
 from code_intel.review.shares import File, is_nobodys, shares
 from code_intel.review.too_large import Read
@@ -388,6 +388,10 @@ def test_what_of_a_cut_file_nobody_read_is_told_by_its_lines(git_repo, monkeypat
     # each file has a reader of its own beside the one with the whole diff: without that one the review is not incomplete, and it is told
     problems, notes = unread_in(asked.whole, [["{}", "{}", ValueError("no")]])
     assert problems == [] and notes == ["Nobody looked at the change as a whole: that reader gave no answer (ValueError: no)"]
+    broken = '{"issues": [{"path": "long.py", "line": 1, "what": "It fails."}, {"path": "long'
+    assert cut_in(asked.whole, [["{}", "{}", broken]]) == [] and len(cut_in(asked.whole, [["{}", broken, "{}"]])) == 1
+    problems, [note] = unread_in(asked.whole, [["{}", "{}", broken]])
+    assert problems == [] and note.startswith("The answer of the reader who looks at the change as a whole is cut off or broken")
     assert in_parts(asked.whole, "m")[0].endswith(
         "m reads it in 2 parts, each asked by itself, and one more reader has the diff of all their code"
     )
@@ -559,9 +563,9 @@ def test_code_is_read_whatever_its_name_begins_with(shop, monkeypatch):
         for path in paths
     ]
     assert owned.count("web/license.py") == 1
-    for path in ("src/changelog.ts", "pkg/licenses.go", "docs/conf.py", "license_key.rs"):
+    for path in ("src/changelog.ts", "pkg/licenses.go", "docs/conf.py", "scripts/license-check", "web/license.html", "LICENSE"):
         assert not is_nobodys(path, ())
-    for path in ("LICENSE", "LICENSE-APACHE-2.0", "uv.lock", "web/app.min.js", "data/cities.csv"):
+    for path in ("uv.lock", "web/package-lock.json", "web/app.min.js", "data/cities.csv"):
         assert is_nobodys(path, ())
 
 
