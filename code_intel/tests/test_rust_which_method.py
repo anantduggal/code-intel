@@ -151,6 +151,22 @@ macro_rules! seek { ($name:ident) => { pub struct $name; } }
 mod a { pub struct Seek; impl Seek { pub fn go(&self) { crate::say("a.Seek.go") } } }
 mod b { seek!(Seek); impl Seek { pub fn go(&self) { crate::say("b.Seek.go") } } }
 """
+QUOTED = """\
+struct Id;
+impl From<&str> for Id { fn from(_: &str) -> Self { say("<Id as From<&str>>.from"); Id } }
+impl<const N: usize> From<&[u8; N]> for Id { fn from(_: &[u8; N]) -> Self { say("<Id as From<&[u8;N]>>.from"); Id } }
+impl From<&std::ffi::CStr> for Id { fn from(_: &std::ffi::CStr) -> Self { say("<Id as From<&std.ffi.CStr>>.from"); Id } }
+"""
+#: What is written, and what it is: https://doc.rust-lang.org/reference/expressions/literal-expr.html
+LITERALS = {'"GET"': "&str", 'b"GET"': "&[u8;N]", 'c"GET"': "&std.ffi.CStr"}
+#: What is given, and what a part of it is: a list or a text, and never one of its elements.
+PARTS = {'&"GET"[1..]': "&str", '&b"GET"[..]': "&[u8]", "&[1u8, 2][1..]": "&[u8]", "&vec![1u8][..]": "&[u8]"}
+OF_PARTS = """\
+struct Id;
+impl From<&str> for Id { fn from(_: &str) -> Self { say("<Id as From<&str>>.from"); Id } }
+impl From<&[u8]> for Id { fn from(_: &[u8]) -> Self { say("<Id as From<&[u8]>>.from"); Id } }
+impl From<u8> for Id { fn from(_: u8) -> Self { say("<Id as From<u8>>.from"); Id } }
+"""
 # what is run, and what a link may lead to beside it: then none of them is certain
 PROGRAMS = {
     "own function before the trait's": (BUILD + 'impl Boxed { fn make() { say("Boxed.make") } }\nfn run() { Boxed::make(); }', ()),
@@ -316,6 +332,8 @@ PROGRAMS = {
         "fn give(name: String) { let _ = Id::from(name.as_str()); }\nfn run() { give(String::new()); }",
         (),
     ),
+    **{f"by what stands in quotes, {given}": (f"{QUOTED}fn run() {{ let _ = Id::from({given}); }}", ()) for given in LITERALS},
+    **{f"by a part, {given}": (f"{OF_PARTS}fn run() {{ let _ = Id::from({given}); }}", ()) for given in PARTS},
     "by a path, not what is for a reference to the type": (
         BOXED + 'trait One { fn go(&self); }\nimpl One for &Boxed { fn go(&self) { say("<Boxed as One>.go") } }\n'
         'trait Two { fn go(&self) { say("Two.go") } }\nimpl Two for Boxed {}\nfn run() { Boxed::go(&Boxed); }',
@@ -482,6 +500,19 @@ def test_the_traits_of_the_prelude_are_those_of_rustc(tmp_path: Path) -> None:
     ]
     said = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False).stderr
     assert re.findall(r"cannot find trait `(\w+)`", said) == ["Display"]
+
+
+@pytest.mark.parametrize(
+    ("impls", "given", "takes"),
+    [(QUOTED, *each) for each in LITERALS.items()] + [(OF_PARTS, *each) for each in PARTS.items()],
+    ids=[*LITERALS, *PARTS],
+)
+def test_what_is_given_says_which_impl_is_meant(tmp_path: Path, impls: str, given: str, takes: str) -> None:
+    """The same without a compiler."""
+    source = _program(f"{impls}fn run() {{ let _ = Id::from({given}); }}\n")
+    graph = build_graph(tmp_path, {"Cargo.toml": '[package]\nname = "t"\nversion = "0.1.0"\n', "src/main.rs": source})
+    calls = {(e.target_id, e.confidence) for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id == "src/main.rs:run:Function"}
+    assert calls == {(f"src/main.rs:<Id as From<{takes}>>.from:Method", 1.0)}
 
 
 def test_a_variant_that_a_macro_writes_is_likely_of_its_type(tmp_path: Path) -> None:

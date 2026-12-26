@@ -506,6 +506,16 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript function whose parameters only have other names is no change for who calls it.** `days(dateLeft, dateRight)` that becomes
+  `days(laterDate, earlierDate)` told every caller "what this call gives for `dateLeft` goes to `laterDate` now". So did a name that stands in a
+  type (`a is Row`, `keyof typeof row`), in a callback or in a tuple, and a type parameter more or less that this call does not meet (`<T>(x: T): T`
+  to `<T, R = T>(x: T): R`, or to `<T, C>(x: T, options?: Opt<C>): T`). Two parameters that change places are still told, and so is a class that implements such an interface. A call that
+  writes more or fewer type arguments than the function takes now is told as one that breaks. Other names say nothing in Go, Rust, Java and C
+  either.
+- `review` and `pr` call a line an error for a removed name only where the line means it. Before, another use of the same word in the same function
+  could be called broken, such as `flag.FlagSet.Uint64` for a removed `Context.Uint64`. A line that only may use the name is a warning.
+- Rust: `b"GET"` is read as the bytes that it is, and no more as a text. `Method::from(b"GET")` was linked, for certain, to `From<&str>` where the
+  type also has a `From<&[u8; N]>`. In the same way `c"GET"` is a `&CStr`, and `list[1..]` is a part of the list and none of its elements.
 - **An update follows a module that is loaded behind a comment.** `export const load = () => import(/* webpackChunkName: "till" */ "./shop")` in one
   file, `(await load()).open()` in another: when `open` was taken out of `shop.ts` and came back, or was new there, an update of the graph did not link
   the call again; a whole build did. The same held for `require` and for a comment on a line of its own.

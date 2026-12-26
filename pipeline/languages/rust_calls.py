@@ -3268,6 +3268,9 @@ class CallTracer:
     def _infer_index(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         base = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
         if base is not None and base.kind == "ext":
+            if node.named_children[-1].type == "range_expression":  # `v[1..]` is a part of the list, and none of its elements
+                part = _ext("[]", base.arg(0)) if base.last in _SEQ else _ext("str") if base.last in ("str", "String") else None
+                return part.as_borrowed(()) if part is not None else None
             if base.last in _MAP:
                 return base.arg(1)
             if base.last in _SEQ:
@@ -3306,7 +3309,11 @@ class CallTracer:
         return _ext(said[0]).as_borrowed(())
 
     def _infer_str(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
-        return _ext("str")
+        """`"a"`; the bytes `b"a"` are a `&[u8; 1]`, and `c"a"` is a `&CStr` (https://doc.rust-lang.org/reference/expressions/literal-expr.html)."""
+        kind = _t(node, src)[:1]
+        if kind == "b":
+            return _ext("[]", _ext("u8")).as_borrowed((False,))
+        return Ty("ext", path=("core", "ffi", "CStr")).as_borrowed((False,)) if kind == "c" else _ext("str")
 
     def _infer_array(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         first = node.named_children[0] if node.named_children else None
