@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
-from code_intel.advanced.gitutil import GitError, repo_top, run_git
+from code_intel.advanced.gitutil import GitError, repo_top, run_git, run_git_bytes
 from code_intel.advanced.resolve import (
     NodeInfo,
     Resolution,
@@ -44,6 +44,7 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
+from code_intel.review.sources import as_lines
 from pipeline.doc_paths import DOC_SUFFIXES
 from pipeline.languages.of_file import as_text_says
 from pipeline.scan import leads_out
@@ -259,13 +260,13 @@ def parse_log(out: str) -> list[CommitWhy]:
     return commits
 
 
-def _parse_blame(out: str) -> tuple[dict[str, int], dict[str, tuple[str, str, str]], int]:
+def _parse_blame(lines: list[str]) -> tuple[dict[str, int], dict[str, tuple[str, str, str]], int]:
     """Lines owned per sha, (author, epoch, summary) per sha, and the number of uncommitted lines."""
     counts: dict[str, int] = {}
     info: dict[str, tuple[str, str, str]] = {}
     meta: dict[str, dict[str, str]] = {}
     current = ""
-    for line in out.splitlines():
+    for line in lines:
         if line.startswith("\t"):
             continue
         head = line.split(" ", 1)[0]
@@ -296,6 +297,9 @@ class _Repo:
     def git(self, *args: str, timeout: float = 30.0) -> str:
         return run_git(self.cwd, *args, timeout=timeout, git_dir=self.git_dir)
 
+    def lines(self, *args: str, timeout: float = 30.0) -> list[str]:
+        return as_lines(run_git_bytes(self.cwd, *args, timeout=timeout, git_dir=self.git_dir).decode(errors="replace"))
+
     @property
     def at(self) -> list[str]:
         return [self.rev] if self.rev else []
@@ -304,10 +308,10 @@ class _Repo:
 def _ignored_revs(repo: _Repo) -> set[str]:
     """Shas a project lists in .git-blame-ignore-revs (formatter passes): skipped by blame, folded in the timeline."""
     try:
-        text = repo.git("show", f"{repo.rev or 'HEAD'}:.git-blame-ignore-revs", timeout=5)
+        lines = repo.lines("show", f"{repo.rev or 'HEAD'}:.git-blame-ignore-revs", timeout=5)
     except GitError:
         return set()
-    shas = {ln.split("#", 1)[0].strip() for ln in text.splitlines()}
+    shas = {ln.split("#", 1)[0].strip() for ln in lines}
     return {s for s in shas if len(s) == 40 and all(ch in "0123456789abcdef" for ch in s)}
 
 
@@ -327,7 +331,7 @@ def _blame(repo: _Repo, path: str, start: int, end: int, ignored: set[str], time
     args = ["blame", "--porcelain", f"-L{start},{end}"]
     for sha in sorted(ignored)[:_MAX_IGNORED_REVS]:
         args += ["--ignore-rev", sha]
-    return _parse_blame(repo.git(*args, *repo.at, "--", path, timeout=timeout))
+    return _parse_blame(repo.lines(*args, *repo.at, "--", path, timeout=timeout))
 
 
 def _bodies(repo: _Repo, shas: list[str]) -> dict[str, CommitWhy]:
@@ -474,8 +478,8 @@ def _merge_pr_walk(repo: _Repo, sha: str) -> int | None:
 def _read_lines(repo: _Repo, disk: Path | None, path: str) -> list[str]:
     try:
         if repo.git_dir is not None or disk is None or not disk.is_file():
-            return repo.git("show", f"{repo.rev or 'HEAD'}:{path}", timeout=10).splitlines()
-        return disk.read_text(encoding="utf-8", errors="replace").splitlines()
+            return repo.lines("show", f"{repo.rev or 'HEAD'}:{path}", timeout=10)
+        return as_lines(disk.read_bytes().decode(errors="replace"))
     except (OSError, GitError):
         return []
 
@@ -546,11 +550,11 @@ def doc_mentions(repo: _Repo, node: NodeInfo, timeout: float = 5.0) -> list[DocM
     if not term:
         return []
     try:
-        out = repo.git("grep", "-n", "-I", "-F", "-w", "-e", term, *repo.at, "--", *_DOC_GLOBS, timeout=timeout)
+        lines = repo.lines("grep", "-n", "-I", "-F", "-w", "-e", term, *repo.at, "--", *_DOC_GLOBS, timeout=timeout)
     except GitError:
         return []  # git grep exits 1 when nothing matches
     hits = []
-    for line in out.splitlines():
+    for line in lines:
         if repo.rev and line.startswith(f"{repo.rev}:"):
             line = line[len(repo.rev) + 1:]
         parts = line.split(":", 2)
