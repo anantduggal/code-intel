@@ -15,7 +15,7 @@ from typing import Any, NamedTuple
 from tree_sitter import Language, Query, QueryCursor, Tree
 from tree_sitter import Node as SyntaxNode
 
-from code_intel.constants import NodeKind
+from code_intel.constants import IS_A_NAME, NodeKind
 from code_intel.models import Node
 from pipeline.languages.ts_builtins import SAME_MEMBERS
 from pipeline.ts_scopes import CLASSES, member_key
@@ -70,7 +70,7 @@ def fields_of(tree: Tree, file_path: str, symbols: list[Node], *, typed: bool) -
             owner = written.get((around.start_point.row + 1, around.start_point.column))
         else:
             owner = _owner(holder, owners)
-        if owner is None or (how == "validator") != (owner.kind == NodeKind.CONSTANT):
+        if owner is None or (how == "validator") != (owner.kind == NodeKind.CONSTANT) or IS_A_NAME in (owner.metadata or {}):
             continue
         declared = (
             _of_a_validator(holder, imported) if how == "validator" else _of_a_type(holder) if how == "type" else _of_a_body(holder, typed)

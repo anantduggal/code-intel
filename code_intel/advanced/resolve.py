@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from code_intel.constants import NodeKind
@@ -151,17 +152,31 @@ def _ranked(query: str, rows: list[tuple[Any, ...]], how: str) -> Resolution:
     return Resolution(query=query, candidates=infos[:MAX_CANDIDATES], total=len(infos), how=how)
 
 
+_NEAREST = "nearest"
+
+
 def _match(adapter: GraphStore, where: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
-    """The constants that are only a name for what they hold, ``const Bar = lazy(..)``, count where nothing else matches."""
-    rows = adapter.query(
-        f"SELECT {ONLY_A_NAME}, {_NODE_COLUMNS} FROM CodeNode a WHERE ({where}) AND kind {among('kinds')}",
+    return adapter.query(
+        f"SELECT {_NODE_COLUMNS} FROM CodeNode a WHERE ({where}) AND kind {among('kinds')}",
         {**params, "kinds": list(SYMBOL_KINDS)},
     )
-    return [row[1:] for row in rows if not row[0]] or [row[1:] for row in rows]
+
+
+def _match_without_names(adapter: GraphStore, where: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
+    return _match(adapter, f"({where}) AND NOT {ONLY_A_NAME}", params)
 
 
 def resolve(adapter: GraphStore, query: str) -> Resolution:
-    """Resolve ``query`` to ranked graph nodes (see the module docstring for the accepted forms)."""
+    """Resolve ``query`` to ranked graph nodes (see the module docstring for the accepted forms). The constants that are only a name for what they
+    hold, ``const Bar = lazy(..)``, are looked for where nothing else is found, or only the nearest."""
+    found = _resolve(adapter, query, partial(_match_without_names, adapter))
+    if found.candidates and not found.how.startswith(_NEAREST):
+        return found
+    named = _resolve(adapter, query, partial(_match, adapter))
+    return named if named.candidates and not named.how.startswith(_NEAREST) else found
+
+
+def _resolve(adapter: GraphStore, query: str, match: Callable[[str, dict[str, Any]], list[tuple[Any, ...]]]) -> Resolution:
     q = query.strip()
     if not q:
         return Resolution(query=query)
@@ -175,8 +190,7 @@ def resolve(adapter: GraphStore, query: str) -> Resolution:
         path, _, name = q.replace("::", ":").rpartition(":")
         if path and name and ("/" in path or "." in path.rsplit("/", 1)[-1]):
             path = path.rstrip(":")
-            rows = _match(
-                adapter,
+            rows = match(
                 "(file_path = :path OR ends_with(file_path, :slash_path)) AND (name = :name OR instr(id, :qual) > 0)",
                 {"path": path, "slash_path": "/" + path, "name": name, "qual": f":{name}:"},
             )
@@ -197,20 +211,20 @@ def resolve(adapter: GraphStore, query: str) -> Resolution:
     if "::" in q and "/" not in q:
         parts = [p for p in q.split("::") if p]
         for i in range(max(len(parts) - 1, 1)):
-            rows = _match(adapter, "instr(id, :qual) > 0", {"qual": ":" + ".".join(parts[i:]) + ":"})
+            rows = match("instr(id, :qual) > 0", {"qual": ":" + ".".join(parts[i:]) + ":"})
             if rows:
                 return _ranked(query, rows, "qualified")
 
     # Class.method (or any dotted qualified name)
     if "." in q:
-        rows = _match(adapter, "instr(id, :qual) > 0", {"qual": f":{q}:"})
+        rows = match("instr(id, :qual) > 0", {"qual": f":{q}:"})
         if rows:
             return _ranked(query, rows, "qualified")
 
-    rows = _match(adapter, "name = :name", {"name": q})
+    rows = match("name = :name", {"name": q})
     if rows:
         return _ranked(query, rows, "name")
-    rows = _match(adapter, in_any_letters("name", q), {"name": q.lower()})
+    rows = match(in_any_letters("name", q), {"name": q.lower()})
     if rows:
         return _ranked(query, rows, "name (case-insensitive)")
 
@@ -218,14 +232,14 @@ def resolve(adapter: GraphStore, query: str) -> Resolution:
     # only ``BaseCommand.main`` exists); anything else gets suggestions, never a guess.
     tail = q.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
     if "." in q and tail:
-        rows = _match(adapter, "name = :name AND kind = 'Method'", {"name": tail})
+        rows = match("name = :name AND kind = 'Method'", {"name": tail})
         if len(rows) == 1:
-            res = _ranked(query, rows, f"nearest: the only method named {tail}")
+            res = _ranked(query, rows, f"{_NEAREST}: the only method named {tail}")
             return res
         if rows:
             return Resolution(query=query, suggestions=sorted({r[0] for r in rows})[:5])
     if len(tail) >= 3:
-        rows = _match(adapter, "instr(lower(name), :part) > 0", {"part": tail.lower()})
+        rows = match("instr(lower(name), :part) > 0", {"part": tail.lower()})
         return Resolution(query=query, suggestions=[c.id for c in _ranked(query, rows, "").candidates[:5]])
     return Resolution(query=query)
 

@@ -93,10 +93,12 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if adapter.find_node(q) is not None:
         return Resolution(q)
     groups = _groups(q, symbols)
-    ids = with_versions(q, _named(q, adapter, symbols) or in_file(q, adapter, symbols) or by_path(q, adapter), adapter)
-    ids = without_names(q, ids, adapter)
+    ids, names = _defined_as(q, adapter, symbols)
+    ids = with_versions(q, ids, adapter)
+    fields, whence = fields_meant(q, adapter) if not ids and not groups else ([], "")
+    if not fields and not groups:
+        ids = ids or names
     if not ids:
-        fields, whence = fields_meant(q, adapter) if not groups else ([], "")
         if len(fields) == 1:
             return Resolution(fields[0], whence)
         if not fields and not groups and (there := elsewhere(q, adapter, symbols)):
@@ -127,14 +129,22 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
     return [r[0] for r in rows]
 
 
-def without_names(q: str, ids: list[str], adapter: Any) -> list[str]:
-    """Without the constants that are only a name (``IS_A_NAME``) where anything else is called ``q``, a field included: who asks for ``Bar`` means
-    that one, and not the ``const Bar = lazy(() => import("./bar"))`` of another file."""
+def _defined_as(q: str, adapter: Any, symbols: SymbolIndex | None) -> tuple[list[str], list[str]]:
+    """The definitions that ``q`` means: by their name, in a file, or as their language writes a path. And the constants that are only a name for
+    what they hold (``IS_A_NAME``) where nothing else is found: who asks for ``Bar`` means that one, and not the ``const Bar = lazy(..)`` of another file."""
+    names: list[str] = []
+    for ids in (each() for each in (lambda: _named(q, adapter, symbols), lambda: in_file(q, adapter, symbols), lambda: by_path(q, adapter))):
+        only = only_names(ids, adapter)
+        if len(only) < len(ids):
+            return [i for i in ids if i not in only], []
+        names = names or ids
+    return [], names
+
+
+def only_names(ids: list[str], adapter: Any) -> set[str]:
+    """Those of these that are constants and only a name for what they hold (``IS_A_NAME``)."""
     constants = {i: node[METADATA] for i in ids if i.endswith(f":{NodeKind.CONSTANT}") and (node := adapter.find_node(i)) is not None}
-    names = {i for i, metadata in constants.items() if IS_A_NAME in json.loads(metadata or "{}")}
-    if not names:
-        return ids
-    return [i for i in ids if i not in names] or ([] if fields_meant(q, adapter)[0] else ids)
+    return {i for i, metadata in constants.items() if IS_A_NAME in json.loads(metadata or "{}")}
 
 
 def with_versions(q: str, ids: list[str], adapter: Any) -> list[str]:

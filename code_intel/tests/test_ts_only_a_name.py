@@ -324,6 +324,35 @@ def test_a_plain_name_leads_to_what_is_not_only_a_name(tmp_path: Path, path: str
         assert by_graph(adapter, "a.tsx:Bar").node_id == "a.tsx:Bar:Constant"
 
 
+def test_a_name_in_other_letters_leads_where_it_led_without_the_constant(tmp_path: Path) -> None:
+    files = {
+        "src/bar.tsx": "export function Bar() { return <b /> }\n",
+        "src/kit.ts": "import { tv } from 'pkg'\nconst bar = tv({})\nexport { bar }\n",
+    }
+    build_graph(tmp_path, files)
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        for name, found in (("bar", "src/bar.tsx:Bar:Component"), ("kit.ts:bar", "src/kit.ts:bar:Constant")):
+            assert by_graph(adapter, name).node_id == found and by_kind(adapter, name).candidates[0].id == found
+
+
+def test_a_constant_that_no_file_gives_out_is_not_what_an_import_means(tmp_path: Path) -> None:
+    """A file of CommonJS lists no exports, so ``export *`` asked each of its symbols: two files had a ``log`` then, and none was taken."""
+    files = {
+        "src/a.js": "const debug = require('debug')\nconst log = debug('a')\nlog('start')\nmodule.exports = { other: 1 }\n",
+        "src/b.js": "export function log(x) { return x }\n",
+        "src/index.js": "export * from './a'\nexport * from './b'\n",
+        "src/use.js": "import { log } from './index'\n\nexport function go() { return log(1) }\n",
+    }
+    assert ("go", "CALLS", "log") in _links(tmp_path, files, "src/use.js:go")
+
+
+def test_a_type_keeps_its_fields_beside_a_validator_of_its_name(tmp_path: Path) -> None:
+    user = "import { z } from 'zod'\n\nconst User = z.object({ id: z.string() })\ninterface User {\n  id: number\n}\nexport { User }\n"
+    field = build_graph(tmp_path, {"src/user.ts": user}).get_node("src/user.ts:User.id:Field")
+    assert field is not None and (field.start_line, (field.metadata or {})["type"]) == (5, "number")
+
+
 def test_a_changed_field_names_who_calls_the_constant_that_holds_it(tmp_path: Path) -> None:
     """``const open = shop.open`` is a name for the field, whatever is known of ``shop``: a call of it is one of the other places of its name."""
     shop = "export interface Shop {\n  open: any\n}\n"

@@ -165,7 +165,6 @@ _DECL_RANK = {
     NodeKind.INTERFACE: 4,
     NodeKind.TYPE_ALIAS: 5,
 }
-_ONLY_TYPES = frozenset({NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _UNKNOWN: tuple[Any, ...] = ("unknown",)
 _ANYTHING = ("unknown", "anything")  # ``unknown | A`` is ``unknown``: that it can be an A says nothing
 _LEFT_OUT = ("unknown", "left out")  # of a type that says that a member is not there, ``Omit<Till, "price">``
@@ -305,6 +304,7 @@ class Module:
     required: set[str] = field(default_factory=set)  # the names in ``imports`` that a ``require`` gives
     own_require: bool = False  # its ``require`` is a declaration of the file, not the module loader
     decls: dict[str, str] = field(default_factory=dict)  # top-level name -> graph node id
+    names: dict[str, str] = field(default_factory=dict)  # the same of the constants that are only a name (``IS_A_NAME``), which no lookup of a name gives
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     class_infos: dict[int, ClassInfo | None] = field(default_factory=dict)  # byte where a class begins -> what ``class_info`` made of it
     variables: dict[str, tuple[Any, Any]] = field(default_factory=dict)  # top-level name -> (annotation, value)
@@ -384,10 +384,6 @@ class TsCallTracer:
         self._with_defaults: dict[ClassInfo, ClassInfo] = {}
         self.constants = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT}
         self.only_names = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and IS_A_NAME in (n.metadata or {})}
-        names = {i.rpartition(":")[0]: i for i in self.only_names}
-        #: The interface or type of the name of such a constant, ``interface X`` beside ``const X: X = make()`` -> the constant. The name leads to the
-        #: type, as before the constant was a symbol, and who calls or shows it has a link to the constant beside that
-        self.constant_of = {n.id: names[at] for n in graph.iter_nodes() if n.kind in _ONLY_TYPES and (at := n.id.rpartition(":")[0]) in names}
         self.nodes_by_file: dict[str, list] = defaultdict(list)
         for n in graph.iter_nodes():
             if n.file_path.startswith("frontend/"):
@@ -460,8 +456,10 @@ class TsCallTracer:
                 m.nested[n.start_line, n.name] = n.id
             elif (n.metadata or {}).get("whole_file"):
                 m.component = n.id
+            elif n.id in self.only_names:
+                m.names[n.name] = n.id
             elif n.kind in _DECL_RANK:
-                r = _DECL_RANK[n.kind] if n.id not in self.only_names else len(_DECL_RANK)
+                r = _DECL_RANK[n.kind]
                 if n.name not in ranked or r < ranked[n.name][0]:
                     ranked[n.name] = (r, n.id)
         for _number, cls, shared, member in sorted(numbered):  # a stored graph can have ``size#2`` before ``size``
@@ -2556,7 +2554,7 @@ class TsCallTracer:
         """The Constant node of a module-level (file, name), if it has one."""
         m = self.module(key[0])
         node_id = m.decls.get(key[1]) if m is not None else None
-        return node_id if node_id in self.constants else self.constant_of.get(node_id or "")
+        return node_id if node_id in self.constants else m.names.get(key[1]) if m is not None else None
 
     def _name(self, used: str | tuple[str, str]) -> str | None:
         """The Constant node of a module-level (file, name) that is only a name for what it holds."""
@@ -3597,6 +3595,7 @@ class _Walker:
         self.edges: list[Edge] = []
         self.names: list[str | None] = []  # constants whose name the current call uses for the function they hold
         self.typed_names: list[str | None] = []  # those of them that have a type of their own: called as well as what they hold
+        self.noted: list[tuple[str, bool]] = []  # the constants that no lookup gives (``name_edges``), and whether the call is one of the constant itself
         self.possible: list[tuple[_Place, str, str]] = []  # (where, caller, target) where only the compiler can choose
         symbols = tracer.symbols_of(m)
         self.lines, self.kinds, self.functions_at = symbols.lines, symbols.kinds, symbols.functions_at
@@ -3659,9 +3658,9 @@ class _Walker:
         for built in self.building:
             self.tr.built[self.m.path, built].append((target, 0.8 if tier == "receiver_method" else 1.0, place))
         if self.names:
-            self.tr.used += [(place, caller, name) for name in self._with_constants(self.names)]
-        for name in self._with_constants(self.typed_names):
-            if name != caller:
+            self.tr.used += [(place, caller, name) for name in self.names if name is not None]
+        for name in self.typed_names:
+            if name is not None and name != caller:
                 self.tr.called[caller, name] += places_of(place)
                 metadata = {"resolution_tier": tier, **place, "call_kind": kind, "language": "typescript"}
                 self.edges.append(Edge(source_id=caller, target_id=name, type=etype, metadata=metadata))
@@ -3683,13 +3682,19 @@ class _Walker:
             )
         )
         self.tr.stats[f"{kind}:{tier}"] += 1
-        if target in self.tr.constant_of:
-            self.names, self.typed_names = [], []
-            self.edge(site, named, self.tr.constant_of[target], tier, kind, etype)
 
-    def _with_constants(self, names: list[str | None]) -> list[str]:
-        """Each of these, and the constant that has the name of a type among them, see ``constant_of``."""
-        return [one for name in names if name is not None for one in (name, self.tr.constant_of.get(name)) if one is not None]
+    def name_edges(self, site: Any, named: Any, tier: str, kind: str, etype: EdgeType = EdgeType.CALLS) -> None:
+        """The links to the constants that *named* means and that are only a name for what they hold (``IS_A_NAME``). They stand beside what a
+        lookup of the name gives, which is what it was before they were symbols."""
+        noted, self.noted = self.noted, []
+        before, self.names, self.typed_names = (self.names, self.typed_names), [], []
+        for constant, is_called in noted:
+            if is_called:
+                self.edge(site, named, constant, tier, kind, etype)
+            else:
+                place = self.place(site, named)
+                self.tr.used.append((place, self.owner(place["call_line"]), constant))
+        self.names, self.typed_names = before
 
     def _tier(self, mod: Module) -> str:
         return "same_file" if mod is self.m else "import_resolved"
@@ -3701,9 +3706,15 @@ class _Walker:
         held = self.tr.held_by(b)
         if held is not b:
             (self.typed_names if self.tr.has_own_type(b) else self.names).append(b[1].decls.get(b[2]))
+            self._note_name(b, self.tr.has_own_type(b))
+        self._note_name(held, True)
         _, mod, name = held
         nid = mod.decls.get(name)
         return nid, self._tier(mod)
+
+    def _note_name(self, b: tuple, is_called: bool) -> None:
+        if (constant := b[1].names.get(b[2])) is not None:
+            self.noted.append((constant, is_called))
 
     # -- traversal -------------------------------------------------------------------------------------------------
 
@@ -3755,9 +3766,8 @@ class _Walker:
                     held = self.tr.held_by(b) if b is not None else None
                     c = held[1].classes.get(held[2]) if held is not None else None
                     target = held[1].decls.get(held[2]) if held is not None else None
-                    is_open = target is None or target in self.tr.only_names
-                    if c is None and is_open and kind == EdgeType.EXTENDS and (c := self.class_value(name)) is not None:
-                        target = c.node_id  # ``extends walks(Animal)``, and a constant that holds a class
+                    if c is None and target is None and kind == EdgeType.EXTENDS and (c := self.class_value(name)) is not None:
+                        target = c.node_id  # ``extends walks(Animal)``
                 used = self.tr.graph.get_node(target) if target not in (None, node_id) else None
                 if used is None or used.kind not in _CAN_BE_BASE:
                     if c is None and target != node_id:
@@ -5132,7 +5142,7 @@ class _Walker:
 
     def _resolved(self, fn: Any) -> tuple[str | None, str]:
         """Graph node and tier a callee expression names: a function, constant or class at module level."""
-        self.names, self.typed_names = [], []
+        self.names, self.typed_names, self.noted = [], [], []
         if fn.type == "identifier":
             local = self.here(fn)
             if local is not None:
@@ -5150,7 +5160,9 @@ class _Walker:
             if symbol is None or symbol.kind == NodeKind.CONSTANT:
                 ty = self.tr.value_ty(bound)
                 if ty is not None and ty[0] == "held":  # ``const f = book.seal``: a second name of that function
-                    (self.typed_names if bound is not None and bound[0] == "local" and self.tr.has_own_type(bound) else self.names).append(node)
+                    is_typed = bound is not None and bound[0] == "local" and self.tr.has_own_type(bound)
+                    (self.typed_names if is_typed else self.names).append(node)
+                    self.noted = [(constant, is_called and is_typed) for constant, is_called in self.noted]
                     return ty[1], "receiver_method"
             return node, tier
         if (taken := _taken(fn)) is not None:
@@ -5165,11 +5177,11 @@ class _Walker:
 
     def target_of(self, fn: Any) -> str | None:
         """The symbol of the project that a callee means, wherever it stands."""
-        before = self.names, self.typed_names
+        before = self.names, self.typed_names, self.noted
         try:
             return self.standing_at(fn, lambda: self._resolved(fn))[0]
         finally:
-            self.names, self.typed_names = before
+            self.names, self.typed_names, self.noted = before
 
     def origin(self, call: Node) -> tuple[str, str] | None:
         """Where what a call or ``new`` calls comes from when it is none of the repository: ("axios", "create().get") for a
@@ -5211,7 +5223,7 @@ class _Walker:
         return None, ""
 
     def call(self, node: Any) -> None:
-        self.names, self.typed_names = [], []
+        self.names, self.typed_names, self.noted = [], [], []
         self.receiver = None
         fn = self.callee(node)
         if fn is None:
@@ -5229,18 +5241,20 @@ class _Walker:
             if prop in ("call", "apply") and obj is not None:
                 called = _unwrap(obj)
                 target, tier = self._resolved(called)
+                self.name_edges(node, obj, tier, "call")
                 if target is not None and self.kinds.get(target, NodeKind.FUNCTION) != NodeKind.CLASS:
                     self.edge(node, obj, target, tier, "call")
-                    if target not in self.tr.only_names:
-                        return
+                    return
             ot = self.infer(obj)
             self.receiver = (obj, ot)
             self.hand_in(ot, prop, _arguments(node))
         target, tier = self._resolved(fn)
-        if target is not None:
+        if target is not None or self.noted:
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
-            self.edge(node, fn, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
-        if target is not None and target not in self.tr.only_names:  # what such a name can run is asked below
+            etype = EdgeType.USES_HOOK if hook else EdgeType.CALLS
+            self.name_edges(node, fn, tier, "call", etype)
+            self.edge(node, fn, target, tier, "call", etype)
+        if target is not None:
             self.tr.given.inside(self, node, target)
             self.give_bases(node, target)
             self.tr.sends.inside(self, node, target)
@@ -5285,10 +5299,11 @@ class _Walker:
                     self.tr.built[self.m.path, built].append((target, MAY_RUN, place))
 
     def new(self, node: Any) -> None:
-        self.names, self.typed_names = [], []
+        self.names, self.typed_names, self.noted = [], [], []
         made = _unwrap(node.child_by_field_name("constructor"))
         c = self.class_value(made)
         if c is not None and c.node_id is not None:
+            self.name_edges(node, made, self._tier(c.module), "new")
             self.edge(node, made, c.node_id, self._tier(c.module), "new")
             self.fields.made(node, c, _arguments(node))
         elif c is None and (own := self.own_class(made)) is not None:
@@ -5297,10 +5312,10 @@ class _Walker:
             self.tr.requests.new(self, node, _arguments(node))
             self.tr.given.outside(self, node, _arguments(node))
             target, tier = self._resolved(made) if made is not None else (None, "")
-            target = self.tr.constant_of.get(target, target) if target is not None else None
             held = self.tr.graph.get_node(target) if target is not None else None
             if held is not None and held.kind in (NodeKind.COMPONENT, NodeKind.CONSTANT):
                 self.edge(node, made, target, tier, "new")  # ``new App({ target })``, as a Svelte app is started; ``const User = model("User")``
+            self.name_edges(node, made, tier, "new")
 
     def own_class(self, made: Any) -> ClassInfo | None:
         """The class that ``new this(..)`` in a static member and ``new x.constructor(..)`` build: that of the object, which can
@@ -5336,8 +5351,9 @@ class _Walker:
 
     def shows(self, node: Any, name: Any) -> None:
         """The markup shows a component, by the name that the code has for it."""
-        target, tier = self._resolved(name) if name.type in ("identifier", "member_expression") else (None, "")
-        if target is not None:
+        if name.type in ("identifier", "member_expression"):
+            target, tier = self._resolved(name)
+            self.name_edges(node, name, tier, "jsx", EdgeType.RENDERS)
             self.edge(node, name, target, tier, "jsx", EdgeType.RENDERS)
 
 

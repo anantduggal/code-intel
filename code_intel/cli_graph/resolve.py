@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
-from code_intel.db import LINKS, among, in_any_letters
+from code_intel.db import LINKS, ONLY_A_NAME, among, in_any_letters
 from code_intel.dispatch import StoredFits, groups_through
 from code_intel.mcp.resolve import (
     also_fields,
@@ -35,8 +35,8 @@ from code_intel.mcp.resolve import (
     fields_beside,
     fields_meant,
     in_file,
+    only_names,
     with_versions,
-    without_names,
 )
 from code_intel.models import is_nested_def
 
@@ -62,7 +62,7 @@ def _rows_to_dicts(rows: list[list[Any]]) -> list[dict[str, Any]]:
     ]
 
 
-_NODES = "SELECT id, name, kind, file_path, start_line, end_line, is_test, qualified_name FROM CodeNode WHERE "
+_NODES = "SELECT id, name, kind, file_path, start_line, end_line, is_test, qualified_name FROM CodeNode a WHERE "
 _DEFINITIONS = f"{_NODES}kind {among('kinds')} AND "
 #: Those that can have a qualified name with a given end. A symbol is found by its name in an index, by the end of a longer text never.
 _NAMED = f"{_DEFINITIONS}name {among('own')} AND "
@@ -136,19 +136,27 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     """Every definition named ``name`` (exact, then dotted-qualified, then case-insensitive), in Rust in each of its versions. Returns
     (matches, how).
 
-    All of them: which one is best, and whether it is clearly best, can only be said of the whole list."""
-    rows, how = _find_by_name(adapter, name)
+    All of them: which one is best, and whether it is clearly best, can only be said of the whole list. The constants that are only a name for what
+    they hold, ``const Bar = lazy(..)``, are looked for where nothing else is found."""
+    rows, how = _find_by_name(adapter, name, names=False)
+    if not rows:
+        rows, how = _find_by_name(adapter, name, names=True)
     found = {row["id"] for row in rows}
     return rows + _with_ids(adapter, [i for i in with_versions(name, sorted(found), adapter) if i not in found]), how
 
 
-def _find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
-    kinds = sorted(DEFINITION_KINDS)
-    if "::" in name and not name.endswith(":") and (ids := by_path(name, adapter)):
+def _find_by_name(adapter: Any, name: str, *, names: bool) -> tuple[list[dict[str, Any]], str]:
+    """*names*: with the constants that are only a name."""
+    kinds, but = sorted(DEFINITION_KINDS), "" if names else f"NOT {ONLY_A_NAME} AND "
+
+    def without(ids: list[str]) -> list[str]:
+        return ids if names else [i for i in ids if i not in only_names(ids, adapter)]
+
+    if "::" in name and not name.endswith(":") and (ids := without(by_path(name, adapter))):
         return _with_ids(adapter, ids), "qualified"
     if "." in name and not name.endswith("."):
         # Class.method or module.func: match the tail of the qualified name ("module.path:Class.method").
-        own, those = _own_names(name), _DEFINITIONS if _NUMBERED.search(name) else _NAMED
+        own, those = _own_names(name), (_DEFINITIONS if _NUMBERED.search(name) else _NAMED) + but
         rows = adapter.query(
             those + "(ends_with(qualified_name, :colon) OR ends_with(qualified_name, :dot) OR qualified_name = :q "
             "OR ends_with(qualified_name, :path))",
@@ -172,18 +180,18 @@ def _find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
         if rows:
             return _rows_to_dicts(rows), "qualified"
     rows = adapter.query(
-        _DEFINITIONS + "name = :q",
+        _DEFINITIONS + but + "name = :q",
         {"kinds": kinds, "q": name},
     )
     if rows:
         return _rows_to_dicts(rows), "name"
     rows = adapter.query(
-        _DEFINITIONS + in_any_letters("q", name),
+        _DEFINITIONS + but + in_any_letters("q", name),
         {"kinds": kinds, "q": name.lower()},
     )
-    if not rows and (ids := in_file(name, adapter)):
+    if not rows and (ids := without(in_file(name, adapter))):
         return _with_ids(adapter, ids), "in-file"
-    if not rows and (ids := by_path(name, adapter)):  # typed with dots
+    if not rows and (ids := without(by_path(name, adapter))):  # typed with dots
         return _with_ids(adapter, ids), "qualified"
     return _rows_to_dicts(rows), "name-ci"
 
@@ -251,13 +259,11 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
             )
 
     cands, how = find_by_name(adapter, q)
-    meant = without_names(q, [c["id"] for c in cands], adapter)
-    cands = [c for c in cands if c["id"] in meant]
-    if cands:
+    if cands and not only_names([c["id"] for c in cands], adapter):
         beside = also_fields(q, adapter)
     else:
         fields, beside = fields_meant(q, adapter)
-        cands, how = _with_ids(adapter, fields) if fields else [], "field"
+        cands, how = (_with_ids(adapter, fields), "field") if fields else (cands, how)
     if not cands:
         unknown = f"No symbol named `{q}` in the graph. Try `code-intel where {q}` or a search."
         return Resolution(None, message=elsewhere(q, adapter) or unknown)
