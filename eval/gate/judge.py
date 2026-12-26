@@ -59,6 +59,11 @@ NO_ANSWER = ("crash", "none")
 THE_SAME = "answers that are the same"
 #: Who made a step of the new side, where it was not the new version
 PRESENT = "the present version"
+#: What both versions are asked about the symbols whose links differ between their graphs, see :mod:`side`: the steps of the one and of the other
+MOVED = "where the links moved"
+MOVED_BUILD, MOVED_BEFORE, MOVED_NOW = f"{MOVED}: {PRESENT}", f"{MOVED}: {PRESENT} is asked", f"{MOVED}: asked"
+#: The steps that the new side alone has, each with those in which the present version did the like and may have complained of the same
+ALIKE = {f"{OVER}: update": ("build", f"{OVER}: before"), f"{OVER}: read": ("read",), MOVED_NOW: (MOVED_BEFORE,)}
 #: The step of :mod:`ask`, a program of the gate itself
 QUESTIONS = "impact and callers"
 #: What was not compared, as neither version could do it: a fault of the present one, or a thing that the gate does not test
@@ -217,13 +222,11 @@ def _things(answer: dict[str, Any]) -> int:
 
 def complaints(base: dict[str, Any], new: dict[str, Any]) -> Iterator[Fault]:
     """What a command that ended well said of an error on the way."""
-    of_the_present = {name: now.get("complaints", ()) for name, now in new["ran"].items() if now.get("by") == PRESENT}
+    present = base["ran"] | {name: now for name, now in new["ran"].items() if now.get("by") == PRESENT}
     for name, now in new["ran"].items():
-        if name in of_the_present:
+        if now.get("by") == PRESENT:
             continue
-        # What the new side alone was asked for: the present version did a like step there, and complained of the same
-        others = [] if name in base["ran"] else [each for said in of_the_present.values() for each in said]
-        known = {*base["ran"].get(name, {}).get("complaints", ()), *others}
+        known = {each for step in (name, *ALIKE.get(name, ())) for each in present.get(step, {}).get("complaints", ())}
         for each in now.get("complaints", ()):
             if each not in known and now["end"] == "ok":
                 yield Fault("complaint", name, each)
@@ -479,13 +482,25 @@ def _is_acted_on(heading: str, field: str, before: str, after: str, tier: str | 
         return before in ('"alive"', "alive", "null") and after not in ('"alive"', "alive", "null")
     if heading == "tiers":
         return field in ("why", "unread") and tier in SAID_TO_BREAK
-    if heading == "tests":  # it runs this for certain, and now it may, or is only named like it
-        return (field, after) in (("may", "true"), ("reason", '"name"'))
     return ("findings" in heading or heading == "flags") and field in OF_A_FINDING
+
+
+#: How surely a test runs what was asked about, the least first: it is only named like it, it may, it does
+SURE = ("by its name", "it may", "for certain")
+
+
+def _runs_it(told: Told, who: str) -> str:
+    if told.fields.get(("tests", who, "reason")) == '"name"':
+        return SURE[0]
+    return SURE[1] if told.fields.get(("tests", who, "may")) == "true" else SURE[2]
 
 
 def fields(name: str, before: Told, after: Told, notes: Notes) -> Iterator[Fault]:
     rows = {(heading, who) for heading, who, _ in before.fields} & {(heading, who) for heading, who, _ in after.fields}
+    for who in sorted(who for heading, who in rows if heading == "tests"):
+        was, now = (_runs_it(side, who) for side in (before, after))
+        if SURE.index(now) < SURE.index(was):
+            yield Fault("said otherwise", f"{name}: {who}", f"a test that runs it: {was} -> {now}")
     for heading, who, field in sorted(before.fields.keys() | after.fields.keys()):
         said, now = (side.fields.get((heading, who, field), "nothing") for side in (before, after))
         if now == said or (heading, who) not in rows:

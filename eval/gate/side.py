@@ -44,8 +44,8 @@ OF_WHAT_IS_MADE = 120
 OVER = "over the graph of the present version"
 #: What one ordinary commit costs who has the graph of the commit before it: an update, a review, a ``pr``
 ONE = judge.ONE
-#: What both versions are asked about the symbols whose links differ between their graphs; the new side alone knows them, and asks both
-MOVED, SYMBOLS = "where the links moved", 20
+#: So many of the symbols whose links differ between the two graphs are asked about; the new side alone knows them, and asks both versions
+SYMBOLS = 20
 #: Nodes that nobody asks about, or that the graph has no record of
 NOT_ASKED = ("", "Folder", "ExternalModule")
 #: Its mode where the present version makes no graph that could be updated
@@ -288,20 +288,16 @@ class Side:
         """The graph of the pinned commit that the present version makes, once more, and the same questions to both. Nothing moved, nothing to ask."""
         if self.after is None or self.present is None or not (symbols := moved(self.present, out["graph"])):
             return
-        build, ask = (
-            f"{MOVED}: the present version",
-            f"{MOVED}: the present version is asked",
-        )  # neither is a build of this side, see spread.py
-        said = None
-        if self.build(build, self.repo, MOVED, tree=self.after) is not None:
+        said, build, ask = None, judge.MOVED_BUILD, judge.MOVED_BEFORE
+        if self.build(build, self.repo, judge.MOVED, tree=self.after) is not None:
             (these := self.work / "questions").write_text(json.dumps(questions(symbols, self.present["nodes"] | out["graph"]["nodes"])))
-            said = self.read(ask, self.repo, MOVED, "these", str(these), tree=self.after)
+            said = self.read(ask, self.repo, judge.MOVED, "these", str(these), tree=self.after)
         if said is None:  # that is told on its own side, or it is a question that the present version cannot be asked
             for name in (build, ask):
                 if self.ran.get(name, {}).get("end", "ok") != "ok":
-                    self.say(f"not asked   {MOVED}: {self.ran.pop(name)['why'][-300:]}")
+                    self.say(f"not asked   {judge.MOVED}: {self.ran.pop(name)['why'][-300:]}")
             return
-        now = self.read(f"{MOVED}: asked", self.repo, "whole", "these", str(these))
+        now = self.read(judge.MOVED_NOW, self.repo, "whole", "these", str(these))
         if now is None:  # how it ended is told, once
             return
         out["moved"] = {"base": said, "new": now}

@@ -802,7 +802,7 @@ def test_both_versions_are_asked_where_the_links_moved(tmp_path: Path, monkeypat
             one.where_it_moved(out)
         asked_well = {judge.QUESTIONS: {"end": "ok", "wall": 1.0, "cpu": 1.0, "mib": 9}}
         faults = judge.judged({"ran": asked_well, "graph": was, "answers": {}, "updates": {}}, out | {"ran": asked_well | one.ran})[0]
-        found = {(f.what, f.where) for f in faults if "tests-for" in f.where or side.MOVED in f.where}
+        found = {(f.what, f.where) for f in faults if "tests-for" in f.where or judge.MOVED in f.where}
         return list(one.ran), {*out.get("moved", {}).get("new", {})}, found
 
     test, other = of("test_it"), of("test_other")
@@ -818,6 +818,7 @@ def test_both_versions_are_asked_where_the_links_moved(tmp_path: Path, monkeypat
     for less in (of("test_it", may=True), of("test_it", reason="name")):
         assert told([test, other], [other, less])[2] == {("said otherwise", f"tests-for {each}: {test['id']}") for each in moved}
         assert told([less, other], [other, test])[2] == set()  # surer than before
+    assert told([of("test_it", reason="name")], [of("test_it", may=True)])[2] == set()  # that is surer, too
     build, ask, asks_itself = steps
     assert not any(spread.kind(step) for step in steps)  # the present version builds there, and that is no build of the new one
     assert told([test], [test], says=(build, ask, asks_itself))[2] == set()
@@ -825,6 +826,29 @@ def test_both_versions_are_asked_where_the_links_moved(tmp_path: Path, monkeypat
     assert told([test], [], fails=asks_itself)[2] == {("ended", asks_itself)}
     assert told([test], [], fails=build)[2] == told([test], [], fails=ask)[2] == set()  # that is held against nobody here
     assert told([test], [], now=was) == ([], set(), set())
+
+
+@pytest.mark.parametrize(
+    ("step", "complained", "is_told"),
+    [
+        (f"{judge.OVER}: update", "build", False),
+        (f"{judge.OVER}: update", f"{judge.OVER}: before", False),
+        (f"{judge.OVER}: update", judge.MOVED_BEFORE, True),
+        (judge.MOVED_NOW, judge.MOVED_BEFORE, False),
+        (judge.MOVED_NOW, f"{judge.OVER}: before", True),
+        ("impact and callers", "build", True),
+    ],
+)
+def test_a_complaint_is_known_where_the_present_version_did_the_like(step: str, complained: str, is_told: bool) -> None:
+    """What it said of another step excuses nothing: only one step asks ``tests-for``, and nobody else would tell of it."""
+    base, new = copy.deepcopy(SIDE), copy.deepcopy(SIDE)
+    said = SIDE["ran"]["build"] | {"complaints": ["a.py could not be read"]}
+    if complained in base["ran"]:
+        base["ran"][complained] = new["ran"][complained] = said
+    else:
+        new["ran"][complained] = said | {"by": judge.PRESENT}
+    new["ran"][step] = said
+    assert {(f.what, f.where) for f in judge.complaints(base, new)} == ({("complaint", step)} if is_told else set())
 
 
 def test_what_a_command_costs_is_told_in_whole_builds() -> None:
