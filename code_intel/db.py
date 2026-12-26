@@ -32,7 +32,7 @@ from code_intel import question
 from code_intel.constants import GIVES_OUT, EdgeType, NodeKind
 from code_intel.freshness.delta import RowChanges
 from code_intel.freshness.revisions import resolve_graph
-from code_intel.graph import KnowledgeGraph, one_for_each_pair
+from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 
 if TYPE_CHECKING:
@@ -177,14 +177,6 @@ def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> st
     if node_id.startswith("frontend/"):
         return "fe"
     return "be"
-
-
-def kept_edges(edges: Iterable[Edge], node_ids: set[str]) -> dict[tuple[str, str, EdgeType], Edge]:
-    """The edges that are stored, by source, target and type: both ends are there, and one for each (``one_for_each_pair``)."""
-    best, dangling, _ = one_for_each_pair(edges, node_ids)
-    if dangling:
-        logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
-    return best
 
 
 def _plain(node: Node) -> tuple[Any, ...]:
@@ -442,7 +434,7 @@ class GraphStore:
                 conn.execute(table)
             number = {node.id: num for num, node in enumerate(graph.iter_nodes(), 1)}
             conn.executemany(_INSERT_NODE, ((number[node.id], *_node_row(node)) for node in graph.iter_nodes()))
-            conn.executemany(_INSERT_LINK, _link_rows(kept_edges(graph.iter_edges(), graph.node_ids()).values(), number))
+            conn.executemany(_INSERT_LINK, _link_rows(graph.stored_links().values(), number))
             conn.executemany(_KEEP, _kept(graph).items())
             for index in _INDEXES:
                 conn.execute(index)
@@ -499,16 +491,20 @@ class GraphStore:
             changed += [alike[at][0] for at in _changed([n.metadata for n, _ in alike], [row[17] for _, row in alike])]
             changed += [alike[at][0] for at in _changed([n.decorators for n, _ in alike], [row[11] for _, row in alike])]
             number = {i: row[0] for i, row in held.nodes.items() if graph.get_node(i) is not None}
-            gone = [row[0] for i, row in held.nodes.items() if i not in number]
-            now = kept_edges(graph.iter_edges(), graph.node_ids())
-            same = [key for key, edge in now.items() if (row := held.links.get(key)) is not None and row[3] == edge.confidence]
-            other = _changed([now[key].metadata for key in same], [held.links[key][4] for key in same])
-            untouched = {*same} - {same[at] for at in other}
-            new = [edge for key, edge in now.items() if key not in untouched]
-            old = [row[:3] for key, row in held.links.items() if key not in untouched]
+            nodes_gone = held.nodes.keys() - number.keys()
+            now, new, same, texts = graph.stored_links(), list[Edge](), list[Edge](), list[str | None]()
+            for pair, edge in now.items():  # once for each link of the graph, so no more than this is asked of it
+                if (row := held.links.get(pair)) is None or row[3] != edge.confidence:
+                    new.append(edge)
+                else:
+                    same.append(edge)
+                    texts.append(row[4])
+            new += [same[at] for at in _changed([edge.metadata for edge in same], texts)]
+            links_gone = held.links.keys() - now.keys()
+            written_anew = [pair for edge in new if (pair := (edge.source_id, edge.target_id, edge.type)) in held.links]
         with self._transaction(check_links=True) as conn:
-            conn.executemany(_DELETE_LINK, old)
-            conn.executemany("DELETE FROM CodeNode WHERE num = ?", ((num,) for num in gone))
+            conn.executemany(_DELETE_LINK, (held.links[pair][:3] for pair in (*links_gone, *written_anew)))
+            conn.executemany("DELETE FROM CodeNode WHERE num = ?", ((held.nodes[i][0],) for i in nodes_gone))
             for node in {node.id: node for node in changed}.values():
                 if node.id in number:  # it keeps its number, and with it the links that did not change
                     conn.execute(_UPDATE_NODE, (*_node_row(node), number[node.id]))
@@ -519,7 +515,7 @@ class GraphStore:
         return RowChanges(
             nodes=tuple(changed),
             renamed=frozenset(node.id for node in changed if node.id in held.nodes and held.nodes[node.id][2] != node.name),
-            nodes_gone=tuple(sorted(i for i in held.nodes if graph.get_node(i) is None)),
+            nodes_gone=tuple(sorted(nodes_gone)),
             links=tuple(new),
-            links_gone=tuple(sorted(key for key in held.links if key not in now)),
+            links_gone=tuple(sorted(links_gone)),
         )
