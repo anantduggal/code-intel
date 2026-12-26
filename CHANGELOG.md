@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `review` and `pr` call a line an error for a removed name only where the line means it. Before, another use of the same word in the same function
+  could be called broken, such as `flag.FlagSet.Uint64` for a removed `Context.Uint64`. A line that only may use the name is a warning.
 - Rust: `b"GET"` is read as the bytes that it is, and no more as a text. `Method::from(b"GET")` was linked, for certain, to `From<&str>` where the
   type also has a `From<&[u8; N]>`. In the same way `c"GET"` is a `&CStr`, and `list[1..]` is a part of the list and none of its elements.
 - **An update follows a module that is loaded behind a comment.** `export const load = () => import(/* webpackChunkName: "till" */ "./shop")` in one
