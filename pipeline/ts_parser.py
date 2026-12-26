@@ -31,7 +31,7 @@ from pipeline.ts_components import COMPONENT_EXTENSIONS, Code, code_of
 from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS, is_ts, is_ts_test_path
 from pipeline.ts_files import frontend_files
-from pipeline.ts_recover import parse_ts
+from pipeline.ts_recover import modules_in_types, parse_ts
 from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, member_key, parameters
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
@@ -278,7 +278,7 @@ def parse_ts_repo(
         facts = {"name_reads": reads, IDLE_LINES: idle, "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
-        for field in _of_a_program(file_path, fields_of(tree, file_path, symbol_nodes, typed=parsed.typed)):
+        for field in _of_a_program(file_path, fields_of(tree, source, file_path, symbol_nodes, typed=parsed.typed)):
             graph.add_node(field)
         if parsed.code is not None:
             component = _component(file_path, parsed.code)
@@ -950,7 +950,7 @@ def _nested_function(node: Any, function: Any, name: str, qual: str, source: byt
         start_line=node.start_point[0] + 1,
         end_line=node.end_point[0] + 1,
         qualified_name=f"{file_path}:{qual}",
-        parameters=_node_text(params) if params is not None else None,
+        parameters=_written(params, source) if params is not None else None,
         is_async=any(c.type == "async" for c in function.children),
         source=_capture_source(node, source),
         metadata=meta,
@@ -973,7 +973,7 @@ def _build_function_node(
     is_async = any(c.type == "async" for c in func_node.children)
 
     params_node = func_node.child_by_field_name("parameters")
-    parameters = params_node.text.decode("utf-8", errors="replace") if params_node else None
+    parameters = _written(params_node, source) if params_node else None
 
     src = _capture_source(func_node, source)
     qname = f"{file_path}:{name}"
@@ -1088,7 +1088,7 @@ def _build_method_node(
     is_static = any(c.type == "static" for c in method_node.children)
 
     params_node = function.child_by_field_name("parameters") or function.child_by_field_name("parameter")
-    parameters = params_node.text.decode("utf-8", errors="replace") if params_node else None
+    parameters = _written(params_node, source) if params_node else None
 
     src = _capture_source(method_node, source)
     qname = f"{file_path}:{qualified_method_name}"
@@ -1266,7 +1266,7 @@ def _handle_lexical_declaration(
             end_line = lexical_node.end_point[0] + 1
             is_async = any(c.type == "async" for c in value_node.children)
             params_node = value_node.child_by_field_name("parameters")
-            parameters = params_node.text.decode("utf-8", errors="replace") if params_node else None
+            parameters = _written(params_node, source) if params_node else None
             src = _capture_source(lexical_node, source)
             qname = f"{file_path}:{name}"
 
@@ -1326,7 +1326,7 @@ def _handle_lexical_declaration(
                 parameters = None
                 if inner_func:
                     params_node = inner_func.child_by_field_name("parameters")
-                    parameters = params_node.text.decode("utf-8", errors="replace") if params_node else None
+                    parameters = _written(params_node, source) if params_node else None
 
                 metadata = dict(meta_base)
                 metadata["wrapper"] = wrapper_name
@@ -1550,7 +1550,20 @@ def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> l
         })
 
     imports.extend(_extract_loads((found or found_in(tree)).get("load", ()), tree.root_node, own_require, source, places))
+    imports.extend(_types_of_modules(tree, source, places))
     return imports
+
+
+def _types_of_modules(tree: Tree, source: bytes, places: Places) -> Iterable[dict[str, Any]]:
+    """``import("./shop").Order`` in a type: it takes what ``import type { Order } from "./shop"`` takes."""
+    for name, module, start in modules_in_types(tree, source):
+        taken = name.next_named_sibling
+        while taken is not None and taken.type == "comment":
+            taken = taken.next_named_sibling
+        if taken is not None:
+            row = name.start_point.row + source.count(b"\n", name.start_byte, start)
+            at = places.at(row, start - source.rfind(b"\n", 0, start) - 1)
+            yield {"source": module, "specifiers": [{"name": _node_text(taken), "type_only": True, "at": places.of(taken)}], "type_only": True, "at": at}
 
 
 def _whole(taken: bool) -> dict[str, bool]:
@@ -1703,6 +1716,11 @@ def _pattern_keys(pattern: SyntaxNode) -> list[SyntaxNode]:
 
 def _node_text(node: Any) -> str:
     return node.text.decode("utf-8", errors="replace")
+
+
+def _written(node: Any, source: bytes) -> str:
+    """A part of a file as it stands there, for people to read: the tree can have another name in it (``modules_in_types``)."""
+    return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
 _NODE_MODULE = ("module", "node:module")
