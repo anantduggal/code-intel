@@ -10,8 +10,8 @@ JSON stay one report.
 Why a section of that report and not a second command: one review per change. A second report on the same diff
 would list the same symbols twice, with different numbers, and the reader would have to reconcile them.
 
-The checks never break the report: if they fail (an unreadable tree, a git error) the report gets
-``checks.error`` and everything else is unchanged.
+If the checks fail (an unreadable tree, a git error), the dependency report includes ``checks.error``
+and omits ``findings``.
 """
 
 from __future__ import annotations
@@ -47,7 +47,6 @@ def attach(
     try:
         rep = review(root, spec, cache_dir=review_cache(root) if cache else None, log=log)
     except Exception as exc:  # noqa: BLE001 -- the dependency report stands on its own
-        report["findings"] = []
         report["checks"] = {"schema": SCHEMA, "error": f"{type(exc).__name__}: {exc}"}
         return report
     if description and description.strip():
