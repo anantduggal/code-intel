@@ -45,7 +45,7 @@ A_PART = Asks(
     walk=None,
     fill=2,
     old='An old problem in the lines that this change alters, or that it makes worse, is reported too, marked "new": false. Of the old ones that it leaves as they '
-    "are, report at most two, the worst, marked the same, and only serious ones: data that is lost or wrong without a word, a secret or money at risk, a crash in an "
+    "are, report at most three, the worst, marked the same, and only serious ones: data that is lost or wrong without a word, a secret or money at risk, a crash in an "
     "ordinary use. A smaller one of these is not written at all, however sure you are of it.",
 )
 

@@ -239,7 +239,7 @@ issues only.
      question. It is asked at once, while the graph is built. What it finds is in the review also when the graph cannot be built; the second step can leave a point out only by a line of the project that disproves it.
      A large pull request, with more than 50,000 characters in its changed files, is read in parts side by side, at most six (`gpt-6.3-astra` reads it in one): each has files that belong together, whole, and the diff
      of all files. Where that is longer than 40,000 characters, it has the diff of its own files, the hunks of other parts that they depend on, and the names of all else that changes. Of the old problems that your
-     change leaves as they are, a part names the two worst at most, and only serious ones. No part gets a lock file or what `.gitattributes` marks `linguist-generated`, and neither does the second step: they are named. A part that gets no answer is not asked again: the review names its files and calls itself `incomplete`.
+     change leaves as they are, a part names the three worst at most, and only serious ones. No part gets a lock file or what `.gitattributes` marks `linguist-generated`, and neither does the second step: they are named. A part that gets no answer is not asked again: the review names its files and calls itself `incomplete`.
   2. **The code around it.** A second question has the change, what the graph knows of it, the code of the places nearest to it, and the points of the
      first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at
      most eight rounds. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
