@@ -86,7 +86,10 @@ class Differs:
     bases_were: tuple[str, ...] = ()  # all of them, in their order, where one went, came or has another place
     moved: str = ""  # in words, among ``what``: names of parameters that stand in another place, where the types say nothing of it
     has_no_constructor: bool = False
-    is_retyped: bool = False  # Python: a parameter that it had, and has, is of another type
+    retyped: frozenset[str] = frozenset()  # Python: the parameters that it had, and has, whose type does not take all that it took
+    is_run_otherwise: bool = (
+        False  # beside that its body, or what a call has to know but the types: who gives none of these can get something else
+    )
     unseen: frozenset[str] = frozenset()
 
     @property

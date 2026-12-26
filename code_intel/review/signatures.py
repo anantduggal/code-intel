@@ -154,6 +154,18 @@ def bind(sig: Signature, call: CallSite) -> list[str]:
     return problems
 
 
+def filled(sig: Signature, call: CallSite) -> set[str]:
+    """The parameters that *call*, which binds to *sig*, gives something, or may with one of its spreads."""
+    positional, names = [p.name for p in sig.positional], {p.name for p in sig.params if p.kind in ("pos", "kwonly")}
+    found = set(positional if call.star else positional[: call.n_positional]) | (names if call.dstar else names.intersection(call.keywords))
+    for p in sig.params:
+        if p.kind == "varargs" and (call.star or call.n_positional > len(positional)):
+            found.add(p.name)
+        if p.kind == "varkw" and (call.dstar or not names.issuperset(call.keywords)):
+            found.add(p.name)
+    return found
+
+
 def breaking_changes(old: Signature, new: Signature) -> list[str]:
     """How *new* can reject a call that *old* accepted (for public API and override checks)."""
     out: list[str] = []
