@@ -4802,7 +4802,7 @@ class _ClassResolver:
         self, how: str, text: str, file_path: str, ctx_class: str | None, scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> _Called | None:
         hint = how, text
-        if how == "one_of" and any(self._is_a_class(part, file_path) for part in _options(hint)):
+        if any(self._is_a_class(part, file_path) for part in _parts(hint)):
             return None  # ``kind = Cart if x else Box``: its ``__call__`` is what an object of it has
         ann, where = self._declared_text(hint, file_path, ctx_class, scope, depth)
         parts = _union_members(_normalized_union(ann)) if ann is not None else []
