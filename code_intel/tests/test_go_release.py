@@ -21,6 +21,7 @@ def _repo(root: Path, module: str, tags: tuple[str, ...], folder: str = "") -> P
         f"{folder}cart/cart.go": "// Package cart.\npackage cart\n\nfunc Total() {}\n",
         f"{folder}cmd/shop/main.go": "package main\n\nfunc Main() {}\n",
         f"{folder}internal/db/db.go": "package db\n\nfunc Open() {}\n",
+        f"{folder}README.md": f"# Shop\n\n    go get {module}\n",
     }
     for path, text in files.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -335,3 +336,119 @@ def test_git_is_asked_once_however_many_definitions_go(tmp_path: Path, monkeypat
     for i in range(50):
         releases.promised("cart/cart.go", f"Other{i}")
     assert 0 < first < 10 and len(asked) <= first + 1  # once more: whether the clone is cut off
+
+
+_GO = 'package main\n\nimport "example.com/shop{}"\n\nfunc main() {{}}\n'
+#: what a module has beside its packages `api`, `cart` and that of its first folder -> of which of them its releases promise the names
+OFFERED = {
+    "a program": ({"cmd/shop/main.go": _GO.format("/cart")}, set()),
+    "a program in its first folder": ({"shop.go": _GO.format("/cart")}, set()),
+    "one that says how it is installed": (
+        {"main/main.go": _GO.format(""), "README.md": "    go install example.com/shop/main@latest\n"},
+        set(),
+    ),
+    "one of whose releases a badge tells": (
+        {"cmd/shop/main.go": _GO.format(""), "README.md": "![](https://img.shields.io/example.com/shop)\n"},
+        set(),
+    ),
+    "one whose settings name it": (
+        {"cmd/shop/main.go": _GO.format(""), ".golangci.yml": 'prefixes: "example.com/shop"\npaths:\n  - "example.com/shop/api"\n'},
+        set(),
+    ),
+    "one that shows a package": ({"cmd/shop/main.go": _GO.format(""), "docs/api.md": 'import "example.com/shop/api"\n'}, {"api"}),
+    "one with an example of a package": ({"cmd/shop/main.go": _GO.format(""), "examples/one/main.go": _GO.format("/api")}, {"api"}),
+    "one that is fetched by its command": (
+        {"cmd/shop/main.go": _GO.format(""), "README.md": "    go get example.com/shop/cmd/shop\n"},
+        set(),
+    ),
+    "a library with a program that nobody is told of": ({"hack/gen/main.go": _GO.format("/cart")}, {"api", "cart", ""}),
+    "a library": ({}, {"api", "cart", ""}),
+    "a library that makes its own code": ({"gen.go": "//go:build ignore\n\n" + _GO.format("/cart")}, {"api", "cart", ""}),
+    "a library with a program for itself": ({"internal/gen/main.go": _GO.format("/cart")}, {"api", "cart", ""}),
+    "a library with an example": ({"examples/one/main.go": _GO.format("/cart")}, {"api", "cart", ""}),
+    "a library that ships a command": (
+        {"cmd/shop/main.go": _GO.format(""), "README.md": "$ go get -u example.com/shop@latest\n"},
+        {"api", "cart", ""},
+    ),
+    "one with its page": (
+        {"cmd/shop/main.go": _GO.format(""), "README.md": "[docs](https://pkg.go.dev/example.com/shop?tab=doc)\n"},
+        {"api", "cart", ""},
+    ),
+    "one with the page of a package": (
+        {"cmd/shop/main.go": _GO.format(""), "README.md": "[docs](https://pkg.go.dev/example.com/shop/api)\n"},
+        {"api"},
+    ),
+    "one whose example takes it": ({"cmd/shop/main.go": _GO.format(""), "_examples/one/main.go": _GO.format("")}, {"api", "cart", ""}),
+    "a program beside, in a module of its own": (
+        {"cmd/go.mod": "module example.com/shop/cmd\n", "cmd/main.go": _GO.format("/cart")},
+        {"api", "cart", ""},
+    ),
+}
+#: in which ways the text of a module says that others import it: a file beside a program below `cmd`, and what it has
+SAYS_SO = {
+    "all below it": ("README.md", "    go get -u example.com/shop/...\n"),
+    "in quotes": ("README.md", '    go get "example.com/shop"\n'),
+    "in backticks": ("README.md", "Run `go get example.com/shop@v1`.\n"),
+    "in a sentence": ("README.md", "Use go get example.com/shop. Then import it.\n"),
+    "by an import": ("README.md", '```go\nimport "example.com/shop"\n```\n'),
+    "by an import under a name": ("README.md", '```go\nimport (\n\tshop "example.com/shop"\n)\n```\n'),
+    "by a line of a go.mod": ("README.md", "    require example.com/shop v1.0.0\n"),
+    "by a line of a longer one": ("README.md", "require (\n\texample.com/shop v1.0.0\n)\n"),
+    "by a badge": ("README.md", "[![doc](https://pkg.go.dev/badge/example.com/shop.svg)](https://example.com)\n"),
+    "README.markdown": ("README.markdown", "    go get example.com/shop\n"),
+    "README": ("README", "    go get example.com/shop\n"),
+    "README.MD": ("README.MD", "    go get example.com/shop\n"),
+    "README.org": ("README.org", "    go get example.com/shop\n"),
+    "the comment of its package": ("doc.go", '// Package shop sells.\n//\n//\timport "example.com/shop"\npackage shop\n'),
+    "a comment of several lines": ("doc.go", '/*\nPackage shop sells.\n\n\timport "example.com/shop"\n*/\npackage shop\n'),
+    "an example among the tests": (
+        "total_test.go",
+        'package shop_test\n\nimport "example.com/shop"\n\nfunc ExampleTotal() { shop.Total() }\n',
+    ),
+}
+
+
+@pytest.mark.parametrize("module", ["example.com/shop", "example.com/shop/v2"])
+@pytest.mark.parametrize("name", SAYS_SO)
+def test_a_library_that_ships_a_command_says_so(tmp_path: Path, name: str, module: str) -> None:
+    """Under its path as it is now, or still as it was in its first version."""
+    path, text = SAYS_SO[name]
+    root = _repo(tmp_path, module, ())
+    (root / "README.md").unlink()
+    (root / "lib.go").write_text("package shop\n\nfunc Total() {}\n")
+    (root / path).write_text(text.replace("example.com/shop", module) if path.endswith(".go") else text)
+    for command in (["add", "-A"], ["commit", "-qm", "two"], ["tag", f"v{2 if module.endswith('2') else 1}.0.0"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *command], cwd=root, check=True)
+    releases = GoReleases(root, "HEAD")
+    assert releases.promised("cart/cart.go", "Total") and releases.promised("lib.go", "Total")
+
+
+def test_an_import_of_its_own_code_says_nothing(tmp_path: Path) -> None:
+    """One line of code, in a file and in a test of a program."""
+    root = _repo(tmp_path, "example.com/shop", ())
+    (root / "README.md").unlink()
+    for path in ("api/api.go", "cart/cart_test.go"):
+        (root / path).parent.mkdir(exist_ok=True)
+        (root / path).write_text(f'package {path[:4].rstrip("/")}\n\nimport "example.com/shop/cart"\n\nvar _ = cart.Total\n')
+    for command in (["add", "-A"], ["commit", "-qm", "two"], ["tag", "v1.0.0"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *command], cwd=root, check=True)
+    assert GoReleases(root, "HEAD").promised("cart/cart.go", "Total") is False
+
+
+@pytest.mark.parametrize("name", OFFERED)
+def test_a_program_promises_only_the_packages_that_it_shows(tmp_path: Path, name: str) -> None:
+    beside, offered = OFFERED[name]
+    root = _repo(tmp_path, "example.com/shop", ())
+    for path in ("README.md", "cmd/shop/main.go"):
+        (root / path).unlink()
+    own = {"api/api.go": "package api\n\nfunc Total() {}\n", "lib.go": "package shop\n\nfunc Total() {}\n"}
+    if "shop.go" in beside:
+        del own["lib.go"]
+    for path, text in (own | beside).items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    for command in (["add", "-A"], ["commit", "-qm", "two"], ["tag", "v1.0.0"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *command], cwd=root, check=True)
+    releases = GoReleases(root, "HEAD")
+    files = {"api": "api/api.go", "cart": "cart/cart.go", "": "lib.go"}
+    assert {folder for folder, path in files.items() if (root / path).exists() and releases.promised(path, "Total")} == offered
