@@ -344,6 +344,7 @@ def test_the_code_that_is_altered_most_stands_whole_first(git_repo, monkeypatch)
     repo.commit("less")
     says, has = len(diff_text(repo.path, "HEAD~1", "HEAD")), {path: len(_numbered(repo, path)) for path in ("core/heart.py", *little)}
     monkeypatch.setattr(alone, "ROOM", 1_300)
+    monkeypatch.setattr(alone, "IN_ALL", 0)  # then there is the room of one question
     monkeypatch.setattr(
         alone, "room", lambda _model: says + has["core/heart.py"] + has["a/one.py"] + 20
     )  # as much as before, for all parts together
@@ -356,7 +357,20 @@ def test_the_code_that_is_altered_most_stands_whole_first(git_repo, monkeypatch)
     assert all(any(path in said for said in alone_by_diff) for path in ("b/two.py", "tests/test_it.py"))
 
 
-def test_a_change_has_seven_parts_at_most_and_every_altered_line_is_in_one_of_them():
+def test_all_the_changed_code_stands_whole_or_cut_where_one_question_had_no_room_for_it(shop, monkeypatch):
+    code = {path for path in FILES if path.endswith(".py") and not path.startswith("tests/")}
+    says = len(diff_text(shop.path, "HEAD~1", "HEAD"))
+    monkeypatch.setattr(alone, "ROOM", 1_400)
+    monkeypatch.setattr(alone, "room", lambda _model: says + 1_000)
+    asked, _report, _change = _asked(shop)
+    assert code <= asked.shown and sum(f"\n## {path}, whole" in asked.in_one[0] for path in code) == 1
+    monkeypatch.setattr(alone, "WITH_THE_DIFF", says + 1_300)  # the diff takes its part of the room, and what one question has is the least
+    assert len(code & _asked(shop)[0].shown) == 2
+    monkeypatch.setattr(alone, "WITH_THE_DIFF", 0)
+    assert len(code & _asked(shop)[0].shown) == 1
+
+
+def test_a_change_has_six_parts_at_most_and_every_altered_line_is_in_one_of_them():
     """Where there would be more, each gets more room: nothing is left out for it."""
     texts = {f"f{n}/a.py": f"def only_{n}(a):\n    return a\n" + "# long\n" * 60 for n in range(12)}
     texts["core/long.py"] = "".join(f"def part_{n}(a):\n    return a + {n}\n\n\n" for n in range(60))
@@ -365,13 +379,13 @@ def test_a_change_has_seven_parts_at_most_and_every_altered_line_is_in_one_of_th
     files[-1] = replace(files[-1], diff=f"{files[-1].diff}@@ -{late} +{late} @@\n-    return a\n+    return a + 59\n")
     assert len(shares(files, room=900, most=100).parts) > 12
     pieces = [[piece for piece in part.pieces if piece.diff] for part in shares(files, room=900).parts]
-    assert 1 < len(pieces) <= 7
+    assert 1 < len(pieces) <= 6
     altered = {(piece.path, row) for part in pieces for piece in part for row in re.findall(r"@@ -(\d+)", piece.diff)}
     assert len(altered) == 14 == sum(piece.diff.count("\n@@ ") for part in pieces for piece in part)
     assert all(f"\n{row} | " in piece.code for part in pieces for piece in part for row in re.findall(r"@@ -(\d+)", piece.diff))
 
 
-def test_the_questions_of_a_change_that_no_question_holds_share_the_seven(git_repo, monkeypatch):
+def test_the_questions_of_a_change_that_no_question_holds_share_the_six(git_repo, monkeypatch):
     repo = git_repo("shop")
     for state in ("return 1\n", "return 2\n"):
         for n in range(12):
@@ -379,7 +393,7 @@ def test_the_questions_of_a_change_that_no_question_holds_share_the_seven(git_re
         repo.commit(state)
     change = diff_text(repo.path, "HEAD~1", "HEAD")
     monkeypatch.setattr(alone, "ROOM", 600)
-    for files, texts, most in ((12, 1, 7), (6, 2, 6), (4, 3, 6), (3, 4, 4), (1, 12, 12)):
+    for files, texts, most in ((12, 1, 6), (6, 2, 6), (4, 3, 6), (3, 4, 4), (1, 12, 12)):
         size = 20_000 if texts == 1 else int(len(change) / 12 * (files + 0.5))  # so many files fit in one question
         monkeypatch.setattr(alone, "room", lambda _model, size=size: size)
         asked, _report, _change = _asked(repo)
@@ -389,8 +403,8 @@ def test_the_questions_of_a_change_that_no_question_holds_share_the_seven(git_re
         )
 
 
-@pytest.mark.parametrize(("many", "at_once"), [(7, 7), (30, 4)])
-def test_seven_questions_run_at_the_same_time_and_of_more_four_as_before(many, at_once):
+@pytest.mark.parametrize(("many", "at_once"), [(6, 6), (30, 4)])
+def test_six_questions_run_at_the_same_time_and_of_more_four_as_before(many, at_once):
     lock, now, most = threading.Lock(), [0], [0]
     together = threading.Barrier(at_once)
 

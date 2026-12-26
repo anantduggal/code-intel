@@ -19,7 +19,7 @@ from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.issues import Issue, _once, as_said
 from code_intel.review.linemap import parse_unified
 from code_intel.review.llm import AT_ONCE, OF_A_CHANGE, Asks, _answer_rows, _ask, _issue_row, _readable, issues_prompt
-from code_intel.review.shares import MOST_PARTS, ROOM, File, Piece, Share, Shared, numbered, shares
+from code_intel.review.shares import IN_ALL, MOST_PARTS, ROOM, WITH_THE_DIFF, File, Piece, Share, Shared, numbered, shares
 from code_intel.review.whole import Whole, patches, room, split, written_by_tools
 
 if TYPE_CHECKING:
@@ -44,13 +44,14 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str) ->
     there is room for. Where they are more than one reader goes through well, each part has the diff and the text of its own files; CODEX_MODEL gets one question."""
     whole, lines_of = split(repo, report.head_sha, change, room(model)), cited.sides(report, repo)
     out = Questions([], Whole(unread=whole.unread))
-    most = MOST_PARTS // max(len(whole.parts), 1)  # a change that no question holds is several already: they share the number
+    texts = max(len(whole.parts), 1)  # a change that no question holds is several already: they share the number of parts and the room
     tools = written_by_tools(repo, report.head_sha, [path for paths in whole.paths for path in paths])
     for diff, paths, others in zip(whole.parts, whole.paths, whole.others, strict=True):
         said = [_asks(says, OF_A_CHANGE), f"## The diff\n{diff}", *([others] if others else []), ""]
         lines = {path: found for path in paths if path not in tools and _is_text(found := lines_of("head", path))}
         files, shown = {path: numbered(found) for path, found in lines.items()}, dict[str, str]()
-        left = has_room = room(model) - len(diff)
+        left = room(model) - len(diff)
+        in_all = max(min(IN_ALL // texts, WITH_THE_DIFF // texts - len(diff)), left)  # no less than one question has
         for path, code in sorted(files.items(), key=lambda one: len(one[1])):
             if len(code) <= left:
                 left -= len(code)
@@ -58,14 +59,16 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str) ->
         out.in_one.append("\n".join(said) + _whole(shown))
         shared = Shared([], [])
         # CODEX_MODEL is four times as dear, and nobody has measured it in parts
-        if model != CODEX_MODEL and most > 1 and sum(map(len, files.values())) > ROOM:
+        if model != CODEX_MODEL and texts <= MOST_PARTS // 2 and sum(map(len, files.values())) > ROOM:
             of = dict.fromkeys(paths, "")
             for patch in patches(diff):
                 of[patch.path] += patch.text
             old = {f.new_path: f.old_path for f in parse_unified(diff).files if f.new_path and f.old_path}
             before = {path: lines_of("base", path) or lines_of("base", old.get(path, path)) for path in paths if path not in tools}
             was = {path: found for path, found in before.items() if _is_text(found)}
-            shared = shares([File(path, lines.get(path, []), was.get(path, []), of[path]) for path in paths], tools, ROOM, has_room, most)
+            shared = shares(
+                [File(path, lines.get(path, []), was.get(path, []), of[path]) for path in paths], tools, ROOM, in_all, MOST_PARTS // texts
+            )
         parts = shared.parts
         if len(parts) < 2:
             if parts and not any(piece.of for piece in parts[0].pieces):  # tests and prose for which there is no room are read by the diff

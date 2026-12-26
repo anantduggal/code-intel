@@ -9,7 +9,7 @@ side, and each reader has the diff and the text of its own files alone. What bel
 - **A file longer than a part** is cut between its functions, never in one. A stretch without a change opens no part: it stands beside another one of its file, or
   beside what is tied to it, where there is room.
 - **At most** :data:`MOST_PARTS`: where there would be more, each part gets more room.
-- **Whole**, in all parts together, stands as much as in one question to the model: code before tests and prose, the files with the most altered lines first.
+- **Whole**, in all parts together, stand up to :data:`IN_ALL` characters: code before tests and prose, the files with the most altered lines first.
 - **What no person wrote** belongs to nobody.
 - **To compare.** The hunks of other parts that change what this one uses, or that use what this one changes, stand there as well, as far as there is room.
 
@@ -39,9 +39,10 @@ if TYPE_CHECKING:
 
 #: Characters of the changed files, with their line numbers, that one reader gets. A change that has no more is read by one alone.
 ROOM = 50_000
-MOST_PARTS = (
-    7  # of one review, for each of them costs an answer; where that is too few, each gets more room, and nothing is left out for it
-)
+#: Parts of one review, for each of them costs an answer. Where that is too few, each gets more room, and nothing is left out for it.
+MOST_PARTS = 6
+#: Characters of text in all the parts together, and of that text and the diff together, which is what the money allows (:data:`code_intel.review.flows.REVIEW`).
+IN_ALL, WITH_THE_DIFF = 350_000, 540_000
 TO_COMPARE = 5  # one part in how many of that is, at most, for the hunks of others
 _PROSE = re.compile(r"\.(?:mdx?|rst|txt|adoc)$", re.I)
 _HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)")

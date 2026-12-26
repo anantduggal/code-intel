@@ -76,9 +76,9 @@ LEAST = 6_000  # tokens for what the graph knows, also where the change is a few
 #: times as much. Where that is more, it may cost two thirds of what a model of the next class takes to read the same text alone, and that is 3.5 times what
 #: the first step took; but never more than a dollar. The steps after the first one get what is left. A large change that is read in parts
 #: (:mod:`code_intel.review.shares`) leaves them no less than the same one read in one question (:func:`left_by`), so it can cost more, by what its parts take
-#: beyond that one: an answer each, the words of the question and the hunks to compare. The dearest first step has seven parts (MOST_PARTS) with all that one question
-#: holds, 375,000 characters, and answers as long as ANSWER: 0.32 dollars for that text, 0.15 for the words and hunks of the parts, 0.70 for the answers, 1.17 in all.
-#: What comes after it takes 0.57 at most, so the dearest review costs 1.74 dollars.
+#: beyond that one: an answer each, the words of the question and the hunks to compare. The largest change, with 540,000 characters (WITH_THE_DIFF) in six parts
+#: (MOST_PARTS), costs about 1.20 dollars in the first step, where no answer is longer than ANSWER: 0.47 for that text, 0.13 for the words and hunks of the parts and
+#: 0.60 for the answers. With 0.56 for all that comes after it the review costs about 1.76 dollars.
 REVIEW, TIMES, NEVER_OVER = 160_000, 2 / 3 * 3.5, 400_000
 AGAIN, OF_THE_ANSWER = 1 / 25, 4
 ANSWER = 10_000  # tokens to think and to answer; a longer answer costs more, and nothing here can end it
