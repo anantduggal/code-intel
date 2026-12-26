@@ -506,6 +506,13 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A changed type of a Python parameter is told to who gives it.** `NoSuchOption(name, possibilities=None)` that takes an `Iterable[str]` where it
+  took a `Sequence[str]` told every caller "its type of a parameter changed", also `NoSuchOption(name)`. Now a call is told that gives the parameter,
+  by its place or by its name, or may with `*args` or `**more`; and every call, as before, where the default or the body is another one, too, since one
+  that leaves the parameter out can get something else. This is about a type that does not take all that it took. One that does is told to nobody who
+  calls the function, also beside another default or body: `str` to `str | None`, `list[int]` to `Iterable[int]`, no annotation any more. `list[int]` to
+  `list[int | None]` is still told, since the function can put a `None` into the list of who calls it, and so is a class of the project, whose bases
+  are not read here.
 - **`diff-impact` and the pull-request comment are faster where a class lost one of its bases.** What that base had brought was read from the
   file again for each caller of the class. It is read once.
 - Keep Python source warnings, such as invalid escape sequences, off stderr when answering graph queries or reviewing a change. Project syntax errors still reach the code that handles them.
@@ -2028,6 +2035,22 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review` with Codex looks for what your change breaks elsewhere.** It read the change and opened files by itself, without the
+  code graph. Now a model gets the pull request alone first: the author's text, the diff and the changed files. Then it gets what the graph knows of the
+  change, with a list of what no longer fits, asks it for whatever else it needs, and names the line that breaks and the way that leads there. A point of
+  the first step goes only by a line of the project that shows it does not hold. The first step does not wait for the graph and stands without it, also
+  where the graph takes longer than 120 seconds. Both sides of the change are built as graphs and kept in `.code-intel`; `--quick` builds none.
+  What was wrong before your change stands apart. What you did on purpose is left out where the pull request says so itself, in its text, a comment or
+  the docs, but no issue of the grade high, no security hole, no secret that gets out and no lost data; with `--fail-on` it still counts. At most 2,000
+  changed lines are read (`[review] most_lines` in `.code-intel.toml`), and what was not read is named. `gpt-6.2-sol` is asked, or `gpt-6.3-astra`
+  where codex does not list that model for your account. When your change writes again what the project has already, `review` suggests sharing it: that is
+  no issue, and no gate counts it. And `review` and `pr` call it an error again when a class loses a method and the object is surely of that class
+  (`Cart().pay()`), though a class below it still has the method. And an answer of the model that lacks a closing
+  bracket, or is cut off, gives its finished points: it ended the review with an error.
+- Review reuses the Python syntax tree and Git history for changed functions in one file. History checks cover every requested range, including when a change removes more than 20 separate ranges.
+- **The explorer's tests need less than half of the processor for Chrome, and leave no copy of it on a Mac.** They started Chrome with two settings
+  for the 3D map that is gone, and ended it from outside, after which Chrome leaves a copy of its whole app behind. Nothing changes in how
+  code-intel behaves.
 - **`impact` works less where its answer reaches many routes or events.** Such a function has no name, so the lines that ask for it are looked for by its
   text, `/orders`. The word to look for was worked out again at each place in the project that has it; now once for each text. The answers are the same.
 - For contributors: a pull request may write in the short version of `CHANGELOG.md`, the part above "Unreleased", beside

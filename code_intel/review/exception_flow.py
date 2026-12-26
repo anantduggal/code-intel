@@ -193,7 +193,7 @@ def _finding(ctx: Context, call: _Call, raised: _Raise, handler: ast.ExceptHandl
 
 def check_exception_flow(ctx: Context) -> list[Finding]:
     """Check new direct CALLS edges on changed lines, without treating unrelated edits as new calls."""
-    sources = Sources(ctx.head)
+    sources = ctx.python_head
     out: list[Finding] = []
     for sid in sorted(ctx.modified_ids | ctx.added_ids):
         caller = ctx.hix.symbols.get(sid)

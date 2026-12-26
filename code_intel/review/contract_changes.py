@@ -26,20 +26,23 @@ import ast
 import builtins
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from code_intel.constants import PYTHON_EXTENSIONS, NodeKind
 from code_intel.review.checks import by_name_alone, class_bases, qual_of, span
+from code_intel.review.contracts import admits_none
 from code_intel.review.model import Evidence, Finding
 from pipeline.languages.of_file import is_written_in
-from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.models import Node
     from code_intel.review.checks import Context
-    from code_intel.review.snapshot import Snapshot
+    from code_intel.review.python_sites import Sources
 
 MAX_SITES = 8  # call sites listed as evidence of one contract change
+_EQUALS = "asks whether the result equals something"
+_NOT_OF_A_GENERATOR = ("indexes the result", "takes len() of the result", "compares the result", "tests the truth of the result")
 _BROAD = {"Exception", "BaseException"}
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
@@ -55,6 +58,7 @@ class Contract:
     raises: dict[str, int] = field(default_factory=dict)  # exception name -> its first raise line
     keys: dict[str, int] = field(default_factory=dict)  # keys of the dict literals it returns -> the first such line
     opaque: bool = False  # it returns a value that is not a dict literal of constant keys: its keys are unknown
+    declares_none: bool = False  # its annotation says that the answer can be None
 
     @property
     def may_return_none(self) -> bool:
@@ -70,39 +74,45 @@ class Change:
     line: int
     names: tuple[str, ...] = ()  # the keys that are gone (keys)
     at_risk: list[Evidence] = field(default_factory=list)
+    has_a_default: set[tuple[str, int]] = field(
+        default_factory=set
+    )  # of these the lines that go on without what is gone: ``result.get("key")``
 
 
-def check_contracts(ctx: Context) -> list[Finding]:
-    """For each changed Python function present at both sides: its contract changes, each checked at its callers."""
-    out: list[Finding] = []
+def changed_contracts(ctx: Context) -> Iterator[tuple[Node, Change]]:
+    """Of each changed Python function present at both sides: its contract changes, each checked at its callers."""
     for sid in sorted(ctx.modified_ids):
         head, base = ctx.hix.symbols.get(sid), ctx.bix.symbols.get(sid)
         if head is None or base is None or head.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or ctx.hix.is_test(head):
             continue
-        new, old = contract_of(ctx.head, head), contract_of(ctx.base, base)
+        new, old = contract_of(ctx.python_head, head), contract_of(ctx.python_base, base)
         if new is None or old is None:
             continue
         for change in _changes(new, old):
             change.at_risk = list(_at_risk(ctx, head, change, new, old))
-            if change.at_risk or ctx.hix.callers(sid):  # a contract no caller depends on is not worth a finding
-                out.append(_finding(ctx, head, change))
-    return out
+            yield head, change
+
+
+def check_contracts(ctx: Context) -> list[Finding]:
+    """One finding for each contract that is another one now and that some caller depends on."""
+    return [_finding(ctx, fn, change) for fn, change in changed_contracts(ctx) if change.at_risk or ctx.hix.callers(fn.id)]
 
 
 # -- a function's contract -------------------------------------------------------------------------------------------
 
 
-def contract_of(snap: Snapshot, n: Node) -> Contract | None:
-    """What *n* (a Python function or method) returns and raises at *snap*; None when its def cannot be read."""
-    fn = _function(snap, n)
+def contract_of(sources: Sources, n: Node) -> Contract | None:
+    """What *n* (a Python function or method) returns and raises on this review side."""
+    fn = _function(sources, n)
     if fn is None:
         return None
-    c = Contract()
+    c = Contract(declares_none=fn.returns is not None and admits_none(ast.unparse(fn.returns)))
     for node in own_nodes(fn):
         if isinstance(node, ast.Return):
-            if node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
+            answers = list(_answers(node.value))
+            if not all(answers):
                 c.none_lines.append(node.lineno)
-            else:
+            if any(answers):
                 c.returns_value = True
                 _keys(c, node)
         elif isinstance(node, ast.Yield | ast.YieldFrom):
@@ -112,6 +122,15 @@ def contract_of(snap: Snapshot, n: Node) -> Contract | None:
     if c.returns_value and not _always_exits(fn.body):
         c.none_lines.append(fn.end_lineno or fn.lineno)  # the end of the body: an implicit None
     return c
+
+
+def _answers(value: ast.expr | None) -> Iterator[ast.expr | None]:
+    """What a ``return`` can give, each branch of ``a if b else c`` by itself; None for a None."""
+    if isinstance(value, ast.IfExp):
+        yield from _answers(value.body)
+        yield from _answers(value.orelse)
+    else:
+        yield None if value is None or _none(value) else value
 
 
 def _keys(c: Contract, ret: ast.Return) -> None:
@@ -129,7 +148,7 @@ def _keys(c: Contract, ret: ast.Return) -> None:
 
 
 def _changes(new: Contract, old: Contract) -> Iterator[Change]:
-    if new.may_return_none and not old.may_return_none:
+    if new.may_return_none and not (old.may_return_none or old.declares_none):
         yield Change("returns None", "now returns None on a path where it returned a value before", new.none_lines[0])
     if new.generator and not old.generator and new.yield_line:
         yield Change("generator", "is now a generator (it yields), where it returned a value before", new.yield_line)
@@ -145,19 +164,12 @@ def _changes(new: Contract, old: Contract) -> Iterator[Change]:
         yield Change("keys", what, min(new.keys.values()), tuple(gone))
 
 
-def _function(snap: Snapshot, n: Node) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-    """The def of *n* in its file at *snap*: the one of its name nearest its start line."""
+def _function(sources: Sources, n: Node) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The definition of *n* nearest its start line."""
     if not is_written_in(n, "python", PYTHON_EXTENSIONS):
         return None
-    try:
-        tree = parse_python("\n".join(snap.lines(n.file_path)))
-    except (SyntaxError, ValueError):
-        return None
-    defs = [d for d in ast.walk(tree) if isinstance(d, ast.FunctionDef | ast.AsyncFunctionDef) and d.name == n.name]
-    a, b = span(n)
-    inside = [d for d in defs if a <= d.lineno <= b]
-    at = n.start_line or a
-    return min(inside or defs, key=lambda d: abs(d.lineno - at), default=None)
+    parsed = sources.get(n.file_path, python=True)
+    return parsed.nearest_function(n, *span(n)) if parsed is not None else None
 
 
 def own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
@@ -210,6 +222,8 @@ def _at_risk(ctx: Context, fn: Node, change: Change, new: Contract, old: Contrac
             why = _risk(change, call, parents, scope, new, old, ctx)
             if why:
                 seen += 1
+                if change.kind == "keys" and all(is_asked for _, is_asked in _gone_keys(call, parents, scope, change.names)):
+                    change.has_a_default.add((caller.file_path, line))
                 text = ctx.head.line(caller.file_path, line).strip()[:160]
                 yield Evidence(
                     caller.file_path,
@@ -225,7 +239,7 @@ def _at_risk(ctx: Context, fn: Node, change: Change, new: Contract, old: Contrac
 
 def _calls(ctx: Context, caller: Node, line: int, name: str) -> Iterator[tuple[ast.Call, dict[ast.AST, ast.AST], ast.AST]]:
     """The calls of *name* on *line* inside *caller*, with the parent links of the caller's body and that body."""
-    scope = _function(ctx.head, caller) if caller.kind in (NodeKind.FUNCTION, NodeKind.METHOD) else None
+    scope = _function(ctx.python_head, caller) if caller.kind in (NodeKind.FUNCTION, NodeKind.METHOD) else None
     if scope is None:
         return
     parents = {child: node for node in ast.walk(scope) for child in ast.iter_child_nodes(node)}
@@ -246,32 +260,39 @@ def _risk(
     if var:  # the result is kept in a name: its later uses (for None, unless the caller checks it)
         if change.kind == "returns None" and _guarded(scope, var):
             return ""
-        use = next((u for n in _loads(scope, var, call.lineno) if (u := _use_of(n, parents))), "")
+        use = next(
+            (u for n in _loads(scope, var, call.lineno) if (u := _use_of(n, parents)) and (change.kind != "returns None" or u != _EQUALS)),
+            "",
+        )
     if change.kind == "returns None":
-        return f"{use} without a None check" if use and use != "tests the truth of the result" else ""
-    return use if use in ("indexes the result", "takes len() of the result", "compares the result", "tests the truth of the result") else ""
+        return f"{use} without a None check" if use and use not in ("tests the truth of the result", _EQUALS) else ""
+    return use if use in (*_NOT_OF_A_GENERATOR, _EQUALS) else ""
 
 
 def _gone_key(call: ast.Call, parents: dict[ast.AST, ast.AST], scope: ast.AST, gone: tuple[str, ...]) -> str:
-    """The caller reads a key of the result (directly, or through the name it keeps it in) that is gone."""
+    """The caller reads a key of the result that is gone."""
+    return next((f"reads the key {key!r} of the result" for key, _ in _gone_keys(call, parents, scope, gone)), "")
+
+
+def _gone_keys(call: ast.Call, parents: dict[ast.AST, ast.AST], scope: ast.AST, gone: tuple[str, ...]) -> Iterator[tuple[str, bool]]:
+    """Each key of the result that the caller reads (directly, or through the name it keeps it in) and that is *gone*; and whether it only asks for it."""
     _, var = _use(call, parents)
     for node in _loads(scope, var, call.lineno) if var else [call]:
-        key = _read_key(node, parents)
+        key, is_asked = _read_key(node, parents)
         if key in gone:
-            return f"reads the key {key!r} of the result"
-    return ""
+            yield key, is_asked
 
 
-def _read_key(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
-    """The constant key *node* is read with: ``node["key"]`` or ``node.get("key")``; "" for anything else."""
+def _read_key(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> tuple[str, bool]:
+    """The constant key *node* is read with: ``node["key"]`` or ``node.get("key")``; "" for anything else. And whether it is the second, which goes on without it."""
     parent = parents.get(node)
     if isinstance(parent, ast.Subscript) and parent.value is node:
-        key = parent.slice
+        key, is_asked = parent.slice, False
     elif isinstance(parent, ast.Attribute) and parent.attr == "get" and isinstance(call := parents.get(parent), ast.Call) and call.args:
-        key = call.args[0]
+        key, is_asked = call.args[0], True
     else:
-        return ""
-    return key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else ""
+        return "", False
+    return (key.value, is_asked) if isinstance(key, ast.Constant) and isinstance(key.value, str) else ("", False)
 
 
 def _use(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> tuple[str, str]:
@@ -297,10 +318,21 @@ def _use_of(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
     if isinstance(parent, ast.Call) and _callee(parent.func) == "len":
         return "takes len() of the result"
     if isinstance(parent, ast.Compare):
-        return "compares the result"
+        return _compared(node, parent)
     if isinstance(parent, ast.If | ast.While | ast.IfExp | ast.BoolOp | ast.UnaryOp):
         return "tests the truth of the result"
     return ""
+
+
+def _compared(node: ast.AST, parent: ast.Compare) -> str:
+    """A None has no order and nothing is in it; it can be asked whether it is something, and ``is None`` is the very check."""
+    sides = [parent.left, *parent.comparators]
+    for op, (left, right) in zip(parent.ops, pairwise(sides), strict=True):
+        if isinstance(op, ast.Lt | ast.LtE | ast.Gt | ast.GtE) and node in (left, right):
+            return "compares the result"
+        if isinstance(op, ast.In | ast.NotIn) and node is right:
+            return "looks for something in the result"
+    return "" if any(_none(side) for side in sides) else _EQUALS
 
 
 def _loads(scope: ast.AST, var: str, after: int) -> list[ast.Name]:

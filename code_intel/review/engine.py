@@ -125,6 +125,8 @@ def _merge(findings: list[Finding]) -> list[Finding]:
             g = by_key[key]
             seen = {(e.path, e.line) for e in g.evidence}
             g.evidence.extend(e for e in f.evidence if (e.path, e.line) not in seen)
+            seen = {(e.path, e.line) for e in g.evidence}
+            g.more = list({at: e for e in (*f.more, *g.more) if (at := (e.path, e.line)) not in seen}.values())
             g.confidence = max(g.confidence, f.confidence)
             if _SEV_RANK[f.severity] > _SEV_RANK[g.severity]:
                 g.severity = f.severity
@@ -156,6 +158,7 @@ def review(
     checks=DEFAULT_CHECKS,
     log: Callable[[str], None] = lambda _m: None,
     graphs: bool = True,
+    suggest_repeats: bool = False,
     note: Callable[[str], None] = lambda _m: None,
 ) -> Report:
     """Review the change *spec* (or *base* → *head*, called *compared*; with neither, :func:`own_work` against *target*) of
@@ -193,6 +196,11 @@ def review(
         bsnap, hsnap, built = sb.pair(base_sha, head_sha)
         timings |= built | {"graphs_s": round(time.perf_counter() - t, 3)}  # graphs_s: both sides, built at once
         review_snapshots(bsnap, hsnap, diff, checks=checks, report=report, timings=timings)
+        if suggest_repeats and report.context is not None:
+            from code_intel.review.already_there import candidates
+            from code_intel.review.start import tried
+
+            report.repeated_code = tried(report.notes, lambda: candidates(report.context), [])
         if refused := sorted({*bsnap.refused, *hsnap.refused}):
             names = [name.encode(errors="surrogateescape").decode(errors="backslashreplace") for name in refused]
             report.notes.append(f"not in the graph, this disk cannot hold their names: {some(names, '--format json')}")

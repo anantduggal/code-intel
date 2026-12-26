@@ -109,6 +109,18 @@ def _unquote(p: str) -> str:
     return p
 
 
+_BOTH = re.compile(r'''("a/(?:[^"\\]|\\.)*"|a/.+?) ("b/(?:[^"\\]|\\.)*"|b/.+)$''')
+
+
+def named(both: str) -> tuple[str | None, str | None]:
+    """The two names of a file in ``diff --git a/.. b/..``. Of a file that did not move they are the same, so a name with " b/" in it is read, too."""
+    name = both[2 : 2 + (len(both) - 5) // 2]
+    if both == f"a/{name} b/{name}":
+        return name, name
+    m = _BOTH.match(both)
+    return (_unquote(m[1]).removeprefix("a/"), _unquote(m[2]).removeprefix("b/")) if m else (None, None)
+
+
 def parse_unified(text: str, base: str = "", head: str = "") -> Diff:
     """Parse ``git diff -U0`` output (also handles regular unified diffs)."""
     diff = Diff(base, head)
@@ -120,9 +132,7 @@ def parse_unified(text: str, base: str = "", head: str = "") -> Diff:
             cur = FileDiff(old_path=None, new_path=None)
             diff.files.append(cur)
             hunk = None
-            m = re.match(r'^diff --git (?:"?a/(.+?)"?) (?:"?b/(.+?)"?)$', raw)
-            if m:
-                cur.old_path, cur.new_path = _unquote(m.group(1)), _unquote(m.group(2))
+            cur.old_path, cur.new_path = named(raw[len("diff --git "):])
             continue
         if cur is None:
             continue

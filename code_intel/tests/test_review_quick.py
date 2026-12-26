@@ -46,6 +46,7 @@ class Codex:
         self.asked: list[str] = []
         self.before_fixes = lambda: True
         self.lost = 0  # searches that get no answer
+        self.models = ["gpt-6.3-astra", "gpt-6.2-sol"]  # what it lists for this account
         self.accepts: dict[str, str] = {}  # of a problem with these words, the author's words that accept it
         self.as_it_is = ""  # what each search is answered, word for word
         self.lock = threading.Lock()
@@ -77,6 +78,8 @@ def codex(monkeypatch) -> Codex:
             return real_run(argv, **kw)
         if argv[1] == "features":
             return _no_shell(argv)
+        if argv[1:] == ["debug", "models"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"models": [{"slug": name} for name in it.models]}), "")
         Path(argv[argv.index("-o") + 1]).write_text(it.answer(kw["input"]))
         return subprocess.CompletedProcess(argv, 0, "", "")
 

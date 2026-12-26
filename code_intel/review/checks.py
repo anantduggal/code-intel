@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from tree_sitter import Parser, Tree
 
 from code_intel.constants import BUILTIN_BLOCKLIST, RUNS, USED_ON_VALUE, EdgeType, NodeKind
-from code_intel.graph import places_of
+from code_intel.graph import CONFIDENT, places_of
 from code_intel.models import Edge, Node, is_property
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -30,7 +30,8 @@ from code_intel.review.go_breaks import removed_from_go
 from code_intel.review.go_uses import lost_to, new_signature, refused, type_stays
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
-from code_intel.review.model import ChangedSymbol, Evidence, Finding
+from code_intel.review.model import IN_A_REPORT, ChangedSymbol, Evidence, Finding
+from code_intel.review.python_sites import Sources
 from code_intel.review.signatures import (
     SIGNATURE_KEEPING_DECORATORS,
     CallSite,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from code_intel.review.go_uses import GoUses
     from code_intel.review.names import Names
     from code_intel.review.removed_uses import Use, Verdict, _Head
+    from code_intel.review.ways.meant import Meant
     from pipeline.languages.go_surface import Surface
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
@@ -158,10 +160,17 @@ class Index:
     _hub_min: int | None = None
     _calls_ast: dict[str, _FileCalls] = field(default_factory=dict)
     _fan_in: dict[str, int] = field(default_factory=dict)
+    _spans: dict[str, list[tuple[int, int, Node]]] = field(default_factory=dict)
     _made_on: dict[str, dict[str, dict[int, set[str]]]] = field(default_factory=dict)
     _view: MemoryView | None = None
     _selector: Selector | None = None
     _selected: dict[str, list[SelectedTest]] = field(default_factory=dict)
+
+    def spans_in(self, path: str) -> list[tuple[int, int, Node]]:
+        """The first and the last line of each symbol of a file, its decorators with it; kept, for a name can stand in thousands of its lines."""
+        if path not in self._spans:
+            self._spans[path] = [(own_span(n, self.snap)[0], span(n)[1], n) for n in self.by_file.get(path, []) if n.start_line]
+        return self._spans[path]
 
     @classmethod
     def of(cls, snap: Snapshot) -> Index:
@@ -248,6 +257,15 @@ class Index:
             self._calls_ast[path] = index_calls("\n".join(self.snap.lines(path)))
         return self._calls_ast[path]
 
+    @cached_property
+    def fields_by_name(self) -> dict[str, list[Node]]:
+        """The fields of the classes and types, which are no symbols: ``by_name`` has none of them."""
+        found: dict[str, list[Node]] = defaultdict(list)
+        for n in self.nodes.values():
+            if n.kind == NodeKind.FIELD:
+                found[n.name].append(n)
+        return found
+
     def methods_of(self, class_id: str) -> dict[str, Node]:
         cls = self.nodes.get(class_id)
         if cls is None:
@@ -293,6 +311,16 @@ class Index:
             seen.add(c)
             out.append(c)
             todo.extend(self.children(c))
+        return out
+
+    @cached_property
+    def constants(self) -> dict[str, list[Node]]:
+        """Name -> the constants of it. They are not among :attr:`symbols`, which the checks count and compare; a function can live in one all
+        the same (``export const save = defineOp({ run: ... })``), so who shows code looks here, too."""
+        out: defaultdict[str, list[Node]] = defaultdict(list)
+        for n in self.nodes.values():
+            if n.kind == NodeKind.CONSTANT:
+                out[n.name].append(n)
         return out
 
     def is_test(self, n: Node | None) -> bool:
@@ -474,6 +502,7 @@ class Context:
     go_sides: tuple[Surface, Surface] | None = None  # see go_breaks.sides
     go_uses: GoUses | None = None  # see go_uses.kept
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
+    parsed: Coverage = field(default_factory=lambda: Coverage(set(), set(), [], []))  # the changed files that a side's graph lacks
     _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
 
     def ancestry(self, repo: str | Path) -> Ancestry:
@@ -513,6 +542,14 @@ class Context:
                     out[sid] = field, self.hix.nodes[owner]
                     break
         return out
+
+    @cached_property
+    def python_head(self) -> Sources:
+        return Sources(self.head)
+
+    @cached_property
+    def python_base(self) -> Sources:
+        return Sources(self.base)
 
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)
@@ -600,7 +637,7 @@ def build_context(bix: Index, hix: Index, diff: Diff, parsed: Coverage) -> Conte
             renamed[sid] = best
             taken.add(best)
     return Context(base, head, diff, bix, hix, removed_by_file, added_by_file, added, removed, modified, moved,
-                   renamed, hix.hub_threshold())
+                   renamed, hix.hub_threshold(), parsed=parsed)
 
 
 # ---------------------------------------------------------------------------
@@ -631,12 +668,25 @@ def lines_outside(lines: set[int], spans: list[tuple[int, int]], members: list[t
     return [ln for ln in sorted(lines) if any(a <= ln <= b for a, b in spans) and not any(a <= ln <= b for a, b in members)]
 
 
+def changed_ids(ctx: Context) -> Iterator[tuple[str, str]]:
+    """Each symbol that the change touched, with what became of it: modified, added, moved, renamed (both by the old id) or removed. A class
+    of which only members changed is none: they are."""
+    for sid in sorted(ctx.modified_ids):
+        n = ctx.hix.symbols[sid]
+        if n.kind != NodeKind.CLASS or _class_level_change(ctx, n):
+            yield sid, "modified"
+    for sid in sorted(ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())):
+        yield sid, "added"
+    for sid in sorted(ctx.removed_ids):
+        yield sid, "moved" if sid in ctx.moved else "renamed" if sid in ctx.renamed else "removed"
+
+
 def changed_symbols(ctx: Context) -> list[ChangedSymbol]:
     out: list[ChangedSymbol] = []
     diff_files = ctx.diff.changed_paths()
 
-    def summarize(n: Node, ix: Index, change: str, sid_for_callers: str | None) -> ChangedSymbol:
-        sid = sid_for_callers or n.id
+    def summarize(n: Node, ix: Index, change: str) -> ChangedSymbol:
+        sid = n.id
         callers = ix.callers(sid)
         files = {ix.file_of(e.source_id) for e in callers}
         outside = {e.source_id for e in callers if ix.file_of(e.source_id) not in diff_files}
@@ -646,16 +696,9 @@ def changed_symbols(ctx: Context) -> list[ChangedSymbol]:
                              tests_selected=len(ix.selected_tests(sid)),
                              public=ix.is_public(n), hub=ix.fan_in(sid) >= ctx.hub_min)
 
-    for sid in sorted(ctx.modified_ids):
-        n = ctx.hix.symbols[sid]
-        if n.kind == NodeKind.CLASS and not _class_level_change(ctx, n):
-            continue  # only its members changed: they are listed instead
-        out.append(summarize(n, ctx.hix, "modified", None))
-    for sid in sorted(ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())):
-        out.append(summarize(ctx.hix.symbols[sid], ctx.hix, "added", None))
-    for sid in sorted(ctx.removed_ids):
-        change = "moved" if sid in ctx.moved else ("renamed" if sid in ctx.renamed else "removed")
-        out.append(summarize(ctx.bix.symbols[sid], ctx.bix, change, None))
+    for sid, change in changed_ids(ctx):
+        ix = ctx.hix if sid in ctx.hix.symbols else ctx.bix
+        out.append(summarize(ix.symbols[sid], ix, change))
     return [c for c in out if not is_test_path(c.path)] + [c for c in out if is_test_path(c.path)]
 
 
@@ -839,6 +882,12 @@ def _is_derived_now(ctx: Context, bn: Node) -> bool:
     return of["trait"].rpartition(".")[2] in {name.rpartition("::")[2].strip() for name in derived}
 
 
+def answers_every_name(ix: Index, class_id: str) -> bool:
+    """Whether the class says what a name is that nobody defines: ``__getattr__`` of Python."""
+    meths = ix.methods_of(class_id)
+    return "__getattr__" in meths or "__getattribute__" in meths
+
+
 def _inherited_in_head(ctx: Context, bn: Node) -> bool:
     if bn.kind != NodeKind.METHOD:
         return False
@@ -852,8 +901,7 @@ def _inherited_in_head(ctx: Context, bn: Node) -> bool:
             return True
         if any(_external_may_define(b, bn.name) for b in ctx.hix.external_bases(anc)):
             return True  # a base outside the graph (stdlib, a dependency) may define it
-    meths = ctx.hix.methods_of(cid)
-    return "__getattr__" in meths or "__getattribute__" in meths
+    return answers_every_name(ctx.hix, cid)
 
 
 def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
@@ -923,6 +971,42 @@ def _a_class_below_has_it(ctx: Context, gone: Node) -> bool:
     now = ctx.moved.get(owner or "") or ctx.renamed.get(owner or "") or owner
     others = ctx.hix.by_name.get(gone.name, ()) if is_python(gone) else ()
     return any((below := class_id_of(n)) is not None and now in ctx.hix.ancestors(below) for n in others)
+
+
+def _is_certain(ctx: Context, meant: Meant, e: Edge, bn: Node, path: str, line: int, user: str, *, is_a_value: bool) -> bool:
+    """Whether the line surely means what is gone, for the list that is told without anybody who looks: its link was sure, and nothing that the object can
+    be has the member. It is the line that had the link, it reads the name as that one did, or from one that *user*, the head node around it, takes with
+    that type, or the code says so. *is_a_value*: a value took the member's place, so an object has it still, and not as it was."""
+    was, before = ctx.bix.file_of(e.source_id), _base_ref_line(ctx, e, bn.name)
+    is_member = class_id_of(bn) is not None
+    old, now = ctx.base.line(was, before or 0), ctx.head.line(path, line)
+    is_the_line = ctx.diff.map_line(was, before or 0) == (path, line) or old.strip() == now.strip()
+    is_open = by_name_alone(e) or (e.confidence < CONFIDENT and not _each_went(ctx, e, bn.name, before))
+    if is_member and (is_open or (not is_a_value and meant.can_have_it and not path.endswith(".go"))):
+        return bool(meant.at(path, line, by_link=False))  # of Go its own rules have been asked
+    if is_the_line:
+        return True
+    read, there = (_read_from(bn.name, text, in_texts=not is_member) for text in (old, now))
+    if read & there or meant.at(path, line) or ("" in there and any(re.search(rf"(?<![\w$]){re.escape(of)}(?![\w$])", now) for of in read if of)):
+        return True
+    return is_member and any(_is_taken_with_its_type(ctx, bn, user, of) for of in there if of)
+
+
+def _each_went(ctx: Context, e: Edge, name: str, line: int | None) -> bool:
+    """Whether a line of the base can only mean one of several, ``x.total()`` of an ``x: Cart | Basket``, and all of them are gone: whichever it is,
+    it is no longer there. Of a single one that is only possible nothing says what else the object can be."""
+    there = (x for x in ctx.bix.outgoing.get(e.source_id, ()) if x.type == e.type and not by_name_alone(x))
+    each = {x.target_id for x in there if any(at[0] == line for at in places_of(x.metadata))}
+    each = {sid for sid in each if (n := ctx.bix.nodes.get(sid)) is not None and n.name == name}
+    return len(each) > 1 and each <= ctx.removed_ids
+
+
+def _is_taken_with_its_type(ctx: Context, member: Node, user: str, name: str) -> bool:
+    """Whether a function takes the object *name* with the type that had the member, ``c *Cart``, ``c: &mut Cart``, ``c: Cart``: that and no more, since
+    of a ``Vec<Cart>`` or a ``Cart | None`` it is not the member."""
+    owner = re.split(r"\W+", qual_of(member.id).removesuffix(f".{member.name}").lstrip("<").partition(" as ")[0].partition("<")[0])[-1]
+    takes = getattr(ctx.hix.nodes.get(user), "parameters", None) or ""
+    return re.search(rf"(?<![\w$.]){re.escape(name)}\s*:?\s*(?:[&*]|mut\b|'\w+|\s)*{re.escape(owner)}\s*(?=[,)=]|$)", takes) is not None
 
 
 def _read_from(name: str, text: str, *, in_texts: bool) -> set[str]:
@@ -1196,9 +1280,10 @@ def _value_findings(
 def check_removed_references(ctx: Context) -> list[Finding]:
     """What the head still names although it is gone. A name is looked up where it is used, in Python, TypeScript and JavaScript: one
     that an import, a re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know
-    their line and not which use on it is theirs (:func:`_led_elsewhere`). Where the code does not say
-    that a line means what is gone, the line may use it, and is no error (:func:`_means_it`)."""
+    their line and not which use on it is theirs (:func:`_led_elsewhere`). What a line means by the name is one question for the errors and for what
+    a model is asked (:class:`code_intel.review.ways.meant.Meant`): where the code does not say it, the line may use it, and is no error."""
     from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
+    from code_intel.review.ways.meant import Meant  # and that one, too
 
     findings: list[Finding] = []
     parsed: dict[str, tuple[Tree | None, list[bytes]]] = {}
@@ -1226,8 +1311,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and (default or ctx.head.is_python(at[0]))}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
         names_it = _Names(ctx, bn, said if sid in left else None)
-        of_a_member = class_id_of(bn) is not None
+        meant = Meant(ctx, [bn], left.get(sid)) if _function_around(ctx.bix, bn) is None else None  # else its name is nobody else's
         may_be: list[Evidence] = []
+        doubtful: list[str] = []  # an error, and yet not certain: the link was only possible
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
         sites += _handed_on(ctx, bn, left.get(sid, [])) if default else []
@@ -1270,28 +1356,31 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             imported = _FROM_IMPORT.match(text) if e.type == EdgeType.IMPORTS else None
             note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
             site = Evidence(hpath, hline, note, text.strip()[:160], "RIGHT", f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline))
-            if _function_around(ctx.bix, bn) is not None or _means_it(ctx, e, bn, hpath, hline):
+            if meant is None or _means_it(ctx, e, bn, hpath, hline):
                 sites.append(site)
                 site_conf.append(conf)
+                if meant is not None and not _is_certain(ctx, meant, e, bn, hpath, hline, hline_owner, is_a_value=value is not None):
+                    doubtful.append(f"{hpath}:{hline}")
             else:
                 may_be.append(site)
         # what a pattern takes out of the object there fails where it is used
-        taken = [(s.path, s.line) for s in sites if of_a_member and s.line is not None and ctx.names.ts.reads(s.path)]
-        with_it = {(path, n) for path, line in taken for n in ctx.names.ts.taken_by_a_pattern(path, bn).get(line, set())}
+        with_it = {(s.path, n) for s in sites if meant is not None and s.line is not None for n in meant.further(s.path, s.line)}
         for site in (s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found and names_it.at(s.path, s.line or 0)):
             where = "" if not in_go else lost_to(ctx, bn, site.path, site.line) if site.line is not None else None
             if where is not None:
-                (sites if not of_a_member or (site.path, site.line) in with_it else may_be).append(site)
+                asked = meant if class_id_of(bn) is not None and (site.path, site.line) not in with_it else None
+                (sites if asked is None or site.line is None or asked.at(site.path, site.line) else may_be).append(site)
                 lost_where.update([where] if in_go else [])
         if not sites and not may_be:
             continue
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         if value is not None:
-            findings.extend(_value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed, may_be))
+            of_a_value = _value_findings(ctx, bn, *value, sites, bool(graph_sites), parsed, may_be)
+            findings.extend(replace(f, doubtful=doubtful) for f in of_a_value)
             continue
         conf = max(site_conf) if site_conf else 0.55 if sites else 0.5
         can = f"{len(may_be)} line(s) may still use `{bn.name}`"
-        where_it_can = [f"{s.path}:{s.line}" for s in may_be[:20]]
+        where_it_can = [f"{s.path}:{s.line}" for s in may_be[:IN_A_REPORT]]
         outside = [s for s in sites if not ctx.changed_file(s.path)]
         what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
         if lost_where and "" not in lost_where:
@@ -1311,7 +1400,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                      + ". They will fail at import or call time." + (f" {can}: {', '.join(where_it_can[:5])}." if may_be else "")
                      if sites else f"{can}: the code does not say what object it is read from there."),
             path=anchor_path, line=anchor_line, side=side, symbol=sid,
-            evidence=(sites or may_be)[:20],
+            evidence=(sites or may_be)[:IN_A_REPORT], more=(sites or may_be)[IN_A_REPORT:], doubtful=doubtful,
             facts={"callers": ctx.bix.fan_in(sid), "sites": len(sites), "sites_outside_diff": len(outside),
                    "change": what, **({"may_be": where_it_can} if may_be else {}), **({"new_symbol": new_id} if new_id else {})},
             suggestion=(f"Update the remaining references to `{new_name}`, or keep `{bn.name} = {new_name}` as an alias."
@@ -1320,7 +1409,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
-    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.evidence}
+    told = {(ctx.bix.symbols[f.symbol].name, e.path, e.line) for f in findings if f.rule == "removed-still-referenced" and f.symbol for e in f.places}
     lines = {(path, line) for _, path, line in told if line is not None}
     stays = {*ctx.moved, *ctx.renamed}
     files = {ctx.bix.symbols[f.symbol].file_path for f in findings if f.rule == "removed-still-referenced" and f.symbol
@@ -1371,7 +1460,8 @@ def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Findi
         line=gone.start_line,
         side="LEFT",
         symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
-        evidence=sites[:20],
+        evidence=sites[:IN_A_REPORT],
+        more=sites[IN_A_REPORT:],
         facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
         suggestion=f"{'Call it another way' if in_vain else 'Import it by its name'}, or keep the function as the `export default` of {gone.file_path}."
         if default
@@ -1783,7 +1873,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
                      + (f" Before this change such calls reached {', '.join(f'`{b}`' for b in sorted(reached_before[tid]))}."
                         if reached_before[tid] and not changed_sig else "")),
             path=path, line=line, side="RIGHT", symbol=tid,
-            evidence=bad[:20],
+            evidence=bad[:IN_A_REPORT], more=bad[IN_A_REPORT:],
             facts={"callers": ix.fan_in(tid), "broken_sites": len(bad), "sites_outside_diff": len(outside),
                    "signature": sig.render(), "signature_changed": changed_sig},
             suggestion=("Update the call sites listed, or give the new parameter a default so existing calls keep "
@@ -1820,7 +1910,7 @@ def check_go_calls(ctx: Context) -> list[Finding]:
             title=f"{len(places)} call(s) of `{qual_of(sid)}` no longer match its signature",
             message=(f"`{qual_of(sid)}` is `{change.written[1]}` (was `{change.written[0]}`); Go refuses {len(places)} call(s)"
                      + (f", {outside} in files this change does not touch." if outside else ".")),
-            path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=sites[:20],
+            path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=sites[:IN_A_REPORT], more=sites[IN_A_REPORT:],
             facts={"callers": ctx.hix.fan_in(sid), "broken_sites": len(places), "sites_outside_diff": outside, "signature": change.written[1],
                    "signature_changed": True},
             suggestion="Update the calls listed, or keep the old function beside one with a new name.",

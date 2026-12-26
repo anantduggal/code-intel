@@ -87,6 +87,24 @@ def does(path: str, source: str, name: str) -> dict[int, set[Does]] | None:
     return out
 
 
+def said_in(path: str, source: str) -> list[tuple[int, object]] | None:
+    """The syntax tree of a file as its words and what they stand in, without blanks and line breaks; None where no grammar reads it, or not without
+    an error. Two that are equal say the same in another layout. A comment is a word, too: ``//go:build`` and ``# type: ignore`` are some."""
+    grammar = _grammar(path)
+    if grammar is None:
+        return None
+    root = Parser(grammar).parse(source.encode()).root_node
+    if root.has_error:
+        return None
+    out, stack = list[tuple[int, object]](), [root]
+    while stack:
+        node = stack.pop()
+        words = b" ".join((node.text or b"").split()) if "comment" in node.type else node.text
+        out.append((node.child_count, node.type if node.child_count else words))
+        stack.extend(reversed(node.children))
+    return out
+
+
 def declared(path: str, source: str, line: int, name: str) -> tuple[frozenset[str], str] | None:
     """How the first member or function *name* from *line* on of a TypeScript file is declared, apart from its name and its body: the words that stand with it
     (``private``, ``static``, ``async``, ``get``), and its type parameters, its parameters and what it gives back. A variable has those of the

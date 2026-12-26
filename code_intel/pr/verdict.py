@@ -41,9 +41,18 @@ from code_intel.review.heads import CLASS, DECLARES, LESS_TO_SET, MODULE, OUTSID
 from code_intel.review.linemap import Diff
 from code_intel.review.made_constructor import given_to_post_init
 from code_intel.review.parameters import JS, TS
-from code_intel.review.signatures import SIGNATURE_KEEPING_DECORATORS, CallSite, Signature, bind, call_sites, decorator_base, index_calls
-from code_intel.review.snapshot import hidden_files, tracked_at
-from code_intel.review.sources import WORKTREE, Snapshot, read_blob
+from code_intel.review.signatures import (
+    SIGNATURE_KEEPING_DECORATORS,
+    CallSite,
+    Signature,
+    bind,
+    call_sites,
+    decorator_base,
+    filled,
+    index_calls,
+)
+from code_intel.review.snapshot import hidden_files, tracked_at, working_files
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_blob, read_listed
 from code_intel.review.touched import TouchedSymbol
 from code_intel.review.ts_built import names_a_class
 from code_intel.review.ts_types import Sides, Types
@@ -51,7 +60,6 @@ from pipeline.call_tracer import _is_property, _keeps_what_is_set
 from pipeline.languages import go, java, rust
 from pipeline.languages.grammars import syntax_tree
 from pipeline.languages.of_file import is_python, suffix
-from pipeline.scan import read_file
 from pipeline.source import parse_python
 
 #: Languages in which a type that lacks a method of an interface, or has it with other parameters, does not compile. TypeScript takes one with
@@ -142,6 +150,7 @@ class Judge:
         self._modules: dict[str, ast.Module] = {}
         self._declared: dict[str, tuple[Declared | None, Declared | None]] = {}
         self._at: dict[tuple[str, str, str], list[SurePlace]] = {}
+        self._handed: dict[str, list[tuple[str, tuple[str, int | None, int | None], str]]] = {}  # by a user: see _handed_without
         self._sources: dict[str, bytes] = {}
         self._rows: dict[str, list[bytes]] = {}
         self._trees: dict[tuple[str, bool], Any | None] = {}
@@ -183,6 +192,23 @@ class Judge:
             out[seed] = new
         return out
 
+    def breaks_at(self, seed: str, row: Mapping[str, Any]) -> dict[int, str]:
+        """The lines of a user that break, each asked as if it were its only one, and why."""
+        every, out = self._at, dict[int, str]()
+        try:
+            for target, sure in row.get("uses", {}).items():
+                if target != seed and (other := self.touched.get(target)) is not None and other.differs is not None:
+                    continue  # the call of another one that changed as well: that one is asked for it
+                for via in EdgeType:
+                    for place in every.get((row["id"], target, via), ()):
+                        self._at = {(row["id"], target, via): [place]}
+                        said = self.of(seed, {**row, "via": via, "uses": {target: sure}})
+                        if said.tier == _TIER_WILL_BREAK and place[0] is not None:
+                            out.setdefault(place[0], said.why)
+        finally:
+            self._at = every
+        return out
+
     def of(self, seed: str, row: Mapping[str, Any]) -> Verdict:
         one = self.touched.get(seed)
         if one is None or one.differs is None:
@@ -197,6 +223,8 @@ class Judge:
         if one.differs.is_new:
             return self._of_new(one, row)
         path = row["file_path"] or ""
+        if one.node.kind == NodeKind.METHOD and suffix(one.node.file_path) == ".go" and (lacks := self._handed_without(one.node, row)):
+            return Verdict(_TIER_WILL_BREAK, f"`{lacks}` is handed over here, and has no such method as is asked for now")
         closed_to = one.differs.closed_to or (MODULE if one.differs.what in ((OUTSIDE,), (WITHIN,)) else "")
         still_sees = not closed_to or self._still_sees(row["id"], path, one.node, closed_to)
         if one.differs.is_only_closed and still_sees:
@@ -406,6 +434,34 @@ class Judge:
         if one.node.file_path.endswith(".go") and (lacks := self._lacks(one.node.id, row["id"])):
             return Verdict(_TIER_WILL_BREAK, f"it is new, and what this hands over has no such method: `{'`, `'.join(lacks.split(', '))}`")
         return USES_IT
+
+    def _handed_without(self, method: Node, row: Mapping[str, Any]) -> str | None:
+        """Go: the type that a place of *row* hands over as an interface which asks for *method* in a form that the type does not have. The interface
+        or the type can be the one that changed: the build has compared what they are now. One place can hand over several values, each as an
+        interface of its own (``return pair()``): what another one of them lacks has nothing to do with *method*."""
+        if row["id"] not in self._handed:
+            self._handed[row["id"]] = [
+                (target, (call.metadata["via_interface"], line, column), call.metadata.get("lacks", ""))
+                for target, metadata in self.adapter.query(
+                    f"SELECT b.id, r.metadata FROM {LINKS} WHERE a.id = :id AND r.type IN (:uses, :names) AND instr(r.metadata, '\"via_interface\"') > 0",
+                    {"id": row["id"], "uses": EdgeType.USES_TYPE.value, "names": EdgeType.REFERENCES.value},
+                )
+                for call in each_call(Edge(row["id"], target, EdgeType.USES_TYPE, 1.0, json.loads(metadata)))
+                if "via_interface" in call.metadata
+                for line, column, _ in sure_places(1.0, places_of(call.metadata))
+            ]
+        targets = {method.id, *row.get("uses", ())}
+        here = {(line, column) for via in (EdgeType.REFERENCES, EdgeType.USES_TYPE) for line, column in self._places(row, via)}
+        handed = [each for each in self._handed[row["id"]] if each[1][1:] in here]
+        as_what = {at for target, at, _lacks in handed if target in targets}
+        return next(
+            (
+                lacks
+                for target, at, lacks in handed
+                if lacks and at in as_what and target.rsplit(":", 2)[1].rpartition(".")[2] == method.name
+            ),
+            None,
+        )
 
     def _lacks(self, method: str, user: str) -> str | None:
         """The types that *user* hands over as an interface with this *method*, and that surely do not have it
@@ -643,7 +699,13 @@ class Judge:
                 # ``price(**row)``, and ``price(rate=2)`` of a decorated one that has another name for it now
                 by_name = any(call is not None and (call[0].dstar or not gone.isdisjoint(call[0].keywords)) for call in read)
                 return worst if old is not None and not by_name and _only_other_names(old, new) else _unless_known(worst)
-            if one.differs.is_retyped:
+            if one.differs.retyped and (
+                one.differs.is_run_otherwise
+                or handed_on
+                or not is_plain
+                or not calls
+                or any(call is None or self._gives(one, new, path, call) for call in calls)
+            ):
                 rest.insert(0, "type of a parameter")
         return Verdict(_TIER_MAY_NOT_FIT, _in_words(rest)) if rest else USES_IT
 
@@ -674,14 +736,7 @@ class Judge:
             return Verdict(_TIER_MAY_NOT_FIT, "its parameters changed")
         site, call = found
         is_new = self._is_new(path, call.lineno, call.end_lineno or call.lineno)
-        ways = [False]
-        # ``Mid.fill(box, 1)`` names a class between, or says it by another name: what fitted tells
-        # Not where the class itself is called, ``lib.Cart(1)``, nor after ``super()``: there the object is given
-        of = call.func.value if isinstance(call.func, ast.Attribute) else None
-        is_super = isinstance(of, ast.Call) and isinstance(of.func, ast.Name) and of.func.id == "super"
-        if isinstance(call.func, ast.Attribute) and not is_super and (one.node.name not in _BUILDS or call.func.attr == one.node.name):
-            is_class = self._is_class(path, call.func.value)
-            ways = [is_class, not is_class]
+        ways = self._ways(one, path, call)
         was_there = old is not None and one.before is not None
         asked, node = (old, one.before) if was_there and not is_new else (new, one.node)
         assert asked is not None and node is not None
@@ -703,6 +758,23 @@ class Judge:
                 return Verdict(_TIER_MAY_NOT_FIT, f"what this call gives {gives} goes to `{b.name}` now")
         return USES_IT
 
+    def _ways(self, one: TouchedSymbol, path: str, call: ast.Call) -> list[bool]:
+        """Whether the call goes by the class, ``Mid.fill(box, 1)``, the likelier answer first: that names a class between, or says it by another
+        name, and what fits tells. Not where the class itself is called, ``lib.Cart(1)``, nor after ``super()``: there the object is given."""
+        of = call.func.value if isinstance(call.func, ast.Attribute) else None
+        is_super = isinstance(of, ast.Call) and isinstance(of.func, ast.Name) and of.func.id == "super"
+        if isinstance(call.func, ast.Attribute) and not is_super and (one.node.name not in _BUILDS or call.func.attr == one.node.name):
+            is_class = self._is_class(path, call.func.value)
+            return [is_class, not is_class]
+        return [False]
+
+    def _gives(self, one: TouchedSymbol, new: Signature, path: str, found: tuple[CallSite, ast.Call]) -> bool:
+        """Whether a call gives something, or may, to a parameter whose type does not take all that it took."""
+        assert one.differs is not None
+        site, call = found
+        ways = [_seen(new, one.node, by_class) for by_class in self._ways(one, path, call)]
+        return not one.differs.retyped.isdisjoint(filled(next((seen for seen in ways if not bind(seen, site)), ways[0]), site))
+
     def _is_class(self, path: str, value: ast.expr) -> bool:
         """Whether what stands before the dot is a class of the project: by its name, or by the one under which the file imports it."""
         name = ast.unparse(value).rpartition(".")[2]
@@ -713,6 +785,10 @@ class Judge:
             rows = self.adapter.query("SELECT DISTINCT name FROM CodeNode WHERE kind = :kind", {"kind": NodeKind.CLASS.value})
             self._classes = {each for (each,) in rows}
         return self._imported[path].get(name, name) in self._classes
+
+    @cached_property
+    def _open(self) -> WorkingFiles:
+        return working_files(self.repo)
 
     def _places(self, row: Mapping[str, Any], via: str) -> list[Place]:
         if "apart" in row:
@@ -774,7 +850,7 @@ class Judge:
 
     def _read(self, path: str) -> bytes:
         if path not in self._sources:
-            source = read_file(self.repo, path) if self.diff.head == WORKTREE else read_blob(self.repo, self.diff.head, path)
+            source = read_listed(self.repo, path, self._open) if self.diff.head == WORKTREE else read_blob(self.repo, self.diff.head, path)
             self._sources[path] = source or b""
         return self._sources[path]
 

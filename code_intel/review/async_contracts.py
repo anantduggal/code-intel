@@ -16,10 +16,10 @@ from code_intel.review.model import Evidence, Finding
 from code_intel.review.signatures import decorator_base
 from pipeline.checker import TIER as CHECKER
 from pipeline.languages.of_file import is_python
-from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
+    from code_intel.review.python_sites import Source, Sources
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp)
@@ -128,19 +128,16 @@ class _Body:
 class _Sources:
     """Load just the Python files needed for this side of a single review."""
 
-    def __init__(self, index: Index):
+    def __init__(self, index: Index, sources: Sources):
         self.index = index
+        self.sources = sources
         self.blocking = _BlockingCalls(index)
-        self.files: dict[str, tuple[ast.Module, dict[int, _Function], dict[str, str]]] = {}
+        self.files: dict[str, tuple[Source | None, dict[str, str]]] = {}
         self.bodies: dict[str, _Body] = {}
 
-    def _parse(self, path: str) -> tuple[ast.Module, dict[int, _Function], dict[str, str]]:
-        try:
-            module = parse_python("\n".join(self.index.snap.lines(path)))
-        except (SyntaxError, ValueError, RecursionError):
-            return ast.Module([], []), {}, {}
-        names = _bindings((n for n, _ in _scope(module)), IMPLICIT_CALLS)
-        return module, {n.lineno: n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}, names
+    def _parse(self, path: str) -> tuple[Source | None, dict[str, str]]:
+        parsed = self.sources.get(path, python=True)
+        return parsed, _bindings((n for n, _ in _scope(parsed.tree)), IMPLICIT_CALLS) if parsed is not None else {}
 
     def body(self, sid: str) -> _Body | None:
         if sid in self.bodies:
@@ -150,12 +147,13 @@ class _Sources:
             return None
         if node.file_path not in self.files:
             self.files[node.file_path] = self._parse(node.file_path)
-        module, defs, names = self.files[node.file_path]
+        parsed, names = self.files[node.file_path]
         if node.kind == NodeKind.FILE:
+            module = parsed.tree if parsed is not None else ast.Module([], [])
             self.bodies[sid] = _Body.from_module(module, names, self.blocking)
             return self.bodies[sid]
-        definition = defs.get(node.start_line or 0)
-        if not definition or definition.name != node.name:
+        definition = parsed.function_on_line(node) if parsed is not None else None
+        if definition is None:
             return None
         self.bodies[sid] = _Body.from_definition(definition, names, self.blocking)
         return self.bodies[sid]
@@ -440,7 +438,7 @@ def _blocking(ctx: Context, head: _Sources, node: Node, before: _Body | None, af
 
 def check_async_contracts(ctx: Context) -> list[Finding]:
     """Trace async contract changes to their callers and new blocking calls to their async entry points."""
-    base, head = _Sources(ctx.bix), _Sources(ctx.hix)
+    base, head = _Sources(ctx.bix, ctx.python_base), _Sources(ctx.hix, ctx.python_head)
     findings = []
     added = ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())
     for sid in sorted(ctx.modified_ids | added):

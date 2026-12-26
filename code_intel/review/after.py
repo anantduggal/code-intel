@@ -78,15 +78,15 @@ def _rows(issues: list[Issue]) -> list[list[Issue]]:
 
 
 def _apart(one: Issue, other: Issue) -> int | None:
-    """How many lines lie between two issues at one place; None when they are at two, or when they cannot be one row (:func:`_one_row`)."""
-    if (one.path, one.side) != (other.path, other.side) or not _one_row(one, other):
+    """How many lines lie between two issues at one place; None when they are at two, or when they cannot be one row (:func:`one_row`)."""
+    if (one.path, one.side) != (other.path, other.side) or not one_row(one, other):
         return None
     if one.line is None or other.line is None:
         return 0 if one.line == other.line else None
     return far if (far := abs(one.line - other.line)) <= SAME_PLACE else None
 
 
-def _one_row(one: Issue, other: Issue) -> bool:
+def one_row(one: Issue, other: Issue) -> bool:
     """Whether one row for both counts at every gate as the two do. A gate counts what is new, and what has no grade at any height: an old
     high and a new low would be a new high that nobody named, and a medium one would hide one without a grade."""
     return one.older == other.older and (one.severity == UNGRADED) == (other.severity == UNGRADED)
@@ -137,7 +137,7 @@ def explain(issues: list[Issue], repo: Path, report: Report, complete: Callable[
                     out.same[n] = same
         said = dict(out.same)
         for n in sorted(said):  # what stays a row of its own has the words of the one that it is the same as, unless it has some
-            if not _one_row(mine := issues[n - 1], issues[said[n] - 1]):
+            if not one_row(mine := issues[n - 1], issues[said[n] - 1]):
                 twin = out.same.pop(n)
                 while not (issues[twin - 1].how or issues[twin - 1].fix) and twin in said:
                     twin = said[twin]

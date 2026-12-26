@@ -44,6 +44,25 @@ def lines_with(folder: Path, head: str | None, names: Iterable[str], *paths: str
     return lines_matching(folder, head, _perl(wanted) if _knows_perl() else _extended(wanted), *paths) if wanted else []
 
 
+def spelled(name: str) -> tuple[str, ...]:
+    """The words of a name: ``--no-capture``, ``no_capture``, ``noCapture`` and ``NO_CAPTURE`` have the same."""
+    return tuple(word.lower() for word in _WORDS.findall(name))
+
+
+#: A word of a name: capitals that no small letter follows (``HTTP`` of ``HTTPProxy``), a capital and small letters, small ones, digits.
+_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+
+
+def lines_spelled(folder: Path, head: str | None, names: Iterable[str], *paths: str) -> list[tuple[str, int, str]]:
+    """:func:`lines_with`, for *names* in whatever way their words are joined, and in capitals or not."""
+    wanted = sorted({"[-_]?".join(words) for name in names if (words := spelled(name))})
+    if not wanted:
+        return []
+    kind, before, after = ("-P", r"(?<!\w)", r"(?!\w)") if _knows_perl() else ("-E", "(^|[^[:alnum:]_])", "($|[^[:alnum:]_])")
+    patterns = (arg for group in _fitting(wanted) for arg in ("-e", f"{before}({'|'.join(group)}){after}"))
+    return lines_matching(folder, head, ["-i", kind, *patterns], *paths)
+
+
 def lines_matching(folder: Path, head: str | None, patterns: Iterable[str], *paths: str) -> list[tuple[str, int, str]]:
     """The same for git's own arguments that say what to look for."""
     at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []

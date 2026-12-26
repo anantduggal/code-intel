@@ -33,8 +33,14 @@ class Titles:
     """Of the files under ``root``, for one question. ``leads_to``: by what a file writes in an import, and the name of what it gets there, the
     file of the project that has it, as far as the graph knows it; with ``""`` for the name, the file that the import means."""
 
-    def __init__(self, root: Path, leads_to: Callable[[str], Mapping[tuple[str, str], str]]) -> None:
-        self._read = functools.lru_cache(maxsize=_KEPT)(functools.partial(_read, root))
+    def __init__(
+        self,
+        root: Path,
+        leads_to: Callable[[str], Mapping[tuple[str, str], str]],
+        *,
+        read: Callable[[str], tuple[Node, ModuleInfo] | None] | None = None,
+    ) -> None:
+        self._read = functools.lru_cache(maxsize=_KEPT)(read or functools.partial(_read, root))
         self._leads_to = functools.cache(leads_to)
         self._known: dict[tuple[str, str, bool, tuple[str, ...]], bool] = {}
 
@@ -51,7 +57,16 @@ class Titles:
         call = as_call(given.parent) if given is not None and given.type == "arguments" else None
         if call is None or call.args[0] != text:
             return False
-        word, members = _word_of(call.callee)
+        return self._is_runner(path, call.callee)
+
+    def is_test_callback(self, path: str, function: Node) -> bool:
+        """Whether this function is passed directly to a test runner."""
+        given = function.parent
+        call = as_call(given.parent) if given is not None and given.type == "arguments" else None
+        return call is not None and self._is_runner(path, call.callee)
+
+    def _is_runner(self, path: str, callee: Node | None) -> bool:
+        word, members = _word_of(callee)
         return word is not None and binder(word, txt(word)) is None and self._names_tests(path, txt(word), members)
 
     def _names_tests(self, path: str, name: str, members: tuple[str, ...], *, exported: bool = False) -> bool:

@@ -26,6 +26,11 @@ def _at(i: Issue) -> str:
     return _loc(i.path, i.line) + (" (before)" if i.side == "LEFT" else "")
 
 
+def _in(i: Issue) -> str:
+    """The function that it stands in."""
+    return f" in `{_flat(i.symbol).replace('`', '')}`" if i.symbol else ""
+
+
 def _short(sha: str) -> str:
     return sha if sha == "WORKTREE" else sha[:10]
 
@@ -53,6 +58,7 @@ def render_answer(report: Report, answer: Answer) -> str:
     if answer.pre_existing:
         out += ["", "BUGS ALREADY THERE (not from this change; real, and worth fixing)"]
         out += [line for n, issue in enumerate(answer.pre_existing, 1) for line in _issue_text(n, issue)]
+    out += _repeated_code(answer)
     out += _design_text(answer)
     if answer.graph_flags:
         out += ["", "CODE-INTEL FLAGS (its checks' findings, not ranked with the issues)"]
@@ -132,12 +138,13 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
              *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n")]
     if answer.issues:
         lines += ["| # | severity | where | what |", "|---|---|---|---|"]
-        lines += [f"| {n} | {i.severity} | `{_at(i)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
+        lines += [f"| {n} | {i.severity} | `{_at(i)}`{_in(i)} | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
     for n, issue in enumerate(answer.issues, 1):
         lines += ["", f"#### {n}. {issue.severity.upper()} · `{_at(issue)}`", "", issue_comment(issue)]
     if answer.pre_existing:
         lines += ["", "**Bugs already there** (not from this change; real, and worth fixing)"]
         lines += [part for i in answer.pre_existing for part in ("", f"- `{_loc(i.path, i.line)}` {issue_comment(i)}")]
+    reuse_at = len(lines)
     lines += _design_markdown(answer)
     if answer.graph_flags:
         lines += ["", "**Code-intel flags** (its checks' findings, not ranked with the issues)", ""]
@@ -148,10 +155,47 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
     if answer.accepted:
         lines += ["", "**Left out** (the author names and accepts it)", ""]
         lines += [line for a in answer.accepted for line in _left_out(a, md=True)]
-    lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
+    lines += ["", "**Notes**", "", *(f"- {_shown(_flat(n))}" for n in answer.notes)] if answer.notes else []
     counts = answer.counts()
-    return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),
-                      f"<!-- code-intel-review: {json.dumps(counts, separators=(',', ':'))} -->"]) + "\n"
+    lines += ["", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),
+              f"<!-- code-intel-review: {json.dumps(counts, separators=(',', ':'))} -->"]
+    if answer.repeated_code:
+        from code_intel.pr.markdown import GITHUB_LIMIT  # Match the limit of the PR comment sink.
+
+        room = GITHUB_LIMIT - sum(len(line) + 1 for line in lines)
+        lines[reuse_at:reuse_at] = _repeated_code(answer, md=True, room=room)
+    return "\n".join(lines) + "\n"
+
+
+def _repeated_code(answer: Answer, md: bool = False, room: int | None = None) -> list[str]:
+    if not answer.repeated_code:
+        return []
+    out = ["", "**Suggested code reuse**" if md else "SUGGESTED CODE REUSE", ""]
+    budget = room - sum(len(line) + 1 for line in out) if room is not None else None
+    entries = []
+    for pair in answer.repeated_code:
+        title = f"{_flat(pair.changed.title())} and {_flat(pair.existing.title())}"
+        body = f"{pair.summary} {pair.suggestion}"
+        entry = [f"- {_inert(title)}", f"  {_inert(body)}"] if md else [f"  {title}", f"    {_flat(body)}"]
+        if budget is not None:
+            budget -= sum(len(line) + 1 for line in entry)
+            if budget < 0:
+                break
+        entries.append((pair, entry))
+    for pair, entry in entries:
+        out.extend(entry)
+        if not md:
+            continue
+        details = ["", "<details><summary>Both implementations</summary>", ""]
+        for place in (pair.changed, pair.existing):
+            details.extend((_inert(place.title()), "", place.text(), ""))
+        details.extend(("</details>", ""))
+        size = sum(len(line) + 1 for line in details)
+        if budget is None or size <= budget:
+            out.extend(details)
+            if budget is not None:
+                budget -= size
+    return out if entries else []
 
 
 def _backing(note: DesignNote, md: bool = False) -> str:
@@ -179,10 +223,11 @@ def _design_markdown(answer: Answer) -> list[str]:
 
 
 def issue_comment(issue: Issue) -> str:
-    """One issue as a PR comment, inline at its line: severity and sentence, the evidence, the fix."""
+    """One issue as a PR comment, inline at its line: severity, place and sentence, the evidence, the fix."""
     what, fix, bad = _shown(_inert(issue.what)), _shown(_inert(issue.fix)), _shown(_flat(issue.severity_why))
     how = _shown(_flat(issue.how))
-    lines = [f"**{issue.severity.upper()}** · {what}", *_also(issue, "\nAlso: ", md=True)]
+    where = f"`{_at(issue)}`{_in(issue)}: " if issue.symbol else ""  # a comment on a line can stand beside the one that it is about
+    lines = [f"**{issue.severity.upper()}** · {where}{what}", *_also(issue, "\nAlso: ", md=True)]
     if issue.evidence:
         lines += ["", "Evidence" if issue.proof == UNRANKED else "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
     lines += [f"\n**How it comes about:** {how}"] if how else []
@@ -250,7 +295,8 @@ def _summary(report: Report, answer: Answer) -> str:
     parts = [answer.headline()]
     if UNRANKED in answer.proof_counts():
         twice = report.stats.get("model_prompt", {}).get("draws") == 2
-        parts.append(f"one model, asked {'twice' if twice else 'once'}: another run can say other things; {'without --quick, ' if twice else ''}"
+        both = report.stats.get("with_graph", {}).get("steps") == 2  # of the pull request, and of the code around it
+        parts.append(f"one model, asked {'twice' if twice or both else 'once'}: another run can say other things; {'without --quick, ' if twice else ''}"
                      "--checker claude has Claude check it")
     elif answer.model:
         drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())

@@ -118,10 +118,10 @@ def test_a_graph_that_goes_while_it_is_looked_for_ends_no_review(shop: Shop, mon
     _look_at(repo, commits[0])
     differing = snapshot.differing
 
-    def and_all_go(folder: Path, before: str, after: str) -> set[str]:
+    def and_all_go(folder: Path, before: str, after: str, kept: Path | None = None) -> set[str]:
         for graph in review_cache(repo.path).glob("*.pickle"):
             graph.unlink()
-        return differing(folder, before, after)
+        return differing(folder, before, after, kept)
 
     monkeypatch.setattr(snapshot, "differing", and_all_go)
     found = _look_at(repo, commits[1])

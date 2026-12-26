@@ -29,13 +29,16 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import os
 import re
 import subprocess
 import threading
-from collections.abc import Callable, Collection, Iterator
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
+from struct import calcsize
 from typing import Any, NamedTuple
 
 from code_intel.models import Node
@@ -301,6 +304,34 @@ class Commit(NamedTuple):
     day: str  # YYYY-MM-DD
 
 
+def _argument_size(word: str) -> int:
+    return len(os.fsencode(word)) + 1 + calcsize("P")
+
+
+def _history_arg_budget() -> int:
+    if os.name == "nt":
+        return 32767  # CreateProcess command line limit
+    environment = sum(_argument_size(f"{name}={value}") for name, value in os.environ.items())
+    # Leave room for git's process wrapper, alignment, and environment changes.
+    return (os.sysconf("SC_ARG_MAX") - environment) // 2
+
+
+def _history_batches(fixed: tuple[str, ...], groups: Iterable[tuple[str, ...]]) -> Iterator[list[str]]:
+    limit = _history_arg_budget() - sum(map(_argument_size, fixed))
+    words: list[str] = []
+    used = 0
+    for group in groups:
+        size = sum(map(_argument_size, group))
+        if words and used + size > limit:
+            yield words
+            words = []
+            used = 0
+        words.extend(group)
+        used += size
+    if words:
+        yield words
+
+
 class Ancestry:
     """What git says of the history behind one commit, each thing asked once. A review has one, of its base, for all its checks
     (:meth:`code_intel.review.checks.Context.ancestry`); they run side by side, so one asks and the others wait for it."""
@@ -310,6 +341,7 @@ class Ancestry:
         self._asking = threading.RLock()
         self._commits: dict[str, Commit | None] = {}
         self._blamed: dict[tuple[str, ...], list[tuple[str, int]]] = {}
+        self._lines: dict[str, int] = {}
         self._listed: frozenset[str] | None = None
         self._cut: frozenset[str] | None = None
 
@@ -317,26 +349,34 @@ class Ancestry:
         """Those of these commits that git can show, by their full sha. One without a date is as old as can be."""
         with self._asking:
             if asked := sorted(set(shas) - self._commits.keys()):
-                said = iter(_git_out(self.repo, "show", "-s", "--ignore-missing", "--format=%H%x00%ct%x00%cs%x00%s%x00%b%x00", *asked).split("\0"))
-                for sha, seconds, day, subject, body in zip(said, said, said, said, said, strict=False):
-                    self._commits[sha.strip()] = Commit(subject.strip(), body, float(seconds or 0), day)
-                for sha in asked:
-                    self._commits.setdefault(sha, None)
+                command = ("show", "-s", "--ignore-missing", "--format=%H%x00%ct%x00%cs%x00%s%x00%b%x00")
+                for batch in _history_batches(command, ((sha,) for sha in asked)):
+                    said = iter(_git_out(self.repo, *command, *batch).split("\0"))
+                    for sha, seconds, day, subject, body in zip(said, said, said, said, said, strict=False):
+                        self._commits[sha.strip()] = Commit(subject.strip(), body, float(seconds or 0), day)
+                    for sha in batch:
+                        self._commits.setdefault(sha, None)
             return {sha: said for sha in shas if (said := self._commits[sha]) is not None}
 
     def blame(self, path: str, blocks: list[tuple[int, int]], ignored: Collection[str]) -> list[tuple[str, int]]:
         """(commit, line) for the lines of *blocks*, past the *ignored* commits. A block that begins behind the end of the file is left out:
         git refuses the others with it."""
         with self._asking:
-            last = _line_count(read_blob(self.repo, self.sha, path) or b"")
-            within = [arg for a, b in blocks if a <= last for arg in ("-L", f"{a},{b}")]
-            if not within:
-                return []
-            words = (*(arg for c in sorted(ignored)[:_MAX_IGNORED] for arg in ("--ignore-rev", c)), *within, self.sha, "--", path)
-            if words not in self._blamed:
-                out = _git_out(self.repo, "blame", "--porcelain", *words, timeout=15 * len(within))  # 30 s a block, which is two words
-                self._blamed[words] = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)", out, re.MULTILINE)]
-            return self._blamed[words]
+            if path not in self._lines:
+                self._lines[path] = _line_count(read_blob(self.repo, self.sha, path) or b"")
+            last = self._lines[path]
+            before = ("blame", "--porcelain", *(arg for c in sorted(ignored)[:_MAX_IGNORED] for arg in ("--ignore-rev", c)))
+            after = (self.sha, "--", path)
+            ranges = (("-L", f"{a},{b}") for a, b in blocks if a <= last)
+            owners: list[tuple[str, int]] = []
+            for batch in _history_batches(before + after, ranges):
+                words = (*before, *batch, *after)
+                if words not in self._blamed:
+                    # Keep the single-range deadline and cap it at the review git runner's 120 s default.
+                    out = _git_out(self.repo, *words, timeout=min(120, 15 * len(batch)))
+                    self._blamed[words] = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)", out, re.MULTILINE)]
+                owners.extend(self._blamed[words])
+            return owners
 
     @property
     def listed(self) -> frozenset[str]:
@@ -408,31 +448,64 @@ def why_of_lines(ancestry: Ancestry, path: str, lines: list[int], look_past_form
     message is read with the why layer's readers (:mod:`code_intel.advanced.why`), the ones ``code-intel why``
     uses: issue references, the sentences that state a reason, and whether the commit only reformats. (*path*, line) of
     those older than a shallow clone's history, which have no known commit, go into *unknown*."""
-    if not lines:
-        return []
+    return next(why_of_ranges(ancestry, [(path, lines)], look_past_formatting, unknown))
+
+
+def why_of_ranges(
+    ancestry: Ancestry,
+    requests: list[tuple[str, list[int]]],
+    look_past_formatting: bool = True,
+    unknown: set[tuple[str, int]] | None = None,
+) -> Iterator[list[Reason]]:
+    """Group each file's blame, while handing each caller its own answer in the original order."""
+    grouped: dict[str, list[tuple[int, list[int]]]] = defaultdict(list)
+    for i, (path, lines) in enumerate(requests):
+        if lines:
+            grouped[path].append((i, lines))
+    decided: dict[int, _LineOwners] = {}
+    for i, (path, lines) in enumerate(requests):
+        if not lines:
+            yield []
+            continue
+        if pending := grouped.pop(path, None):
+            blamed = _blame_file(ancestry, path, [ls for _, ls in pending], look_past_formatting)
+            decided.update((key, owned) for (key, _), owned in zip(pending, blamed, strict=True))
+        owned = decided.pop(i)
+        if unknown is not None:
+            unknown.update((path, line) for line in owned.unknown)
+        yield _commit_reasons(ancestry, owned)
+
+
+def _commit_reasons(ancestry: Ancestry, blame: _LineOwners) -> list[Reason]:
     # The why layer's own readers: ticket styles beyond "#N" (gh-N, "Fixed #N --", issue URLs), the sentences that
     # state a reason, and the commits that only reformat. Imported here, so a review that never reaches this check
     # does not load it.
     from code_intel.advanced.why import is_mechanical, parse_refs, reasons
 
-    blame = _LineOwners(ancestry, path, is_mechanical)
     out = []
-    owners = blame.of(lines, look_past_formatting)
-    said = ancestry.commits(owners)
-    for c, lns in owners.items():
+    said = ancestry.commits(blame.owners)
+    for c, lns in blame.owners.items():
         if c not in said:
             continue  # git could not show the commit: there is no message to read a reason from
         subject, body, seconds, day = said[c]
         text = subject + "\n" + body
         refs = set(_REF.findall(text)) | {m.group(1) for r in parse_refs(text) if (m := re.search(r"(\d+)$", r))}
-        out.append(Reason(c, subject, sorted(refs), sorted(lns), stated=reasons(subject, body),
-                          mechanical=is_mechanical(subject), past=sorted(blame.past.get(c, ())), time=seconds, day=day))
-    if unknown is not None:
-        unknown |= {(path, line) for line in blame.unknown}
+        out.append(
+            Reason(
+                c,
+                subject,
+                sorted(refs),
+                sorted(lns),
+                stated=reasons(subject, body),
+                mechanical=is_mechanical(subject),
+                past=sorted(blame.past.get(c, ())),
+                time=seconds,
+                day=day,
+            )
+        )
     return out
 
 
-_MAX_BLOCKS = 20  # contiguous blocks of lines per question
 _MAX_REBLAME = 3  # formatting passes to look past (black, then ruff, then a typo sweep is already a deep case)
 _MAX_IGNORED = 50  # --ignore-rev arguments per blame call
 
@@ -446,53 +519,78 @@ class _LineOwners:
     commit that only reformats, and :attr:`past` records the ones it looked past: plain ``git blame`` names them,
     and the finding must say why it names another commit."""
 
-    ancestry: Ancestry
-    path: str
-    is_mechanical: Callable[[str], bool]
+    ignored: set[str]
+    owners: dict[str, set[int]] = field(default_factory=dict)
     past: dict[str, set[str]] = field(default_factory=dict)  # commit -> the formatting commits looked past
     unknown: set[int] = field(default_factory=set)  # lines older than a shallow clone's history
 
-    def of(self, lines: list[int], look_past_formatting: bool = True) -> dict[str, set[int]]:
-        """{commit: the given lines it wrote}."""
-        if not look_past_formatting:
-            return self._blame(lines, set())
-        ignored = set(self.ancestry.listed)  # what is added below is looked past for these lines alone
-        owners = self._blame(lines, ignored)
-        for _ in range(_MAX_REBLAME):
-            fmt = {c for c, said in self.ancestry.commits(owners.keys() - ignored).items() if self.is_mechanical(said.subject)}
-            ignored |= fmt
-            if not fmt or not self._look_past(owners, fmt, ignored):
-                break
-        return owners
-
-    def _look_past(self, owners: dict[str, set[int]], fmt: set[str], ignored: set[str]) -> bool:
-        """Blame the lines of the formatting commits *fmt* again, skipping *ignored*; False when that blame fails."""
-        lines = {ln for c in fmt for ln in owners[c]}
-        again = self._blame(sorted(lines), ignored)
+    def look_past(self, fmt: set[str], lines: set[int], found: dict[int, str], cut: Collection[str]) -> bool:
+        """Apply a batched reblame to this scope, preserving its own formatting provenance."""
+        again = self.read(lines, found, cut)
         older = lines & self.unknown  # behind the formatting commit is where a shallow clone was cut
         if not again and not older:
             return False  # keep the formatting commits as owners
         through = fmt.union(*(self.past.get(c, ()) for c in fmt))  # black, then ruff: both were looked past
         reached = older.union(*again.values())
-        for c in fmt:  # a line the second blame did not reach (a failed block, past the block cap) keeps its owner
-            owners[c] -= reached
-            if not owners[c]:
-                del owners[c]
+        for c in fmt:  # A line the second blame did not reach keeps its owner.
+            self.owners[c] -= reached
+            if not self.owners[c]:
+                del self.owners[c]
         for c, lns in again.items():
-            owners.setdefault(c, set()).update(lns)
+            self.owners.setdefault(c, set()).update(lns)
             if c not in fmt:
                 self.past.setdefault(c, set()).update(through)
         return True
 
-    def _blame(self, lines: list[int], ignored: set[str]) -> dict[str, set[int]]:
-        """{commit: lines it wrote}, skipping the *ignored* commits."""
+    def read(self, lines: Iterable[int], found: dict[int, str], cut: Collection[str]) -> dict[str, set[int]]:
+        """Give this scope only the lines it asked for, in the order of the file."""
         owners: dict[str, set[int]] = {}
-        for commit, line in self.ancestry.blame(self.path, _blocks(lines)[:_MAX_BLOCKS], ignored):
-            if commit in self.ancestry.cut:
+        for line in sorted(lines):
+            if (commit := found.get(line)) is None:
+                continue
+            if commit in cut:
                 self.unknown.add(line)
             else:
                 owners.setdefault(commit, set()).add(line)
         return owners
+
+
+def _blame_file(ancestry: Ancestry, path: str, requests: list[list[int]], look_past: bool) -> list[_LineOwners]:
+    from code_intel.advanced.why import is_mechanical  # Only history checks load the why layer.
+
+    listed = ancestry.listed if look_past else frozenset()
+    first = _blame_lines(ancestry, path, (ln for wanted in requests for ln in wanted), listed)
+    cut = ancestry.cut if first else frozenset()
+    groups = [_LineOwners(set(listed)) for _ in requests]
+    for owners, lines in zip(groups, requests, strict=True):
+        owners.owners = owners.read(lines, first, cut)
+    if not look_past:
+        return groups
+
+    active = groups
+    for _ in range(_MAX_REBLAME):
+        formatting = {
+            c
+            for c, said in ancestry.commits({sha for group in active for sha in group.owners.keys() - group.ignored}).items()
+            if is_mechanical(said.subject)
+        }
+        again: dict[frozenset[str], list[tuple[_LineOwners, set[str], set[int]]]] = defaultdict(list)
+        for group in active:
+            if fmt := (group.owners.keys() & formatting) - group.ignored:
+                group.ignored.update(fmt)
+                lines = {ln for c in fmt for ln in group.owners[c]}
+                again[frozenset(group.ignored)].append((group, fmt, lines))
+        active = []
+        for ignored, batch in again.items():
+            found = _blame_lines(ancestry, path, (ln for _, _, lines in batch for ln in lines), ignored)
+            active.extend(owners for owners, fmt, lines in batch if owners.look_past(fmt, lines, found, cut))
+        if not active:
+            break
+    return groups
+
+
+def _blame_lines(ancestry: Ancestry, path: str, lines: Iterable[int], ignored: Collection[str]) -> dict[int, str]:
+    return {line: sha for sha, line in ancestry.blame(path, _blocks(lines), ignored)}
 
 
 def _line_count(data: bytes) -> int:
@@ -500,7 +598,7 @@ def _line_count(data: bytes) -> int:
     return data.count(b"\n") + (data[-1:] not in (b"", b"\n"))
 
 
-def _blocks(lines: list[int]) -> list[tuple[int, int]]:
+def _blocks(lines: Iterable[int]) -> list[tuple[int, int]]:
     """Contiguous runs of *lines*, as (first, last)."""
     blocks: list[tuple[int, int]] = []
     for ln in sorted(set(lines)):
@@ -517,8 +615,7 @@ def _blocks(lines: list[int]) -> list[tuple[int, int]]:
 def _quote(c: Claim) -> Evidence:
     # The sentence goes in the note, not the snippet: every renderer shows the note (the GitHub review comment shows
     # only the note), and a description finding without its sentence does not say why it fired.
-    return Evidence("(description)", None, f"the description says: \u201c{c.sentence[:200]}\u201d", "", "RIGHT",
-                    "description", True)
+    return Evidence("(description)", None, f"the description says: \u201c{c.sentence[:200]}\u201d", "", "RIGHT", "description", True)
 
 
 def _covered(d: Description, ctx, sid: str) -> bool:
@@ -749,8 +846,10 @@ def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
     out: list[Finding] = []
     # a fix that undoes-recent-fix already reports is one comment, not two
     seen: set[str] = {f.facts["commit"] for f in report.findings if f.rule == "undoes-recent-fix"}
-    for sid, node, lines in _removed_lines(report):
-        for r in why_of_lines(report.context.ancestry(repo), node.file_path, lines):
+    removed = list(_removed_lines(report))
+    reasons = why_of_ranges(report.context.ancestry(repo), [(node.file_path, lines) for _, node, lines in removed])
+    for (sid, node, _), owners in zip(removed, reasons, strict=True):
+        for r in owners:
             if r.sha in seen or not r.gives_a_reason:
                 continue  # a reformat says nothing about why; a commit with no reason has none to defend
             seen.add(r.sha)

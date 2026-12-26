@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import FUNCTIONS, Import, Module, Place, params, qualified
+from code_intel.review.py_names import FUNCTIONS, Import, Module, Place, own_nodes, params, qualified
 
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _NO_FUNCTIONS = (ast.Constant, ast.JoinedStr, ast.List, ast.Dict, ast.Set, ast.Tuple, *_COMPREHENSIONS)
@@ -37,6 +37,48 @@ def lines_bound_again(module: Module, around: str, name: str, no_function: Calla
             lines |= {line for statement in ways.binding(name, at) for line in _lines(statement)}
     texts = (n for n, _ in module.nodes if isinstance(n, ast.Constant) and isinstance(n.value, str) and name in n.value)
     return lines - {line for text in texts for line in _lines(text)}  # a text can name it, too
+
+
+_CONDITIONS = (ast.If, ast.While, ast.IfExp, ast.Assert, ast.BoolOp, ast.Match, ast.Try, ast.TryStar)
+_ENDS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+
+def can_be_none(function: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> bool:
+    """Whether the *name* is a parameter that has nothing where nobody gives it: with ``None`` for its default, or without one."""
+    given = _defaults(function.args).get(name)
+    plain = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+    return any(p.arg == name for p in plain) and (given is None or (isinstance(given, ast.Constant) and given.value is None))
+
+
+def given_for_none(scope: ast.AST, statement: ast.Assign | ast.AnnAssign, name: str) -> ast.expr | None:
+    """What a statement gives the *name* where it has nothing: of ``name = name or value``, and of ``if name is None: name = value`` with nothing else in it. In
+    no other form, and not where the statement hangs on something more."""
+    around = [
+        n for n in own_nodes(scope) if isinstance(n, (*_CONDITIONS, ast.For, ast.AsyncFor)) and any(one is statement for one in ast.walk(n))
+    ]
+    match around, statement.value:
+        case [], ast.BoolOp(op=ast.Or(), values=[ast.Name(id=asked), value]) if asked == name:
+            return value
+        case (
+            [
+                ast.If(
+                    test=ast.Compare(left=ast.Name(id=asked), ops=[ast.Is()], comparators=[ast.Constant(value=None)]), body=[_], orelse=[]
+                )
+            ],
+            value,
+        ) if asked == name:
+            return value
+    return None
+
+
+def comes_straight(given: ast.stmt, use: ast.AST, scope: ast.AST) -> bool:
+    """Whether the *use* stands behind the statement *given*, and no other condition and no early end above it or around it: one can know what was given, also by a
+    function that it calls."""
+    nodes, place = list(own_nodes(scope)), (getattr(use, "lineno", 0), getattr(use, "col_offset", 0))
+    own = {id(n) for n in ast.walk(given)} | {id(n) for n in nodes if isinstance(n, ast.If) and any(one is given for one in n.body)}
+    asked = any(isinstance(n, _CONDITIONS) and id(n) not in own and (n.lineno, n.col_offset) <= place for n in nodes)
+    ended = any(isinstance(n, _ENDS) and _end(n) <= place for n in nodes)
+    return _end(given) <= place and not asked and not ended
 
 
 @dataclass

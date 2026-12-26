@@ -162,7 +162,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--description", default=None, metavar="FILE", type=click.Path(exists=True, dir_okay=False, allow_dash=True),
               help="The pull request's title and text ('-' reads stdin): an issue that it names and accepts is left out, and "
                    "listed as such. A review with the graph also checks the text against the change. Without it a review by a model "
-                   "that takes in the commits of your open pull request reads its text: from the GitHub run, or through gh")
+                   "that takes in the commits of your open pull request reads its text: from the GitHub run, or through gh. The review "
+                   "by codex with the graph reads the text with the change, as a reviewer does, and tells how many it left out")
 @click.option("--no-description", is_flag=True, default=False, help="Do not look for a pull request to read its text")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
               help="Also note what the repository's own contributor rules (AGENTS.md, CONTRIBUTING, the PR template...; "
@@ -244,6 +245,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         checking,
         first_choice,
         gets_it,
+        graph_model,
         login_out,
         ready,
         who_reads,
@@ -263,6 +265,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         backend = first_choice(codex_first)
         if checker == "claude" and backend != "codex" and login_out():  # Claude was to check codex; now it reviews, and checks as it can
             checker = None
+    named = review_model
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     one_call = backend == "codex" and not units and not verify_path  # one model, asked once; both options still add to it
     draws, unnamed = (1 if one_call else 2) if draws is None else draws, checker is None
@@ -296,8 +299,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
             click.echo(f"Error: {exc}{also}", err=True)
             sys.exit(2)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
-    # codex opens the files of the head itself and finds as much without code-intel's facts in its question, for less. Asked
-    # with nothing else, it gets the question alone, and all it says is shown. Every other option works on the graph as before.
+    # Codex asked with nothing else reads the pull request alone and then, with the code graph, what lies around it (code_intel.review.around), and all it
+    # says is shown; where there is no graph, it is asked one question about the pull request. Every other option works on the graph as before.
     alone = backend == "codex" and nothing_more
     if quick and not alone:
         raise click.BadParameter("is a review by Codex alone: no other model, and no option that needs the graph or a second answer",
@@ -331,13 +334,20 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
     report = _review(repo_path, range_spec, target=target, pushed=pushed, cache=cache, graphs=graphs, log=log, note=note)
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
+    with_graph = False  # then nobody is asked what the author's text accepts: it takes nothing out of the answer
+    if alone and not quick:
+        from code_intel.review.around import Around
+
+        with_graph = Around.sees(report) and not os.environ.get(EXEC_ENV)  # the reader with the graph runs no command
+    by_graph = (named or graph_model()) if with_graph else ""
     if not (no_model or dump_units or verify_path):
         if not report.files:  # a clean working tree: no model is asked about nothing
             from code_intel.review.issues import answer
 
             _emit(report, answer(report), fmt, out_path, {})
             return
-        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else "", codex_first=codex_first), err=True)
+        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else "", codex_first=codex_first,
+                                          with_graph=by_graph), err=True)
     elif llm and not (dump_units or verify_path):
         click.echo("Note: " + gets_it("api", llm_model), err=True)
     report.findings = [f for f in report.findings if f.rule not in rules_off]
@@ -355,12 +365,18 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     given = click.open_file(description).read() if description else ""
     theirs = pushed.pr if pushed and pushed.pr.text and not (description or no_description) else None
     said, source = (theirs.text, f"pull request #{number}") if theirs else (given, description)
-    asked: Callable[[], PullRequest | None] | None = (lambda: theirs) if theirs else None
-    if not (no_model or description or no_description or pushed) and _begins_before(repo_path, report):
+
+    def of_the_branch() -> Callable[[], PullRequest | None] | None:
+        """The open pull request of the branch, looked up beside the search, where nobody gave a text."""
+        if no_model or description or no_description or pushed or not _begins_before(repo_path, report):
+            return None
         from code_intel.intent.pull_requests import OpenPullRequest
 
-        asked = OpenPullRequest(repo_path)  # it is asked beside the search
-        click.get_current_context().call_on_close(asked.end)  # also where the review ends early
+        found = OpenPullRequest(repo_path)
+        click.get_current_context().call_on_close(found.end)  # also where the review ends early
+        return found
+
+    asked = (lambda: theirs) if theirs else of_the_branch()
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
@@ -396,20 +412,44 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         units_ran = meanwhile(functools.partial(_unit_drafts, repo_path, report, backend, model=review_model, draws=draws, log=log,
                                                 graph=True, packages=packages if package_contracts else None, peers=peers,
                                                 alone=False))
-    try:
-        answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
-                         max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
-                         checks=routed.checks if routed else "",
-                         template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
-                         description=said, extra=units_ran, alone=asking)
-    except (Exception, SystemExit):
-        if units_ran is not None:  # the unit calls end with the review, never after it
-            with contextlib.suppress(Exception, SystemExit):
-                units_ran()
-        raise
+    says, words = said, None
+    if with_graph and not said and asked is not None:
+        words = _of_whom(repo_path, report, asked)  # this review reads it with the change, so it has to be there when the first question is asked
+
+        def found_already() -> PullRequest | None:
+            return words
+
+        asked = found_already
+        if words is not None:
+            says = words.text
+            note(f"{by_graph} reads the text of #{words.number}, too, and what it says is meant is not told; --no-description leaves the text alone")
+    answer, without = _with_the_graph(repo_path, report, by_graph, says, max_issues, cache, fmt, out_path, started, note) if with_graph else (None, "")
+    if answer is not None:
+        review_model = by_graph
+        whose = words if words is not None or theirs is None else _of_whom(repo_path, report, lambda: theirs)
+        answer.pull_request = whose.number if whose is not None and (answer.issues or answer.meant) else 0
+        if description:  # who sets the gate gave this text; what the change says itself comes from whoever stands before it
+            answer.meant = [(issue, at) for issue, at in answer.meant if at != "description"]
+    else:
+        if with_graph:  # nobody could be asked with it: from here on this is the review without a graph
+            with_graph = False
+        try:
+            answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
+                             max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
+                             checks=routed.checks if routed else "",
+                             template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
+                             description=said, extra=units_ran, alone=asking)
+        except (Exception, SystemExit):
+            if without:  # no answer will say it
+                note(without)
+            if units_ran is not None:  # the unit calls end with the review, never after it
+                with contextlib.suppress(Exception, SystemExit):
+                    units_ran()
+            raise
+        answer.notes += [without] if without else []
     if units_ran is not None:
         _record_units(report, units_ran())
-    if not no_model:
+    if not (no_model or with_graph):
         _leave_out(repo_path, report, answer, given, asked, backend, review_model)
     if asking:
         from code_intel.review.after import one_list
@@ -422,6 +462,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         if not no_model and answer.checked_by:
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
     _describe(repo_path, report, said, source)
+    if report.repeated_code:
+        answer.repeated_code = report.repeated_code
     answer.worst_first()
     if flags_last:
         answer.flags_last()
@@ -434,6 +476,52 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         report = _filtered(report, answer, min_severity, max_findings)
         _emit(report, answer, fmt, out_path, sections)
     _exit_on(fail_on, report, answer)
+
+
+def _with_the_graph(repo: Path, report: Report, model: str, says: str, max_issues: int | None, cache: bool, fmt: str, out_path: Path | None, started: float,
+                    note: Callable[[str], None]) -> tuple[Answer | None, str]:
+    """The answer of a review that reads the pull request alone and then, with the code graph, what lies around it; or None and a line that says why
+    nobody was asked. A model that was asked about the pull request and gives no answer ends the review, as without the graph: the change is not sent a
+    second time. What the graph is certain of is shown."""
+    from code_intel.review.around import Around, Unanswered, Unasked, not_checked, one_list
+    from code_intel.review.issues import as_said
+    from code_intel.review.severity import worst_first
+    from code_intel.review.snapshot import review_cache
+
+    try:
+        around = Around.of(repo, report, model, review_cache(repo) if cache else None, says)
+        click.get_current_context().call_on_close(around.end)
+        around.until_it_asks()
+    except (OSError, Unasked) as exc:
+        return None, not_checked(exc)
+    for line in around.told():
+        note(line)
+    try:
+        found = around.found(_calls(report), lambda: note(f"building the code graph of both sides{', kept for the next time' if cache else ''}"))
+    except Unanswered as exc:
+        report.problems.append(f"the model gave no answer ({exc}), so nobody has read this change")
+        answer = as_said(report, [], "")
+        answer.notes += exc.noticed
+        _took(report, started)
+        _emit(report, answer, fmt, out_path, {})
+        click.echo(f"Error: the model review failed ({exc}); --no-model runs code-intel's checks alone", err=True)
+        sys.exit(2)
+    report.stats["with_graph"] = around.stats
+    report.problems += found.first + found.problems
+    answer = as_said(report, [], f"{model} via codex + code-intel")
+    answer.read = answer.read if _calls(report) else "none"
+    shown = sorted(worst_first(found.issues), key=lambda issue: issue.older)[:max_issues]  # what the change brings goes first
+    answer.issues = one_list(found.certain, [issue for issue in shown if not issue.older])
+    answer.pre_existing, answer.among_issues = [issue for issue in shown if issue.older], True
+    answer.too_large = found.first
+    answer.repeated_code, answer.meant = list(found.repeated_code), list(found.meant)
+    answer.claims, answer.notes = len(found.issues), answer.notes + found.notes + found.short
+    inside = {"", *(path for f in report.files for path in (f["path"], f["old_path"]))}  # "": the model named no file
+    if all(issue.path in inside and not issue.also for issue in (*found.certain, *found.issues)):  # "also" has the places around the change
+        answer.notes.append(found.around)
+    if more := len(found.issues) - len(shown):
+        answer.notes.append(f"--max-issues {max_issues}: {more} more of the model's {'is' if more == 1 else 'are'} not shown")
+    return answer, ""
 
 
 def _emit_with_fixes(repo: Path, report: Report, answer: Answer, model: str, filtered: Callable[[Report, Answer], Report], fmt: str,
@@ -502,7 +590,7 @@ def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Cal
     try:
         ends = {"base": pushed.base, "head": pushed.head, "compared": pushed.called} if pushed else {}
         return review(repo, spec, **ends, target=target, cache_dir=review_cache(repo) if cache else None, log=log,
-                      graphs=graphs, note=note)
+                      graphs=graphs, suggest_repeats=graphs, note=note)
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
@@ -570,15 +658,23 @@ def _begins_before(repo: Path, report: Report) -> bool:
     return report.head_sha != WORKTREE or report.base_sha != resolve_ref(repo, "HEAD")
 
 
+def _of_whom(repo: Path, report: Report, asked: Callable[[], PullRequest | None]) -> PullRequest | None:
+    """The pull request that *asked* finds, if it is the one under review."""
+    from code_intel.review.accepted import is_under_review
+
+    found = asked()
+    return found if found is not None and is_under_review(repo, report.base_sha, report.head_sha, found.headRefOid) else None
+
+
 def _leave_out(repo: Path, report: Report, answer: Answer, said: str, asked: Callable[[], PullRequest | None] | None, backend: str,
                model: str) -> None:
     """What the author names and accepts leaves the issues, before they are checked: the model that reviewed is asked
     (:mod:`code_intel.review.accepted`). Their words are *said*, or in the pull request that *asked* finds, if it is the one under review."""
-    from code_intel.review.accepted import is_under_review, leave_out
+    from code_intel.review.accepted import leave_out
     from code_intel.review.backend import codex_complete, pick
     from code_intel.review.price import counted
 
-    if asked is not None and answer.issues and (found := asked()) and is_under_review(repo, report.base_sha, report.head_sha, found.headRefOid):
+    if asked is not None and answer.issues and (found := _of_whom(repo, report, asked)) is not None:
         said, answer.pull_request = found.text, found.number
         click.echo(f"Note: {model} reads the text of #{found.number}, too, and an issue that its author names and accepts is left out; "
                    "--no-description leaves the text alone", err=True)
@@ -863,10 +959,12 @@ def _checkers(name: str, model: str, backend: str) -> Any:
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
     """Exit 1 when an issue as severe (high / medium / low) or as well proven (blocker / major / minor) as *fail_on*, or a graph
     finding (error / warning), remains; 2 when a part of the change was not read, whatever was found in the others. One that nobody
-    graded can be as severe as any, so it counts; one that is older than the change does not."""
+    graded can be as severe as any, so it counts; one that is older than the change does not. A change that is too large for one review
+    was reviewed, and says so: that alone is 2 only for who asks with *fail_on*, for a gate does not open for what nobody read."""
     from code_intel.review.issues import PROOFS
 
-    _exit_if_incomplete(report)
+    if any(problem not in answer.too_large for problem in report.problems):
+        _exit_if_incomplete(report)
     if fail_on in HOW_BAD or fail_on in PROOFS:
 
         def counts(i: Issue) -> bool:
@@ -883,11 +981,19 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
             places = ", ".join(f"{i.path}:{i.line}" for i in shut)
             click.echo(f"--fail-on {fail_on}: {places} is left out, since #{answer.pull_request} accepts it, and still counts here. Give the "
                        "text with --description FILE, and it does not", err=True)
-        hit = hit or bool(shut)
+        meant = [(i, at) for i, at in answer.meant if counts(i)]
+        if meant and not hit:
+            places = ", ".join(f"{i.path}:{i.line} (by {at if at != 'description' else 'its description'})" for i, at in meant)
+            click.echo(f"--fail-on {fail_on}: {places} is left out, since the change itself says that it is meant, and still counts here", err=True)
+        hit = hit or bool(shut) or bool(meant)
     else:
         hit = fail_on != "never" and any(SEVERITIES.index(f.severity) <= SEVERITIES.index(fail_on) for f in report.findings)
     if hit:
         sys.exit(1)
+    if answer.too_large and fail_on != "never":
+        click.echo(f"Error: --fail-on {fail_on} does not pass a change of which a part was not read: split it, or let one review read more, with "
+                   "`[review] most_lines` in .code-intel.toml", err=True)
+        sys.exit(2)
 
 
 def _reach_peers(

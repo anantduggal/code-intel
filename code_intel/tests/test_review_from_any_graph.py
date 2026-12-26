@@ -125,6 +125,35 @@ def test_what_somebody_saves_while_the_open_files_are_taken_is_in_the_graph(shop
         assert "cart.py:one:Function" in {node.id for node in builder.at(WORKTREE, seed=before).graph.iter_nodes()}
 
 
+def test_what_somebody_takes_back_after_the_open_files_are_kept_is_in_the_graph(shop) -> None:
+    """The text that is reviewed has the edit, and the graph said that there is no such function."""
+    shop.write(EDITS[0][0], FILES[EDITS[0][0]] + EDITS[0][1])
+    shop.write("notes.py", "from price import price\n\n\ndef note():\n    return price(0)\n")
+    with SnapshotBuilder(shop.path) as builder:
+        builder.keep_open_files()
+        shop.write(EDITS[0][0], FILES[EDITS[0][0]])
+        (shop.path / "notes.py").unlink()
+        after = builder.at(WORKTREE, seed=builder.at("HEAD"))
+        assert {"cart.py:one:Function", "notes.py:note:Function"} <= {node.id for node in after.graph.iter_nodes()}
+        assert "def one" in "\n".join(after.lines(EDITS[0][0]))
+
+
+def test_a_copy_of_the_open_files_differs_in_what_was_edited_alone(shop, tmp_path: Path) -> None:
+    """Not in every file: it is a copy of its own, without the right to be run."""
+    shop.write("run.py", "from price import price\n\nprint(price(1))\n")
+    (shop.path / "run.py").chmod(0o755)
+    shop.commit("one that can be run")
+    shop.write(EDITS[0][0], FILES[EDITS[0][0]] + EDITS[0][1])
+    shop.write("notes.py", "NOTES = 1\n")
+    index = (shop.path / ".git/index").read_bytes()
+    there = snapshot.lay_out(shop.path, tmp_path / "copy")
+    shop.write(EDITS[0][0], FILES[EDITS[0][0]])
+    shop.write(EDITS[1][0], FILES[EDITS[1][0]] + EDITS[1][1])
+    assert snapshot.differing(shop.path, "HEAD", WORKTREE, there) == {"cart.py", "notes.py"}
+    assert snapshot.differing(shop.path, "HEAD", WORKTREE) == {"web/cart.ts", "notes.py"}
+    assert (shop.path / ".git/index").read_bytes() == index
+
+
 def test_a_graph_of_other_settings_is_not_taken(shop) -> None:
     _build(shop, "--exclude", "shop/")
     assert len(_whole_builds(_first_review(shop, "HEAD", "HEAD"))) == 1

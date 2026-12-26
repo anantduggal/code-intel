@@ -1,0 +1,2 @@
+In Go, a type that is given to a generic one is held against what its constraint asks with the other types that are given beside it: in `[T any, M Maker[T]]` a maker
+of this T, and not of any.

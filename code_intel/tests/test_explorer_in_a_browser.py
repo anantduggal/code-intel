@@ -386,10 +386,15 @@ def long_names(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def test_a_browser_that_nobody_can_talk_to_is_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def refused(*_: object, **__: object) -> None:
+    def refused(*_: object, **__: object) -> None:  # the address that the stand-in names may be somebody else's: nothing is sent there
         raise ConnectionRefusedError
 
     monkeypatch.setattr(browser, "connect", refused)
+    # No Chrome: it can be asked to close only over the connection, and ended from outside it leaves a copy of its whole app on a Mac
+    deaf = tmp_path / "chrome"
+    deaf.write_text("#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:1/' >&2\nexec sleep 60\n")
+    deaf.chmod(0o755)
+    monkeypatch.setattr(browser, "PROGRAM", str(deaf))
     one = Browser(tmp_path / "profile")
     with pytest.raises(ConnectionRefusedError), one:
         pass

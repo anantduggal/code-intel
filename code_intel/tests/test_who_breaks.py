@@ -1301,6 +1301,39 @@ def test_go_names_the_place_that_hands_over_a_type_without_the_new_method(tmp_pa
     assert told == {"bad": lacks, "gives": lacks, "both": lacks} and _red(report) == ["3 callers outside the diff that will break"]
 
 
+TWO = "package demo\n\ntype Left interface { Load() int }\n\ntype Good struct{}\n\nfunc (Good) Load() int { return 0 }\n"
+OTHER = "package demo\n\ntype Right interface { Load() string }\n\ntype Weak struct{}\nWHAT IT HAS\nfunc produce() (Good, Weak) { return Good{}, Weak{} }\n"
+READS = '\nfunc (Weak) Load() string { return "" }\n'
+LACKS = ("will_break", "`Load`: `Weak` is handed over here, and has no such method as is asked for now")
+
+
+@pytest.mark.parametrize(
+    ("other", "path", "edit", "told"),
+    [
+        (
+            "",
+            "left.go",
+            ("Load() int", "Load(n int) int"),
+            None,
+        ),  # it never had the method that the second result asks for: that is of no change here
+        (READS, "left.go", ("Load() int", "Load(n int) int"), None),
+        (READS, "other.go", ("(Weak) Load() string", "(Weak) Load(n int) string"), LACKS),
+    ],
+    ids=["an old fault beside it", "all fits", "the second one breaks"],
+)
+def test_go_tells_two_results_that_are_handed_over_at_one_place_apart(
+    tmp_path: Path, other: str, path: str, edit: tuple[str, str], told
+) -> None:
+    use = "package demo\n\nfunc consume() (Left, Right) {\n\treturn produce()\n}\n"
+    files = {**GO_MOD, "left.go": TWO, "other.go": OTHER.replace("WHAT IT HAS", other), "use.go": use}
+    root = tmp_path / "repo"
+    write_repo(root, files)
+    git(root, "commit", "-q", "-m", "base")
+    report = build_report(_built(tmp_path, {**files, path: files[path].replace(*edit)}), str(root), SPEC)
+    said = _users(report).get("consume", ("uses_it", ""))
+    assert said == told if told else said[0] != "will_break", said
+
+
 def test_go_knows_the_methods_of_what_the_standard_library_gives(tmp_path: Path) -> None:
     """An interface of one's own over a client grows by a method that the client has."""
     lib = "package box\n\ntype DB interface {\n\tPing() error\n}\n\nfunc New(db DB) error { return db.Ping() }\n"
