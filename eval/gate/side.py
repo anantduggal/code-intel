@@ -46,6 +46,8 @@ OVER = "over the graph of the present version"
 ONE = judge.ONE
 #: What both versions are asked about the symbols whose links differ between their graphs; the new side alone knows them, and asks both
 MOVED, SYMBOLS = "where the links moved", 20
+#: Nodes that nobody asks about, or that the graph has no record of
+NOT_ASKED = ("", "Folder", "ExternalModule")
 #: Its mode where the present version makes no graph that could be updated
 NONE = "the present version makes no graph"
 #: An update that crashes is caught, and a whole build made in its place, which ends well
@@ -74,7 +76,7 @@ def moved(was: dict[str, Any], now: dict[str, Any], many: int = SYMBOLS) -> list
     such lot the kinds of link and of symbol in turn, the most frequent first. Of all symbols a change touches a handful, and a draw from all of them
     met none: ``tests-for`` lost the tests of each function that a class holds in a field, and nobody was asked about one."""
     found: dict[str, dict[tuple[str, str, str], set[str]]] = {how: defaultdict(set) for how in ("gone", "less sure", "new", "another")}
-    a, b = was["links"], now["links"]
+    a, b, nodes = was["links"], now["links"], was["nodes"] | now["nodes"]
     for link in a.keys() | b.keys():
         before, after = ((side["links"].get(link), side.get("less_sure", {}).get(link)) for side in (was, now))
         if before == after:
@@ -82,7 +84,8 @@ def moved(was: dict[str, Any], now: dict[str, Any], many: int = SYMBOLS) -> list
         how = "gone" if link not in b else "new" if link not in a else "less sure" if b[link][0] < a[link][0] else "another"
         kind, user, target = link.split("\t")
         for end, symbol in (("user", user), ("target", target)):
-            found[how][kind, end, symbol.rpartition(":")[2]].add(symbol)
+            if (what := nodes.get(symbol, ("",))[0]) not in NOT_ASKED:
+                found[how][kind, end, what].add(symbol)
     lots = []
     for of in found.values():
         kinds = sorted(of.items(), key=lambda each: (-len(each[1]), each[0]))
@@ -90,12 +93,17 @@ def moved(was: dict[str, Any], now: dict[str, Any], many: int = SYMBOLS) -> list
     return _in_turn(lots)[:many]
 
 
-def questions(symbols: list[str]) -> list[list[str]]:
+def questions(symbols: list[str], nodes: dict[str, Any]) -> list[list[str]]:
     """What is asked about each: who uses it, its tests, and where something of its name is, and of the beginning of its name. A part of a name is looked
     for only where nothing has it as a whole: with one new constant ``AlertDialog`` nobody was led to ``AlertDialogContent`` any more."""
     out = []
     for each in symbols:
         out += [[command, each] for command in ("impact", "callers", "tests-for")]
+        kind = nodes[each][0]
+        if kind == "File" or not each.endswith(
+            f":{kind}"
+        ):  # neither a file nor an address, by which an endpoint ends, is a name to look for
+            continue
         name = judge.name_of(each)
         begins = re.sub(r"(?:_+[^_]+|(?<=[a-z0-9])[A-Z]+[^A-Z_]*)$", "", name)
         out += [["where", word] for word in (name, begins) if len(word) > 2]
@@ -222,6 +230,8 @@ class Side:
         elif found := COMPLAINT.findall(text):
             said["complaints"] = sorted({re.sub(r"\d+|/\S+", "..", each)[:200] for each in found})
         self.ran[name] = said
+        if tree != self.tree:
+            said["by"] = judge.PRESENT
         end = f"no end in {limit:.0f} s" if code is None else end
         self.say(f"{end:9} {name}: {said['wall']} s of the clock, {said['cpu']} of the processor, {said['mib']} MiB")
         return printed if end == "ok" else None
@@ -284,7 +294,7 @@ class Side:
         )  # neither is a build of this side, see spread.py
         said = None
         if self.build(build, self.repo, MOVED, tree=self.after) is not None:
-            (these := self.work / "questions").write_text(json.dumps(questions(symbols)))
+            (these := self.work / "questions").write_text(json.dumps(questions(symbols, self.present["nodes"] | out["graph"]["nodes"])))
             said = self.read(ask, self.repo, MOVED, "these", str(these), tree=self.after)
         if said is None:  # that is told on its own side, or it is a question that the present version cannot be asked
             for name in (build, ask):

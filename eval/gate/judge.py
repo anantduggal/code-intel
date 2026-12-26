@@ -57,6 +57,8 @@ NO_CHECKS = "no checks"
 #: What stands in the place of an answer
 NO_ANSWER = ("crash", "none")
 THE_SAME = "answers that are the same"
+#: Who made a step of the new side, where it was not the new version
+PRESENT = "the present version"
 #: The step of :mod:`ask`, a program of the gate itself
 QUESTIONS = "impact and callers"
 #: What was not compared, as neither version could do it: a fault of the present one, or a thing that the gate does not test
@@ -215,8 +217,13 @@ def _things(answer: dict[str, Any]) -> int:
 
 def complaints(base: dict[str, Any], new: dict[str, Any]) -> Iterator[Fault]:
     """What a command that ended well said of an error on the way."""
+    of_the_present = {name: now.get("complaints", ()) for name, now in new["ran"].items() if now.get("by") == PRESENT}
     for name, now in new["ran"].items():
-        known = set(base["ran"].get(name, {}).get("complaints", ()))
+        if name in of_the_present:
+            continue
+        # What the new side alone was asked for: the present version did a like step there, and complained of the same
+        others = [] if name in base["ran"] else [each for said in of_the_present.values() for each in said]
+        known = {*base["ran"].get(name, {}).get("complaints", ()), *others}
         for each in now.get("complaints", ()):
             if each not in known and now["end"] == "ok":
                 yield Fault("complaint", name, each)
@@ -425,7 +432,7 @@ class Told:
             for each in found:
                 self.read(heading, each)
         elif isinstance(found, dict):
-            file = found.get("file_path") or found.get("path")
+            file = found.get("file_path") or found.get("path") or found.get("file")
             if file is None:
                 for word, each in found.items():
                     under = f"{heading}, {word}" if heading else word

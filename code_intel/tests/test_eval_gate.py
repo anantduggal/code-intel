@@ -18,6 +18,9 @@ from typing import Any
 import click
 import pytest
 
+from code_intel.advanced.resolve import NodeInfo
+from code_intel.advanced.tests_for import SelectedTest
+
 GATE = Path(__file__).resolve().parents[2] / "eval" / "gate"
 
 
@@ -760,58 +763,68 @@ def test_both_versions_are_asked_where_the_links_moved(tmp_path: Path, monkeypat
     """Python: 459 tests of a function that a class holds in a field became one. No link was lost that was not another one now, and a draw from all
     symbols of the project had asked for the tests of none of the four."""
     others = {f"CALLS\ta.py:f{n}:Function\ta.py:g{n}:Function": [1.0, [n], "a"] for n in range(500)}
-    holder, held, field = "f.py:DateTime:Class", "u.py:from_time:Function", "f.py:DateTime.FUNCS:Field"
-    was = {"links": others | {f"REFERENCES\t{holder}\t{held}": [1.0, [7], "a"]}, "nodes": {}, "nowhere": []}
-    now = {"links": others | {f"REFERENCES\t{field}\t{held}": [1.0, [7], "a"]}, "nodes": {}, "nowhere": []}
+    holder, held, field, page = "f.py:DateTime:Class", "u.py:from_time:Function", "f.py:DateTime.FUNCS:Field", "endpoint:GET:/users"
+    before = others | {f"REFERENCES\t{holder}\t{held}": [1.0, [7], "a"]}
+    after = others | {f"REFERENCES\t{field}\t{held}": [1.0, [7], "a"], f"HANDLES\t{page}\t{held}": [1.0, [7], "a"]}
+    ends = {end for link in before | after for end in link.split("\t")[1:]}
+    nodes = {each: ["Endpoint" if each == page else each.rpartition(":")[2], 1, 2, "a", None] for each in sorted(ends)}
+    was, now = ({"links": links, "nodes": nodes, "nowhere": []} for links in (before, after))
     present = tmp_path / "present"
-    test = {"id": "t.py:test_it:Function", "file_path": "t.py", "line": 3, "reason": "calls", "may": False}
 
-    def told(tests_now: list[dict[str, Any]], fails: str = "") -> tuple[dict[str, Any], list[str], set[tuple[str, str]]]:
+    def of(name: str, **how: Any) -> dict[str, Any]:
+        """A row of ``tests-for --json`` as the command itself makes it: its file stands under another word than in all other answers."""
+        node = NodeInfo(f"t.py:{name}:Function", name, "Function", "t.py", 3, 5, True)
+        return SelectedTest(node, 0.9, **{"reason": "calls", **how}).as_dict()
+
+    def told(
+        tests: list[dict[str, Any]],
+        tests_now: list[dict[str, Any]],
+        *,
+        fails: str = "",
+        says: tuple[str, ...] = (),
+        now: dict[str, Any] = now,
+    ) -> tuple[list[str], set[str], set[tuple[str, str]]]:
+        """The steps, the questions, and what speaks against the new version."""
         with tempfile.TemporaryDirectory(dir=tmp_path) as work:
             one = side.Side({"name": "shop", "language": "python"}, tmp_path, {"graph": was}, present, Path(work))
-            steps = []
 
             def run(name: str, *args: str, tree: Path | None = None) -> str | None:
-                steps.append(name)
                 one.ran[name] = {"end": "crash" if name == fails else "ok", "wall": 1.0, "cpu": 1.0, "mib": 9, "why": "it fails"}
-                if name == fails:
-                    return None
+                one.ran[name] |= {"by": judge.PRESENT} if tree == present else {}
+                one.ran[name] |= {"complaints": ["a.py could not be read"]} if name in says else {}
                 if args[0].endswith("ask.py"):
-                    tests = [test] if tree == present else tests_now
-                    Path(args[3]).write_text(
-                        json.dumps({" ".join(each): {"tests": tests} for each in json.loads(Path(args[5]).read_text())})
-                    )
-                return json.dumps({"mode": "full"})
+                    said = {"tests": tests if tree == present else tests_now}
+                    Path(args[3]).write_text(json.dumps({" ".join(each): said for each in json.loads(Path(args[5]).read_text())}))
+                return None if name == fails else json.dumps({"mode": "full"})
 
             monkeypatch.setattr(one, "run", run)
             out: dict[str, Any] = {"graph": now, "answers": {}, "texts": {}, "updates": {}}
             one.where_it_moved(out)
-            asked_well = {judge.QUESTIONS: {"end": "ok", "wall": 1.0, "cpu": 1.0, "mib": 9}}
-            base = {"ran": asked_well, "graph": was, "answers": {}, "updates": {}}
-            faults = judge.judged(base, out | {"ran": asked_well | one.ran})[0]
-            return (
-                out,
-                steps,
-                {(f.what, f.where) for f in faults if "tests-for" in f.where or (f.what == "ended" and side.MOVED in f.where)},
-            )
+        asked_well = {judge.QUESTIONS: {"end": "ok", "wall": 1.0, "cpu": 1.0, "mib": 9}}
+        faults = judge.judged({"ran": asked_well, "graph": was, "answers": {}, "updates": {}}, out | {"ran": asked_well | one.ran})[0]
+        found = {(f.what, f.where) for f in faults if "tests-for" in f.where or side.MOVED in f.where}
+        return list(one.ran), {*out.get("moved", {}).get("new", {})}, found
 
-    out, steps, faults = told([])
-    asked = out["moved"]["new"].keys()
-    assert {each.partition(" ")[2] for each in asked if each.startswith("tests-for")} == {
-        holder,
-        held,
-        field,
-    }  # and none of the thousand others
-    assert {"where DateTime", "where Date", "where from_time", "where from"} <= asked
-    assert ("answer", f"tests-for {held}: {test['id']}") in faults
-    assert told([test])[2] == set()
-    assert told([test | {"may": True}])[2] == {("said otherwise", f"tests-for {each}: {test['id']}") for each in (holder, held, field)}
+    test, other = of("test_it"), of("test_other")
+    moved = (holder, held, field, page)
+    steps, asked, found = told([test], [])
+    assert {each for each in asked if each.startswith("tests-for")} == {
+        f"tests-for {each}" for each in moved
+    }  # none of the thousand others
+    assert {each for each in asked if each.startswith("where")} == {
+        f"where {name}" for name in ("DateTime", "Date", "from_time", "from", "FUNCS")
+    }
+    assert found == {("answer", f"tests-for {each}: {what}") for each in moved for what in (test["id"], "t.py:3")}
+    for less in (of("test_it", may=True), of("test_it", reason="name")):
+        assert told([test, other], [other, less])[2] == {("said otherwise", f"tests-for {each}: {test['id']}") for each in moved}
+        assert told([less, other], [other, test])[2] == set()  # surer than before
+    build, ask, asks_itself = steps
     assert not any(spread.kind(step) for step in steps)  # the present version builds there, and that is no build of the new one
-    assert told([test], steps[2])[2] == {("ended", steps[2])}
-    for step in steps[:2]:  # what the present version cannot do is not held against the new one
-        assert told([test], step)[2] == set()
-    now = was
-    assert told([])[1] == []
+    assert told([test], [test], says=(build, ask, asks_itself))[2] == set()
+    assert told([test], [test], says=(asks_itself,))[2] == {("complaint", asks_itself)}
+    assert told([test], [], fails=asks_itself)[2] == {("ended", asks_itself)}
+    assert told([test], [], fails=build)[2] == told([test], [], fails=ask)[2] == set()  # that is held against nobody here
+    assert told([test], [], now=was) == ([], set(), set())
 
 
 def test_what_a_command_costs_is_told_in_whole_builds() -> None:
@@ -938,6 +951,8 @@ def test_a_command_is_measured_alone(tmp_path: Path, monkeypatch: pytest.MonkeyP
     said = one.run("a command", "-c", does)
     took = one.ran["a command"]
     assert (took["end"], said) == (ends, "said\n" if ends == "ok" else None) and took["mib"] < 100 and took["wall"] < 20
+    one.run("of the present version", "-c", "pass", tree=tmp_path / "present")
+    assert "by" not in took and one.ran["of the present version"]["by"] == judge.PRESENT
 
 
 @pytest.mark.parametrize("back", [0, 5], ids=["the pinned commit", "one before it"])
