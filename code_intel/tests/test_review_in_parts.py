@@ -122,7 +122,11 @@ def test_of_a_long_diff_each_part_has_that_of_its_own_files_and_the_names_of_the
     for text in asked.texts:
         assert "- uv.lock (no person wrote it)\n" in text and "+two" not in text
         assert "the riskiest first, each of them:" in text and "at most 8" not in text and text.count("fewer than 2") == 2
-        assert "report at most three, the worst, marked the same, and only serious ones: " in text and SMALL_OLD_ONES in text
+        assert (
+            "report only those that are high by the rule of severity below, at most three, the worst, marked the same: " in text
+            and SMALL_OLD_ONES in text
+        )
+        assert "where they did the same, the problem is an old one, and its sentence does not say that it happens now" in text
         yours = text.rpartition("\n## Your part\n")[2]
         assert "2 readers look at this change at the same time" in yours and ONE_POINT in yours
         assert "First answer one question" not in text and "Walk the changed functions of THESE files" in yours  # it has not the whole diff
