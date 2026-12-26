@@ -85,6 +85,15 @@ ALIASES = {
         "worker: &w {pool_size: 4}\nscheduler: *w",
         {("worker",), ("worker", "pool_size"), ("scheduler",), ("scheduler", "pool_size")},
     ),
+    "an alias of a text, as a name and as a value": (
+        "name: &pool pool_size\nworker: {*pool : 4, queue: *pool}",
+        {("name",), ("worker",), ("worker", "pool_size"), ("worker", "queue")},
+    ),
+    "an anchor given twice": ("a: &x {one: 1}\nb: &x {two: 2}", None),
+    "a mapping as a name, and an alias into it": (
+        "a: &a {? &in {deep: 1} : {no: 1}, b: 1}\nc: *a\nd: *in",
+        {("a",), ("a", "b"), ("c",), ("c", "b"), ("d",), ("d", "deep")},
+    ),
     "a list that holds itself": ("a: &a [*a, {b: 1}]", {("a",), ("a", "b")}),
     "a mapping that holds itself": ("a: &a {b: *a, c: 1}", {("a",), ("a", "b"), ("a", "c")}),
     "a key that holds itself": ("a: &a {? *a : 1, c: 1}", {("a",), ("a", "c")}),
@@ -96,6 +105,7 @@ ALIASES = {
         "\n".join(f"a{i}: &a{i} {{{', '.join(f'k{j}: *a{i - 1}' for j in range(10)) if i else 'b: 1'}}}" for i in range(11)),
         None,
     ),
+    "an alias without an anchor": ("worker: {queue: *nowhere}", None),
     "lists in lists, deeper than any settings": ("a: " + "[" * 100_000 + "]" * 100_000, None),
 }
 

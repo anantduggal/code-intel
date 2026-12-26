@@ -146,16 +146,19 @@ def _settings(lines: list[str], path: str) -> set[Chain] | None:
     return _in_blocks(lines) if path.endswith(_IN_BLOCKS) else _in_sections(lines, dotted=path.endswith((".toml", ".properties")))
 
 
+#: In place of a name that is itself a mapping or a list, ``? {a: 1} : 2``. What stands in it or below it is no setting, but an alias can lead there.
+_NO_NAME = "\0"
+
+
 @dataclass
 class _Open:
     """A mapping or a list whose end has not come yet."""
 
-    around: Chain | None  # the names around what is in it; None where it is itself a key, ``? {a: 1} : 2``, and names nothing
+    around: Chain  # the names around what is in it
     is_mapping: bool
-    anchor: str | None = None  # ``&shared``
-    since: int = 0  # how many settings were written before it
-    key: Chain | None = None  # that of the value which comes next, with the names around it
-    has_key: bool = False  # whether a value comes next, and not a key
+    brings: list[Chain] | None  # what an alias of it stands for, nothing before its end; None: it has no anchor
+    since: int  # how many settings were written before it
+    key: Chain | None = None  # that of the value which comes next, with the names around it; None: next comes a name
 
 
 def _in_blocks(lines: list[str]) -> set[Chain] | None:
@@ -163,7 +166,8 @@ def _in_blocks(lines: list[str]) -> set[Chain] | None:
     ``*shared``, has what is written below its anchor so far, so one inside of it adds nothing. Aliases of aliases can stand for more settings than the file has
     letters: then it is no file of settings."""
     text = "\n".join(lines).replace("\t", "  ")
-    out, above, shared, documents = list[Chain](), [_Open(Chain(), is_mapping=False)], dict[str, list[Chain]](), 0
+    out, above, documents = list[Chain](), [_Open(Chain(), False, None, 0)], 0
+    shared = dict[str, str | list[Chain]]()  # by its anchor a text, or the settings of a part
     try:
         for event in yaml.parse(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
             documents += isinstance(event, yaml.DocumentStartEvent)
@@ -171,25 +175,32 @@ def _in_blocks(lines: list[str]) -> set[Chain] | None:
                 return None
             if isinstance(event, yaml.CollectionEndEvent):
                 ended = above.pop()
-                if ended.anchor is not None and ended.around is not None:
-                    shared[ended.anchor] = list(dict.fromkeys(chain[len(ended.around) :] for chain in out[ended.since :]))
+                if ended.brings is not None:
+                    ended.brings += dict.fromkeys(chain[len(ended.around) :] for chain in out[ended.since :])
             if not isinstance(event, yaml.NodeEvent):
                 continue
+            means: str | list[Chain] = event.value if isinstance(event, yaml.ScalarEvent) else []
+            if event.anchor is not None:
+                is_alias = isinstance(event, yaml.AliasEvent)
+                if (event.anchor in shared) != is_alias:
+                    return None  # an alias without an anchor, an anchor given twice: YAML's own reader takes neither
+                means = shared.setdefault(event.anchor, means)
             here = above[-1]
-            within = here.key if here.is_mapping else here.around
-            if here.is_mapping and not here.has_key:
-                within = None
-                here.key = (*here.around, event.value) if isinstance(event, yaml.ScalarEvent) and here.around is not None else None
-                if here.key is not None:
-                    out.append(here.key)
-            here.has_key = not here.has_key
-            if isinstance(event, yaml.CollectionStartEvent):
-                above.append(_Open(within, isinstance(event, yaml.MappingStartEvent), event.anchor, len(out)))
-            elif isinstance(event, yaml.AliasEvent) and within is not None:
-                out += [(*within, *chain) for chain in shared.get(event.anchor, ())]
+            within = here.key or here.around
+            if here.is_mapping and here.key is None:
+                within, here.key = (*here.around, _NO_NAME), (*here.around, means if isinstance(means, str) else _NO_NAME)
+                out.append(here.key)
+            else:
+                here.key = None
+            if isinstance(event, yaml.CollectionStartEvent) and isinstance(means, list):
+                above.append(
+                    _Open(within, isinstance(event, yaml.MappingStartEvent), means if event.anchor is not None else None, len(out))
+                )
+            elif isinstance(means, list):
+                out += [(*within, *chain) for chain in means]
     except yaml.YAMLError:
         return None
-    return set(out)
+    return {chain for chain in out if _NO_NAME not in chain}
 
 
 def _in_sections(lines: list[str], *, dotted: bool) -> set[Chain]:
