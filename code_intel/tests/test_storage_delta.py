@@ -15,6 +15,8 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import INITIAL_FILES, Repo, build, load
 from code_intel.tests.graph_fixture import store
+from code_intel.tests.test_graph_algorithms import two_clusters
+from pipeline.community import detect_communities
 from search.text_repr import generate_body_representations
 
 
@@ -85,15 +87,44 @@ def _stale_is_enough(first: tuple[Path, KnowledgeGraph, Path], change: Callable[
     return stale
 
 
-def test_a_changed_method_span_makes_its_class_stale(first: tuple[Path, KnowledgeGraph, Path]) -> None:
+@pytest.mark.parametrize("start", [0, 1], ids=["it gets shorter", "it moves"])
+def test_a_changed_method_span_makes_its_class_stale(first: tuple[Path, KnowledgeGraph, Path], start: int) -> None:
     """A class's body record skips its methods' lines, so a method edit does not index the whole class again."""
     method = next(n for n in first[1].iter_nodes() if n.kind is NodeKind.METHOD and "." in n.id.rsplit(":", 2)[1])
     owner = f"{method.file_path}:{method.id.rsplit(':', 2)[1].rsplit('.', 1)[0]}:Class"
 
-    def shrink() -> None:
-        method.end_line = (method.end_line or 0) - 1
+    def change() -> None:
+        method.start_line = (method.start_line or 0) + start
+        method.end_line = (method.end_line or 0) + (1 if start else -1)
 
-    assert owner in _stale_is_enough(first, shrink)
+    assert owner in _stale_is_enough(first, change)
+
+
+def test_a_call_that_gets_less_sure_makes_both_ends_stale(first: tuple[Path, KnowledgeGraph, Path]) -> None:
+    """A header names callers and callees from a confidence on."""
+    call = next(e for e in first[1].iter_edges() if e.type is EdgeType.CALLS and e.confidence >= 0.9)
+
+    def doubt() -> None:
+        call.confidence = 0.1
+
+    assert {call.source_id, call.target_id} <= _stale_is_enough(first, doubt)
+
+
+@pytest.mark.parametrize(("name", "links"), [("orders_new", 1), ("orders", 6)], ids=["one of the others", "the group's first member"])
+def test_a_group_with_one_function_more_writes_again_what_differs(tmp_path: Path, name: str, links: int) -> None:
+    """A group is called by its first member, and no text names the group: the texts of the others stay, and so do their links but
+    where the new function comes before them all."""
+    old, new = two_clusters(), two_clusters()
+    new.add_node(Node(added := f"shop/orders.py:{name}:Function", name, NodeKind.FUNCTION, "shop/orders.py"))
+    called = [f"shop/orders.py:orders_{number}:Function" for number in range(2)]
+    for target in called:
+        new.add_edge(Edge(added, target, EdgeType.CALLS))
+    store(detect_communities(old, tmp_path), tmp_path / "graph.db")
+    rows, stale = _update(tmp_path / "graph.db", detect_communities(new, tmp_path))
+    assert sum(link.type is EdgeType.MEMBER_OF for link in rows.links) == links
+    assert {i for i in stale if not i.endswith(":Community")} == {added, *called}
+    before, after = (generate_body_representations(graph, {}) for graph in (old, new))
+    assert {i for i, text in after.items() if before.get(i) != text} <= stale
 
 
 def test_a_new_name_under_the_same_id_makes_callers_and_callees_stale(first: tuple[Path, KnowledgeGraph, Path]) -> None:
@@ -121,6 +152,8 @@ def _graph(updated: bool) -> KnowledgeGraph:
     graph.add_edge(Edge("caller", "new" if updated else "old", EdgeType.CALLS))
     graph.add_edge(Edge("caller", "callee", EdgeType.CALLS, confidence=0.1))
     graph.add_edge(Edge("caller", "missing", EdgeType.CALLS))
+    if updated:
+        graph.add_edge(Edge("apart", "member", EdgeType.USES_TYPE))
     return graph
 
 
@@ -129,5 +162,5 @@ def test_every_reason_to_be_stale_and_no_other_symbol(tmp_path: Path) -> None:
     rows, stale = _update(tmp_path / "graph.db", _graph(True), ["body.py"])
     assert {n.id for n in rows.nodes} == {"callee", "group:Community", "new"} and rows.renamed == {"callee"}
     assert rows.nodes_gone == ("old",) and rows.links_gone == (("caller", "old", EdgeType.CALLS),)
-    assert {(e.source_id, e.target_id) for e in rows.links} == {("peer", "peer"), ("caller", "new")}
-    assert stale == {"caller", "callee", "peer", "member", "group:Community", "new", "body"}  # not "apart"
+    assert {(e.source_id, e.target_id) for e in rows.links} == {("peer", "peer"), ("caller", "new"), ("apart", "member")}
+    assert stale == {"caller", "callee", "peer", "group:Community", "new", "body"}  # no text names a group or a used type

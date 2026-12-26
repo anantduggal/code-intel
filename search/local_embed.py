@@ -39,7 +39,7 @@ THREADS_ENV = "CODE_INTEL_EMBED_THREADS"
 DEFAULT_MODEL_DIR = Path.home() / ".cache" / "code-intel" / "models"
 
 #: Bump when the embedded text changes shape (header fields, truncation), so cached vectors are not reused.
-RECORD_VERSION = "body-v1"
+RECORD_VERSION = "body-v2"
 
 #: EmbeddingIndex files <name>.npy and <name>_doc_ids.json, apart from the Gemini index (embedding_index), so a
 #: build with both never mixes vectors of two models in one file

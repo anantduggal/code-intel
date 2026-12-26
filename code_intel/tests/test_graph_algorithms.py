@@ -64,7 +64,7 @@ def test_call_graph_folds_to_undirected_weights() -> None:
     assert cg.undirected_weights() == [("a", "b", 2.0)]
 
 
-def _two_clusters() -> KnowledgeGraph:
+def two_clusters() -> KnowledgeGraph:
     g = KnowledgeGraph()
     for cluster in ("orders", "cart"):
         for i in range(5):
@@ -79,7 +79,7 @@ def _two_clusters() -> KnowledgeGraph:
 
 
 def test_leiden_splits_two_clusters_deterministically() -> None:
-    g = _two_clusters()
+    g = two_clusters()
     cg = _build_call_graph(g)
     assert cg.in_degree["shop/cart.py:cart_0:Function"] == 5
     parts = _run_leiden(cg, 0.3)
@@ -92,7 +92,7 @@ def test_leiden_splits_two_clusters_deterministically() -> None:
 
 
 def test_detect_communities_end_to_end(tmp_path) -> None:
-    g = detect_communities(_two_clusters(), tmp_path)
+    g = detect_communities(two_clusters(), tmp_path)
     member_of = {e.source_id: e.target_id for e in g.iter_edges() if e.type == EdgeType.MEMBER_OF}
     assert len(member_of) == 11
     assert len(set(member_of.values())) == 3  # two clusters + the isolated function's own community
@@ -127,13 +127,13 @@ def test_no_folder_name_is_special_to_a_community(tmp_path) -> None:
 
 
 def test_adding_a_symbol_leaves_every_other_community_untouched(tmp_path) -> None:
-    """Community ids come from their members, so one new community does not renumber the rest.
+    """Community ids come from their first members, so one new community does not renumber the rest.
 
     With positional ids, a one-function edit on Django left the partition unchanged but moved 6026 community ids, and
     the storage delta of the edit held 5669 Community rows: the database was rewritten instead of patched.
     """
-    before = _communities(detect_communities(_two_clusters(), tmp_path))
-    grown = _two_clusters()
+    before = _communities(detect_communities(two_clusters(), tmp_path))
+    grown = two_clusters()
     # sorts before every other symbol, so a positional numbering would have shifted all three ids
     grown.add_node(Node(id="shop/aaa.py:added:Function", name="added", kind=NodeKind.FUNCTION, file_path="shop/aaa.py"))
     after = _communities(detect_communities(grown, tmp_path))
