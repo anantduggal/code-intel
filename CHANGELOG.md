@@ -2001,6 +2001,8 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` works less where its answer reaches many routes or events.** Such a function has no name, so the lines that ask for it are looked for by its
+  text, `/orders`. The word to look for was worked out again at each place in the project that has it; now once for each text. The answers are the same.
 - For contributors: a pull request may write in the short version of `CHANGELOG.md`, the part above "Unreleased", beside
   its own entry. The check refused every edit of that file. The full list below is still written by the release script
   alone.
