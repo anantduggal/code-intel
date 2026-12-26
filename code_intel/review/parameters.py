@@ -28,6 +28,8 @@ class Parameter:
     type: tuple[str, ...]
     rest: tuple[str, ...]  # a default, a sign that it can be left out, or that it takes all that is left
     kind: Any = field(default=None, compare=False, repr=False)  # where its type stands
+    default: tuple[str, ...] = ()  # TypeScript/JavaScript: what it is where a call leaves it out
+    given: Any = field(default=None, compare=False, repr=False)  # where that stands
 
 
 def parameters_of(path: str, function: Any) -> list[Parameter] | None:
@@ -63,15 +65,19 @@ def _each(node: Any) -> list[Parameter]:
         left_out = tuple(n.type for n in node.children if n.type in ("=", "?"))[:1]
         return [Parameter("", says(kind) if kind is not None else _keys(taken), left_out, kind)]
     names = node.children_by_field_name("pattern") or node.children_by_field_name("name") or _deeper(node)
-    apart = {n.id for n in (*names, *([kind] if kind is not None else []))}
+    given = node.child_by_field_name("value")
+    apart = {n.id for n in (*names, kind, given) if n is not None}
     is_lent = any(n.type == "&" for n in node.children)  # Rust's ``&mut self``
     own = {
         n.id for n in node.children if (n.type in _OWN and not is_lent) or n.type == "," or (n.type == "modifiers" and _text(n) == "final")
     }
     rest = tuple(word for word in says(node, apart | own) if not word.startswith("<") and not word.endswith(">") and word != ":")
     is_name = not node.children  # an arrow's one parameter
+    default = says(given) if given is not None else ()
     return [
-        Parameter(_text(name) if name is not None else "", says(kind) if kind is not None else (), () if is_name else rest, kind)
+        Parameter(
+            _text(name) if name is not None else "", says(kind) if kind is not None else (), () if is_name else rest, kind, default, given
+        )
         for name in ([node] if is_name else names or [None])
     ]
 

@@ -39,6 +39,7 @@ class Given:
     is_unread: bool  # Rust: in a macro, where the commas of its arguments can be of something else
     by_type: bool  # Rust: ``Cart::fill(&cart, 1)`` gives the receiver as well
     something: frozenset[int] = frozenset()  # the places of the arguments that are surely not ``undefined``, as they are written there
+    types: int = 0  # TypeScript: how many type arguments it writes, ``price<Row>(1)``
 
 
 class Declared:
@@ -121,6 +122,28 @@ class Declared:
         least, most = fitting[0], fitting[-1]
         many = f"{least}" if least == most else f"at least {least}" if most == _MOST - 1 else f"{least} to {most}"
         return f"takes {many} argument{'' if many == '1' else 's'}"
+
+    @cached_property
+    def _type_parameters(self) -> list[Any]:
+        listed = self.function.child_by_field_name("type_parameters")
+        return [n for n in listed.named_children if n.type == "type_parameter"] if listed is not None and self.suffix in TS else []
+
+    @cached_property
+    def least_types(self) -> int:
+        return sum(n.child_by_field_name("value") is None for n in self._type_parameters)
+
+    def takes_types(self, count: int) -> bool:
+        """TypeScript: whether a call can write so many type arguments; it can always write none."""
+        return not count or self.least_types <= count <= len(self._type_parameters)
+
+    def types_in_words(self) -> str:
+        least, most = self.least_types, len(self._type_parameters)
+        many = f"{least}" if least == most else f"{least} to {most}"
+        return f"takes {many if most else 'no'} type argument{'' if many == '1' else 's'}"
+
+    @cached_property
+    def names(self) -> frozenset[str]:
+        return frozenset(one.name.lstrip(".") for one in parameters_of(f"_{self.suffix}", self.function) or [])
 
     def may_be_left_out(self, index: int, voids: Collection[str]) -> bool:
         """TypeScript: whether the type takes ``void``, as far as the text can say, or is one of *voids*, the names of types that do."""
@@ -230,6 +253,8 @@ def fits(
             return "open", "its parameters changed, and what this call leaves out may be nothing"
         said = f"it {new.in_words()} now, and this gives {count}"
         return ("open", f"{said}: JavaScript runs it all the same") if runs_anyway else ("refused", said)
+    if old is not None and old.takes_types(call.types) and not new.takes_types(call.types):  # those of ``new Box<Row>()`` are the class's
+        return "refused", f"it {new.types_in_words()} now, and this gives {call.types}"
     if old is None or is_new:
         return "fits", ""
     if old.receiver != new.receiver:
@@ -238,7 +263,7 @@ def fits(
         if not old.has_place(i):  # only JavaScript ran such a call, and the change puts it right everywhere else
             said = f"argument {i + 1} of this call had no parameter before, and {f'goes to `{now}`' if now else 'has one'} now"
             return ("open", said) if runs_anyway else ("fits", "")
-        if was and now and was != now:
+        if was and now and was != now and (was in new.names or now in old.names):  # else it only has another name
             return "open", f"what this call gives for `{was}` goes to `{now}` now"
         if its_type != type_now and not new.widens(i, old, types):
             return "open", f"the type of `{now}` changed" if now else f"what it takes in place {i + 1} changed"
@@ -296,6 +321,7 @@ def _call(leaf: Any) -> Given | None:
                 False,
                 by_type,
                 frozenset(i for i, n in enumerate(given) if _is_value(n)),
+                len(listed.named_children) if (listed := around.child_by_field_name("type_arguments")) is not None else 0,
             )
         last = around.named_children[-1] if around.named_children else None
         is_name = (
