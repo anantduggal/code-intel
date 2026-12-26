@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from pipeline.languages.of_file import is_python_text
+from pipeline.source import parse_python
 
 ROOTS = ("", "src/", "lib/")  # where a repository keeps its top-level packages
 MAX_READERS = 5  # the readers shown per collection: enough to find the check, few enough to stay a pointer
@@ -60,7 +61,7 @@ class Pointer:
 
 def parse(source: str | None) -> ast.Module | None:
     try:
-        return ast.parse(source) if source is not None else None
+        return parse_python(source) if source is not None else None
     except (SyntaxError, ValueError):  # a file of another Python version, or not Python at all
         return None
 

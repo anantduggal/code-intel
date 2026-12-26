@@ -13,6 +13,7 @@ from code_intel.models import Node
 from code_intel.review.checks import Context, Index, qual_of
 from code_intel.review.contract_changes import own_nodes
 from pipeline.languages.of_file import is_python
+from pipeline.source import parse_python
 
 MAX_DEPTH = 3
 
@@ -82,7 +83,7 @@ def _behavior(ctx: Context, node: Node) -> Behavior | None:
     offset = node.start_line - 1
     lines = ctx.head.lines(node.file_path)[offset : node.end_line]
     try:
-        tree = ast.parse(dedent("\n".join(lines)))
+        tree = parse_python(dedent("\n".join(lines)))
     except (SyntaxError, ValueError, RecursionError):
         return None
     fn = _definition(tree, node.name)

@@ -35,6 +35,7 @@ from code_intel.review.py_names import Module, Place
 from code_intel.review.snapshot import Snapshot
 from pipeline.module_roots import ANY_NAME, repo_tops
 from pipeline.package_names import names_declared
+from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.review.removed_uses import _Head
@@ -162,7 +163,7 @@ class _Side:
     def tree(self, path: str) -> ast.Module | None:
         if path not in self.trees:
             try:
-                self.trees[path] = ast.parse("\n".join(self.snap.lines(path)))
+                self.trees[path] = parse_python("\n".join(self.snap.lines(path)))
             except (SyntaxError, ValueError):
                 self.trees[path] = None
         return self.trees[path]
@@ -435,7 +436,7 @@ def _canonical(node: ast.expr, named: Callable[[ast.expr], str]) -> str:
 
 def _quoted(text: str, named: Callable[[ast.expr], str]) -> str:
     try:
-        return _canonical(ast.parse(text.strip(), mode="eval").body, named)
+        return _canonical(parse_python(text.strip(), mode="eval").body, named)
     except SyntaxError:
         return "".join(text.split())
 

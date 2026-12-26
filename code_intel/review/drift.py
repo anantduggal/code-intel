@@ -36,6 +36,7 @@ from code_intel.review.checks import Context, Index, class_bases, class_id_of, i
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import Snapshot
 from pipeline.languages.of_file import is_python
+from pipeline.source import parse_python
 
 MIN_SUPPORT = 2  # a practice needs at least this many siblings...
 MAJORITY = 2 / 3  # ...and at least this share of them
@@ -279,7 +280,7 @@ class Bodies:
         """The ``def`` of node n: the function with n's name whose def line or first decorator is n's start line."""
         if n.file_path not in self._by_file:
             try:
-                tree = ast.parse("\n".join(self.snap.lines(n.file_path)))
+                tree = parse_python("\n".join(self.snap.lines(n.file_path)))
             except (SyntaxError, ValueError):
                 tree = ast.Module(body=[], type_ignores=[])
             self._by_file[n.file_path] = [x for x in ast.walk(tree) if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef))]

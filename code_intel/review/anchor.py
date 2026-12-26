@@ -39,6 +39,7 @@ from typing import Any
 
 from code_intel.review.linemap import Diff, FileDiff, git_diff
 from pipeline.languages.of_file import is_python_text, suffix
+from pipeline.source import parse_python
 
 #: A function named in code form in an issue's text: backticked (`name`, `x.name`, `name(...)`), after a dot (x.name),
 #: or called: name(...).
@@ -68,7 +69,7 @@ class Function:
 def functions(path: str, source: str) -> list[Function]:
     """Every function and method in *source*, outermost first; [] when it does not parse."""
     try:
-        tree = ast.parse(source)
+        tree = parse_python(source)
     except (SyntaxError, ValueError):
         return []
     out: list[Function] = []

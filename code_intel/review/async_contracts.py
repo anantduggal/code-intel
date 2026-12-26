@@ -16,6 +16,7 @@ from code_intel.review.model import Evidence, Finding
 from code_intel.review.signatures import decorator_base
 from pipeline.checker import TIER as CHECKER
 from pipeline.languages.of_file import is_python
+from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
@@ -135,7 +136,7 @@ class _Sources:
 
     def _parse(self, path: str) -> tuple[ast.Module, dict[int, _Function], dict[str, str]]:
         try:
-            module = ast.parse("\n".join(self.index.snap.lines(path)))
+            module = parse_python("\n".join(self.index.snap.lines(path)))
         except (SyntaxError, ValueError, RecursionError):
             return ast.Module([], []), {}, {}
         names = _bindings((n for n, _ in _scope(module)), IMPLICIT_CALLS)

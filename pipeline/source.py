@@ -11,10 +11,11 @@ import ast
 import contextlib
 import errno
 import io
+import threading
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 if TYPE_CHECKING:  # a question that needs no parser loads none
     from tree_sitter import Node
@@ -120,18 +121,40 @@ def read_source_text(path: Path, *, encoding: str = "utf-8", errors: str = "repl
         return stream.read()
 
 
-def python_tree(source: bytes | str) -> ast.Module:
-    """``ast.parse`` without a word on the terminal: an invalid escape is for the project to hear, not for who asks about its code. Every
-    kind of warning, since Python 3.11 calls that one a DeprecationWarning; where warnings are errors it would hide the real fault. A file in
-    the syntax of a newer Python than this one is read, too (``type Reply = Order | Item``)."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            return ast.parse(source)
-        except SyntaxError:
-            from pipeline.py_newer_syntax import in_older_syntax  # here: a question that needs no parser loads none
+_PARSE_WARNINGS_LOCK = threading.RLock()
 
-            older = in_older_syntax(source.encode() if isinstance(source, str) else source)
-            if older is None:
-                raise
-            return ast.parse(older)
+
+@overload
+def parse_python(source: bytes | str, filename: str = "<unknown>", *, mode: Literal["exec"] = "exec") -> ast.Module: ...
+
+
+@overload
+def parse_python(source: bytes | str, filename: str = "<unknown>", *, mode: Literal["eval"]) -> ast.Expression: ...
+
+
+def parse_python(source: bytes | str, filename: str = "<unknown>", *, mode: Literal["exec", "eval"] = "exec") -> ast.mod:
+    """Parse a project's Python without emitting warnings about its source. Invalid escapes warn under different
+    categories across Python versions. Syntax errors still reach the caller."""
+    # Warning filters are process-wide. Finish restoring them before another parser saves them.
+    with _PARSE_WARNINGS_LOCK, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(source, filename=filename, mode=mode)
+
+
+def python_literal(source: str | ast.AST) -> object:
+    """Evaluate a Python literal, stripping leading spaces and tabs from text as literal_eval does."""
+    value = parse_python(source.lstrip(" \t"), mode="eval") if isinstance(source, str) else source
+    return ast.literal_eval(value)
+
+
+def python_tree(source: bytes | str) -> ast.Module:
+    """Parse a module, also accepting newer Python syntax where it can be read in an older form."""
+    try:
+        return parse_python(source)
+    except SyntaxError:
+        from pipeline.py_newer_syntax import in_older_syntax  # here: a question that needs no parser loads none
+
+        older = in_older_syntax(source.encode() if isinstance(source, str) else source)
+        if older is None:
+            raise
+        return parse_python(older)

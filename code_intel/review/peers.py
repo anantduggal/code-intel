@@ -36,6 +36,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.review import data_sites
 from code_intel.review.checks import qual_of, span
 from code_intel.review.reach import changed_symbols
+from pipeline.source import parse_python
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -137,7 +138,7 @@ def _callee(ctx: Context, ix: Index, sid: str, calls: list[tuple[str, int]], tre
 def _tree(snap: Snapshot, path: str, trees: dict[str, ast.Module | None]) -> ast.Module | None:
     if path not in trees:
         try:
-            trees[path] = ast.parse("\n".join(snap.lines(path)))
+            trees[path] = parse_python("\n".join(snap.lines(path)))
         except (SyntaxError, ValueError, RecursionError):
             trees[path] = None
     return trees[path]

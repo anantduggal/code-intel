@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import tree_sitter_python
 from tree_sitter import Language, Node, Parser
 
-from pipeline.source import python_tree
+from pipeline.source import parse_python, python_tree
 
 #: Statements whose header can become ``if 0:`` while the body stays where it is.
 _HEADERS = (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)
@@ -107,7 +107,7 @@ def _recover(parser: Parser, source: bytes) -> Recovery:
     cause = syntax_error(source)
     if cause is not None:
         return Recovery(None, (), cause)
-    statements = _Statements(ast.parse(source))
+    statements = _Statements(parse_python(source))
     text, edits = bytearray(source), _Edits(statements)
     for _ in range(len(_STEPS) * len(statements.spans) + 1):  # every round spends one step of one statement
         root = parser.parse(bytes(text)).root_node

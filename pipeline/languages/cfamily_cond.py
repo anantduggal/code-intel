@@ -21,10 +21,11 @@ definitions in `#if` branches (cfamily_calls.py).
 
 from __future__ import annotations
 
-import ast
 import re
 from collections.abc import Callable, Iterable, Mapping
-from typing import NamedTuple
+from typing import NamedTuple, cast
+
+from pipeline.source import python_literal
 
 Value = int | None  # an integer, or unknown; truth is nonzero
 
@@ -281,7 +282,7 @@ class _Parser:
         if kind == "name":
             return self.value_(text)
         if kind == "char":
-            return ord(ast.literal_eval(text)[0])
+            return ord(cast(str, python_literal(text))[0])
         if kind == "defined":
             return self.defined()
         raise _Unreadable(text)
