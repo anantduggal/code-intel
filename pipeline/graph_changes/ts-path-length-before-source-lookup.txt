@@ -1,0 +1,2 @@
+TypeScript settings lookups and their saved questions exclude text that cannot be a path.
+Output paths with spaces or multibyte names within the path limits can still be traced to their source files.
