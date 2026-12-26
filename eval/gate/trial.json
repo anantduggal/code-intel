@@ -1,0 +1,23 @@
+{
+ "at_once": 11,
+ "pairs": [
+  {
+   "base": "2830d5155d5e2031e415706e1976954070c81cc6",
+   "new": "d071f619c42c48f7cd98e0e0a942b8394a118938",
+   "shown": "the review, cured",
+   "projects": [
+    "hard-python",
+    "hard-typescript",
+    "hard-go",
+    "hard-rust",
+    "attrs",
+    "taxonomy",
+    "viper",
+    "teloxide",
+    "rich",
+    "kysely",
+    "ollama"
+   ]
+  }
+ ]
+}
