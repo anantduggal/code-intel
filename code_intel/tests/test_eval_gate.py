@@ -26,7 +26,7 @@ def _load(name: str) -> Any:
     return module
 
 
-judge, runs, side = _load("judge"), _load("runs"), _load("side")
+judge, runs, side, spread = _load("judge"), _load("runs"), _load("side"), _load("spread")
 
 PAY, TOTAL, PRICE = "pay.py:pay:Function", "pay.py:pay.total:Function", "shop.py:price:Function"
 CALL = f"CALLS\t{PAY}\t{PRICE}"
@@ -636,6 +636,42 @@ def test_the_parts_of_a_project_are_judged_alone(
     assert judge.main() == 1
     printed = capsys.readouterr().out
     assert "== shop: names: 1 against it" in printed and "-- link: 1" in printed
+
+
+@pytest.mark.parametrize(
+    ("case", "times", "named", "is_told"),
+    [
+        ("each a little slower", [1.06] * 8, "", True),
+        ("two are far slower", [1.4, 1.4] + [1.0] * 6, "", False),
+        ("too few of them", [1.3] * 7, "", False),
+        ("as far as chance goes", [1.04] * 8, "", False),
+        ("the change says why", [1.06] * 8, "go | spread | build | *middle* | 1", False),
+        ("it says so of another work", [1.06] * 8, "go | spread | review | *middle* | 1", True),
+    ],
+)
+def test_what_is_a_little_slower_in_every_project_is_told(case: str, times: list[float], named: str, is_told: bool) -> None:
+    """A group made each update of TypeScript 18 of 100 slower and each build 5, and every project alone was green."""
+    records = [
+        {"language": "go", "project": f"p{n}", "took": {"build": each}, "named": [named] if named else []} for n, each in enumerate(times)
+    ]
+    faults, said = spread.judged([*records, {"language": "rust", "project": "r", "took": {"build": 3.0}, "named": []}])
+    assert [fault.where for fault in faults] == ["go, build"] * is_told, case
+    assert len(said) == 2 and said[1].endswith("(too few to judge)")
+
+
+def test_seconds_are_compared_where_both_sides_do_the_same_work() -> None:
+    def side_of(**cpu: float) -> dict[str, Any]:
+        names = {
+            "whole": "build",
+            "commit": "0a1: build",
+            "old": f"{judge.OVER}: update",
+            "person": "0a1: pr, for a person",
+            "small": "0a2: pr",
+        }
+        return {"ran": {names[key]: {"end": "ok", "cpu": each} for key, each in cpu.items()}}
+
+    base, new = side_of(whole=10, commit=10, old=10, person=10, small=1), side_of(whole=11, commit=13, old=90, person=12, small=9)
+    assert spread.of("shop", base, new) == {"build": pytest.approx(1.2), "review": 1.2}
 
 
 def test_every_project_has_its_commit_and_a_run_has_two_full_ones() -> None:

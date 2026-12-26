@@ -106,6 +106,7 @@ jobs:
           fi
           { echo '```'; head -c 60000 said.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # What neither version could do is not compared, and the job is green: this puts it on the page of the whole run
+          python3 gate/eval/gate/spread.py --of "$PROJECT" base.json.gz new.json.gz --named "${named[@]}" > seconds.json
           neither=$(grep -F ' | on neither side | ' all.txt | head -20 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' || true)
           [ -z "$neither" ] || echo "::warning title=Not compared, it fails on both sides::$neither"
           exit "$code"
@@ -121,6 +122,14 @@ jobs:
             all.txt
           retention-days: 7
 
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: seconds-${{ matrix.run.kept }}-${{ matrix.run.shown }}
+          path: seconds.json
+          retention-days: 7
+          overwrite: true
+
   gate:
     name: gate
     needs: [list, project]
@@ -128,6 +137,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: seconds-*
+          path: seconds
+
+      - name: No language is slower as a whole
+        run: |
+          code=0
+          python3 eval/gate/spread.py seconds > said.txt || code=$?
+          cat said.txt
+          { echo '```'; cat said.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
       # A project that was left out, did not start or ran out of time is no success either
       - name: Every project was good
+        if: ${{ always() }}
         run: test "${{ needs.list.result }} ${{ needs.project.result }}" = "success success"
