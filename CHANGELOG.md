@@ -506,6 +506,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `impact` and `callers` answer for a workspace with same-named imports in more than one repository.
 - **Python: an object of a class that is written inside a function is as sure as any other.** Where that class, or one above it, has a `__call__` with a decorator of the project, `each = Inner()` and then `each.go()` was
   only possible in `callers` and `impact`.
 - **Go: `diff-impact` no longer says "will break" of two places that go on compiling when an interface gets a method.** `append(all, more...)` hands over a list, and none of its
