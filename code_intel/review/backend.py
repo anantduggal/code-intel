@@ -518,25 +518,25 @@ def _run_while(
     argv: list[str], prompt: str, cwd: str | Path, env: dict[str, str], left: Callable[[], float], events: Path
 ) -> subprocess.CompletedProcess[str]:
     """``subprocess.run`` for a program that gets more time while it works: *left* says how many seconds it has from now on. What it says goes
-    into *events* as it comes: so it is there however the program ends."""
-    given: str | None = prompt
-    pipe = subprocess.PIPE
-    with events.open("w") as said, subprocess.Popen(argv, stdin=pipe, stdout=said, stderr=pipe, cwd=cwd, env=env, text=True) as proc:
-        try:
-            while (seconds := left()) > 0:
-                try:
-                    _, err = proc.communicate(given, timeout=min(seconds, 2.0))
-                    return subprocess.CompletedProcess(argv, proc.returncode, events.read_text(errors="replace"), err)
-                except subprocess.TimeoutExpired:
-                    given = None  # it has its input
-            raise subprocess.TimeoutExpired(argv[:2], 0)
-        except BaseException:
-            with stop_waits():
-                proc.terminate()  # the codex of npm can be a program that runs another one, and hands this on to it
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(ENDS_WITHIN)
-                proc.kill()
-            raise
+    into *events* as it comes: so it is there however the program ends. *prompt* is a file to it, whole before it starts: into a pipe goes only what fits,
+    and ``communicate`` of a Python before 3.13.10 sends nothing more after its first timeout, so a program that began to read late waited for the rest for ever."""
+    with events.open("w") as said, tempfile.TemporaryFile() as given:
+        given.write(prompt.encode())
+        given.seek(0)
+        with subprocess.Popen(argv, stdin=given, stdout=said, stderr=subprocess.PIPE, cwd=cwd, env=env, text=True) as proc:
+            try:
+                while (seconds := left()) > 0:
+                    with suppress(subprocess.TimeoutExpired):
+                        _, err = proc.communicate(timeout=min(seconds, 2.0))
+                        return subprocess.CompletedProcess(argv, proc.returncode, events.read_text(errors="replace"), err)
+                raise subprocess.TimeoutExpired(argv[:2], 0)
+            except BaseException:
+                with stop_waits():
+                    proc.terminate()  # the codex of npm can be a program that runs another one, and hands this on to it
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(ENDS_WITHIN)
+                    proc.kill()
+                raise
 
 
 def _codex_exec(

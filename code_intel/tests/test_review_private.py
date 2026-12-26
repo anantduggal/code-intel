@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -312,6 +313,20 @@ def test_a_codex_that_would_keep_a_tool_is_not_asked_and_the_review_says_so(catc
     check = backend.Checking(("codex", backend.codex_complete, MODEL), ("claude", lambda _prompt, _model: "checked", "c"))
     assert check.complete(QUESTION, "") == "checked" and catcher.bodies == []
     assert "cannot switch off its a_tool_this_codex_cannot_switch_off" in check.model and "0.147 or newer" in check.model
+
+
+def test_a_codex_that_begins_late_gets_the_whole_question(tmp_path):
+    """What of it the pipe did not take at once was never sent when codex began to read after two seconds: the review waited 900 seconds for nothing."""
+    codex = "import pathlib, sys, time\nwhile not pathlib.Path('begin').exists(): time.sleep(0.01)\nprint(len(sys.stdin.read()))"
+    until, looks = time.monotonic() + 20, iter(range(10_000))
+
+    def left() -> float:
+        if next(looks) == 2:  # twice it was waited for, and it has read nothing
+            (tmp_path / "begin").touch()
+        return 0.05 if time.monotonic() < until else 0
+
+    said = backend._run_while([sys.executable, "-c", codex], "x" * 387_000, tmp_path, dict(os.environ), left, tmp_path / "events")
+    assert said.stdout == "387000\n"
 
 
 def test_a_codex_that_cannot_say_which_tools_it_has_is_not_asked_and_the_review_says_so(tmp_path, monkeypatch):
