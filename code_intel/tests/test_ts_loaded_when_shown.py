@@ -71,6 +71,30 @@ def _shown(tmp_path: Path, files: dict[str, str]) -> dict[str, float]:
         (LOADABLE + "const Shown = loadable(() => import('./editor'), { resolveComponent({ Other }) { return Other } })", {"Other": SURE}),
         (LOADABLE + "const Shown = loadable(() => import('./editor'), { resolveComponent: (all, p) => all[p.name] })", {}),
         (LOADABLE + "const Shown = loadable(() => import('./editor'), options)", {"Editor": MAY}),
+        (LAZY + "const Shown = lazy(() => import('./editor').catch(() => import('./small')))", {"Editor": MAY, "Small": MAY}),
+        (LAZY + "const Shown = lazy(() => import('./editor').catch((e) => { throw new Error('late', e) }))", {"Editor": SURE}),
+        (LAZY + "const Shown = lazy(() => import('./editor').catch(report))", {"Editor": MAY}),  # nobody has said what it gives
+        (LAZY + "const Shown = lazy(() => import('./editor').then((all) => all, () => import('./small')))", {"Editor": MAY, "Small": MAY}),
+        (
+            LAZY + "let load = () => import('./editor')\nif (big) load = () => import('./small')\nconst Shown = lazy(load)",
+            {"Editor": MAY, "Small": MAY},
+        ),
+        (
+            LAZY + "let pick = (all) => ({ default: all.Other })\nif (big) pick = (all) => all\n"
+            "const Shown = lazy(() => import('./editor').then(pick))",
+            {"Editor": MAY, "Other": MAY},
+        ),
+        (LAZY + "let load = () => import('./editor')\nif (big) load = other\nconst Shown = lazy(load)", {"Editor": MAY}),
+        (
+            LAZY
+            + "let load = () => import('./editor')\nexport function set() { load = () => import('./small') }\nconst Shown = lazy(load)",
+            {"Editor": SURE},
+        ),  # it is handed over before anybody can call ``set``
+        (
+            LAZY
+            + "let load = () => import('./editor')\nfunction set() { load = () => import('./small') }\nset()\nconst Shown = lazy(load)",
+            {"Editor": MAY, "Small": MAY},
+        ),
         (LAZY + "const Shown = lazy(() => import('./gone'))", {}),
         (LAZY + "const Shown = lazy(() => import(path))", {}),
     ],
@@ -155,3 +179,11 @@ def test_a_component_in_several_wrappers(tmp_path: Path, wrapped: str) -> None:
         if e.type == EdgeType.RENDERS and ":Panel:" in e.target_id
     }
     assert shows == {"Page", "Home"}
+
+
+def test_a_loader_that_is_read_when_the_function_runs(tmp_path: Path) -> None:
+    """``set`` can have been called by then: either one can be shown."""
+    code = LAZY + "let load = () => import('./editor')\nexport function set() { load = () => import('./small') }\n"
+    code += "export function Form() { const Shown = lazy(load); return <Shown /> }\n"
+    small = "export default function Small() { return <i /> }\n"
+    assert _shown(tmp_path, {"src/form.tsx": code, "src/small.tsx": small}) == {"Editor": MAY, "Small": MAY}

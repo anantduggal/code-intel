@@ -36,7 +36,7 @@ PICKS_WITH = {how: "resolveComponent" for how in SHOWS_WHAT_IT_LOADS if how[0] =
 SHOWS_WHAT_IT_GETS = frozenset({("react", "memo")})  # ``memo(lazy(...))``: https://react.dev/reference/react/memo
 SHOWS_ITS_FIRST_ARGUMENT = frozenset({("react", "createElement"), ("vue", "h")})  # as a tag does: ``createElement(Editor, { a: 1 })``
 _MAX_STEPS = 6  # calls and names from one to the next
-_SAME_MODULE = frozenset({"catch", "finally"})  # of a promise: what it gives is what it gave
+_FAILED = {"then": 1, "catch": 0}  # of a promise: which argument is the function that gives something else when it failed
 
 
 class _Given(NamedTuple):
@@ -99,8 +99,18 @@ class LoadedWhenShown:
             return {symbol: 1.0} if symbol is not None else {}
         return self._shown_by(type(there)(self.tr, bound[1]), bound[1].variables.get(bound[2], (None, None))[1], steps + 1)
 
-    @staticmethod
-    def _loaders(walker: _Walker, call: Node) -> list[tuple[Module, Node]]:
+    def _functions(self, walker: _Walker, value: Node) -> list[tuple[Module, Node | None]]:
+        """The functions that a value can be where it is read, None for one that cannot be followed: ``let load = a; if (beta) load = b``.
+        Nothing for what is no function."""
+        ways = self.tr.requests.ways({}, walker.m, value) if value.type in ("identifier", "member_expression") else None
+        found: list[tuple[Module, Node | None]] = []
+        for way in ways if ways is not None else [(walker.m, value)]:
+            there = walker if way is None or way[0] is walker.m else type(walker)(self.tr, way[0])
+            functions = [(m, f) for m, f in there.given_functions(way[1]) if f is not None] if way is not None else []
+            found += functions or ([(walker.m, None)] if ways is not None else [])
+        return found if any(f is not None for _, f in found) else []
+
+    def _loaders(self, walker: _Walker, call: Node) -> list[tuple[Module, Node | None]]:
         """The function that a call gets to load with: its first one, or ``loader`` of an object in front, ``{ loader: () => import(...) }``."""
         arguments = call.child_by_field_name("arguments")
         for number, argument in enumerate(c for c in arguments.named_children if c.type != "comment") if arguments is not None else ():
@@ -111,7 +121,7 @@ class LoadedWhenShown:
                 value = loader.child_by_field_name("value") if loader is not None and loader.type == "pair" else loader
             if value is not None and value.type == "method_definition":
                 return [(walker.m, value)]
-            if value is not None and (functions := [(m, f) for m, f in walker.given_functions(value) if f is not None]):
+            if value is not None and (functions := self._functions(walker, value)):
                 return functions
         return []
 
@@ -128,12 +138,14 @@ class LoadedWhenShown:
         if (picks := parts.get(option)) is None:
             return given
         by = picks.child_by_field_name("value") or picks
-        functions = (
-            [(there.m, picks)] if picks.type == "method_definition" else [(m, f) for m, f in there.given_functions(by) if f is not None]
-        )
+        functions = [(there.m, picks)] if picks.type == "method_definition" else self._functions(there, by)
         return [each for m, f in functions for each in self._given_by(there, m, f, 0, self._names(f, given))] or [None]
 
-    def _given_by(self, walker: _Walker, m: Module, function: Node, steps: int, known: dict[str, list[_What]] | None = None) -> list[_What]:
+    def _given_by(
+        self, walker: _Walker, m: Module, function: Node | None, steps: int, known: dict[str, list[_What]] | None = None
+    ) -> list[_What]:
+        if function is None:
+            return [None]
         return [each for value in returned_by(function) for each in self._given(walker, m, value, steps + 1, known or {})]
 
     def _given(self, walker: _Walker, m: Module, value: Node | None, steps: int, known: dict[str, list[_What]]) -> list[_What]:
@@ -176,20 +188,23 @@ class LoadedWhenShown:
         if how == "all" and member_key(called.child_by_field_name("object")) == "Promise" and given and given[0].type == "array":
             parts = [c for c in given[0].named_children if c.type != "comment"]
             return [_All(tuple(self._given(walker, m, part, steps + 1, known) for part in parts))]
-        if how == "then" and given:
-            before = self._given(walker, m, called.child_by_field_name("object"), steps + 1, known)
-            there = type(walker)(self.tr, m)
-            functions = [(at, f) for at, f in there.given_functions(given[0]) if f is not None]
-            return [each for at, f in functions for each in self._given_by(walker, at, f, steps, known | self._names(f, before))] or [None]
-        if how in _SAME_MODULE:
-            return self._given(walker, m, called.child_by_field_name("object"), steps + 1, known)
-        there = type(walker)(self.tr, m)  # ``retried(() => import("./editor"))`` in the loader itself
+        there = type(walker)(self.tr, m)
+        if (how == "then" and given) or how in ("catch", "finally"):
+            found = before = self._given(walker, m, called.child_by_field_name("object"), steps + 1, known)
+            if how == "then":
+                named = [(at, f, known | self._names(f, before)) for at, f in self._functions(there, given[0])]
+                found = [each for at, f, names in named for each in self._given_by(walker, at, f, steps, names)] or [None]
+            failed = given[_FAILED[how] : _FAILED[how] + 1] if how in _FAILED else []  # one that throws again gives nothing
+            for at, f in (one for by in failed for one in self._functions(there, by) or [(m, None)]):
+                found = [*found, *self._given_by(walker, at, f, steps, known)]
+            return found
+        # ``retried(() => import("./editor"))`` in the loader itself
         inner = [each for at, f in self._loaders(there, call) for each in self._given_by(walker, at, f, steps + 1, known)]
         return [*inner, None] if any(inner) else [None]
 
-    def _names(self, function: Node, given: list[_What]) -> dict[str, list[_What]]:
+    def _names(self, function: Node | None, given: list[_What]) -> dict[str, list[_What]]:
         """The names of a callback's first parameter: ``(all) => ...``, ``({ Editor }) => ...``."""
-        first = next(iter(parameters(function)), None)
+        first = next(iter(parameters(function)), None) if function is not None else None
         pattern = first.child_by_field_name("pattern") or first if first is not None else None
         return dict(self._bound(pattern, given)) if pattern is not None else {}
 
