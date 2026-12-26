@@ -401,6 +401,61 @@ def test_a_point_goes_only_by_a_line_that_stands_there_and_is_named(change, monk
     )
 
 
+def test_a_line_of_a_test_disproves_a_point_about_a_test_and_no_other(change, monkeypatch, capsys):
+    repo, _report = change
+    text = (repo.path / "tests/test_cart.py").read_text().split("\n")
+    line = next(n for n, one in enumerate(text, 1) if "total(" in one)
+    shows = {"at": f"tests/test_cart.py:{line}", "code": text[line - 1], "why": "It takes whatever it gets."}
+    points = [ALONE | {"path": "tests/test_cart.py", "line": line, "what": "The test fails."}, ALONE | {"what": "The cart is wrong."}]
+    answer = json.dumps({"dropped": [{"n": 1} | shows, {"n": 2} | shows], "issues": []})
+    said = _run(repo, monkeypatch, capsys, _model(answer, alone=json.dumps({"issues": points}))[0])
+    assert [issue["what"] for issue in said["issues"]] == ["The cart is wrong."]
+    assert [(gone["what"], gone["at"]) for gone in said["dropped"]] == [("The test fails.", shows["at"])]
+
+
+@pytest.mark.parametrize(
+    ("code", "is_old"), [("        return None", True), ("        return 0", False)], ids=["it stood there", "it did not"]
+)
+def test_a_point_that_a_line_of_before_the_change_answers_was_wrong_before(change, monkeypatch, capsys, code, is_old):
+    """It is told, apart from what the change brings: nobody has shown that it does not hold."""
+    repo, _report = change
+    line = next(n for n, one in enumerate(CART.split("\n"), 1) if one == "        return None")
+    before = {"at": f"shop/cart.py:b{line}", "code": code, "why": "An empty cart had no total before, too."}
+    points = [ALONE | {"what": "An empty cart fails.", "severity": "high"}, ALONE | {"what": "Nobody pays.", "severity": "low"}]
+    ask = _model(json.dumps({"dropped": [{"n": 1} | before], "issues": []}), alone=json.dumps({"issues": points}))[0]
+    said = _run(repo, monkeypatch, capsys, ask)
+    rows = [(issue["what"], issue.get("older", False), issue.get("also", [])) for issue in said["issues"]]
+    old = ("An empty cart fails.", True, [f"An empty cart had no total before, too. (shop/cart.py:b{line} in total)"])
+    assert rows == ([("Nobody pays.", False, []), old] if is_old else [("An empty cart fails.", False, []), ("Nobody pays.", False, [])])
+    assert said["dropped"] == []
+
+
+@pytest.mark.parametrize(
+    ("at", "code"),
+    [("shop/cart.py:b11", "    # an empty cart never raises"), ("tests/test_cart.py:b5", "    assert total([1]) == 1")],
+    ids=["a comment", "a test"],
+)
+def test_what_does_not_run_shows_nothing_of_what_was_before_the_change(change, monkeypatch, capsys, at, code):
+    """A model called a new fault an old one by a comment of the old file. An old one is told apart from the rest, and holds no gate."""
+    repo, _report = change
+    was = CART.replace("    if not items:\n", "    # an empty cart never raises\n    if not items:\n")
+    for text in (was, was.replace("        return None\n", "        raise ValueError('empty')\n")):
+        repo.write("shop/cart.py", text)
+        repo.commit("a cart")
+    said = {"dropped": [{"n": 1, "at": at, "code": code, "why": "It was so before."}], "issues": []}
+    [issue] = _run(repo, monkeypatch, capsys, _model(json.dumps(said), alone=json.dumps({"issues": [ALONE | {"line": 13}]}))[0])["issues"]
+    assert (issue["what"], issue.get("older", False), issue.get("also", [])) == (ALONE["what"], False, [])
+
+
+def test_of_what_was_wrong_before_that_on_the_lines_of_the_change_comes_first(change, monkeypatch, capsys):
+    repo, _report = change
+    far = ALONE | {"path": "shop/pay.py", "line": 1, "what": "Far away.", "severity": "high", "new": False}
+    near = ALONE | {"path": "shop/cart.py", "line": 12, "what": "On its line.", "severity": "low", "new": False}
+    points = [far, near, ALONE | {"what": "New.", "severity": "low"}]
+    said = _run(repo, monkeypatch, capsys, _model(EMPTY, alone=json.dumps({"issues": points}))[0])
+    assert [issue["what"] for issue in said["issues"]] == ["New.", "On its line.", "Far away."]
+
+
 CURED = {"at": "shop/cart.py:12", "code": "raise ValueError('empty')", "fix": "Return 0."}
 OTHER = {"at": "shop/cart.py:10", "code": "def total(items):", "fix": "Take a default."}
 #: The groups that the second reader makes of four points at one place, and which of them are one issue then.

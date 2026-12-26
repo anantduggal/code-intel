@@ -991,8 +991,8 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
     if hit:
         sys.exit(1)
     if answer.too_large and fail_on != "never":
-        click.echo(f"Error: --fail-on {fail_on} does not pass a change of which a part was not read: split it, or let one review read more, with "
-                   "`[review] most_lines` in .code-intel.toml", err=True)
+        click.echo(f"Error: --fail-on {fail_on} does not pass a review that is not whole: {answer.too_large[0]}. One that is too large can be split, or "
+                   "one review reads more of it, with `[review] most_lines` in .code-intel.toml", err=True)
         sys.exit(2)
 
 

@@ -32,8 +32,9 @@ from pipeline.test_paths import is_test_path, is_test_place
 if TYPE_CHECKING:
     from tree_sitter import Node as Syntax
 
-    from code_intel.review.checks import Context
+    from code_intel.review.checks import Context, Index
     from code_intel.review.issues import Issue
+    from code_intel.review.sources import Snapshot
 
 QUESTION = """\
 A review of a pull request has found the points below. Some of what was found the author can have done on purpose. Answer for each point:
@@ -118,46 +119,46 @@ def meant(ctx: Context, answer: str, issues: Sequence[Issue], words: Sequence[Wo
     return {n: one for n, one in agreed.items() if one.at == "description" or not _stood_before(ctx, one.text)}
 
 
-def is_code(ctx: Context, path: str, line: int) -> bool:
-    """Whether the line is code that runs outside of the tests: only such a one can show that a point does not hold."""
-    return (
-        not _is_test(ctx, path, line) and dict(_lines_with_words(ctx, path, idle=True)).get(line, "") != ctx.head.line(path, line).strip()
-    )
+def is_code(ix: Index, path: str, line: int, *, of_a_test: bool = False) -> bool:
+    """Whether the line is code that runs outside of the tests, or also *of a test*, on the side of the change that *ix* is of: only such a one can show that a point
+    does not hold, or that it did before."""
+    words = dict(_lines_with_words(ix.snap, path, idle=True)).get(line, "")
+    return (of_a_test or not is_test(ix, path, line)) and words != ix.snap.line(path, line).strip()
 
 
 def _added_words(ctx: Context, path: str) -> Iterable[tuple[int, str]]:
     """The lines of a comment, a docstring or the docs that the change adds to the file, without what marks them as such; none of a test."""
     added = ctx.added_by_file[path]
-    if not added or _is_test(ctx, path):
+    if not added or is_test(ctx.hix, path):
         return
-    for line, text in _lines_with_words(ctx, path):
-        if line in added and (bare := _MARKS.sub("", text).strip()) and not _is_test(ctx, path, line):
+    for line, text in _lines_with_words(ctx.head, path):
+        if line in added and (bare := _MARKS.sub("", text).strip()) and not is_test(ctx.hix, path, line):
             yield line, bare
 
 
-def _is_test(ctx: Context, path: str, line: int | None = None) -> bool:
+def is_test(ix: Index, path: str, line: int | None = None) -> bool:
     """Whether a file is a test's; or the *line*, by the code around it, as in Rust. What stands in no definition belongs to the one below it."""
     if is_test_path(path) or is_test_place(path) or checks.is_test_path(path):
         return True
     if line is None:
         return False
-    spans = [one for one in ctx.hix.spans_in(path) if one[2].kind != NodeKind.FILE]
+    spans = [one for one in ix.spans_in(path) if one[2].kind != NodeKind.FILE]
     if around := [node for first, last, node in spans if first <= line <= last]:
-        return any(map(ctx.hix.is_test, around))
+        return any(map(ix.is_test, around))
     beside = min((one for one in spans if one[0] > line), key=itemgetter(0), default=None) or max(spans, key=itemgetter(1), default=None)
-    return beside is not None and ctx.hix.is_test(beside[2])
+    return beside is not None and ix.is_test(beside[2])
 
 
-def _lines_with_words(ctx: Context, path: str, *, idle: bool = False) -> list[tuple[int, str]]:
+def _lines_with_words(side: Snapshot, path: str, *, idle: bool = False) -> list[tuple[int, str]]:
     """Each line of the file with the comment or the docstring on it, or all of it in the docs. None where no grammar reads the file. *idle*: with a text that stands
     in the code by itself and is no docstring, too."""
-    lines = ctx.head.lines(path)
+    lines = side.lines(path)
     if PurePosixPath(path).suffix in _DOCS:
         return [(n, text) for n, line in enumerate(lines, 1) if (text := line.strip())]
     if (tree := syntax_tree(path, "\n".join(lines).encode(), in_part=True)) is None:
         return []
     said: dict[int, list[str]] = {}
-    documents = _docstrings(lines) if ctx.head.is_python(path) else set()
+    documents = _docstrings(lines) if side.is_python(path) else set()
     stack: list[Syntax] = [tree.root_node]
     while stack:
         node = stack.pop()

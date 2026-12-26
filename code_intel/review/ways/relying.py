@@ -162,9 +162,12 @@ _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{3,}")
 _QUOTED = re.compile(r"""(?P<q>["'`])(?P<text>[^"'`\n]{3,120})(?P=q)""")
 _LETTERS = re.compile(r"[A-Za-z]{3}")
 _OPEN = re.compile(r"[<{$:*]")  # begins what is put in, in the text of an address: ``/orders/<id>``, ``/orders/${id}``
-#: What no person wrote, or wrote for readers alone: locked versions, data, pictures, documents. A name with "lock" or "doc" in it is none by that.
+#: What no person wrote: locked versions, data, pictures, packed code.
+DATA = re.compile(r"(?:\.(?:svg|csv|snap|map|lock|sum|lockb|min\.\w+)|(?:^|/)(?:[^/]*-lock\.(?:json|ya?ml)|npm-shrinkwrap\.json))$", re.I)
+#: That, or what is written for readers alone: locked versions, data, pictures, documents. A name with "lock" or "doc" in it is none by that, and
+#: ``license.py`` is code.
 NO_SETTINGS = re.compile(
-    r"(?:\.(?:md|rst|svg|csv|snap|map|lock|sum|lockb|min\.\w+)|(?:^|/)(?:[^/]*-lock\.(?:json|ya?ml)|npm-shrinkwrap\.json))$|(?:^|/)(?:docs?/|CHANGELOG|LICENSE)",
+    rf"{DATA.pattern}|\.(?:md|rst)$|(?:^|/)(?:docs?/|(?:CHANGELOG|LICENSE)[^/.]*(?:\.(?:mdx?|rst|txt|adoc|html?|\d[\w-]*))*$)",
     re.I,
 )
 #: A line that gives a name its value, also one that the graph has no node for, in a block under a condition.
