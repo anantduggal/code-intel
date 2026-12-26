@@ -69,6 +69,23 @@ def reaching(place: Node, name: bytes, tested: Callable[[Node], Iterable[str]] =
     return [*back.found.values()]
 
 
+def class_bindings(body: Node, name: bytes, when: Callable[[Node], bool | None] | None) -> list[Node]:
+    """The possible last bindings of a class attribute, including its method or nested class definitions."""
+    back = _Back(name, lambda _condition: (), class_body=True, when=when)
+    back._run(_statements(body))
+    return [way.binding for way in back.found.values() if way.binding is not None]
+
+
+def class_definition_name(statement: Node) -> Node | None:
+    """The name that a def or class binds when the statement is evaluated, with or without decorators."""
+    if statement.type == "decorated_definition":
+        definition = statement.child_by_field_name("definition")
+        if definition is None:
+            return None
+        statement = definition
+    return statement.child_by_field_name("name") if statement.type in ("function_definition", "class_definition") else None
+
+
 def _body(node: Node) -> Node | None:
     """What of a ``def`` or ``lambda`` runs at another time: a default (``def f(y=x)``) is read where the ``def`` stands."""
     return node.child_by_field_name("body")
@@ -97,8 +114,16 @@ def _statements(block: Node | None) -> list[Node]:
 class _Back:
     """A walk against the order in which the code runs."""
 
-    def __init__(self, name: bytes, tested: Callable[[Node], Iterable[str]]) -> None:
-        self.name, self.tested = name, tested
+    def __init__(
+        self,
+        name: bytes,
+        tested: Callable[[Node], Iterable[str]],
+        *,
+        class_body: bool = False,
+        when: Callable[[Node], bool | None] | None = None,
+    ) -> None:
+        self.name, self.tested, self.class_body = name, tested, class_body
+        self.when = when
         self.found: dict[tuple[int, str, tuple[str, ...]], Reach] = {}
         self.false: tuple[str, ...] = ()  # the classes of the conditions that were found false on the way
 
@@ -109,11 +134,19 @@ class _Back:
     def found_false(self, conditions: Iterable[Node]) -> None:
         self.false = (*dict.fromkeys((*self.false, *(cls for condition in conditions for cls in self.tested(condition)))),)
 
+    def _defines_here(self, node: Node) -> bool:
+        return self.class_body and (named := class_definition_name(node)) is not None and named.text == self.name
+
     def every(self, node: Node | None) -> None:
         """Each binding anywhere in ``node`` may have run last."""
         todo = [node]
         while todo:
-            if (node := todo.pop()) is None or node.type in _SCOPES:
+            if (node := todo.pop()) is None:
+                continue
+            if self._defines_here(node):
+                self.add(node)
+                continue
+            if node.type in _SCOPES:
                 continue
             if binds(node, self.name):
                 self.add(node)
@@ -205,6 +238,9 @@ class _Back:
         """What a whole statement did. Whether the name surely has a value from it, so that nothing from before reaches the place."""
         if self.name not in (statement.text or b""):
             return False
+        if self._defines_here(statement):
+            self.add(statement)
+            return True
         if statement.type == "expression_statement":
             bound = statement.named_children[0] if statement.named_children else None
             while bound is not None and bound.type == "assignment":  # ``a = b = 1``
@@ -227,15 +263,30 @@ class _Back:
 
     def _over_if(self, statement: Node) -> bool:
         parts = [statement, *statement.children_by_field_name("alternative")]
+        complete = parts[-1].type == "else_clause"
+        if self.when is not None:
+            runnable: list[Node] = []
+            complete = False
+            for part in parts:
+                condition = part.child_by_field_name("condition")
+                holds = self.when(condition) if condition is not None else True
+                if holds is not False:
+                    runnable.append(part)
+                if holds is True:
+                    complete = True
+                    break
+            parts = runnable
+            if not parts:
+                return False
         ends = [self._block(p.child_by_field_name("consequence") or p.child_by_field_name("body")) for p in parts]  # each one is read
         conditions = [c for p in parts if (c := p.child_by_field_name("condition")) is not None]
-        if parts[-1].type == "else_clause" and all(ends):
+        if complete and all(ends):
             return True
         if all(ends):
             self.found_false(conditions)
         for condition in conditions[1:]:
             self.every(condition)
-        return self._ran(conditions[0])
+        return bool(conditions) and self._ran(conditions[0])
 
     def _over_try(self, statement: Node) -> bool:
         body, parts = statement.child_by_field_name("body"), statement.named_children
