@@ -9,13 +9,14 @@ import pytest
 from click.testing import CliRunner
 from rich.console import Console
 
+from code_intel.advanced.why import _read_lines, _Repo
 from code_intel.cli import cli
 from code_intel.cli_graph import render
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from code_intel.pr.diff import parse_unified_diff
-from code_intel.tests.review_fixture import build_head_db, load_graph_db, make_shop_pr_repo
+from code_intel.pr.diff import parse_unified_diff, read_diff
+from code_intel.tests.review_fixture import build_head_db, git, load_graph_db, make_shop_pr_repo
 
 
 @pytest.fixture(scope="module")
@@ -89,6 +90,48 @@ def test_parse_unified_diff_ranges_and_status():
     assert cart.path == "shop/cart.py"  # a removed "-- ..." line inside a hunk is not a file header
     assert files["shop/new.py"].status == "added" and files["shop/new.py"].ranges == [(1, 2)]
     assert files["shop/old.py"].status == "deleted" and files["shop/old.py"].path == ""
+
+
+def test_only_git_line_feeds_can_start_a_hunk():
+    text = (
+        "diff --git a/lines.txt b/lines.txt\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/lines.txt\n"
+        "@@ -0,0 +1 @@\n"
+        "+ordinary text\rcontinued\u2028@@ -700 +800 @@\n"
+    )
+    (file,) = parse_unified_diff(text)
+    assert (file.path, file.ranges, file.old_ranges) == ("lines.txt", [(1, 1)], [])
+
+
+def test_diff_reports_read_text_hunks_with_non_utf8_bytes(tmp_path):
+    root = make_shop_pr_repo(tmp_path / "repo")
+    db = build_head_db(root, tmp_path)
+    (root / "latin.txt").write_bytes(b"caf\xe9\n")
+    (root / "paper.pdf").write_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
+    (root / "lines.txt").write_bytes("ordinary text\rcontinued\u2028@@ -700 +800 @@\n".encode())
+    git(root, "add", "--", "latin.txt", "paper.pdf", "lines.txt")
+    git(root, "commit", "-qm", "add example documents")
+
+    files = {f.path: f for f in read_diff(str(root), "HEAD~2..HEAD")}
+    assert {name: files[name].ranges for name in ("latin.txt", "paper.pdf", "lines.txt")} == {
+        "latin.txt": [(1, 1)],
+        "paper.pdf": [(1, 6)],
+        "lines.txt": [(1, 1)],
+    }
+    assert all(not files[name].old_ranges for name in ("latin.txt", "paper.pdf", "lines.txt"))
+    assert _read_lines(_Repo(root), None, "lines.txt") == ["ordinary text␍continued\u2028@@ -700 +800 @@"]
+    for command in (
+        ("diff-impact", "HEAD~2..HEAD"),
+        ("pr", "--base", "HEAD~2", "--head", "HEAD", "--no-checks"),
+        ("prepush", "--base", "HEAD~2", "--committed", "--no-checks"),
+    ):
+        report = run_json((root, db), *command)
+        assert {file["path"]: (file["added"], file["removed"]) for file in report["files"]} == {
+            path: (file.added_lines, file.removed_lines) for path, file in files.items()
+        }
+        assert "cart_total" in {row["name"] for row in report["outside_callers"]}
 
 
 # -- resolver ----------------------------------------------------------------------------------------------

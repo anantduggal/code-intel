@@ -18,6 +18,7 @@ from code_intel.db import among, by_place
 from code_intel.git_settings import without_writing
 from code_intel.gitref import why_git_failed
 from code_intel.review.snapshot import PLAIN_GIT
+from code_intel.review.sources import as_lines
 from code_intel.review.touched import TouchedSymbol
 
 _GIT_LINE = re.compile(r"^diff --git a/(.*) b/(.*)$")
@@ -61,12 +62,12 @@ def run_git_diff(repo: str, spec: str | None) -> str:
     ]
     try:
         with without_writing(repo) as env:
-            proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=False)
+            proc = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise DiffError(f"git diff failed: {exc}") from exc
     if proc.returncode != 0:
-        raise DiffError(why_git_failed(repo, proc.stderr) or f"git diff exited {proc.returncode}")
-    return proc.stdout
+        raise DiffError(why_git_failed(repo, proc.stderr.decode(errors="replace")) or f"git diff exited {proc.returncode}")
+    return proc.stdout.decode(errors="replace")
 
 
 def _strip_prefix(p: str) -> str:
@@ -81,13 +82,11 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
 
     From a file's first hunk to the next ``diff --git``, a line that starts with ``-`` or ``+`` is a removed or added
     line even when it looks like a header: there, "--- x" is a removed "-- x". (The hunk lengths are not used to find
-    where a hunk ends.) A line matching ``@@ ... @@`` starts a hunk; any other line goes to :func:`_read_header`.
-
-    Lines are split with ``str.splitlines``, which also splits on characters such as U+2028 inside a line of code.
+    where a hunk ends.) A Git line matching ``@@ ... @@`` starts a hunk; any other line goes to :func:`_read_header`.
     """
     files: list[FileDiff] = []
     in_hunk = False  # past the file's first hunk header
-    for line in text.splitlines():
+    for line in as_lines(text):
         if line.startswith("diff --git "):
             files.append(_file_from(line))
             in_hunk = False
