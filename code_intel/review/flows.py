@@ -937,7 +937,8 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
             text = '{"issues": []}'
             issues = read_answer(text, report, repo, model, tools.issues[draw])  # what it had handed in by then
         finally:
-            calls = tools.asked.get(draw, [])
+            # as they are now: a question that is still being answered comes to the other list, while the tools close
+            calls = list(tools.asked.get(draw, []))
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
     late = sum(not call["in_time"] for call in questions)
