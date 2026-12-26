@@ -74,7 +74,11 @@ LEAST = 6_000  # tokens for what the graph knows, also where the change is a few
 #: What a review may cost, both steps together, counted in new tokens: 0.40 dollars. A million of them cost 2 dollars, or 2.50 where they go into the cache,
 #: and codex does not say how many do; so all count as the dearer ones. One that is sent again in a later round costs a 25th of that, one of the answer four
 #: times as much. Where that is more, it may cost two thirds of what a model of the next class takes to read the same text alone, and that is 3.5 times what
-#: the first step took; but never more than a dollar. The steps after the first one get what is left.
+#: the first step took; but never more than a dollar. The steps after the first one get what is left. A large change that is read in parts
+#: (:mod:`code_intel.review.shares`) leaves them no less than the same one read in one question (:func:`left_by`), so it can cost more, by what its parts take
+#: beyond that one: an answer each, the words of the question and the hunks to compare. That is up to 0.12 dollars for each part behind the first, and there are
+#: at most 14 parts: two together are longer than one may be, and all have what one question holds. So where no answer is longer than ANSWER, it is a dollar and a
+#: half more at most.
 REVIEW, TIMES, NEVER_OVER = 160_000, 2 / 3 * 3.5, 400_000
 AGAIN, OF_THE_ANSWER = 1 / 25, 4
 ANSWER = 10_000  # tokens to think and to answer; a longer answer costs more, and nothing here can end it
@@ -114,6 +118,14 @@ def left_of(used: Iterable[Use], asked: Iterable[str], later: Sequence[tuple[Use
     left = max(most - first - sum(cost(*one) for one in later) - OF_THE_ANSWER * answers, 0) * CODE
     # each round takes its part of this when it comes (graph_tools.Clock); the question is as long as leaves room for all of them
     return Limits(int(left), int(int(left / (1 + turns * AGAIN)) * opens), turns)
+
+
+def left_by(first: First, later: Sequence[tuple[Use, str]] = ()) -> Limits:
+    """What the *first* step leaves for what comes after it. One that read a large change in parts wrote an answer for each of them: that is no reason to look
+    less at the code around the change, so it leaves at least what one question with all of it would have left."""
+    asked = first.asked
+    left = left_of(first.uses, asked.texts, later)
+    return left if asked.texts == asked.in_one else max(left, left_of([Use("")] * len(asked.in_one), asked.in_one, later))
 
 
 OFFERED = ("context", "callers", "search", "impact", graph_tools.FOUND)
@@ -731,7 +743,7 @@ def in_one_text(
     report: Report, repo: Path, model: str, one: First, links: Front | None, sure: Sequence[Issue], seconds: float, out: Path | None
 ) -> Flows:
     """One reader gets all of it: the change, what the program noticed, and the code around, with the tools of the graph beside it."""
-    asked = question(report, one.read.text, one.issues, left_of(one.uses, one.asked.texts), links, sure)
+    asked = question(report, one.read.text, one.issues, left_by(one), links, sure)
     second, failed = look(report, repo, asked, model, seconds=seconds, out=out), list[str]()
     said, ours = _answer_object(second.answer), len(asked.first.leads)
     own = _own(second.opened, said.get("opened"))
@@ -777,7 +789,7 @@ def _until_answered(
     left = _unanswered(rows, leads, issues(), around)
     to_do = _to_do(left)
     while left:
-        limits = left_of(one.uses, one.asked.texts, later)
+        limits = left_by(one, later)
         if limits.opens < SHORT_QUESTION:
             break
         say(f"{len(left)} of {len(leads)} leads got no answer and are asked once more")
@@ -1189,7 +1201,7 @@ def review(
         if ctx is not None:
             tried(failed, lambda: _Around(ctx, report.change).fill(one.issues), None)
         second = None
-        if ctx is not None and one.said and left_of(one.uses, one.asked.texts).opens < 2 * LEAST:
+        if ctx is not None and one.said and left_by(one).opens < 2 * LEAST:
             why = "code-intel was not asked: the first step took what a review may cost"
         elif ctx is not None and one.said:
             try:
@@ -1273,7 +1285,8 @@ def questions(
         )
         asked = alone.questions(repo, report, read.text, says, model)
         points = alone.issues([given], report, repo, model) if given is not None else []
-        limits = left_of([given.use] if given is not None else [Use(model)] * len(asked.texts), asked.texts)
+        uses = [given.use] if given is not None else [Use(model)] * len(asked.texts)
+        limits = left_by(First(read, asked, [], uses, points, [], []))
         second = question(report, read.text, points, limits, links, tried([], lambda: certain(report.context), []))
         return [*(asked.texts if given is None else []), second.text]
 
