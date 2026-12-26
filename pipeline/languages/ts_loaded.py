@@ -35,6 +35,7 @@ SHOWS_WHAT_IT_LOADS = frozenset(
 PICKS_WITH = {how: "resolveComponent" for how in SHOWS_WHAT_IT_LOADS if how[0] == "@loadable/component"}
 SHOWS_WHAT_IT_GETS = frozenset({("react", "memo")})  # ``memo(lazy(...))``: https://react.dev/reference/react/memo
 SHOWS_ITS_FIRST_ARGUMENT = frozenset({("react", "createElement"), ("vue", "h")})  # as a tag does: ``createElement(Editor, { a: 1 })``
+_SHOWS_BY_A_CALL = frozenset(package for package, _ in SHOWS_ITS_FIRST_ARGUMENT)
 _MAX_STEPS = 6  # calls and names from one to the next
 _FAILED = {"then": 1, "catch": 0}  # of a promise: which argument is the function that gives something else when it failed
 
@@ -65,6 +66,14 @@ class LoadedWhenShown:
         """The components that a tag of this name shows, by symbol, each with how sure that is."""
         at = self.tr.requests.declared(walker.m, name)
         return self._shown_by(type(walker)(self.tr, at[0]), at[1], 0) if at is not None else {}
+
+    def shows_its_first_argument(self, walker: _Walker, call: Node, function: Node) -> bool:
+        """Whether a call shows what it is given first, as a tag does. The first name of its *function* answers for most calls of a file."""
+        begins = self.tr.requests.begins_with(walker, function)
+        if begins is None or (begins and begins not in _SHOWS_BY_A_CALL):
+            return False
+        package, way = walker.origin(call) or ("", "")
+        return (package, way.removeprefix("default.")) in SHOWS_ITS_FIRST_ARGUMENT
 
     def _shown_by(self, there: _Walker, value: Node | None, steps: int) -> dict[str, float]:
         value = unwrap_expression(value)

@@ -53,7 +53,7 @@ from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_give
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
-from pipeline.languages.ts_loaded import SHOWS_ITS_FIRST_ARGUMENT, LoadedWhenShown
+from pipeline.languages.ts_loaded import LoadedWhenShown
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.languages.ts_sends import Sends
@@ -4708,6 +4708,7 @@ class _Walker:
             self.tr.sends.inside(self, node, target)
             if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
                 self.tr.requests.call(self, node, _arguments(node))
+                self.shows_first(node, fn, _arguments(node))
             return
         self.tr.stats["unresolved"] += 1
         if (taken := _taken(fn)) is not None:  # ``this.onSave()`` runs what the field holds
@@ -4716,9 +4717,7 @@ class _Walker:
         self.tr.requests.call(self, node, arguments)
         self.tr.loads.call(self, node, arguments)
         self.tr.given.outside(self, node, arguments)
-        shown = arguments[0] if arguments and arguments[0].type in ("identifier", "member_expression") else None
-        if shown is not None and (origin := self.origin(node)) and (origin[0], origin[1].removeprefix("default.")) in SHOWS_ITS_FIRST_ARGUMENT:
-            self.shows_loaded(node, shown)
+        self.shows_first(node, fn, arguments)
         found: list[str | None] = []
         options = _options(self.infer(called)) if taken is None or called != fn else []
         if any(option[0] == "held" for option in options):
@@ -4804,6 +4803,11 @@ class _Walker:
         if target is not None:
             self.edge(node, name, target, tier, "jsx", EdgeType.RENDERS)
         self.shows_loaded(node, name)
+
+    def shows_first(self, node: Any, fn: Any, arguments: list[Any]) -> None:
+        """``createElement(Editor)`` shows what it is given first, as a tag does."""
+        if arguments and arguments[0].type in ("identifier", "member_expression") and self.tr.loaded.shows_its_first_argument(self, node, fn):
+            self.shows_loaded(node, arguments[0])
 
     def shows_loaded(self, node: Any, name: Any) -> None:
         """The component that such a name loads when it is shown stands beside the constant that the name is."""

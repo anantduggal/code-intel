@@ -122,9 +122,29 @@ def test_a_default_export_that_loads(tmp_path: Path, load: str) -> None:
     assert _shown(tmp_path, files) == {"Editor": SURE}
 
 
-def test_an_element_that_is_made_by_a_call(tmp_path: Path) -> None:
-    code = LAZY + "const Shown = lazy(() => import('./editor'))\nexport function Form() { return createElement(Shown, { a: 1 }) }\n"
-    assert _shown(tmp_path, {"src/form.tsx": code}) == {"Editor": SURE}
+@pytest.mark.parametrize(
+    ("before", "made", "shown"),
+    [
+        ("import { createElement } from 'react'", "createElement(Shown, { a: 1 })", {"Editor": SURE}),
+        ("import React from 'react'", "React.createElement(Shown)", {"Editor": SURE}),
+        ("import * as React from 'react'", "React.createElement(Shown)", {"Editor": SURE}),
+        ("import { createElement as make } from 'react'", "make(Shown)", {"Editor": SURE}),
+        ("import React from 'react'\nconst make = React.createElement", "make(Shown)", {"Editor": SURE}),
+        ("import React from 'react'\nexport const make = React.createElement", "make(Shown)", {"Editor": SURE}),
+        ("import React from 'react'\nconst { createElement: make } = React", "make(Shown)", {"Editor": SURE}),
+        ("import { make } from './dom'", "make(Shown)", {"Editor": SURE}),
+        ("import { own } from './dom'", "own(Shown)", {"Editor": SURE}),
+        ("import { createElement } from 'react'\nconst ui = { make: createElement }", "ui.make(Shown)", {"Editor": SURE}),
+        ("const { createElement } = require('react')", "createElement(Shown)", {"Editor": SURE}),
+        ("import { h } from 'vue'", "h(Shown)", {"Editor": SURE}),
+        ("function createElement(x) { return x }", "createElement(Shown)", {}),
+        ("import { createElement } from 'elsewhere'", "createElement(Shown)", {}),
+    ],
+)
+def test_an_element_that_is_made_by_a_call(tmp_path: Path, before: str, made: str, shown: dict[str, float]) -> None:
+    dom = "import { createElement } from 'react'\nexport { createElement as make } from 'react'\nexport const own = createElement\n"
+    code = f"import {{ lazy }} from 'react'\n{before}\nconst Shown = lazy(() => import('./editor'))\nexport function Form() {{ return {made} }}\n"
+    assert _shown(tmp_path, {"src/form.tsx": code, "src/dom.ts": dom}) == shown
 
 
 @pytest.mark.parametrize("load", ["() => import('./Late.vue')", "{ loader: () => import('./Late.vue'), delay: 200 }"])

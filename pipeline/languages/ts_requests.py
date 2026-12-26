@@ -124,7 +124,7 @@ class Requests:
                 self.tr.sends.request(walker, call, lambda r: (r.text(walker.m, method), r.text(walker.m, address)), (), self._unsure)
             return
         # Most calls end at these two questions. Where a function comes from, and what a variable holds, take far longer to find out.
-        package = self._begins_with(walker, _unwrap(walker.callee(call)))
+        package = self.begins_with(walker, _unwrap(walker.callee(call)))
         if package is None or (package and self._is_local(walker, _unwrap(arguments[0]))):
             return
         first = _unwrap(arguments[0])
@@ -166,7 +166,7 @@ class Requests:
         if any(ANY in text for text in texts) or verb == "ANY":  # a function around it may be given the rest
             self.tr.sends.request(walker, call, read, clients, self._unsure)
 
-    def _begins_with(self, walker: _Walker, fn: Node | None) -> str | None:
+    def begins_with(self, walker: _Walker, fn: Node | None) -> str | None:
         """What the first name of a function (``api`` of ``api.items.get``) says by itself: the package it is imported from when
         that is no known client, None when it is neither imported nor declared nor a global that sends, "" when more has to be asked."""
         first = fn
