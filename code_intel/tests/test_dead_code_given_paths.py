@@ -148,6 +148,54 @@ def test_a_path_into_the_build_means_its_sources(tmp_path: Path, name: str) -> N
     assert _said(_graph(tmp_path, files)) == {"lonely@src/shop/other.ts": "confirmed", "down@src/shop/other.ts": "confirmed"}
 
 
+@pytest.mark.parametrize(
+    "directory",
+    ["my dist", "/".join(["я" * 80] * 2)],
+    ids=["blank", "160-cyrillic-letters"],
+)
+def test_an_output_folder_with_a_blank_or_multibyte_names_still_means_its_sources(tmp_path: Path, directory: str) -> None:
+    output_path = json.dumps(f"{directory}/a.js", ensure_ascii=False)
+    graph = _graph(
+        tmp_path,
+        {
+            "tsconfig.json": json.dumps({"compilerOptions": {"rootDir": "./src", "outDir": f"./{directory}"}}, ensure_ascii=False),
+            "src/data.ts": f"import {{ DataSource }} from 'typeorm'\nnew DataSource({{ entities: [{output_path}] }})\n",
+            "src/a.ts": "export class A {}\n",
+            "src/other.ts": OTHER,
+        },
+    )
+    assert _said(graph) == {"lonely@src/other.ts": "confirmed", "down@src/other.ts": "confirmed"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<svg><g/></svg>",
+        "icons/" + "é" * 145 + "/a.js",
+        "dist/" + "a/" * 150 + "a.js",
+        "/".join(["中" * 75] * 4),
+        "/".join(["中" * 74] * 3 + ["中" * 73, "a"]),
+    ],
+    ids=["markup", "long-component-in-bytes", "long-path-in-characters", "300-chinese-letters", "long-path-in-bytes"],
+)
+def test_non_paths_are_not_asked_of_the_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    ask = TsCallTracer.of_settings
+    looked_up = []
+
+    def note(self, path, question, value):
+        if question == "sources":
+            looked_up.append(value)
+            return []
+        return ask(self, path, question, value)
+
+    monkeypatch.setattr(TsCallTracer, "of_settings", note)
+    _graph(
+        tmp_path,
+        {"src/data.ts": f"import {{ DataSource }} from 'typeorm'\nnew DataSource({{ value: {json.dumps(text, ensure_ascii=False)} }})\n"},
+    )
+    assert looked_up == []
+
+
 def _graph(tmp_path: Path, files: dict[str, str]) -> KnowledgeGraph:
     names = "@fastify/autoload @nestjs/typeorm @playwright/test fastify kysely knex umzug typeorm yargs bullmq piscina graphile-worker bree vite vitest tailwindcss".split()
     config = {"package.json": json.dumps({"name": "shop", "type": "module", "dependencies": dict.fromkeys(names, "1")}) + "\n"}
