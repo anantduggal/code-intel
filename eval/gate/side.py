@@ -1,11 +1,12 @@
 """What one version of code-intel does with one real project, for :mod:`judge` to hold beside what another version does::
 
-    python -P eval/gate/side.py PROJECT TREE OUT.json.gz [--than BASE.json.gz --after TREE]
+    python -P eval/gate/side.py PROJECT TREE OUT.json.gz [--than BASE.json.gz --after TREE] [--only SLOW.json]
 
 PROJECT is a name in ``projects.json``, or one kind of what is made there, ``hard-rust: many options``, TREE a checkout of code-intel with its ``.venv``. Written down are how each command ended, its seconds and
 memory, every link with its places, an update beside a whole build, and the answers of ``diff-impact``, ``pr``, ``impact`` and ``callers``. *--than*: the
 other side, whose seconds give each command its limit, and whose names are asked, too. *--after*: the version that people have now, whose graph this one
-updates, as it does on the first day of a release. The project is read and never run. No model is asked: no command of the list asks one, and no
+updates, as it does on the first day of a release. *--only*: a second run, of the steps that :mod:`judge` wrote down there and of the builds that they
+stand on. The project is read and never run. No model is asked: no command of the list asks one, and no
 key or login is handed on."""
 
 from __future__ import annotations
@@ -58,8 +59,10 @@ def _word(name: str) -> str:
 
 
 class Side:
-    def __init__(self, project: dict[str, Any], tree: Path, than: dict[str, Any], after: Path | None, work: Path) -> None:
-        self.project, self.tree, self.after, self.work = project, tree, after, work
+    def __init__(
+        self, project: dict[str, Any], tree: Path, than: dict[str, Any], after: Path | None, work: Path, only: set[str] | None = None
+    ) -> None:
+        self.project, self.tree, self.after, self.work, self.only = project, tree, after, work, only
         self.repo = work / "repo"
         self.than = than.get("ran", {})
         self.updated = than.get("updates", {})
@@ -78,6 +81,12 @@ class Side:
             "CODE_INTEL_EMBED_MODEL": "off",
             "GIT_CONFIG_GLOBAL": os.devnull,
         }
+
+    def wants(self, *steps: str) -> bool:
+        return self.only is None or not self.only.isdisjoint(steps)
+
+    def wants_some_of(self, name: str) -> bool:
+        return self.only is None or any(step.startswith(f"{name}: ") for step in self.only)
 
     def git(self, *args: str, at: Path | None = None) -> str:
         command = ["git", "-C", str(at or self.repo), "-c", "core.hooksPath=/dev/null", *args]
@@ -199,12 +208,18 @@ class Side:
 
     def whole(self, out: dict[str, Any]) -> None:
         """What is asked of the graph of the pinned commit."""
-        if out["graph"] is None:
+        if out["graph"] is None and self.only is None:
             return
         (self.work / "names").write_text(json.dumps(self.asked))
         many = str(self.project.get("names", 6))
-        out["answers"]["the whole project"] = self.read(judge.QUESTIONS, self.repo, "whole", "names", many, str(self.work / "names"))
-        out["answers"]["dead"] = self.json("dead", self.repo, "dead", "--json", "--limit", "100000", "--db", self.graph("whole"))
+        if self.wants(judge.QUESTIONS):
+            out["answers"]["the whole project"] = self.read(judge.QUESTIONS, self.repo, "whole", "names", many, str(self.work / "names"))
+        if self.wants("dead"):
+            out["answers"]["dead"] = self.json("dead", self.repo, "dead", "--json", "--limit", "100000", "--db", self.graph("whole"))
+        if self.wants("dead, for a person"):
+            self.cli("dead, for a person", self.repo, "dead", "--db", self.graph("whole"))
+        if self.only is not None:
+            return
         places = {
             f"{link.split(chr(9))[1].partition(':')[0]}:{line}"
             for link, (_, lines, _) in (out["graph"] or {"links": {}})["links"].items()
@@ -213,7 +228,6 @@ class Side:
         for said in [*(out["answers"]["the whole project"] or {}).values(), out["answers"]["dead"] or {}]:
             places |= {what for _, what in judge.Told(said).named}
         out["texts"].update(self.texts(self.repo, places))
-        self.cli("dead, for a person", self.repo, "dead", "--db", self.graph("whole"))
 
     def texts(self, repo: Path, places: set[str]) -> dict[str, str]:
         """What stands in each line that is named, for whoever reads what is gone."""
@@ -230,7 +244,7 @@ class Side:
         return out
 
     def update(
-        self, name: str, old: str, whole: dict[str, Any], tree: Path | None = None, *, to: str | None = None, is_tried: bool = False
+        self, name: str, old: str, whole: dict[str, Any] | None, tree: Path | None = None, *, to: str | None = None, is_tried: bool = False
     ) -> dict[str, Any]:
         """An update from a commit to the pinned one, or to that one, beside the *whole* build of it: what differs. The graph that is updated is of
         this version, and with *tree* of that one. *is_tried*: where it is no update but a build, that is all."""
@@ -238,12 +252,14 @@ class Side:
         if self.build(f"{name}: before", repo, name, tree=tree) is None and tree is not None:
             del self.ran[f"{name}: before"]  # the other version could not build it, and that is told on its own side
             return {"mode": NONE}
+        if not self.wants(f"{name}: update", f"{name}: read"):
+            return {}
         self.git("checkout", "-q", "-f", "--detach", to or self.project["sha"], at=repo)
         mode = self.build(f"{name}: update", repo, name, "--incremental")
-        if mode == "full" and is_tried:
+        if (mode == "full" and is_tried) or not self.wants(f"{name}: read"):
             return {"mode": mode}
         updated = self.read(f"{name}: read", repo, name, "graph")
-        if updated is None:
+        if updated is None or whole is None:
             return {"mode": mode}
         a, b = whole["links"], updated["links"]
         nodes, now = whole["nodes"], updated["nodes"]
@@ -263,53 +279,72 @@ class Side:
         ]
         if self.project.get("made"):  # the last commit alone: what arrives has to be seen by an update
             spans = [1]
+        if not self.wants_some_of(f"the last {spans[-1]} commits"):  # a second run has the one span of the first
+            return
         for many in spans:
             why = f"the last {many} commits"
             said = self.update(why, back[many], out["graph"], is_tried=many != spans[-1])
-            if said["mode"] in (None, "incremental") or many == spans[-1]:
+            if many == spans[-1] or said["mode"] in (None, "incremental"):
                 break
             for name in [name for name in list(self.ran) if name.startswith(why)]:
                 del self.ran[name]  # in place: the other steps write there, too
         out["updates"][why] = said
-        if self.after is not None:  # its graph and this version: only the new side has it
+        if self.after is not None and self.wants_some_of(OVER):  # its graph and this version: only the new side has it
             out["updates"][OVER] = self.update(OVER, back[many], out["graph"], self.after)
+
+    @staticmethod
+    def of_its_graph(name: str) -> list[str]:
+        """What is asked about a commit of the graph that lies there. The review is not: it builds both sides itself."""
+        return [f"{name}: {command}{whom}" for command in ("diff-impact", "pr") for whom in ("", ", for a person")]
 
     def commit(self, out: dict[str, Any], nth: int, commit: str, why: str) -> None:
         name = f"{commit[:12]}, {why}"
+        if not self.wants_some_of(name):
+            return
         repo, graph = self.repo, "whole"  # it is there for the pinned one
         if commit != self.project["sha"]:
             repo, graph = self.checkout(name, commit), name
-            if self.build(f"{name}: build", repo, name) is None:
+            if self.wants(f"{name}: build", *self.of_its_graph(name)) and self.build(f"{name}: build", repo, name) is None:
                 return
         spec, db = f"{commit}^..{commit}", ["--db", self.graph(graph)]
         asked = [("diff-impact", [spec, *db], ["--json"]), ("pr", ["--base", f"{commit}^", "--head", commit, *db], ["--json"])]
         if nth == 0:  # it builds both sides of the commit itself, and asks no model
             asked.append(("review", [spec, "--no-model", "--no-cache", "--no-description"], ["--format", "json"]))
+        if nth == 0 and self.project.get("made"):  # a real one is asked where the graph of the commit before is there
+            asked.append((judge.HANDED, [spec, "--no-cache"], ["--format", "json"]))
         for command, args, as_json in asked:
-            self.said(out, f"{name}: {command}", repo, commit, command, *args, *as_json)
-            if nth == 0:  # other code writes the text
+            if self.wants(f"{name}: {command}"):
+                self.said(out, f"{name}: {command}", repo, commit, command, *args, *as_json)
+            if nth == 0 and command != judge.HANDED and self.wants(f"{name}: {command}, for a person"):  # other code writes the text
                 self.cli(f"{name}: {command}, for a person", repo, command, *args)
 
     def said(self, out: dict[str, Any], name: str, repo: Path, commit: str, *args: str) -> None:
         """What a command answers about a commit, and the lines that it names."""
         answer = out["answers"][name] = self.json(name, repo, *args)
+        checks = (answer or {}).get("checks")
+        if isinstance(checks, dict) and (
+            why := checks.pop("error", None)
+        ):  # a ``pr`` ends well where its checks do not, and says so in its answer
+            self.ran[name] |= {"end": "no checks", "why": why}
         named = {what for _, what in judge.Told(answer or {}).named}
         out["texts"].update({f"{commit[:12]}:{place}": text for place, text in self.texts(repo, named).items()})
 
     def one_update(self, out: dict[str, Any], commit: str) -> None:
         """One commit for who has built the one before it, beside a whole build of that commit."""
         whole = out["graph"]
-        if commit != self.project["sha"]:
+        if commit != self.project["sha"] and self.wants_some_of(f"{ONE}, whole"):
             name = f"{ONE}, whole"
             repo = self.checkout(name, commit)
             whole = None if self.build(f"{name}: build", repo, name) is None else self.read(f"{name}: read", repo, name, "graph")
-        if whole is not None:
+        if self.wants_some_of(ONE) and (whole is not None or self.only is not None):
             out["updates"][ONE] = self.update(ONE, f"{commit}^", whole, to=commit)
 
     def one_review(self, out: dict[str, Any], commit: str) -> None:
-        """A review and a ``pr`` for who has built the commit before, where a build puts it. They keep their own graphs beside it, so each of the two
-        begins with what lay there before, in a checkout that nothing else works in."""
+        """A review, what it hands to a model, and a ``pr`` for who has built the commit before, where a build puts it. They keep their own graphs
+        beside it, so each begins with what lay there before, in a checkout that nothing else works in."""
         name = f"{commit[:12]}, {ONE}"  # as every answer about a commit: what it says for certain is held against merged code
+        if not self.wants_some_of(name):
+            return
         repo = self.checkout(name, f"{commit}^")
         state, kept = repo / ".code-intel", self.work / "kept-state"
         db = ("--db", str(state / "graph.db"))  # said, for a command looks for it below the folder that it is started in
@@ -319,8 +354,11 @@ class Side:
         shutil.copytree(state, kept, symlinks=True)
         for command, args in (
             ("review", [f"{commit}^..{commit}", "--no-model", "--no-description", "--format", "json"]),
+            (judge.HANDED, [f"{commit}^..{commit}"]),  # as much as a model gets, and it asks none
             ("pr", ["--base", f"{commit}^", "--head", commit, *db, "--json"]),
         ):
+            if not self.wants(f"{name}: {command}"):
+                continue
             shutil.rmtree(state)
             shutil.copytree(kept, state, symlinks=True)
             self.said(out, f"{name}: {command}", repo, commit, command, *args)
@@ -337,15 +375,20 @@ class Side:
         self.say("begins    to lay it out")
         self.fetch()
         out: dict[str, Any] = {"project": self.project["name"], "graph": None, "updates": {}, "answers": {}, "texts": {}}
-        if self.build("build", self.repo, "whole") is not None:
+        commits = self.commits() if "repos" not in self.project else []
+        on_it = [step for commit, why in commits if commit == self.project["sha"] for step in self.of_its_graph(f"{commit[:12]}, {why}")]
+        if (
+            self.wants("build", "read", judge.QUESTIONS, "dead", "dead, for a person", *on_it)
+            and self.build("build", self.repo, "whole") is not None
+            and self.wants("read")
+        ):
             out["graph"] = self.read("read", self.repo, "whole", "graph")
         with ThreadPoolExecutor(int(os.environ.get("GATE_AT_ONCE", "3"))) as pool:
-            commits = self.commits() if "repos" not in self.project else []
-            if out["graph"] is None:  # nothing to hold an update beside; the other commits are told by themselves
+            if out["graph"] is None and self.only is None:  # nothing to hold an update beside; the other commits are told by themselves
                 commits = [each for each in commits if each[0] != self.project["sha"]]
             # the longest first, each in a lane of its own: one after the other they are longer than a job may be
             steps = [pool.submit(self.commit, out, 0, *each) for each in commits[:1]]
-            if "repos" not in self.project and out["graph"] is not None:
+            if "repos" not in self.project and (out["graph"] is not None or self.only is not None):
                 steps.append(pool.submit(self.updates, out))
             if not self.project.get("made"):
                 steps += [pool.submit(small, out, commit) for commit, _ in commits[:1] for small in (self.one_update, self.one_review)]
@@ -363,6 +406,7 @@ def main() -> None:
     asked.add_argument("out", type=Path)
     asked.add_argument("--than", type=Path)
     asked.add_argument("--after", type=Path)
+    asked.add_argument("--only", type=Path)
     args = asked.parse_args()
     known = {each["name"]: each for each in json.loads((HERE / "projects.json").read_text())}
     than = {part["project"]: part for part in judge.parts(args.than)} if args.than else {}
@@ -373,10 +417,14 @@ def main() -> None:
         asked_for = [{**project, "name": f"{name}: {kind}", "kind": kind} for kind in kinds]
     else:
         asked_for = [project]
+    only = json.loads(args.only.read_text()) if args.only else {}
     out = []
-    for each in asked_for:
+    for each in [each for each in asked_for if not args.only or each["name"] in only]:
         with tempfile.TemporaryDirectory(prefix="gate-", ignore_cleanup_errors=True) as work:
-            side = Side(each, args.tree.resolve(), than.get(each["name"], {}), args.after and args.after.resolve(), Path(work).resolve())
+            steps = set(only[each["name"]]) if args.only else None
+            side = Side(
+                each, args.tree.resolve(), than.get(each["name"], {}), args.after and args.after.resolve(), Path(work).resolve(), steps
+            )
             out.append(side.all())
     args.out.write_bytes(gzip.compress(json.dumps(out).encode(), mtime=0))
 

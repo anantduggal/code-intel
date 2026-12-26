@@ -8,6 +8,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -249,6 +250,63 @@ def test_what_neither_side_can_do_is_told_by_name(tmp_path: Path, monkeypatch: p
         "shop | on neither side | one: diff-impact | crash: KeyError: 'a'",
         f"shop | on neither side | impact {PRICE} | ValueError: b",
     ]
+
+
+@pytest.mark.parametrize(
+    ("loses", "told"),
+    [
+        ("nothing", []),
+        ("the finding", ["broken-call pay.py:pay:Function", "pay.py:5", "pay.py:5", "till.py:9"]),
+        ("a line of it", ["till.py:9"]),
+        ("the code around it", []),
+    ],
+)
+def test_what_a_model_is_handed_is_compared(loses: str, told: list[str]) -> None:
+    """A finding with six thousand places had no room there any more, and every other answer still had it."""
+
+    def handed(lines: list[tuple[str, int]], code: str) -> dict[str, Any]:
+        proof = [{"path": path, "line": line, "note": "one argument less", "snippet": "price(1)"} for path, line in lines]
+        flag = {
+            "rule": "broken-call",
+            "symbol": PAY,
+            "path": "pay.py",
+            "line": 5,
+            "proof": proof,
+            "context": [{"path": "a.py", "code": code}],
+        }
+        return {"budget": {"used": len(code)}, "omitted": {"flags": 0, "context_items": len(code)}, "flags": [flag] if lines else []}
+
+    lines = [("pay.py", 5), ("till.py", 9)]
+    after = handed({"the finding": [], "a line of it": lines[:1]}.get(loses, lines), "" if loses == "the code around it" else "price(1)")
+    sides = [copy.deepcopy(SIDE) for _ in range(2)]
+    for each, answer in zip(sides, (handed(lines, "price(1)"), after), strict=True):
+        name = f"one: {judge.HANDED}"
+        each["answers"], each["ran"][name] = {name: answer}, each["ran"]["build"]
+    assert sorted(fault.thing for fault in judge.judged(*sides)[0]) == told
+
+
+@pytest.mark.parametrize(("fails", "ends", "is_told"), [("both", 0, True), ("new", 1, False), ("base", 0, False)])
+def test_a_pr_whose_checks_failed_did_not_end_well(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fails: str, ends: int, is_told: bool
+) -> None:
+    """Its error stood in the answer with the name of a temporary folder, another one on each side: red for that alone, and the error itself was not told."""
+    for name in ("base", "new"):
+        one = side.Side({"name": "shop", "language": "python"}, tmp_path, {}, None, Path(tempfile.mkdtemp(dir=tmp_path)))
+        error = {"error": f"OSError: [Errno 36] File name too long: '{one.work}/<svg/a.json'"} if fails in ("both", name) else {}
+
+        def json_of(step: str, *_: Any, one: Any = one, error: dict[str, str] = error) -> dict[str, Any]:
+            one.ran[step] = {"end": "ok", "wall": 1.0, "cpu": 1.0, "mib": 9}
+            return {"checks": {"schema": 1, **error}, "removed": []}
+
+        monkeypatch.setattr(one, "json", json_of)
+        record = copy.deepcopy(SIDE) | {"texts": {}}
+        one.said(record, "one: pr", tmp_path, "0" * 40, "pr")
+        record["ran"] |= one.ran
+        (tmp_path / f"{name}.gz").write_bytes(gzip.compress(json.dumps(record).encode()))
+    monkeypatch.setattr(sys, "argv", ["judge", str(tmp_path / "base.gz"), str(tmp_path / "new.gz"), "--all", str(tmp_path / "all")])
+    assert judge.main() == ends
+    assert ("on neither side | one: pr | no checks: OSError" in (tmp_path / "all").read_text()) == is_told
+    assert ("File name too long" in capsys.readouterr().out) == (fails != "base")
 
 
 def test_an_answer_is_read_without_the_warnings_beside_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -642,6 +700,7 @@ def test_what_one_commit_costs_begins_with_the_graph_of_the_one_before_and_no_ot
     assert [step for step in seen if step[0].startswith(warm)] == [
         (f"{warm}: build", before, []),
         (f"{warm}: review", commit, ["graph.db"]),
+        (f"{warm}: {judge.HANDED}", commit, ["graph.db"]),
         (f"{warm}: pr", commit, ["graph.db"]),
     ]
     assert without_a_graph == {f"{cold}: review", f"{cold}: review, for a person"}
@@ -649,7 +708,12 @@ def test_what_one_commit_costs_begins_with_the_graph_of_the_one_before_and_no_ot
     assert out["updates"][judge.ONE] == {"mode": mode, "gone": [], "new": [], "says something else": [], "symbols": []}
     # merged code compiles, so an error that a warm answer tells is false, too
     told = {fault.where.rpartition(": ")[0] for fault in judge.certain({"answers": {}}, out, set(), judge.Notes())}
-    assert told == {f"{warm}: review", f"{warm}: pr", *(f"{cold}: {command}" for command in ("diff-impact", "pr", "review"))}
+    assert told == {
+        f"{warm}: review",
+        f"{warm}: {judge.HANDED}",
+        f"{warm}: pr",
+        *(f"{cold}: {command}" for command in ("diff-impact", "pr", "review")),
+    }
     assert out["texts"][f"{commit[:12]}:shop.py:1"] == "price = 2"
 
 
@@ -685,6 +749,79 @@ def test_seconds_are_measured_again_whatever_else_there_is(tmp_path: Path, monke
     for again, ends in (([], 3), (["--again", *both], 1), (["--again", both[0], both[0]], 1)):
         monkeypatch.setattr(sys, "argv", ["judge", *both, *again])
         assert judge.main() == ends
+
+
+def test_the_second_run_is_of_what_was_slow_and_clears_only_what_it_measured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A command that was slow and then crashes in the second run was taken for one that is slow by chance."""
+    ok = SIDE["ran"]["build"]
+    base = copy.deepcopy(SIDE)
+    base["ran"] |= {"one: review": dict(ok), "one: pr": dict(ok)}
+    slow = copy.deepcopy(base)
+    for name in ("one: review", "impact and callers"):
+        slow["ran"][name]["cpu"] = 40.0
+    first, second = (
+        {"ran": {"one: review": ok, "impact and callers": ok}, "answers": {}},
+        {"one: review": ok | {"end": "crash"}, "impact and callers": ok},
+    )
+    sides = {"base": base, "new": slow, "again": base | first, "quick": base | first, "crash": base | first | {"ran": second}}
+    for name, record in sides.items():
+        (tmp_path / name).write_bytes(gzip.compress(json.dumps(record).encode()))
+    both, steps = [str(tmp_path / "base"), str(tmp_path / "new")], tmp_path / "slow"
+    for again, ends in (([], 3), (["again", "quick"], 0), (["again", "crash"], 1)):
+        more = ["--again", *(str(tmp_path / each) for each in again)] if again else ["--slow", str(steps)]
+        monkeypatch.setattr(sys, "argv", ["judge", *both, *more])
+        assert judge.main() == ends, again
+    assert json.loads(steps.read_text()) == {"shop": ["impact and callers", "one: review"]}
+
+
+def test_a_second_run_makes_the_slow_steps_and_the_builds_they_stand_on(
+    git_repo: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole project was measured once more for one command: half an hour for sympy, an hour for deno."""
+    made = git_repo("shop")
+    shas = [(made.write("shop.py", f"price = {n}\n"), made.commit(f"commit {n}"))[1] for n in range(4)]
+    pinned, before = f"{shas[3][:12]}, one of the last", f"{shas[2][:12]}, one of the last"
+    warm, over, one_whole = f"{shas[3][:12]}, {judge.ONE}", "the last 2 commits", f"{judge.ONE}, whole"
+
+    def ran(only: set[str] | None, than: dict[str, Any]) -> set[str]:
+        with tempfile.TemporaryDirectory(dir=tmp_path) as work:
+            one = side.Side({"name": "shop", "language": "python", "sha": shas[3]}, tmp_path, than, None, Path(work), only)
+            one.repo = Path(work) / "repo"
+            subprocess.run(["git", "clone", "-q", str(made.path), str(one.repo)], check=True)
+            steps = []
+
+            def run(name: str, *args: str, tree: Path | None = None) -> str:
+                steps.append(name)
+                if args[0].endswith("ask.py"):
+                    Path(args[3]).write_text(json.dumps({"links": {}, "nodes": {}} if args[4] == "graph" else {}))
+                elif args[2] == "build":
+                    (Path(args[args.index("--repo") + 1]) / ".code-intel").mkdir(exist_ok=True)
+                return json.dumps({"mode": "incremental"})
+
+            monkeypatch.setattr(one, "run", run)
+            monkeypatch.setattr(one, "fetch", lambda: None)
+            one.all()
+            assert len(steps) == len(set(steps))
+            return set(steps)
+
+    first = ran(None, {})
+    than = {"updates": {over: {}, judge.ONE: {}}}
+    stands_on = {
+        "build": set(),
+        judge.QUESTIONS: {"build"},
+        "dead, for a person": {"build"},
+        f"{pinned}: review": set(),
+        f"{pinned}: pr, for a person": {"build"},
+        f"{before}: pr": {f"{before}: build"},
+        f"{over}: update": {f"{over}: before"},
+        f"{over}: read": {f"{over}: before", f"{over}: update"},
+        f"{judge.ONE}: update": {f"{judge.ONE}: before"},
+        f"{warm}: pr": {f"{warm}: build"},
+    }
+    assert first >= stands_on.keys() and f"{one_whole}: build" not in first  # the pinned commit is the one that is asked about
+    for step in first:
+        steps = ran({step}, than)
+        assert step in steps and (step not in stands_on or steps == {step} | stands_on[step]), step
 
 
 @pytest.mark.parametrize(

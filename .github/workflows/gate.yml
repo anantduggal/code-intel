@@ -89,27 +89,55 @@ jobs:
         run: python3 gate/eval/gate/side.py "$PROJECT" new new.json.gz --than base.json.gz --after base
 
       - name: Beside each other
+        id: first
         run: |
           set -o pipefail
-          named=()
+          : > named
           for file in new/eval/gate/named/*.txt; do
-            [ -e "$file" ] && [ ! -e "base/${file#new/}" ] && named+=("$file")
+            if [ -e "$file" ] && [ ! -e "base/${file#new/}" ]; then echo "$file" >> named; fi
           done
-          judge() { python3 gate/eval/gate/judge.py base.json.gz new.json.gz --all all.txt --named "${named[@]}" "$@" | tee said.txt; }
+          mapfile -t named < named
           code=0
-          judge || code=$?
-          if [ "$code" = 3 ]; then  # the machine or the version: both once more on this one
-            python3 gate/eval/gate/side.py "$PROJECT" base again-base.json.gz
-            python3 gate/eval/gate/side.py "$PROJECT" new again-new.json.gz --than again-base.json.gz --after base
-            code=0
-            judge --again again-base.json.gz again-new.json.gz || code=$?
-          fi
+          python3 gate/eval/gate/judge.py base.json.gz new.json.gz --all all.txt --slow slow.json --named "${named[@]}" | tee said.txt || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      # What it says already is there for whoever waits, before anything is measured once more
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.first.outputs.code == '3' }}
+        with:
+          name: first-${{ matrix.run.kept }}-${{ matrix.run.shown }}
+          path: |
+            said.txt
+            all.txt
+            slow.json
+          retention-days: 7
+          overwrite: true
+
+      # The machine or the version: what was slow once more, on both sides and on this one machine
+      - name: What was slow, once more
+        id: again
+        if: ${{ steps.first.outputs.code == '3' }}
+        run: |
+          set -o pipefail
+          mapfile -t named < named
+          for side in base new; do
+            python3 gate/eval/gate/side.py "$PROJECT" "$side" "again-$side.json.gz" --than base.json.gz --only slow.json
+          done
+          code=0
+          python3 gate/eval/gate/judge.py base.json.gz new.json.gz --all all.txt --again again-base.json.gz again-new.json.gz --named "${named[@]}" | tee said.txt || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: What it says
+        env:
+          CODE: ${{ steps.again.outputs.code || steps.first.outputs.code }}
+        run: |
+          mapfile -t named < named
           { echo '```'; head -c 60000 said.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # What neither version could do is not compared, and the job is green: this puts it on the page of the whole run
           python3 gate/eval/gate/spread.py --of "$PROJECT" base.json.gz new.json.gz --named "${named[@]}" > seconds.json
           neither=$(grep -F ' | on neither side | ' all.txt | head -20 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' || true)
-          [ -z "$neither" ] || echo "::warning title=Not compared, it fails on both sides::$neither"
-          exit "$code"
+          [ -z "$neither" ] || echo "::warning title=Not compared, the present version fails here, too::$neither"
+          exit "$CODE"
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() }} # a job that ran out of time has said something, too

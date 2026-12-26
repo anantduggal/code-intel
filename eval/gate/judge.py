@@ -1,10 +1,11 @@
 """Holds what a new version of code-intel does with a real project beside what the present one does::
 
-    python eval/gate/judge.py BASE.json.gz NEW.json.gz [--named FILE ...] [--again BASE.json.gz NEW.json.gz]
+    python eval/gate/judge.py BASE.json.gz NEW.json.gz [--named FILE ...] [--slow OUT.json] [--again BASE.json.gz NEW.json.gz]
 
 Both files are of :mod:`side`. It ends with 1 where something that worked is gone, less sure, slower or ends in an error, and where the new version says
 for certain what the present one does not: a link, a caller that will break. It ends with 3 where seconds or memory are among what speaks against the
-new version, which a second run of both on one machine settles (*--again*), and with 0 where nothing does.
+new version, which a second run of both on one machine settles (*--again*), and with 0 where nothing does. The second run is of the steps in *--slow*
+alone, by project.
 
 A change that means it names it: a line ``project | what | where | why | how many`` in a FILE, as ``tokio | link | CALLS * => src/lib.rs:Bus.* | * | 12`` or
 ``nebula | answer | impact * | no more under 'lines_without_a_link* | 5067``. The number has to be right, and some of what a line covers is printed, for
@@ -46,6 +47,8 @@ OVER = "over the graph of the present version"
 NONE = "the present version makes no graph"
 #: The update over one ordinary commit, and the review of it
 ONE = "one commit"
+#: The command that prints what a review hands to a model: each finding with the lines that show it, as many as there is room for
+HANDED = "review-context"
 #: What stands there is told to be wrong
 SAYS_IT_FAILS = ("findings", "removed", "dead_code", "removed, referenced_by", "confirmed", "unreachable")
 NOT_RUN = "it did not run on the new side"
@@ -85,6 +88,9 @@ ASIDE = (
     "base",
     "head",
     "summary",
+    "timings",
+    "budget",
+    "omitted",
 )
 
 
@@ -445,6 +451,8 @@ class Told:
         self.named.add((heading, who))
         for word in ("called_at", "lines", "places"):
             self.places(heading, row.get(word) or (), file)
+        if isinstance(shown := row.get("proof"), list):  # the lines of a finding as a model gets them, each with its file
+            self.named.update((f"{heading}, proof", f"{each['path']}:{each['line']}") for each in shown)
         for milder in (row.get("also_at") or {}).values():
             self.places(heading, milder, file)
         if isinstance(line, int):
@@ -687,12 +695,19 @@ def _known() -> set[str]:
     return {" | ".join(part.strip() for part in line.split("|")) for line in lines if line and not line.startswith("#")}
 
 
+def _step(fault: Fault, side: dict[str, Any]) -> str:
+    """The step that took so long: what is said of all questions together is of the one that asks them."""
+    return fault.where if fault.where in side["ran"] else QUESTIONS
+
+
 def one(base: dict[str, Any], new: dict[str, Any], again: list[dict[str, Any]], names: list[Named], many: int) -> tuple[list[Fault], int]:
     """Prints what speaks against the new version in one project, and gives it with how the program should end."""
     found, notes = judged(base, new, None if ": " in base["project"] else _known())  # the callers of what is made are broken on purpose
     if again:  # what is slow in one of two runs only was the machine
         slow = {(f.what, f.where) for f in costs(again[0], again[1], Notes())}
-        once = [f for f in found if f.is_measured and (f.what, f.where) not in slow]
+        # A step that the second run could not measure has nothing that clears it
+        twice = {step for step, how in again[0]["ran"].items() if how["end"] == again[1]["ran"].get(step, {}).get("end") == "ok"}
+        once = [f for f in found if f.is_measured and (f.what, f.where) not in slow and _step(f, base) in twice]
         once.sort(key=lambda f: -float((re.search(r"-> ([\d.]+)", f.said) or ["", "0"])[1]))
         if once:
             notes.slowest["slow or large in one of two runs only"] = [f"{f.what} | {f.where} | {f.said}" for f in once]
@@ -727,6 +742,7 @@ def main() -> int:
     asked.add_argument("--again", type=Path, nargs=2)
     asked.add_argument("--shown", type=int, default=12)
     asked.add_argument("--all", type=Path)
+    asked.add_argument("--slow", type=Path)
     args = asked.parse_args()
     lines = [line for path in args.named for line in path.read_text().splitlines() if "|" in line and not line.startswith("#")]
     names = [Named.read(line) for line in lines]
@@ -735,13 +751,17 @@ def main() -> int:
         print(f"-- ended: not the same projects on both sides: {sorted(base.keys() ^ new.keys())}")
         return 1
     again = [{part["project"]: part for part in parts(path)} for path in args.again or ()]
-    everything, ends = [], {0}
+    everything, ends, slow = [], {0}, {}
     for project in base:
-        left, end = one(base[project], new[project], [side[project] for side in again], names, args.shown)
+        left, end = one(base[project], new[project], [side[project] for side in again if project in side], names, args.shown)
+        if steps := sorted({_step(fault, base[project]) for fault in left if fault.is_measured}):
+            slow[project] = steps
         everything += [f"{project} | {fault.what} | {fault.where} | {fault.said}\n" for fault in left]
         ends.add(end)
     if args.all:
         args.all.write_text("".join(everything))
+    if args.slow:
+        args.slow.write_text(json.dumps(slow))
     return 3 if 3 in ends else max(ends)  # what was measured is measured once more, whatever else there is
 
 
