@@ -158,6 +158,14 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that use i
   own methods and those of the traits written for it. The trait must be in scope. A bound of the workspace is met by an impl of the project, one
   such impl may lead to the next (four steps); one of std or of another crate by the project's own impl or derive. Of a type of another crate
   nobody here can say it: then the call is possible (0.6), and has no link where it is a type of std, which may have a method of that name.
+- **A type of another crate has methods itself**, and Rust takes these before a trait's: with `impl Creator for Arc<T>` in the project, `Arc::new(1)`
+  runs std's `new` and has no link, `Creator::new(1)` and `<Arc<_> as Creator>::new(1)` run the project's. A method that takes the value comes before
+  one of std that takes a reference to it, as in Rust. For std's types the list `pipeline/languages/rust_std_methods.txt` says what they have, for which
+  arguments (`HashMap::new` is for the hasher of std alone, `Cell::get` for what is `Copy`) and since which version, which counts where
+  `rust-toolchain` or `rust-version` names an older one; `tools/rust_std_methods.py` writes it from the documentation of a toolchain. For another crate
+  its source says it, in the version that `Cargo.lock` names for this package and with the features that the package asks for: from `vendor/` or from
+  cargo's folder on this machine (`CARGO_HOME`). It is read and never run. Where it is not there, or a macro or a derive can have written more, the
+  call is a possible one (0.6), with `metadata.receiver = "unread"`.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin that can be built with the call, marked `metadata.cfg_twin` where there are several. A `cfg` on

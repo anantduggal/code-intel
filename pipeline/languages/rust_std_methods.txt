@@ -1,0 +1,1367 @@
+# rustc 1.100.1; written by tools/rust_std_methods.py
+std::alloc::AllocError = Clone Copy Eq PartialEq
+std::alloc::Global = Allocator AllocatorClone Clone Copy Default
+std::alloc::Layout = Clone Copy Eq Hash PartialEq
+  impl Layout
+    from_size_align|.|1.28 from_size_align_unchecked|.|1.28 size|&|1.28 align|&|1.28 new|.|1.28 for_value|.|1.28 for_value_raw|.|1.99 dangling_ptr|&|1.95 align_to|&|1.44 pad_to_align|&|1.44 repeat|&|1.95 extend|&|1.44 repeat_packed|&|1.95 extend_packed|&|1.95 array|.|1.44
+std::alloc::LayoutError = Clone Eq PartialEq
+std::alloc::System = Allocator AllocatorClone Clone Copy Default
+std::alloc::LayoutErr is LayoutError
+std::any::TypeId = Clone Copy Eq Hash Ord PartialEq PartialOrd Send Sync
+  impl TypeId
+    of|.|1.0
+std::array::IntoIter
+  impl<T, const N: usize> IntoIter<T, N>
+    new|.|1.51 as_slice|&|1.51 as_mut_slice|&mut|1.51
+std::array::TryFromSliceError = Clone Copy
+std::ascii::EscapeDefault = Clone Iterator
+std::backtrace::BacktraceStatus = Eq PartialEq
+std::backtrace::Backtrace
+  impl Backtrace
+    capture|.|1.65 force_capture|.|1.65 disabled|.|1.65 status|&|1.65
+std::borrow::Cow
+  impl<B> Cow<'_, B>where B: ToOwned + ?Sized,
+    to_mut|&mut|1.0 into_owned|=|1.0
+std::boxed::Box = Allocator Deref DerefMut Unpin
+  impl<A> Box<dyn Any, A>where A: Allocator,
+    downcast|=|1.0
+  impl<A> Box<dyn Any + Send, A>where A: Allocator,
+    downcast|=|1.0
+  impl<A> Box<dyn Any + Sync + Send, A>where A: Allocator,
+    downcast|=|1.51
+  impl<T> Box<T>
+    new|.|1.0 new_uninit|.|1.82 new_zeroed|.|1.92 pin|.|1.33
+  impl<T, A> Box<T, A>where A: Allocator,
+    new_in|.|1.100 take|.|1.100 map|.|1.100
+  impl<T> Box<[T]>
+    new_uninit_slice|.|1.82 new_zeroed_slice|.|1.92
+  impl<T, A> Box<MaybeUninit<T>, A>where A: Allocator,
+    assume_init|=|1.82 write|.|1.87
+  impl<T, A> Box<[MaybeUninit<T>], A>where A: Allocator,
+    assume_init|=|1.82
+  impl<T> Box<T>where T: ?Sized,
+    from_raw|.|1.4 from_non_null|.|1.99 into_raw|.|1.4 into_non_null|.|1.99
+  impl<T, A> Box<T, A>where A: Allocator, T: ?Sized,
+    from_raw_in|.|1.100 from_non_null_in|.|1.100 into_raw_with_allocator|.|1.100 into_non_null_with_allocator|.|1.100 as_mut_ptr|.|1.98 as_ptr|.|1.98 allocator|.|1.100 leak|.|1.26 into_pin|.|1.63
+std::boxed::BoxedArrayIntoIter
+  impl<T, const N: usize, A> BoxedArrayIntoIter<T, N, A>where A: Allocator,
+    as_slice|&|1.99 as_mut_slice|&mut|1.99
+std::cell::BorrowError
+std::cell::BorrowMutError
+std::cell::Cell
+  impl<T> Cell<T>
+    new|.|1.0 set|&|1.0 swap|&|1.17 replace|&|1.17 into_inner|=|1.17
+  impl<T> Cell<T>where T: Copy,
+    get|&|1.0 update|&|1.88
+  impl<T> Cell<T>where T: ?Sized,
+    as_ptr|&|1.12 get_mut|&mut|1.11 from_mut|.|1.37
+  impl<T> Cell<T>where T: Default,
+    take|&|1.17
+  impl<T> Cell<[T]>
+    as_slice_of_cells|&|1.37
+  impl<T, const N: usize> Cell<[T; N]>
+    as_array_of_cells|&|1.91
+std::cell::LazyCell
+  impl<T, F> LazyCell<T, F>where F: FnOnce() -> T,
+    new|.|1.80 force|.|1.80 force_mut|.|1.94
+  impl<T, F> LazyCell<T, F>
+    get_mut|.|1.94 get|.|1.94
+std::cell::OnceCell = Default
+  impl<T> OnceCell<T>
+    new|.|1.70 get|&|1.70 get_mut|&mut|1.70 set|&|1.70 get_or_init|&|1.70 into_inner|=|1.70 take|&mut|1.70
+std::cell::Ref
+  impl<'b, T> Ref<'b, T>where T: ?Sized,
+    clone|.|1.15 map|.|1.8 filter_map|.|1.63 map_split|.|1.35
+std::cell::RefCell
+  impl<T> RefCell<T>
+    new|.|1.0 into_inner|=|1.0 replace|&|1.24 replace_with|&|1.35 swap|&|1.24
+  impl<T> RefCell<T>where T: ?Sized,
+    borrow|&|1.0 try_borrow|&|1.13 borrow_mut|&|1.0 try_borrow_mut|&|1.13 as_ptr|&|1.12 get_mut|&mut|1.11 try_borrow_unguarded|&|1.37
+  impl<T> RefCell<T>where T: Default,
+    take|&|1.50
+std::cell::RefMut
+  impl<'b, T> RefMut<'b, T>where T: ?Sized,
+    map|.|1.8 filter_map|.|1.63 map_split|.|1.35
+std::cell::UnsafeCell
+  impl<T> UnsafeCell<T>
+    new|.|1.0 into_inner|=|1.0 replace|&|1.100
+  impl<T> UnsafeCell<T>where T: ?Sized,
+    from_mut|.|1.84 get|&|1.0 get_mut|&mut|1.50 raw_get|.|1.56 as_ref_unchecked|&|1.100 as_mut_unchecked|&|1.100
+std::char::CharTryFromError = Clone Copy Eq PartialEq
+std::char::DecodeUtf16
+std::char::DecodeUtf16Error = Clone Eq PartialEq
+  impl DecodeUtf16Error
+    unpaired_surrogate|&|1.9
+std::char::EscapeDebug = Clone Iterator
+std::char::EscapeDefault = Clone Iterator
+std::char::EscapeUnicode = Clone Iterator
+std::char::ParseCharError = Clone Eq PartialEq
+std::char::ToLowercase = Clone Iterator
+std::char::ToUppercase = Clone Iterator
+std::char::TryFromCharError = Clone Copy Eq PartialEq
+std::cmp::Ordering = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl Ordering
+    is_eq|=|1.53 is_ne|=|1.53 is_lt|=|1.53 is_gt|=|1.53 is_le|=|1.53 is_ge|=|1.53 reverse|=|1.0 then|=|1.17 then_with|=|1.17
+std::cmp::Reverse
+std::collections::binary_heap::BinaryHeap = Default
+  impl<T> BinaryHeap<T>
+    new|.|1.0 with_capacity|.|1.0
+  impl<T, A> BinaryHeap<T, A>where T: Ord, A: Allocator,
+    peek_mut|&mut|1.12 pop|&mut|1.0 push|&mut|1.0 into_sorted_vec|=|1.5 append|&mut|1.11 retain|&mut|1.70
+  impl<T, A> BinaryHeap<T, A>where A: Allocator,
+    iter|&|1.0 peek|&|1.0 capacity|&|1.0 reserve_exact|&mut|1.0 reserve|&mut|1.0 try_reserve_exact|&mut|1.63 try_reserve|&mut|1.63 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 as_slice|&|1.80 into_vec|=|1.5 len|&|1.0 is_empty|&|1.0 drain|&mut|1.6 clear|&mut|1.0
+std::collections::binary_heap::Drain
+std::collections::binary_heap::IntoIter = Default Iterator
+std::collections::binary_heap::Iter = Iterator
+std::collections::binary_heap::PeekMut
+  impl<'a, T, A> PeekMut<'a, T, A>where T: Ord, A: Allocator,
+    pop|.|1.18
+std::collections::btree_map::Entry
+  impl<'a, K, V, A> Entry<'a, K, V, A>where K: Ord, A: AllocatorClone,
+    or_insert|=|1.0 or_insert_with|=|1.0 or_insert_with_key|=|1.50 key|&|1.10 and_modify|=|1.26 insert_entry|=|1.92
+  impl<'a, K, V, A> Entry<'a, K, V, A>where K: Ord, V: Default, A: AllocatorClone,
+    or_default|=|1.28
+std::collections::btree_map::BTreeMap = Default
+  impl<K, V> BTreeMap<K, V>
+    new|.|1.0
+  impl<K, V, A> BTreeMap<K, V, A>where A: AllocatorClone,
+    clear|&mut|1.0
+  impl<K, V, A> BTreeMap<K, V, A>where A: AllocatorClone,
+    get|&|1.0 get_key_value|&|1.40 first_key_value|&|1.66 first_entry|&mut|1.66 pop_first|&mut|1.66 last_key_value|&|1.66 last_entry|&mut|1.66 pop_last|&mut|1.66 contains_key|&|1.0 get_mut|&mut|1.0 insert|&mut|1.0 remove|&mut|1.0 remove_entry|&mut|1.45 retain|&mut|1.53 append|&mut|1.11 range|&|1.17 range_mut|&mut|1.17 entry|&mut|1.0 split_off|&mut|1.11 extract_if|&mut|1.91 into_keys|=|1.54 into_values|=|1.54
+  impl<K, V, A> BTreeMap<K, V, A>where A: AllocatorClone,
+    iter|&|1.0 iter_mut|&mut|1.0 keys|&|1.0 values|&|1.0 values_mut|&mut|1.10 len|&|1.0 is_empty|&|1.0
+std::collections::btree_map::ExtractIf
+std::collections::btree_map::IntoIter = Iterator
+std::collections::btree_map::IntoKeys = Iterator
+std::collections::btree_map::IntoValues = Iterator
+std::collections::btree_map::Iter = Default Iterator
+std::collections::btree_map::IterMut = Default Iterator
+std::collections::btree_map::Keys = Iterator
+std::collections::btree_map::OccupiedEntry
+  impl<'a, K, V, A> OccupiedEntry<'a, K, V, A>where K: Ord, A: AllocatorClone,
+    key|&|1.10 remove_entry|=|1.12 get|&|1.0 get_mut|&mut|1.0 into_mut|=|1.0 insert|&mut|1.0 remove|=|1.0
+std::collections::btree_map::Range = Iterator
+std::collections::btree_map::RangeMut = Iterator
+std::collections::btree_map::VacantEntry
+  impl<'a, K, V, A> VacantEntry<'a, K, V, A>where K: Ord, A: AllocatorClone,
+    key|&|1.10 into_key|=|1.12 insert|=|1.0 insert_entry|=|1.92
+std::collections::btree_map::Values = Iterator
+std::collections::btree_map::ValuesMut = Iterator
+std::collections::btree_set::BTreeSet = Default
+  impl<T> BTreeSet<T>
+    new|.|1.0
+  impl<T, A> BTreeSet<T, A>where A: AllocatorClone,
+    range|&|1.17 difference|&|1.0 symmetric_difference|&|1.0 intersection|&|1.0 union|&|1.0 clear|&mut|1.0 contains|&|1.0 get|&|1.9 is_disjoint|&|1.0 is_subset|&|1.0 is_superset|&|1.0 first|&|1.66 last|&|1.66 pop_first|&mut|1.66 pop_last|&mut|1.66 insert|&mut|1.0 replace|&mut|1.9 remove|&mut|1.0 take|&mut|1.9 retain|&mut|1.53 append|&mut|1.11 split_off|&mut|1.11 extract_if|&mut|1.91 iter|&|1.0 len|&|1.0 is_empty|&|1.0
+std::collections::btree_set::Difference
+std::collections::btree_set::ExtractIf
+std::collections::btree_set::Intersection
+std::collections::btree_set::IntoIter = Iterator
+std::collections::btree_set::Iter = Iterator
+std::collections::btree_set::Range = Iterator
+std::collections::btree_set::SymmetricDifference
+std::collections::btree_set::Union
+std::collections::hash_map::Entry
+  impl<'a, K, V, A: Allocator> Entry<'a, K, V, A>
+    or_insert|=|1.0 or_insert_with|=|1.0 or_insert_with_key|=|1.50 key|&|1.10 and_modify|=|1.26 insert_entry|=|1.83
+  impl<'a, K, V: Default> Entry<'a, K, V>
+    or_default|=|1.28
+std::collections::hash_map::DefaultHasher = Clone Default
+  impl DefaultHasher
+    new|.|1.13
+std::collections::hash_map::Drain = Iterator
+std::collections::hash_map::ExtractIf
+std::collections::hash_map::HashMap
+  impl<K, V> HashMap<K, V, RandomState>
+    new|.|1.0 with_capacity|.|1.0
+  impl<K, V, S> HashMap<K, V, S>
+    with_hasher|.|1.7 with_capacity_and_hasher|.|1.7
+  impl<K, V, S, A: Allocator> HashMap<K, V, S, A>
+    capacity|&|1.0 keys|&|1.0 into_keys|=|1.54 values|&|1.0 values_mut|&mut|1.10 into_values|=|1.54 iter|&|1.0 iter_mut|&mut|1.0 len|&|1.0 is_empty|&|1.0 drain|&mut|1.6 extract_if|&mut|1.88 retain|&mut|1.18 clear|&mut|1.0 hasher|&|1.9
+  impl<K, V, S, A> HashMap<K, V, S, A>where K: Eq + Hash, S: BuildHasher, A: Allocator,
+    reserve|&mut|1.0 try_reserve|&mut|1.57 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 entry|&mut|1.0 get|&|1.0 get_key_value|&|1.40 get_disjoint_mut|&mut|1.86 get_disjoint_unchecked_mut|&mut|1.86 contains_key|&|1.0 get_mut|&mut|1.0 insert|&mut|1.0 remove|&mut|1.0 remove_entry|&mut|1.27
+std::collections::hash_map::IntoIter = Default Iterator
+std::collections::hash_map::IntoKeys = Default Iterator
+std::collections::hash_map::IntoValues = Default Iterator
+std::collections::hash_map::Iter = Iterator
+std::collections::hash_map::IterMut = Iterator
+std::collections::hash_map::Keys = Iterator
+std::collections::hash_map::OccupiedEntry
+  impl<'a, K, V, A: Allocator> OccupiedEntry<'a, K, V, A>
+    key|&|1.10 remove_entry|=|1.12 get|&|1.0 get_mut|&mut|1.0 into_mut|=|1.0 insert|&mut|1.0 remove|=|1.0
+std::collections::hash_map::RandomState = BuildHasher Clone Default
+  impl RandomState
+    new|.|1.7
+std::collections::hash_map::VacantEntry
+  impl<'a, K: 'a, V: 'a, A: Allocator> VacantEntry<'a, K, V, A>
+    key|&|1.10 into_key|=|1.12 insert|=|1.0 insert_entry|=|1.83
+std::collections::hash_map::Values = Iterator
+std::collections::hash_map::ValuesMut = Iterator
+std::collections::hash_set::Difference
+std::collections::hash_set::Drain = Iterator
+std::collections::hash_set::ExtractIf
+std::collections::hash_set::HashSet
+  impl<T> HashSet<T, RandomState>
+    new|.|1.0 with_capacity|.|1.0
+  impl<T, S> HashSet<T, S>
+    with_hasher|.|1.7 with_capacity_and_hasher|.|1.7
+  impl<T, S, A: Allocator> HashSet<T, S, A>
+    capacity|&|1.0 iter|&|1.0 len|&|1.0 is_empty|&|1.0 drain|&mut|1.6 extract_if|&mut|1.88 retain|&mut|1.18 clear|&mut|1.0 hasher|&|1.9
+  impl<T, S, A> HashSet<T, S, A>where T: Eq + Hash, S: BuildHasher, A: Allocator,
+    reserve|&mut|1.0 try_reserve|&mut|1.57 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 difference|&|1.0 symmetric_difference|&|1.0 intersection|&|1.0 union|&|1.0 contains|&|1.0 get|&|1.9 is_disjoint|&|1.0 is_subset|&|1.0 is_superset|&|1.0 insert|&mut|1.0 replace|&mut|1.9 remove|&mut|1.0 take|&mut|1.9
+std::collections::hash_set::Intersection
+std::collections::hash_set::IntoIter = Default Iterator
+std::collections::hash_set::Iter = Iterator
+std::collections::hash_set::SymmetricDifference
+std::collections::hash_set::Union
+std::collections::linked_list::ExtractIf
+std::collections::linked_list::IntoIter = Default Iterator
+std::collections::linked_list::Iter = Iterator
+std::collections::linked_list::IterMut = Iterator
+std::collections::linked_list::LinkedList = Default
+  impl<T> LinkedList<T>
+    new|.|1.0 append|&mut|1.0
+  impl<T, A> LinkedList<T, A>where A: Allocator,
+    iter|&|1.0 iter_mut|&mut|1.0 is_empty|&|1.0 len|&|1.0 clear|&mut|1.0 contains|&|1.12 front|&|1.0 front_mut|&mut|1.0 back|&|1.0 back_mut|&mut|1.0 push_front|&mut|1.0 push_front_mut|&mut|1.95 pop_front|&mut|1.0 push_back|&mut|1.0 push_back_mut|&mut|1.95 pop_back|&mut|1.0 split_off|&mut|1.0 extract_if|&mut|1.87
+std::collections::BTreeMap = Default
+  impl<K, V> BTreeMap<K, V>
+    new|.|1.0
+  impl<K, V, A> BTreeMap<K, V, A>where A: AllocatorClone,
+    clear|&mut|1.0
+  impl<K, V, A> BTreeMap<K, V, A>where A: AllocatorClone,
+    get|&|1.0 get_key_value|&|1.40 first_key_value|&|1.66 first_entry|&mut|1.66 pop_first|&mut|1.66 last_key_value|&|1.66 last_entry|&mut|1.66 pop_last|&mut|1.66 contains_key|&|1.0 get_mut|&mut|1.0 insert|&mut|1.0 remove|&mut|1.0 remove_entry|&mut|1.45 retain|&mut|1.53 append|&mut|1.11 range|&|1.17 range_mut|&mut|1.17 entry|&mut|1.0 split_off|&mut|1.11 extract_if|&mut|1.91 into_keys|=|1.54 into_values|=|1.54
+  impl<K, V, A> BTreeMap<K, V, A>where A: AllocatorClone,
+    iter|&|1.0 iter_mut|&mut|1.0 keys|&|1.0 values|&|1.0 values_mut|&mut|1.10 len|&|1.0 is_empty|&|1.0
+std::collections::BTreeSet = Default
+  impl<T> BTreeSet<T>
+    new|.|1.0
+  impl<T, A> BTreeSet<T, A>where A: AllocatorClone,
+    range|&|1.17 difference|&|1.0 symmetric_difference|&|1.0 intersection|&|1.0 union|&|1.0 clear|&mut|1.0 contains|&|1.0 get|&|1.9 is_disjoint|&|1.0 is_subset|&|1.0 is_superset|&|1.0 first|&|1.66 last|&|1.66 pop_first|&mut|1.66 pop_last|&mut|1.66 insert|&mut|1.0 replace|&mut|1.9 remove|&mut|1.0 take|&mut|1.9 retain|&mut|1.53 append|&mut|1.11 split_off|&mut|1.11 extract_if|&mut|1.91 iter|&|1.0 len|&|1.0 is_empty|&|1.0
+std::collections::BinaryHeap = Default
+  impl<T> BinaryHeap<T>
+    new|.|1.0 with_capacity|.|1.0
+  impl<T, A> BinaryHeap<T, A>where T: Ord, A: Allocator,
+    peek_mut|&mut|1.12 pop|&mut|1.0 push|&mut|1.0 into_sorted_vec|=|1.5 append|&mut|1.11 retain|&mut|1.70
+  impl<T, A> BinaryHeap<T, A>where A: Allocator,
+    iter|&|1.0 peek|&|1.0 capacity|&|1.0 reserve_exact|&mut|1.0 reserve|&mut|1.0 try_reserve_exact|&mut|1.63 try_reserve|&mut|1.63 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 as_slice|&|1.80 into_vec|=|1.5 len|&|1.0 is_empty|&|1.0 drain|&mut|1.6 clear|&mut|1.0
+std::collections::HashMap
+  impl<K, V> HashMap<K, V, RandomState>
+    new|.|1.0 with_capacity|.|1.0
+  impl<K, V, S> HashMap<K, V, S>
+    with_hasher|.|1.7 with_capacity_and_hasher|.|1.7
+  impl<K, V, S, A: Allocator> HashMap<K, V, S, A>
+    capacity|&|1.0 keys|&|1.0 into_keys|=|1.54 values|&|1.0 values_mut|&mut|1.10 into_values|=|1.54 iter|&|1.0 iter_mut|&mut|1.0 len|&|1.0 is_empty|&|1.0 drain|&mut|1.6 extract_if|&mut|1.88 retain|&mut|1.18 clear|&mut|1.0 hasher|&|1.9
+  impl<K, V, S, A> HashMap<K, V, S, A>where K: Eq + Hash, S: BuildHasher, A: Allocator,
+    reserve|&mut|1.0 try_reserve|&mut|1.57 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 entry|&mut|1.0 get|&|1.0 get_key_value|&|1.40 get_disjoint_mut|&mut|1.86 get_disjoint_unchecked_mut|&mut|1.86 contains_key|&|1.0 get_mut|&mut|1.0 insert|&mut|1.0 remove|&mut|1.0 remove_entry|&mut|1.27
+std::collections::HashSet
+  impl<T> HashSet<T, RandomState>
+    new|.|1.0 with_capacity|.|1.0
+  impl<T, S> HashSet<T, S>
+    with_hasher|.|1.7 with_capacity_and_hasher|.|1.7
+  impl<T, S, A: Allocator> HashSet<T, S, A>
+    capacity|&|1.0 iter|&|1.0 len|&|1.0 is_empty|&|1.0 drain|&mut|1.6 extract_if|&mut|1.88 retain|&mut|1.18 clear|&mut|1.0 hasher|&|1.9
+  impl<T, S, A> HashSet<T, S, A>where T: Eq + Hash, S: BuildHasher, A: Allocator,
+    reserve|&mut|1.0 try_reserve|&mut|1.57 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 difference|&|1.0 symmetric_difference|&|1.0 intersection|&|1.0 union|&|1.0 contains|&|1.0 get|&|1.9 is_disjoint|&|1.0 is_subset|&|1.0 is_superset|&|1.0 insert|&mut|1.0 replace|&mut|1.9 remove|&mut|1.0 take|&mut|1.9
+std::collections::LinkedList = Default
+  impl<T> LinkedList<T>
+    new|.|1.0 append|&mut|1.0
+  impl<T, A> LinkedList<T, A>where A: Allocator,
+    iter|&|1.0 iter_mut|&mut|1.0 is_empty|&|1.0 len|&|1.0 clear|&mut|1.0 contains|&|1.12 front|&|1.0 front_mut|&mut|1.0 back|&|1.0 back_mut|&mut|1.0 push_front|&mut|1.0 push_front_mut|&mut|1.95 pop_front|&mut|1.0 push_back|&mut|1.0 push_back_mut|&mut|1.95 pop_back|&mut|1.0 split_off|&mut|1.0 extract_if|&mut|1.87
+std::collections::TryReserveError = Clone Eq PartialEq
+std::collections::VecDeque = Default
+  impl<T> VecDeque<T>
+    new|.|1.0 with_capacity|.|1.0
+  impl<T, A> VecDeque<T, A>where A: Allocator,
+    get|&|1.0 get_mut|&mut|1.0 swap|&mut|1.0 capacity|&|1.0 reserve_exact|&mut|1.0 reserve|&mut|1.0 try_reserve_exact|&mut|1.57 try_reserve|&mut|1.57 shrink_to_fit|&mut|1.5 shrink_to|&mut|1.56 truncate|&mut|1.16 retain_back|&mut|1.99 iter|&|1.0 iter_mut|&mut|1.0 as_slices|&|1.5 as_mut_slices|&mut|1.5 len|&|1.0 is_empty|&|1.0 range|&|1.51 range_mut|&mut|1.51 drain|&mut|1.6 clear|&mut|1.0 contains|&|1.12 front|&|1.0 front_mut|&mut|1.0 back|&|1.0 back_mut|&mut|1.0 pop_front|&mut|1.0 pop_back|&mut|1.0 pop_front_if|&mut|1.93 pop_back_if|&mut|1.93 push_front|&mut|1.0 push_front_mut|&mut|1.95 push_back|&mut|1.0 push_back_mut|&mut|1.95 swap_remove_front|&mut|1.5 swap_remove_back|&mut|1.5 insert|&mut|1.5 insert_mut|&mut|1.95 remove|&mut|1.0 split_off|&mut|1.4 append|&mut|1.4 retain|&mut|1.4 retain_mut|&mut|1.61 resize_with|&mut|1.33 make_contiguous|&mut|1.48 rotate_left|&mut|1.36 rotate_right|&mut|1.36 binary_search|&|1.54 binary_search_by|&|1.54 binary_search_by_key|&|1.54 partition_point|&|1.54
+  impl<T, A> VecDeque<T, A>where T: Clone, A: Allocator,
+    resize|&mut|1.16
+std::collections::vec_deque::Drain
+std::collections::vec_deque::IntoIter = Iterator
+std::collections::vec_deque::Iter = Iterator
+std::collections::vec_deque::IterMut = Iterator
+std::collections::vec_deque::VecDeque = Default
+  impl<T> VecDeque<T>
+    new|.|1.0 with_capacity|.|1.0
+  impl<T, A> VecDeque<T, A>where A: Allocator,
+    get|&|1.0 get_mut|&mut|1.0 swap|&mut|1.0 capacity|&|1.0 reserve_exact|&mut|1.0 reserve|&mut|1.0 try_reserve_exact|&mut|1.57 try_reserve|&mut|1.57 shrink_to_fit|&mut|1.5 shrink_to|&mut|1.56 truncate|&mut|1.16 retain_back|&mut|1.99 iter|&|1.0 iter_mut|&mut|1.0 as_slices|&|1.5 as_mut_slices|&mut|1.5 len|&|1.0 is_empty|&|1.0 range|&|1.51 range_mut|&mut|1.51 drain|&mut|1.6 clear|&mut|1.0 contains|&|1.12 front|&|1.0 front_mut|&mut|1.0 back|&|1.0 back_mut|&mut|1.0 pop_front|&mut|1.0 pop_back|&mut|1.0 pop_front_if|&mut|1.93 pop_back_if|&mut|1.93 push_front|&mut|1.0 push_front_mut|&mut|1.95 push_back|&mut|1.0 push_back_mut|&mut|1.95 swap_remove_front|&mut|1.5 swap_remove_back|&mut|1.5 insert|&mut|1.5 insert_mut|&mut|1.95 remove|&mut|1.0 split_off|&mut|1.4 append|&mut|1.4 retain|&mut|1.4 retain_mut|&mut|1.61 resize_with|&mut|1.33 make_contiguous|&mut|1.48 rotate_left|&mut|1.36 rotate_right|&mut|1.36 binary_search|&|1.54 binary_search_by|&|1.54 binary_search_by_key|&|1.54 partition_point|&|1.54
+  impl<T, A> VecDeque<T, A>where T: Clone, A: Allocator,
+    resize|&mut|1.16
+std::env::VarError = Clone Eq PartialEq
+std::env::Args = Iterator
+std::env::ArgsOs = Iterator
+std::env::JoinPathsError
+std::env::SplitPaths = Iterator
+std::env::Vars = Iterator
+std::env::VarsOs = Iterator
+std::ffi::c_str::FromBytesWithNulError = Clone Copy Eq PartialEq
+std::ffi::c_str::CStr = CloneToUninit Eq Hash Ord PartialEq PartialOrd ToOwned
+  impl CStr
+    from_ptr|.|1.0 from_bytes_until_nul|.|1.69 from_bytes_with_nul|.|1.10 from_bytes_with_nul_unchecked|.|1.10 as_ptr|&|1.0 count_bytes|&|1.79 is_empty|&|1.71 to_bytes|&|1.0 to_bytes_with_nul|&|1.0 to_str|&|1.4
+  impl CStr
+    to_string_lossy|&|1.4 into_c_string|Box<CStr>|1.20
+std::ffi::c_str::CString = Clone Default Deref Eq Hash Ord PartialEq PartialOrd
+  impl CString
+    new|.|1.0 from_vec_unchecked|.|1.0 from_raw|.|1.4 into_raw|=|1.4 into_string|=|1.7 into_bytes|=|1.7 into_bytes_with_nul|=|1.7 as_bytes|&|1.0 as_bytes_with_nul|&|1.0 as_c_str|&|1.20 into_boxed_c_str|=|1.20 from_vec_with_nul_unchecked|.|1.58 from_vec_with_nul|.|1.58
+std::ffi::c_str::FromBytesUntilNulError = Clone Copy Eq PartialEq
+std::ffi::c_str::FromVecWithNulError = Clone Eq PartialEq
+  impl FromVecWithNulError
+    as_bytes|&|1.58 into_bytes|=|1.58
+std::ffi::c_str::IntoStringError = Clone Eq PartialEq
+  impl IntoStringError
+    into_cstring|=|1.7 utf8_error|&|1.7
+std::ffi::c_str::NulError = Clone Eq PartialEq
+  impl NulError
+    nul_position|&|1.0 into_vec|=|1.0
+std::ffi::FromBytesWithNulError = Clone Copy Eq PartialEq
+std::ffi::c_void
+std::ffi::os_str::Display
+std::ffi::os_str::OsStr = CloneToUninit Eq Hash Ord PartialEq PartialOrd ToOwned
+  impl OsStr
+    new|.|1.0 from_encoded_bytes_unchecked|.|1.74 to_str|&|1.0 to_string_lossy|&|1.0 to_os_string|&|1.0 is_empty|&|1.9 len|&|1.9 into_os_string|Box<Self>|1.20 as_encoded_bytes|&|1.74 make_ascii_lowercase|&mut|1.53 make_ascii_uppercase|&mut|1.53 to_ascii_lowercase|&|1.53 to_ascii_uppercase|&|1.53 is_ascii|&|1.53 eq_ignore_ascii_case|&|1.53 display|&|1.87
+std::ffi::os_str::OsString = Clone Default Deref DerefMut Eq Hash Ord PartialEq PartialOrd Write
+  impl OsString
+    new|.|1.0 from_encoded_bytes_unchecked|.|1.74 as_os_str|&|1.0 into_encoded_bytes|=|1.74 into_string|=|1.0 push|&mut|1.0 with_capacity|.|1.9 clear|&mut|1.9 capacity|&|1.9 reserve|&mut|1.9 try_reserve|&mut|1.63 reserve_exact|&mut|1.9 try_reserve_exact|&mut|1.63 shrink_to_fit|&mut|1.19 shrink_to|&mut|1.56 into_boxed_os_str|=|1.20 leak|=|1.89
+std::ffi::CStr = CloneToUninit Eq Hash Ord PartialEq PartialOrd ToOwned
+  impl CStr
+    from_ptr|.|1.0 from_bytes_until_nul|.|1.69 from_bytes_with_nul|.|1.10 from_bytes_with_nul_unchecked|.|1.10 as_ptr|&|1.0 count_bytes|&|1.79 is_empty|&|1.71 to_bytes|&|1.0 to_bytes_with_nul|&|1.0 to_str|&|1.4
+  impl CStr
+    to_string_lossy|&|1.4 into_c_string|Box<CStr>|1.20
+std::ffi::CString = Clone Default Deref Eq Hash Ord PartialEq PartialOrd
+  impl CString
+    new|.|1.0 from_vec_unchecked|.|1.0 from_raw|.|1.4 into_raw|=|1.4 into_string|=|1.7 into_bytes|=|1.7 into_bytes_with_nul|=|1.7 as_bytes|&|1.0 as_bytes_with_nul|&|1.0 as_c_str|&|1.20 into_boxed_c_str|=|1.20 from_vec_with_nul_unchecked|.|1.58 from_vec_with_nul|.|1.58
+std::ffi::FromBytesUntilNulError = Clone Copy Eq PartialEq
+std::ffi::FromVecWithNulError = Clone Eq PartialEq
+  impl FromVecWithNulError
+    as_bytes|&|1.58 into_bytes|=|1.58
+std::ffi::IntoStringError = Clone Eq PartialEq
+  impl IntoStringError
+    into_cstring|=|1.7 utf8_error|&|1.7
+std::ffi::NulError = Clone Eq PartialEq
+  impl NulError
+    nul_position|&|1.0 into_vec|=|1.0
+std::ffi::OsStr = CloneToUninit Eq Hash Ord PartialEq PartialOrd ToOwned
+  impl OsStr
+    new|.|1.0 from_encoded_bytes_unchecked|.|1.74 to_str|&|1.0 to_string_lossy|&|1.0 to_os_string|&|1.0 is_empty|&|1.9 len|&|1.9 into_os_string|Box<Self>|1.20 as_encoded_bytes|&|1.74 make_ascii_lowercase|&mut|1.53 make_ascii_uppercase|&mut|1.53 to_ascii_lowercase|&|1.53 to_ascii_uppercase|&|1.53 is_ascii|&|1.53 eq_ignore_ascii_case|&|1.53 display|&|1.87
+std::ffi::OsString = Clone Default Deref DerefMut Eq Hash Ord PartialEq PartialOrd Write
+  impl OsString
+    new|.|1.0 from_encoded_bytes_unchecked|.|1.74 as_os_str|&|1.0 into_encoded_bytes|=|1.74 into_string|=|1.0 push|&mut|1.0 with_capacity|.|1.9 clear|&mut|1.9 capacity|&|1.9 reserve|&mut|1.9 try_reserve|&mut|1.63 reserve_exact|&mut|1.9 try_reserve_exact|&mut|1.63 shrink_to_fit|&mut|1.19 shrink_to|&mut|1.56 into_boxed_os_str|=|1.20 leak|=|1.89
+std::ffi::VaList = Clone
+  impl<'f> VaList<'f>
+    next_arg|&mut|1.99
+std::fmt::Alignment = Clone Copy Eq PartialEq
+std::fmt::Arguments = Clone Copy
+  impl<'a> Arguments<'a>
+    as_str|&|1.52
+std::fmt::DebugList
+  impl<'a, 'b> DebugList<'a, 'b>where 'b: 'a,
+    entry|&mut|1.2 entries|&mut|1.2 finish_non_exhaustive|&mut|1.83 finish|&mut|1.2
+std::fmt::DebugMap
+  impl<'a, 'b> DebugMap<'a, 'b>where 'b: 'a,
+    entry|&mut|1.2 key|&mut|1.42 value|&mut|1.42 entries|&mut|1.2 finish_non_exhaustive|&mut|1.83 finish|&mut|1.2
+std::fmt::DebugSet
+  impl<'a, 'b> DebugSet<'a, 'b>where 'b: 'a,
+    entry|&mut|1.2 entries|&mut|1.2 finish_non_exhaustive|&mut|1.83 finish|&mut|1.2
+std::fmt::DebugStruct
+  impl<'a, 'b> DebugStruct<'a, 'b>where 'b: 'a,
+    field|&mut|1.2 finish_non_exhaustive|&mut|1.53 finish|&mut|1.2
+std::fmt::DebugTuple
+  impl<'a, 'b> DebugTuple<'a, 'b>where 'b: 'a,
+    field|&mut|1.2 finish_non_exhaustive|&mut|1.83 finish|&mut|1.2
+std::fmt::Error = Clone Copy Default Eq Hash Ord PartialEq PartialOrd
+std::fmt::Formatter
+  impl<'a> Formatter<'a>
+    pad_integral|&mut|1.0 pad|&mut|1.0 write_str|&mut|1.0 write_fmt|&mut|1.0 flags|&|1.0 fill|&|1.5 align|&|1.28 width|&|1.5 precision|&|1.5 sign_plus|&|1.5 sign_minus|&|1.5 alternate|&|1.5 sign_aware_zero_pad|&|1.5 debug_struct|&mut|1.2 debug_tuple|&mut|1.2 debug_list|&mut|1.2 debug_set|&mut|1.2 debug_map|&mut|1.2
+std::fmt::FromFn
+std::fmt::NumBuffer
+  impl<T> NumBuffer<T>where T: NumBufferTrait,
+    new|.|1.98
+std::fs::TryLockError
+std::fs::DirBuilder
+  impl DirBuilder
+    new|.|1.6 recursive|&mut|1.6 create|&|1.6
+std::fs::DirEntry
+  impl DirEntry
+    path|&|1.0 metadata|&|1.1 file_type|&|1.1 file_name|&|1.1
+std::fs::File = Read Seek Write
+  impl File
+    open|.|1.0 create|.|1.0 create_new|.|1.77 options|.|1.58 sync_all|&|1.0 sync_data|&|1.0 lock|&|1.89 lock_shared|&|1.89 try_lock|&|1.89 try_lock_shared|&|1.89 unlock|&|1.89 set_len|&|1.0 metadata|&|1.0 try_clone|&|1.9 set_permissions|&|1.16 set_times|&|1.75 set_modified|&|1.75
+std::fs::FileTimes = Clone Copy Default
+  impl FileTimes
+    new|.|1.75 set_accessed|=|1.75 set_modified|=|1.75
+std::fs::FileType = Clone Copy Eq Hash PartialEq
+  impl FileType
+    is_dir|&|1.1 is_file|&|1.1 is_symlink|&|1.1
+std::fs::Metadata = Clone
+  impl Metadata
+    file_type|&|1.1 is_dir|&|1.0 is_file|&|1.0 is_symlink|&|1.58 len|&|1.0 permissions|&|1.0 modified|&|1.10 accessed|&|1.10 created|&|1.10
+std::fs::OpenOptions = Clone
+  impl OpenOptions
+    new|.|1.0 read|&mut|1.0 write|&mut|1.0 append|&mut|1.0 truncate|&mut|1.0 create|&mut|1.0 create_new|&mut|1.9 open|&|1.0
+std::fs::Permissions = Clone Eq PartialEq
+  impl Permissions
+    readonly|&|1.0 set_readonly|&mut|1.0
+std::fs::ReadDir = Iterator
+std::future::Pending = Clone
+std::future::PollFn
+std::future::Ready = Unpin
+  impl<T> Ready<T>
+    into_inner|=|1.82
+std::hash::BuildHasherDefault = Clone Default Eq PartialEq
+  impl<H> BuildHasherDefault<H>
+    new|.|1.85
+std::hash::DefaultHasher = Clone Default
+  impl DefaultHasher
+    new|.|1.13
+std::hash::RandomState = BuildHasher Clone Default
+  impl RandomState
+    new|.|1.7
+std::hash::SipHasher = Clone Default
+  impl SipHasher
+    new|.|1.0 new_with_keys|.|1.0
+std::io::ErrorKind = Clone Copy Eq Hash Ord PartialEq PartialOrd
+std::io::SeekFrom = Clone Copy Eq PartialEq
+std::io::BufReader
+  impl<R> BufReader<R>where R: Read,
+    new|.|1.0 with_capacity|.|1.0
+  impl<R> BufReader<R>where R: ?Sized,
+    get_ref|&|1.0 get_mut|&mut|1.0 buffer|&|1.37 capacity|&|1.46 into_inner|=|1.0
+  impl<R> BufReader<R>where R: Seek + ?Sized,
+    seek_relative|&mut|1.53
+std::io::BufWriter
+  impl<W> BufWriter<W>where W: Write,
+    new|.|1.0 with_capacity|.|1.0 into_inner|=|1.0 into_parts|=|1.56
+  impl<W> BufWriter<W>where W: Write + ?Sized,
+    get_ref|&|1.0 get_mut|&mut|1.0 buffer|&|1.37 capacity|&|1.46
+std::io::Bytes
+std::io::Chain
+  impl<T, U> Chain<T, U>
+    into_inner|=|1.20 get_ref|&|1.20 get_mut|&mut|1.20
+std::io::Cursor
+  impl<T> Cursor<T>
+    new|.|1.0 into_inner|=|1.0 get_ref|&|1.0 get_mut|&mut|1.0 position|&|1.0 set_position|&mut|1.0
+std::io::Empty = Clone Copy Default Read Seek Write
+std::io::Error
+  impl Error
+    last_os_error|.|1.0 from_raw_os_error|.|1.0
+  impl Error
+    raw_os_error|&|1.0 get_ref|&|1.3 get_mut|&mut|1.3 kind|&|1.0
+  impl Error
+    new|.|1.0 other|.|1.74 into_inner|=|1.3 downcast|=|1.79
+std::io::IntoInnerError
+  impl<W> IntoInnerError<W>
+    error|&|1.0 into_inner|=|1.0 into_error|=|1.55 into_parts|=|1.55
+std::io::IoSlice = Clone Copy Deref Send Sync
+  impl<'a> IoSlice<'a>
+    new|.|1.36 advance|&mut|1.81 advance_slices|.|1.81
+std::io::IoSliceMut = Deref DerefMut Send Sync
+  impl<'a> IoSliceMut<'a>
+    new|.|1.36 advance|&mut|1.81 advance_slices|.|1.81
+std::io::LineWriter
+  impl<W> LineWriter<W>where W: Write,
+    new|.|1.0 with_capacity|.|1.0 get_mut|&mut|1.0 into_inner|=|1.0
+  impl<W> LineWriter<W>where W: Write + ?Sized,
+    get_ref|&|1.0
+std::io::Lines
+std::io::PipeReader = Read
+  impl PipeReader
+    try_clone|&|1.87
+std::io::PipeWriter = Write
+  impl PipeWriter
+    try_clone|&|1.87
+std::io::Repeat = Read
+std::io::Sink = Clone Copy Default Write
+std::io::Split
+std::io::Stderr = Write
+  impl Stderr
+    lock|&|1.0
+std::io::StderrLock
+std::io::Stdin = Read
+  impl Stdin
+    lock|&|1.0 read_line|&|1.0 lines|=|1.62
+std::io::StdinLock
+std::io::Stdout = Write
+  impl Stdout
+    lock|&|1.0
+std::io::StdoutLock
+std::io::Take
+  impl<T> Take<T>
+    limit|&|1.0 set_limit|&mut|1.27 into_inner|=|1.15 get_ref|&|1.20 get_mut|&mut|1.20
+std::io::WriterPanicked
+  impl WriterPanicked
+    into_inner|=|1.56
+std::iter::Chain
+std::iter::Cloned
+std::iter::Copied
+std::iter::Cycle
+std::iter::Empty = Clone Default Iterator
+std::iter::Enumerate
+std::iter::Filter
+std::iter::FilterMap
+std::iter::FlatMap
+std::iter::Flatten
+std::iter::FromFn
+std::iter::Fuse
+std::iter::Inspect
+std::iter::Map
+std::iter::MapWhile
+std::iter::Once = Iterator
+std::iter::OnceWith
+std::iter::Peekable
+  impl<I> Peekable<I>where I: Iterator,
+    peek|&mut|1.0 peek_mut|&mut|1.53 next_if|&mut|1.51 next_if_eq|&mut|1.51 next_if_map|&mut|1.94 next_if_map_mut|&mut|1.94
+std::iter::Repeat
+std::iter::RepeatN = Default
+std::iter::RepeatWith
+std::iter::Rev
+std::iter::Scan
+std::iter::Skip
+std::iter::SkipWhile
+std::iter::StepBy
+std::iter::Successors
+std::iter::Take
+std::iter::TakeWhile
+std::iter::Zip
+std::marker::PhantomData = Clone Copy Default Eq Hash Ord PartialEq PartialOrd
+std::marker::PhantomPinned = Clone Copy Default Eq Hash Ord PartialEq PartialOrd
+std::mem::Discriminant = Clone Copy Eq Hash PartialEq
+std::mem::DropGuard
+  impl<T, F> DropGuard<T, F>where F: FnOnce(T),
+    new|.|1.100 dismiss|.|1.100
+std::mem::ManuallyDrop = Deref DerefMut
+  impl<T> ManuallyDrop<T>
+    new|.|1.20 into_inner|.|1.20 take|.|1.42
+  impl<T> ManuallyDrop<T>where T: ?Sized,
+    drop|.|1.20
+std::mem::MaybeUninit
+  impl<T> MaybeUninit<T>
+    new|.|1.36 uninit|.|1.36 zeroed|.|1.36 write|&mut|1.55 as_ptr|&|1.36 as_mut_ptr|&mut|1.36 assume_init|=|1.36 assume_init_read|&|1.60 assume_init_drop|&mut|1.60 assume_init_ref|&|1.55 assume_init_mut|&mut|1.55
+std::net::IpAddr = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl IpAddr
+    is_unspecified|&|1.12 is_loopback|&|1.12 is_multicast|&|1.12 is_ipv4|&|1.16 is_ipv6|&|1.16 to_canonical|&|1.75
+std::net::Shutdown = Clone Copy Eq PartialEq
+std::net::SocketAddr = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl SocketAddr
+    new|.|1.7 ip|&|1.7 set_ip|&mut|1.9 port|&|1.0 set_port|&mut|1.9 is_ipv4|&|1.16 is_ipv6|&|1.16
+std::net::AddrParseError = Clone Eq PartialEq
+std::net::Incoming = Iterator
+std::net::Ipv4Addr = Clone Copy Eq Hash Ord PartialEq PartialOrd Step
+  impl Ipv4Addr
+    new|.|1.0 to_bits|=|1.80 from_bits|.|1.80 octets|&|1.0 from_octets|.|1.91 is_unspecified|&|1.12 is_loopback|&|1.7 is_private|&|1.7 is_link_local|&|1.7 is_multicast|&|1.7 is_broadcast|&|1.7 is_documentation|&|1.7 to_ipv6_compatible|&|1.0 to_ipv6_mapped|&|1.0
+std::net::Ipv6Addr = Clone Copy Eq Hash Ord PartialEq PartialOrd Step
+  impl Ipv6Addr
+    new|.|1.0 to_bits|=|1.80 from_bits|.|1.80 segments|&|1.0 from_segments|.|1.91 is_unspecified|&|1.7 is_loopback|&|1.7 is_unique_local|&|1.84 is_unicast_link_local|&|1.84 is_multicast|&|1.7 to_ipv4_mapped|&|1.63 to_ipv4|&|1.0 to_canonical|&|1.75 octets|&|1.12 from_octets|.|1.91
+std::net::SocketAddrV4 = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl SocketAddrV4
+    new|.|1.0 ip|&|1.0 set_ip|&mut|1.9 port|&|1.0 set_port|&mut|1.9
+std::net::SocketAddrV6 = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl SocketAddrV6
+    new|.|1.0 ip|&|1.0 set_ip|&mut|1.9 port|&|1.0 set_port|&mut|1.9 flowinfo|&|1.0 set_flowinfo|&mut|1.9 scope_id|&|1.0 set_scope_id|&mut|1.9
+std::net::TcpListener
+  impl TcpListener
+    bind|.|1.0 local_addr|&|1.0 try_clone|&|1.0 accept|&|1.0 incoming|&|1.0 set_ttl|&|1.9 ttl|&|1.9 take_error|&|1.9 set_nonblocking|&|1.9
+std::net::TcpStream = Read Write
+  impl TcpStream
+    connect|.|1.0 connect_timeout|.|1.21 peer_addr|&|1.0 local_addr|&|1.0 shutdown|&|1.0 try_clone|&|1.0 set_read_timeout|&|1.4 set_write_timeout|&|1.4 read_timeout|&|1.4 write_timeout|&|1.4 peek|&|1.18 set_nodelay|&|1.9 nodelay|&|1.9 set_ttl|&|1.9 ttl|&|1.9 take_error|&|1.9 set_nonblocking|&|1.9
+std::net::UdpSocket
+  impl UdpSocket
+    bind|.|1.0 recv_from|&|1.0 peek_from|&|1.18 send_to|&|1.0 peer_addr|&|1.40 local_addr|&|1.0 try_clone|&|1.0 set_read_timeout|&|1.4 set_write_timeout|&|1.4 read_timeout|&|1.4 write_timeout|&|1.4 set_broadcast|&|1.9 broadcast|&|1.9 set_multicast_loop_v4|&|1.9 multicast_loop_v4|&|1.9 set_multicast_ttl_v4|&|1.9 multicast_ttl_v4|&|1.9 set_multicast_loop_v6|&|1.9 multicast_loop_v6|&|1.9 set_ttl|&|1.9 ttl|&|1.9 join_multicast_v4|&|1.9 join_multicast_v6|&|1.9 leave_multicast_v4|&|1.9 leave_multicast_v6|&|1.9 take_error|&|1.9 connect|&|1.9 send|&|1.9 recv|&|1.9 peek|&|1.18 set_nonblocking|&|1.9
+std::num::FpCategory = Clone Copy Eq PartialEq
+std::num::IntErrorKind = Clone Copy Eq Hash PartialEq
+std::num::NonZero
+  impl<T> NonZero<T>where T: ZeroablePrimitive,
+    new|.|1.28 new_unchecked|.|1.28 get|=|1.28
+  impl NonZero<u8>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 checked_add|=|1.64 saturating_add|=|1.64 div_ceil|=|1.92 checked_next_power_of_two|=|1.64 ilog2|=|1.67 ilog10|=|1.67 midpoint|=|1.85 is_power_of_two|=|1.59 isqrt|=|1.84 cast_signed|=|1.87 bit_width|=|1.97 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<u16>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 checked_add|=|1.64 saturating_add|=|1.64 div_ceil|=|1.92 checked_next_power_of_two|=|1.64 ilog2|=|1.67 ilog10|=|1.67 midpoint|=|1.85 is_power_of_two|=|1.59 isqrt|=|1.84 cast_signed|=|1.87 bit_width|=|1.97 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<u32>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 checked_add|=|1.64 saturating_add|=|1.64 div_ceil|=|1.92 checked_next_power_of_two|=|1.64 ilog2|=|1.67 ilog10|=|1.67 midpoint|=|1.85 is_power_of_two|=|1.59 isqrt|=|1.84 cast_signed|=|1.87 bit_width|=|1.97 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<u64>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 checked_add|=|1.64 saturating_add|=|1.64 div_ceil|=|1.92 checked_next_power_of_two|=|1.64 ilog2|=|1.67 ilog10|=|1.67 midpoint|=|1.85 is_power_of_two|=|1.59 isqrt|=|1.84 cast_signed|=|1.87 bit_width|=|1.97 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<u128>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 checked_add|=|1.64 saturating_add|=|1.64 div_ceil|=|1.92 checked_next_power_of_two|=|1.64 ilog2|=|1.67 ilog10|=|1.67 midpoint|=|1.85 is_power_of_two|=|1.59 isqrt|=|1.84 cast_signed|=|1.87 bit_width|=|1.97 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<usize>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 checked_add|=|1.64 saturating_add|=|1.64 div_ceil|=|1.92 checked_next_power_of_two|=|1.64 ilog2|=|1.67 ilog10|=|1.67 midpoint|=|1.85 is_power_of_two|=|1.59 isqrt|=|1.84 cast_signed|=|1.87 bit_width|=|1.97 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<i8>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 abs|=|1.64 checked_abs|=|1.64 overflowing_abs|=|1.64 saturating_abs|=|1.64 wrapping_abs|=|1.64 unsigned_abs|=|1.64 is_positive|=|1.71 is_negative|=|1.71 checked_neg|=|1.71 overflowing_neg|=|1.71 saturating_neg|=|1.71 wrapping_neg|=|1.71 cast_unsigned|=|1.87 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<i16>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 abs|=|1.64 checked_abs|=|1.64 overflowing_abs|=|1.64 saturating_abs|=|1.64 wrapping_abs|=|1.64 unsigned_abs|=|1.64 is_positive|=|1.71 is_negative|=|1.71 checked_neg|=|1.71 overflowing_neg|=|1.71 saturating_neg|=|1.71 wrapping_neg|=|1.71 cast_unsigned|=|1.87 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<i32>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 abs|=|1.64 checked_abs|=|1.64 overflowing_abs|=|1.64 saturating_abs|=|1.64 wrapping_abs|=|1.64 unsigned_abs|=|1.64 is_positive|=|1.71 is_negative|=|1.71 checked_neg|=|1.71 overflowing_neg|=|1.71 saturating_neg|=|1.71 wrapping_neg|=|1.71 cast_unsigned|=|1.87 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<i64>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 abs|=|1.64 checked_abs|=|1.64 overflowing_abs|=|1.64 saturating_abs|=|1.64 wrapping_abs|=|1.64 unsigned_abs|=|1.64 is_positive|=|1.71 is_negative|=|1.71 checked_neg|=|1.71 overflowing_neg|=|1.71 saturating_neg|=|1.71 wrapping_neg|=|1.71 cast_unsigned|=|1.87 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<i128>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 abs|=|1.64 checked_abs|=|1.64 overflowing_abs|=|1.64 saturating_abs|=|1.64 wrapping_abs|=|1.64 unsigned_abs|=|1.64 is_positive|=|1.71 is_negative|=|1.71 checked_neg|=|1.71 overflowing_neg|=|1.71 saturating_neg|=|1.71 wrapping_neg|=|1.71 cast_unsigned|=|1.87 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+  impl NonZero<isize>
+    leading_zeros|=|1.53 trailing_zeros|=|1.53 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 count_ones|=|1.86 abs|=|1.64 checked_abs|=|1.64 overflowing_abs|=|1.64 saturating_abs|=|1.64 wrapping_abs|=|1.64 unsigned_abs|=|1.64 is_positive|=|1.71 is_negative|=|1.71 checked_neg|=|1.71 overflowing_neg|=|1.71 saturating_neg|=|1.71 wrapping_neg|=|1.71 cast_unsigned|=|1.87 checked_mul|=|1.64 saturating_mul|=|1.64 checked_pow|=|1.64 saturating_pow|=|1.64 from_str_radix|.|1.98
+std::num::ParseFloatError = Clone Eq PartialEq
+std::num::ParseIntError = Clone Eq PartialEq
+  impl ParseIntError
+    kind|&|1.55
+std::num::Saturating
+  impl Saturating<usize>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<u8>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<u16>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<u32>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<u64>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<u128>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<isize>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<i8>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<i16>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<i32>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<i64>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<i128>
+    count_ones|=|1.74 count_zeros|=|1.74 trailing_zeros|=|1.74 rotate_left|=|1.74 rotate_right|=|1.74 swap_bytes|=|1.74 reverse_bits|=|1.74 from_be|.|1.74 from_le|.|1.74 to_be|=|1.74 to_le|=|1.74 pow|=|1.74
+  impl Saturating<isize>
+    leading_zeros|=|1.74 abs|=|1.74 signum|=|1.74 is_positive|=|1.74 is_negative|=|1.74
+  impl Saturating<i8>
+    leading_zeros|=|1.74 abs|=|1.74 signum|=|1.74 is_positive|=|1.74 is_negative|=|1.74
+  impl Saturating<i16>
+    leading_zeros|=|1.74 abs|=|1.74 signum|=|1.74 is_positive|=|1.74 is_negative|=|1.74
+  impl Saturating<i32>
+    leading_zeros|=|1.74 abs|=|1.74 signum|=|1.74 is_positive|=|1.74 is_negative|=|1.74
+  impl Saturating<i64>
+    leading_zeros|=|1.74 abs|=|1.74 signum|=|1.74 is_positive|=|1.74 is_negative|=|1.74
+  impl Saturating<i128>
+    leading_zeros|=|1.74 abs|=|1.74 signum|=|1.74 is_positive|=|1.74 is_negative|=|1.74
+  impl Saturating<usize>
+    leading_zeros|=|1.74 is_power_of_two|=|1.74
+  impl Saturating<u8>
+    leading_zeros|=|1.74 is_power_of_two|=|1.74
+  impl Saturating<u16>
+    leading_zeros|=|1.74 is_power_of_two|=|1.74
+  impl Saturating<u32>
+    leading_zeros|=|1.74 is_power_of_two|=|1.74
+  impl Saturating<u64>
+    leading_zeros|=|1.74 is_power_of_two|=|1.74
+  impl Saturating<u128>
+    leading_zeros|=|1.74 is_power_of_two|=|1.74
+std::num::TryFromIntError = Clone Copy Eq PartialEq
+std::num::Wrapping
+  impl Wrapping<usize>
+    reverse_bits|=|1.37
+  impl Wrapping<u8>
+    reverse_bits|=|1.37
+  impl Wrapping<u16>
+    reverse_bits|=|1.37
+  impl Wrapping<u32>
+    reverse_bits|=|1.37
+  impl Wrapping<u64>
+    reverse_bits|=|1.37
+  impl Wrapping<u128>
+    reverse_bits|=|1.37
+  impl Wrapping<isize>
+    reverse_bits|=|1.37
+  impl Wrapping<i8>
+    reverse_bits|=|1.37
+  impl Wrapping<i16>
+    reverse_bits|=|1.37
+  impl Wrapping<i32>
+    reverse_bits|=|1.37
+  impl Wrapping<i64>
+    reverse_bits|=|1.37
+  impl Wrapping<i128>
+    reverse_bits|=|1.37
+std::num::NonZeroI128 is NonZero<i128>
+std::num::NonZeroI16 is NonZero<i16>
+std::num::NonZeroI32 is NonZero<i32>
+std::num::NonZeroI64 is NonZero<i64>
+std::num::NonZeroI8 is NonZero<i8>
+std::num::NonZeroIsize is NonZero<isize>
+std::num::NonZeroU128 is NonZero<u128>
+std::num::NonZeroU16 is NonZero<u16>
+std::num::NonZeroU32 is NonZero<u32>
+std::num::NonZeroU64 is NonZero<u64>
+std::num::NonZeroU8 is NonZero<u8>
+std::num::NonZeroUsize is NonZero<usize>
+std::ops::Bound
+  impl<T> Bound<T>
+    as_ref|&|1.65 map|=|1.77
+  impl<T> Bound<&T>where T: Clone,
+    cloned|=|1.55
+std::ops::ControlFlow
+  impl<B, C> ControlFlow<B, C>
+    is_break|&|1.59 is_continue|&|1.59 break_value|=|1.83 break_ok|=|1.96 map_break|=|1.83 continue_value|=|1.83 continue_ok|=|1.96 map_continue|=|1.83
+std::ops::Range
+  impl<Idx> Range<Idx>where Idx: PartialOrd,
+    contains|&|1.35 is_empty|&|1.47
+std::ops::RangeFrom
+  impl<Idx> RangeFrom<Idx>where Idx: PartialOrd,
+    contains|&|1.35
+std::ops::RangeFull = Clone Copy Default Eq Hash PartialEq
+std::ops::RangeInclusive
+  impl<Idx> RangeInclusive<Idx>
+    new|.|1.27 start|&|1.27 end|&|1.27 into_inner|=|1.27
+  impl<Idx> RangeInclusive<Idx>where Idx: PartialOrd,
+    contains|&|1.35 is_empty|&|1.47
+std::ops::RangeTo
+  impl<Idx> RangeTo<Idx>where Idx: PartialOrd,
+    contains|&|1.35
+std::ops::RangeToInclusive
+  impl<Idx> RangeToInclusive<Idx>where Idx: PartialOrd,
+    contains|&|1.35
+std::option::Option = Default
+  impl<T> Option<T>
+    is_some|&|1.0 is_some_and|=|1.70 is_none|&|1.0 is_none_or|=|1.82 as_ref|&|1.0 as_mut|&mut|1.0 as_pin_ref|Pin<&Option<T>>|1.33 as_pin_mut|Pin<&mutOption<T>>|1.33 as_slice|&|1.75 as_mut_slice|&mut|1.75 expect|=|1.0 unwrap|=|1.0 unwrap_or|=|1.0 unwrap_or_else|=|1.0 unwrap_or_default|=|1.0 unwrap_unchecked|=|1.58 map|=|1.0 inspect|=|1.76 map_or|=|1.0 map_or_else|=|1.0 map_or_default|=|1.98 ok_or|=|1.0 ok_or_else|=|1.0 as_deref|&|1.40 as_deref_mut|&mut|1.40 iter|&|1.0 iter_mut|&mut|1.0 and|=|1.0 and_then|=|1.0 filter|=|1.27 or|=|1.0 or_else|=|1.0 xor|=|1.37 insert|&mut|1.53 get_or_insert|&mut|1.20 get_or_insert_default|&mut|1.83 get_or_insert_with|&mut|1.20 take|&mut|1.0 take_if|&mut|1.80 replace|&mut|1.31 zip|=|1.46
+  impl<T, U> Option<(T, U)>
+    unzip|=|1.66
+  impl<T> Option<&T>
+    copied|=|1.35 cloned|=|1.0
+  impl<T> Option<&mut T>
+    copied|=|1.35 cloned|=|1.26
+  impl<T, E> Option<Result<T, E>>
+    transpose|=|1.33
+  impl<T> Option<Option<T>>
+    flatten|=|1.40
+std::option::IntoIter = Iterator
+std::option::Iter = Iterator
+std::option::IterMut = Iterator
+std::os::fd::BorrowedFd = Clone Copy
+  impl BorrowedFd<'_>
+    borrow_raw|.|1.63
+  impl BorrowedFd<'_>
+    try_clone_to_owned|&|1.63
+std::os::fd::OwnedFd
+  impl OwnedFd
+    try_clone|&|1.63
+std::os::linux::raw::stat = Clone
+std::os::macos::raw::stat = Clone
+std::os::unix::net::Incoming = Iterator
+std::os::unix::net::SocketAddr = Clone
+  impl SocketAddr
+    from_pathname|.|1.61 is_unnamed|&|1.10 as_pathname|&|1.10
+std::os::unix::net::UnixDatagram
+  impl UnixDatagram
+    bind|.|1.10 bind_addr|.|1.70 unbound|.|1.10 pair|.|1.10 connect|&|1.10 connect_addr|&|1.70 try_clone|&|1.10 local_addr|&|1.10 peer_addr|&|1.10 recv_from|&|1.10 recv|&|1.10 send_to|&|1.10 send_to_addr|&|1.70 send|&|1.10 set_read_timeout|&|1.10 set_write_timeout|&|1.10 read_timeout|&|1.10 write_timeout|&|1.10 set_nonblocking|&|1.10 take_error|&|1.10 shutdown|&|1.10
+std::os::unix::net::UnixListener
+  impl UnixListener
+    bind|.|1.10 bind_addr|.|1.70 accept|&|1.10 try_clone|&|1.10 local_addr|&|1.10 set_nonblocking|&|1.10 take_error|&|1.10 incoming|&|1.10
+std::os::unix::net::UnixStream = Read Write
+  impl UnixStream
+    connect|.|1.10 connect_addr|.|1.70 pair|.|1.10 try_clone|&|1.10 local_addr|&|1.10 peer_addr|&|1.10 set_read_timeout|&|1.10 set_write_timeout|&|1.10 read_timeout|&|1.10 write_timeout|&|1.10 set_nonblocking|&|1.10 take_error|&|1.10 shutdown|&|1.10
+std::os::windows::ffi::EncodeWide = Clone
+std::os::windows::io::BorrowedHandle = Clone Copy
+  impl BorrowedHandle<'_>
+    borrow_raw|.|1.63
+  impl BorrowedHandle<'_>
+    try_clone_to_owned|&|1.63
+std::os::windows::io::BorrowedSocket = Clone Copy
+  impl BorrowedSocket<'_>
+    borrow_raw|.|1.63
+  impl BorrowedSocket<'_>
+    try_clone_to_owned|&|1.63
+std::os::windows::io::HandleOrInvalid = Send Sync
+  impl HandleOrInvalid
+    from_raw_handle|.|1.63
+std::os::windows::io::HandleOrNull = Send Sync
+  impl HandleOrNull
+    from_raw_handle|.|1.63
+std::os::windows::io::InvalidHandleError = Clone Eq PartialEq
+std::os::windows::io::NullHandleError = Clone Eq PartialEq
+std::os::windows::io::OwnedHandle = Send Sync
+  impl OwnedHandle
+    try_clone|&|1.63
+std::os::windows::io::OwnedSocket
+  impl OwnedSocket
+    try_clone|&|1.63
+std::panic::AssertUnwindSafe = Deref DerefMut
+std::panic::Location = Clone Copy
+  impl<'a> Location<'a>
+    caller|.|1.46 file|&|1.10 file_as_c_str|&|1.92 line|&|1.10 column|&|1.25
+std::panic::PanicHookInfo
+  impl<'a> PanicHookInfo<'a>
+    payload|&|1.10 payload_as_str|&|1.91 location|&|1.10
+std::path::Component = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl<'a> Component<'a>
+    as_os_str|=|1.0
+std::path::Prefix = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl<'a> Prefix<'a>
+    is_verbatim|&|1.0
+std::path::Ancestors = Clone Copy Iterator
+std::path::Components = Clone Iterator PartialEq PartialOrd
+  impl<'a> Components<'a>
+    as_path|&|1.0
+std::path::Display
+std::path::Iter = Clone Iterator
+  impl<'a> Iter<'a>
+    as_path|&|1.0
+std::path::Path = CloneToUninit Eq Hash Ord PartialEq PartialOrd ToOwned
+  impl Path
+    new|.|1.0 as_os_str|&|1.0 as_mut_os_str|&mut|1.70 to_str|&|1.0 to_string_lossy|&|1.0 to_path_buf|&|1.0 is_absolute|&|1.0 is_relative|&|1.0 has_root|&|1.0 parent|&|1.0 ancestors|&|1.28 file_name|&|1.0 strip_prefix|&|1.7 trim_prefix|&|1.100 starts_with|&|1.0 ends_with|&|1.0 is_empty|&|1.98 file_stem|&|1.0 file_prefix|&|1.91 extension|&|1.0 join|&|1.0 with_file_name|&|1.0 with_extension|&|1.0 with_added_extension|&|1.91 components|&|1.0 iter|&|1.0 display|&|1.0 metadata|&|1.5 symlink_metadata|&|1.5 canonicalize|&|1.5 read_link|&|1.5 read_dir|&|1.5 exists|&|1.5 try_exists|&|1.63 is_file|&|1.5 is_dir|&|1.5 is_symlink|&|1.58 into_path_buf|Box<Self>|1.20
+std::path::PathBuf = Clone Default Deref DerefMut Eq Hash Ord PartialEq PartialOrd
+  impl PathBuf
+    new|.|1.0 with_capacity|.|1.44 as_path|&|1.0 leak|=|1.89 push|&mut|1.0 pop|&mut|1.0 set_file_name|&mut|1.0 set_extension|&mut|1.0 add_extension|&mut|1.91 as_mut_os_string|&mut|1.70 into_os_string|=|1.0 into_string|=|1.98 into_boxed_path|=|1.20 capacity|&|1.44 clear|&mut|1.44 reserve|&mut|1.44 try_reserve|&mut|1.63 reserve_exact|&mut|1.44 try_reserve_exact|&mut|1.63 shrink_to_fit|&mut|1.44 shrink_to|&mut|1.56
+std::path::PrefixComponent = Clone Copy Eq PartialEq PartialOrd
+  impl<'a> PrefixComponent<'a>
+    kind|&|1.0 as_os_str|&|1.0
+std::path::StripPrefixError = Clone Eq PartialEq
+std::pin::Pin
+  impl<Ptr> Pin<Ptr>where Ptr: Deref, <Ptr as Deref>::Target: Unpin,
+    new|.|1.33 into_inner|.|1.39
+  impl<Ptr> Pin<Ptr>where Ptr: Deref,
+    new_unchecked|.|1.33 as_ref|&|1.33
+  impl<Ptr> Pin<Ptr>where Ptr: DerefMut,
+    as_mut|&mut|1.33 as_deref_mut|Pin<&mutPin<Ptr>>|1.84 set|&mut|1.33
+  impl<Ptr> Pin<Ptr>where Ptr: Deref,
+    into_inner_unchecked|.|1.39
+  impl<'a, T> Pin<&'a T>where T: ?Sized,
+    map_unchecked|=|1.33 get_ref|=|1.33
+  impl<'a, T> Pin<&'a mut T>where T: ?Sized,
+    into_ref|=|1.33 get_mut|=|1.33 get_unchecked_mut|=|1.33 map_unchecked_mut|=|1.33
+  impl<T> Pin<&'static T>where T: ?Sized,
+    static_ref|.|1.61
+  impl<T> Pin<&'static mut T>where T: ?Sized,
+    static_mut|.|1.61
+[;]
+  impl<T, const N: usize> [T; N]
+    map|=|1.55 as_slice|&|1.57 as_mut_slice|&mut|1.57 each_ref|&|1.77 each_mut|&mut|1.77
+bool = Clone Copy Default Eq Hash Ord PartialEq PartialOrd
+  impl bool
+    then_some|=|1.62 then|=|1.50 ok_or|=|1.98 ok_or_else|=|1.98 toggle|&mut|1.100
+char = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl char
+    decode_utf16|.|1.52 from_u32|.|1.52 from_u32_unchecked|.|1.52 from_digit|.|1.52 is_digit|=|1.0 to_digit|=|1.0 escape_unicode|=|1.0 escape_debug|=|1.20 escape_default|=|1.0 len_utf8|=|1.0 len_utf16|=|1.0 encode_utf8|=|1.15 encode_utf16|=|1.15 is_alphabetic|=|1.0 is_lowercase|=|1.0 is_uppercase|=|1.0 is_numeric|=|1.0 is_alphanumeric|=|1.0 is_whitespace|=|1.0 is_control|=|1.0 to_lowercase|=|1.0 to_uppercase|=|1.0 is_ascii|&|1.23 to_ascii_uppercase|&|1.23 to_ascii_lowercase|&|1.23 eq_ignore_ascii_case|&|1.23 make_ascii_uppercase|&mut|1.23 make_ascii_lowercase|&mut|1.23 is_ascii_alphabetic|&|1.24 is_ascii_uppercase|&|1.24 is_ascii_lowercase|&|1.24 is_ascii_alphanumeric|&|1.24 is_ascii_digit|&|1.24 is_ascii_hexdigit|&|1.24 is_ascii_punctuation|&|1.24 is_ascii_graphic|&|1.24 is_ascii_whitespace|&|1.24 is_ascii_control|&|1.24
+f32 = Clone Copy Default PartialEq PartialOrd
+  impl f32
+    floor|=|1.0 ceil|=|1.0 round|=|1.0 round_ties_even|=|1.77 trunc|=|1.0 fract|=|1.0 mul_add|=|1.0 div_euclid|=|1.38 rem_euclid|=|1.38 powi|=|1.0 powf|=|1.0 sqrt|=|1.0 exp|=|1.0 exp2|=|1.0 ln|=|1.0 log|=|1.0 log2|=|1.0 log10|=|1.0 abs_sub|=|1.0 cbrt|=|1.0 hypot|=|1.0 sin|=|1.0 cos|=|1.0 tan|=|1.0 asin|=|1.0 acos|=|1.0 atan|=|1.0 atan2|=|1.0 sin_cos|=|1.0 exp_m1|=|1.0 ln_1p|=|1.0 sinh|=|1.0 cosh|=|1.0 tanh|=|1.0 asinh|=|1.0 acosh|=|1.0 atanh|=|1.0
+  impl f32
+    is_nan|=|1.0 is_infinite|=|1.0 is_finite|=|1.0 is_subnormal|=|1.53 is_normal|=|1.0 classify|=|1.0 is_sign_positive|=|1.0 is_sign_negative|=|1.0 next_up|=|1.86 next_down|=|1.86 recip|=|1.0 to_degrees|=|1.7 to_radians|=|1.7 max|=|1.0 min|=|1.0 midpoint|=|1.85 to_int_unchecked|=|1.44 to_bits|=|1.20 from_bits|.|1.20 to_be_bytes|=|1.40 to_le_bytes|=|1.40 to_ne_bytes|=|1.40 from_be_bytes|.|1.40 from_le_bytes|.|1.40 from_ne_bytes|.|1.40 total_cmp|&|1.62 clamp|=|1.50 abs|=|1.0 signum|=|1.0 copysign|=|1.35 algebraic_add|=|1.98 algebraic_sub|=|1.98 algebraic_mul|=|1.98 algebraic_div|=|1.98 algebraic_rem|=|1.98
+f64 = Clone Copy Default PartialEq PartialOrd
+  impl f64
+    floor|=|1.0 ceil|=|1.0 round|=|1.0 round_ties_even|=|1.77 trunc|=|1.0 fract|=|1.0 mul_add|=|1.0 div_euclid|=|1.38 rem_euclid|=|1.38 powi|=|1.0 powf|=|1.0 sqrt|=|1.0 exp|=|1.0 exp2|=|1.0 ln|=|1.0 log|=|1.0 log2|=|1.0 log10|=|1.0 abs_sub|=|1.0 cbrt|=|1.0 hypot|=|1.0 sin|=|1.0 cos|=|1.0 tan|=|1.0 asin|=|1.0 acos|=|1.0 atan|=|1.0 atan2|=|1.0 sin_cos|=|1.0 exp_m1|=|1.0 ln_1p|=|1.0 sinh|=|1.0 cosh|=|1.0 tanh|=|1.0 asinh|=|1.0 acosh|=|1.0 atanh|=|1.0
+  impl f64
+    is_nan|=|1.0 is_infinite|=|1.0 is_finite|=|1.0 is_subnormal|=|1.53 is_normal|=|1.0 classify|=|1.0 is_sign_positive|=|1.0 is_sign_negative|=|1.0 next_up|=|1.86 next_down|=|1.86 recip|=|1.0 to_degrees|=|1.0 to_radians|=|1.0 max|=|1.0 min|=|1.0 midpoint|=|1.85 to_int_unchecked|=|1.44 to_bits|=|1.20 from_bits|.|1.20 to_be_bytes|=|1.40 to_le_bytes|=|1.40 to_ne_bytes|=|1.40 from_be_bytes|.|1.40 from_le_bytes|.|1.40 from_ne_bytes|.|1.40 total_cmp|&|1.62 clamp|=|1.50 abs|=|1.0 signum|=|1.0 copysign|=|1.35 algebraic_add|=|1.98 algebraic_sub|=|1.98 algebraic_mul|=|1.98 algebraic_div|=|1.98 algebraic_rem|=|1.98
+fn
+i128 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl i128
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_unsigned|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_unsigned|=|1.66 strict_add_unsigned|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_unsigned|=|1.66 strict_sub_unsigned|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 checked_neg|=|1.7 unchecked_neg|=|1.93 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_abs|=|1.13 strict_abs|=|1.91 checked_pow|=|1.34 strict_pow|=|1.91 checked_isqrt|=|1.84 saturating_add|=|1.0 saturating_add_unsigned|=|1.66 saturating_sub|=|1.0 saturating_sub_unsigned|=|1.66 saturating_neg|=|1.45 saturating_abs|=|1.45 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_unsigned|=|1.66 wrapping_sub|=|1.0 wrapping_sub_unsigned|=|1.66 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_abs|=|1.13 unsigned_abs|=|1.51 wrapping_pow|=|1.34 overflowing_add|=|1.7 overflowing_add_unsigned|=|1.66 overflowing_sub|=|1.7 overflowing_sub_unsigned|=|1.66 overflowing_mul|=|1.7 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_abs|=|1.13 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 abs|=|1.0 abs_diff|=|1.60 signum|=|1.0 is_positive|=|1.0 is_negative|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.87
+  impl i128
+    from_str_radix|.|1.0
+  impl i128
+    format_into|=|1.98
+i16 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl i16
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_unsigned|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_unsigned|=|1.66 strict_add_unsigned|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_unsigned|=|1.66 strict_sub_unsigned|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 checked_neg|=|1.7 unchecked_neg|=|1.93 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_abs|=|1.13 strict_abs|=|1.91 checked_pow|=|1.34 strict_pow|=|1.91 checked_isqrt|=|1.84 saturating_add|=|1.0 saturating_add_unsigned|=|1.66 saturating_sub|=|1.0 saturating_sub_unsigned|=|1.66 saturating_neg|=|1.45 saturating_abs|=|1.45 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_unsigned|=|1.66 wrapping_sub|=|1.0 wrapping_sub_unsigned|=|1.66 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_abs|=|1.13 unsigned_abs|=|1.51 wrapping_pow|=|1.34 overflowing_add|=|1.7 overflowing_add_unsigned|=|1.66 overflowing_sub|=|1.7 overflowing_sub_unsigned|=|1.66 overflowing_mul|=|1.7 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_abs|=|1.13 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 abs|=|1.0 abs_diff|=|1.60 signum|=|1.0 is_positive|=|1.0 is_negative|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.87
+  impl i16
+    from_str_radix|.|1.0
+  impl i16
+    format_into|=|1.98
+i32 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl i32
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_unsigned|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_unsigned|=|1.66 strict_add_unsigned|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_unsigned|=|1.66 strict_sub_unsigned|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 checked_neg|=|1.7 unchecked_neg|=|1.93 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_abs|=|1.13 strict_abs|=|1.91 checked_pow|=|1.34 strict_pow|=|1.91 checked_isqrt|=|1.84 saturating_add|=|1.0 saturating_add_unsigned|=|1.66 saturating_sub|=|1.0 saturating_sub_unsigned|=|1.66 saturating_neg|=|1.45 saturating_abs|=|1.45 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_unsigned|=|1.66 wrapping_sub|=|1.0 wrapping_sub_unsigned|=|1.66 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_abs|=|1.13 unsigned_abs|=|1.51 wrapping_pow|=|1.34 overflowing_add|=|1.7 overflowing_add_unsigned|=|1.66 overflowing_sub|=|1.7 overflowing_sub_unsigned|=|1.66 overflowing_mul|=|1.7 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_abs|=|1.13 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 abs|=|1.0 abs_diff|=|1.60 signum|=|1.0 is_positive|=|1.0 is_negative|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.87
+  impl i32
+    from_str_radix|.|1.0
+  impl i32
+    format_into|=|1.98
+i64 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl i64
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_unsigned|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_unsigned|=|1.66 strict_add_unsigned|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_unsigned|=|1.66 strict_sub_unsigned|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 checked_neg|=|1.7 unchecked_neg|=|1.93 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_abs|=|1.13 strict_abs|=|1.91 checked_pow|=|1.34 strict_pow|=|1.91 checked_isqrt|=|1.84 saturating_add|=|1.0 saturating_add_unsigned|=|1.66 saturating_sub|=|1.0 saturating_sub_unsigned|=|1.66 saturating_neg|=|1.45 saturating_abs|=|1.45 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_unsigned|=|1.66 wrapping_sub|=|1.0 wrapping_sub_unsigned|=|1.66 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_abs|=|1.13 unsigned_abs|=|1.51 wrapping_pow|=|1.34 overflowing_add|=|1.7 overflowing_add_unsigned|=|1.66 overflowing_sub|=|1.7 overflowing_sub_unsigned|=|1.66 overflowing_mul|=|1.7 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_abs|=|1.13 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 abs|=|1.0 abs_diff|=|1.60 signum|=|1.0 is_positive|=|1.0 is_negative|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.87
+  impl i64
+    from_str_radix|.|1.0
+  impl i64
+    format_into|=|1.98
+i8 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl i8
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_unsigned|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_unsigned|=|1.66 strict_add_unsigned|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_unsigned|=|1.66 strict_sub_unsigned|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 checked_neg|=|1.7 unchecked_neg|=|1.93 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_abs|=|1.13 strict_abs|=|1.91 checked_pow|=|1.34 strict_pow|=|1.91 checked_isqrt|=|1.84 saturating_add|=|1.0 saturating_add_unsigned|=|1.66 saturating_sub|=|1.0 saturating_sub_unsigned|=|1.66 saturating_neg|=|1.45 saturating_abs|=|1.45 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_unsigned|=|1.66 wrapping_sub|=|1.0 wrapping_sub_unsigned|=|1.66 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_abs|=|1.13 unsigned_abs|=|1.51 wrapping_pow|=|1.34 overflowing_add|=|1.7 overflowing_add_unsigned|=|1.66 overflowing_sub|=|1.7 overflowing_sub_unsigned|=|1.66 overflowing_mul|=|1.7 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_abs|=|1.13 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 abs|=|1.0 abs_diff|=|1.60 signum|=|1.0 is_positive|=|1.0 is_negative|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.87
+  impl i8
+    from_str_radix|.|1.0
+  impl i8
+    format_into|=|1.98
+isize = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl isize
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_unsigned|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_unsigned|=|1.66 strict_add_unsigned|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_unsigned|=|1.66 strict_sub_unsigned|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 checked_neg|=|1.7 unchecked_neg|=|1.93 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_abs|=|1.13 strict_abs|=|1.91 checked_pow|=|1.34 strict_pow|=|1.91 checked_isqrt|=|1.84 saturating_add|=|1.0 saturating_add_unsigned|=|1.66 saturating_sub|=|1.0 saturating_sub_unsigned|=|1.66 saturating_neg|=|1.45 saturating_abs|=|1.45 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_unsigned|=|1.66 wrapping_sub|=|1.0 wrapping_sub_unsigned|=|1.66 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_abs|=|1.13 unsigned_abs|=|1.51 wrapping_pow|=|1.34 overflowing_add|=|1.7 overflowing_add_unsigned|=|1.66 overflowing_sub|=|1.7 overflowing_sub_unsigned|=|1.66 overflowing_mul|=|1.7 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_abs|=|1.13 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 abs|=|1.0 abs_diff|=|1.60 signum|=|1.0 is_positive|=|1.0 is_negative|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.87
+  impl isize
+    from_str_radix|.|1.0
+  impl isize
+    format_into|=|1.98
+!
+*
+  impl<T> *const Twhere T: ?Sized,
+    is_null|=|1.0 cast|=|1.38 cast_mut|=|1.65 addr|=|1.84 expose_provenance|=|1.84 with_addr|=|1.84 map_addr|=|1.84 as_ref|=|1.9 as_ref_unchecked|=|1.95 offset|=|1.0 byte_offset|=|1.75 wrapping_offset|=|1.16 wrapping_byte_offset|=|1.75 offset_from|=|1.47 byte_offset_from|=|1.75 offset_from_unsigned|=|1.87 byte_offset_from_unsigned|=|1.87 add|=|1.26 byte_add|=|1.75 sub|=|1.26 byte_sub|=|1.75 wrapping_add|=|1.26 wrapping_byte_add|=|1.75 wrapping_sub|=|1.26 wrapping_byte_sub|=|1.75 read|=|1.26 read_volatile|=|1.26 read_unaligned|=|1.26 copy_to|=|1.26 copy_to_nonoverlapping|=|1.26 align_offset|=|1.36 is_aligned|=|1.79
+  impl<T> *const [T]
+    len|=|1.79 is_empty|=|1.79 as_array|=|1.93
+  impl<T> *mut Twhere T: ?Sized,
+    is_null|=|1.0 cast|=|1.38 cast_const|=|1.65 addr|=|1.84 expose_provenance|=|1.84 with_addr|=|1.84 map_addr|=|1.84 as_ref|=|1.9 as_ref_unchecked|=|1.95 offset|=|1.0 byte_offset|=|1.75 wrapping_offset|=|1.16 wrapping_byte_offset|=|1.75 as_mut|=|1.9 as_mut_unchecked|=|1.95 offset_from|=|1.47 byte_offset_from|=|1.75 offset_from_unsigned|=|1.87 byte_offset_from_unsigned|=|1.87 add|=|1.26 byte_add|=|1.75 sub|=|1.26 byte_sub|=|1.75 wrapping_add|=|1.26 wrapping_byte_add|=|1.75 wrapping_sub|=|1.26 wrapping_byte_sub|=|1.75 read|=|1.26 read_volatile|=|1.26 read_unaligned|=|1.26 copy_to|=|1.26 copy_to_nonoverlapping|=|1.26 copy_from|=|1.26 copy_from_nonoverlapping|=|1.26 drop_in_place|=|1.26 write|=|1.26 write_bytes|=|1.26 write_volatile|=|1.26 write_unaligned|=|1.26 replace|=|1.26 swap|=|1.26 align_offset|=|1.36 is_aligned|=|1.79
+  impl<T> *mut [T]
+    len|=|1.79 is_empty|=|1.79 as_mut_array|=|1.93
+&
+[]
+  impl<T> [MaybeUninit<T>]
+    write_copy_of_slice|&mut|1.93 write_clone_of_slice|&mut|1.93 assume_init_drop|&mut|1.93 assume_init_ref|&|1.93 assume_init_mut|&mut|1.93
+  impl [u8]
+    is_ascii|&|1.23 eq_ignore_ascii_case|&|1.23 make_ascii_uppercase|&mut|1.23 make_ascii_lowercase|&mut|1.23 escape_ascii|&|1.60 trim_ascii_start|&|1.80 trim_ascii_end|&|1.80 trim_ascii|&|1.80
+  impl<T> [T]
+    len|&|1.0 is_empty|&|1.0 first|&|1.0 first_mut|&mut|1.0 split_first|&|1.5 split_first_mut|&mut|1.5 split_last|&|1.5 split_last_mut|&mut|1.5 last|&|1.0 last_mut|&mut|1.0 first_chunk|&|1.77 first_chunk_mut|&mut|1.77 split_first_chunk|&|1.77 split_first_chunk_mut|&mut|1.77 split_last_chunk|&|1.77 split_last_chunk_mut|&mut|1.77 last_chunk|&|1.77 last_chunk_mut|&mut|1.77 get|&|1.0 get_mut|&mut|1.0 get_unchecked|&|1.0 get_unchecked_mut|&mut|1.0 as_ptr|&|1.0 as_mut_ptr|&mut|1.0 as_ptr_range|&|1.48 as_mut_ptr_range|&mut|1.48 as_array|&|1.93 as_mut_array|&mut|1.93 swap|&mut|1.0 reverse|&mut|1.0 iter|&|1.0 iter_mut|&mut|1.0 windows|&|1.0 chunks|&|1.0 chunks_mut|&mut|1.0 chunks_exact|&|1.31 chunks_exact_mut|&mut|1.31 as_chunks_unchecked|&|1.88 as_chunks|&|1.88 as_rchunks|&|1.88 as_chunks_unchecked_mut|&mut|1.88 as_chunks_mut|&mut|1.88 as_rchunks_mut|&mut|1.88 array_windows|&|1.94 rchunks|&|1.31 rchunks_mut|&mut|1.31 rchunks_exact|&|1.31 rchunks_exact_mut|&mut|1.31 chunk_by|&|1.77 chunk_by_mut|&mut|1.77 split_at|&|1.0 split_at_mut|&mut|1.0 split_at_unchecked|&|1.79 split_at_mut_unchecked|&mut|1.79 split_at_checked|&|1.80 split_at_mut_checked|&mut|1.80 split|&|1.0 split_mut|&mut|1.0 split_inclusive|&|1.51 split_inclusive_mut|&mut|1.51 rsplit|&|1.27 rsplit_mut|&mut|1.27 splitn|&|1.0 splitn_mut|&mut|1.0 rsplitn|&|1.0 rsplitn_mut|&mut|1.0 contains|&|1.0 starts_with|&|1.0 ends_with|&|1.0 strip_prefix|&|1.51 strip_suffix|&|1.51 strip_circumfix|&|1.98 trim_prefix|&|1.100 trim_suffix|&|1.100 binary_search|&|1.0 binary_search_by|&|1.0 binary_search_by_key|&|1.10 sort_unstable|&mut|1.20 sort_unstable_by|&mut|1.20 sort_unstable_by_key|&mut|1.20 select_nth_unstable|&mut|1.49 select_nth_unstable_by|&mut|1.49 select_nth_unstable_by_key|&mut|1.49 rotate_left|&mut|1.26 rotate_right|&mut|1.26 fill|&mut|1.50 fill_with|&mut|1.51 clone_from_slice|&mut|1.7 copy_from_slice|&mut|1.9 copy_within|&mut|1.37 swap_with_slice|&mut|1.27 align_to|&|1.30 align_to_mut|&mut|1.30 is_sorted|&|1.82 is_sorted_by|&|1.82 is_sorted_by_key|&|1.82 partition_point|&|1.52 split_off|&mut&'a[T]|1.87 split_off_mut|&mut&'amut[T]|1.87 split_off_first|&mut&'a[T]|1.87 split_off_first_mut|&mut&'amut[T]|1.87 split_off_last|&mut&'a[T]|1.87 split_off_last_mut|&mut&'amut[T]|1.87 get_disjoint_unchecked_mut|&mut|1.86 get_disjoint_mut|&mut|1.86 element_offset|&|1.94 subslice_range|&|1.98
+  impl [u8]
+    utf8_chunks|&|1.79
+  impl<T> [T]
+    sort|&mut|1.0 sort_by|&mut|1.0 sort_by_key|&mut|1.7 sort_by_cached_key|&mut|1.34 to_vec|&|1.0 into_vec|Box<[T],A>|1.0 repeat|&|1.40 concat|&|1.0 join|&|1.3 connect|&|1.0
+  impl [u8]
+    to_ascii_uppercase|&|1.23 to_ascii_lowercase|&|1.23
+str = CloneToUninit Eq Hash Ord PartialEq PartialOrd ToOwned
+  impl str
+    len|&|1.0 is_empty|&|1.0 from_utf8|.|1.87 from_utf8_mut|.|1.87 from_utf8_unchecked|.|1.87 from_utf8_unchecked_mut|.|1.87 is_char_boundary|&|1.9 floor_char_boundary|&|1.91 ceil_char_boundary|&|1.91 as_bytes|&|1.0 as_bytes_mut|&mut|1.20 as_ptr|&|1.0 as_mut_ptr|&mut|1.36 get|&|1.20 get_mut|&mut|1.20 get_unchecked|&|1.20 get_unchecked_mut|&mut|1.20 slice_unchecked|&|1.0 slice_mut_unchecked|&mut|1.5 split_at|&|1.4 split_at_mut|&mut|1.4 split_at_checked|&|1.80 split_at_mut_checked|&mut|1.80 chars|&|1.0 char_indices|&|1.0 bytes|&|1.0 split_whitespace|&|1.1 split_ascii_whitespace|&|1.34 lines|&|1.0 lines_any|&|1.0 encode_utf16|&|1.8 contains|&|1.0 starts_with|&|1.0 ends_with|&|1.0 find|&|1.0 rfind|&|1.0 split|&|1.0 split_inclusive|&|1.51 rsplit|&|1.0 split_terminator|&|1.0 rsplit_terminator|&|1.0 splitn|&|1.0 rsplitn|&|1.0 split_once|&|1.52 rsplit_once|&|1.52 matches|&|1.2 rmatches|&|1.2 match_indices|&|1.5 rmatch_indices|&|1.5 trim|&|1.0 trim_start|&|1.30 trim_end|&|1.30 trim_left|&|1.0 trim_right|&|1.0 trim_matches|&|1.0 trim_start_matches|&|1.30 strip_prefix|&|1.45 strip_suffix|&|1.45 strip_circumfix|&|1.98 trim_prefix|&|1.100 trim_suffix|&|1.100 trim_end_matches|&|1.30 trim_left_matches|&|1.0 trim_right_matches|&|1.0 parse|&|1.0 is_ascii|&|1.23 eq_ignore_ascii_case|&|1.23 make_ascii_uppercase|&mut|1.23 make_ascii_lowercase|&mut|1.23 trim_ascii_start|&|1.80 trim_ascii_end|&|1.80 trim_ascii|&|1.80 escape_debug|&|1.34 escape_default|&|1.34 escape_unicode|&|1.34 substr_range|&|1.98
+  impl str
+    into_boxed_bytes|Box<str>|1.20 replace|&|1.0 replacen|&|1.16 to_lowercase|&|1.2 to_uppercase|&|1.2 into_string|Box<str>|1.4 repeat|&|1.16 to_ascii_uppercase|&|1.23 to_ascii_lowercase|&|1.23
+()
+u128 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl u128
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 bit_width|=|1.97 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_signed|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_signed|=|1.66 strict_add_signed|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_signed|=|1.90 strict_sub_signed|=|1.91 checked_signed_diff|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 checked_neg|=|1.7 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_pow|=|1.34 strict_pow|=|1.91 saturating_add|=|1.0 saturating_add_signed|=|1.66 saturating_sub|=|1.0 saturating_sub_signed|=|1.90 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_signed|=|1.66 wrapping_sub|=|1.0 wrapping_sub_signed|=|1.90 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_pow|=|1.34 overflowing_add|=|1.7 carrying_add|=|1.91 overflowing_add_signed|=|1.66 overflowing_sub|=|1.7 borrowing_sub|=|1.91 overflowing_sub_signed|=|1.90 abs_diff|=|1.60 overflowing_mul|=|1.7 carrying_mul|=|1.91 carrying_mul_add|=|1.91 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 div_ceil|=|1.73 next_multiple_of|=|1.73 checked_next_multiple_of|=|1.73 is_multiple_of|=|1.87 is_power_of_two|=|1.0 next_power_of_two|=|1.0 checked_next_power_of_two|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.85
+  impl u128
+    from_str_radix|.|1.0
+  impl u128
+    format_into|=|1.98
+u16 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl u16
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 bit_width|=|1.97 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_signed|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_signed|=|1.66 strict_add_signed|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_signed|=|1.90 strict_sub_signed|=|1.91 checked_signed_diff|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 checked_neg|=|1.7 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_pow|=|1.34 strict_pow|=|1.91 saturating_add|=|1.0 saturating_add_signed|=|1.66 saturating_sub|=|1.0 saturating_sub_signed|=|1.90 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_signed|=|1.66 wrapping_sub|=|1.0 wrapping_sub_signed|=|1.90 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_pow|=|1.34 overflowing_add|=|1.7 carrying_add|=|1.91 overflowing_add_signed|=|1.66 overflowing_sub|=|1.7 borrowing_sub|=|1.91 overflowing_sub_signed|=|1.90 abs_diff|=|1.60 overflowing_mul|=|1.7 carrying_mul|=|1.91 carrying_mul_add|=|1.91 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 div_ceil|=|1.73 next_multiple_of|=|1.73 checked_next_multiple_of|=|1.73 is_multiple_of|=|1.87 is_power_of_two|=|1.0 next_power_of_two|=|1.0 checked_next_power_of_two|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.85
+  impl u16
+    from_str_radix|.|1.0
+  impl u16
+    format_into|=|1.98
+u32 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl u32
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 bit_width|=|1.97 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_signed|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_signed|=|1.66 strict_add_signed|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_signed|=|1.90 strict_sub_signed|=|1.91 checked_signed_diff|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 checked_neg|=|1.7 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_pow|=|1.34 strict_pow|=|1.91 saturating_add|=|1.0 saturating_add_signed|=|1.66 saturating_sub|=|1.0 saturating_sub_signed|=|1.90 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_signed|=|1.66 wrapping_sub|=|1.0 wrapping_sub_signed|=|1.90 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_pow|=|1.34 overflowing_add|=|1.7 carrying_add|=|1.91 overflowing_add_signed|=|1.66 overflowing_sub|=|1.7 borrowing_sub|=|1.91 overflowing_sub_signed|=|1.90 abs_diff|=|1.60 overflowing_mul|=|1.7 carrying_mul|=|1.91 carrying_mul_add|=|1.91 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 div_ceil|=|1.73 next_multiple_of|=|1.73 checked_next_multiple_of|=|1.73 is_multiple_of|=|1.87 is_power_of_two|=|1.0 next_power_of_two|=|1.0 checked_next_power_of_two|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.85
+  impl u32
+    from_str_radix|.|1.0
+  impl u32
+    format_into|=|1.98
+u64 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl u64
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 bit_width|=|1.97 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_signed|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_signed|=|1.66 strict_add_signed|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_signed|=|1.90 strict_sub_signed|=|1.91 checked_signed_diff|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 checked_neg|=|1.7 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_pow|=|1.34 strict_pow|=|1.91 saturating_add|=|1.0 saturating_add_signed|=|1.66 saturating_sub|=|1.0 saturating_sub_signed|=|1.90 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_signed|=|1.66 wrapping_sub|=|1.0 wrapping_sub_signed|=|1.90 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_pow|=|1.34 overflowing_add|=|1.7 carrying_add|=|1.91 overflowing_add_signed|=|1.66 overflowing_sub|=|1.7 borrowing_sub|=|1.91 overflowing_sub_signed|=|1.90 abs_diff|=|1.60 overflowing_mul|=|1.7 carrying_mul|=|1.91 carrying_mul_add|=|1.91 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 div_ceil|=|1.73 next_multiple_of|=|1.73 checked_next_multiple_of|=|1.73 is_multiple_of|=|1.87 is_power_of_two|=|1.0 next_power_of_two|=|1.0 checked_next_power_of_two|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.85
+  impl u64
+    from_str_radix|.|1.0
+  impl u64
+    format_into|=|1.98
+u8 = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl u8
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 bit_width|=|1.97 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_signed|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_signed|=|1.66 strict_add_signed|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_signed|=|1.90 strict_sub_signed|=|1.91 checked_signed_diff|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 checked_neg|=|1.7 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_pow|=|1.34 strict_pow|=|1.91 saturating_add|=|1.0 saturating_add_signed|=|1.66 saturating_sub|=|1.0 saturating_sub_signed|=|1.90 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_signed|=|1.66 wrapping_sub|=|1.0 wrapping_sub_signed|=|1.90 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_pow|=|1.34 overflowing_add|=|1.7 carrying_add|=|1.91 overflowing_add_signed|=|1.66 overflowing_sub|=|1.7 borrowing_sub|=|1.91 overflowing_sub_signed|=|1.90 abs_diff|=|1.60 overflowing_mul|=|1.7 carrying_mul|=|1.91 carrying_mul_add|=|1.91 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 div_ceil|=|1.73 next_multiple_of|=|1.73 checked_next_multiple_of|=|1.73 is_multiple_of|=|1.87 is_power_of_two|=|1.0 next_power_of_two|=|1.0 checked_next_power_of_two|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.85 is_ascii|&|1.23 to_ascii_uppercase|&|1.23 to_ascii_lowercase|&|1.23 eq_ignore_ascii_case|&|1.23 make_ascii_uppercase|&mut|1.23 make_ascii_lowercase|&mut|1.23 is_ascii_alphabetic|&|1.24 is_ascii_uppercase|&|1.24 is_ascii_lowercase|&|1.24 is_ascii_alphanumeric|&|1.24 is_ascii_digit|&|1.24 is_ascii_hexdigit|&|1.24 is_ascii_punctuation|&|1.24 is_ascii_graphic|&|1.24 is_ascii_whitespace|&|1.24 is_ascii_control|&|1.24 escape_ascii|=|1.60
+  impl u8
+    from_str_radix|.|1.0
+  impl u8
+    format_into|=|1.98
+()
+usize = Clone Copy Default Eq Hash Ord PartialEq PartialOrd Step ZeroablePrimitive
+  impl usize
+    count_ones|=|1.0 count_zeros|=|1.0 leading_zeros|=|1.0 trailing_zeros|=|1.0 leading_ones|=|1.46 trailing_ones|=|1.46 bit_width|=|1.97 isolate_highest_one|=|1.97 isolate_lowest_one|=|1.97 highest_one|=|1.97 lowest_one|=|1.97 cast_signed|=|1.87 rotate_left|=|1.0 rotate_right|=|1.0 swap_bytes|=|1.0 reverse_bits|=|1.37 from_be|.|1.0 from_le|.|1.0 to_be|=|1.0 to_le|=|1.0 checked_add|=|1.0 strict_add|=|1.91 unchecked_add|=|1.79 checked_add_signed|=|1.66 strict_add_signed|=|1.91 checked_sub|=|1.0 strict_sub|=|1.91 unchecked_sub|=|1.79 checked_sub_signed|=|1.90 strict_sub_signed|=|1.91 checked_signed_diff|=|1.91 checked_mul|=|1.0 strict_mul|=|1.91 unchecked_mul|=|1.79 checked_div|=|1.0 strict_div|=|1.91 checked_div_euclid|=|1.38 strict_div_euclid|=|1.91 checked_rem|=|1.7 strict_rem|=|1.91 checked_rem_euclid|=|1.38 strict_rem_euclid|=|1.91 ilog|=|1.67 ilog2|=|1.67 ilog10|=|1.67 checked_ilog|=|1.67 checked_ilog2|=|1.67 checked_ilog10|=|1.67 checked_neg|=|1.7 strict_neg|=|1.91 checked_shl|=|1.7 strict_shl|=|1.91 unchecked_shl|=|1.93 unbounded_shl|=|1.87 checked_shr|=|1.7 strict_shr|=|1.91 unchecked_shr|=|1.93 unbounded_shr|=|1.87 checked_pow|=|1.34 strict_pow|=|1.91 saturating_add|=|1.0 saturating_add_signed|=|1.66 saturating_sub|=|1.0 saturating_sub_signed|=|1.90 saturating_mul|=|1.7 saturating_div|=|1.58 saturating_pow|=|1.34 wrapping_add|=|1.0 wrapping_add_signed|=|1.66 wrapping_sub|=|1.0 wrapping_sub_signed|=|1.90 wrapping_mul|=|1.0 wrapping_div|=|1.2 wrapping_div_euclid|=|1.38 wrapping_rem|=|1.2 wrapping_rem_euclid|=|1.38 wrapping_neg|=|1.2 wrapping_shl|=|1.2 wrapping_shr|=|1.2 wrapping_pow|=|1.34 overflowing_add|=|1.7 carrying_add|=|1.91 overflowing_add_signed|=|1.66 overflowing_sub|=|1.7 borrowing_sub|=|1.91 overflowing_sub_signed|=|1.90 abs_diff|=|1.60 overflowing_mul|=|1.7 carrying_mul|=|1.91 carrying_mul_add|=|1.91 overflowing_div|=|1.7 overflowing_div_euclid|=|1.38 overflowing_rem|=|1.7 overflowing_rem_euclid|=|1.38 overflowing_neg|=|1.7 overflowing_shl|=|1.7 overflowing_shr|=|1.7 overflowing_pow|=|1.34 pow|=|1.0 isqrt|=|1.84 div_euclid|=|1.38 rem_euclid|=|1.38 div_ceil|=|1.73 next_multiple_of|=|1.73 checked_next_multiple_of|=|1.73 is_multiple_of|=|1.87 is_power_of_two|=|1.0 next_power_of_two|=|1.0 checked_next_power_of_two|=|1.0 to_be_bytes|=|1.32 to_le_bytes|=|1.32 to_ne_bytes|=|1.32 from_be_bytes|.|1.32 from_le_bytes|.|1.32 from_ne_bytes|.|1.32 min_value|.|1.0 max_value|.|1.0 midpoint|=|1.85
+  impl usize
+    from_str_radix|.|1.0
+  impl usize
+    format_into|=|1.98
+std::process::Child
+  impl Child
+    kill|&mut|1.0 id|&|1.3 wait|&mut|1.0 try_wait|&mut|1.18 wait_with_output|=|1.0
+std::process::ChildStderr = Read
+std::process::ChildStdin = Write
+std::process::ChildStdout = Read
+std::process::Command
+  impl Command
+    new|.|1.0 arg|&mut|1.0 args|&mut|1.0 env|&mut|1.0 envs|&mut|1.19 env_remove|&mut|1.0 env_clear|&mut|1.0 current_dir|&mut|1.0 stdin|&mut|1.0 stdout|&mut|1.0 stderr|&mut|1.0 spawn|&mut|1.0 output|&mut|1.0 status|&mut|1.0 get_program|&|1.57 get_args|&|1.57 get_envs|&|1.57 get_current_dir|&|1.57
+std::process::CommandArgs = Iterator
+std::process::CommandEnvs = Iterator
+std::process::ExitCode = Clone Copy Default PartialEq
+std::process::ExitStatus = Clone Copy Default Eq PartialEq
+  impl ExitStatus
+    success|&|1.0 code|&|1.0
+std::process::Output = Clone Eq PartialEq
+std::process::Stdio
+  impl Stdio
+    piped|.|1.0 inherit|.|1.0 null|.|1.0
+std::ptr::NonNull = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl<T> NonNull<T>
+    without_provenance|.|1.89 dangling|.|1.25 with_exposed_provenance|.|1.89
+  impl<T> NonNull<T>where T: ?Sized,
+    new_unchecked|.|1.25 new|.|1.25 from_ref|.|1.89 from_mut|.|1.89 addr|=|1.84 expose_provenance|=|1.89 with_addr|=|1.84 map_addr|=|1.84 as_ptr|=|1.25 as_ref|&|1.25 as_mut|&mut|1.25 cast|=|1.27 offset|=|1.80 byte_offset|=|1.80 add|=|1.80 byte_add|=|1.80 sub|=|1.80 byte_sub|=|1.80 offset_from|=|1.80 byte_offset_from|=|1.80 offset_from_unsigned|=|1.87 byte_offset_from_unsigned|=|1.87 read|=|1.80 read_volatile|=|1.80 read_unaligned|=|1.80 copy_to|=|1.80 copy_to_nonoverlapping|=|1.80 copy_from|=|1.80 copy_from_nonoverlapping|=|1.80 drop_in_place|=|1.80 write|=|1.80 write_bytes|=|1.80 write_volatile|=|1.80 write_unaligned|=|1.80 replace|=|1.80 swap|=|1.80 align_offset|=|1.80 is_aligned|=|1.79
+  impl<T> NonNull<[T]>
+    slice_from_raw_parts|.|1.70 len|=|1.63 is_empty|=|1.79
+std::ptr::Alignment is Alignment
+std::range::legacy::Range
+  impl<Idx> Range<Idx>where Idx: PartialOrd,
+    contains|&|1.35 is_empty|&|1.47
+std::range::legacy::RangeFrom
+  impl<Idx> RangeFrom<Idx>where Idx: PartialOrd,
+    contains|&|1.35
+std::range::legacy::RangeInclusive
+  impl<Idx> RangeInclusive<Idx>
+    new|.|1.27 start|&|1.27 end|&|1.27 into_inner|=|1.27
+  impl<Idx> RangeInclusive<Idx>where Idx: PartialOrd,
+    contains|&|1.35 is_empty|&|1.47
+std::range::legacy::RangeToInclusive
+  impl<Idx> RangeToInclusive<Idx>where Idx: PartialOrd,
+    contains|&|1.35
+std::range::Range
+  impl<Idx> Range<Idx>where Idx: Step,
+    iter|&|1.96
+  impl<Idx> Range<Idx>where Idx: PartialOrd,
+    contains|&|1.96 is_empty|&|1.96
+std::range::RangeFrom
+  impl<Idx> RangeFrom<Idx>where Idx: Step,
+    iter|&|1.96
+  impl<Idx> RangeFrom<Idx>where Idx: PartialOrd,
+    contains|&|1.96
+std::range::RangeFromIter
+std::range::RangeFull = Clone Copy Default Eq Hash PartialEq
+std::range::RangeInclusive
+  impl<Idx> RangeInclusive<Idx>where Idx: PartialOrd,
+    contains|&|1.95 is_empty|&|1.95
+  impl<Idx> RangeInclusive<Idx>where Idx: Step,
+    iter|&|1.95
+std::range::RangeInclusiveIter
+std::range::RangeIter
+std::range::RangeTo
+  impl<Idx> RangeTo<Idx>where Idx: PartialOrd,
+    contains|&|1.35
+std::range::RangeToInclusive
+  impl<Idx> RangeToInclusive<Idx>where Idx: PartialOrd,
+    contains|&|1.96
+std::rc::Rc = Allocator AllocatorClone Clone Deref Unpin
+  impl<T> Rc<T>
+    new|.|1.0 new_cyclic|.|1.60 new_uninit|.|1.82 new_zeroed|.|1.92 pin|.|1.33
+  impl<T, A> Rc<T, A>where A: Allocator,
+    try_unwrap|.|1.4 into_inner|.|1.70 map|.|1.100
+  impl<T> Rc<[T]>
+    new_uninit_slice|.|1.82 new_zeroed_slice|.|1.92
+  impl<T, A> Rc<MaybeUninit<T>, A>where A: Allocator,
+    assume_init|=|1.82
+  impl<T, A> Rc<[MaybeUninit<T>], A>where A: Allocator,
+    assume_init|=|1.82
+  impl<T> Rc<T>where T: ?Sized,
+    from_raw|.|1.17 into_raw|.|1.17 increment_strong_count|.|1.53 decrement_strong_count|.|1.53
+  impl<T, A> Rc<T, A>where A: Allocator, T: ?Sized,
+    as_ptr|.|1.45 downgrade|.|1.4 weak_count|.|1.15 strong_count|.|1.15 get_mut|.|1.4 ptr_eq|.|1.17
+  impl<T, A> Rc<T, A>where T: CloneToUninit + ?Sized, A: AllocatorClone,
+    make_mut|.|1.4
+  impl<T, A> Rc<T, A>where T: Clone, A: Allocator,
+    unwrap_or_clone|.|1.76
+  impl<A> Rc<dyn Any, A>where A: Allocator,
+    downcast|=|1.29
+std::rc::Weak = Clone Default
+  impl<T> Weak<T>
+    new|.|1.10
+  impl<T> Weak<T>where T: ?Sized,
+    from_raw|.|1.45 into_raw|=|1.45
+  impl<T, A> Weak<T, A>where A: Allocator, T: ?Sized,
+    as_ptr|&|1.45 upgrade|&|1.4 strong_count|&|1.41 weak_count|&|1.41 ptr_eq|&|1.39
+std::result::Result
+  impl<T, E> Result<T, E>
+    is_ok|&|1.0 is_ok_and|=|1.70 is_err|&|1.0 is_err_and|=|1.70 ok|=|1.0 err|=|1.0 as_ref|&|1.0 as_mut|&mut|1.0 map|=|1.0 map_or|=|1.41 map_or_else|=|1.41 map_or_default|=|1.98 map_err|=|1.0 inspect|=|1.76 inspect_err|=|1.76 as_deref|&|1.47 as_deref_mut|&mut|1.47 iter|&|1.0 iter_mut|&mut|1.0 expect|=|1.4 unwrap|=|1.0 unwrap_or_default|=|1.16 expect_err|=|1.17 unwrap_err|=|1.0 and|=|1.0 and_then|=|1.0 or|=|1.0 or_else|=|1.0 unwrap_or|=|1.0 unwrap_or_else|=|1.0 unwrap_unchecked|=|1.58 unwrap_err_unchecked|=|1.58
+  impl<T, E> Result<&T, E>
+    copied|=|1.59 cloned|=|1.59
+  impl<T, E> Result<&mut T, E>
+    copied|=|1.59 cloned|=|1.59
+  impl<T, E> Result<Option<T>, E>
+    transpose|=|1.33
+  impl<T, E> Result<Result<T, E>, E>
+    flatten|=|1.89
+std::result::IntoIter = Iterator
+std::result::Iter = Iterator
+std::result::IterMut = Iterator
+std::slice::GetDisjointMutError = Clone Eq PartialEq
+std::slice::ArrayWindows
+std::slice::ChunkBy
+std::slice::ChunkByMut
+std::slice::Chunks = Iterator
+std::slice::ChunksExact = Iterator
+  impl<'a, T> ChunksExact<'a, T>
+    remainder|&|1.31
+std::slice::ChunksExactMut = Iterator
+  impl<'a, T> ChunksExactMut<'a, T>
+    into_remainder|=|1.31
+std::slice::ChunksMut = Iterator
+std::slice::EscapeAscii = Clone Iterator
+std::slice::Iter = Iterator
+  impl<'a, T> Iter<'a, T>
+    as_slice|&|1.4
+std::slice::IterMut = Iterator
+  impl<'a, T> IterMut<'a, T>
+    into_slice|=|1.4 as_slice|&|1.53
+std::slice::RChunks = Iterator
+std::slice::RChunksExact = Clone Iterator
+  impl<'a, T> RChunksExact<'a, T>
+    remainder|&|1.31
+std::slice::RChunksExactMut = Iterator
+  impl<'a, T> RChunksExactMut<'a, T>
+    into_remainder|=|1.31
+std::slice::RChunksMut = Iterator
+std::slice::RSplit
+std::slice::RSplitMut
+std::slice::RSplitN
+std::slice::RSplitNMut
+std::slice::Split
+std::slice::SplitInclusive
+std::slice::SplitInclusiveMut
+std::slice::SplitMut
+std::slice::SplitN
+std::slice::SplitNMut
+std::slice::Windows = Iterator
+std::str::Bytes = Clone
+std::str::CharIndices = Clone Iterator
+  impl<'a> CharIndices<'a>
+    as_str|&|1.4 offset|&|1.82
+std::str::Chars = Clone Iterator
+  impl<'a> Chars<'a>
+    as_str|&|1.4
+std::str::EncodeUtf16 = Clone Iterator
+std::str::EscapeDebug = Clone Iterator
+std::str::EscapeDefault = Clone Iterator
+std::str::EscapeUnicode = Clone Iterator
+std::str::Lines = Clone Iterator
+std::str::LinesAny = Clone Iterator
+std::str::MatchIndices
+std::str::Matches
+std::str::ParseBoolError = Clone Eq PartialEq
+std::str::RMatchIndices
+std::str::RMatches
+std::str::RSplit
+std::str::RSplitN
+std::str::RSplitTerminator
+std::str::Split
+std::str::SplitAsciiWhitespace = Clone Iterator
+std::str::SplitInclusive
+std::str::SplitN
+std::str::SplitTerminator
+std::str::SplitWhitespace = Clone Iterator
+std::str::Utf8Chunk = Clone Eq PartialEq
+  impl<'a> Utf8Chunk<'a>
+    valid|&|1.79 invalid|&|1.79
+std::str::Utf8Chunks = Clone Iterator
+std::str::Utf8Error = Clone Copy Eq PartialEq
+  impl Utf8Error
+    valid_up_to|&|1.5 error_len|&|1.20
+std::string::Drain
+  impl<'a> Drain<'a>
+    as_str|&|1.55
+std::string::FromUtf16Error
+std::string::FromUtf8Error = Clone Eq PartialEq
+  impl FromUtf8Error
+    as_bytes|&|1.26 into_utf8_lossy|=|1.99 into_bytes|=|1.0 utf8_error|&|1.0
+std::string::String = Clone Default Deref DerefMut Eq Hash Ord PartialEq PartialOrd Write
+  impl String
+    new|.|1.0 with_capacity|.|1.0 from_utf8|.|1.0 from_utf8_lossy|.|1.0 from_utf8_lossy_owned|.|1.99 from_utf16|.|1.0 from_utf16_lossy|.|1.0 from_utf16le|.|1.98 from_utf16le_lossy|.|1.98 from_utf16be|.|1.98 from_utf16be_lossy|.|1.98 into_raw_parts|=|1.93 from_raw_parts|.|1.0 from_utf8_unchecked|.|1.0 into_bytes|=|1.0 as_str|&|1.7 as_mut_str|&mut|1.7 push_str|&mut|1.0 extend_from_within|&mut|1.87 capacity|&|1.0 reserve|&mut|1.0 reserve_exact|&mut|1.0 try_reserve|&mut|1.57 try_reserve_exact|&mut|1.57 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 push|&mut|1.0 as_bytes|&|1.0 truncate|&mut|1.0 pop|&mut|1.0 remove|&mut|1.0 retain|&mut|1.26 insert|&mut|1.0 insert_str|&mut|1.16 as_mut_vec|&mut|1.0 len|&|1.0 is_empty|&|1.0 split_off|&mut|1.16 clear|&mut|1.0 drain|&mut|1.6 replace_range|&mut|1.27 into_boxed_str|=|1.4 leak|=|1.72
+std::sync::atomic::Ordering = Clone Copy Eq Hash PartialEq
+std::sync::atomic::Atomic
+  impl Atomic<bool>
+    new|.|1.0 from_ptr|.|1.75 get_mut|&mut|1.15 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.15 load|&|1.0 store|&|1.0 swap|&|1.0 compare_and_swap|&|1.0 compare_exchange|&|1.10 compare_exchange_weak|&|1.10 fetch_and|&|1.0 fetch_nand|&|1.0 fetch_or|&|1.0 fetch_xor|&|1.0 fetch_not|&|1.81 as_ptr|&|1.70 fetch_update|&|1.53 try_update|&|1.95 update|&|1.95
+  impl<T> Atomic<*mut T>
+    new|.|1.0 from_ptr|.|1.75 get_mut|&mut|1.15 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.15 load|&|1.0 store|&|1.0 swap|&|1.0 compare_and_swap|&|1.0 compare_exchange|&|1.10 compare_exchange_weak|&|1.10 fetch_update|&|1.53 try_update|&|1.95 update|&|1.95 fetch_ptr_add|&|1.91 fetch_ptr_sub|&|1.91 fetch_byte_add|&|1.91 fetch_byte_sub|&|1.91 fetch_or|&|1.91 fetch_and|&|1.91 fetch_xor|&|1.91 as_ptr|&|1.70
+  impl Atomic<i8>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<u8>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<i16>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<u16>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<i32>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<u32>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<i64>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<u64>
+    new|.|1.34 from_ptr|.|1.75 get_mut|&mut|1.34 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.34 load|&|1.34 store|&|1.34 swap|&|1.34 compare_and_swap|&|1.34 compare_exchange|&|1.34 compare_exchange_weak|&|1.34 fetch_add|&|1.34 fetch_sub|&|1.34 fetch_and|&|1.34 fetch_nand|&|1.34 fetch_or|&|1.34 fetch_xor|&|1.34 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<i128>
+    from_ptr|.|1.75 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<u128>
+    from_ptr|.|1.75 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<isize>
+    new|.|1.0 from_ptr|.|1.75 get_mut|&mut|1.15 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.15 load|&|1.0 store|&|1.0 swap|&|1.0 compare_and_swap|&|1.0 compare_exchange|&|1.10 compare_exchange_weak|&|1.10 fetch_add|&|1.0 fetch_sub|&|1.0 fetch_and|&|1.0 fetch_nand|&|1.27 fetch_or|&|1.0 fetch_xor|&|1.0 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+  impl Atomic<usize>
+    new|.|1.0 from_ptr|.|1.75 get_mut|&mut|1.15 from_mut|.|1.98 get_mut_slice|.|1.98 from_mut_slice|.|1.98 into_inner|=|1.15 load|&|1.0 store|&|1.0 swap|&|1.0 compare_and_swap|&|1.0 compare_exchange|&|1.10 compare_exchange_weak|&|1.10 fetch_add|&|1.0 fetch_sub|&|1.0 fetch_and|&|1.0 fetch_nand|&|1.27 fetch_or|&|1.0 fetch_xor|&|1.0 fetch_update|&|1.45 try_update|&|1.95 update|&|1.95 fetch_max|&|1.45 fetch_min|&|1.45 as_ptr|&|1.70
+std::sync::atomic::AtomicBool is Atomic<bool>
+std::sync::atomic::AtomicI16 is Atomic<i16>
+std::sync::atomic::AtomicI32 is Atomic<i32>
+std::sync::atomic::AtomicI64 is Atomic<i64>
+std::sync::atomic::AtomicI8 is Atomic<i8>
+std::sync::atomic::AtomicIsize is Atomic<isize>
+std::sync::atomic::AtomicU16 is Atomic<u16>
+std::sync::atomic::AtomicU32 is Atomic<u32>
+std::sync::atomic::AtomicU64 is Atomic<u64>
+std::sync::atomic::AtomicU8 is Atomic<u8>
+std::sync::atomic::AtomicUsize is Atomic<usize>
+std::sync::TryLockError
+std::sync::mpsc::RecvTimeoutError = Clone Copy Eq PartialEq
+std::sync::mpsc::TryRecvError = Clone Copy Eq PartialEq
+std::sync::mpsc::TrySendError
+std::sync::mpsc::IntoIter = Iterator
+std::sync::mpsc::Iter = Iterator
+std::sync::mpsc::Receiver
+  impl<T> Receiver<T>
+    try_recv|&|1.0 recv|&|1.0 recv_timeout|&|1.12 iter|&|1.0 try_iter|&|1.15
+std::sync::mpsc::RecvError = Clone Copy Eq PartialEq
+std::sync::mpsc::SendError
+std::sync::mpsc::Sender = Clone
+  impl<T> Sender<T>
+    send|&|1.0
+std::sync::mpsc::SyncSender = Clone
+  impl<T> SyncSender<T>
+    send|&|1.0 try_send|&|1.0
+std::sync::mpsc::TryIter = Iterator
+std::sync::Arc = Allocator AllocatorClone Clone Deref Unpin
+  impl<T> Arc<T>
+    new|.|1.0 new_cyclic|.|1.60 new_uninit|.|1.82 new_zeroed|.|1.92 pin|.|1.33
+  impl<T, A> Arc<T, A>where A: Allocator,
+    try_unwrap|.|1.4 into_inner|.|1.70 map|.|1.100
+  impl<T> Arc<[T]>
+    new_uninit_slice|.|1.82 new_zeroed_slice|.|1.92
+  impl<T, A> Arc<MaybeUninit<T>, A>where A: Allocator,
+    assume_init|=|1.82
+  impl<T, A> Arc<[MaybeUninit<T>], A>where A: Allocator,
+    assume_init|=|1.82
+  impl<T> Arc<T>where T: ?Sized,
+    from_raw|.|1.17 into_raw|.|1.17 increment_strong_count|.|1.51 decrement_strong_count|.|1.51
+  impl<T, A> Arc<T, A>where A: Allocator, T: ?Sized,
+    as_ptr|.|1.45 downgrade|.|1.4 weak_count|.|1.15 strong_count|.|1.15 ptr_eq|.|1.17
+  impl<T, A> Arc<T, A>where T: CloneToUninit + ?Sized, A: AllocatorClone,
+    make_mut|.|1.4
+  impl<T, A> Arc<T, A>where T: Clone, A: Allocator,
+    unwrap_or_clone|.|1.76
+  impl<T, A> Arc<T, A>where A: Allocator, T: ?Sized,
+    get_mut|.|1.4
+  impl<A> Arc<dyn Any + Sync + Send, A>where A: Allocator,
+    downcast|=|1.29
+std::sync::Barrier
+  impl Barrier
+    new|.|1.0 wait|&|1.0
+std::sync::BarrierWaitResult
+  impl BarrierWaitResult
+    is_leader|&|1.0
+std::sync::Condvar = Default
+  impl Condvar
+    new|.|1.0 wait|&|1.0 wait_while|&|1.42 wait_timeout_ms|&|1.0 wait_timeout|&|1.5 wait_timeout_while|&|1.42 notify_one|&|1.0 notify_all|&|1.0
+std::sync::LazyLock
+  impl<T, F: FnOnce() -> T> LazyLock<T, F>
+    new|.|1.80 force_mut|.|1.94 force|.|1.80
+  impl<T, F> LazyLock<T, F>
+    get_mut|.|1.94 get|.|1.94
+std::sync::Mutex
+  impl<T> Mutex<T>
+    new|.|1.0
+  impl<T: ?Sized> Mutex<T>
+    lock|&|1.0 try_lock|&|1.0 is_poisoned|&|1.2 clear_poison|&|1.77 into_inner|=|1.6 get_mut|&mut|1.6
+std::sync::MutexGuard
+std::sync::Once = Default
+  impl Once
+    new|.|1.2 call_once|&|1.0 call_once_force|&|1.51 is_completed|&|1.43 wait|&|1.86 wait_force|&|1.86
+std::sync::OnceLock = Default
+  impl<T> OnceLock<T>
+    new|.|1.70 get|&|1.70 get_mut|&mut|1.70 wait|&|1.86 set|&|1.70 get_or_init|&|1.70 into_inner|=|1.70 take|&mut|1.70
+std::sync::OnceState
+  impl OnceState
+    is_poisoned|&|1.51
+std::sync::PoisonError
+  impl<T> PoisonError<T>
+    new|.|1.2 into_inner|=|1.2 get_ref|&|1.2 get_mut|&mut|1.2
+std::sync::RwLock
+  impl<T> RwLock<T>
+    new|.|1.0
+  impl<T: ?Sized> RwLock<T>
+    read|&|1.0 try_read|&|1.0 write|&|1.0 try_write|&|1.0 is_poisoned|&|1.2 clear_poison|&|1.77 into_inner|=|1.6 get_mut|&mut|1.6
+std::sync::RwLockReadGuard
+std::sync::RwLockWriteGuard
+  impl<'rwlock, T: ?Sized> RwLockWriteGuard<'rwlock, T>
+    downgrade|.|1.92
+std::sync::WaitTimeoutResult = Clone Copy Eq PartialEq
+  impl WaitTimeoutResult
+    timed_out|&|1.5
+std::sync::Weak = Clone Default
+  impl<T> Weak<T>
+    new|.|1.10
+  impl<T> Weak<T>where T: ?Sized,
+    from_raw|.|1.45 into_raw|=|1.45
+  impl<T, A> Weak<T, A>where A: Allocator, T: ?Sized,
+    as_ptr|&|1.45
+  impl<T, A> Weak<T, A>where A: Allocator, T: ?Sized,
+    upgrade|&|1.4 strong_count|&|1.41 weak_count|&|1.41 ptr_eq|&|1.39
+std::task::Poll
+  impl<T> Poll<T>
+    map|=|1.36 is_ready|&|1.36 is_pending|&|1.36
+  impl<T, E> Poll<Result<T, E>>
+    map_ok|=|1.36 map_err|=|1.36
+  impl<T, E> Poll<Option<Result<T, E>>>
+    map_ok|=|1.51 map_err|=|1.51
+std::task::Context
+  impl<'a> Context<'a>
+    from_waker|.|1.36 waker|&|1.36
+std::task::RawWaker = PartialEq
+  impl RawWaker
+    new|.|1.36
+std::task::RawWakerVTable = Clone Copy PartialEq
+  impl RawWakerVTable
+    new|.|1.36
+std::task::Waker = Clone Send Sync Unpin
+  impl Waker
+    wake|=|1.36 wake_by_ref|&|1.36 will_wake|&|1.36 new|.|1.83 from_raw|.|1.36 noop|.|1.85 data|&|1.83 vtable|&|1.83
+std::thread::AccessError = Clone Copy Eq PartialEq
+std::thread::Builder
+  impl Builder
+    new|.|1.0 name|=|1.0 stack_size|=|1.0 spawn|=|1.0 spawn_unchecked|=|1.82
+  impl Builder
+    spawn_scoped|=|1.63
+std::thread::JoinHandle = Send Sync
+  impl<T> JoinHandle<T>
+    thread|&|1.0 join|=|1.0 is_finished|&|1.61
+std::thread::LocalKey
+  impl<T: 'static> LocalKey<T>
+    with|&|1.0 try_with|&|1.26
+  impl<T: 'static> LocalKey<Cell<T>>
+    set|&|1.73 get|&|1.73 take|&|1.73 replace|&|1.73 update|&|1.99
+  impl<T: 'static> LocalKey<RefCell<T>>
+    with_borrow|&|1.73 with_borrow_mut|&|1.73 set|&|1.73 take|&|1.73 replace|&|1.73
+std::thread::Scope
+  impl<'scope, 'env> Scope<'scope, 'env>
+    spawn|&|1.63
+std::thread::ScopedJoinHandle
+  impl<'scope, T> ScopedJoinHandle<'scope, T>
+    thread|&|1.63 join|=|1.63 is_finished|&|1.63
+std::thread::Thread = Clone
+  impl Thread
+    unpark|&|1.0 id|&|1.19 name|&|1.0
+std::thread::ThreadId = Clone Copy Eq Hash PartialEq
+std::time::Duration = Clone Copy Default Eq Hash Ord PartialEq PartialOrd
+  impl Duration
+    new|.|1.3 from_secs|.|1.3 from_millis|.|1.3 from_micros|.|1.27 from_nanos|.|1.27 from_nanos_u128|.|1.93 from_hours|.|1.91 from_mins|.|1.91 is_zero|&|1.53 as_secs|&|1.3 subsec_millis|&|1.27 subsec_micros|&|1.27 subsec_nanos|&|1.3 as_millis|&|1.33 as_micros|&|1.33 as_nanos|&|1.33 abs_diff|=|1.81 checked_add|=|1.16 saturating_add|=|1.53 checked_sub|=|1.16 saturating_sub|=|1.53 checked_mul|=|1.16 saturating_mul|=|1.53 checked_div|=|1.16 as_secs_f64|&|1.38 as_secs_f32|&|1.38 from_secs_f64|.|1.38 from_secs_f32|.|1.38 mul_f64|=|1.38 mul_f32|=|1.38 div_f64|=|1.38 div_f32|=|1.38 div_duration_f64|=|1.80 div_duration_f32|=|1.80
+  impl Duration
+    try_from_secs_f32|.|1.66 try_from_secs_f64|.|1.66
+std::time::Instant = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl Instant
+    now|.|1.8 duration_since|&|1.8 checked_duration_since|&|1.39 saturating_duration_since|&|1.39 elapsed|&|1.8 checked_add|&|1.34 checked_sub|&|1.34
+std::time::SystemTime = Clone Copy Eq Hash Ord PartialEq PartialOrd
+  impl SystemTime
+    now|.|1.8 duration_since|&|1.8 elapsed|&|1.8 checked_add|&|1.34 checked_sub|&|1.34
+std::time::SystemTimeError = Clone
+  impl SystemTimeError
+    duration|&|1.8
+std::time::TryFromFloatSecsError = Clone Eq PartialEq
+std::vec::Drain
+  impl<'a, T, A> Drain<'a, T, A>where A: Allocator,
+    as_slice|&|1.46
+std::vec::ExtractIf
+std::vec::IntoIter = Iterator
+  impl<T, A> IntoIter<T, A>where A: Allocator,
+    as_slice|&|1.15 as_mut_slice|&mut|1.15
+std::vec::Splice
+std::vec::Vec = Default Deref DerefMut
+  impl<T> Vec<T>
+    new|.|1.0 with_capacity|.|1.0 from_raw_parts|.|1.0 from_parts|.|1.99 from_fn|.|1.100 into_raw_parts|=|1.93 into_parts|=|1.99
+  impl<T, A> Vec<T, A>where A: Allocator,
+    with_capacity_in|.|1.100 push|&mut|1.0 push_mut|&mut|1.95
+  impl<T, A> Vec<T, A>where A: Allocator,
+    new_in|.|1.100 from_raw_parts_in|.|1.100 from_parts_in|.|1.100 into_raw_parts_with_allocator|=|1.100 into_parts_with_allocator|=|1.100 capacity|&|1.0 reserve|&mut|1.0 reserve_exact|&mut|1.0 try_reserve|&mut|1.57 try_reserve_exact|&mut|1.57 shrink_to_fit|&mut|1.0 shrink_to|&mut|1.56 into_boxed_slice|=|1.0 truncate|&mut|1.0 as_slice|&|1.7 as_mut_slice|&mut|1.7 as_ptr|&|1.37 as_mut_ptr|&mut|1.37 allocator|&|1.100 set_len|&mut|1.0 swap_remove|&mut|1.0 insert|&mut|1.0 insert_mut|&mut|1.95 remove|&mut|1.0 retain|&mut|1.0 retain_mut|&mut|1.61 dedup_by_key|&mut|1.16 dedup_by|&mut|1.16 pop|&mut|1.0 pop_if|&mut|1.86 append|&mut|1.4 drain|&mut|1.6 clear|&mut|1.0 len|&|1.0 is_empty|&|1.0 split_off|&mut|1.4 resize_with|&mut|1.33 leak|=|1.47 spare_capacity_mut|&mut|1.60
+  impl<T, A> Vec<T, A>where T: Clone, A: Allocator,
+    resize|&mut|1.5 extend_from_slice|&mut|1.6 extend_from_within|&mut|1.53
+  impl<T, A, const N: usize> Vec<[T; N], A>where A: Allocator,
+    into_flattened|=|1.80
+  impl<T, A> Vec<T, A>where T: PartialEq, A: Allocator,
+    dedup|&mut|1.0
+  impl<T, A> Vec<T, A>where A: Allocator,
+    splice|&mut|1.21 extract_if|&mut|1.87

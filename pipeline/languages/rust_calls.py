@@ -71,6 +71,7 @@ from pipeline.languages.rust_fields import (
     names_a_value,
     whole_pattern,
 )
+from pipeline.languages.rust_own_methods import STD, Own, OwnMethods
 from pipeline.languages.rust_tokens import A_NAME, unbound_names
 from pipeline.languages.rust_unplaced import MadeOn, UnplacedCall, calls_in_tokens, methods_they_may_mean, opening_of
 from pipeline.source import Places
@@ -142,6 +143,9 @@ _GUARDS = frozenset({"Ref", "RefMut", "MutexGuard", "RwLockReadGuard", "RwLockWr
 # the other types of std that deref to a type which they are given (`Vec` and `String` deref to a type of std)
 _DEREF_TOO = frozenset({"MappedRwLockReadGuard", "MappedRwLockWriteGuard", "ReentrantLockGuard", "PeekMut", "UniqueRc", "UniqueArc", "ThinBox"})
 # the traits that are in scope everywhere (std::prelude, "Prelude contents", with those of the 2021 and the 2024 edition)
+#: The types that no `use` brings: std's prelude and those of the language (Rust Reference, preludes; the primitive types).
+_ALWAYS_THERE = frozenset({"Box", "Option", "Result", "String", "Vec", "[]", "()", "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8",
+                           "isize", "str", "u128", "u16", "u32", "u64", "u8", "usize"})
 _PRELUDE_TRAITS = frozenset({"AsMut", "AsRef", "AsyncFn", "AsyncFnMut", "AsyncFnOnce", "Clone", "Copy", "Default", "DoubleEndedIterator", "Drop", "Eq",
                              "ExactSizeIterator", "Extend", "Fn", "FnMut", "FnOnce", "From", "FromIterator", "Future", "Into", "IntoFuture", "IntoIterator",
                              "Iterator", "Ord", "PartialEq", "PartialOrd", "Send", "Sized", "Sync", "ToOwned", "ToString", "TryFrom", "TryInto", "Unpin"})
@@ -303,6 +307,16 @@ class _Found(NamedTuple):
     by_trait: bool = False  # it is a trait's declaration, reached through a bound
     beside: tuple[Item, ...] = ()  # the others that it can be as well, where the code does not say which
     likely: bool = False  # chosen by the type of an argument that is likely and not sure
+    unread: bool = False  # for a type of another crate that can have a method of this name itself: its source is not here, or does not say it
+
+
+class _Home(NamedTuple):
+    """Where a type of another crate comes from (`CallTracer._where_from`)."""
+
+    path: tuple[str, ...] | None  # in its crate; None for one that no crate is known to have
+    globs: tuple[tuple[str, ...], ...]  # those of other crates that can bring it then
+    crate: Any  # the package whose Cargo.toml says which crate that is
+    is_named: bool  # a `use` or a path of the project names it
 
 
 def _ext(name: str, *args) -> Ty:
@@ -668,6 +682,9 @@ class CallTracer:
         self.blankets = Blankets(st, self._trait_named, self.trait_member)
         self.in_scope_of: dict[tuple, set[int]] = {}  # a module, a function with items of its own, the `use`s in force -> the traits in scope
         self.written: dict[tuple, Ty | None] = {}  # a method, a type as it or its impl writes it, and who asks (its crate, its `cfg`s) -> that type
+        self.own_methods = OwnMethods(ctx.root, self._has_the_trait)
+        self.came_from: dict[tuple, list[_Home]] = {}  # a path and where it stands -> `_where_from`
+        self.all_deps = {name: package for crate in st.crates for name, package in crate.deps.items()}
         self.asked_of: dict[int, Asked] = {}  # a type of the workspace -> what is known of its traits
         self.traits_outside, self.impls_outside = self._traits_of_types_outside(), self._impls_of_traits_outside()
         # the names by which a function can be handed on: its own, and those that a `use` gives it
@@ -1449,6 +1466,8 @@ class CallTracer:
                 by_a_bound = self._of_a_bound(item, node, src, frame)
                 fit, sure = self._impls_it_may_be(item, given) if by_a_bound is None else (
                     [item, *by_a_bound.beside], MAY_RUN if by_a_bound.likely or by_a_bound.beside else 1.0)
+                if node.type == "scoped_identifier" and self._has_it_itself(item, node, src, frame) in ("likely", "unread"):
+                    sure = MAY_RUN
                 at = self._place(*written)
                 for target in (target for one in fit for target in self._alike(one)):
                     places = self.handed[frame.caller, target.node_id]
@@ -1973,7 +1992,7 @@ class CallTracer:
             return _NO_CALL
         out = (found[0], "receiver_method", {
             **({"dispatch": "trait"} if found.by_trait else {}),
-            **({"receiver": "likely"} if recv.likely or found.likely else {}),
+            **({"receiver": "unread" if found.unread else "likely"} if recv.likely or found.likely or found.unread else {}),
             **({"beside": found.beside} if found.beside else {}),
         })
         self.hint_from_signature(node, found[0], recv, cache)
@@ -2010,7 +2029,8 @@ class CallTracer:
         by_a_bound = self._of_a_bound(named, fn, src, frame)
         if by_a_bound is not None:
             beside = by_a_bound.beside
-        more: dict = {**({"beside": beside} if beside else {}), **({"receiver": "likely"} if by_a_bound is not None and by_a_bound.likely else {})}
+        how = "likely" if by_a_bound is not None and by_a_bound.likely else self._has_it_itself(named, fn, src, frame) if named is not None else ""
+        more: dict = {**({"beside": beside} if beside else {}), **({"receiver": how} if how else {})}
         if item is not None:
             item, chosen = self.by_argument(item, node, src, frame, cache)
             more = {**chosen, **more}
@@ -2076,7 +2096,7 @@ class CallTracer:
         if any(map(self.trait_arg, methods)) and all(m.trait == methods[0].trait for m in methods):  # `impl PartialOrd`, `impl PartialOrd<i32>`
             fitting, likely = self._that_fit(methods, call, src, frame, cache)
             methods = methods if fitting is None else fitting
-        return _Found(methods[0], beside=tuple(methods[1:]), likely=likely or found.likely) if methods else None
+        return found._replace(method=methods[0], beside=tuple(methods[1:]), likely=likely or found.likely) if methods else None
 
     def by_argument(self, item, call, src: bytes, frame: Frame, cache) -> tuple[Item | None, dict]:
         """``Type::from(x)`` with several ``impl From<X> for Type``: the impl whose trait argument is x's type, and beside it the others that can be.
@@ -2186,7 +2206,7 @@ class CallTracer:
         confidence = 0.8 if tier == "receiver_method" else 1.0
         if extra.get("callable_impl"):
             confidence = 0.5
-        if extra.get("receiver") in ("likely", "unknown") or extra.get("one_of"):
+        if extra.get("receiver") in ("likely", "unknown", "unread") or extra.get("one_of"):
             confidence = MAY_RUN
         alike = self._alike(callee)
         for target in alike:
@@ -2259,7 +2279,37 @@ class CallTracer:
         return segs, qualified
 
     def path_value(self, fn, src: bytes, frame: Frame):
-        """The item a path in value position names (`T::method`, `module::f`, `<T as Trait>::m`), or None."""
+        """The item a path in value position names (`T::method`, `module::f`, `<T as Trait>::m`), or None: `Arc::new` is std's own."""
+        item = self._path_value(fn, src, frame)
+        if item is None or (ty := self._foreign_type_of(item, fn, src, frame)) is None:
+            return item
+        others = [m for m in getattr(self.st, "ext_impls", {}).get(item.ext_key or "", {}).get(item.name, ()) if m is not item and m.trait is not None]
+        meant = self._for_this_type(ty, [item, *others], frame)
+        for one in meant if any(m is item for m in meant) else meant[:1]:
+            if self._has_it_itself(one, fn, src, frame) != "itself":
+                return one
+        return None
+
+    def _foreign_type_of(self, item: Item, fn, src: bytes, frame: Frame) -> Ty | None:
+        """The type of another crate that a path names in front of a function, `Arc::new`, where ``item`` is that of a trait of the project; else None."""
+        if item.kind != "method" or item.trait is None or item.owner_item is not None or fn.type != "scoped_identifier":
+            return None
+        path = fn.child_by_field_name("path")
+        if path is None or (path.type == "bracketed_type" and any(c.type == "qualified_type" for c in path.named_children)):
+            return None  # `<Arc<T> as Creator>::new`
+        ty = self.ty_text(_t(path, src).strip().removeprefix("<").removesuffix(">") if path.type == "bracketed_type" else _t(path, src), frame.scope)
+        return ty if ty is not None and ty.kind == "ext" else None
+
+    def _has_it_itself(self, item: Item, fn, src: bytes, frame: Frame) -> str:
+        """Whether the type of another crate that a path names, `Arc::new`, has the function itself and not only by ``item``, a trait's of the
+        project: "itself", "likely" where that is so for some of the types that it can be, "unread" where its source does not say it, else ""."""
+        ty = self._foreign_type_of(item, fn, src, frame)
+        if ty is None:
+            return ""
+        has = self._own_of(ty, item, frame, by_path=True)
+        return "unread" if has is None else "itself" if any(own.is_sure for own in has) else "likely" if has else ""
+
+    def _path_value(self, fn, src: bytes, frame: Frame):
         segs, qualified = self.segments(fn, src)
         if not segs or "" in segs[1:]:
             return None
@@ -2857,26 +2907,27 @@ class CallTracer:
         named = self.ty_path([trait.name], frame.scope)
         if (named is not None and named.item is trait) or _trait_of(frame.item) is trait:  # in its own impl it needs no `use`
             return True
-        for use in self._uses_in_force(frame):
+        for use in self._uses_in_force(frame.module, frame.uses):
             if not use.glob:  # its path can end in another name, too: `pub use B as C` elsewhere
                 targets = use.targets or [self.res.resolve(use.module, use.path, ns="type")]
                 if any(target and target[0] == "item" and target[1] is trait for target in targets):
                     return True
         return False
 
-    def _uses_in_force(self, frame: Frame) -> Iterator[Use]:
-        """The `use`s that hold where a call stands, with those that a glob brings in from another module of the project (`use prelude::*`)."""
-        todo, seen = [*frame.uses, *frame.module.uses], set[int]()
+    def _uses_in_force(self, here: Module, within: Iterable[Use] = ()) -> Iterator[Use]:
+        """The `use`s that hold in a module, ``within`` a function first, with those that a glob brings in from another module of the project
+        (`use prelude::*`)."""
+        todo, seen = [*within, *here.uses], set[int]()
         while todo:
             use = todo.pop()
             targets = (use.targets or [self.res.resolve(use.module, use.path, ns="type")]) if use.glob else []
-            within = [target[1] for target in targets if target is not None and target[0] == "module"]
-            if not within:
+            led = [target[1] for target in targets if target is not None and target[0] == "module"]
+            if not led:
                 yield use
-            for module in within:
+            for module in led:
                 if id(module) not in seen:
                     seen.add(id(module))
-                    todo += [u for u in module.uses if u.visible_from(frame.module)]
+                    todo += [u for u in module.uses if u.visible_from(here)]
 
     def _in_scope(self, method: Item, frame: Frame) -> bool:
         """Whether the trait that a method is from can be in scope there (Rust Reference, method-call expressions)."""
@@ -2888,7 +2939,7 @@ class CallTracer:
         target = self.res.resolve(method.module, method.trait_path, ns="type")  # `use std::fmt::Debug as D`: its own name
         name = target[1][-1] if target is not None and target[0] == "external" else method.trait_path[-1]
         in_its_own_impl = frame.item is not None and name == frame.item.trait
-        return name in _PRELUDE_TRAITS or in_its_own_impl or any(use.glob or use.path[-1] == name for use in self._uses_in_force(frame))
+        return name in _PRELUDE_TRAITS or in_its_own_impl or any(use.glob or use.path[-1] == name for use in self._uses_in_force(frame.module, frame.uses))
 
     def find_method(self, ty: Ty | None, name: str, depth: int = 0, frame: Frame | None = None, *, by_path: bool = False) -> _Found | None:
         """What ``recv.name()`` runs, or `Type::name` where it is ``by_path``. ``frame``: where the call stands, which says what traits are in
@@ -2901,8 +2952,184 @@ class CallTracer:
             found = self._trait_method(ty.traits, name)
             return _Found(found, by_trait=True) if found is not None else self._blanket_method(ty, name, frame)
         if ty.kind == "ext":
-            return self._ext_method(ty, name, depth, frame) or self._blanket_method(ty, name, frame, by_path=by_path)
+            if by_path:  # path_value asks if the type has it itself
+                return self._ext_method(ty, name, depth, frame) or self._blanket_method(ty, name, frame, by_path=True)
+            return self._beside_its_own(ty, name, depth, frame)
         return None
+
+    def _beside_its_own(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
+        """A method that the project gives a type of another crate, where Rust comes to it before one that the type has itself. Where that one is
+        first the search is at its end, behind a pointer as well. Only possible where nobody here can say what the type has, or which of two types
+        of one name it is: that the one has the method itself does not make the other one surer."""
+        found = self._ext_method(ty, name, depth, frame) or self._blanket_method(ty, name, frame)
+        if found is None:
+            return None
+        impls = [m for m in getattr(self.st, "ext_impls", {}).get(ty.last, {}).get(name, ()) if m.trait is not None]
+        kept, unread, likely, is_out, has_none = list[Item](), False, found.likely, False, False
+        is_behind = self._points_on(ty, name) or self.behind(ty, name) is not None
+        methods = self._for_this_type(ty, [found.method, *found.beside], frame)
+        for method in methods:
+            has = self._own_of(ty, method, frame, by_path=False)
+            is_ours = any(m is method for m in impls) or (method.trait is not None and not is_behind)  # else what stands behind it has the method
+            if has is None:
+                unread |= is_ours and method.trait is not None and not found.by_trait
+            elif has:
+                is_first, is_over, is_sure = self._before_its_own(borrows(method.self_text) if is_ours else None, method, has, ty.borrowed)
+                if is_over and not is_first:
+                    is_out = True
+                    continue
+                likely |= not is_sure
+            else:
+                has_none |= is_ours
+            kept.append(method)
+        likely |= is_out and has_none
+        return found._replace(method=kept[0], beside=tuple(kept[1:]), likely=likely, unread=unread) if kept else None
+
+    @staticmethod
+    def _before_its_own(of: Borrows | None, method: Item, has: list[Own], borrowed: Borrows | None) -> tuple[bool, bool, bool]:
+        """Whether Rust can come to a method that an impl gives before what the type has itself, by the steps of `_that_runs`; whether it surely comes to
+        one of the two, so that nothing behind a pointer is asked; and whether it surely comes to that method. ``of``: the references in front of the
+        type that the impl is for, None for a method of something behind the type."""
+        offer = _Offer(method, of) if of is not None else None
+        is_first, is_sure, is_over = False, True, True
+        for refs in [borrowed] if borrowed is not None else [(), (False,), (True,)]:
+            for step in _steps(refs):
+                own = [o for o in has if o.takes == step]
+                if any(o.is_sure for o in own):
+                    is_sure = False
+                    break
+                is_sure = is_sure and not own
+                if offer is not None and offer.takes == step:
+                    is_first = True
+                    break
+            else:
+                is_over = is_sure = False
+        return is_first, is_over, is_sure
+
+    def _own_of(self, ty: Ty, method: Item, frame: Frame | None, *, by_path: bool) -> list[Own] | None:
+        """What a type of another crate has itself under the name of a ``method`` that the project gives it (rust_own_methods.py): `[]` for nothing,
+        None where nobody here can say. Where the name can be several types and they do not have the same, it is only likely there."""
+        here = frame.module.crate if frame is not None else self.asker[0]
+        said = list[list[Own] | None]()
+        for home in self._whose(ty, method, frame, by_path=by_path):
+            if home is None or not home.path:
+                said.append(None if home is None else [])
+                continue
+            crate, asked = home.crate if home.is_named and home.crate is not None else here, copy(ty)
+            asked.path = home.path
+            folder, deps = (crate.manifest_dir.removeprefix(self.ctx.mount), crate.deps) if crate is not None else ("", {})
+            under = self.asker[2] if crate is not None and crate.package == self.asker[1] else ()
+            said.append(self.own_methods.of(asked, method.name, folder, {**self.all_deps, **deps}, by_path=by_path, is_followed=home.is_named, under=under))
+        if None in said:
+            return None
+        found = [own for each in said for own in each or ()]
+        return found if all(said) else [own._replace(is_sure=False) for own in found]
+
+    def _whose(self, ty: Ty, method: Item, frame: Frame | None, *, by_path: bool) -> list[_Home | None]:
+        """Where a type comes from that has a ``method`` by an impl of the project: each that its name can be, by the call or else by what the impl
+        writes, which is for no other type. A home without a path is a type that a macro of the project writes, `pb::Session`: what the project gives it is
+        its own. None where a glob can bring the name and nobody here can say from where. Two globs that give one name are an error (rustc E0659), so one
+        that surely gives it is it."""
+        written = self._home_of_the_impl(method, ty)
+        found = list[_Home | None]()
+        for call in self._home_of_the_call(ty, frame):
+            for impl in written or [None]:
+                home = self._one_of(ty, call, impl, frame, by_path=by_path)
+                if home not in found:
+                    found.append(home)
+        return found
+
+    def _one_of(self, ty: Ty, call: _Home, impl: _Home | None, frame: Frame | None, *, by_path: bool) -> _Home | None:
+        own = _Home(None, (), None, is_named=True)
+        is_the_project_s = call.is_named and call.path is None and not call.globs
+        known = call if call.path else None if impl is None or is_the_project_s else impl if impl.path else None
+        if known is not None and known.path:
+            return known if known.path[0] in STD or known.path[0] in self.all_deps else None  # `proc_macro::TokenStream`
+        if is_the_project_s:
+            return own
+        brought = False
+        for glob in dict.fromkeys((*call.globs, *(impl.globs if impl is not None else ()))):
+            crate = call.crate if glob in call.globs or impl is None else impl.crate
+            gives = self._gives(glob, ty.last, crate)
+            if gives:  # of a type that is the project's where the impl stands, a value can come here from there
+                return _Home((*glob, ty.last), (), crate, is_named=True) if by_path or impl is None or impl.globs else None
+            brought |= gives is None
+        if OwnMethods.is_std(ty) and (ty.last in _ALWAYS_THERE or not brought):
+            return _Home((ty.last,), (), None, is_named=True)
+        return None if brought and (impl is None or impl.globs) else own
+
+    def _gives(self, glob: tuple[str, ...], name: str, crate: Any) -> bool | None:
+        """Whether a glob of another crate surely brings a type of this name, or surely none."""
+        if glob[0] in STD:
+            return self.own_methods.has_std((*glob, name))
+        folder, deps = (crate.manifest_dir.removeprefix(self.ctx.mount), crate.deps) if crate is not None else ("", {})
+        return self.own_methods.gives(glob, name, folder, {**self.all_deps, **deps})
+
+    def _home_of_the_call(self, ty: Ty, frame: Frame | None) -> list[_Home]:
+        """Where the type of a call comes from, by the name that it has where the call stands, if that one leads to it: two, where a `cfg` picks its `use`.
+        A type that is only a name was written elsewhere, `hold.sock`, if that name leads into a crate here: it would have the path."""
+        if frame is None:
+            return [_Home(ty.path if len(ty.path) > 1 else None, (), None, is_named=False)]
+        by_name = self._where_from((ty.last,), frame.module, frame.uses)
+        if len(ty.path) == 1:
+            return [_Home(None, (), None, is_named=False)] if any(home.path for home in by_name) else by_name
+        if any(home.path == ty.path for home in by_name):
+            return by_name
+        return [home._replace(is_named=home.is_named and home.path is None) for home in self._where_from(ty.path, frame.module, frame.uses)]
+
+    def _home_of_the_impl(self, method: Item, ty: Ty) -> list[_Home]:
+        head = self._as_written(method, method.self_text) if method.self_text else None
+        return self._where_from(head.path, method.module, ()) if head is not None and head.kind == "ext" and head.last == ty.last else []
+
+    def _for_this_type(self, ty: Ty, methods: list[Item], frame: Frame | None) -> list[Item]:
+        """Of the methods that impls give to types of one last name those for the very type of the call, `impl Ours for pb::Sock` beside one for
+        `wire::Sock`; all, where none is surely for it."""
+
+        def settled(home: _Home) -> _Home:
+            glob = next((glob for glob in home.globs if self._gives(glob, ty.last, home.crate)), None)
+            return home._replace(path=(*glob, ty.last), globs=()) if glob is not None else home
+
+        homes = [*map(settled, self._home_of_the_call(ty, frame))] if len(methods) > 1 else []
+        if len(homes) != 1 or homes[0].globs or not (homes[0].path or homes[0].is_named):
+            return methods
+        meant = [m for m in methods if (impl := self._home_of_the_impl(m, ty)) and all(home.path == homes[0].path and not home.globs for home in map(settled, impl))]
+        return meant or methods
+
+    def _where_from(self, path: tuple[str, ...], here: Module, within: Iterable[Use]) -> list[_Home]:
+        """Where a type comes from that a path in a module names: its path in another crate; else no path, and the globs of other crates that can bring it,
+        there where the `use`s of the project lead to, `use crate::prelude::Sock` into that prelude. A `use` that names it comes before any glob."""
+        key = path, id(here), *map(id, within)
+        if key not in self.came_from:
+            with self.res.aside():
+                self.came_from[key] = self._follow_uses(path, here, within, frozenset(), is_named=False)
+        return self.came_from[key]
+
+    def _follow_uses(self, path: tuple[str, ...], here: Module, within: Iterable[Use], met: frozenset, *, is_named: bool) -> list[_Home]:
+        if (path, id(here)) in met:
+            return [_Home(None, (), here.crate, is_named=is_named)]
+        met = met | {(path, id(here))}
+        if len(path) > 1:
+            target = self.res.resolve(here, path[:-1], ns="type")
+            if target is not None and target[0] == "external":
+                return [_Home((*target[1], path[-1]), (), here.crate, is_named=is_named)]
+            if target is not None and target[0] == "module":
+                return self._follow_uses(path[-1:], target[1], (), met, is_named=True)
+            if path[0] in _EXTERN_PRELUDE or path[0] in self.all_deps:
+                return [_Home(path, (), here.crate, is_named=is_named)]
+        in_force = [*self._uses_in_force(here, within)]
+        written = [[use for use in uses if not use.glob and path[:1] == (use.name,) and len(use.path) > 1] for uses in ([*within, *here.uses], in_force)]
+        named = written[0] or written[1]
+        if named and len(path) == 1:
+            homes = [home for use in named for home in self._follow_uses(use.path, use.module, (), met, is_named=True)]
+            return list({(home.path, home.globs, id(home.crate)): home for home in homes}.values())
+        found = (self.res.resolve(use.module, use.path, ns="type") for use in in_force if use.glob and not named)
+        globs = dict.fromkeys((*target[1], *path[:-1]) for target in found if target is not None and target[0] == "external")
+        return [_Home(None, tuple(globs), here.crate, is_named=is_named)]
+
+    def _has_the_trait(self, ty: Ty, trait: str) -> bool | None:
+        """Whether a type of the project has a trait of std."""
+        asked = self._asked(ty)
+        return asked.written(trait) if asked is not None else None
 
     def _ext_method(self, ty: Ty, name: str, depth: int, frame: Frame | None) -> _Found | None:
         """The method of a type outside of the project that the plug-in follows: what stands behind it has it, or a workspace trait's impl for it."""
@@ -3004,7 +3231,7 @@ class CallTracer:
         is borrowed, each that this could give."""
         found: list[Item] = []
         for refs in [borrowed] if borrowed is not None else [(), (False,), (True,)]:
-            for step in (form for n in range(len(refs) + 1) for form in (refs[n:], (False, *refs[n:]), (True, *refs[n:]))):
+            for step in _steps(refs):
                 if taken := [o.method for o in own if o.takes == step] or [o.method for o in of_traits if o.takes == step]:
                     found += taken
                     break
@@ -3528,7 +3755,9 @@ class CallTracer:
         segs, _q = self.segments(fn, src)
         if segs and segs[-1] in ("channel", "sync_channel", "unbounded", "bounded", "unbounded_channel"):
             tf = self.turbofish(node, src, frame)
-            return Ty("tuple", args=(_ext("Sender", tf), _ext("Receiver", tf)))
+            made = self.res.resolve(frame.module, tuple(segs), ns="value")  # tokio's `channel` makes tokio's `Receiver`
+            crate = made[1][:-1] if made is not None and made[0] == "external" and made[1][0] not in _EXTERN_PRELUDE else ()
+            return Ty("tuple", args=tuple(Ty("ext", path=(*crate, name), args=(tf,)) for name in ("Sender", "Receiver")))
         prefix = self.ty_path(segs[:-1], frame.scope) if len(segs) >= 2 else None
         return self._made_by(prefix, segs[-1], first, src, frame, cache, depth) if prefix is not None else None
 
@@ -3990,6 +4219,12 @@ def _own_method(it, name: str):
         return None
     inherent = [c for c in cands if c.trait is None]
     return (inherent or cands)[0]
+
+
+def _steps(refs: Borrows) -> Iterator[Borrows]:
+    """What a method can take as its `self`, in the order in which Rust asks: the value, a reference to it, a mutable one, then the same behind each `*`."""
+    for n in range(len(refs) + 1):
+        yield from (refs[n:], (False, *refs[n:]), (True, *refs[n:]))
 
 
 class _Offer(NamedTuple):
