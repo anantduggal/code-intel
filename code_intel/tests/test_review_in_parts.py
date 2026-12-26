@@ -17,7 +17,7 @@ from code_intel.review.backend import CODEX_MODEL
 from code_intel.review.engine import review
 from code_intel.review.llm import diff_text, issues_prompt, unread_in
 from code_intel.review.price import Use
-from code_intel.review.shares import File, shares
+from code_intel.review.shares import File, is_nobodys, shares
 from code_intel.review.too_large import Read
 
 PRICE = "TAX = 2\n\n\ndef price_of(item):\n    return item.cost + TAX\n"
@@ -136,8 +136,9 @@ def test_of_a_long_diff_each_part_has_that_of_its_own_files_and_the_names_of_the
 def test_each_part_is_told_which_changed_files_nobody_reads_and_that_they_are_there(shop, monkeypatch):
     monkeypatch.setattr(alone, "ROOM", 1_400)
     _asked_all, report, change = _asked(shop)
-    told = "nobody reads them in this step: docs/a.rst, b.py. They are there: say of none of them that it is missing"
-    asked = alone.questions(shop.path, report, change, "", "gpt-6.2-sol", ["docs/a.rst", "b.py"])
+    told = "nobody reads them in this step: docs/a.rst (30 changed lines), b.py (it says the same in another place or layout). They are there: say of none of them that it is missing"
+    unread = {"docs/a.rst": "30 changed lines", "b.py": "it says the same in another place or layout"}
+    asked = alone.questions(shop.path, report, change, "", "gpt-6.2-sol", unread)
     assert len(asked.texts) == 2 and all(told in text for text in [*asked.texts, *asked.in_one])
     assert not any("nobody reads them" in text for text in alone.questions(shop.path, report, change, "", "gpt-6.2-sol").texts)
 
@@ -520,6 +521,25 @@ def test_where_the_service_does_not_say_what_it_took_the_parts_leave_what_one_qu
     monkeypatch.setattr(alone, "ROOM", 800)
     asked, _report, _change = _asked(shop)
     assert len(asked.texts) == 4 and asked.in_one != asked.texts and _left(asked, [Use("m")] * 4) == whole
+
+
+def test_code_is_read_whatever_its_name_begins_with(shop, monkeypatch):
+    """``license.py`` was taken for a license, so no part of a large change had it."""
+    monkeypatch.setattr(alone, "ROOM", 800)
+    shop.write("web/license.py", MAIL.replace("mail_to", "license_of") + FILLER)
+    shop.commit("a license")
+    owned = [
+        path
+        for paths in alone.questions(
+            shop.path, review(shop.path, "HEAD~2..HEAD", graphs=False), diff_text(shop.path, "HEAD~2", "HEAD"), "", "m"
+        ).whole.paths
+        for path in paths
+    ]
+    assert owned.count("web/license.py") == 1
+    for path in ("src/changelog.ts", "pkg/licenses.go", "docs/conf.py", "license_key.rs"):
+        assert not is_nobodys(path, ())
+    for path in ("LICENSE", "LICENSE-APACHE-2.0", "uv.lock", "web/app.min.js", "data/cities.csv"):
+        assert is_nobodys(path, ())
 
 
 def test_the_second_step_gets_nothing_that_no_person_wrote_at_any_size(shop, monkeypatch):

@@ -8,7 +8,7 @@ import pytest
 
 from code_intel.review import flows, too_large
 from code_intel.review.code_view import in_the_change
-from code_intel.review.too_large import MOST_LINES, MOST_TOKENS, is_too_large, read_of
+from code_intel.review.too_large import MOST_LINES, MOST_TOKENS, is_too_large, not_in, read_of
 from code_intel.review.ways.links import Around
 from code_intel.review.whole import patches
 
@@ -103,6 +103,26 @@ def test_a_change_of_some_2500_lines_is_read_whole(read):
     assert found.lines == 2_600 and found.unread == {} and found.text == change
 
 
+def test_a_long_table_keeps_no_code_out_and_a_short_file_goes_before_it(read):
+    table = {"data/cities.csv": "".join(f"{n},city {n}\n" for n in range(MOST_LINES - 5))}
+    code = {f"src/{name}.py": "".join(_functions(10)).replace("def f", f"def {name}") for name in ("ship", "zone")}
+    found, _ = read({"a.py": "x = 1\n"}, table | code | {"tests/test_ship.py": "".join(_functions(5)), "shop.toml": "zones = 3\n"})
+    assert list(found.unread) == ["data/cities.csv"] and {patch.path for patch in patches(found.text)} >= {
+        *code,
+        "tests/test_ship.py",
+        "shop.toml",
+    }
+
+
+def test_a_file_of_which_a_part_is_read_is_told_apart_from_one_that_nobody_reads(read):
+    files = {"long.py": "".join(_functions(300, 10)), "uv.lock": "row\n" * 20}
+    found, _ = read({"a.py": "x = 1\n"}, files, most=1_000, tools={"uv.lock": "a lock file"})
+    gone, in_part = not_in(found.text, found.unread)
+    assert gone == "uv.lock (a lock file)" and in_part.startswith("long.py (") and in_part.endswith(" changed lines of it)")
+    many = {f"m{n}.py": "3 changed lines" for n in range(5_000)}
+    assert not_in("", many)[0].endswith("m199.py (3 changed lines) and 4800 more") and not_in("", {}) == ("", "")
+
+
 def test_every_file_that_was_not_read_is_named(read):
     found, _ = read({"a.py": "x = 1\n"}, {f"m{n:03}.py": "".join(_functions(4)) for n in range(300)})
     assert len(found.unread) > 60 and found.said()[0].endswith(f" and {len(found.unread) - 60} more, which the JSON names")
@@ -127,6 +147,7 @@ def test_both_readers_get_what_is_read_and_the_review_says_first_that_it_is_not_
     repo.commit("a project that wants less")
     for k in range(3):
         repo.write(f"m{k}.py", "".join(_functions(12)).replace("def f", f"def m{k}_"))
+    repo.write("uv.lock", "".join(f"row {n}\n" for n in range(50)))
     repo.commit("three modules")
 
     def reader(prompt, _model, **_how):
@@ -140,9 +161,13 @@ def test_both_readers_get_what_is_read_and_the_review_says_first_that_it_is_not_
     said = json.loads(capsys.readouterr().out)
     [first] = said["first"]
     assert first.startswith("180 changed lines, more than one review can judge well: split it.") and said["open"][0] == first
-    names = ", ".join(said["unread"])
-    assert f"nobody reads them in this step: {names}. They are there" in asked[0]
-    assert not graph or f"files of the change stand in no question, context(file) shows what is in them: {names}\n" in asked[1]
+    assert said["unread"].pop("uv.lock") and (not graph or ", without what no person wrote: uv.lock\n" in asked[1])
+    told = [not_in(asked[0], {path: much}) for path, much in said["unread"].items()]
+    gone, in_part = (", ".join(filter(None, names)) for names in zip(*told, strict=True))
+    assert gone and in_part and f"nobody reads them in this step: {gone}. They are there" in asked[0].replace(", uv.lock (a lock file)", "")
+    assert f"nobody reads the rest of what changed in them: {in_part}. Judge the part that you have" in asked[0]
+    assert not graph or f"stand in no question, context(file) shows what is in them: {gone}\n" in asked[1]
+    assert not graph or f"a part stands in a question, context(file) shows the rest: {in_part}\n" in asked[1]
     assert len(asked) == (2 if graph else 1) and all("def m0_1(x):" in one or "def m1_1(x):" in one for one in asked)
     assert 60 < len(_rows(asked[0].partition("## The diff\n")[2].partition("\n## m")[0])) <= 100
 

@@ -8,7 +8,7 @@ in parts, side by side (:mod:`code_intel.review.shares`)."""
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import groupby, zip_longest
 from pathlib import Path
@@ -33,6 +33,7 @@ from code_intel.review.shares import (
     numbered,
     shares,
 )
+from code_intel.review.too_large import not_in
 from code_intel.review.whole import Whole, patches, room, split, written_by_tools
 
 if TYPE_CHECKING:
@@ -59,10 +60,10 @@ class Questions:
     in_one: list[str] = field(default_factory=list)  # what would be asked if nobody shared the files out
 
 
-def questions(repo: Path, report: Report, change: str, says: str, model: str, unread: Collection[str] = ()) -> Questions:
+def questions(repo: Path, report: Report, change: str, says: str, model: str, unread: Mapping[str, str] | None = None) -> Questions:
     """*change*: the text of the diff. *says*: what its author writes about it. The changed files stand below the diff, the shortest first, as many as
     there is room for. Where they are more than one reader goes through well, each part has the text of its own files, and the diff of all of them where that is not
-    long; CODEX_MODEL gets one question. *unread*: the files of the change that are not in its text, for it is too large: each question names them."""
+    long; CODEX_MODEL gets one question. *unread*: the files of the change that are not in its text, or not all of them, for it is too large: each question names them."""
     whole, lines_of = split(repo, report.head_sha, change, room(model)), cited.sides(report, repo)
     out = Questions([], Whole(unread=whole.unread))
     texts = max(len(whole.parts), 1)  # a change that no question holds is several already: they share the number of parts and the room
@@ -80,7 +81,7 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str, un
             if len(code) <= left:
                 left -= len(code)
                 shown[path] = code
-        missing = _not_here(unread)
+        missing = _not_here(change, unread or {})
         out.in_one.append("\n".join(said) + _whole(shown) + missing)
         shared = Shared([], [])
         # CODEX_MODEL is four times as dear, and nobody has measured it in parts
@@ -116,11 +117,15 @@ def questions(repo: Path, report: Report, change: str, says: str, model: str, un
     return out
 
 
-def _not_here(unread: Collection[str]) -> str:
-    """What a reader is told of the changed files that stand in no question: one took such a file for missing."""
-    if not unread:
-        return ""
-    return f"\n## Changed files that are not here\nThe change alters these as well, and nobody reads them in this step: {', '.join(unread)}. They are there: say of none of them that it is missing, or what it lacks.\n"
+def _not_here(change: str, unread: Mapping[str, str]) -> str:
+    """What a reader is told of the changed files that stand in no question, or not whole: one took such a file for missing."""
+    gone, in_part = not_in(change, unread)
+    said = ""
+    if gone:
+        said = f"The change alters these as well, and nobody reads them in this step: {gone}. They are there: say of none of them that it is missing, or what it lacks.\n"
+    if in_part:
+        said += f"Of these files a part is read, and nobody reads the rest of what changed in them: {in_part}. Judge the part that you have, and say of nothing else in them that it is missing.\n"
+    return said and f"\n## What of the change is not here\n{said}"
 
 
 def _add(out: Questions, text: str, diff: str, paths: list[str], others: str) -> None:

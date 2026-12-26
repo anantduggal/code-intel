@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -58,7 +58,7 @@ from code_intel.review.scratch import scratch_folder, stop_waits
 from code_intel.review.shares import is_nobodys
 from code_intel.review.snapshot import WORKTREE, Snapshot, SnapshotBuilder, resolve_ref
 from code_intel.review.start import MOST_LEADS, PLACES, Front, Lead, Start, front, start, tried
-from code_intel.review.too_large import Read, is_too_large, most_lines, patches, read_of
+from code_intel.review.too_large import Read, is_too_large, most_lines, not_in, patches, read_of
 from code_intel.review.ways import Place
 from code_intel.review.ways.links import has_parser, one_line
 from code_intel.review.ways.relying import NO_SETTINGS
@@ -304,10 +304,10 @@ def question(
     sure: Sequence[Issue] = (),
     tools: Collection[str] = (),
     readers: int = 1,
-    unread: Collection[str] = (),
+    unread: Mapping[str, str] | None = None,
 ) -> Asked:
     """What the reader with the graph is asked. *change*: the text of what is read of it. *points*: what the first reader found, or so many *readers*. *sure*: what
-    the graph itself is certain of, which the model checks. *tools*: the files that no person wrote. *unread*: those that stand in no question, for the change is too large."""
+    the graph itself is certain of, which the model checks. *tools*: the files that no person wrote. *unread*: those that stand in no question, or not whole, for the change is too large."""
     ctx, limits, failed = report.context, limits or left_of([], []), list[str]()
     assert ctx is not None
     leads = [_lead(one) for one in sure[:MOST_LEADS]]
@@ -324,11 +324,15 @@ def question(
     ]
     opens = limits.opens
     left = opens - estimate_tokens("".join(before))
-    written, unwritten = _by_people(change, tools)
+    unread = unread or {}
+    written, unwritten = _by_people(change, tools, unread)
     code, tests = _without_tests(written)
     text = _fitting(code, max((left - LEAST) * 2 // 3, LEAST // 2))
-    if missing := [path for path in unread if not is_nobodys(path, tools)]:
-        text += f"\n... {len(missing)} files of the change stand in no question, context(file) shows what is in them: {', '.join(missing)}"
+    gone, in_part = not_in(change, {path: much for path, much in unread.items() if not is_nobodys(path, tools)})
+    if gone:
+        text += f"\n... these files of the change stand in no question, context(file) shows what is in them: {gone}"
+    if in_part:
+        text += f"\n... of these files a part stands in a question, context(file) shows the rest: {in_part}"
     fence = fence_for(text)
     before += [f"## The pull request{tests}{unwritten}\n{fence}diff\n{text}\n{fence}"]
     room = min(max(2 * LEAST, estimate_tokens(text)), max(opens - estimate_tokens("".join(before)), LEAST))
@@ -345,13 +349,14 @@ def question(
     return Asked(on_one_line(ctx, asked), first, limits)
 
 
-def _by_people(change: str, tools: Collection[str]) -> tuple[str, str]:
-    """The *change* without the files that no person wrote, at any size, and half a sentence that names them; all of it, where there is nothing else."""
+def _by_people(change: str, tools: Collection[str], unread: Collection[str] = ()) -> tuple[str, str]:
+    """The *change* without the files that no person wrote, at any size, and half a sentence that names them, also those that are not in it (*unread*); all of
+    it, where there is nothing else."""
     files = patches(change)
     written = [patch for patch in files if not is_nobodys(patch.path, tools)]
-    if not written or len(written) == len(files):
+    nobodys = [path for path in dict.fromkeys([*(patch.path for patch in files), *unread]) if is_nobodys(path, tools)]
+    if not written or not nobodys:
         return change, ""
-    nobodys = [patch.path for patch in files if patch not in written]
     named = ", ".join(nobodys[:10]) + (f" and {len(nobodys) - 10} more" if nobodys[10:] else "")
     return "".join(patch.text for patch in written), f", without what no person wrote: {named}"
 
