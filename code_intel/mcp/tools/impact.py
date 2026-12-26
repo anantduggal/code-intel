@@ -21,7 +21,16 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, MAY_RUN, RUNS, EdgeType, NodeKind
+from code_intel.constants import (
+    ASIDE_EDGES,
+    CONSTRUCTOR_INIT,
+    FIELD_OVERRIDE_READ,
+    FIELD_RUNTIME_FALLBACK,
+    MAY_RUN,
+    RUNS,
+    EdgeType,
+    NodeKind,
+)
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -73,13 +82,13 @@ _METHOD_OWNERS = ("Class", "Interface", "Enum")
 
 def is_dependent_edge(edge_type: str, source_kind: str, target_kind: str) -> bool:
     """Whether an edge's source depends on its target. The one rule for cold queries and the hot hubs."""
-    return edge_type in DEPENDENT_EDGE_WEIGHTS or (
+    return edge_type in ASIDE_EDGES or edge_type in DEPENDENT_EDGE_WEIGHTS or (
         edge_type == "DEFINES" and source_kind in ("Function", "Method") and target_kind in NESTED_KINDS)
 
 
 def dependent_weight(edge_type: str) -> float:
     """The weight a path through a dependent edge carries (see ``is_dependent_edge``)."""
-    return DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
+    return 1.0 if edge_type in ASIDE_EDGES else DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
 
 
 _EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES", *ASIDE_EDGES])}
@@ -355,13 +364,17 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
     rows = adapter.query(
         "SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, b.id, r.type, a.is_test, "
-        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0 "
+        f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0, "
+        f"r.confidence <= {MAY_RUN} AND ((r.type = 'READS' AND instr(r.metadata, '{FIELD_OVERRIDE_READ}') > 0) OR "
+        f"(r.type = 'REFERENCES' AND instr(r.metadata, '{FIELD_RUNTIME_FALLBACK}') > 0)) "
         f"FROM {LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
         {"target_ids": target_ids, "types": [*weights]},
     )
-    rows = [r for r in rows if _is_dependent(r[7], r[2], r[6])]
-    return [
-        {
+    found: list[Dependent] = []
+    for r in rows:
+        if not _is_dependent(r[7], r[2], r[6]):
+            continue
+        row: Dependent = {
             "id": r[0],
             "name": r[1],
             "kind": r[2],
@@ -373,12 +386,14 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
             "is_test": bool(r[8]),
             "constructs": bool(r[9]),
         }
-        for r in rows
-    ]
+        if r[10]:
+            row["possible_field_route"] = True
+        found.append(row)
+    return found
 
 
 def _is_dependent(edge_type: str, source_kind: str, target_id: str) -> bool:
-    return edge_type in ASIDE_EDGES or is_dependent_edge(edge_type, source_kind, target_id.rsplit(":", 1)[-1])
+    return is_dependent_edge(edge_type, source_kind, target_id.rsplit(":", 1)[-1])
 
 
 def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
@@ -798,7 +813,7 @@ def who_reaches(node_id: str, adapter: Any, max_depth: int | None = None) -> tup
 
 def _only_may(row: Mapping[str, Any]) -> bool:
     """Whether this link only may be: a call through an interface, of an override, or on a value whose type nobody knows."""
-    return only_possible(row) or (row["via"] in RUNS and row["confidence"] <= MAY_RUN)
+    return bool(row.get("possible_field_route")) or only_possible(row) or (row["via"] in RUNS and row["confidence"] <= MAY_RUN)
 
 
 def _surest_and_nearest(row: dict[str, Any]) -> tuple[Any, ...]:

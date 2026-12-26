@@ -14,7 +14,7 @@ import math
 from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, GIVES_OUT
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, FIELD_OVERRIDE_READ, FIELD_RUNTIME_FALLBACK, GIVES_OUT, MAY_RUN
 from code_intel.db import GraphStore
 from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
 from code_intel.graph import places_at
@@ -298,22 +298,31 @@ class ServingGraph:
     def dependents(self, targets, weights) -> list[Dependent]:
         """One entry per incoming edge of a type in ``weights`` into each of ``targets``, in that order. Its confidence is
         the edge's (1.0 when it has none) times the weight of its type."""
-        return [
-            {
-                "id": n.id,
-                "name": n.name,
-                "kind": n.kind,
-                "file_path": n.path,
-                "start_line": n.line,
-                "target_id": sid,
-                "via": kind,
-                "is_test": bool(n.is_test),
-                "confidence": (1.0 if conf is None else conf) * weights[kind],
-                "constructs": (n.id, sid) in self.constructs,
-            }
-            for sid in targets
-            for n, kind, conf, _ in self._edges(sid, self.incoming, weights, project=self._impact_symbol)
-        ]
+        rows: list[Dependent] = []
+        for sid in targets:
+            for n, kind, conf, edge in self._edges(sid, self.incoming, weights, project=self._impact_symbol):
+                row: Dependent = {
+                    "id": n.id,
+                    "name": n.name,
+                    "kind": n.kind,
+                    "file_path": n.path,
+                    "start_line": n.line,
+                    "target_id": sid,
+                    "via": kind,
+                    "is_test": bool(n.is_test),
+                    "confidence": (1.0 if conf is None else conf) * weights[kind],
+                    "constructs": (n.id, sid) in self.constructs,
+                }
+                if self._possible_field_route(kind, conf, edge):
+                    row["possible_field_route"] = True
+                rows.append(row)
+        return rows
+
+    def _possible_field_route(self, kind: str, confidence: float | None, edge: int) -> bool:
+        if kind in ("READS", "REFERENCES") and confidence is not None and confidence <= MAY_RUN:
+            metadata = self.metadata[edge].as_py() or ""
+            return FIELD_OVERRIDE_READ in metadata or FIELD_RUNTIME_FALLBACK in metadata
+        return False
 
     def defines(self, ids):
         """``(id, kind)`` of every node that one of ``ids`` DEFINES, each of ``ids`` taken once, in order."""
