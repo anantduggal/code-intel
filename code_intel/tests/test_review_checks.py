@@ -3118,7 +3118,7 @@ def test_checks_never_break_the_report(tmp_path):
 
     report = {"counts": {}, "removed": []}
     attach(report, tmp_path, "HEAD~1..HEAD", cache=False)  # not a git repository
-    assert report["findings"] == [] and "error" in report["checks"]
+    assert "findings" not in report and "error" in report["checks"]
     assert any("did not run" in x for x in failures(report, ("error",)))
     assert "did not run" in "\n".join(markdown_lines(report, lambda p, n: f"{p}:{n}"))
 
