@@ -154,26 +154,32 @@ def who_reads(backend: str, model: str, checker: str, also: str = "", *, codex_f
     return (
         "; ".join(said)
         + "."
-        + "".join(f" {_at_what_speed(one)}" for one in at_codex if speed_chosen())
+        + _at_what_speed(at_codex)
         + (f" With --backend {claude} --checker none only Claude gets it." if to_codex and claude else "")
         + (f" It does not go to Codex: {out}." if out else "")
     )
 
 
-def _at_what_speed(model: str) -> str:
-    """At which speed *model* answers, where the user chose another than the standard one, and what that costs. codex knows which speeds a model has with this login."""
-    speed, listed = speed_chosen(), _listed()
-    if listed and SPEEDS[speed] not in listed.get(model, ()):
-        return f"{model} has no {speed} speed here, so it answers at the standard one."
-    times = what_a_speed_costs(model, speed, today())
-    price = f"for {times:g} times the standard price" if times else "and what that costs is not in code-intel's price list"
-    whose = "" if os.environ.get(SPEED_ENV) else " that your Codex config names"
-    return f"{model} answers at the {speed} speed{whose}, {price}; --speed standard takes the standard one."
+def _at_what_speed(models: list[str]) -> str:
+    """A sentence for each of these *models*, which codex asks: at which speed it answers, where the user chose another than the standard one, and what that costs. codex knows
+    which speeds a model has with this login."""
+    if not models or not (speed := speed_chosen()):
+        return ""
+    listed, whose = _listed(), "" if os.environ.get(SPEED_ENV) else " that your Codex config names"
+
+    def said(model: str) -> str:
+        if listed and SPEEDS[speed] not in listed.get(model, ()):
+            return f" {model} has no {speed} speed here, so it answers at the standard one."
+        times = what_a_speed_costs(model, speed, today())
+        price = f"for {times:g} times the standard price" if times else "and what that costs is not in code-intel's price list"
+        return f" {model} answers at the {speed} speed{whose}, {price}; --speed standard takes the standard one."
+
+    return "".join(map(said, models))
 
 
 def gets_it(backend: str, model: str, does: str = "reads this change") -> str:
     """One model that gets the change outside a review by :func:`who_reads`, and at which company."""
-    return f"{model} {does}, at {_company(backend)}."
+    return f"{model} {does}, at {_company(backend)}.{_at_what_speed([model] if backend == 'codex' else [])}"
 
 
 def _company(backend: str) -> str:

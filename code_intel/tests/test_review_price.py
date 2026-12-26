@@ -173,8 +173,10 @@ def test_the_speed_is_for_a_review_that_asks_codex(asked, git_repo):
     asked("--backend", "claude", "--checker", "codex", "--speed", "fast")  # Codex checks there
     with backend.at_speed("fast"):
         said = backend.who_reads("claude", OPUS, "codex")
+        alone = backend.gets_it("codex", ASTRA, "checks the findings"), backend.gets_it("api", OPUS)  # as --verify tells who checks
     price = "for 2 times the standard price; --speed standard takes the standard one."
     assert f"{ASTRA} checks what it says, at OpenAI, through your codex. {ASTRA} answers at the fast speed, {price}" in said
+    assert alone[0].endswith(f"{ASTRA} answers at the fast speed, {price}") and "speed" not in alone[1]
 
 
 def test_a_check_by_codex_and_the_api_say_what_they_took(asked, monkeypatch):
