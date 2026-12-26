@@ -509,7 +509,8 @@ def _known_by(node: Node) -> tuple[frozenset[str], frozenset[str]]:
 def _made_by(node: Node) -> str:
     """Of ``export const cart = z.object(…)`` the first name of what is called, ``z``. "" where the text says what it is, ``const cart: Cart
     = make()``, ``make<Cart>()``; and where it is no symbol that stands for itself, so that who uses it is linked to what it is made with:
-    ``const { a } = make(…)`` and ``memo(…)``. One that is exported by a statement of its own is not looked at."""
+    ``const { a } = make(…)`` and ``memo(…)``; or where it can load a component with what it is given, for who shows it is linked to that one:
+    ``lazy(load)``. One that is exported by a statement of its own is not looked at."""
     declared = node.child_by_field_name("declaration") if node.type == "export_statement" else None
     parts = declared.named_children if declared is not None and declared.type == "lexical_declaration" else []
     parts = [part for part in parts if part.type == "variable_declarator"]
@@ -520,13 +521,32 @@ def _made_by(node: Node) -> str:
         return ""
     function = called.child_by_field_name("function")
     last = function.child_by_field_name("property") if function is not None and function.type == "member_expression" else function
-    if last is not None and _text(last) in WRAPPERS:
+    if (last is not None and _text(last) in WRAPPERS) or _is_given_a_loader(called):
         return ""
     while called is not None and called.type in ("call_expression", "member_expression"):
         if called.child_by_field_name("type_arguments") is not None:
             return ""
         called = called.child_by_field_name("function" if called.type == "call_expression" else "object")
     return _text(called) if called is not None and called.type == "identifier" else ""
+
+
+def _is_given_a_loader(value: Node | None) -> bool:
+    """Whether a call, or one that its result goes through, is given what pipeline/languages/ts_loaded.py looks into: a function that does
+    ``import(…)``, as ``{ loader: … }`` too, one that hands a function on, ``() => retry(load)``, or the name of one."""
+    while value is not None and value.type in ("call_expression", "member_expression", "await_expression", "parenthesized_expression"):
+        arguments = value.child_by_field_name("arguments")
+        left = list(arguments.named_children) if arguments is not None else []
+        while left:
+            given = left.pop()
+            if given.type in ("identifier", "member_expression", "shorthand_property_identifier"):
+                return True
+            if given.type in FUNCTIONS and (b"import(" in (given.text or b"") or any(map(_is_given_a_loader, returned_by(given)))):
+                return True
+            for part in given.named_children if given.type == "object" else ():
+                if _text(part.child_by_field_name("key") or part.child_by_field_name("name") or part) == "loader":
+                    left.append(part.child_by_field_name("value") or part)
+        value = value.child_by_field_name("function") or value.child_by_field_name("object") or next(iter(value.named_children), None)
+    return False
 
 
 def _one_by_one(node: Node, begins: bytes, source: bytes) -> Iterator[Statement]:

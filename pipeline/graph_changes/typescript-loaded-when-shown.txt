@@ -1,0 +1,2 @@
+A tag that names a component which is loaded when it is shown, `const Editor = lazy(() => import("./editor"))`, has a RENDERS link to that component,
+beside the one to the constant.

@@ -763,3 +763,33 @@ export function run(glob: string): number { new Umzug({ migrations: { glob } });
     )
     assert "Cascade: 1 additional files" in log, log
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
+
+
+def test_a_component_that_is_loaded_when_it_is_shown_changes(tmp_path: Path) -> None:
+    """The tag, the constant and its loader, and the component stand in three files. An edit of each one moves the link."""
+    load = "export async function load() {\n  const all = await import('./editor')\n  return { default: all.%s }\n}\n"
+    editor = "export function One() { return <b /> }\n\nexport function Two() { return <i /> }\n"
+    files = {
+        "src/editor.tsx": editor,
+        "src/load.ts": load % "One",
+        "src/late.ts": "import { lazy } from 'react'\n\nimport { load } from './load'\n\nexport const Late = lazy(load)\n",
+        "src/form.tsx": "import { Late } from './late'\n\nexport function Form() { return <Late /> }\n",
+    }
+    picked = """import loadable from '@loadable/component'
+
+export const Late = loadable(() => import('./editor'), { resolveComponent: (all) => all.One })
+"""
+    steps: list[tuple[Callable[[Repo], object], str | None]] = [
+        (lambda web: web.write("src/load.ts", load % "Two"), "Two"),
+        (lambda web: web.write("src/editor.tsx", editor.replace("Two", "Three")), None),
+        (lambda web: web.write("src/editor.tsx", editor + "\nexport const more = 1\n"), "Two"),
+        (lambda web: web.write("src/late.ts", picked), "One"),
+        (lambda web: web.write("src/late.ts", picked.replace("One", "More")), None),
+        (lambda web: web.write("src/late.ts", files["src/late.ts"] + "\nexport const more = 1\n"), "Two"),
+        (lambda web: web.write("src/form.tsx", files["src/form.tsx"].replace("<Late />", "<b />")), None),
+    ]
+    results = _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps])
+    for (_, updated, fresh), (_, shown) in zip(results, steps, strict=True):
+        assert updated == fresh
+        links = [row for row in fresh if "loaded_when_shown" in row]
+        assert len(links) == (shown is not None) and all(f"src/editor.tsx:{shown}:Component" in row for row in links)

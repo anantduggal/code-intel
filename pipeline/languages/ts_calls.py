@@ -52,6 +52,7 @@ from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch, link_give
 from pipeline.languages.ts_field_uses import FieldUses, set_anew
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
+from pipeline.languages.ts_loaded import SHOWS_ITS_FIRST_ARGUMENT, LoadedWhenShown
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.languages.ts_sends import Sends
@@ -369,6 +370,7 @@ class TsCallTracer:
         self.stats: Counter = Counter()
         self.requests = Requests(self)
         self.loads = Loads(self)
+        self.loaded = LoadedWhenShown(self)
         self.given = Given(self)
         self.sends = Sends(self)
         self._asked: dict[str, dict[tuple[str, str], bool | list[str]]] = {}  # file -> what ASKED_OF_SETTINGS says of it
@@ -521,6 +523,9 @@ class TsCallTracer:
                 value = next((c for c in stmt.named_children if c.type not in ("comment", "decorator")), None)
             value = _unwrap(value)
             is_made = value is not None and value.type == "call_expression"
+            if value is not None and is_made and b"import(" in value.text:  # export default lazy(() => import("./editor"))
+                m.variables["default"] = (None, value)
+                m.exports["default"] = ("local", "default")
             if value is not None and is_made:  # export default memo(Comp)
                 args = value.child_by_field_name("arguments")
                 first = next((a for a in args.named_children), None) if args is not None else None
@@ -4684,6 +4689,9 @@ class _Walker:
         self.tr.requests.call(self, node, arguments)
         self.tr.loads.call(self, node, arguments)
         self.tr.given.outside(self, node, arguments)
+        shown = arguments[0] if arguments and arguments[0].type in ("identifier", "member_expression") else None
+        if shown is not None and (origin := self.origin(node)) and (origin[0], origin[1].removeprefix("default.")) in SHOWS_ITS_FIRST_ARGUMENT:
+            self.shows_loaded(node, shown)
         found: list[str | None] = []
         options = _options(self.infer(called)) if taken is None or called != fn else []
         if any(option[0] == "held" for option in options):
@@ -4768,6 +4776,16 @@ class _Walker:
         target, tier = self._resolved(name) if name.type in ("identifier", "member_expression") else (None, "")
         if target is not None:
             self.edge(node, name, target, tier, "jsx", EdgeType.RENDERS)
+        self.shows_loaded(node, name)
+
+    def shows_loaded(self, node: Any, name: Any) -> None:
+        """The component that such a name loads when it is shown stands beside the constant that the name is."""
+        for component, sure in self.tr.loaded.by(self, name).items() if name.type in ("identifier", "member_expression") else ():
+            place = self.place(node, name)
+            if (caller := self.owner(place["call_line"])) != component:
+                self.tr.called[caller, component] += places_of(place)
+                metadata = {"resolution_tier": "loaded_when_shown", **place, "call_kind": "jsx", "language": "typescript"}
+                self.edges.append(Edge(caller, component, EdgeType.RENDERS, confidence=sure, metadata=metadata))
 
 
 def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None) -> dict:
