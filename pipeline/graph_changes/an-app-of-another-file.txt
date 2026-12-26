@@ -1,0 +1,2 @@
+A route that is set on an app of another file, on a field of a class, on what a function of the project gives back or on what a constructor is handed
+is an Endpoint; a router that is mounted so has the prefix of its mount, without prefix_dynamic. Where the app may be one of two it has prefix_dynamic.
