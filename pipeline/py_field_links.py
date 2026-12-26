@@ -4,21 +4,98 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import NamedTuple
 
 import tree_sitter_python
 from tree_sitter import Language, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
-from code_intel.constants import MAY_RUN, EdgeType, NodeKind
+from code_intel.constants import CLASS_FIELD_OWNER, FIELD_OVERRIDE_READ, FIELD_RUNTIME_FALLBACK, MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, joined_places, without_the_name
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import LANGUAGE
-from pipeline.py_declared_types import name_text, scope_statements
+from pipeline.py_declared_types import name_text, runtime_condition, scope_statements, typing_only_lines
+from pipeline.py_reaching import class_bindings, class_definition_name
 from pipeline.source import Places
 
 TIER = "field"
+
+
+def link_class_field_values(graph: KnowledgeGraph) -> None:
+    """Route class-body bindings after both declarations and uses of fields are known."""
+    nodes = {n.id: n for n in graph.iter_nodes() if n.kind == NodeKind.FIELD}
+    if not nodes:
+        return
+    reads: dict[str, list[Edge]] = defaultdict(list)
+    bases: dict[str, set[str]] = defaultdict(set)
+    old = []
+    for edge in graph.get_edges(edge_type=EdgeType.READS):
+        if edge.metadata.get(FIELD_OVERRIDE_READ):
+            old.append(edge)
+        elif edge.target_id in nodes:
+            reads[edge.target_id].append(edge)
+    for edge in graph.get_edges(edge_type=EdgeType.WRITES):
+        if edge.source_id in nodes and edge.target_id in nodes and edge.metadata.get(LANGUAGE) == "python":
+            bases[edge.source_id].add(edge.target_id)  # Fields.declare records the inherited declaration this one replaces.
+
+    def inherited(field: str) -> Iterator[str]:
+        followed = {field}
+        pending = sorted(bases[field])
+        while pending:
+            base = pending.pop()
+            if base not in followed:
+                yield base
+                followed.add(base)
+                pending.extend(sorted(bases[base] - followed))
+
+    bound_fields: set[str] = set()
+    for edge in graph.get_edges(edge_type=EdgeType.REFERENCES):
+        if edge.metadata.get(FIELD_RUNTIME_FALLBACK):
+            old.append(edge)
+            continue
+        if not (bindings := edge.metadata.get("class_fields")):
+            continue
+        owner = edge.metadata.get(CLASS_FIELD_OWNER, edge.source_id)
+        destinations = [
+            (field, implicit) for name, implicit in bindings if (field := f"{owner.rsplit(':', 1)[0]}.{name}:{NodeKind.FIELD}") in nodes
+        ]
+        if not destinations:
+            continue
+        if edge.source_id == owner:
+            old.append(edge)
+        for field, implicit in destinations:
+            bound_fields.add(field)
+            ancestry = list(inherited(field))
+            metadata = {**edge.metadata, "class_fields": [[nodes[field].name, implicit]], CLASS_FIELD_OWNER: owner}
+            if edge.source_id == owner:
+                graph.add_edge(replace(edge, source_id=field, metadata=metadata))
+            if implicit or not any(reads[key] for key in (field, *ancestry)):
+                graph.add_edge(
+                    replace(
+                        edge,
+                        source_id=owner,
+                        confidence=min(edge.confidence, MAY_RUN),
+                        metadata={**metadata, FIELD_RUNTIME_FALLBACK: True, "derived": True},
+                    )
+                )
+
+    for field in sorted(bound_fields & bases.keys()):
+        direct = {edge.source_id for edge in reads[field]}
+        for base in inherited(field):
+            for edge in reads[base]:
+                if edge.source_id not in direct:
+                    graph.add_edge(
+                        replace(
+                            edge,
+                            target_id=field,
+                            confidence=min(edge.confidence, MAY_RUN),
+                            metadata={**edge.metadata, FIELD_OVERRIDE_READ: True},
+                        )
+                    )
+    graph.remove_edges(old)
 
 
 class Use(NamedTuple):
@@ -250,7 +327,45 @@ _STORES = Query(
 _CLASSES = Query(Language(tree_sitter_python.language()), "(class_definition) @class")
 
 
-def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int, SyntaxNode]) -> list[Declared]:
+def class_field_bindings(body: SyntaxNode) -> dict[str, list[tuple[SyntaxNode, SyntaxNode]]]:
+    """The assignments to each class field, in source order. Where a method shares the name, keep the assignments that can win."""
+    candidates: dict[str, list[tuple[SyntaxNode, SyntaxNode]]] = defaultdict(list)
+    defined: set[str] = set()
+    conditional: set[str] = set()
+    for statement, top in scope_statements(body):
+        if (name := class_definition_name(statement)) is not None:
+            if name.parent is not None and name.parent.type == "function_definition":
+                defined.add(name_text(name))
+            if not top:
+                conditional.add(name_text(name))
+        stored = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else None
+        while stored is not None and stored.type == "assignment":  # ``a = b = 1``
+            for name in _names_in(stored.child_by_field_name("left")):
+                named = name_text(name)
+                candidates[named].append((name, stored))
+                if not top:
+                    conditional.add(named)
+            stored = stored.child_by_field_name("right")
+    root = body
+    while root.parent is not None:
+        root = root.parent
+    when = runtime_condition(root) if defined & conditional & candidates.keys() else None
+    typing_only = typing_only_lines(root) if when is not None else []
+    for name, entries in candidates.items():
+        if name not in defined:
+            continue
+        bindings = {
+            binding
+            for binding in class_bindings(body, name.encode(), when)
+            if not any(binding.start_point[0] + 1 in span for span in typing_only)
+        }
+        # A declaration for the checker still names a field when runtime code leaves the name alone.
+        if bindings:
+            candidates[name] = [(target, assignment) for target, assignment in entries if assignment in bindings]
+    return candidates
+
+
+def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int, SyntaxNode], *, body_only: bool = False) -> list[Declared]:
     """The fields that the classes of a file name, each where it is named first: in the body, else by ``self.x = ...`` in a method.
     ``classes``: line -> the id of the class there; ``definitions``: line -> the ``class`` or ``def`` statement."""
     found: dict[tuple[str, str], Declared] = {}
@@ -268,12 +383,11 @@ def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int,
 
     for line, owner in classes.items():
         body = definitions[line].child_by_field_name("body") if line in definitions else None
-        for statement, _ in scope_statements(body) if body is not None else ():
-            stored = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else None
-            while stored is not None and stored.type == "assignment":  # ``a = b = 1``
-                for name in _names_in(stored.child_by_field_name("left")):
-                    note(owner, name, in_body=True)
-                stored = stored.child_by_field_name("right")
+        for bindings in (class_field_bindings(body) if body is not None else {}).values():
+            if bindings:
+                note(owner, bindings[0][0], in_body=True)
+    if body_only:
+        return list(found.values())
     for line, owner in classes.items():
         stores = QueryCursor(_STORES).captures(definitions[line]).get("target", ()) if line in definitions else ()
         for target in sorted(stores, key=lambda node: node.start_byte):  # the search gives them in no fixed order

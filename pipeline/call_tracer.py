@@ -53,6 +53,7 @@ from pipeline.checker import Answers, Declaration, Span, symbol_at
 from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.import_resolver import ModuleFiles, loaders, waits_for
 from pipeline.languages.of_file import is_python
+from pipeline.languages.python_checker import PythonAnswers
 from pipeline.loads_by_path import link_loads
 from pipeline.module_scope import Binders, ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
@@ -75,7 +76,20 @@ from pipeline.py_declared_types import (
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import split_top_level as _split_top_level
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
-from pipeline.py_field_links import FieldLinks, Fields, Place, declared_in, given_to_fields, one_line, set_on_a_type, use_of, user_of, where
+from pipeline.py_field_links import (
+    FieldLinks,
+    Fields,
+    Place,
+    class_field_bindings,
+    declared_in,
+    given_to_fields,
+    link_class_field_values,
+    one_line,
+    set_on_a_type,
+    use_of,
+    user_of,
+    where,
+)
 from pipeline.py_fixtures import FIXTURE, Fixtures, may_ask
 from pipeline.py_imports import (
     OWN_IMPORTS,
@@ -160,6 +174,8 @@ class RawCall:
     only_sets: bool = False  # ... and it takes no value there: a field's link, the setter or deleter of a property, or a use of what a module holds (``lib.LIMIT = 9``)
     as_base: bool = False  # The name is read as what a class is based on
     read_in: str | None = None  # For a name in the decorators or the header of the caller, or in the value of a constant: whose names it is read with
+    class_fields: tuple[tuple[str, bool], ...] = ()  # class attributes that retain this value, and whether it may run implicitly
+    named_field: bool = False  # a literal attribute name given to the builtin getattr
     guarded: bool = False  # ``receiver_hint`` is what a guard around the call says (``isinstance``)
     sets_own: bool = False  # A bare name is set (``global LIMIT; LIMIT = 4``): that of the file itself, whatever an import gave it before
 
@@ -187,6 +203,11 @@ def trace_calls(
     Returns:
         The same KnowledgeGraph enriched with CALLS edges.
     """
+    if isinstance(answers, PythonAnswers):
+        from pipeline.py_fields import add_fields  # uses this module's class resolver
+
+        add_fields(graph, repo_path, answers, answers.digests if changed_files is None else changed_files)
+
     # Pass 1: Build lookup indexes
     classes = class_resolver(graph, repo_path)
     same_file_index, import_name_index, class_method_index = classes.same_file, classes.imports, classes.methods
@@ -199,7 +220,7 @@ def trace_calls(
     parser = Parser(PY_LANGUAGE)
     stats = _ResolutionStats()
     value_stats = _ResolutionStats()  # names used as values, kept apart from the calls' counts
-    fields = _FieldUses(graph, classes, changed_files) if answers is None else None  # a checker says it better: ``pipeline.py_fields``
+    fields = _FieldUses(graph, classes, changed_files, declare=answers is None)
     variables = _VariableUses(graph, classes)
     setters = FieldLinks()  # who sets a constant
     too_deep = 0
@@ -229,8 +250,10 @@ def trace_calls(
         classes.forget_steps()
         for call in _through_aliases(calls, classes):
             classes.imports.own = classes.own_imports.seen_from(call.read_in or call.caller_node_id)
-            if fields is not None:
+            if answers is None or call.named_field:
                 fields.note(call)
+            if call.named_field:
+                continue
             if variables.note(call) and call.as_value:
                 continue  # it is that one: no symbol of another kind has the name there
             once = iter((value_stats if call.as_value else stats,))  # a call counts once, however often it is worked out
@@ -280,7 +303,7 @@ def trace_calls(
             if said is not None and not is_open:
                 again = any(classes.is_bound_again(edge.target_id) for edge in constants)
                 links = _checked(call, links, said, graph, classes, sure=not (undecided or call.one_of or again))
-            if fields is not None and call.span is not None:
+            if answers is None and call.span is not None:
                 fields.note_built(call, links)
             links = constants + links
             if call.sets is not None:  # ``conf.MODE = "off"``: as who sets a field, with the value
@@ -289,6 +312,12 @@ def trace_calls(
                     setters.add(edge.source_id, edge.target_id, EdgeType.WRITES, _place_of_use(call), call.sets, edge.confidence > MAY_RUN)
                 links = [edge for edge in links if edge not in held or not call.only_sets]
             for edge in links:
+                if (
+                    call.class_fields
+                    and edge.type == EdgeType.REFERENCES
+                    and edge.target_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}"))
+                ):
+                    edge = replace(edge, metadata={**(edge.metadata or {}), "class_fields": [list(each) for each in call.class_fields]})
                 if call.one_of:
                     link_at = (edge.type, edge.source_id, edge.target_id, call.call_line, call.call_at)
                     said_too = edge.metadata or {}  # and what it says of the overrides that it reaches
@@ -308,8 +337,7 @@ def trace_calls(
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count, call.call_at and [*call.call_at], *sorted((said or {}).keys() - {call.caller_node_id})])
-        if fields is not None:
-            fields.done(path)
+        fields.done(path, patterns=answers is None)
         classes.imports.own = _NONE_OF_ITS_OWN
         for edge in classes.fixtures_of(path, asking.get(path, ())):
             graph.add_edge(edge)
@@ -337,6 +365,7 @@ def trace_calls(
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
     inits = _add_constructor_inits(graph, classes)
+    link_class_field_values(graph)
 
     logger.info(
         "Override dispatch: %d edges; constructor __init__: %d edges; names read and resolved: %d", dispatched, inits, value_stats.resolved)
@@ -424,25 +453,31 @@ class _FieldUses:
     """Who reads and who sets a field, where no type checker is asked: whose field ``cart.size`` is, is the question whose method
     ``cart.size()`` would be."""
 
-    def __init__(self, graph: KnowledgeGraph, classes: _ClassResolver, files: set[str] | None) -> None:
+    def __init__(self, graph: KnowledgeGraph, classes: _ClassResolver, files: set[str] | None, *, declare: bool) -> None:
         self._graph, self._classes = graph, classes
-        held = defaultdict[str, dict[int, str]](dict)
-        for node in graph.iter_nodes():
-            if node.kind == NodeKind.CLASS and is_python(node) and node.start_line and (files is None or node.file_path in files):
-                held[node.file_path][node.start_line] = node.id
-        asked = files if files is not None else held.keys()
-        named = (each for path in sorted(held) for each in declared_in(path, held[path], classes._defs(path)))
-        declared = [each for each in named if classes.lookup(each.owner, each.name) is None]  # ``self.size = 4`` of a property runs its setter
-        self._links = FieldLinks()
         self._places = functools.cache(lambda path: Places(classes._source(path)))
-        Fields(graph, classes._lineage, asked).declare(declared, self._links, self._places)
-        self._links.into(graph)
+        if declare:
+            self._declare(files)
         for node in graph.iter_nodes():
             if node.kind == NodeKind.FIELD and is_python(node):
                 classes.fields[(node.metadata or {})["owner"], node.name] = node.id
         self._names = {name for _, name in classes.fields}
         self._links, self._seen = FieldLinks(), dict[tuple[object, ...], list[tuple[str, bool]]]()
         self._made: dict[str, dict[str, tuple[bool, tuple[str, ...]]]] = {}
+
+    def _declare(self, files: set[str] | None) -> None:
+        graph, classes = self._graph, self._classes
+        held = defaultdict[str, dict[int, str]](dict)
+        for node in graph.iter_nodes():
+            if node.kind == NodeKind.CLASS and is_python(node) and node.start_line and (files is None or node.file_path in files):
+                held[node.file_path][node.start_line] = node.id
+        asked = files if files is not None else held.keys()
+        named = (each for path in sorted(held) for each in declared_in(path, held[path], classes._defs(path)))
+        # A class assignment can replace a method of the same name. An instance assignment to a property invokes its setter.
+        declared = [each for each in named if each.in_body or classes.lookup(each.owner, each.name) is None]
+        links = FieldLinks()
+        Fields(graph, classes._lineage, asked).declare(declared, links, self._places)
+        links.into(graph)
 
     def note(self, call: RawCall) -> None:
         if call.call_name not in self._names or call.call_type in ("simple", "path", "named") or call.unread or call.postponed:
@@ -597,9 +632,10 @@ class _FieldUses:
                 found[name_text(name)] = by_place and not _has_option(options, "kw_only", "true")
         return found
 
-    def done(self, path: str) -> None:
+    def done(self, path: str, *, patterns: bool) -> None:
         """At the end of a file."""
-        self._note_patterns(path)
+        if patterns:
+            self._note_patterns(path)
         self._links.into(self._graph)
         self._links = FieldLinks()
         self._seen.clear()
@@ -1749,7 +1785,7 @@ def _extract_from_children(
                     file_reads=file_reads,
                     own=names,
                 )
-                names.give_to(out, start, inner)
+                names.give_to(out, start, inner, cls_node_id)
 
         else:
             # Module-level or class-body statement (assignments, ``if __name__ ==
@@ -1790,6 +1826,8 @@ class _ClassBody:
         self._now: dict[str, _Meaning] = {}
         self._was: list[tuple[str, _Meaning]] = []  # what each step took the place of, so that a clause can be taken back
         self._inside: list[tuple[_Point, _Point]] = []  # the bodies of its functions and classes
+        self._field_sources: dict[_Point, set[tuple[str, bool]]] = defaultdict(set)
+        self._fields = {name: {each for _, each in choices} for name, choices in class_field_bindings(body).items()}
         self._block(body)
 
     def meaning(self, name: str, at: _Point) -> _Meaning:
@@ -1804,13 +1842,18 @@ class _ClassBody:
     def names_at(self, at: _Point) -> frozenset[str]:
         return frozenset(name for name in self._from if self.meaning(name, at) is not _Unbound.THE_MODULES)
 
-    def give_to(self, out: _Found, start: int, inner: int) -> None:
+    def give_to(self, out: _Found, start: int, inner: int, owner: str) -> None:
         """Say it of the calls from ``out[start]`` on, which are of this body; ``inner``: its comprehensions and lambdas are ``out.comps[inner:]``."""
-        scopes = out.comps[inner:] if self._from else []
-        for at, raw in enumerate(out[start:], start) if self._from else ():
-            if raw.call_type != "simple" or raw.at is None:
+        scopes = out.comps[inner:] if self._from or self._field_sources else []
+        for at, raw in enumerate(out[start:], start) if self._from or self._field_sources else ():
+            if raw.at is None:
                 continue
-            means = self.meaning(raw.call_name, (raw.at[0] - 1, raw.at[1]))
+            point = (raw.at[0] - 1, raw.at[1])
+            if raw.as_value and raw.caller_node_id == owner and (fields := self._field_sources.get(point)):
+                raw.class_fields = tuple(sorted(fields))
+            if raw.call_type != "simple":
+                continue
+            means = self.meaning(raw.call_name, point)
             if not isinstance(means, _Unbound) and all(_is_read_outside(scope, raw) for scope, first, end in scopes if first <= at < end):
                 raw.local_defs = {**(raw.local_defs or {}), raw.call_name: means}
 
@@ -1875,6 +1918,10 @@ class _ClassBody:
             if node.type in _DEFINITIONS or (node.type == "assignment" and node.child_by_field_name("right") is None):
                 continue
             given = _given_values(node)
+            if node.type == "assignment":
+                for field_name, value in given.items():
+                    if node in self._fields.get(field_name, ()):
+                        self._note_field_value(field_name, value)
             for name in _names_bound_by(node):
                 was = self._now.get(name, _Unbound.THE_MODULES)
                 if node.type in ("delete_statement", *_IMPORTS, *_DECLARATIONS):
@@ -1885,6 +1932,31 @@ class _ClassBody:
                     self._set(name, means, at)
                 elif sure or was is not _Unbound.THE_MODULES:
                     self._set(name, None, at)
+
+    def _note_field_value(self, field_name: str, value: Any) -> None:
+        """Mark the actual name given to a field, never a function evaluated for its return value."""
+        pending = [(value, field_name.startswith("__") and field_name.endswith("__"))]
+        while pending:
+            part, implicit = pending.pop()
+            for written, _ in _value_alternatives(part):
+                kind = written.type
+                if kind in ("identifier", "attribute"):
+                    name = written if kind == "identifier" else written.child_by_field_name("attribute")
+                    if name is not None:
+                        self._field_sources[name.start_point].add((field_name, implicit))
+                elif kind in ("dictionary", "pair", "list", "tuple", "set", "expression_list", "list_splat", "dictionary_splat"):
+                    pending.extend((child, implicit) for child in written.named_children)
+                elif kind == "keyword_argument":
+                    pending.append((written.child_by_field_name("value"), implicit))
+                elif kind == "call" and (arguments := written.child_by_field_name("arguments")) is not None:
+                    head = written.child_by_field_name("function")
+                    called = name_text(head)
+                    builtin = (
+                        head is not None and head.type == "identifier" and called in ("property", "staticmethod", "classmethod")
+                        and self.meaning(called, (head.start_point[0], head.start_point[1])) is _Unbound.THE_MODULES
+                        and _is_builtin(_module_of(written), called)
+                    )
+                    pending.extend((argument, implicit or not builtin) for argument in arguments.named_children)
 
 
 def _given_values(node: Any) -> dict[str, Any]:
@@ -2115,7 +2187,7 @@ def _trace_class_scope(
         _walk_nested_header(defn, decorators, out, cls_id, file_path, None, aliases, own_id)
     _apply_closure(out[start:], closure)
     if body is not None:
-        _ClassBody(body, _methods_of(graph, file_path, qual)).give_to(out, start, inner)
+        _ClassBody(body, _methods_of(graph, file_path, qual)).give_to(out, start, inner, cls_id)
     for defn, _ in members:
         nid = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
         _trace_nested(defn, nid, out, cls_id, file_path, cls_id, graph, closure)
@@ -2646,6 +2718,8 @@ def _walk_scope_statement(
             raw = _parse_call_node(node, owner_id or file_node_id, file_path, None)
             if raw is not None:
                 out.append(raw)
+            if (named := _getattr_field(node, owner_id or file_node_id, file_path, None)) is not None:
+                out.append(named)
         elif kind in _VALUE_NODES:
             owner_id = _existing(graph, class_node_id) if class_name else None
             start = len(out)
@@ -2689,6 +2763,8 @@ def _walk_for_calls(
                 raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
                 raws = [raw] if raw is not None else []
             out.extend(raws)
+            if (named := _getattr_field(node, source_node_id, file_path, enclosing_class_id)) is not None:
+                out.append(named)
         elif descend and kind in _VALUE_NODES:
             _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id, stands_in)
         if not descend:
@@ -2853,6 +2929,37 @@ def _path_in(string: Any) -> str | None:
         text = path
     parts = text.replace(":", ".", 1).split(".")
     return text if all(part.isidentifier() for part in parts) else None
+
+
+def _getattr_field(node: Any, owner: str, path: str, enclosing_class: str | None) -> RawCall | None:
+    """A literal attribute read through the builtin ``getattr`` on a named receiver."""
+    head, args = (node.child_by_field_name(part) for part in ("function", "arguments"))
+    if head is None or head.type != "identifier" or head.text != b"getattr" or args is None:
+        return None
+    parts = [part for part in args.named_children if part.type != "comment"]
+    if len(parts) not in (2, 3):
+        return None
+    receiver, literal = parts[:2]
+    name = _path_in(literal) if literal.type == "string" else None
+    if receiver.type != "identifier" or not name or not name.isidentifier() or not _is_builtin(_module_of(node), "getattr"):
+        return None
+    row, column = literal.named_children[1].start_point
+    on = name_text(receiver)
+    return RawCall(
+        caller_node_id=owner,
+        caller_file=path,
+        call_name=name,
+        call_line=row + 1,
+        call_type="self_method" if on == "self" else "attribute",
+        arg_count=0,
+        receiver=on,
+        attr_chain=None,
+        enclosing_class_id=enclosing_class,
+        as_value=True,
+        at=(row + 1, column),
+        named_field=True,
+    )
+
 
 
 def _told(string: Any) -> str | None:
