@@ -1267,7 +1267,7 @@ class GoPlugin(BaseLanguagePlugin):
         if word not in self._meant:
             self._meant[word] = None  # an alias of itself does not compile, but may be on disk
             path, _dot, name = word.rpartition(".")
-            pkg = self.package(path, name) if path else None
+            pkg = self.package(path, name) if path and word[0] != "=" else None  # "=": a name that is none of a type, see `signature`
             if pkg is not None:
                 said = self._reader(path)._alias_keys.get(word, ())
                 found = {self._spelled(each) for each in said}
