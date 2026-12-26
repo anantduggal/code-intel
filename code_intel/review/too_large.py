@@ -18,6 +18,7 @@ from code_intel.constants import NodeKind
 from code_intel.repo_config import ConfigError, load_repo_config
 from code_intel.review.checks import is_test_path
 from code_intel.review.code_view import changed_in, in_the_change
+from code_intel.review.shares import is_nobodys
 from code_intel.review.ways.links import block, has_parser
 from code_intel.review.whole import Patch, cut_file, patches
 from code_intel.review.written import said_in
@@ -27,8 +28,9 @@ if TYPE_CHECKING:
     from code_intel.review.ways.links import Around, Thing
 
 #: Changed lines that one review reads. A project that wants another number says it in ``.code-intel.toml``: ``[review] most_lines``.
-MOST_LINES = 2_000
+MOST_LINES = 3_000
 MOST_TOKENS = 40 * MOST_LINES  # of their text: a line of code has about ten, and one of a table or of packed code thousands
+_NAMED = 200  # files in one list of a question, for a change can have thousands
 _SMALL = 300  # characters: a file is not cut into smaller pieces
 
 
@@ -48,6 +50,7 @@ class Read:
     text: str
     lines: int = 0  # changed ones that somebody wrote
     unread: dict[str, str] = field(default_factory=dict)  # a file that is not in the text, or not all of it -> how much of it
+    tools: Collection[str] = ()  # the files that no person wrote
 
     def said(self) -> list[str]:
         """What stands at the top of the review."""
@@ -60,19 +63,31 @@ class Read:
         ]
 
 
+def not_in(text: str, unread: Mapping[str, str]) -> tuple[str, str]:
+    """Of the files that are not in the *text* of a change, or not all of them, for a question: the names of those that are not in it, and of those of which
+    a part is, each with how much is missing, or why it is not read."""
+    held = {patch.path for patch in patches(text)}
+
+    def named(is_held: bool) -> str:
+        files = [f"{path} ({much})" for path, much in unread.items() if (path in held) is is_held]
+        return ", ".join(files[:_NAMED]) + (f" and {len(files) - _NAMED} more" if files[_NAMED:] else "")
+
+    return named(False), named(True)
+
+
 def is_too_large(change: str, tools: Mapping[str, str], most: int) -> bool:
     """*tools*: the files that no person wrote, and how we know (:func:`code_intel.review.whole.written_by_tools`)."""
     return _too_many([patch for patch in patches(change) if patch.path not in tools], most)
 
 
 def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | None = None, links: Around | None = None) -> Read:
-    """All of it, where that is not too much; else what most other code hangs on. Without a graph (*ctx*, *links*) nobody knows that: then git's order
-    decides, tests last."""
+    """All of it, where that is not too much; else what most other code hangs on. Where nothing says that, code that comes new or anew goes first,
+    in git's order; then the rest, the shortest files first; and data last: so neither a long table nor much that is deleted keeps out what somebody wrote."""
     out = dict(tools) | dict.fromkeys(_says_the_same(ctx, tools) if ctx is not None else (), "it says the same in another place or layout")
     written = [patch for patch in patches(change) if patch.path not in out]
     lines = sum(_lines(patch.text) for patch in written)
     if not _too_many(written, most):
-        return Read(change, lines)
+        return Read(change, lines, tools=tools)
     pieces = [piece for patch in written for piece in _smaller(patch, max(most // 4, 1))]
     hangs_on = _hangs_on(ctx, links) if ctx is not None and links is not None else {}
 
@@ -82,8 +97,16 @@ def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | Non
 
     weights = [weight(piece) for piece in pieces]
     taken, left, room = set[int](), most, MOST_TOKENS
-    for n in sorted(range(len(pieces)), key=lambda n: (-weights[n], is_test_path(pieces[n].path), n)):
-        if (many := _lines(pieces[n].text)) <= left and (size := estimate_tokens(pieces[n].text)) <= room:
+    lengths, of_file = [_lines(piece.text) for piece in pieces], {patch.path: _lines(patch.text) for patch in written}
+
+    def turn(n: int) -> tuple[int, bool, int, int]:
+        path = pieces[n].path
+        added, _removed = changed_in(pieces[n].text)
+        is_new_code = bool(added) and has_parser(path) and not is_test_path(path)
+        return -weights[n], is_nobodys(path, tools), 0 if is_new_code else of_file[path], n
+
+    for n in sorted(range(len(pieces)), key=turn):
+        if (many := lengths[n]) <= left and (size := estimate_tokens(pieces[n].text)) <= room:
             taken.add(n)
             left, room = left - many, room - size
     if not taken:  # each is too much by itself, such as one line of packed code: the beginning of the smallest is read (whole.split)
@@ -91,11 +114,13 @@ def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | Non
     unread = Counter[str]()
     for n, piece in enumerate(pieces):
         if n not in taken:
-            unread[piece.path] += _lines(piece.text)
+            unread[piece.path] += lengths[n]
     held = {pieces[n].path for n in taken}
     said = {path: f"{many} changed lines{' of it' if path in held else ''}" for path, many in unread.items()}
     there = {patch.path for patch in patches(change)}
-    return Read("".join(pieces[n].text for n in sorted(taken)), lines, said | {path: why for path, why in out.items() if path in there})
+    return Read(
+        "".join(pieces[n].text for n in sorted(taken)), lines, said | {path: why for path, why in out.items() if path in there}, tools
+    )
 
 
 def _too_many(written: list[Patch], most: int) -> bool:

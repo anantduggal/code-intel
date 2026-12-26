@@ -21,6 +21,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review import backend, folder_tools, linemap, llm, snapshot
 from code_intel.review.backend import Checking
+from code_intel.review.graph_tools import GraphTools
 from code_intel.review.issues import Answer, Cite, Issue, from_graph
 from code_intel.review.model import Finding, Report
 from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
@@ -771,6 +772,29 @@ def test_the_codex_checker_runs_read_only_with_no_shell_no_project_docs_and_no_a
     assert settings["project_doc_max_bytes"] == 0 and "mcp_servers" not in settings
     assert not any(settings["features"][hand] for hand in backend.CODEX_HANDS)
     assert settings["analytics"] == {"enabled": False}  # no metrics to the vendor's analytics endpoint
+
+
+@pytest.mark.parametrize("effort", [[], ['model_reasoning_effort="medium"']])
+@pytest.mark.parametrize("tools", ["none", "the graph", "the files"])
+def test_codex_runs_scripts_only_where_it_has_tools_of_ours_to_call_through_them(monkeypatch, tmp_path, tools, effort):
+    """Without them it gains nothing by that, and it took a third of the time of one answer."""
+    seen: list[dict[str, Any]] = []
+
+    def fake_run(argv, **kw):
+        if argv[1] == "features":
+            return _no_shell(argv)
+        seen.append(_codex_settings(kw["env"]))
+        Path(argv[argv.index("-o") + 1]).write_text("{}")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with GraphTools(Report("", "", "", ""), tmp_path, ("context",)) as graph:
+        mcp = [*(graph.overrides(1) if tools == "the graph" else []), *effort]
+        head = folder_tools.Head(tmp_path, "HEAD") if tools == "the files" else None
+        backend._without_a_shell("the question", "m", timeout=9, head=head, mcp=mcp)
+    [settings] = seen
+    assert settings["features"].get("code_mode_host") is (False if tools == "none" else None)
+    assert not any(settings["features"][hand] for hand in backend.CODEX_HANDS)
 
 
 def _texts(folder: Path) -> dict[str, str]:

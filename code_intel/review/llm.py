@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from code_intel.review import cited, severity
 from code_intel.review.backend import UnreadAnswer
@@ -265,14 +265,14 @@ AT_ONCE = 4  # calls that run at the same time when a change is read in parts: a
 
 
 def _ask(
-    complete: Callable[[str, str], str], prompts: list[str], model: str, draws: int
+    complete: Callable[[str, str], str], prompts: list[str], model: str, draws: int, at_once: int = AT_ONCE
 ) -> tuple[list[list[str | Exception]], list[Exception]]:
     """For each of *draws* rounds the answer to each of *prompts*, all asked at the same time. A call that failed stands there as its
     error. A round without any answer is left out. The second list has the error of each call whose prompt another round has an answer
     to; if every call fails, the first error is raised."""
     if draws <= 1 and len(prompts) == 1:
         return [[complete(prompts[0], model)]], []
-    with ThreadPoolExecutor(max_workers=max(draws, min(AT_ONCE, draws * len(prompts)))) as pool:
+    with ThreadPoolExecutor(max_workers=max(draws, min(at_once, draws * len(prompts)))) as pool:
         rounds = [[pool.submit(complete, prompt, model) for prompt in prompts] for _ in range(max(draws, 1))]
     said: list[list[str | Exception]] = [[f.exception() or f.result() for f in futures] for futures in rounds]  # type: ignore[misc]
     answered = [answers for answers in said if any(isinstance(a, str) for a in answers)]
@@ -297,7 +297,9 @@ def unread_in(whole: Whole, answers: Sequence[Sequence[str | Exception]]) -> tup
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
             cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
-            names = [f"{path} lines {lines_in(whole.parts[n], path)}" if path in cut else path for path in paths]
+            held = {path: lines_in(whole.parts[n], path) for path in paths if path in cut}
+            held |= {path: lines for (part, path), lines in whole.lines.items() if part == n}
+            names = [f"{path} lines {held[path]}" if path in held else path for path in paths]
             problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
     if whole.unread:
         names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
@@ -383,14 +385,13 @@ path, or anything a linter or type checker catches."""
 ISSUES = """You are reviewing a code change before it merges{intro} Find the bugs this change introduces: code that \
 will fail, or behaviour that is now wrong for some input, caller or state.
 
-First, before any issue, walk the changed functions{in_head}, the riskiest first, at most {walk}{written}: what the callers {callers}, and its tests, pass it and rely on getting back (values, None, empty, exceptions, \
+First, before any issue, walk the changed functions{in_head}, the riskiest first, {walk}{written}: what the callers {callers}, and its tests, pass it and rely on getting back (values, None, empty, exceptions, \
 order, state left behind);{reach} what the new code returns, raises, mutates or requires differently from the old, also \
 through the functions it calls, followed two or three calls down; and {broken} If checks are listed at the end of this prompt, ask them in the walk too.{unwritten} Then \
 report the issues: each break the walk found, and any other problem it did not reach.
 
 Report a problem only when all of these hold:
-1. This change introduced it, or made an existing problem reachable. A problem the code this change touches already \
-had is reported too, marked "new": false: it is listed apart, as a bug already there.
+1. This change introduced it, or made an existing problem reachable. {old}
 2. You can name what goes wrong and where: the input, caller or state that triggers it, and the wrong result (an \
 exception, a wrong value, lost data, a security hole). "This might affect other code" is not an issue: name the \
 affected code, or drop it.
@@ -491,6 +492,21 @@ _NO_DESIGN = {"design_schema": "", "design_ask": ""}
 WALK_MAX = 8
 
 
+class Asks(NamedTuple):
+    """How much one question asks for."""
+
+    walk: int | None  # changed functions at most; None: each of them
+    fill: int  # issues at least
+    old: str  # which problems of before the change it is to tell
+
+
+OF_A_CHANGE = Asks(
+    WALK_MAX,
+    FILL_TO,
+    'A problem the code this change touches already had is reported too, marked "new": false: it is listed apart, as a bug already there.',
+)
+
+
 #: How the model must use code-intel, in every prompt that has it: read its flags and facts before judging, and rest any
 #: claim about code outside the diff on a code-intel result it cites. A cross-file claim that cites none is marked
 #: UNVERIFIED by grounding (:func:`code_intel.review.issues.ground`).
@@ -504,18 +520,26 @@ USE_CODE_INTEL = (
 
 
 def issues_prompt(
-    max_issues: int | None = None, facts: bool = True, design: bool = False, *, steps: bool = True, form: Form = "copies"
+    max_issues: int | None = None,
+    facts: bool = True,
+    design: bool = False,
+    *,
+    steps: bool = True,
+    form: Form = "copies",
+    asks: Asks = OF_A_CHANGE,
 ) -> str:
     """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
     in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it, unless *steps* is False (the
     graph tools' note says the same steps). *form*: how the answer is written (:data:`Form`); all but "copies" are without facts.
-    *max_issues*: only who asks for a limit gets one; a model that is told one leaves out what does not fit, unsaid."""
+    *max_issues*: only who asks for a limit gets one; a model that is told one leaves out what does not fit, unsaid. *asks*: how much of the change it goes
+    through, how many issues it is to find, and which old ones."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     parts = _WITH[facts] | _FORMS[form] | (asked if design else _NO_DESIGN)
     parts |= {"severity_key": severity.KEY, "severity_ask": severity.ask(max_issues)}
-    text = ISSUES.format(fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, not_reported=NOT_REPORTED, **parts)
+    walk = "each of them" if asks.walk is None else f"at most {asks.walk}"
+    text = ISSUES.format(fill=min(asks.fill, max_issues or asks.fill), walk=walk, old=asks.old, not_reported=NOT_REPORTED, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text

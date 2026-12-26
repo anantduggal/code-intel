@@ -502,7 +502,11 @@ def _without_a_shell(
 ) -> str:
     """One answer from ``codex exec`` in an empty folder, by a model that runs no command and opens no file. *head*: what it
     reads through :mod:`code_intel.review.folder_tools`."""
-    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, head=head) as env:
+    has_tools = head is not None or any(value.startswith("mcp_servers.") for value in mcp or ())
+    with (
+        tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work,
+        codex_env(shell=False, head=head, scripts=has_tools) as env,
+    ):
         if left := _hands_left(env, work, timeout) if callable(timeout) else _hands_left(env, work):
             raise NoBackend(
                 f"this codex cannot switch off its {' and '.join(left)}, so it could read your files and was not asked: "
@@ -594,6 +598,9 @@ CODEX_REVIEW_OFF = (
 #: What a codex call does not get when its prompt holds all it needs: a shell, and a way to open a picture. The names are
 #: codex's own; it can switch both off since 0.147.
 CODEX_HANDS = ("shell_tool", "view_image")
+#: codex's tool that runs JavaScript, on by default since 0.180. The model calls tools of ours through it; one that has none of them only spends time there: 58 of
+#: the 166 seconds of one answer. It is none of CODEX_HANDS: a codex that does not know the name is asked all the same.
+CODEX_SCRIPTS = "code_mode_host"
 #: The settings of every codex call: no project docs, nothing from the folders above its own, no analytics, no web search,
 #: no list of skills, and none of the skills that codex brings along.
 CODEX_REVIEW_CONFIG: dict[str, object] = {
@@ -681,7 +688,7 @@ def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, 
 
 
 @contextmanager
-def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None) -> Iterator[dict[str, str]]:
+def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None, scripts: bool = True) -> Iterator[dict[str, str]]:
     """The environment of one codex call: a new home folder, with a ``.codex`` that is its ``CODEX_HOME``. They hold what a
     login needs and nothing else: links to :data:`CODEX_LOGIN` and :data:`CODEX_CLOUD_LOGIN`, and a config file with the
     settings of the call and :data:`CODEX_SERVICE` of the user's. Of codex's own variables it keeps
@@ -690,8 +697,8 @@ def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None) -> I
     sign, and no setting turns either off as a whole. A renewed login lands in the user's own file: codex follows the link.
 
     In a config file codex passes over a feature that it does not know, on the command line it refuses to start. Without
-    *shell* the model runs no command and opens no picture. *head*: what it reads with code-intel's own tools."""
-    off = (*CODEX_REVIEW_OFF, *(() if shell else CODEX_HANDS))
+    *shell* the model runs no command and opens no picture. *head*: what it reads with code-intel's own tools. *scripts*: whether it has :data:`CODEX_SCRIPTS`."""
+    off = (*CODEX_REVIEW_OFF, *(() if shell else CODEX_HANDS), *(() if scripts else (CODEX_SCRIPTS,)))
     service = _codex_service()
     config = CODEX_REVIEW_CONFIG | {"features": dict.fromkeys(off, False)} | service
     if head is not None:

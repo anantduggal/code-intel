@@ -237,6 +237,10 @@ issues only.
 
   1. **The pull request alone.** The model gets what the author writes, the diff, and the changed files whole; nothing of code-intel is in this
      question. It is asked at once, while the graph is built. What it finds is in the review also when the graph cannot be built; the second step can leave a point out only by a line of the project that disproves it.
+     A large pull request, with more than 50,000 characters in its changed files, is read in parts side by side, at most six (`gpt-6.3-astra` reads it in one): each has files that belong together, whole, and the diff
+     of all files, and says first what the worst is that the change does to somebody who updates to it or uses it. Where that diff is longer than 40,000 characters, a part has the diff of its own files, the hunks of
+     other parts that they depend on, and the names of all else that changes. Of the old problems that your
+     change leaves as they are, a part names the three worst at most, and only serious ones. No part gets a lock file or what `.gitattributes` marks `linguist-generated`, and neither does the second step: they are named. A part that gets no answer is not asked again: the review names its files and calls itself `incomplete`.
   2. **The code around it.** A second question has the change, what the graph knows of it, the code of the places nearest to it, and the points of the
      first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at
      most eight rounds. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
@@ -245,8 +249,8 @@ issues only.
 
   The second step also names, for a point of the first one, the lines outside of your change that bring its harm about or show it. And it can drop a point
   that does not hold, by a line of code that shows it. code-intel checks that such a line is there, and that it is no test's; without one the point stays.
-  What was dropped stands in the notes, with that line. Where several points of the first step are one defect that one correction at one line cures, they are one issue,
-  with the words of each. The second step says so, and names that line; it is not guessed from the place.
+  What was dropped stands in the notes, with that line. Where several points of the first step are one defect that one correction at one line cures, or one cause that several parts met
+  in files of their own, they are one issue: the worst harm leads, with its grade, and the words of the others follow. The second step says so, and names that line; it is not guessed from the place.
 
   What you did on purpose is not told. When all points are found and graded, the model is asked once more: which of them does your pull request say
   itself, and in which words? That can be its description, or a comment, a docstring or a line of the docs that it adds; a test does not count, nor
@@ -268,8 +272,8 @@ issues only.
   looked at and which were not (`stats.with_graph`). What both steps may read is limited together: the more the first one took, the less is left for
   the second. After a quarter of an hour each of them ends.
 
-  A review with the graph reads at most 2,000 changed lines. Above that it says so first, asks you to split the change, reads the lines that most other code depends on,
-  names every file that it did not read, and calls itself `incomplete`. It ends with exit 0 as any other; with `--fail-on` it ends with 1 for what it
+  A review with the graph reads at most 3,000 changed lines. Above that it says so first, asks you to split the change, reads the lines that most other code depends on, then new code, then
+  the rest with the shortest files first and data last, names every file that it did not read, to you and to the model in each question, and calls itself `incomplete`. It ends with exit 0 as any other; with `--fail-on` it ends with 1 for what it
   found, else with 2, for that gate does not open for what nobody read. Lock files, what your project marks as generated, and files that only
   moved or have another layout do not count. `[review] most_lines` in `.code-intel.toml` sets another number.
 
@@ -307,7 +311,7 @@ issues only.
 - A long change is read whole. What a model holds decides how much of a change one question carries (about 200,000 characters
   for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, four at a time, and a
   line on stderr says how many: each part is a call of its own, with its own price; `--max-issues` counts for each, but for the review with the graph,
-  where it counts for all together. That one reads 2,000 changed lines at most, as above. Each part
+  where it counts for all together. That one reads 3,000 changed lines at most, as above. Each part
   is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
   `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Any other file is
   read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. Of a single line

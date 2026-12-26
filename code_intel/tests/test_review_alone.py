@@ -54,8 +54,12 @@ def test_a_change_that_no_question_holds_is_asked_about_in_parts_and_every_answe
     both = [
         json.dumps({"issues": [{"path": "b.py", "line": n, "what": what}]}) for n, what in ((3, "It is None."), (4, "It has no value."))
     ]
-    [one] = alone.issues(both, report, repo.path, "m")  # what two parts say of one place is one, with the words of both
-    assert "It is None." in one.what + str(one.to_dict()) and "It has no value." in str(one.to_dict())
+    found = alone.issues(
+        both, report, repo.path, "m"
+    )  # two faults can lie a line apart, and no reader saw both: what is one says a later step
+    assert [(one.line, one.what) for one in found] == [(3, "It is None."), (4, "It has no value.")]
+    [one] = alone.issues([both[0], both[0]], report, repo.path, "m")
+    assert (one.line, one.what, one.also) == (3, "It is None.", [])
 
     def one_fails(prompt: str, _model: str) -> str:
         return answers[0] if "+b1 = 1" in prompt else "no answer"
