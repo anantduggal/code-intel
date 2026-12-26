@@ -32,6 +32,7 @@ _EXPORT_TYPE_STAR = re.compile(rb"^([ \t]*export[ \t]+)type(?=[ \t]*\*)", re.MUL
 # A comment is read to its end in one way only: with a second one, as by ``.*?``, a few comments in brackets that do not close take hours.
 _COMMENT, _STRING = rb"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*(?=\n|\Z)", rb""""[^"\n]*"|'[^'\n]*'"""
 _GAP = rb"(?:\s|" + _COMMENT + rb")*"
+_STRING_OR_COMMENT = re.compile(_STRING + rb"|" + _COMMENT)
 _MODULE_OF_A_NAME = re.compile(  # ``import(/* the till's */ "./shop", { with: { type: "json" } }).Order``
     rb"(?<![\w$])import"
     + _GAP
@@ -104,11 +105,21 @@ def _first_names_query(language: Language) -> Query:
 
 def modules_in_types(tree: Tree, source: bytes) -> Iterator[tuple[Node, str, int]]:
     """The names that stand in the tree for a module, each with the module as it is written, and the byte where that begins."""
+    for name, load in _loads_in_types(tree, source):
+        yield name, load["module"][1:-1].decode("utf-8", errors="replace"), load.start("module")
+
+
+def lines_of_modules(tree: Tree, source: bytes) -> Iterator[int]:
+    """The lines with code of each module that stands in a type: the tree has blanks there."""
+    for name, load in _loads_in_types(tree, source):
+        code = _STRING_OR_COMMENT.sub(lambda part: part[0] if part[0][:1] in (b"'", b'"') else re.sub(rb"[^\n]", b" ", part[0]), load[0])
+        yield from (line for line, text in enumerate(code.split(b"\n"), start=name.start_point.row + 1) if text.strip())
+
+
+def _loads_in_types(tree: Tree, source: bytes) -> Iterator[tuple[Node, re.Match[bytes]]]:
     loads = list(_MODULE_OF_A_NAME.finditer(source))
     names = _names_in_types(tree, loads) if loads else {}
-    for load in loads:
-        if load.start() in names:
-            yield names[load.start()], load["module"][1:-1].decode("utf-8", errors="replace"), load.start("module")
+    return ((names[load.start()], load) for load in loads if load.start() in names)
 
 
 def _lost(root: Node) -> int:

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from tree_sitter import Parser
 
+from code_intel.review.own_code import quiet_lines
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.ts_parser import TS_LANGUAGE, TSX_LANGUAGE
 from pipeline.ts_recover import parse_ts
@@ -71,3 +72,10 @@ def test_calls_after_the_signature_are_linked(tmp_path: Path) -> None:
     }
     graph = build_graph(tmp_path, files)
     assert any(e.source_id == "use.ts:caller:Function" and e.target_id == "lib.ts:after:Function" for e in graph.iter_edges())
+
+
+@pytest.mark.parametrize("name", [".Shop", ".Shop[]"])
+def test_the_lines_of_a_module_that_stands_in_a_type_hold_code(name: str) -> None:
+    """The tree has a name and blanks there. A comment in between, and an empty line, are none."""
+    loaded = 'import(\n  // the shop\n\n  "./shop", /* as\n  it was */\n  { with: { type: "json" } }\n)'
+    assert quiet_lines("a.ts", f"export let x: {loaded}{name}\n// the end\nexport let y = 1\n".encode()) == {2, 3, 5, 8, 10}

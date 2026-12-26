@@ -1558,6 +1558,8 @@ def _types_of_modules(tree: Tree, source: bytes, places: Places) -> Iterable[dic
     """``import("./shop").Order`` in a type: it takes what ``import type { Order } from "./shop"`` takes."""
     for name, module, start in modules_in_types(tree, source):
         taken = name.next_named_sibling
+        while taken is not None and taken.type == "comment":
+            taken = taken.next_named_sibling
         if taken is not None:
             row = name.start_point.row + source.count(b"\n", name.start_byte, start)
             at = places.at(row, start - source.rfind(b"\n", 0, start) - 1)

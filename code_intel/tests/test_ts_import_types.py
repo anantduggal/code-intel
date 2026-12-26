@@ -72,6 +72,14 @@ def test_a_type_of_another_module_has_the_links_of_a_namespace_import(both: Know
     assert links or "interface f" in FORMS[number]
 
 
+def test_the_file_takes_the_type_whatever_stands_between_the_dot_and_its_name(both: KnowledgeGraph) -> None:
+    """As with ``import type { Shop } from './shop'``, which is a link of the file."""
+    takes = {
+        e.source_id.partition(":")[0] for e in both.iter_edges() if e.source_id.endswith(":File") and e.target_id == "shop.ts:Shop:Class"
+    }
+    assert {f"loaded{n}.ts" for n, code in enumerate(FORMS) if "@Shop" in code or "@/*" in code} <= takes
+
+
 def test_the_graph_shows_what_the_file_says(both: KnowledgeGraph) -> None:
     """The tree has another name there. Nobody is to read it: not in the parameters, not in a field's type, not in a value that is set."""
     assert not [each for each in [*both.iter_nodes(), *both.iter_edges()] if "$0" in repr(each)]

@@ -16,6 +16,7 @@ from pipeline.languages.of_file import as_text_says, suffix
 from pipeline.ts_components import markup_lines
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_parser import parse_file
+from pipeline.ts_recover import lines_of_modules
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -129,6 +130,7 @@ def quiet_lines(path: str, source: bytes) -> set[int]:
         return set()
     parsed = parse_file(path, source)
     code = markup_lines(source, parsed.source) if parsed.code is not None else set[int]()
+    code.update(lines_of_modules(parsed.tree, parsed.source))
     stack: list[Any] = [parsed.tree.root_node]
     while stack:
         node = stack.pop()
