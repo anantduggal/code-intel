@@ -49,6 +49,7 @@ from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import python_tree, read_source, read_source_text
 from pipeline.test_paths import is_only_a_conftest, is_test_path, is_test_place
 from pipeline.ts_file_walker import is_ts
+from pipeline.ts_import_resolver import import_liveness
 from pipeline.ts_parser import IDLE_LINES
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
@@ -1977,6 +1978,9 @@ def detect_dead_code(
         for target in (node.metadata or {}).get("dead_code_refs") or ():
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
+    for user, target in import_liveness(graph, files, (mount for mount, _ in roots)):
+        callers_of[target].add(user)
+        caller_confidence[(user, target)] = 1.0
     # A macro call outside of any function has its file as the user, and the file is no test: what only its test modules use has a user of its own.
     tests_of_a_file = set[str]()
     for file in files:

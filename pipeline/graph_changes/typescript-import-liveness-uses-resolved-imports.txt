@@ -1,0 +1,1 @@
+TypeScript file imports no longer store liveness references by symbol ID. Dead-code analysis and caller lookup resolve those imports against the current graph, so a change of symbol kind cannot leave old references in an unchanged importer.

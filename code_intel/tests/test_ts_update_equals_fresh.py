@@ -705,6 +705,35 @@ def test_the_graph_holds_every_module_that_the_tracer_follows(tmp_path: Path, mo
     assert set(followed) <= imports, sorted(set(followed) - imports)
 
 
+@pytest.mark.parametrize(
+    ("default", "readers"),
+    [
+        (
+            "export default function View(props: any) { return %s }\n",
+            {"src/load.ts": 'export async function load() { const all = await import("./view"); return all.other() }\n'},
+        ),
+        (
+            "const View = (props: any) => { return %s }\nexport default View\n",
+            {"src/load.ts": 'import * as all from "./view"\nexport const load = () => all.other()\n'},
+        ),
+        (
+            "function View(props: any) { return %s }\nexport { View as default }\n",
+            {
+                "src/pass.ts": 'export { default } from "./view"\n',
+                "src/load.ts": 'export const load = () => import("./pass")\n',
+            },
+        ),
+    ],
+    ids=["dynamic-function", "namespace-arrow", "re-export"],
+)
+def test_a_default_import_keeps_the_current_definition_alive(tmp_path: Path, default: str, readers: dict[str, str]) -> None:
+    view = default + "\nexport function other() { return 1 }\n"
+    files = {"src/view.tsx": view % "null", **readers}
+    steps = [lambda web: web.write("src/view.tsx", view % "<b />"), lambda web: web.write("src/view.tsx", view % "undefined")]
+    for _log, updated, fresh in _kept_and_fresh(tmp_path, "its own", files, steps):
+        assert updated == fresh, sorted(set(updated) ^ set(fresh))
+
+
 def test_the_first_override_of_a_method_comes_and_goes_in_another_file(tmp_path: Path) -> None:
     """The method itself is marked for it, in a file that nobody edited and that the update does not read."""
     files = {

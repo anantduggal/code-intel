@@ -16,6 +16,8 @@ from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.skills.sites import OPEN_CLASSES, find_sites_of_each
+from code_intel.tests.differential import Repo
+from code_intel.tests.differential import build as build_graph
 
 HOLDS = {
     "go.mod": "module shop\n\ngo 1.21\n",
@@ -792,6 +794,48 @@ def left_open(root: Path, symbol: str) -> str:
 )
 def test_a_call_through_a_field_that_can_hold_it_is_left_to_read(holds: Path, symbol: str, line: str) -> None:
     assert line in left_open(holds, symbol)
+
+
+def test_a_field_call_through_a_whole_module_is_still_open_after_the_export_changes_kind(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "repo")
+    view = "export default function View() { return %s }\nexport { View }\n"
+    repo.write("web/view.tsx", view % "null")
+    repo.write("web/index.ts", 'export * from "./view"\n')
+    repo.write(
+        "web/box.ts",
+        'import * as views from "./index"\n'
+        "interface Box { View: () => unknown }\n"
+        "const box: Box = { ...views }\n"
+        "export function run(box: Box) { return box.View() }\n"
+        "run(box)\n",
+    )
+    for n in range(12):
+        repo.write(f"web/pad{n}.ts", f"export const pad{n} = {n}\n")
+    repo.commit("base")
+    db = repo.path / "graph.db"
+    build_graph(repo.path, db, incremental=False)
+    assert "return box.View()" in left_open(repo.path, "web/view.tsx:View:Function")
+    repo.write("web/view.tsx", view % "<b />")
+    log = build_graph(repo.path, db, incremental=True)
+    assert "Incremental:" in log and "falling back" not in log
+    assert "return box.View()" in left_open(repo.path, "web/view.tsx:View:Component")
+
+
+def test_a_node_program_without_an_extension_can_hand_on_the_whole_module(tmp_path: Path) -> None:
+    root = build(
+        tmp_path,
+        {
+            "package.json": '{"name": "shop"}',
+            "web/prices.ts": "export function price(n: number) { return n }\n",
+            "web/box.ts": (
+                "export interface Box { price: (n: number) => number }\nexport function run(box: Box) {\n  return box.price(1)\n}\n"
+            ),
+            "bin/late": (
+                "#!/usr/bin/env node\nconst prices = require('../web/prices')\nconst { run } = require('../web/box')\nrun({ ...prices })\n"
+            ),
+        },
+    )
+    assert "return box.price(1)" in left_open(root, "web/prices.ts:price:Function")
 
 
 def test_a_line_is_open_once_whatever_words_it_has(holds: Path) -> None:

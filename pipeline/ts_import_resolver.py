@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Mapping, Set
+from collections.abc import Iterable, Iterator, Mapping, Set
+from functools import cache
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
@@ -16,6 +17,7 @@ from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline.languages import http_clients, ts_kept
 from pipeline.symbol_table import SymbolTable
+from pipeline.ts_file_walker import is_ts
 from pipeline.ts_files import frontend_files
 from pipeline.ts_modules import GUESSED, ModuleResolver
 from pipeline.ts_shown import DEFAULT, EVERYBODY
@@ -59,10 +61,9 @@ def resolve_ts_imports(
     modules = LOADED[frontend_root.resolve()] = module_resolver(graph, frontend_root)
 
     before = graph.edge_count
-    exports = _Exports(graph, modules)
     for node in frontend_files(graph, changed_files):
         if node.metadata and "imports" in node.metadata:
-            _link_imports(graph, node, node.metadata["imports"], modules, exports)
+            _link_imports(graph, node, node.metadata["imports"], modules)
     logger.info("TS import resolver created %d edges", graph.edge_count - before)
 
     return graph
@@ -97,8 +98,8 @@ class _Import(_Lead):
 class _Exports:
     """What the files of a graph export."""
 
-    def __init__(self, graph: KnowledgeGraph, modules: ModuleResolver) -> None:
-        self._graph, self._modules = graph, modules
+    def __init__(self, graph: KnowledgeGraph, imports: Mapping[str, list[tuple[str, _Import]]]) -> None:
+        self._imports = imports
         self.default: dict[str, str] = {}
         self._of: dict[str, set[str]] = defaultdict(set)
         for node in graph.iter_nodes():
@@ -115,14 +116,37 @@ class _Exports:
         reached, todo = {file}, [file]
         while todo:
             path = todo.pop()
-            node = self._graph.get_node(f"{path}:{Path(path).name}:File")
-            for item in (node.metadata or {}).get("imports", ()) if node is not None else ():
-                if item.get("reexport") and not item.get("specifiers"):
-                    found = self._modules.resolve(item["source"], path.removeprefix("frontend/"), None)
-                    if found is not None and (passed := f"frontend/{found.path}") not in reached:
-                        reached.add(passed)
-                        todo.append(passed)
+            for target, item in self._imports.get(path, ()):
+                if item.get("reexport") and not item.get("specifiers") and target not in reached:
+                    reached.add(target)
+                    todo.append(target)
         return set().union(*(self._of.get(path, ()) for path in reached))
+
+
+def import_liveness(graph: KnowledgeGraph, files: Iterable[Node], mounts: Iterable[str] = ()) -> Iterator[tuple[str, str]]:
+    """The current symbol IDs kept alive by the already resolved imports of each TypeScript file."""
+    prefixes = tuple(mount for mount in mounts if mount)
+    importers = {node.file_path: node for node in files if (node.metadata or {}).get("imports") and is_ts(node)}
+    if not importers:
+        return
+    imports: dict[str, list[tuple[str, _Import]]] = {}
+    for path, node in importers.items():
+        mount = next((prefix for prefix in prefixes if path.startswith(prefix)), "")
+        records: list[_Import] = (node.metadata or {})["imports"]
+        imports[path] = [(mount + target, item) for item in records if (target := _leads_to(item))]
+    exports = _Exports(graph, imports)
+    take_whole = cache(exports.every)
+    for path, notes in imports.items():
+        owner = importers[path].id
+        for target, item in notes:
+            if (default := exports.default.get(target)) and _takes_the_default(item):
+                yield owner, default
+            if item.get("whole"):
+                yield from ((owner, symbol) for symbol in take_whole(target))
+            if not item.get("type_only"):
+                for spec in item.get("specifiers", ()):
+                    if not spec.get("type_only") and (symbol := _find_symbol_in_file(spec["name"], target, graph)) is not None:
+                        yield owner, symbol
 
 
 def _look_up(item: _Import, importing: str, modules: ModuleResolver) -> _Lead:
@@ -166,12 +190,10 @@ def _link_imports(
     node: Node,
     imports: list[_Import],
     modules: ModuleResolver,
-    exports: _Exports,
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
     seen: dict[str, Edge] = {}
-    used: set[str] = set()
     source = f"{node.file_path}:{Path(node.file_path).name}:File"
     looked_up: list[_Import] = []
     for before in imports:
@@ -200,10 +222,6 @@ def _link_imports(
             seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
             # What another import of the same file uses can still have come by a guess.
             seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
-        if target in exports.default and _takes_the_default(item):
-            used.add(exports.default[target])
-        if item.get("whole"):
-            used |= exports.every(target)
         for spec in item.get("specifiers", []):
             symbol = _find_symbol_in_file(spec["name"], target, graph)
             if symbol is None:
@@ -212,10 +230,7 @@ def _link_imports(
             kind = EdgeType.USES_TYPE if is_type else EdgeType.IMPORTS
             place = {"call_at": spec["at"]} if "at" in spec else {}
             graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata, **place}))
-            if not is_type:
-                used.add(symbol)
-    kept = {**{key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}, "imports": looked_up}
-    node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
+    node.metadata = {**(node.metadata or {}), "imports": looked_up}
 
 
 def _takes_the_default(item: _Import) -> bool:

@@ -547,7 +547,7 @@ class TestEdgeCreation:
 
     def test_value_import_is_an_import_not_a_call(self, tmp_path: Path) -> None:
         """import { Foo } from '../components/Foo' links the file to Foo as an import; only a call site makes a call."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
+        from pipeline.ts_import_resolver import import_liveness, resolve_ts_imports
 
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
@@ -557,7 +557,9 @@ class TestEdgeCreation:
         assert foo and foo[0].confidence == 0.95
         assert not graph.get_edges(edge_type=EdgeType.CALLS)
         importer = graph.get_node(foo[0].source_id)
-        assert importer is not None and importer.metadata is not None and foo[0].target_id in importer.metadata["dead_code_refs"]  # imported, so not dead
+        assert importer is not None and importer.metadata is not None
+        assert (importer.id, foo[0].target_id) in set(import_liveness(graph, [importer], ["frontend/"]))
+        assert "dead_code_refs" not in importer.metadata
 
     def test_type_import_creates_uses_type_edge(self, tmp_path: Path) -> None:
         """import type { FooType } from '../types' creates USES_TYPE edge (not CALLS)."""
@@ -766,7 +768,7 @@ class TestCLIIntegration:
 
 
 def test_a_file_forgets_what_its_import_no_longer_leads_to(tmp_path: Path) -> None:
-    from pipeline.ts_import_resolver import resolve_ts_imports
+    from pipeline.ts_import_resolver import import_liveness, resolve_ts_imports
 
     graph = KnowledgeGraph()
     shop = Node("frontend/shop.ts:shop.ts:File", "shop.ts", NodeKind.FILE, "frontend/shop.ts")
@@ -778,8 +780,9 @@ def test_a_file_forgets_what_its_import_no_longer_leads_to(tmp_path: Path) -> No
     ):
         graph.add_node(node)
     resolve_ts_imports(graph, SymbolTable(), tmp_path)
-    assert shop.metadata["dead_code_refs"] == ["frontend/pay.ts:pay:Function"]
+    assert list(import_liveness(graph, [shop], ["frontend/"])) == [(shop.id, "frontend/pay.ts:pay:Function")]
     shop.metadata["imports"][0]["source"] = "./other"
     resolve_ts_imports(graph, SymbolTable(), tmp_path)
     assert "dead_code_refs" not in shop.metadata and shop.metadata["repo"] == "fe"
     assert "leads_to" not in shop.metadata["imports"][0]
+    assert list(import_liveness(graph, [shop], ["frontend/"])) == []
