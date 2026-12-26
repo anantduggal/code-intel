@@ -19,7 +19,7 @@ from code_intel.review.checks import is_test_path, own_span, qual_of, span
 from code_intel.review.code_view import View, ranges
 from code_intel.review.context_sections import cochange
 from code_intel.review.contract_changes import contract_of
-from code_intel.review.ways import Place, breaking, following, needing, order, relying, settings
+from code_intel.review.ways import Place, breaking, following, handing, needing, order, relying, settings
 from code_intel.review.ways.links import (
     CONSTRUCTORS,
     DOES,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
 
 #: The files that know a way from a change to a place. Each gives its places by itself.
-WAYS = (breaking, relying, needing, following, settings, order)
+WAYS = (breaking, handing, relying, needing, following, settings, order)
 TOKENS = 20_000
 _FACTS = 8_000  # tokens for what is said of the things, however much room there is
 _HEADINGS = 700  # tokens for the headings and for the names of what has no room
