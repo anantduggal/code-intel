@@ -362,6 +362,35 @@ def test_one_of_several_classes_makes_an_object(tmp_path, kind, use, links):
     assert _calls(build_python_graph(tmp_path, {"app.py": MOCKS.format(kind, use)}), "user") == links
 
 
+CHECKED = """def checked(function=None, **options): ...
+
+
+class Top:
+    kind = 1
+
+    @checked
+    def __call__(self, value): ...
+    def go(self): ...
+
+
+def user():
+    class Inner(Top):
+        kind = 2
+
+    each = Inner()
+    each.go()
+    each(1)
+    return each.kind
+"""
+
+
+def test_an_object_of_a_class_inside_a_def_is_as_sure_as_any(tmp_path):
+    """IPython, Pydantic: ``Inner()`` makes an object, and does not run the ``__call__`` whose decorator may give something else."""
+    graph = build_python_graph(tmp_path, {"app.py": CHECKED})
+    assert _calls(graph, "user") == {("user.Inner", 1.0), ("Top.go", 0.8), ("Top.__call__", 0.8)}
+    assert [(e.target_id.split(":")[1], e.confidence) for e in graph.get_edges(edge_type=EdgeType.READS)] == [("user.Inner.kind", 1.0)]
+
+
 TABLES = {
     "a dict, handed on to who knows what": "def made(name, call):\n    env = {'call': call, 'cart': Cart}\n    exec(name, env)\n    found = env[name]\n    return found\n\n\nselect = made('a', make)\n\n\ndef user(): select(1)\n",
     "a dict": "def user(name):\n    env = {'cart': Cart, 'box': Box}\n    kind = env[name]\n    kind(1).total()\n",
