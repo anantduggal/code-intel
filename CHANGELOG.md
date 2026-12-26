@@ -2035,6 +2035,7 @@ list is under [Unreleased](#unreleased).
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Review reuses the Python syntax tree and Git history for changed functions in one file. History checks cover every requested range, including when a change removes more than 20 separate ranges.
 - **The explorer's tests need less than half of the processor for Chrome, and leave no copy of it on a Mac.** They started Chrome with two settings
   for the 3D map that is gone, and ended it from outside, after which Chrome leaves a copy of its whole app behind. Nothing changes in how
   code-intel behaves.
