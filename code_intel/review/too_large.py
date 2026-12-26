@@ -101,7 +101,8 @@ def read_of(change: str, tools: Mapping[str, str], most: int, ctx: Context | Non
 
     def turn(n: int) -> tuple[int, bool, int, int]:
         path = pieces[n].path
-        is_new_code = has_parser(path) and not is_test_path(path) and bool(in_the_change(pieces[n].text)[path])
+        added, _removed = changed_in(pieces[n].text)
+        is_new_code = bool(added) and has_parser(path) and not is_test_path(path)
         return -weights[n], is_nobodys(path, tools), 0 if is_new_code else of_file[path], n
 
     for n in sorted(range(len(pieces)), key=turn):

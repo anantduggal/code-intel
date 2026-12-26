@@ -119,9 +119,12 @@ def test_code_that_has_no_parser_here_goes_before_a_long_table_and_new_code_befo
     ruby = {f"lib/{name}.rb": "".join(f"{name}_{n} = {n}\n" for n in range(700)) for name in ("ship", "zone", "rate")}
     found, _ = read({"a.py": "x = 1\n"}, table | ruby)
     assert list(found.unread) == ["data/cities.csv"]
-    legacy = {f"legacy/m{k}.py": "".join(_functions(200)) for k in range(4)}
-    found, _ = read(legacy, dict.fromkeys(legacy, "") | {"src/new.py": "".join(_functions(30)).replace("def f", "def new_")}, graph=False)
-    assert found.lines > MOST_LINES and "src/new.py" not in found.unread and found.unread
+    code = {f"legacy/m{k}.py": "".join(_functions(200)) for k in range(4)}
+    noted = {path: "".join("# gone\n" * 6 + one for one in _functions(200)) for path in code}
+    # the files go; or they stay, with their code around what goes
+    for name, before, after in (("ship", code, dict.fromkeys(code, "")), ("zone", noted, code)):
+        found, _ = read(before, after | {f"src/{name}.py": "".join(_functions(140))}, graph=False)
+        assert found.lines > MOST_LINES and found.unread and f"src/{name}.py" not in found.unread and f"+++ b/src/{name}.py" in found.text
 
 
 def test_a_file_of_which_a_part_is_read_is_told_apart_from_one_that_nobody_reads(read):
