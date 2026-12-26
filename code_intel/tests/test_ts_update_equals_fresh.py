@@ -763,3 +763,33 @@ export function run(glob: string): number { new Umzug({ migrations: { glob } });
     )
     assert "Cascade: 1 additional files" in log, log
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
+
+
+def test_a_module_that_is_loaded_behind_a_comment(tmp_path: Path) -> None:
+    """``import(/* webpackChunkName: "till" */ "./shop")`` in a file between the changed one and the one that calls it."""
+    loads = {
+        "chunk": 'export const load = () => import(/* webpackChunkName: "till" */ "./shop")\n',
+        "lines": 'export const load = () =>\n  import(\n    // "./other"\n    /* a * b ** */ /* webpackPrefetch: true */\n    "./shop"\n  )\n',
+        "apart": 'export const load = () => import /* later */ ("./shop")\n',
+        "awaited": 'export const held = await import(/* later */ "./shop")\n',
+        "require": 'export const held = require(/* "./other" */ "./shop")\n',
+    }
+    shop = "export function open() { return 1 }\n\nfunction one() { return 1 }\n\nfunction two() { return 2 }\n\nexport default one\n"
+    files = {"src/shop.ts": shop}
+    for name, text in loads.items():
+        files[f"src/{name}.ts"] = text
+        held, how = ("held", "held") if "const held" in text else ("load", "(await load())")
+        use = f'import {{ {held} }} from "./{name}"\n\nexport async function {name}Far() {{\n  const all = {how}\n  return [all.open(), all.default()]\n}}\n'
+        files[f"src/{name}-far.ts"] = use
+    steps: list[tuple[Callable[[Repo], object], set[str]]] = [
+        (lambda web: web.write("src/shop.ts", shop.replace("open()", "close()")), {"one"}),
+        (lambda web: web.write("src/shop.ts", "// again\n" + shop), {"open", "one"}),
+        (lambda web: web.write("src/shop.ts", shop.replace("default one", "default two")), {"open", "two"}),  # both functions stay
+    ]
+    for (_, updated, fresh), (_, called) in zip(
+        _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps]), steps, strict=True
+    ):
+        assert updated == fresh, sorted(set(updated) ^ set(fresh))
+        for name in loads:
+            links = [row for row in fresh if f"{name}Far:" in row and "CALLS" in row]
+            assert {to for to in ("open", "one", "two") if any(f"shop.ts:{to}:" in row for row in links)} == called, (name, links)

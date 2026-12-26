@@ -32,6 +32,7 @@ from tree_sitter import Language, Node, Query, QueryCursor, Tree
 
 from pipeline.languages.ts_builtins import ARRAY_ADDS, WRITES_FIRST_ARGUMENT
 from pipeline.shown import came_or_went
+from pipeline.ts_recover import GAP
 from pipeline.ts_scopes import CLASSES, FUNCTIONS
 
 #: Stands for whoever imports the file, directly or through others.
@@ -44,7 +45,7 @@ _OWN = "."
 WRAPPERS = frozenset({"memo", "forwardRef"})  # of a component
 _COMMONJS = frozenset({"module", "exports"})
 _WORD = re.compile(r"[^\W\d][\w$]*|\$[\w$]*")
-_LOADS = re.compile(rb"\b(?:require|import)\s*\(\s*['\"`]([^'\"`]+)['\"`]")
+_LOADS = re.compile(rb"\b(?:require|import)" + GAP + rb"\(" + GAP + rb"['\"`]([^'\"`]+)['\"`]")  # ``import(/* the till's */ "./shop")``
 _CASTS = frozenset({"as_expression", "satisfies_expression", "type_assertion", "non_null_expression"})
 _NAMED = (
     FUNCTIONS | CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration", "function_signature", "internal_module"}
