@@ -2084,7 +2084,7 @@ def test_a_method_whose_class_still_gives_the_name_by_a_field_that_can_be_called
     repo.write("src/use.ts", "import { Shop } from './shop'\nexport const one = (shop: Shop) => shop.create(1)\n")
     repo.commit("start")
     repo.write("src/shop.ts", shop.replace("  create(n: number) { return n }\n", f"  define(n: number) {{ return n }}\n  {field}\n"))
-    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    findings = [f for f in review(repo.path).findings if f.rule in ("removed-still-referenced", "member-became-value")]
     assert [e.line for f in findings for e in f.evidence] == ([] if stays else [2])
 
 
@@ -2096,7 +2096,7 @@ def test_in_python_a_method_can_stay_as_another_name_of_a_method(git_repo, above
     repo.write("use.py", "from shop import Shop\n\n\ndef one(shop: Shop):\n    return shop.create()\n")
     repo.commit("start")
     repo.write("shop.py", shop.replace("def create(self)", f"{above}def define(self)").replace("    def all", "    create = define\n\n    def all"))
-    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    findings = [f for f in review(repo.path).findings if f.rule in ("removed-still-referenced", "member-became-value")]
     assert [e.line for f in findings for e in f.evidence] == ([] if stays else [5])
 
 
@@ -2118,7 +2118,7 @@ def test_in_python_a_name_that_staticmethod_gives_is_there(git_repo, before, val
     repo.write("use.py", "from hooks import Hooks\n\n\ndef one():\n    return Hooks.ready(1)\n")
     repo.commit("start")
     repo.write("hooks.py", hooks.replace(before, "def when_ready(server)") + f"    ready = {value}\n")
-    findings = [f for f in review(repo.path).findings if f.rule in ("removed-still-referenced", "public-api-break")]
+    findings = [f for f in review(repo.path).findings if f.rule in ("removed-still-referenced", "public-api-break", "member-became-value")]
     assert [e.line for f in findings for e in f.evidence] == ([] if stays else [5]) and bool(findings) != stays
 
 

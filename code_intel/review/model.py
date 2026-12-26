@@ -23,6 +23,7 @@ _SEV_RANK = {"error": 3, "warning": 2, "info": 1}
 RULES: dict[str, str] = {
     "broken-call": "a call site no longer matches the signature it calls",
     "removed-still-referenced": "a removed or renamed symbol is still referenced",
+    "member-became-value": "a field replaced a method or property that code still uses",
     "public-api-break": "a public symbol was removed or changed incompatibly",
     "override-drift": "an override and the method it overrides no longer agree",
     "untested-hub-change": "a widely used symbol changed and code-intel's test selection finds no test for it (a note)",

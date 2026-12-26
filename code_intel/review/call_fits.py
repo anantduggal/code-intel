@@ -298,7 +298,10 @@ def _call(leaf: Any) -> Given | None:
                 frozenset(i for i, n in enumerate(given) if _is_value(n)),
             )
         last = around.named_children[-1] if around.named_children else None
-        is_name = around.type in ("member_expression", "field_expression", "scoped_identifier", "scoped_type_identifier") and last == inner
+        is_name = (
+            around.type in ("attribute", "member_expression", "field_expression", "scoped_identifier", "scoped_type_identifier")
+            and last == inner
+        )
         if not is_name and around.type not in ("generic_function", "parenthesized_expression", "non_null_expression", "generic_type"):
             return None
         by_type = by_type or around.type == "scoped_identifier"
