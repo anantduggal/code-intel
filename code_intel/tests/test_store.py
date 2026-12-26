@@ -16,7 +16,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import SYMBOL_COLUMNS, GraphStore, UnreadableDatabase, among, kept_edges
+from code_intel.db import SYMBOL_COLUMNS, GraphStore, UnreadableDatabase, among
 from code_intel.freshness.revisions import RevisionStore, resolve_graph
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph
@@ -78,7 +78,7 @@ def test_it_holds_every_symbol_and_link(tmp_path: Path) -> None:
         )
         for n in graph.iter_nodes()
     }  # fmt: skip
-    kept = kept_edges(graph.iter_edges(), graph.node_ids()).values()
+    kept = graph.stored_links().values()
     assert links == Counter((e.source_id, e.target_id, e.type.value, e.confidence, json.dumps(e.metadata)) for e in kept)
     assert {type(flag) for row in symbols for flag in (row[12], row[13])} == {bool, type(None)}
 
