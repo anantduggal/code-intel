@@ -239,7 +239,7 @@ issues only.
      question. It is asked at once, while the graph is built. What it finds is in the review also when the graph cannot be built; the second step can leave a point out only by a line of the project that disproves it.
   2. **The code around it.** A second question has the change, what the graph knows of it, the code of the places nearest to it, and the points of the
      first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at
-     most eight rounds. The lines that it asks for by their numbers code-intel gives it whole, up to 200 of a place, also as they were before the change, and they count: when it has read what a review may cost, one more round gets answers, the lines whole and all else as far as there is room, and then it writes. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
+     most eight rounds. The lines that it asks for by their numbers code-intel gives it whole, up to 200 of a place and 1,000 characters of a line, also as they were before the change, and they count: when it has read what a review may cost, one more round gets answers, the lines whole and all else as far as there is room, and then it writes. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
      worse. Such an issue names the line that goes wrong and the way that leads there. An old problem that your change makes worse is one of this review;
      any other that it comes across is listed apart.
 

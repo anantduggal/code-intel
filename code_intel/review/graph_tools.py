@@ -200,17 +200,18 @@ def resolve(ix: Index, symbol: str, side: str = "head", apart: Collection[tuple[
     """The node id of the definition that *symbol* names, by the server's rules (:mod:`code_intel.review.names`), and what is to be said
     beside the answer; or None and what to say in its place, with the candidates when there are several. *side* names the graph in the reply
     (head or base). *apart*: the lines that are told already."""
-    from code_intel.review.code_of import no_symbol  # neither at the top: the relay loads this file and answers nothing itself
+    from code_intel.review.code_of import file_request, no_symbol  # not at the top: the relay loads this file and answers nothing itself
 
     found, said = ix.names.find(symbol.strip())
     if len(found) == 1:
         return found[0], said
     if found:
         return None, capped([where(ix, i) for i in found], f"`{symbol}` names {len(found)} symbols; ask again with one id:")
-    if files := ix.names.files(symbol.strip()):
+    path, _ = file_request(symbol) or (symbol.strip(), False)
+    if files := ix.names.files(path):
         return (
             None,
-            f"`{symbol}` is a file, and no function or class: ask for something in it. context shows what that is: {', '.join(files[:20])}",
+            f"`{path}` is a file, and no function or class: ask for something in it. context shows what that is: {', '.join(files[:20])}",
         )
     return None, said or no_symbol(ix, symbol, side, apart)
 
@@ -359,7 +360,7 @@ def _each(symbol: str | list[str], ask: Callable[[str, int], str], of: int) -> s
     if isinstance(symbol, str):
         return ask(symbol, of)
     now, later = _names(symbol)
-    more = [f"Not answered, for {MOST_AT_ONCE} fit in one call; ask again: {', '.join(later)}"] if later else []
+    more = [_not_answered(later)] if later else []
     return "\n\n".join([*(f"=== {name}\n{ask(name, len(now))}" for name in now), *more]) or "Give a name, or a list of names."
 
 
@@ -369,13 +370,14 @@ def _names(symbol: list[str]) -> tuple[list[str], list[str]]:
     return names[:MOST_AT_ONCE], names[MOST_AT_ONCE:]
 
 
+def _not_answered(later: list[str]) -> str:
+    return f"Not answered, for {MOST_AT_ONCE} fit in one call; ask again: {', '.join(later)}"
+
+
 def _within(text: str, tokens: int) -> str:
     if estimate_tokens(text) <= tokens:
         return text
-    chars = tokens * 4 - len(_CUT)
-    if chars < 0:
-        return ""
-    end = text.rfind("\n", 0, chars)
+    end = text.rfind("\n", 0, max(tokens * 4 - len(_CUT), 0))
     return f"{text[:end]}\n{_CUT}" if end > 0 else _CUT
 
 
@@ -463,7 +465,7 @@ def _with_places(
     if no_room:
         parts.append(_ReplyPart(f"{_WIDE_USED}\nNot shown: {', '.join(no_room)}.", False))
     if later:
-        parts.append(_ReplyPart(f"{len(later)} names left out. Ask for them in groups of up to {MOST_AT_ONCE}.", False))
+        parts.append(_ReplyPart(_not_answered(later), False))
     return parts, no_room, later
 
 
@@ -691,7 +693,7 @@ class GraphTools:
                 for n, part in enumerate(parts):
                     if part.wide:
                         text = _within(part.text, share // wide)
-                        if part.omitted and text in ("", _CUT):
+                        if part.omitted and text == _CUT:
                             body[n] = part.omitted
                             wide -= 1
                             continue

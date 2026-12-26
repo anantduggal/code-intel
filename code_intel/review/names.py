@@ -7,6 +7,7 @@ and that ``cart.py:total`` is the function and not a method beside it."""
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections import defaultdict
 from functools import cached_property
@@ -120,7 +121,9 @@ class Names:
         return there[0] if len(there := self.files(path)) == 1 else None
 
     def files(self, path: str) -> list[str]:
-        """The files that *path* names: the one that is called just so, or each that ends so. A bare word that something is defined by is none."""
+        """The files that *path* names, however it is written (``./shop/cart.py``): the one that is called just so, or each that ends so. A bare word that something
+        is defined by is none."""
+        path = posixpath.normpath(path)
         if path in self._files and ("/" in path or "." in path or not self.defined(path)):
             return [path]
         return sorted(f for f in self._files if f.endswith(f"/{path}")) if "/" in path or "." in path else []

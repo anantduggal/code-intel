@@ -619,6 +619,26 @@ def test_a_path_that_names_no_file_is_said_to_be_none_and_no_word_that_stands_so
     assert "shop/api.py" in code_of.context(ix, "shop/api.py") and "No symbol named `shop/nothing`" in code_of.context(ix, "shop/nothing")
 
 
+def test_a_place_in_a_file_that_is_there_is_never_said_to_be_in_none(change):
+    """Only a path without a line was looked up as a file: of a range, or of a line outside of each function, callers said that there is no such file."""
+    ix = change[1].context.hix
+    assert code_of.callers(ix, "shop/cart.py:2").startswith("shop/cart.py:total:Function")  # a line of a function asks for that function
+    for place in (
+        "shop/cart.py",
+        "shop/cart.py:1-4",
+        "cart.py:1-4",
+        "shop/cart.py:900",
+        "./shop/cart.py:1-4",
+        "shop//cart.py",
+        "shop/../shop/cart.py:900",
+    ):
+        path = place.partition(":")[0]
+        assert code_of.callers(ix, place).startswith(f"`{path}` is a file, and no function or class: ask for something in it."), place
+        assert "There is no file" not in code_of.context(ix, place), place
+    assert code_of.context(ix, "./shop/cart.py:1-2") == code_of.context(ix, "shop/cart.py:1-2")
+    assert code_of.callers(ix, "docs/api.py:12").startswith("There is no file `docs/api.py`")
+
+
 def _forwarded(tools: gt.GraphTools, draw: int, tool: str, symbol: str | list[str]) -> str:
     request = {"draw": draw, "tool": tool, "args": {"symbol": symbol}}
     out = io.BytesIO()
@@ -686,8 +706,8 @@ def test_exact_places_are_whole_until_the_last_round_even_with_no_wide_room(git_
     assert tools._given[draw] == 0
     many = _forwarded(tools, draw, "context", [f"range.py:{n}" for n in range(1, 251)])
     assert many.count("The lines at range.py:") == gt.MOST_AT_ONCE
-    assert "242 names left out. Ask for them in groups of up to 8." in many
-    assert "range.py:9" not in many
+    assert "=== range.py:9\n" not in many
+    assert "Not answered, for 8 fit in one call; ask again: range.py:9, range.py:10, " in many and "range.py:250" in many
     now[0] += gt.A_TURN
     assert _forwarded(tools, draw, "context", "range.py:206") == gt.NO_MORE
 
@@ -724,6 +744,24 @@ def test_lines_asked_for_by_their_numbers_count_and_none_is_refused_before_the_l
     assert _forwarded(tools, draw, "context", "range.py:1-2") == gt.NO_MORE
     questions = [call for call in tools.asked[draw] if call["tool"] != gt.FOUND]
     assert _late_questions(questions) == "its 4 rounds of questions were used up, with 1 question still open"
+
+
+def test_an_answer_that_has_no_room_says_so_and_is_never_empty(git_repo, monkeypatch):
+    """The one before it was cut a few characters below the end of the room. An empty answer reads as if nothing had been found."""
+    repo = git_repo("little-room")
+    repo.write("shop.py", "def total():\n    return 1\n\n\ndef pay():\n    return total()\n")
+    repo.commit("a shop")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    report, replies = review(repo.path, "HEAD~1..HEAD"), {}
+    for width in range(20, 100, 4):
+        long = ("x" * (width - 1) + "\n") * 4_000
+        monkeypatch.setattr(gt, "answer", lambda *_args, long=long, **_options: long)
+        tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=8, tokens=3_000, question=1_000))
+        draw = tools.next_draw()
+        assert gt._CUT in _forwarded(tools, draw, "callers", "total")
+        replies[width] = _forwarded(tools, draw, "callers", "pay")
+    assert {width: reply for width, reply in replies.items() if not reply.startswith((gt._CUT, gt._WIDE_USED))} == {}
 
 
 def test_names_beside_lines_asked_for_by_number_share_the_room_of_one_call(git_repo):
