@@ -506,6 +506,8 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review test no longer fails by chance on a slow machine.** The test of a review that waits for a program at work gave that program a fixed
+  time between its steps. It says one step at each look at the test's clock now. Nothing changes in how code-intel behaves.
 - **A TypeScript type that is written with its module, `import("./shop").Shop`, is that type.** `callers` and `impact` name the calls on a value of it, as after
   `import type { Shop } from "./shop"`. Behind `import("./shop").Shop[]`, `import("./shop").Page<Shop>` or `keyof import("./shop").Shop` the whole declaration
   was missing. Existing graphs are rebuilt once.
