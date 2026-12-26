@@ -19,7 +19,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from code_intel.constants import IS_A_NAME, NodeKind
+from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.models import Node, is_listed, is_nested_def, is_unnamed
@@ -53,13 +53,12 @@ _PIN_PRIORITY: dict[str, int] = {
 GROUP_KINDS = frozenset({NodeKind.COMMUNITY.value, NodeKind.PROCESS.value})
 
 
-def pin_priority(node_id: str, kind: str, only_a_name: bool = False) -> float:
+def pin_priority(node_id: str, kind: str) -> float:
     """``_PIN_PRIORITY``, with a nested def (``outer.inner``) after methods: its bare name is in scope only inside its
-    owner, so ``query`` should name ``Adapter.query`` before a tool function nested in ``register_tools``. A constant that is
-    *only_a_name* comes after the others."""
+    owner, so ``query`` should name ``Adapter.query`` before a tool function nested in ``register_tools``."""
     if is_nested_def(node_id, kind):
         return _PIN_PRIORITY[NodeKind.METHOD.value] + 0.5
-    return _PIN_PRIORITY.get(kind, 9) + 0.5 * only_a_name
+    return _PIN_PRIORITY.get(kind, 9)
 
 _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
 
@@ -83,7 +82,6 @@ class SymbolEntry:
     end_line: int | None
     repo: str
     is_test: bool
-    only_a_name: bool = False  # a constant that is a name for what it holds: ``const Bar = lazy(() => import("./bar"))``
 
 
 def _symbol_key(node: Node) -> str:
@@ -137,7 +135,6 @@ class SymbolIndex:
                 SymbolEntry(
                     id=n.id, name=n.name, key=_symbol_key(n), kind=n.kind.value, file_path=n.file_path,
                     start_line=n.start_line, end_line=n.end_line, repo=_repo_of(n), is_test=bool(is_test),
-                    only_a_name=IS_A_NAME in (n.metadata or {}),
                 )
             )
         return cls(entries)
@@ -185,7 +182,7 @@ class SymbolIndex:
         def rank(node_id: str) -> tuple:
             e = self.entries[node_id]
             case_exact = q in (e.name, e.key)
-            return (not case_exact, e.is_test, pin_priority(e.id, e.kind, e.only_a_name), len(e.file_path), e.id)
+            return (not case_exact, e.is_test, pin_priority(e.id, e.kind), len(e.file_path), e.id)
 
         return sorted(ids, key=rank)
 

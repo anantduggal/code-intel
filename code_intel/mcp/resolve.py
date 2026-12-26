@@ -9,7 +9,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import ASIDE_KINDS, EMBEDDED, VARIANTS, NodeKind
+from code_intel.constants import ASIDE_KINDS, EMBEDDED, IS_A_NAME, VARIANTS, NodeKind
 from code_intel.db import GIVES_NAMES_OUT, among
 from code_intel.mcp.given_out import Given, Way, names_given_out, standing_for
 from code_intel.mcp.serving import METADATA, QUALIFIED_NAME, ServingGraph
@@ -94,6 +94,7 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
         return Resolution(q)
     groups = _groups(q, symbols)
     ids = with_versions(q, _named(q, adapter, symbols) or in_file(q, adapter, symbols) or by_path(q, adapter), adapter)
+    ids = without_names(q, ids, adapter)
     if not ids:
         fields, whence = fields_meant(q, adapter) if not groups else ([], "")
         if len(fields) == 1:
@@ -124,6 +125,16 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
     left_out = ["File", *(kind.value for kind in ASIDE_KINDS)]
     rows = adapter.query(f"SELECT id FROM CodeNode WHERE name = :q AND kind NOT {among('left_out')} ORDER BY id", {"q": q, "left_out": left_out})
     return [r[0] for r in rows]
+
+
+def without_names(q: str, ids: list[str], adapter: Any) -> list[str]:
+    """Without the constants that are only a name (``IS_A_NAME``) where anything else is called ``q``, a field included: who asks for ``Bar`` means
+    that one, and not the ``const Bar = lazy(() => import("./bar"))`` of another file."""
+    constants = {i: node[METADATA] for i in ids if i.endswith(f":{NodeKind.CONSTANT}") and (node := adapter.find_node(i)) is not None}
+    names = {i for i, metadata in constants.items() if IS_A_NAME in json.loads(metadata or "{}")}
+    if not names:
+        return ids
+    return [i for i in ids if i not in names] or ([] if fields_meant(q, adapter)[0] else ids)
 
 
 def with_versions(q: str, ids: list[str], adapter: Any) -> list[str]:
@@ -408,7 +419,7 @@ def _clear_best(q: str, ids: list[str], symbols: SymbolIndex) -> bool:
 
     def rank(node_id: str) -> tuple:
         e = symbols.entries[node_id]
-        return (q not in (e.name, e.key), e.is_test, pin_priority(e.id, e.kind, e.only_a_name))
+        return (q not in (e.name, e.key), e.is_test, pin_priority(e.id, e.kind))
 
     best = rank(ids[0])
     return best < rank(ids[1]) and best[:2] == (False, False)

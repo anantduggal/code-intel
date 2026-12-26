@@ -12,7 +12,7 @@ from collections import defaultdict
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
-from code_intel.constants import ASIDE_KINDS, DEFINITION_KINDS, GIVES_OUT, SCOPE_KINDS, VARIANTS, NodeKind
+from code_intel.constants import ASIDE_KINDS, DEFINITION_KINDS, GIVES_OUT, IS_A_NAME, SCOPE_KINDS, VARIANTS, NodeKind
 from code_intel.mcp.given_out import Given, names_given_out
 from code_intel.mcp.resolve import _defined, elsewhere, resolve_symbol, without_number
 from code_intel.mcp.serving import METADATA, QUALIFIED_NAME, ServingGraph
@@ -43,7 +43,8 @@ class _Held(ServingGraph):
             return None
         row: list[Any] = [node.id, node.name, *[None] * (METADATA - 1)]
         row[QUALIFIED_NAME] = node.qualified_name
-        row[METADATA] = json.dumps(node.metadata) if node.metadata and VARIANTS in node.metadata else None  # all that is asked of it
+        # These two are all that is asked of it.
+        row[METADATA] = json.dumps(node.metadata) if node.metadata and node.metadata.keys() & {VARIANTS, IS_A_NAME} else None
         return row
 
     @cached_property

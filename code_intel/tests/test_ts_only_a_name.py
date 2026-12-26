@@ -267,21 +267,24 @@ def _callers(tmp_path: Path, asked: str, files: dict[str, str]) -> str:
     return said.output
 
 
-def test_a_plain_name_leads_to_what_the_constant_is_a_name_for(tmp_path: Path) -> None:
-    """``Bar`` is a constant in both files. Whoever asks for it means the one that is made there, not the one that loads it."""
-    files = {
-        "src/shop/bar.tsx": "import { connect } from 'react-redux'\n\nfunction Inner() { return <b /> }\nexport const Bar = connect()(Inner)\n",
-        "a.tsx": f"{_LAZY}const Bar = lazy(() => import('./src/shop/bar').then((m) => ({{ default: m.Bar }})))\nexport const head = () => <Bar />\n",
-    }
-    graph = build_graph(tmp_path, files)
+@pytest.mark.parametrize(
+    ("path", "made", "kind"),
+    [
+        ("src/shop/bar.tsx", "function Inner() { return <b /> }\nexport const Bar = connect()(Inner)\n", "Constant"),
+        ("src/shop/bar.test.tsx", "function Bar() { return <b /> }\ntest('a', () => { Bar() })\n", "Component"),
+    ],
+    ids=["a constant", "one of a test"],
+)
+def test_a_plain_name_leads_to_what_is_not_only_a_name(tmp_path: Path, path: str, made: str, kind: str) -> None:
+    """Whoever asks for ``Bar`` means the one that is made, wherever that stands, and not a constant that loads something of the name."""
+    late = f"{_LAZY}const Bar = lazy(() => import('./far'))\nexport const head = () => <Bar />\n"
+    graph = build_graph(tmp_path, {path: f"import {{ connect }} from 'react-redux'\n\n{made}", "a.tsx": late})
     with GraphStore(tmp_path / "out" / "graph.db") as adapter:
         adapter.init_db(read_only=True)
-        found = (
-            by_graph(adapter, "Bar").node_id,
-            by_kind(adapter, "Bar").candidates[0].id,
-            resolve_symbol("Bar", adapter, SymbolIndex.from_graph(graph)).node_id,
-        )
-    assert found == ("src/shop/bar.tsx:Bar:Constant",) * 3
+        by_tool = resolve_symbol("Bar", ServingGraph(adapter), SymbolIndex.from_graph(graph)).node_id
+        found = by_graph(adapter, "Bar").node_id, by_kind(adapter, "Bar").candidates[0].id, by_tool
+        assert found == (f"{path}:Bar:{kind}",) * 3
+        assert by_graph(adapter, "a.tsx:Bar").node_id == "a.tsx:Bar:Constant"
 
 
 def test_a_changed_field_names_who_calls_the_constant_that_holds_it(tmp_path: Path) -> None:

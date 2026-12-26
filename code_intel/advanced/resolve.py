@@ -139,25 +139,25 @@ def matching_nodes(adapter: GraphStore, source: str, params: dict[str, Any], ali
     return [_row_to_info(r) for r in adapter.query(f"SELECT {columns} {source}", params)]
 
 
-def _rank(info: NodeInfo, only_a_name: bool = False) -> tuple[Any, ...]:
-    """*only_a_name*: a constant that is a name for what it holds, ``const Bar = lazy(..)``, comes after every other kind."""
-    kind = len(_KIND_RANK) if only_a_name else _KIND_RANK.get(info.kind, len(_KIND_RANK))
+def _rank(info: NodeInfo) -> tuple[Any, ...]:
+    kind = _KIND_RANK.get(info.kind, len(_KIND_RANK))
     if is_nested_def(info.id, info.kind):  # after methods and after its own kind at module level (Class ranks 2)
         kind = max(kind, _KIND_RANK[NodeKind.METHOD.value]) + 0.5
     return (info.is_test, kind, len(info.file_path), info.file_path, info.start_line or 0)
 
 
 def _ranked(query: str, rows: list[tuple[Any, ...]], how: str) -> Resolution:
-    names = {r[0] for r in rows if len(r) > len(_FIELDS) and r[-1]}  # `_match` says so of each
-    infos = sorted({r[0]: _row_to_info(r) for r in rows}.values(), key=lambda info: _rank(info, info.id in names))
+    infos = sorted({r[0]: _row_to_info(r) for r in rows}.values(), key=_rank)
     return Resolution(query=query, candidates=infos[:MAX_CANDIDATES], total=len(infos), how=how)
 
 
 def _match(adapter: GraphStore, where: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
-    return adapter.query(
-        f"SELECT {_NODE_COLUMNS}, {ONLY_A_NAME} FROM CodeNode a WHERE ({where}) AND kind {among('kinds')}",
+    """The constants that are only a name for what they hold, ``const Bar = lazy(..)``, count where nothing else matches."""
+    rows = adapter.query(
+        f"SELECT {ONLY_A_NAME}, {_NODE_COLUMNS} FROM CodeNode a WHERE ({where}) AND kind {among('kinds')}",
         {**params, "kinds": list(SYMBOL_KINDS)},
     )
+    return [row for is_a_name, *row in rows if not is_a_name] or [row for _, *row in rows]
 
 
 def resolve(adapter: GraphStore, query: str) -> Resolution:
