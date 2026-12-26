@@ -82,7 +82,7 @@ class EdgeInfo:
     confidence: float
     called_at: list[Place] | None = field(hash=False)  # the places of its calls, in the file of the one who calls
     through: str | None = None  # the interface method called, when the link enters that one
-    from_a_name: bool = False  # from a constant that is only a name (``IS_A_NAME``): who uses that is linked to the other end, too
+    from_a_name: bool = False  # from a constant that is only a name (``IS_A_NAME``)
 
     @property
     def call_line(self) -> int | None:

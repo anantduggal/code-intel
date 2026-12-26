@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from code_intel.advanced.tests_for import dependents
 from code_intel.advanced.trace import _expand
 from code_intel.cli import cli
 from code_intel.db import GraphStore
@@ -79,6 +80,29 @@ def test_who_uses_a_name_is_told_once_and_as_near_as_without_it(tmp_path: Path) 
         report = build_report(adapter, str(repo), "HEAD~1", depth=3)
     told = [(row["name"], row["depth"]) for rows in report["tiers"].values() for row in rows if row["kind"] != "File"]
     assert sorted(told) == [("plugin", 1), ("use1", 1), ("use2", 2), ("use3", 3)]
+
+
+@pytest.mark.parametrize(
+    ("bar", "page"),
+    [("export function Bar() { return 1 }\n", 1), ("function Inner() { return 1 }\nconst Bar = wrap(Inner)\n\nexport { Bar }\n", 2)],
+    ids=["a function", "a name itself"],
+)
+def test_who_is_linked_to_the_name_alone_is_found_by_way_of_it(tmp_path: Path, bar: str, page: int) -> None:
+    """A file that only gives the constant on, and who uses a name of a name: ``impact`` has them, and so has the choice of the tests."""
+    files = {
+        "src/bar.ts": f"import {{ wrap }} from 'pkg'\n\n{bar}",
+        "src/head.ts": "import * as all from './bar'\n\nconst Head = all.Bar\n\nexport { Head }\n",
+        "src/index.ts": "export { Head } from './head'\n",
+        "src/page.ts": "import { Head } from './index'\n\nexport function page() { return Head() }\n",
+    }
+    build_graph(tmp_path, files)
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        ((start,),) = adapter.query("SELECT id FROM CodeNode WHERE name = 'Bar'")
+        for store in (adapter, ServingGraph(adapter)):
+            told = {row["name"]: row["depth"] for rows in _batch_bfs(store, start).values() for row in rows}
+            assert told == {"Head": 1, "page": page, "index.ts": 2}
+        assert dependents(adapter, {start}, 3)["src/page.ts:page:Function"][0] == page
 
 
 def test_a_constant_that_is_given_out_where_it_is_made_keeps_its_users(tmp_path: Path) -> None:

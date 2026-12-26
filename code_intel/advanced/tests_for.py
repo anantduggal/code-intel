@@ -704,6 +704,7 @@ def _walk(
     ``origins`` holds the target of each seed, and gets that of each state reached: where its first path starts."""
     best: _Best = {(s, False): (0, 1.0, "") for s in seeds}
     kinds: dict[str, str] = {}
+    only_names: set[str] = set()
     hops = _Hops(view, mentions, kinds)
     frontier: set[_State] = set(best)
     for depth in range(1, max_depth + 1):
@@ -719,7 +720,8 @@ def _walk(
                     start[g, flag] = max(start[st] for st in states)
                     if origins is not None:
                         came[g, flag] = min(came[st] for st in states)
-        reached = _relax(edges, start, best, kinds, depth)
+        reached = _relax([e for e in edges if e[1] not in only_names or (e[0], False) not in known], start, best, kinds, depth)
+        only_names |= {src for src, _, info in edges if info.from_a_name}
         if origins is not None:
             _note_origins(edges, came, known, origins)
         frontier = _next_frontier(reached, best)
@@ -780,8 +782,8 @@ def _relax(
                 continue  # one INSTANCE hop per path
             state = (src, flag or info.type == INSTANCE)
             conf = start[(dst, flag)] * info.confidence * DEPENDENT_EDGE_WEIGHTS.get(info.type, 1.0)
-            if _offer(best, state, (depth, conf, info.type)) and kinds.get(src) != "File" and not info.from_a_name:
-                reached.add(state)  # nothing depends on a file's code through the file, nor by way of a name
+            if _offer(best, state, (depth, conf, info.type)) and kinds.get(src) != "File":
+                reached.add(state)  # nothing depends on a file's code through the file
     return reached
 
 

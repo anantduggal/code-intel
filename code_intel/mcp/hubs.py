@@ -15,7 +15,7 @@ _FILE = "hot_graph.json"
 # 2: only a direct use is in the first tier (the tiers are stored); 3: a constructor is known by its edge; 4: a function given
 # as a value counts; 5: of equally sure edges a call is named before a type use; 6: the walk goes to the end; 7: a call through
 # an interface counts for each method that it may run; 8: a direct use names what its links go to; 9: a class is no step to its constructor;
-# 10: a direct use is in USE IT DIRECTLY; 11: a constant that is only a name ends the walk
+# 10: a direct use is in USE IT DIRECTLY; 11: nobody gets nearer or surer by way of a constant that is only a name
 _VERSION = 11
 _LIMIT = 8
 _MAX_ROWS = 8192

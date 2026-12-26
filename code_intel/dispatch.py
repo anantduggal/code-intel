@@ -111,7 +111,7 @@ def only_possible(row: Mapping[str, Any]) -> bool:
 
 class Dependent(TypedDict):
     """One link into a symbol: who depends on it. ``through``: the interface's method that the link goes to, when the symbol is
-    only what that one may run. ``only_a_name``: it is a constant that ends a walk (``IS_A_NAME``)."""
+    only what that one may run. ``only_a_name``: it is a constant that is only a name (``IS_A_NAME``)."""
 
     id: str
     name: str

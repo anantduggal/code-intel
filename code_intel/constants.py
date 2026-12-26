@@ -70,7 +70,7 @@ TYPING_ONLY = "typing_only"
 CONSTRUCTOR_INIT = "constructor_init"
 
 #: In the metadata of a constant of TypeScript that is only a name for what it holds, ``const plugin = wrap(connect)`` with ``export default plugin``:
-#: who uses it is linked to it and to what its value is made with, each as surely as that is so. So nobody is found by way of the name: it ends a walk.
+#: who uses it is linked to it and to what it holds, each as surely as that is so. So nobody gets nearer to that, or surer, by way of the name.
 IS_A_NAME = "is_a_name"
 
 #: In a File node's metadata, package -> calls: packages the file gives an address that are not known as HTTP clients

@@ -881,7 +881,7 @@ def batch_bfs_each(
             known.read(sorted(built), fits_of(adapter), partial(_links_into, adapter))
             users += known.into(built, once=True)
         of_files += (c for c in users if c["kind"] == "File")
-        level = {c["id"] for c in users if not _is_an_end(c) and c["id"] not in known}
+        level = {c["id"] for c in users if c["kind"] != "File" and c["id"] not in known}
         if not level:
             break
     last = no_use(of_files) if no_use is not None and of_files else {}
@@ -891,12 +891,6 @@ def batch_bfs_each(
         return _traverse(own, max_depth, partial(known.into, once=True), unsure, last=last)
 
     return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
-
-
-def _is_an_end(user: Dependent) -> bool:
-    """Whether nobody is found by way of this one: a file, an importer or the code outside of its functions; and a constant that is only a name,
-    for who uses it is linked to what it holds."""
-    return user["kind"] == "File" or user["only_a_name"]
 
 
 def _interface_of(symbol_id: str) -> str:
@@ -920,17 +914,20 @@ def _traverse(
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
     needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest.
     ``last``: links of files that say nothing of what the code of the file does. Where no other link leads to the file, it has a row of those that
-    are True, which is ``apart``."""
+    are True, which is ``apart``. Who is found already gets no nearer and no surer by way of a constant that is only a name (``IS_A_NAME``)."""
     uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
     found: dict[str, dict[str, Any]] = {}
     confidence: dict[str, float] = dict.fromkeys(seeds, 1.0)
     waiting: dict[int, list[Dependent]] = {}  # depth -> the links in ``last``
+    only_names: set[str] = set()
 
     def step(callers: Iterable[Dependent], depth: int, last: Mapping[Link, bool] = last or {}) -> set[str]:
         """Takes these links in, and gives who is to be asked next."""
         surest: dict[str, tuple[float, Dependent]] = {}  # caller -> its surest path of this step, and the last edge of it
         for caller in sorted(callers, key=_edge_order):
+            if caller["target_id"] in only_names and caller["id"] in confidence:
+                continue
             if (apart := last.get(link_of(caller))) is not None:
                 if apart:
                     waiting.setdefault(depth, []).append(caller)
@@ -953,8 +950,10 @@ def _traverse(
                 found[caller_id]["path_confidence"] = sure
             else:
                 found[caller_id] = _affected_symbol(caller, depth, sure)
-            if not _is_an_end(caller):
+            if caller["kind"] != "File":  # an importer or module-scope caller: nothing depends on a file's code
                 level.add(caller_id)
+                if caller["only_a_name"]:
+                    only_names.add(caller_id)
         return level
 
     level = set(seeds)
