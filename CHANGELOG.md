@@ -506,6 +506,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact`, `pr` and `review` name the Python code that still uses a constant or a variable you take away.** Rename `LIMIT` in `shop/rates.py`, and
+  `from shop.rates import LIMIT` in another file fails when it is loaded. For a function that was said; for a value the answer was only "code outside
+  every function and class changed; what reads it is not followed". Now each place is named, also where the package or a star import gives the name on.
 - **`diff-impact`, `pr` and `review` name the Go code that still uses a constant or a variable you take away.** Rename `Limit` in `money/money.go`, and
   `money.Limit` in another file compiles no more. For a function that was said; for a value the answer was only "code outside every function and
   class changed; what reads it is not followed". Now each line is named, with the systems that lose it where others keep it. In a review each name
