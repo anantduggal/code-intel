@@ -14,6 +14,9 @@ from code_intel.db import GraphStore
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import batch_bfs_each, who_reaches
+from code_intel.review.checks import Index
+from code_intel.review.facts import test_facts as review_test_facts
+from code_intel.review.sources import WORKTREE, Snapshot
 from code_intel.tests.differential import INITIAL_FILES, Repo, run_replay
 from code_intel.tests.graph_fixture import build_graph
 
@@ -107,6 +110,79 @@ def _ask(root: Path, command: str, symbol: str) -> dict:
 
 def _affected(root: Path, symbol: str) -> dict:
     return {row["id"]: row for rows in _ask(root, "impact", symbol)["tiers"].values() for row in rows}
+
+
+@pytest.fixture(scope="module")
+def callable_field_tests(tmp_path_factory):
+    root = tmp_path_factory.mktemp("callable-field-tests")
+    files = {
+        "readers.py": """
+def from_rfc(text): return 'rfc:' + text
+def tidy(text): return text.strip()
+def base_clean(text): return text
+def child_clean(text): return text.lstrip()
+
+class DateTime:
+    readers = {'rfc': from_rfc}
+
+    def load(self, text, style):
+        return self.readers[style](text)
+
+class Text:
+    clean = staticmethod(tidy)
+
+    def load(self, text):
+        return self.clean(text)
+
+class Base:
+    clean = staticmethod(base_clean)
+
+    def load(self, text):
+        return self.clean(text)
+
+class Child(Base):
+    clean = staticmethod(child_clean)
+
+def read_inherited(reader: Base, text):
+    return reader.load(text)
+""",
+        "tests/test_reading.py": """
+from readers import Base, Child, DateTime, Text, read_inherited
+
+def test_a_mail_date_is_read():
+    assert DateTime().load('x', 'rfc') == 'rfc:x'
+
+def test_a_text_is_cleaned():
+    assert Text().load(' x ') == 'x'
+
+def test_a_child_uses_its_cleaner():
+    assert read_inherited(Child(), ' x') == 'x'
+
+def test_the_base_keeps_whitespace():
+    assert read_inherited(Base(), ' x') == ' x'
+""",
+    }
+    graph = build_graph(root, files)
+    return root, Index.of(Snapshot(WORKTREE, WORKTREE, root / "repo", graph, list(files)))
+
+
+@pytest.mark.parametrize(
+    ("name", "test", "may"),
+    [
+        ("from_rfc", "test_a_mail_date_is_read", False),
+        ("tidy", "test_a_text_is_cleaned", False),
+        ("child_clean", "test_a_child_uses_its_cleaner", True),
+    ],
+)
+def test_callable_fields_reach_the_tests_that_run_them(callable_field_tests, name, test, may):
+    root, index = callable_field_tests
+    target = f"readers.py:{name}:Function"
+    runner_id = f"tests/test_reading.py::{test}"
+    selected = _ask(root, "tests-for", target)["tests"]
+    assert [(hit["run_id"], hit["may"]) for hit in selected] == [(runner_id, may)]
+    [fact] = review_test_facts(index, target)
+    assert fact.id == f"test:{runner_id}"
+    assert ("may reach it" in fact.fact) is may
 
 
 def test_a_property_reaches_the_reader_and_the_constructor_that_sets_it(built):

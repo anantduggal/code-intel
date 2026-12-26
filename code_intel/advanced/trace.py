@@ -34,7 +34,7 @@ from code_intel.advanced.resolve import (
 )
 from code_intel.constants import ASIDE_EDGES, MAY_RUN
 from code_intel.db import LINKS, GraphStore, among
-from code_intel.dispatch import StoredFits, groups_through, may_run
+from code_intel.dispatch import StoredFits, groups_through, inherited_field_read, may_run, possible_field_route
 from code_intel.graph import Place, joined_places, places_at, sure_places
 from code_intel.mcp.formatting import format_places, qualified_name_of
 from code_intel.mcp.tools.impact import NESTED_KINDS, dependent_weight, no_surer
@@ -82,6 +82,8 @@ class EdgeInfo:
     confidence: float
     called_at: list[Place] | None = field(hash=False)  # the places of its calls, in the file of the one who calls
     through: str | None = None  # the interface method called, when the link enters that one
+    possible_field_route: bool = False
+    inherited_field_read: bool = False
 
     @property
     def call_line(self) -> int | None:
@@ -183,7 +185,12 @@ def _expand(
     for src, dst, etype, conf, meta, far_kind in rows:
         kinds[dst if forward else src] = far_kind or ""
         via = _call_via(etype, meta)
-        out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), places_at(conf, meta))))
+        info = EdgeInfo(
+            via, 1.0 if conf is None else float(conf), places_at(conf, meta),
+            possible_field_route=possible_field_route(etype, src, conf, meta),
+            inherited_field_read=inherited_field_read(etype, meta),
+        )
+        out.append((src, dst, info))
 
     # A method reaches the same-named methods of its class's direct subclasses (dynamic dispatch).
     if "CALLS" in edge_types:

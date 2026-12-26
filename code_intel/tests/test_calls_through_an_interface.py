@@ -330,7 +330,7 @@ def test_impact_makes_no_row_for_each_caller_of_each_method(generated, generated
 
 def test_searches_make_no_step_for_each_caller_of_each_method(generated, generated_db, monkeypatch):
     steps = []
-    monkeypatch.setattr(trace_module, "EdgeInfo", lambda *a, make=trace_module.EdgeInfo: steps.append(a) or make(*a))
+    monkeypatch.setattr(trace_module, "EdgeInfo", lambda *a, make=trace_module.EdgeInfo, **kwargs: steps.append(a) or make(*a, **kwargs))
     for view in (StoreView(generated_db), MemoryView(generated)):
         assert set(dependents(view, {_fits(0)}, 3)) == {_fits(i) for i in range(1, MANY)}
     paths, _, _ = find_paths(generated_db, {_fits(1)}, {_fits(2)}, max_paths=3)

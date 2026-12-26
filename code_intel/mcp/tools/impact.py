@@ -88,7 +88,12 @@ def is_dependent_edge(edge_type: str, source_kind: str, target_kind: str) -> boo
 
 def dependent_weight(edge_type: str) -> float:
     """The weight a path through a dependent edge carries (see ``is_dependent_edge``)."""
-    return 1.0 if edge_type in ASIDE_EDGES else DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
+    return _NESTED_DEF_WEIGHT if edge_type == "DEFINES" else DEPENDENT_EDGE_WEIGHTS.get(edge_type, 1.0)
+
+
+def dependent_edge_types() -> tuple[str, ...]:
+    """Stored dependency types that need no further restriction on the two node kinds."""
+    return (*DEPENDENT_EDGE_WEIGHTS, *ASIDE_EDGES)
 
 
 _EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES", *ASIDE_EDGES])}
@@ -354,7 +359,7 @@ def _batch_query_callers(adapter: GraphStore | ServingGraph, target_ids: list[st
 
 def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> list[Dependent]:
     """The stored links of ``_batch_query_callers``, those of who reads or sets a field and of who sets a variable among them."""
-    weights = {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT, **dict.fromkeys(ASIDE_EDGES, 1.0)}
+    weights = {kind: dependent_weight(kind) for kind in (*dependent_edge_types(), "DEFINES")}
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.

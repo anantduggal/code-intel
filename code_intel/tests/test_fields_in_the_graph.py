@@ -11,15 +11,17 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.cli_graph.resolve import resolve
-from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, MAY_RUN, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.freshness.refresh import cascade_files
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.resolve import _named, resolve_symbol
-from code_intel.mcp.serving import serving_graph
+from code_intel.mcp.serving import ServingGraph, serving_graph
 from code_intel.mcp.tools.context import _query_outgoing_edges, format_context
+from code_intel.mcp.tools.impact import who_reaches
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import load
+from code_intel.tests.graph_fixture import build_graph
 from code_intel.tests.test_skills_sites_languages import committed_repo
 from pipeline.build import POST_CALLS
 from pipeline.community import leiden_network
@@ -85,6 +87,30 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 
 def _graph(db: Path) -> KnowledgeGraph:
     return load(db)
+
+
+def test_ambiguous_typescript_field_places_keep_their_impact_route(tmp_path: Path) -> None:
+    graph = build_graph(
+        tmp_path,
+        {
+            "prices.ts": """
+export class Box { price = 1; }
+export class Cart { price = 2; }
+export function read(value: Box | Cart) { return value.price; }
+export function write(value: Box | Cart) { value.price = 3; }
+""",
+        },
+    )
+    target = "prices.ts:Box.price:Field"
+    assert {e.type: e.confidence for e in graph.iter_edges() if e.target_id == target and e.type in ASIDE_EDGES} == {
+        EdgeType.READS: MAY_RUN,
+        EdgeType.WRITES: MAY_RUN,
+    }
+    with GraphStore(tmp_path / "out/graph.db") as db:
+        db.init_db(read_only=True)
+        for view in (db, ServingGraph(db)):
+            rows, _ = who_reaches(target, view)
+            assert {row["name"]: row["possible"] for row in rows} == {"read": False, "write": False}
 
 
 @pytest.mark.parametrize("question", QUESTIONS, ids=" ".join)
