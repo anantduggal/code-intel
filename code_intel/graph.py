@@ -500,20 +500,6 @@ class KnowledgeGraph:
         self._edges = [e for e in self._edges if e.target_id not in target_ids]
         return before - len(self._edges)
 
-    def get_members_by_community(self) -> dict[str, frozenset[str]]:
-        """Build mapping of community node ID → frozenset of member symbol IDs.
-
-        Reads existing MEMBER_OF edges to reconstruct community membership.
-        Used by membership-aware detect_communities to avoid duplicates.
-        """
-        from code_intel.constants import EdgeType
-
-        community_members: dict[str, set[str]] = {}
-        for edge in self._edges:
-            if edge.type == EdgeType.MEMBER_OF:
-                community_members.setdefault(edge.target_id, set()).add(edge.source_id)
-        return {cid: frozenset(members) for cid, members in community_members.items()}
-
     def canonicalize_order(self, *, normalize: bool = False) -> None:
         """Sort nodes by ID and edges by their full key.
 
@@ -636,16 +622,6 @@ class KnowledgeGraph:
                 del self._nodes[nid]
             self._edges = [e for e in self._edges if e.source_id not in gone and e.target_id not in gone]
         return len(orphan_communities), len(orphan_processes)
-
-    def remove_community(self, community_id: str) -> None:
-        """Remove a community node and all its MEMBER_OF edges."""
-        from code_intel.constants import EdgeType
-
-        self._nodes.pop(community_id, None)
-        self._edges = [
-            e for e in self._edges
-            if not (e.target_id == community_id and e.type == EdgeType.MEMBER_OF)
-        ]
 
     @classmethod
     def of_an_older_version(cls, path: Path) -> KnowledgeGraph:
