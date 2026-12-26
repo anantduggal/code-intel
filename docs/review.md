@@ -207,6 +207,12 @@ issues only.
 
 ### Choosing the model
 
+- `--speed standard`, `--speed fast` or `--speed ultrafast` says how quickly Codex answers in this one review, also where it only checks what Claude found. Without it a review answers at the
+  speed that you chose in Codex (`/fast`, `/ultrafast`), and at the standard one where you chose none. A quicker answer costs more: with `gpt-6.2-sol`,
+  which reads a review with the code graph, `fast` is 2 times the standard price and `ultrafast` 3 times, and 6 times from 1 March 2027. So
+  `--speed standard` is the cheapest. The review reads as much at each speed, so what it may cost grows with the speed too. Its first line says the
+  speed and how many times the price that is, and the last line has the dollars. Where the model has no such speed with your login, it answers at the
+  standard one, and both lines say so. The slower `flex` of your Codex config is not used.
 - `--backend auto` (the default) takes the first that is there: Codex, when the `codex` CLI is logged in (`auth.json`,
   `CODEX_API_KEY`, or a service of your own in its config); the Anthropic API, when `ANTHROPIC_API_KEY` is set; the
   `claude` CLI. A review that needs the graph or a second answer (`--fail-on blocker|major|minor|error|warning`, `--reach`,
@@ -371,8 +377,9 @@ ranked issues, or showing them to the model as facts, catches more real bugs or 
 another model too, at the maker's API price: `Estimated API price: 0.43 to 0.49 dollars (141,000 tokens in, 110,000 of them cached, 3,400
 out)`. It is there also when you use a login on a plan, where these calls have no bill of their own. Two numbers stand there
 where codex did not say how much of the input went into a cache: OpenAI bills that higher. "Not known" stands there when a
-call did not say what it took, or when the model is not in code-intel's price list (`code_intel/review/prices.toml`, each
-price with its source and date). A price for a region, a discount or a single request above 272,000 tokens is not in it. In
+call did not say what it took, or when the model, or the speed at which it was asked, is not in code-intel's price list (`code_intel/review/prices.toml`, each
+price with its source and date). At a quicker speed than the standard one the line names it (`1.10 dollars, gpt-6.2-sol at the fast speed`) and has its price. When its
+fast service is too full OpenAI may answer at the standard speed and bill that; Codex does not say so, and then the bill is lower than this line. A price for a region, a discount or a single request above 272,000 tokens is not in it. In
 the JSON: `stats.api_price`, and call by call `stats.model_calls`.
 
 ## Unit review (`--units`)

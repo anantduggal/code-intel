@@ -71,10 +71,11 @@ EFFORT = "medium"  # of the model, whatever the user's codex has for it: how it 
 _NOTED = 10  # leads that nobody checked, each in a note
 _STANDS_IN = DEFINITION_KINDS | ASIDE_KINDS
 LEAST = 6_000  # tokens for what the graph knows, also where the change is a few lines
-#: What a review may cost, both steps together, counted in new tokens: 0.40 dollars. A million of them cost 2 dollars, or 2.50 where they go into the cache,
+#: What a review may cost, both steps together, counted in new tokens: 0.40 dollars at the standard speed. A million of them cost 2 dollars, or 2.50 where they go into the cache,
 #: and codex does not say how many do; so all count as the dearer ones. One that is sent again in a later round costs a 25th of that, one of the answer four
 #: times as much. Where that is more, it may cost two thirds of what a model of the next class takes to read the same text alone, and that is 3.5 times what
-#: the first step took; but never more than a dollar. The steps after the first one get what is left.
+#: the first step took; but never more than a dollar. The steps after the first one get what is left. At a quicker speed (backend.SPEEDS) all this is as many times
+#: dearer as the speed is, and nothing here changes: a review reads as much at each.
 REVIEW, TIMES, NEVER_OVER = 160_000, 2 / 3 * 3.5, 400_000
 AGAIN, OF_THE_ANSWER = 1 / 25, 4
 ANSWER = 10_000  # tokens to think and to answer; a longer answer costs more, and nothing here can end it
