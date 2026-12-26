@@ -506,6 +506,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact`, `pr` and `review` name the Go code that still uses a constant or a variable you take away.** Rename `Limit` in `money/money.go`, and
+  `money.Limit` in another file compiles no more. For a function that was said; for a value the answer was only "code outside every function and
+  class changed; what reads it is not followed". Now each line is named, with the systems that lose it where others keep it. In a review each name
+  that a file has no more is told by itself, also one that it only passed on: until now the second one stood below the title of the first.
 - **TypeScript strings such as inline SVG no longer break review and pull request reports.** The graph checks for a valid
   path shape before consulting TypeScript output settings, so text no longer becomes a saved filesystem lookup.
 - **A review can look up the places of a name that the change deletes.** Where a deleted function or constant is still used in more than 150 lines, the
