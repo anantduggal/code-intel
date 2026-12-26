@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 import click
 from click.core import ParameterSource
 
-from code_intel.commands import cli
+from code_intel.commands import cli, ends_with
 from code_intel.db import UnreadableDatabase
 from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.for_others import for_others
@@ -300,8 +300,11 @@ def build(
         options = BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir)
         handed = click.get_current_context().obj
         files = handed if isinstance(handed, Scanner) else None
+        # The graph stays in memory until Python looks for objects that hold each other, and that search came here, a tenth of an update. A process
+        # that goes on needs it for the memory.
+        held = build_collection_interval() if ends_with(click.get_current_context()) else contextlib.nullcontext()
         # a question takes a look of its own
-        with contextlib.nullcontext() if for_a_question else leaving_a_note(Path(db), repo_path, options):
+        with held, contextlib.nullcontext() if for_a_question else leaving_a_note(Path(db), repo_path, options):
             mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
                                             frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question, options,
                                             in_place_of, files)
