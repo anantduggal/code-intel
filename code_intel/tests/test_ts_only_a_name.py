@@ -165,14 +165,16 @@ def test_a_constant_with_the_word_of_the_mark_in_its_value_is_no_name(tmp_path: 
         assert {source.split(":")[1]: info.from_a_name for source, _, info in ways}["run"] is False
 
 
-@pytest.mark.parametrize("made", ["export const Add = Object.freeze({", "export class Add { static made = ({"])
+@pytest.mark.parametrize(
+    "made", ["export const Add = Object.freeze({", "export class Add { static made = ({", "const Add = Object.freeze({"]
+)
 def test_who_uses_the_constant_of_a_type_depends_on_what_the_type_extends(tmp_path: Path, made: str) -> None:
     """As kysely writes its nodes: the interface and the constant, or the class, are one name, and most code uses only that one."""
-    end = "}) }" if "class" in made else "})"
+    end, given_out = "}) }" if "class" in made else "})", "" if "export" in made else "\nexport { Add }\n"
     files = {
         "src/node.ts": "export interface Node { id: string }\n",
-        "src/add.ts": "import type { Node } from './node'\n\nexport interface Add extends Node { column: string }\n"
-        f"{made} create(column: string): Add {{ return {{ id: 'a', column }} }} {end}\n",
+        "src/add.ts": f"import type {{ Node }} from './node'\n\n{'' if given_out else 'export '}interface Add extends Node {{ column: string }}\n"
+        f"{made} create(column: string): Add {{ return {{ id: 'a', column }} }} {end}\n{given_out}",
         "src/use.ts": "import { Add } from './add'\n\nexport function build() { return Add }\n",
     }
     build_graph(tmp_path, files)

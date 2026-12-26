@@ -3706,8 +3706,7 @@ class _Walker:
             if body is not None and body.parent.type == "interface_declaration":
                 # ``interface Add extends Node`` beside ``const Add = freeze({ ... })`` is one name: who uses the constant depends on Node, too
                 for node_id in dict.fromkeys((self.m.type_decls.get(name), self.m.decls.get(name))):
-                    if node_id not in self.tr.only_names:
-                        self.link_bases(body.parent, None, node_id)
+                    self.link_bases(body.parent, None, node_id)
         for child in self.m.tree.root_node.children:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
