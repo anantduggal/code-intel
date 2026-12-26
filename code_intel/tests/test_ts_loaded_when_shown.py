@@ -74,6 +74,7 @@ def _shown(tmp_path: Path, files: dict[str, str]) -> dict[str, float]:
         (LAZY + "const Shown = lazy(() => import('./editor').catch(() => import('./small')))", {"Editor": MAY, "Small": MAY}),
         (LAZY + "const Shown = lazy(() => import('./editor').catch((e) => { throw new Error('late', e) }))", {"Editor": SURE}),
         (LAZY + "const Shown = lazy(() => import('./editor').catch(report))", {"Editor": MAY}),  # nobody has said what it gives
+        (LAZY + "const Shown = lazy(() => import('./editor').catch(() => null))", {"Editor": SURE}),
         (LAZY + "const Shown = lazy(() => import('./editor').then((all) => all, () => import('./small')))", {"Editor": MAY, "Small": MAY}),
         (
             LAZY + "let load = () => import('./editor')\nif (big) load = () => import('./small')\nconst Shown = lazy(load)",

@@ -823,6 +823,49 @@ export const Late = lazy(() => import(/* webpackChunkName: "editor" */ './editor
         assert len(links) == (shown is not None) and all(f"src/editor.tsx:{shown}:Component" in row for row in links)
 
 
+def test_a_body_that_a_loader_reads_behind_a_written_type(tmp_path: Path) -> None:
+    """Only the body changes, and the type that is written over it says nothing of that: who shows the component is linked to the other one."""
+    load = "export async function load(): Promise<any> {\n  const all = await import('./%s')\n  return all\n}\n"
+    pick = "export function pick(all: any): any {\n  return all.%s\n}\n"
+    late = "import { lazy } from 'react'\n\nimport { load } from './load'\nimport { pick } from './pick'\n\n"
+    late += "export const Late = lazy(load)\n\nexport const Picked = lazy(() => import('./one').then(pick))\n"
+    files = {
+        "src/one.tsx": "export default function One() { return <b /> }\n\nexport function Other() { return <i /> }\n\nexport function More() { return <p /> }\n",
+        "src/two.tsx": "export default function Two() { return <i /> }\n",
+        "src/load.ts": load % "one",
+        "src/pick.ts": pick % "Other",
+        "src/late.ts": late,
+        "src/page.tsx": "import { Late, Picked } from './late'\n\nexport function Page() { return <Late a={<Picked />} /> }\n",
+    }
+    steps: list[tuple[Callable[[Repo], object], set[str]]] = [
+        (lambda web: web.write("src/load.ts", load % "two"), {"Two", "Other"}),
+        (lambda web: web.write("src/pick.ts", pick % "More"), {"Two", "More"}),
+    ]
+    for (_, updated, fresh), (_, shown) in zip(
+        _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps]), steps, strict=True
+    ):
+        assert updated == fresh
+        links = [row for row in fresh if "loaded_when_shown" in row]
+        assert {name for name in ("One", "Two", "Other", "More") if any(f":{name}:Component" in row for row in links)} == shown
+
+
+@pytest.mark.parametrize("wrapped", ["connect('s')(memo(Panel))", "connect('s')(Panel)"])
+def test_a_wrapped_component_that_shows_nothing_yet(tmp_path: Path, wrapped: str) -> None:
+    """``return null`` becomes a tag and goes back: the file that imports it under another name is linked to it all the time."""
+    panel = f"import {{ connect, memo }} from 'pkg'\n\nfunction Panel(props: any) {{\n  return %s\n}}\n\nexport default {wrapped}\n"
+    files = {
+        "src/panel.tsx": panel % "null",
+        "src/page.tsx": "import Shown from './panel'\n\nexport function Page() { return <Shown /> }\n",
+    }
+    steps: list[Callable[[Repo], object]] = [
+        lambda web: web.write("src/panel.tsx", panel % "<b>{props.a}</b>"),
+        lambda web: web.write("src/panel.tsx", panel % "null" + "\nexport const more = 1\n"),
+    ]
+    for _, updated, fresh in _kept_and_fresh(tmp_path, "its own", files, steps):
+        assert updated == fresh
+        assert any("src/page.tsx:Page:" in row and "src/panel.tsx:Panel:" in row and "RENDERS" in row for row in fresh)
+
+
 def test_a_module_that_is_loaded_behind_a_comment(tmp_path: Path) -> None:
     """``import(/* webpackChunkName: "till" */ "./shop")`` in a file between the changed one and the one that calls it."""
     loads = {

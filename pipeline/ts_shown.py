@@ -33,7 +33,7 @@ from tree_sitter import Language, Node, Query, QueryCursor, Tree
 from pipeline.languages.ts_builtins import ARRAY_ADDS, WRITES_FIRST_ARGUMENT
 from pipeline.shown import came_or_went
 from pipeline.ts_recover import GAP
-from pipeline.ts_scopes import CLASSES, FUNCTIONS
+from pipeline.ts_scopes import CLASSES, FUNCTIONS, parameters
 
 #: Stands for whoever imports the file, directly or through others.
 EVERYBODY = "*"
@@ -47,6 +47,10 @@ _COMMONJS = frozenset({"module", "exports"})
 _WORD = re.compile(r"[^\W\d][\w$]*|\$[\w$]*")
 _LOADS = re.compile(rb"\b(?:require|import)" + GAP + rb"\(" + GAP + rb"['\"`]([^'\"`]+)['\"`]")  # ``import(/* the till's */ "./shop")``
 _CASTS = frozenset({"as_expression", "satisfies_expression", "type_assertion", "non_null_expression"})
+_IMPORTS = re.compile(rb"\bimport" + GAP + rb"\(")
+_PARTS = frozenset(
+    {"identifier", "member_expression", "object", "ternary_expression", "await_expression", "parenthesized_expression", *_CASTS}
+)
 _NAMED = (
     FUNCTIONS | CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration", "function_signature", "internal_module"}
 )
@@ -78,19 +82,34 @@ def returned_by(function: Node) -> list[Node]:
 def shows_its_body(function: Node) -> bool:
     """Whether its callers learn from a function's body what they get: it has no written return type, and it returns something that can have
     one, ``new Cart()``, ``load()`` or an object whose members are functions of the body. A text, a number and markup have none."""
-    return function.child_by_field_name("return_type") is None and any(map(_may_have_a_type, returned_by(function)))
+    return function.child_by_field_name("return_type") is None and any(map(may_have_a_type, returned_by(function)))
 
 
-def _may_have_a_type(value: Node | None) -> bool:
+def shows_what_it_loads(function: Node) -> bool:
+    """Whether others see what a function gives to who shows a component that it loads (pipeline/languages/ts_loaded.py). A result type says
+    nothing of that: ``import("./shop")`` shows all the same, and so does a part of what the function is given, ``all.Editor``, also as
+    ``{ default: all.Editor }``."""
+    body = function.child_by_field_name("body")
+    if body is None or body.type != "statement_block":
+        return True
+    if function.child_by_field_name("return_type") is None:
+        return shows_its_body(function)
+    if (gives := returned_by(function)) and _IMPORTS.search(body.text or b"") is not None:
+        return True
+    taken = {name for given in parameters(function)[:1] for name in _identifiers(given.child_by_field_name("pattern") or given)}
+    return any(value.type in _PARTS and not taken.isdisjoint(_identifiers(value)) for value in gives)
+
+
+def may_have_a_type(value: Node | None) -> bool:
     if value is None or value.type in _WITHOUT_A_TYPE or value.text == b"undefined":
         return False
     if value.type in ("parenthesized_expression", "non_null_expression", "await_expression"):
-        return any(_may_have_a_type(c) for c in value.named_children if c.type != "comment")
+        return any(may_have_a_type(c) for c in value.named_children if c.type != "comment")
     if value.type == "ternary_expression":
-        return any(_may_have_a_type(value.child_by_field_name(end)) for end in ("consequence", "alternative"))
+        return any(may_have_a_type(value.child_by_field_name(end)) for end in ("consequence", "alternative"))
     if value.type == "binary_expression":
         chooses = any(c.type in ("??", "||", "&&") for c in value.children)
-        return chooses and any(_may_have_a_type(value.child_by_field_name(side)) for side in ("left", "right"))
+        return chooses and any(may_have_a_type(value.child_by_field_name(side)) for side in ("left", "right"))
     return True
 
 
@@ -294,7 +313,7 @@ def _hidden(root: Node, in_it: _Found) -> list[tuple[int, int, bytes]]:
         if name is not None and name.text == b"constructor":  # it gives the fields
             continue
         inside = writes[bisect.bisect(places, start) : bisect.bisect_left(places, end)]
-        gives = [r.start_byte for r in returned_by(function)] if shows_its_body(function) else []
+        gives = [r.start_byte for r in returned_by(function)] if shows_what_it_loads(function) else []
         # one in another function may give a value to a name of that one, which returns it
         gives += [write.at for write in inside if write.outside or (is_inside and write.names)]
         gives += built[bisect.bisect(built, start) : bisect.bisect_left(built, end)]

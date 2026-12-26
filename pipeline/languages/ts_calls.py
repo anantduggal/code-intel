@@ -537,8 +537,11 @@ class TsCallTracer:
                 inner = value
                 while inner is not None and inner.type == "call_expression":  # connect(state)(translated()(Comp))
                     inner = _unwrap(next(iter(_arguments(inner)), None))
-                held = self.graph.get_node(m.decls.get(_text(inner), "")) if inner is not None and inner.type == "identifier" else None
-                value = inner if held is not None and held.kind in (NodeKind.COMPONENT, NodeKind.CLASS) else value
+                name = _text(inner) if inner is not None and inner.type == "identifier" else ""
+                held = self.graph.get_node(m.decls.get(name, ""))
+                # a capital letter tells a component, as React has it: its kind hangs on what its body returns, and that may be null today
+                is_shown = held is not None and held.kind in (NodeKind.COMPONENT, NodeKind.FUNCTION) and name[:1].isupper()
+                value = inner if is_shown or (held is not None and held.kind == NodeKind.CLASS) else value
             if value is not None and value.type == "identifier":
                 m.exports["default"] = ("local", _text(value))
             elif value is not None and value.type == "class" and not is_made:  # ``export default class extends Shop {}``

@@ -17,7 +17,7 @@ from tree_sitter import Node
 from code_intel.constants import MAY_RUN
 from pipeline.ts_parser import unwrap_expression
 from pipeline.ts_scopes import member_key, parameters
-from pipeline.ts_shown import returned_by
+from pipeline.ts_shown import may_have_a_type, returned_by, shows_what_it_loads
 
 if TYPE_CHECKING:
     from pipeline.languages.ts_calls import Module, TsCallTracer, _Walker
@@ -144,9 +144,11 @@ class LoadedWhenShown:
     def _given_by(
         self, walker: _Walker, m: Module, function: Node | None, steps: int, known: dict[str, list[_What]] | None = None
     ) -> list[_What]:
-        if function is None:
+        """What a function returns. Of a body behind a written type others see only what it loads: an update would not know of the rest."""
+        if function is None or (function.child_by_field_name("return_type") is not None and not shows_what_it_loads(function)):
             return [None]
-        return [each for value in returned_by(function) for each in self._given(walker, m, value, steps + 1, known or {})]
+        gives = [value for value in returned_by(function) if may_have_a_type(value)]  # ``null`` shows nothing
+        return [each for value in gives for each in self._given(walker, m, value, steps + 1, known or {})]
 
     def _given(self, walker: _Walker, m: Module, value: Node | None, steps: int, known: dict[str, list[_What]]) -> list[_What]:
         """What an expression in a loader gives, None for what cannot be followed. *known*: what the names of a callback stand for."""
