@@ -164,7 +164,12 @@ def test_a_name_of_the_class_body_hides_the_module_s(tmp_path):
         "from lib import Query\n\n\ndef helper(): ...\n\n\nclass A:\n    def helper(): ...\n\n    def m(self, n=helper()): ...\n\n\n"
         "class B:\n    def m(self, n=helper()): ...\n\n    def helper(self): ...\n"
     )
-    assert _uses(tmp_path / "repo", {"lib.py": LIB, "app.py": app}) == {"B": {"calls helper"}, "B.m": {"built by helper"}}
+    assert _uses(tmp_path / "repo", {"lib.py": LIB, "app.py": app}) == {
+        "A": {"calls A.helper"},
+        "A.m": {"built by A.helper"},
+        "B": {"calls helper"},
+        "B.m": {"built by helper"},
+    }
 
 
 def test_what_a_decorator_is_handed_is_the_function_s(tmp_path):
