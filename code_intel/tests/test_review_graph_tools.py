@@ -17,6 +17,7 @@ import pytest
 from code_intel.review import code_of
 from code_intel.review import graph_tools as gt
 from code_intel.review.engine import review
+from code_intel.review.flows import _late_questions, _opened
 
 BASE_CART = "def total(items):\n    return sum(items)\n\n\ndef helper():\n    return 1\n"
 HEAD_CART = (
@@ -508,27 +509,27 @@ def test_a_budget_of_turns_and_text_is_told_with_each_answer_and_kept(change, mo
     repo, report = change
     now = [100.0]
     monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
-    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000)) as tools:
-        draw = tools.next_draw()
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=2, tokens=9_000))
+    draw = tools.next_draw()
 
-        def ask(**args: str) -> str:
-            return gt._ask(str(tools.socket), draw, "callers", {"symbol": "total"} | args)
+    def ask() -> str:
+        return _forwarded(tools, draw, "callers", "total")
 
-        first, beside = ask(), ask()  # one turn: nothing lies between them
-        said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
-        left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
-        assert said in first and said in beside and left[1] < left[0]
-        assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
-        now[0] += gt.A_TURN
-        assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
-        now[0] += gt.A_TURN
-        assert ask() == gt.NO_MORE
+    first, beside = ask(), ask()  # one turn: nothing lies between them
+    said = "[Rounds of questions left: 1. Tokens of answers left: 8,"
+    left = [int(more) for more in re.findall(r"left: 8,(\d+)\.", first + beside)]
+    assert said in first and said in beside and left[1] < left[0]
+    assert beside.endswith(" The next round of questions is the last one: ask all that is still open, and then write your answer.]")
+    now[0] += gt.A_TURN
+    assert ": 3 callers" in (last := ask()) and last.endswith("[This was the last round: write your answer now.]")
+    now[0] += gt.A_TURN
+    assert ask() == gt.NO_MORE
 
-    with gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20)) as tools:
-        draw = tools.next_draw()
-        short = ask()
-        assert "[cut here: there is no room for more]" in short and short.endswith("[This was the last round: write your answer now.]")
-        assert gt.estimate_tokens(tools.answers[draw][0]) <= 20 + 12 and ask() == gt.NO_MORE
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=9, tokens=20))
+    draw = tools.next_draw()
+    ask()
+    assert gt.estimate_tokens(tools.answers[draw][0]) <= 20 // 9
+    assert "The lines at shop/cart.py:1-2" in _forwarded(tools, draw, "context", "shop/cart.py:1-2")
 
 
 def test_one_call_answers_several_names(change):
@@ -541,6 +542,169 @@ def test_one_call_answers_several_names(change):
     assert gt.answer(report, repo.path, "callers", {"symbol": ["total", "checkout"]}).count(" callers\n") == 2
     many = gt.answer(report, repo.path, "context", {"symbol": [f"shop/web.py:{n}" for n in range(1, 12)]})
     assert many.count("=== ") == gt.MOST_AT_ONCE and many.endswith("ask again: shop/web.py:9, shop/web.py:10, shop/web.py:11")
+
+
+def test_one_long_answer_leaves_room_for_the_next_rounds(change, monkeypatch):
+    repo, report = change
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    broad = "one more caller and its source line\n" * 2500
+    exact = "The lines at shop/web.py:2-4\n    2 | \n    3 | \n    4 | def handle(request):"
+    monkeypatch.setattr(gt, "answer", lambda _report, _repo, _tool, _args, _left, **_options: broad)
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=4, tokens=16_000, question=5_000, again=0.04))
+    draw = tools.next_draw()
+
+    def ask(tool, symbol="shop/web.py:2-4"):
+        return _forwarded(tools, draw, tool, symbol)
+
+    ask("callers")
+    assert gt.estimate_tokens(tools.answers[draw][0]) <= 2276  # (10,800 tokens left - 600 prompt rereads) / (4 replies * 1.12)
+    for _ in range(3):
+        now[0] += gt.A_TURN
+        assert ask("context").startswith(exact)
+    now[0] += gt.A_TURN
+    assert ask("context") == gt.NO_MORE
+
+
+def test_the_lines_of_before_the_change_are_there_in_the_form_in_which_an_issue_names_them(change):
+    repo, report = change
+    tools = gt.GraphTools(report, repo.path)
+    draw = tools.next_draw()
+    said = _forwarded(tools, draw, "context", ["shop/cart.py:b1-2", "shop/cart.py:b5", "shop/cart.py:1-2"])
+    assert (
+        "The lines at shop/cart.py:b1-2, as they were before the change\n    1 | def total(items):\n    2 |     return sum(items)\n" in said
+    )
+    assert "The lines at shop/cart.py:b5-5, as they were before the change\n    5 | def helper():" in said
+    assert "The lines at shop/cart.py:1-2\n    1 | def total(items):\n    2 |     if not items:" in said
+
+
+@pytest.mark.parametrize("tokens", [12_000, 0])
+def test_exact_ranges_keep_their_lines_and_share_room_for_the_surrounding_code(change, tokens):
+    repo, report = change
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(tokens=tokens))
+    draw = tools.next_draw()
+
+    reply = _forwarded(tools, draw, "context", ["shop/cart.py:1-2", "shop/api.py:4-5", "shop/cart.py:b1"])
+
+    assert "The lines at shop/cart.py:1-2\n    1 | def total(items):\n    2 |     if not items:" in reply
+    assert "The lines at shop/api.py:4-5\n    4 | def checkout(items):\n    5 |     return total(items)" in reply
+    assert "The lines at shop/cart.py:b1-1, as they were before the change\n    1 | def total(items):" in reply
+    if tokens:
+        assert "    3 |         raise ValueError('empty')" in reply
+        assert "shop/cart.py  total :1 (line 5)" in reply
+        assert "shop/cart.py:b2-2" in reply and "    2 |     return sum(items)" in reply
+        assert 0 < tools._given[draw] < gt.estimate_tokens(tools.answers[draw][0])
+    else:
+        assert "raise ValueError" not in reply and "WHERE WHAT THEY USE IS DEFINED" not in reply
+        assert "return sum(items)" not in reply
+        assert "More context for `shop/api.py` (lines 4-5) was left out" in reply
+        assert tools._given[draw] == 0
+
+
+def test_a_path_that_names_no_file_is_said_to_be_none_and_no_word_that_stands_somewhere(change):
+    """The ending of ``docs/conf.yml`` stood in 142 lines: the answer was these, and the model wrote that the file is no longer read."""
+    ix = change[1].context.hix
+    assert (
+        code_of.context(ix, "docs/api.py:12")
+        == "There is no file `docs/api.py` in the project after the change. Files called so: shop/api.py."
+    )
+    for path in ("docs/py.py", "docs/items.yaml", "conf.py"):  # with a folder also where no file of the project ends so
+        assert code_of.callers(ix, path) == f"There is no file `{path}` in the project after the change."
+    assert "No symbol named `items.yaml`" in code_of.context(ix, "items.yaml") and "No symbol named `cart.items`" in code_of.context(
+        ix, "cart.items"
+    )
+    assert "No symbol named `shop/cart.total`" in (said := code_of.context(ix, "shop/cart.total")) and "shop/cart.py:total:Function" in said
+    assert "shop/api.py" in code_of.context(ix, "shop/api.py") and "No symbol named `shop/nothing`" in code_of.context(ix, "shop/nothing")
+
+
+def _forwarded(tools: gt.GraphTools, draw: int, tool: str, symbol: str | list[str]) -> str:
+    request = {"draw": draw, "tool": tool, "args": {"symbol": symbol}}
+    out = io.BytesIO()
+    gt.serve_one(tools, io.BytesIO(json.dumps(request).encode()), out)
+    return json.loads(out.getvalue())["text"]
+
+
+def test_context_says_a_removed_reference_is_in_the_base(git_repo):
+    repo = git_repo("old-reference")
+    old = "docs/configurations-ref.rst"
+    repo.write(old, "Old name\n========\n\nSee the previous options.\n")
+    repo.commit("the previous reference")
+    (repo.path / old).unlink()
+    repo.write(f"archive/{old}", "The new reference.\n")
+    repo.commit("move the reference")
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path, clock=gt.Clock(tokens=0))
+    draw = tools.next_draw()
+
+    for tool, request in (("context", old), ("callers", old), ("context", f"{old}:4")):
+        reply = _forwarded(tools, draw, tool, request)
+        assert f"`{old}` exists before the change only." in reply
+        assert f'context("{old}:b1-200")' in reply
+    assert "See the previous options." in _forwarded(tools, draw, "context", f"{old}:b4")
+
+
+def test_changed_template_omitted_from_first_parts_is_reported_as_present(git_repo, monkeypatch):
+    repo = git_repo("unshown-reference")
+    omitted, shown = "docs/configuration.rst.jinja2", "docs/providers-reference.rst"
+    repo.write("docs/other.rst", "Already in the project.\n")
+    repo.commit("the docs")
+    repo.write(omitted, "Generated options\n=================\n\nProvider data here.\n")
+    repo.write(shown, "Provider lookup.\n")
+    repo.commit("add the provider references")
+    tools = gt.GraphTools(review(repo.path, "HEAD~1..HEAD"), repo.path)
+    monkeypatch.setattr(tools, "unshown_files", {omitted}, raising=False)
+    draw = tools.next_draw()
+
+    notice = f"`{omitted}` is in the change. It was not shown in any of the first reader's parts."
+    assert notice in _forwarded(tools, draw, "context", omitted)
+    assert notice in _forwarded(tools, draw, "callers", omitted)
+    reply = _forwarded(tools, draw, "context", [f"{omitted}:2-4", f"{shown}:1"])
+    assert reply.count(notice) == 1
+    assert "Provider data here." in reply and "Provider lookup." in reply
+    assert "was not shown" not in _forwarded(tools, draw, "context", shown)
+
+
+def test_exact_places_are_whole_in_every_round_even_with_no_wide_room(git_repo, monkeypatch):
+    repo = git_repo("range-budget")
+    rows = [f"line_{n} = {n}" for n in range(1, 241)]
+    rows[205] = "ending = " + "x" * 1100
+    repo.write("range.py", "\n".join(rows) + "\n")
+    repo.write("extra.py", "def extra():\n    return 1\n")
+    repo.commit("one long file")
+    repo.write("changed.py", "changed = 1\n")
+    repo.commit("add one file")
+    report = review(repo.path, "HEAD~1..HEAD")
+    now = [100.0]
+    monkeypatch.setattr(gt.time, "monotonic", lambda: now[0])
+    tools = gt.GraphTools(report, repo.path, clock=gt.Clock(500, turns=3, tokens=100, question=100, again=0.04))
+    draw = tools.next_draw()
+
+    for _ in range(2):
+        reply = _forwarded(tools, draw, "context", "range.py:6-205")
+        assert "The lines at range.py:6-205" in reply and "  205 | line_205 = 205" in reply
+        assert reply.count(" | ") == gt.MAX_PLACE_LINES
+        now[0] += gt.A_TURN
+
+    mixed = _forwarded(tools, draw, "context", ["extra", "range.py:191-240"])
+    assert "The lines at range.py:191-240" in mixed and mixed.count(gt._WIDE_USED) == 1
+    assert "  240 | line_240 = 240" in mixed
+    [call] = tools.asked[draw][-1:]
+    assert _opened(report, [call]) == [("range.py:191-240", "range.py", 191, 240)]
+    assert "Not shown: extra." in mixed
+    assert call["not_shown"] == ["extra"]
+    assert call["in_time"] is False and call["used_up"] == gt.ROOM
+    assert _late_questions([call]) == f"{gt.ROOM} was used up, with 1 question still open"
+    second = _forwarded(tools, draw, "context", "range.py:6-240")
+    assert 'ask context("range.py:206-240")' in second
+    assert "line_205 = 205" in second and "line_206 = 206" not in second
+    clipped = _forwarded(tools, draw, "context", "range.py:206")
+    assert "  206 | ending = " in clipped and "x" * 1100 not in clipped
+    assert tools._given[draw] == 0
+    many = _forwarded(tools, draw, "context", [f"range.py:{n}" for n in range(1, 251)])
+    assert many.count("The lines at range.py:") == gt.MOST_AT_ONCE
+    assert "242 names left out. Ask for them in groups of up to 8." in many
+    assert "range.py:9" not in many
+    now[0] += gt.A_TURN
+    assert _forwarded(tools, draw, "context", "range.py:206") == gt.NO_MORE
 
 
 def test_the_relay_hands_a_list_of_names_on(change):

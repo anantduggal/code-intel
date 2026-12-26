@@ -243,7 +243,7 @@ issues only.
      change leaves as they are, a part names the three worst at most, and only serious ones. No part gets a lock file or what `.gitattributes` marks `linguist-generated`, and neither does the second step: they are named. Of data files (`.csv`, `.svg`, `.snap`) the shortest hunks are read, up to 5,000 characters together; the review names those of which more changed, with the number of lines that nobody read. A part that gets no answer is not asked again: the review names its files and calls itself `incomplete`.
   2. **The code around it.** A second question has the change, what the graph knows of it, the code of the places nearest to it, and the points of the
      first step. The model decides itself what it needs to know: it asks the graph for the code of a name, for who uses it and for a text in any file, in at
-     most eight rounds. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
+     most eight rounds. Lines that it asks for by their numbers it gets in every round, also as they were before the change. It looks above all for what cannot be seen from the pull request: code elsewhere that your change breaks, leaves undone or makes
      worse. Such an issue names the line that goes wrong and the way that leads there. An old problem that your change makes worse is one of this review;
      any other that it comes across is listed apart.
 

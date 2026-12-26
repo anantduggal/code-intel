@@ -147,14 +147,15 @@ OFFERED = ("context", "callers", "search", "impact", graph_tools.FOUND)
 #: what an issue needs, and nothing of where to look: that depends on the change, and the model sees it.
 _TOOLS = """\
 No file of the project is open to you. You see it through code-intel's graph; a long answer says what it leaves out:
-- context(name): the whole code of a function, class, constant or field, and what is around it; also of a place ("shop/cart.py:120-180").
+- context(name): the whole code of a function, class, constant or field, and what is around it; also of a place ("shop/cart.py:120-180", and "shop/cart.py:b120-180" for these lines as they were before the change).
 - callers(name): everybody who uses it, with the text of each place, who reads a field and who sets it, too.
 - search(pattern, path): each line of any file that matches a regular expression, with the function around it: for a table, a setting, a key, a route.
 - impact(name, direction): what it reaches, by steps.
 - found(..): hands in an issue that is proven, beside your next questions. It counts: your answer names only the issues that you have not handed in.
 context and callers take a LIST of up to {most} names. What the change alters and the places nearest to it stand below with their code; tests are left \
 out there, callers(name) names them. In each round ask ALL that you can side by side. All that you read may be {reads:,} tokens together, this question in it, in {turns} rounds of questions, and each round takes \
-a 25th of what was read by then: each answer says what is left.
+a 25th of what was read by then: each answer says what is left. Lines that you ask for by their numbers (context("shop/cart.py:120-180"), {place_lines} of them at once) do not \
+count there: you get them in every round, also when nothing else is left.
 
 """
 _LEADS = """\
@@ -292,6 +293,7 @@ class Asked:
     text: str  # what is sent, letter for letter
     first: Start
     limits: Limits
+    unshown_files: frozenset[str] = frozenset()
 
 
 def question(
@@ -432,7 +434,12 @@ def _instructions(text: str, limits: Limits, readers: int = 1) -> str:
     parts = {
         "readers": READERS.format(many=readers) if readers > 1 else "",
         "asks": _LEADS,
-        "tools": _TOOLS.format(most=graph_tools.MOST_AT_ONCE, reads=int(limits.reads * (1 - FOR_WRITING)), turns=limits.turns),
+        "tools": _TOOLS.format(
+            most=graph_tools.MOST_AT_ONCE,
+            place_lines=graph_tools.MAX_PLACE_LINES,
+            reads=int(limits.reads * (1 - FOR_WRITING)),
+            turns=limits.turns,
+        ),
         "leads": _LEADS_FORM.format(),
         "form": _FORM.format(
             how=cited.HOW.format(source="the code that you were shown"), severity_key=severity.KEY, severity_ask=severity.ask()
@@ -678,7 +685,9 @@ def _dropped(said: object, points: Sequence[Issue], ctx: Context) -> dict[int, t
 def _shows(ctx: Context, point: Issue, ix: Index, path: str, line: int) -> bool:
     """Whether a line on the side of *ix* can show anything of a *point*: what a comment or the docs say cannot, nor can a line of a test, where the point is about
     something else."""
-    return on_purpose.is_code(ix, path, line, of_a_test=on_purpose.is_test(ctx.hix, point.path, None if point.side else point.line))
+    is_of_a_test = on_purpose.is_test(ctx.hix, point.path, None if point.side else point.line)
+    is_of_the_docs = on_purpose.is_docs(point.path) and on_purpose.is_docs(path)
+    return is_of_the_docs or on_purpose.is_code(ix, path, line, of_a_test=is_of_a_test)
 
 
 def _were_there(said: object, points: Sequence[Issue], ctx: Context) -> list[Issue]:
@@ -816,6 +825,14 @@ def in_one_text(
 ) -> Flows:
     """One reader gets all of it: the change, what the program noticed, and the code around, with the tools of the graph beside it."""
     asked = question(report, one.read.text, one.issues, left_by(one), links, sure, one.read.tools, len(one.asked.texts), one.read.unread)
+    assert report.context is not None
+    asked.unshown_files = frozenset(
+        path
+        for file in report.context.diff.files
+        if file.old_path not in one.asked.included and file.new_path not in one.asked.included
+        for path in (file.old_path, file.new_path)
+        if path
+    )
     second, failed = look(report, repo, asked, model, seconds=seconds, out=out), list[str]()
     said, ours = _answer_object(second.answer), len(asked.first.leads)
     own = _own(second.opened, said.get("opened"))
@@ -867,6 +884,7 @@ def _until_answered(
         say(f"{len(left)} of {len(leads)} leads got no answer and are asked once more")
         change = _by_people(one.read.text, one.read.tools)[0]
         again, second.again = once_more(report, change, [lead for _, lead in left], issues(), limits), second.again + 1
+        again.unshown_files = asked.unshown_files
         try:
             more = look(report, repo, again, model, seconds=seconds, out=out / f"again{second.again}" if out is not None else None)
         except Exception as exc:  # noqa: BLE001 -- told: what the others found stands
@@ -991,7 +1009,7 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
     reads = int(limits.reads * (1 - FOR_WRITING))
     clock, keep = Clock(seconds, limits.turns, reads, estimate_tokens(asked.text), AGAIN), partial(_keep, out)
 
-    with GraphTools(report, repo, OFFERED, clock) as tools:
+    with GraphTools(report, repo, OFFERED, clock, unshown_files=asked.unshown_files) as tools:
         draw = tools.next_draw()
         mcp = [*tools.overrides(draw), *_effort(model)]
         keep("question.txt", asked.text)
@@ -1024,12 +1042,8 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
             calls = tools.asked.get(draw, [])
             keep("calls.json", json.dumps(calls, indent=1))
     questions = [call for call in calls if call["tool"] != graph_tools.FOUND]
-    late = sum(not call["in_time"] for call in questions)
     left = "it was ended before it had written its answer, and these it had by then" if ended else CUT if is_cut else ""
-    gone = " and ".join(dict.fromkeys(call["used_up"] for call in questions if not call["in_time"]))
-    left = left or (
-        f"{gone} {'was' if gone == ROOM else 'were'} used up, with {late} question{'s' if late > 1 else ''} still open" if late else ""
-    )
+    left = left or _late_questions(questions)
     looked, open_ = _open(report, asked, tools.answers.get(draw, []), tools.left_out.get(draw, set()), questions)
     return Flows(
         issues,
@@ -1046,6 +1060,15 @@ def look(report: Report, repo: Path, asked: Asked, model: str, *, seconds: float
 
 
 CUT = "its answer is cut off or broken, and what is finished of it is here"
+
+
+def _late_questions(calls: Iterable[dict[str, Any]]) -> str:
+    late = [call["used_up"] for call in calls if not call["in_time"]]
+    if not late:
+        return ""
+    gone = " and ".join(dict.fromkeys(late))
+    count = len(late)
+    return f"{gone} {'was' if gone == ROOM else 'were'} used up, with {count} question{'s' if count > 1 else ''} still open"
 
 
 def _finished(answer: str) -> tuple[str, bool]:
@@ -1068,8 +1091,11 @@ def _opened(report: Report, calls: Iterable[dict[str, Any]]) -> list[tuple[str, 
     ctx, out = report.context, dict[str, tuple[str, str, int, int]]()
     assert ctx is not None
     for call in calls:
-        said = call["args"].get("symbol") if call["tool"] == "context" and call["in_time"] else None
+        not_shown = set(call.get("not_shown", ()))
+        said = call["args"].get("symbol") if call["tool"] == "context" and (call["in_time"] or not_shown) else None
         for name in dict.fromkeys(said if isinstance(said, list) else [said] if said else []):
+            if name in not_shown:
+                continue
             place = re.fullmatch(r"(.+?):(\d+)(?:-(\d+))?", str(name).strip())
             sid = None if place else graph_tools.resolve(ctx.hix, str(name).strip())[0]
             if place and (path := ctx.hix.names.file(place[1])):

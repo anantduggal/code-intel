@@ -41,14 +41,15 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import RUNS
 
 if TYPE_CHECKING:
-    from code_intel.review.checks import Index
+    from code_intel.review.checks import Context, Index
     from code_intel.review.model import Report
 
 SERVER = "code_intel"
@@ -74,12 +75,15 @@ HANDED_OVER = "REFERENCES"  # as a value: in a list of steps, a table of handler
 #: number of calls says that: with a project open to it a model looks up 48 things in the middle, many at once.
 ASKING_SECONDS = 300
 NO_MORE = "No more calls: what there was for them is used up. Decide now with what you have; where the code that decides is still missing, say which."
+_WIDE_USED = "There is no room left for a wide answer. Ask for exact file and line ranges in the rounds that are left."
 A_TURN = 1.0  # seconds without a question: the next one comes from another turn of the model, those of one turn follow each other at once
 ROOM = "what it may read"
 _TOO_LITTLE = 2_000  # tokens: with less room no answer worth a turn fits
+_CUT = "[cut here: this wide answer used its share]"
 SOON_OVER = 60  # seconds before that, each answer says so: a model has no clock
 #: What one call can ask at once, and the room that the code of all of them has together.
 MOST_AT_ONCE = 8
+MAX_PLACE_LINES = 200
 ROOM_TOKENS = 12_000
 MAX_LINES = 40
 MAX_CHARS = 4000
@@ -312,7 +316,15 @@ def why(base_ix: Index | None, repo: Path, base: str, symbol: str, max_commits: 
     return capped(lines, head) if lines else f"No history for `{sid}` up to the change's base."
 
 
-def answer(report: Report, repo: Path, tool: str, args: dict[str, Any], left: list[tuple[str, int]] | None = None) -> str:
+def answer(
+    report: Report,
+    repo: Path,
+    tool: str,
+    args: dict[str, Any],
+    left: list[tuple[str, int]] | None = None,
+    *,
+    unshown_files: Collection[str] = (),
+) -> str:
     """One tool call, by name, as the relay forwards it. An unknown tool or a bad argument is an answer, not an error:
     the model reads it and asks again. *left* gets the lines that callers and search found and had no room for."""
     from code_intel.review.code_of import callers, context, search  # not at the top: the relay loads this file and answers nothing itself
@@ -321,10 +333,17 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any], left: li
     if ctx is None:
         return "No graph for this review."
     ix, base = ctx.hix, report.base_sha
+
+    def with_file_status(name: str, read: Callable[[], str]) -> str:
+        note, old_only = _file_status(ctx, name, unshown_files)
+        return note if old_only else _with_note(note, read)
+
     calls: dict[str, Callable[..., str]] = {
         "review_context": lambda tokens=12000, flag=None, page=1: _review_context(report, tokens, flag, page),
-        "context": lambda symbol, include=None: _each(symbol, lambda one, of: context(ix, one, include, of=of)),
-        "callers": lambda symbol: _each(symbol, lambda one, of: callers(ix, one, of=of, left=left)),
+        "context": lambda symbol, include=None: _each(
+            symbol, lambda one, of: with_file_status(one, lambda: context(ix, one, include, of=of))
+        ),
+        "callers": lambda symbol: _each(symbol, lambda one, of: with_file_status(one, lambda: callers(ix, one, of=of, left=left))),
         "search": lambda pattern, path="": search(ix, pattern, path, left),
         "impact": lambda symbol, max_depth=3, direction="callers", include=None: impact(ix, symbol, max_depth, direction),
         "coupling": lambda file_path, scope=None, include_hints=True: coupling(repo, base, file_path),
@@ -342,10 +361,128 @@ def _each(symbol: str | list[str], ask: Callable[[str, int], str]) -> str:
     """The answer for a name; for several, one after the other, each below its name. *ask* hears how many share the room."""
     if isinstance(symbol, str):
         return ask(symbol, 1)
-    names = list(dict.fromkeys(symbol))
-    now, later = names[:MOST_AT_ONCE], names[MOST_AT_ONCE:]
+    now, later = _names(symbol)
     more = [f"Not answered, for {MOST_AT_ONCE} fit in one call; ask again: {', '.join(later)}"] if later else []
     return "\n\n".join([*(f"=== {name}\n{ask(name, len(now))}" for name in now), *more]) or "Give a name, or a list of names."
+
+
+def _names(symbol: list[str]) -> tuple[list[str], list[str]]:
+    """The first distinct names and any that need another call."""
+    names = list(dict.fromkeys(symbol))
+    return names[:MOST_AT_ONCE], names[MOST_AT_ONCE:]
+
+
+def _within_share(text: str, tokens: int) -> str:
+    if estimate_tokens(text) <= tokens:
+        return text
+    chars = tokens * 4 - len(_CUT)
+    if chars < 0:
+        return ""
+    end = text.rfind("\n", 0, chars)
+    return f"{text[:end]}\n{_CUT}" if end > 0 else _CUT
+
+
+class _ReplyPart(NamedTuple):
+    text: str
+    wide: bool = True
+    omitted: str = ""
+
+
+def _file_status(ctx: Context, name: str, unshown_files: Collection[str]) -> tuple[str, bool]:
+    """Tell the reader where a file was seen, and whether its requested side did not contain it."""
+    from code_intel.review.code_of import file_request  # the relay does not use the graph
+
+    if (request := file_request(name)) is None:
+        return "", False
+    path, old = request
+    ix = ctx.bix if old else ctx.hix
+    matches = ix.names.files(path)
+    if not old and path not in matches and (before := ctx.bix.names.file(path)) and (not matches or before == path):
+        old_only = f'`{before}` exists before the change only. To read it, ask context("{before}:b1-{MAX_PLACE_LINES}").'
+        return "\n\n".join(filter(None, (old_only, _unshown_note(before, unshown_files)))), True
+    return (_unshown_note(matches[0], unshown_files) if len(matches) == 1 else ""), False
+
+
+def _unshown_note(path: str, unshown_files: Collection[str]) -> str:
+    return f"`{path}` is in the change. It was not shown in any of the first reader's parts." if path in unshown_files else ""
+
+
+def _with_note(note: str, read: Callable[[], str]) -> str:
+    text = read()
+    return f"{note}\n\n{text}" if note else text
+
+
+def _range_parts(ix: Index, path: str, first: int, last: int, *, is_old: bool, note: str) -> list[_ReplyPart]:
+    from code_intel.review.code_of import place_context, place_lines  # the relay does not use the graph
+
+    exact = place_lines(ix, path, first, last, is_old=is_old)
+    parts = [_ReplyPart(f"{note}\n\n{exact}" if note else exact, False)]
+    extra = place_context(ix, path, first, last, is_old=is_old)
+    if extra:
+        side = "base " if is_old else ""
+        omitted = f"More context for `{path}` ({side}lines {first}-{last}) was left out for want of wide answer room."
+        parts.append(_ReplyPart(extra, omitted=omitted))
+    return parts
+
+
+def _requested_places(
+    report: Report, tool: str, args: dict[str, Any], unshown_files: Collection[str]
+) -> dict[str, Callable[[], list[_ReplyPart]]]:
+    """Line requests on either side and old-only file notices, which do not depend on wide answer room."""
+    from code_intel.review.code_of import named_place  # the relay does not use the graph
+
+    ctx, symbol = report.context, args.get("symbol")
+    accepted = {"symbol", "include"} if tool == "context" else {"symbol"}
+    if ctx is None or args.keys() - accepted:
+        return {}
+    if isinstance(symbol, str):
+        names = [symbol]
+    elif isinstance(symbol, list) and all(isinstance(name, str) for name in symbol):
+        names, _ = _names(symbol)
+    else:
+        return {}
+    out: dict[str, Callable[[], list[_ReplyPart]]] = {}
+    for name in names:
+        note, old_only = _file_status(ctx, name, unshown_files)
+        if old_only:
+            out[name] = lambda note=note: [_ReplyPart(note, False)]
+        elif tool == "context":
+            for ix, is_old in ((ctx.hix, False), (ctx.bix, True)):
+                if (place := named_place(ix, name, is_old=is_old)) is not None:
+                    out[name] = partial(_range_parts, ix, *place, is_old=is_old, note=note)
+    return out
+
+
+def _with_places(
+    tools: GraphTools,
+    tool: str,
+    args: dict[str, Any],
+    places: dict[str, Callable[[], list[_ReplyPart]]],
+    has_room: bool,
+    left: list[tuple[str, int]],
+) -> tuple[list[_ReplyPart], list[str], list[str]]:
+    """Mixed replies and the names they left unanswered. Exact ranges and old-only notices do not spend wide answer room."""
+    symbol = args["symbol"]
+    if isinstance(symbol, str):
+        return places[symbol](), [], []
+    names, later = _names(symbol)
+    parts: list[_ReplyPart] = []
+    no_room: list[str] = []
+    for name in names:
+        if name in places:
+            first, *extra = places[name]()
+            parts.append(_ReplyPart(f"=== {name}\n{first.text}", False))
+            parts.extend(extra)
+        elif has_room:
+            text = answer(tools.report, tools.repo, tool, {**args, "symbol": name}, left, unshown_files=tools.unshown_files)
+            parts.append(_ReplyPart(f"=== {name}\n{text}"))
+        else:
+            no_room.append(name)
+    if no_room:
+        parts.append(_ReplyPart(f"{_WIDE_USED}\nNot shown: {', '.join(no_room)}.", False))
+    if later:
+        parts.append(_ReplyPart(f"{len(later)} names left out. Ask for them in groups of up to {MOST_AT_ONCE}.", False))
+    return parts, no_room, later
 
 
 def _review_context(report: Report, tokens: int, flag: str | None, page: int) -> str:
@@ -384,15 +521,27 @@ def _served(tools: GraphTools, draw: int, tool: str, args: dict[str, Any]) -> st
         tools.keep(draw, begun, {"tool": FOUND, "args": args, "chars": len(text), "first": text, "in_time": False})
         return text
     left_out: list[tuple[str, int]] = []
-    if not (gone := tools.used_up(draw)):
-        text = tools.gave(draw, answer(tools.report, tools.repo, tool, args, left_out), left_out)
+    not_shown: list[str] = []
+    places = _requested_places(tools.report, tool, args, tools.unshown_files) if tool in ("context", "callers") else {}
+    if not (gone := tools.used_up(draw, wide=not places)):
+        if places:
+            wide_gone = tools.used_up(draw)
+            parts, no_room, later = _with_places(tools, tool, args, places, not wide_gone, left_out)
+            not_shown = [*no_room, *later]
+            if no_room:
+                gone = wide_gone
+        else:
+            parts = [_ReplyPart(answer(tools.report, tools.repo, tool, args, left_out, unshown_files=tools.unshown_files))]
+        text = tools.gave(draw, parts, left_out)
         if (left := tools.left(draw)) is not None and left < SOON_OVER:
             text += f"\n\n[About {max(left, 0):.0f} seconds are left for questions. Ask for the last that you need in one call, then write your answer.]"
     else:
-        text = NO_MORE
+        text = _WIDE_USED if gone == ROOM else NO_MORE
     tools.saw(draw, sites(text))
     said = {"tool": tool, "args": args, "chars": len(text), "first": text.split("\n", 1)[0][:200], "in_time": not gone}
     said |= {"used_up": gone} if gone else {}
+    if not_shown:
+        said["not_shown"] = not_shown
     tools.keep(draw, begun, said)
     return text
 
@@ -404,7 +553,7 @@ class Clock:
 
     seconds: float = ASKING_SECONDS
     turns: int | None = None
-    tokens: int | None = None  # of all that is read: the question and the answers
+    tokens: int | None = None  # the question and wide answers; explicit file ranges are exempt
     question: int = 0  # of these the question's
     again: float = 0.0  # what a token costs that is sent once more, where a new one costs 1: each turn takes so much of all before it
 
@@ -415,10 +564,19 @@ class GraphTools:
     ``with GraphTools(report, repo) as tools:`` then, per codex run, ``draw = tools.next_draw()``,
     ``tools.overrides(draw)`` for its ``-c`` arguments and, after it, ``tools.record(draw, ...)``."""
 
-    def __init__(self, report: Report, repo: Path, offered: Collection[str] = TOOLS, clock: Clock | None = None):
+    def __init__(
+        self,
+        report: Report,
+        repo: Path,
+        offered: Collection[str] = TOOLS,
+        clock: Clock | None = None,
+        *,
+        unshown_files: Collection[str] = (),
+    ):
         """*offered*: the tools that the model sees. *clock*: how long they answer; it can be set while they do."""
         self.clock = clock or Clock()
         self.report, self.repo, self.offered = report, Path(repo), [tool for tool in (*TOOLS, FOUND) if tool in offered]
+        self.unshown_files = frozenset(unshown_files)
         self.folder: Path | None = None
         self._server: socketserver.ThreadingUnixStreamServer | None = None
         self._lock = threading.Lock()
@@ -503,10 +661,20 @@ class GraphTools:
                 self._open[draw], self._quiet[draw] = self._open[draw] - 1, time.monotonic()
 
     def _room(self, draw: int, tokens: int) -> int:
-        """Of *tokens*, how many the next answers may have."""
+        """Of *tokens*, how many the next wide answers may have."""
         return int(tokens - self.clock.question - self._given[draw] - self._again.get(draw, 0.0))
 
-    def used_up(self, draw: int) -> str:
+    def _share(self, draw: int, tokens: int) -> int:
+        """Room for one reply, with a share for calls already waiting and for each round still to come."""
+        clock = self.clock
+        future = max(clock.turns - self._turns[draw], 0) if clock.turns is not None else 0
+        rereads = future * clock.again
+        # Keep the future charge for what is already read, then divide the rest at the price of reading each new reply again.
+        room = self._room(draw, tokens) - rereads * (clock.question + self._given[draw])
+        calls = max(self._open[draw], 1) + future
+        return min(ROOM_TOKENS, max(int(room / ((1 + rereads) * calls)), 0))
+
+    def used_up(self, draw: int, *, wide: bool = True) -> str:
         """What there is no more of for this call of *draw*, "" where it still gets an answer."""
         with self._lock:
             now, most = time.monotonic(), self.clock
@@ -514,7 +682,7 @@ class GraphTools:
                 return f"its {most.seconds:.0f} seconds"
             if most.turns is not None and self._turns[draw] > most.turns:
                 return f"its {most.turns} rounds of questions"
-            return ROOM if most.tokens is not None and self._room(draw, most.tokens) <= 0 else ""
+            return ROOM if wide and most.tokens is not None and self._share(draw, most.tokens) <= 0 else ""
 
     def left(self, draw: int) -> float | None:
         """The seconds in which calls of *draw* still get an answer; None before the first one."""
@@ -527,24 +695,33 @@ class GraphTools:
             self.issues.setdefault(draw, []).append(issue)
             return f"Noted, {len(self.issues[draw])} in all."
 
-    def gave(self, draw: int, text: str, left: list[tuple[str, int]]) -> str:
-        """The answer as it goes out: no longer than there is room for, and with what is left for others."""
+    def gave(self, draw: int, parts: list[_ReplyPart], left: list[tuple[str, int]]) -> str:
+        """Explicit file ranges go out in full. Only the wide parts use the call's share of answer room."""
         with self._lock:
             most, said = self.clock, ""
+            body = [part.text for part in parts]
             if most.tokens is not None:
-                room = max(
-                    self._room(draw, most.tokens), 0
-                )  # it can be gone since this one was let in: others of the same turn were answered first
-                if estimate_tokens(text) > room:
-                    text = f"{text[: max(text.rfind(chr(10), 0, room * 4), 0)]}\n[cut here: there is no room for more]"
-                self._given[draw] += estimate_tokens(text)
+                share = self._share(draw, most.tokens)
+                wide = sum(part.wide for part in parts)
+                for n, part in enumerate(parts):
+                    if part.wide:
+                        text = _within_share(part.text, share // wide)
+                        if part.omitted and text in ("", _CUT):
+                            body[n] = part.omitted
+                            wide -= 1
+                            continue
+                        spent = estimate_tokens(text)
+                        self._given[draw] += spent
+                        share, wide = share - spent, wide - 1
+                        body[n] = text
                 turns = f"Rounds of questions left: {most.turns - self._turns[draw]}. " if most.turns is not None else ""
                 room = max(self._room(draw, most.tokens), 0)
-                last = room < _TOO_LITTLE or (most.turns is not None and self._turns[draw] >= most.turns)
-                one_more = room < most.tokens // 6 or (most.turns is not None and self._turns[draw] == most.turns - 1)
+                last = room < _TOO_LITTLE if most.turns is None else self._turns[draw] >= most.turns
+                one_more = room < most.tokens // 6 if most.turns is None else self._turns[draw] == most.turns - 1
                 said = "This was the last round: write your answer now." if last else f"{turns}Tokens of answers left: {room:,}."
                 if one_more and not last:  # said before it, for afterwards nothing can be asked any more
                     said += " The next round of questions is the last one: ask all that is still open, and then write your answer."
+            text = "\n\n".join(filter(None, body))
             self.answers.setdefault(draw, []).append(text)
             self.left_out.setdefault(draw, set()).update(left)
             return f"{text}\n\n[{said}]" if said else text

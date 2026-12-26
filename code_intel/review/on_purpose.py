@@ -126,6 +126,10 @@ def is_code(ix: Index, path: str, line: int, *, of_a_test: bool = False) -> bool
     return (of_a_test or not is_test(ix, path, line)) and words != ix.snap.line(path, line).strip()
 
 
+def is_docs(path: str) -> bool:
+    return PurePosixPath(path).suffix in _DOCS
+
+
 def _added_words(ctx: Context, path: str) -> Iterable[tuple[int, str]]:
     """The lines of a comment, a docstring or the docs that the change adds to the file, without what marks them as such; none of a test."""
     added = ctx.added_by_file[path]
@@ -153,7 +157,7 @@ def _lines_with_words(side: Snapshot, path: str, *, idle: bool = False) -> list[
     """Each line of the file with the comment or the docstring on it, or all of it in the docs. None where no grammar reads the file. *idle*: with a text that stands
     in the code by itself and is no docstring, too."""
     lines = side.lines(path)
-    if PurePosixPath(path).suffix in _DOCS:
+    if is_docs(path):
         return [(n, text) for n, line in enumerate(lines, 1) if (text := line.strip())]
     if (tree := syntax_tree(path, "\n".join(lines).encode(), in_part=True)) is None:
         return []

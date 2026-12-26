@@ -180,6 +180,32 @@ def _run(repo, monkeypatch, capsys, ask, *more: str) -> dict:
     return json.loads(capsys.readouterr().out.splitlines()[-1])
 
 
+def test_graph_reader_is_told_which_files_were_absent_from_all_first_parts(git_repo, monkeypatch):
+    repo = git_repo("first-part-coverage")
+    shown, omitted = "docs/providers-reference.rst", "docs/configuration.rst.jinja2"
+    repo.write("docs/intro.rst", "An introduction.\n")
+    repo.commit("the project docs")
+    repo.write(shown, "The providers.\n")
+    repo.write(omitted, "The configuration.\n")
+    repo.commit("the new reference")
+    diff = repo.git("diff", "HEAD~1", "HEAD", "--", shown) + "\n"
+    got: list[frozenset[str]] = []
+
+    def look(_report, _repo, asked, model, **_options):
+        got.append(asked.unshown_files)
+        return flows.Flows([], [], 0.0, 0, [Use(model)], answer=EMPTY)
+
+    monkeypatch.setattr(flows, "look", look)
+    with flows.graphs(repo.path, "HEAD~1", "HEAD") as (report, _change):
+        read = flows.Read(diff, unread={omitted: "1 changed line"})
+        questions = alone.questions(repo.path, report, diff, "", "m", read.unread)
+        assert omitted in questions.texts[0]  # naming the file is not showing its diff or its lines
+        one = flows.First(read, questions, [EMPTY], [Use("m", input=1_000)], [], [], [])
+        flows.in_one_text(report, repo.path, "m", one, None, [], 10, None)
+
+    assert got == [frozenset({omitted})]
+
+
 def test_nothing_that_breaks_is_an_empty_list_and_nobody_who_reads_it_is_an_error(change, monkeypatch, capsys):
     repo, _report = change
     said = _run(repo, monkeypatch, capsys, _model(EMPTY)[0])
@@ -411,6 +437,22 @@ def test_a_line_of_a_test_disproves_a_point_about_a_test_and_no_other(change, mo
     said = _run(repo, monkeypatch, capsys, _model(answer, alone=json.dumps({"issues": points}))[0])
     assert [issue["what"] for issue in said["issues"]] == ["The cart is wrong."]
     assert [(gone["what"], gone["at"]) for gone in said["dropped"]] == [("The test fails.", shows["at"])]
+
+
+def test_a_line_of_the_docs_disproves_a_point_about_the_docs_and_no_other(change, monkeypatch, capsys):
+    """A model said that a file which the docs include is missing. The line that names it was found, and did not count, for it is no code."""
+    repo, _report = change
+    repo.write("docs/pay.md", "# Pay\n\nThe cart gives a total.\n")
+    repo.write("tests/test_pay.py", "# the docs say all\nX = 1\n")
+    repo.commit("the docs")
+    shows = {"at": "docs/pay.md:3", "code": "The cart gives a total.", "why": "It is there."}
+    of_a_test = {"at": "tests/test_pay.py:1", "code": "# the docs say all", "why": "A test says so."}
+    points = [ALONE | {"path": "docs/pay.md", "line": 1, "what": "The docs say nothing."}, ALONE | {"what": "The cart is wrong."}]
+    points += [ALONE | {"path": "docs/pay.md", "line": 3, "what": "The docs are wrong."}]
+    answer = json.dumps({"dropped": [{"n": 1} | shows, {"n": 2} | shows, {"n": 3} | of_a_test], "issues": []})
+    said = _run(repo, monkeypatch, capsys, _model(answer, alone=json.dumps({"issues": points}))[0])
+    assert {issue["what"] for issue in said["issues"]} == {"The cart is wrong.", "The docs are wrong."}
+    assert [(gone["what"], gone["at"]) for gone in said["dropped"]] == [("The docs say nothing.", "docs/pay.md:3")]
 
 
 @pytest.mark.parametrize(
