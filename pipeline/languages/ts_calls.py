@@ -385,6 +385,9 @@ class TsCallTracer:
         self._with_defaults: dict[ClassInfo, ClassInfo] = {}
         self.constants = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT}
         self.only_names = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and IS_A_NAME in (n.metadata or {})}
+        names = {i.rpartition(":")[0]: i for i in self.only_names}
+        #: Such a constant -> the interface or type of its name in the file, ``interface X`` beside ``const X: X = make()``: who uses the name has a link to both
+        self.type_of = {names[at]: n.id for n in graph.iter_nodes() if n.kind in _ONLY_TYPES and (at := n.id.rpartition(":")[0]) in names}
         self.nodes_by_file: dict[str, list] = defaultdict(list)
         for n in graph.iter_nodes():
             if n.file_path.startswith("frontend/"):
@@ -3660,9 +3663,9 @@ class _Walker:
         for built in self.building:
             self.tr.built[self.m.path, built].append((target, 0.8 if tier == "receiver_method" else 1.0, place))
         if self.names:
-            self.tr.used += [(place, caller, name) for name in self.names if name is not None]
-        for name in self.typed_names:
-            if name is not None and name != caller:
+            self.tr.used += [(place, caller, name) for name in self._with_types(self.names)]
+        for name in self._with_types(self.typed_names):
+            if name != caller:
                 self.tr.called[caller, name] += places_of(place)
                 metadata = {"resolution_tier": tier, **place, "call_kind": kind, "language": "typescript"}
                 self.edges.append(Edge(source_id=caller, target_id=name, type=etype, metadata=metadata))
@@ -3684,6 +3687,13 @@ class _Walker:
             )
         )
         self.tr.stats[f"{kind}:{tier}"] += 1
+        if target in self.tr.type_of:
+            self.names, self.typed_names = [], []
+            self.edge(site, named, self.tr.type_of[target], tier, kind, etype)
+
+    def _with_types(self, names: list[str | None]) -> list[str]:
+        """Each of these, and the type that has the name of a constant among them, see ``type_of``."""
+        return [one for name in names if name is not None for one in (name, self.tr.type_of.get(name)) if one is not None]
 
     def _tier(self, mod: Module) -> str:
         return "same_file" if mod is self.m else "import_resolved"

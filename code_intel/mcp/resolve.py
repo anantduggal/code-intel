@@ -408,7 +408,7 @@ def _clear_best(q: str, ids: list[str], symbols: SymbolIndex) -> bool:
 
     def rank(node_id: str) -> tuple:
         e = symbols.entries[node_id]
-        return (q not in (e.name, e.key), e.is_test, pin_priority(e.id, e.kind))
+        return (q not in (e.name, e.key), e.is_test, pin_priority(e.id, e.kind, e.only_a_name))
 
     best = rank(ids[0])
     return best < rank(ids[1]) and best[:2] == (False, False)

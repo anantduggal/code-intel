@@ -7,15 +7,19 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from code_intel.advanced.resolve import resolve as by_kind
 from code_intel.advanced.tests_for import dependents
 from code_intel.advanced.trace import _expand
 from code_intel.cli import cli
+from code_intel.cli_graph.resolve import resolve as by_graph
 from code_intel.db import GraphStore
+from code_intel.mcp.resolve import resolve_symbol
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _batch_bfs
 from code_intel.pr.report import build_report
 from code_intel.tests.graph_fixture import build_graph, write_repo
 from code_intel.tests.review_fixture import git
+from search.symbols import SymbolIndex
 
 USES = """import { Shop } from './shop'
 
@@ -54,11 +58,16 @@ def test_a_cast_to_what_makes_it_leads_to_the_class_and_to_the_interface_of_that
 
 @pytest.mark.parametrize("kind", ["interface Shop { id: number }", "type Shop = { id: number }"])
 def test_a_constant_takes_nothing_from_a_type_of_its_name(tmp_path: Path, kind: str) -> None:
+    """``const Shop: Shop``: who calls it breaks when the type changes, and has a link to both."""
     use = "import { Shop } from './shop'\n\nexport class Does implements Shop { id = 1 }\nexport interface More extends Shop { tax: number }\n"
-    shop = f"import {{ make }} from 'pkg'\n\n{kind}\nconst Shop = make({{ id: 1 }})\n\nexport {{ Shop }}\n"
-    found = build_graph(tmp_path, {"src/shop.ts": shop, "src/use.ts": use}).iter_edges()
-    to_the_type = {(e.source_id.split(":")[1], e.type.value) for e in found if e.target_id.endswith((":Shop:Interface", ":Shop:TypeAlias"))}
-    assert {("Does", "IMPLEMENTS"), ("More", "EXTENDS")} <= to_the_type
+    use += "export function calls() { return Shop(1) }\nexport function shows() { return <Shop /> }\n"
+    shop = f"import {{ make }} from 'pkg'\n\n{kind}\nconst Shop: Shop = make({{ id: 1 }})\n\nexport {{ Shop }}\n"
+    found = build_graph(tmp_path, {"src/shop.ts": shop, "src/use.tsx": use}).iter_edges()
+    to = {(e.source_id.split(":")[1], e.type.value, e.target_id.rpartition(":")[2]) for e in found if ":Shop:" in e.target_id}
+    named = kind.split()[0].replace("type", "TypeAlias").replace("interface", "Interface")
+    users = {("calls", "CALLS"), ("shows", "RENDERS")}
+    assert {("Does", "IMPLEMENTS", named), ("More", "EXTENDS", named)} <= to
+    assert {(*user, one) for user in users for one in (named, "Constant")} <= to
 
 
 def test_who_uses_a_name_is_told_once_and_as_near_as_without_it(tmp_path: Path) -> None:
@@ -256,6 +265,23 @@ def _callers(tmp_path: Path, asked: str, files: dict[str, str]) -> str:
     said = CliRunner().invoke(cli, ["callers", asked, *where], env={"COLUMNS": "150"})
     assert said.exit_code == 0, said.output
     return said.output
+
+
+def test_a_plain_name_leads_to_what_the_constant_is_a_name_for(tmp_path: Path) -> None:
+    """``Bar`` is a constant in both files. Whoever asks for it means the one that is made there, not the one that loads it."""
+    files = {
+        "src/shop/bar.tsx": "import { connect } from 'react-redux'\n\nfunction Inner() { return <b /> }\nexport const Bar = connect()(Inner)\n",
+        "a.tsx": f"{_LAZY}const Bar = lazy(() => import('./src/shop/bar').then((m) => ({{ default: m.Bar }})))\nexport const head = () => <Bar />\n",
+    }
+    graph = build_graph(tmp_path, files)
+    with GraphStore(tmp_path / "out" / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        found = (
+            by_graph(adapter, "Bar").node_id,
+            by_kind(adapter, "Bar").candidates[0].id,
+            resolve_symbol("Bar", adapter, SymbolIndex.from_graph(graph)).node_id,
+        )
+    assert found == ("src/shop/bar.tsx:Bar:Constant",) * 3
 
 
 def test_a_changed_field_names_who_calls_the_constant_that_holds_it(tmp_path: Path) -> None:

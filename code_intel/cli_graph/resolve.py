@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
-from code_intel.db import LINKS, among, in_any_letters
+from code_intel.db import LINKS, ONLY_A_NAME, among, in_any_letters
 from code_intel.dispatch import StoredFits, groups_through
 from code_intel.mcp.resolve import also_fields, are_versions, by_path, elsewhere, fields_beside, fields_meant, in_file, with_versions
 from code_intel.models import is_nested_def
@@ -182,22 +182,30 @@ def _with_ids(adapter: Any, ids: list[str]) -> list[dict[str, Any]]:
     return _rows_to_dicts(adapter.query(f"{_NODES}id {among('ids')}", {"ids": ids}))
 
 
-def _kind_rank(c: dict[str, Any]) -> float:
-    """Class/function (or another kind of type or function), method, nested def (``outer.inner``), constant, file."""
+def _only_names(adapter: Any, cands: list[dict[str, Any]]) -> set[str]:
+    """Those of them that are only a name for what they hold: ``const Bar = lazy(() => import("./bar"))``."""
+    constants = [c["id"] for c in cands if c["kind"] == "Constant"]
+    of_these = f"SELECT a.id FROM CodeNode a WHERE a.id {among('ids')} AND {ONLY_A_NAME}"
+    return {i for (i,) in adapter.query(of_these, {"ids": constants})} if len(cands) > 1 and constants else set()
+
+
+def _kind_rank(c: dict[str, Any], only_names: set[str]) -> float:
+    """Class/function (or another kind of type or function), method, nested def (``outer.inner``), constant, one that is only a name, file."""
     if is_nested_def(c.get("id") or "", c["kind"]):
         return _KIND_RANK["Method"] + 0.5
-    return _KIND_RANK.get(c["kind"], 0)
+    return _KIND_RANK.get(c["kind"], 0) + 0.5 * (c.get("id") in only_names)
 
 
 def rank_candidates(adapter: Any, cands: list[dict[str, Any]], callers: dict[str, int] | None = None) -> list[dict[str, Any]]:
     """Best first: non-test, then kind (class/function, method, constant), then most callers, then path, line and id.
     *callers*: what :func:`caller_counts` says of them, when the caller knows it already."""
     counts = caller_counts(adapter, [c["id"] for c in cands]) if callers is None else callers
+    names = _only_names(adapter, cands)
     for c in cands:
         c["callers"] = counts.get(c["id"], 0)
     return sorted(
         cands,
-        key=lambda c: (c["is_test"], _kind_rank(c), -c["callers"], c["file_path"], c["start_line"] or 0, c["id"]),
+        key=lambda c: (c["is_test"], _kind_rank(c, names), -c["callers"], c["file_path"], c["start_line"] or 0, c["id"]),
     )
 
 
@@ -250,10 +258,10 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
         unknown = f"No symbol named `{q}` in the graph. Try `code-intel where {q}` or a search."
         return Resolution(None, message=elsewhere(q, adapter) or unknown)
     ranked = rank_candidates(adapter, cands, caller_counts(adapter, [c["id"] for c in cands], ASIDE_EDGES) if how == "field" else None)
-    best = ranked[0]
+    best, names = ranked[0], _only_names(adapter, ranked)
     versions = [each for each in ranked if each is best or are_versions((best["id"], each["id"]))]
     others = [each for each in ranked if each not in versions]
-    clear = bool(others) and not best["is_test"] and (others[0]["is_test"] or _kind_rank(best) < _kind_rank(others[0]))
+    clear = bool(others) and not best["is_test"] and (others[0]["is_test"] or _kind_rank(best, names) < _kind_rank(others[0], names))
     if clear:
         ranked = versions + others  # the versions are told, or listed: `--pick` counts in the same order
     if pick is not None:
