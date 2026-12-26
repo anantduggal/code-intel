@@ -245,6 +245,24 @@ class TsFiles:
         """Whether it can name a file of the repository."""
         return bool(specifier) and (specifier.startswith(".") or not self._outside(specifier))
 
+    def taken_by_a_pattern(self, path: str, gone: Node) -> dict[int, set[int]]:
+        """Where a pattern takes the member out of an object, and the lines that use what it gives under its name there: not one that something further
+        inside binds anew."""
+        out: dict[int, set[int]] = defaultdict(set)
+        file = self._file(path) if "." in qual_of(gone.id) else _File()
+        for part, _ in file.taken.get(gone.name, ()):
+            given: set[str] = set()
+            pattern_names(part, given)
+            for name in given:
+                home = binder(part, name)
+                uses = {
+                    at.start_point[0] + 1
+                    for at, on in file.used.get(name, ())
+                    if on is None and home is not None and binder(at, name) == home
+                }
+                out[part.start_point[0] + 1] |= uses - {part.start_point[0] + 1}
+        return out
+
     @staticmethod
     def _answer(line: int, found: Found | None, *, called: bool = False) -> Iterator[tuple[int, Answer]]:
         if found is not None:

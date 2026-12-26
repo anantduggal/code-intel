@@ -256,7 +256,20 @@ def test_a_method_that_goes_is_missed_only_where_its_type_has_a_part_in_the_call
     repo.write("src/given.rs", "pub struct Out;\npub fn it() -> crate::Pair<u8> { crate::Pair(1) }\n")
     repo.write("src/main.rs", USERS + NEW)
     findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
-    assert {e.line for f in findings for e in f.evidence if e.path == "src/main.rs"} == _marked(USERS + NEW)
+    can = {int(at.rpartition(":")[2]) for f in findings for at in f.facts.get("may_be", ()) if at.startswith("src/main.rs:")}
+    assert {e.line for f in findings for e in f.evidence if e.path == "src/main.rs"} | can == _marked(USERS + NEW)
+    assert can == {
+        10,
+        11,
+        12,
+        13,
+        15,
+        17,
+        20,
+        28,
+        29,
+        32,
+    }  # no link leads from these, ``(-o).to_string()``: the word is there, and that is no error
 
 
 def test_what_a_derive_gives_is_not_gone(git_repo) -> None:
