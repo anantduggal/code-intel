@@ -512,6 +512,9 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review can end while a graph lookup is still computing.** It keeps the model's
+  findings and says which lookups were unfinished. Git processes and scratch folders
+  from the lookup are cleaned up before exit.
 - **A `code-intel review` that is stopped no longer leaves a model running.** When a CI job with `--draws 2`, `--units` or `--backend claude` was cancelled, the programs that it had
   asked went on, on your account, and their temporary folders stayed. After Ctrl-C the review could wait until every answer was there. Now they end with the review, a question to the
   Anthropic API is given up, and nothing new is asked. The review by Codex as an agent ended its model already; it no longer
