@@ -25,6 +25,7 @@ from code_intel.review.engine import review
 from code_intel.review.issues import Issue
 from code_intel.review.model import Report
 from code_intel.tests.conftest import GitRepo
+from code_intel.tests.test_review_issues import FLAGGED
 
 # head lines: 1 LIMIT, 8-11 g (new), 14-15 class Order and its field, 17-18 double, 19-20 the __main__ block.
 # base lines: 8-9 old_api (removed), 12-13 class Order and its field, 15-16 double, 17-18 the __main__ block.
@@ -332,9 +333,77 @@ def test_a_unit_with_no_answer_is_left_out_and_the_review_still_prints(git_repo,
 def test_when_every_unit_fails_the_unit_review_alone_stops_with_the_reason(git_repo, monkeypatch):
     """Nothing reviewed is never a clean pass: with --units-only and no unit answered, the review stops (exit 2)."""
     repo = _shop(git_repo("shop"))
-    res = _units_review(repo, _units_answer(lambda _p: "the model went away"), monkeypatch, "--units-only")
-    assert res.exit_code == 2 and res.stdout.strip() == ""
+    res = _units_review(
+        repo, _units_answer(lambda _p: "the model went away"), monkeypatch, "--units-only", "--out", str(repo.path / "out.json")
+    )
+    data = json.loads(res.stdout)
+    assert (res.exit_code, data["headline"], data["verdict"], data["issues"]) == (2, "This change has no review", "incomplete", [])
+    assert (
+        json.loads((repo.path / "out.json").read_text())["problems"] == data["problems"] and "the unit review failed" in data["problems"][0]
+    )
     assert "the unit review failed (UnitsFailed: every unit failed; the first: the call for the unit" in res.stderr
+
+
+def test_a_unit_that_a_safety_check_stopped_is_not_sent_again(git_repo, monkeypatch):
+    """Each was sent once more after ten seconds, by itself: what OpenAI flags counts on the user's account."""
+    sent: list[str] = []
+
+    def stops(prompt: str, _model: str) -> str:
+        sent.append(prompt)
+        raise backend.WasEnded("codex", FLAGGED)
+
+    res = _units_review(_shop(git_repo("shop")), stops, monkeypatch, "--units-only")
+    [problem] = json.loads(res.stdout)["problems"]
+    assert res.exit_code == 2 and len(sent) == len(set(sent)) > 1, len(sent)
+    assert "safety check ended the run. A second run can go through" in problem and "twice" not in problem and "WasEnded" not in problem
+    assert FLAGGED in problem, problem
+
+
+@pytest.mark.parametrize("stopped", ["double (", ""], ids=["one unit", "every unit"])
+def test_beside_the_whole_change_review_a_stopped_unit_is_told_in_the_services_words(git_repo, monkeypatch, stopped):
+    """The note ended in the middle of the sentence, before them, and spoke of a retry that a stopped unit does not get."""
+
+    def stops(prompt: str) -> None:
+        if stopped in prompt:
+            raise backend.WasEnded("codex", FLAGGED)
+
+    res = _units_review(_shop(git_repo("shop")), _units_answer(stops), monkeypatch)
+    [note] = [n for n in json.loads(res.stdout)["notes"] if n.startswith("UNIT REVIEW")]
+    assert res.exit_code == 0 and FLAGGED in note and "after a retry" not in note and "twice" not in note, note
+
+
+@pytest.mark.parametrize("why", [FLAGGED, "the model went away"], ids=["stopped", "raises twice"])
+def test_a_unit_that_was_read_fewer_times_than_asked_is_named(git_repo, monkeypatch, why):
+    """One of its two readings has no answer: half of what is asked of it was missing without a word, but in the JSON's statistics."""
+    asked: list[str] = []
+
+    def second(prompt: str) -> str | None:
+        asked.append(prompt)
+        if "double (" not in prompt or asked.count(prompt) == 1:
+            return None
+        if why == FLAGGED:
+            raise backend.WasEnded("codex", why)
+        return why
+
+    res = _units_review(_shop(git_repo("shop")), _units_answer(second), monkeypatch, "--units-only")
+    [note] = [n for n in json.loads(res.stdout)["notes"] if n.startswith("UNIT REVIEW: 1 unit(s) read fewer times than asked")]
+    assert res.exit_code == 0 and why in note and "Order.double:Method" in note, note
+
+
+def test_a_finding_whose_check_was_stopped_says_so_and_a_note_says_why(git_repo, monkeypatch):
+    """It said "verify failed: WasEnded" and nothing more."""
+
+    def stops(_prompt: str, _model: str) -> str:
+        raise backend.WasEnded("codex", FLAGGED)
+
+    monkeypatch.setattr(backend, "checker", lambda _name: ("codex", stops, "codex-x"))
+    monkeypatch.setattr(backend, "same_family", lambda _reviewer: None)
+    res = _units_review(_shop(git_repo("shop")), _units_answer(lambda _p: None), monkeypatch, "--units-only", "--checker", "auto")
+    data = json.loads(res.stdout)
+    assert res.exit_code == 0 and "WasEnded" not in res.output
+    assert any("verify failed: OpenAI's safety check ended the run" in issue["why"] for issue in data["issues"]), data["issues"]
+    [note] = [n for n in data["notes"] if FLAGGED in n]
+    assert note.startswith("UNVERIFIED: 1 finding(s) were not checked: OpenAI's safety check ended the run. "), note
 
 
 def test_when_every_unit_fails_the_whole_change_review_stands_alone(git_repo, monkeypatch):

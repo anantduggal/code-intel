@@ -28,6 +28,11 @@ from code_intel.review.render import issue_comment, render_answer, render_answer
 CART = "def total(items):\n    return sum(items)\n"
 CART_HEAD = "def total(items):\n    if not items:\n        return None\n    return sum(items)\n"
 API = "from shop.cart import total\n\n\ndef checkout(items):\n    return total(items) + 1\n"
+#: What OpenAI says, whole, when its safety check ends a run.
+FLAGGED = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that "
+    "requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+)
 
 CALLER = {
     "path": "shop/api.py",
@@ -1046,7 +1051,9 @@ def test_the_older_pass_does_not_take_an_unreadable_answer_for_an_empty_one(shop
     """The command took the error for a model that is not there, warned, and ended with 0."""
     monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model: answer)
     code, out, err = run(shop, "--no-model", "--llm", "--llm-draws", "1", *options)
-    assert (code, out) == (2, "") and "Error: the LLM pass failed (UnreadAnswer: the model's answer cannot be read" in err
+    assert (
+        code == 2 and "This change has no review" in out and "the LLM pass failed (UnreadAnswer: the model's answer cannot be read" in err
+    )
 
 
 def test_the_older_pass_ends_an_answer_that_reached_its_limit_and_goes_on_without_a_key(shop, monkeypatch):
@@ -1056,7 +1063,7 @@ def test_the_older_pass_ends_an_answer_that_reached_its_limit_and_goes_on_withou
     for error, ends in ((backend.UnreadAnswer("the review reached its output token limit"), 2), (TypeError("no key"), 0)):
         monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model, error=error: (_ for _ in ()).throw(error))
         code, _out, err = run(shop, "--no-model", "--llm", "--llm-draws", "1")
-        assert code == ends and ("Error: " if ends else "Warning: ") + "LLM pass failed" in err.replace("the LLM", "LLM")
+        assert code == ends and ("Error: the model review failed (the LLM pass failed" if ends else "Warning: LLM pass failed") in err
 
 
 def test_a_review_tells_every_problem_that_the_model_found(shop, monkeypatch):
@@ -2131,20 +2138,29 @@ def test_without_the_other_family_the_same_family_checks_and_the_review_says_so(
     assert data["notes"][0].startswith("CHECKED BY THE SAME MODEL FAMILY for 1 call(s): the codex CLI is not on PATH")
 
 
-def test_when_the_other_family_fails_the_same_family_answers_that_call_and_the_rest(shop, model, monkeypatch):
+@pytest.mark.parametrize(
+    ("fails", "told", "whole"),
+    [
+        (lambda: RuntimeError("usage limit reached"), "RuntimeError", "RuntimeError: usage limit reached"),
+        (lambda: backend.WasEnded("codex", FLAGGED), "OpenAI's safety check ended the run", FLAGGED),
+    ],
+    ids=["a limit", "a safety check"],
+)
+def test_when_the_other_family_fails_the_same_family_answers_that_call_and_the_rest(shop, model, monkeypatch, fails, told, whole):
     model["issues"] = [CALLER]
     other: list[str] = []
 
     def out_of_budget(prompt: str, _model: str) -> str:
         other.append(prompt)
-        raise RuntimeError("usage limit reached")
+        raise fails()
 
     monkeypatch.setattr(backend, "checker", lambda _name: ("codex", out_of_budget, "codex-x"))
     monkeypatch.setattr(backend, "same_family", lambda _r: ("fake-claude", _verdicts, "claude-x"))
     data = json.loads(run(shop, "--format", "json")[1])
     assert len(other) == 1 and data["unchecked"] == "" and data["unverified"] == 0  # checked, not left unverified
-    assert data["checked_by"] == "claude-x (same family: the codex check failed: RuntimeError)"
-    assert data["stats"]["checker"]["errors"] == ["RuntimeError: usage limit reached"]
+    assert data["checked_by"] == f"claude-x (same family: the codex check failed: {told})"
+    [error] = data["stats"]["checker"]["errors"]
+    assert whole in error
 
 
 def test_after_one_failure_the_other_family_is_not_asked_again():

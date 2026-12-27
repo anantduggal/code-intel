@@ -282,8 +282,9 @@ An error that code-intel's own checks prove and that the review by Codex gave no
 
   Where the graph is not ready after 120 seconds, the review is the one without a graph, and a line says that the code around the change was not checked. Where it cannot be built, the
   same model reads the pull request with its changed files whole, and the review says that too. When no changed file is in a language that the graph reads, and with `--quick`, there is no graph and
-  the change is asked about alone. Once the model is asked, it is not asked again: when it gives no answer and had handed in nothing, the review has no issues, names in its notes what the
-  graph noticed and nobody checked, says `incomplete`, and ends with exit 2. Of an answer that nobody can read, what was handed in before it stands, and the review says that there can be more.
+  the change is asked about alone. Once the model is asked, it is not asked again: when it gives no answer and had handed in nothing, the review says "This change has no review" and why, names in its notes what the
+  graph noticed and nobody checked, is `incomplete`, and ends with exit 2. The safety check of OpenAI, or of the service in your Codex config, can end a run in this way, also on an ordinary change: a second run can go through, and `--backend claude`
+  has Claude read it. `--quick` and the other reviews say the same. Of an answer that nobody can read, what was handed in before it stands, and the review says that there can be more.
 
   Without the graph, Codex opens the files itself. It walks the
   changed functions, the riskiest first and at most eight a question. For each of these it is asked to name every kind of input,
@@ -413,7 +414,7 @@ items. A change with more than 40 units has its largest ones reviewed, and the r
 The model answers each unit once per draw, with one question set: does the change break what a caller expects, an
 error path, state or data consistency, or concurrency, or leave something that should have changed with it? It gives
 the lines as evidence. A reply with no answer is asked once more, and a call that fails is made once more after 10
-seconds; a unit still without an answer is left out and listed (`stats.units_failed`), never read as "no issues". When
+seconds, but not one that a safety check stopped; a unit still without an answer is left out and listed (`stats.units_failed`), never read as "no issues". When
 every unit fails, `--units-only` stops with exit 2, since nothing was reviewed; with `--units` the whole-change review
 stands alone and a note says so. The claims are grounded and deduplicated like any model review's.
 

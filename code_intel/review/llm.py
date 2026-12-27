@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from code_intel.review import cited, severity
-from code_intel.review.backend import UnreadAnswer, why_it_ended
+from code_intel.review.backend import UnreadAnswer, in_short, why_it_ended
 from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
@@ -862,7 +862,7 @@ def issues_pass(
     finally:
         timings["model_s"] = time.perf_counter() - start
     if lost:
-        why = "; ".join(dict.fromkeys(f"{type(error).__name__}: {error}"[:200] for error in lost))
+        why = "; ".join(dict.fromkeys(in_short(error, 200) for error in lost))
         asked = draws * len(prompts)
         report.notes.insert(0, f"{len(lost)} of {asked} answers did not come, so some problems may be missing here ({why})")
     _say_unread(report, whole, answers)

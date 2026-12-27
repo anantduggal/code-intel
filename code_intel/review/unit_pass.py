@@ -231,6 +231,7 @@ class UnitRun:
     retries: int = 0  # unit calls asked again because their reply held no answer object
     call_errors: int = 0  # unit calls that raised and were made once more (:data:`UNIT_RETRY_WAIT`)
     failed: list[dict[str, Any]] = field(default_factory=list)  # units with no answer at all: {unit, path, reason}
+    short: list[dict[str, Any]] = field(default_factory=list)  # and those with an answer to some of their draws alone
     seconds: float = 0.0
     workers: int = 1  # unit calls in flight at once
     backend: str = ""  # the backend that answered (the CLI sets it)
@@ -268,8 +269,10 @@ def _wait(seconds: float) -> None:
 
 def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], model: str, draws: int) -> _Asked:
     """One unit's draws. A reply with no answer is asked once more, and a call that raises is made once more after
-    :data:`UNIT_RETRY_WAIT`. A draw that still has no answer is left out with why: the unit is then read from its other
-    draws, or, with none, listed as failed (:attr:`UnitRun.failed`). One unit never stops the review."""
+    :data:`UNIT_RETRY_WAIT`; one that a safety check stopped is not sent again. A draw that still has no answer is left out
+    with why: the unit is then read from its other draws, or, with none, listed as failed (:attr:`UnitRun.failed`). One
+    unit never stops the review."""
+    from code_intel.review.backend import is_a_stop, why_it_ended
     from code_intel.review.llm import _answer_object
 
     started = time.perf_counter()
@@ -281,8 +284,10 @@ def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], mo
         nonlocal errors
         try:
             return complete(prompt, model)
-        except Exception:  # noqa: BLE001 -- once more; a second error leaves this draw out
-            errors += 1
+        except Exception as exc:
+            if is_a_stop(exc):
+                raise
+            errors += 1  # once more; a second error leaves this draw out
             _wait(UNIT_RETRY_WAIT)
             return complete(prompt, model)
 
@@ -296,8 +301,11 @@ def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], mo
                 if not _answered(_answer_object(text)):
                     failed.append(f"no readable answer for the unit {unit_id}, asked twice: {text.strip()[:120]!r}")
                     continue
-        except Exception as exc:  # noqa: BLE001 -- the call failed twice: this draw is left out, and why kept
-            failed.append(f"the call for the unit {unit_id} failed twice: {type(exc).__name__}: {str(exc)[:160]}")
+        except Exception as exc:  # noqa: BLE001 -- this draw is left out, and why kept
+            stopped, why = is_a_stop(exc), why_it_ended(exc)
+            failed.append(f"the call for the unit {unit_id} failed{'' if stopped else ' twice'}: {why if stopped else why[:160]}")
+            if stopped:
+                break  # the next draw is the same request
             continue
         replies.append(text)
     return _Asked(replies, calls, retries, time.perf_counter() - started, errors, failed)
@@ -371,8 +379,10 @@ def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
         answers.append(_answers(reply))
         raised += [_claim(claim, unit) for claim in parse_issues(text)]
     out.calls, out.retries, out.call_errors = out.calls + got.calls, out.retries + got.retries, out.call_errors + got.errors
-    if got.failed and not got.replies:  # no draw answered: the unit is left out, and said so; the others go on
-        out.failed.append({"unit": unit.id, "path": getattr(unit, "path", ""), "reason": got.failed[0]})
+    if (
+        got.failed
+    ):  # no draw answered: the unit is left out; some did: less was asked of it than of the others. Both are said, and the others go on
+        (out.short if got.replies else out.failed).append({"unit": unit.id, "path": getattr(unit, "path", ""), "reason": got.failed[0]})
     out.issues += raised
     out.records.append(
         {
@@ -512,7 +522,9 @@ def verify(
     ``model+graph``) are not put to the verifier: they rest on proof or on a rule, and a model's judgement never
     removes one (as in :mod:`code_intel.review.crosscheck`); they are recorded as ``graph``. Returns the kept issues
     and one record per finding, in the findings' order. Up to *workers* calls run at once; a call that fails keeps its
-    finding, as "unsure", and the others go on."""
+    finding, as "unsure", and the others go on; the record of one that a safety check stopped has the reason, as ``stopped``."""
+    from code_intel.review.backend import is_a_stop, why_it_ended
+
     plans = [_plan(repo, report, issue, units, graph=graph) for issue in issues]
     asks = [partial(_ask_verify, plan.prompt, complete, model) for plan in plans if plan.prompt]
     answers = iter(in_order(asks, workers))
@@ -524,7 +536,14 @@ def verify(
             kept.append(issue)
             records.append({"unit": unit_id, "path": issue.path, "line": issue.line, "outcome": "graph", "kept": True})
             continue
-        records.append({"unit": unit_id, "path": issue.path, "line": issue.line} | _judge(issue, next(answers), plan.shown, model))
+        said = next(answers)
+        if isinstance(said, dict):
+            answer = said
+        else:
+            answer = {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {said.ended if is_a_stop(said) else type(said).__name__}"}
+        records.append({"unit": unit_id, "path": issue.path, "line": issue.line} | _judge(issue, answer, plan.shown, model))
+        if is_a_stop(said):
+            records[-1]["stopped"] = why_it_ended(said)
         if records[-1]["kept"]:
             kept.append(issue)
     return kept, records
@@ -556,14 +575,14 @@ def _plan(repo: Path, report: Report, issue: Issue, units: list[Any], *, graph: 
     return _Plan(unit, shown, prompt)
 
 
-def _ask_verify(prompt: str, complete: Callable[[str, str], str], model: str) -> dict[str, Any]:
-    """One verify call's answer object. A call that fails answers "unsure", so its finding is kept, marked."""
+def _ask_verify(prompt: str, complete: Callable[[str, str], str], model: str) -> dict[str, Any] | Exception:
+    """One verify call's answer object, or why there is none."""
     from code_intel.review.llm import _answer_object
 
     try:
         return _answer_object(complete(prompt, model))
     except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked
-        return {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {type(exc).__name__}"}
+        return exc
 
 
 def _judge(issue: Issue, answer: dict[str, Any], shown: str, model: str) -> dict[str, Any]:
