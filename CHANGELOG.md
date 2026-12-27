@@ -512,6 +512,10 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The calls of a long chain are followed in TypeScript and JavaScript, `query.where("a").limit(2)...execute()`.** The calls far
+  behind in a chain, from the 14th on and with `x[0]`, `x!` or `await` between them sooner, were not linked, so `callers`, `impact` and a review did not
+  name the code that makes them. Now they are, in a chain of up to about 199 calls. And a build no longer ends with a `RecursionError` where some forty
+  functions each hand on what the next one gives, `const one = next(); return one`.
 - **Stopping a review wakes it while it waits for Codex or the final checks.**
   A stop delivered to another thread could leave the review waiting for that work to finish.
 - Review, PR reports and diff impact treat remaining uses of a deleted file that the reviewed head ignores as unclear. They still report the use so reviewers can check whether the source is generated.
