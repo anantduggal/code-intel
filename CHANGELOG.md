@@ -512,6 +512,7 @@ list is under [Unreleased](#unreleased).
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- Python reviews stop reporting a newly written raise as a new exception. Inlining a helper's raise no longer produces that claim in findings or model context.
 - **In a very large project an agent of a review by Codex gets each answer that it asked for, also one that takes long.** After 50 seconds it heard
   that there is no answer yet, and worked on without the list of what the change alters, though that was ready soon after. What was not ready in
   time comes with its next answer now. The review took such an answer for given: it was counted against what the agent may read, nobody was told that
